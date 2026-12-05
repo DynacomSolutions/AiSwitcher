@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { filterProjectRows, groupProjects, projectCoverage } from "../../apps/web/src/lib/usage-projects.ts";
+import { filterProjectRows, groupProjects } from "../../apps/web/src/lib/usage-projects.ts";
+import { periodRange } from "../../apps/web/src/lib/usage-period.ts";
+import { dayInZone } from "../../apps/web/src/lib/usage-view.ts";
 import type { UsageProjectRow } from "../../apps/web/src/types/api.ts";
 
 const NOW = new Date(2026, 10, 12, 12, 0, 0).getTime();
@@ -14,16 +16,27 @@ const row = (over: Partial<UsageProjectRow>): UsageProjectRow => ({
 });
 
 describe("filterProjectRows", () => {
-  const rows = [row({}), row({ provider: "openai", identity: "bob" }), row({ date: day(40) }), row({ date: day(7) })];
+  const rows = [row({}), row({ provider: "openai", identity: "bob" }), row({ date: day(40) }), row({ date: day(7) }), row({ date: day(6) })];
   test("All time keeps every day; provider and identity narrow", () => {
-    expect(filterProjectRows(rows, { provider: "all", identity: "all", since: 0 }, NOW)).toHaveLength(4);
-    expect(filterProjectRows(rows, { provider: "openai", identity: "all", since: 0 }, NOW)).toHaveLength(1);
-    expect(filterProjectRows(rows, { provider: "all", identity: "alice", since: 0 }, NOW)).toHaveLength(3);
+    expect(filterProjectRows(rows, { provider: "all", identity: "all" }, {})).toHaveLength(5);
+    expect(filterProjectRows(rows, { provider: "openai", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(rows, { provider: "all", identity: "alice" }, {})).toHaveLength(4);
   });
-  test("periods use the local date like applyPeriod (cutoff day included)", () => {
-    expect(filterProjectRows(rows, { provider: "all", identity: "all", since: 7 }, NOW)).toHaveLength(3);
-    expect(filterProjectRows(rows, { provider: "all", identity: "all", since: 30 }, NOW)).toHaveLength(3);
-    expect(filterProjectRows(rows, { provider: "all", identity: "all", since: 90 }, NOW)).toHaveLength(4);
+  test("periods include today and the cutoff day", () => {
+    const filters = { provider: "all", identity: "all" };
+    expect(filterProjectRows(rows, filters, periodRange(7, day(0)))).toEqual([rows[0]!, rows[1]!, rows[4]!]);
+    expect(filterProjectRows(rows, filters, periodRange(30, day(0)))).toHaveLength(4);
+    expect(filterProjectRows(rows, filters, periodRange(90, day(0)))).toHaveLength(5);
+  });
+
+  test("Bangkok midnight changes both bounds while UTC is still on the same day", () => {
+    const filters = { provider: "all", identity: "all" };
+    const rows = ["2026-11-29", "2026-11-30", "2026-12-05", "2026-12-06", "2026-12-07"].map((date) => row({ date }));
+    const before = Date.parse("2026-12-05T16:59:59Z");
+    const after = Date.parse("2026-12-05T17:00:00Z");
+    expect(dayInZone(before, "UTC")).toBe(dayInZone(after, "UTC"));
+    expect(filterProjectRows(rows, filters, periodRange(7, dayInZone(before, "Asia/Bangkok")))).toEqual(rows.slice(0, 3));
+    expect(filterProjectRows(rows, filters, periodRange(7, dayInZone(after, "Asia/Bangkok")))).toEqual(rows.slice(1, 4));
   });
 });
 
@@ -43,12 +56,5 @@ describe("groupProjects", () => {
     expect(repos[0]).toMatchObject({ label: "acme/widget", cost: 6, turns: 4, cache: 240 });
     expect(repos.find((g) => g.noRemote)?.label).toBe("solo");
     expect(groupProjects(rows, "org").find((g) => g.noRemote)?.label).toBe("(no git remote)");
-  });
-});
-
-describe("projectCoverage", () => {
-  test("reports the remainder as spend without session logs, never negative", () => {
-    expect(projectCoverage([row({ cost: 8 })], 10)).toEqual({ projectsCost: 8, usageCost: 10, remainder: 2 });
-    expect(projectCoverage([row({ cost: 8 })], 5).remainder).toBe(0);
   });
 });

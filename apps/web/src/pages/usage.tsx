@@ -27,7 +27,7 @@ import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hook
 import { useUrlState } from "@/lib/url-state";
 import { expandSelection, type AccountTree } from "@/lib/account-tree";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { applyPeriod, periodLabel } from "@/lib/usage-period";
+import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
 import { decodeUsageSeries } from "@/lib/usage-cube";
 import {
   activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
@@ -239,7 +239,7 @@ function SummaryCards({ view, period }: { view: UsageView; period: string }) {
       <StatCard label="Input tokens" value={formatCount(totals.input + totals.cacheWrite)} sub={`incl. cache writes, ${period}`} />
       <StatCard label="Output tokens" value={formatCount(totals.output)} sub={period} />
       <StatCard label="Cache read" value={formatCount(totals.cacheRead)} sub={period} />
-      <StatCard label="Messages" value={formatCount(totals.messages)} sub={period} />
+      <StatCard label="Requests / messages" value={formatCount(totals.messages)} sub={period} />
       <StatCard label={`Est. cost (${period})`} value={formatMoney(totals.costEstimate)} sub="estimate, not real spend" />
     </div>
   );
@@ -335,6 +335,7 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
         <CardDescription>
           Per-model totals for the selected filters and period. Host history has no per-day model data, so the per-day model values of host usage are estimates. Gateway usage is exact.
         </CardDescription>
+        <p className="min-h-5 text-sm tabular-nums">{view ? `${formatCount(total)} tokens · ${formatCount(view.totals.messages)} requests / messages · ${formatMoney(view.totals.costEstimate)} est.` : null}</p>
       </CardHeader>
       <CardContent className="px-0">
         <Table>
@@ -345,7 +346,7 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
               <TableHead className="text-right">Input</TableHead>
               <TableHead className="text-right">Output</TableHead>
               <TableHead className="text-right">Cache</TableHead>
-              <TableHead className="text-right">Messages</TableHead>
+              <TableHead className="text-right">Requests / messages</TableHead>
               <TableHead className="text-right">Est. cost</TableHead>
               <TableHead className="w-40">Share</TableHead>
             </TableRow>
@@ -392,12 +393,12 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
   );
 }
 
-function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
+function SourcesTab({ state, tree, range, seriesFailed }: { state: UsageState; tree: AccountTree; range: UsageDayRange | undefined; seriesFailed: boolean }) {
   const query = useUsageQuery();
   const results = query.data?.results ?? [];
   const loading = query.isLoading || (query.data?.pending === true && results.length === 0);
   const filtered = useMemo(() => filterSources(results, state, tree), [results, state, tree]);
-  const { rows: shown } = useMemo(() => applyPeriod(filtered, state.since), [filtered, state.since]);
+  const shown = useMemo(() => range ? applyPeriod(filtered, range).rows : [], [filtered, range]);
   const period = periodLabel(state.since);
   const totalCost = sumReport(shown, (r) => r.totalCost);
   const totalInput = sumReport(shown, (r) => r.totalInput);
@@ -416,7 +417,8 @@ function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
   const hasRealTotal = shown.some((r) => typeof r.realCost?.monthToDateUsd === "number");
 
   if (query.isError && !query.data) return <ErrorBanner message="Usage data could not be loaded. Try again shortly." />;
-  if (loading) return <Skeleton className="h-64 w-full rounded-xl" />;
+  if (!range && seriesFailed) return <ErrorBanner message="The console time zone could not be loaded." />;
+  if (loading || !range) return <Skeleton className="h-64 w-full rounded-xl" />;
   if (results.length === 0) {
     return <EmptyState title="No usage recorded" description="Token usage appears once identities have local session history." />;
   }
@@ -526,7 +528,8 @@ export function UsagePage() {
   const { search } = useLocation();
 
   const cube = useMemo(() => (series.data ? decodeUsageSeries(series.data) : undefined), [series.data]);
-  const today = useMemo(() => (cube ? dayInZone(Date.now(), cube.zone) : ""), [cube]);
+  const today = cube ? dayInZone(Date.now(), cube.zone) : "";
+  const range = useMemo(() => state.since === 0 || today ? periodRange(state.since, today) : undefined, [state.since, today]);
   const needsTree = state.pool.length + state.identity.length > 0 && tree === undefined;
   const view = useMemo(
     () => (cube && !needsTree ? buildUsageView(cube, state, tree ?? EMPTY_TREE, today) : undefined),
@@ -570,6 +573,11 @@ export function UsagePage() {
       </FilterBar>
 
       <PageTabs tabs={TABS} active={active} base={USAGE_BASE} search={search} />
+      {state.since > 0 && active !== "gateway" ? (
+        <p className="min-h-5 text-meta text-muted-foreground">
+          {range?.from && cube ? <>{range.from} to {range.to} ({cube.zone})</> : null}
+        </p>
+      ) : null}
 
       {active === "overview" ? (
         <>
@@ -594,7 +602,7 @@ export function UsagePage() {
 
       {active === "models" ? <ModelsTab view={view} failed={series.isError && !series.data} /> : null}
 
-      {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} /> : null}
+      {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} range={range} seriesFailed={series.isError} /> : null}
 
       {active === "projects" || active === "repos" || active === "orgs" ? (
         <>
@@ -603,10 +611,11 @@ export function UsagePage() {
           ) : null}
           <UsageProjects
             grouping={active === "projects" ? "project" : active === "repos" ? "repo" : "org"}
-            since={state.since}
+            period={period}
+            range={range}
             provider={scope.provider}
             identity={scope.identity}
-            usageCost={view?.totals.costEstimate}
+            usageTotals={view?.totals}
             usageSettled={view !== undefined || series.isError}
             after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
           />

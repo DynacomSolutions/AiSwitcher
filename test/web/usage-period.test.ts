@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { applyPeriod, buildBuckets, bucketKey, periodLabel, providersByTokens, type Granularity } from "../../apps/web/src/lib/usage-period.ts";
+import { applyPeriod, buildBuckets, bucketKey, periodLabel, periodRange, providersByTokens, type Granularity } from "../../apps/web/src/lib/usage-period.ts";
 import type { Identity, TokscaleReport, UsageResult } from "../../apps/web/src/types/api.ts";
 
 const identity: Identity = { name: "SYNTHETIC_FIXTURE_identity", label: "SYNTHETIC_FIXTURE_identity", configDir: "SYNTHETIC_FIXTURE_dir" };
@@ -33,13 +33,13 @@ describe("applyPeriod", () => {
   ];
 
   test("all time returns the very same rows, so totals equal the CLI TOTAL", () => {
-    const { rows: shown, withoutHistory } = applyPeriod(rows, 0, NOW);
+    const { rows: shown, withoutHistory } = applyPeriod(rows, periodRange(0, day(0)));
     expect(shown).toBe(rows);
     expect(withoutHistory).toBe(0);
   });
 
   test("a period is the exact sum of the in-window days", () => {
-    const { rows: shown, withoutHistory } = applyPeriod(rows, 30, NOW);
+    const { rows: shown, withoutHistory } = applyPeriod(rows, periodRange(30, day(0)));
     expect(withoutHistory).toBe(1);
     expect(shown).toHaveLength(2);
     const r = shown[0]!.report!;
@@ -53,7 +53,7 @@ describe("applyPeriod", () => {
   });
 
   test("a series with no activity in the period is hidden", () => {
-    expect(applyPeriod([rows[1]!], 90, NOW).rows).toHaveLength(0);
+    expect(applyPeriod([rows[1]!], periodRange(90, day(0))).rows).toHaveLength(0);
   });
 });
 
@@ -81,7 +81,7 @@ describe("token buckets", () => {
     });
 
     test(`${granularity} buckets sum to the daily total for the last 30 days`, () => {
-      // Cutoff 2026-10-04: drops 09-29 and both 10-01 days, keeps the rest.
+      // Cutoff 2026-10-05: drops 09-29 and both 10-01 days, keeps the rest.
       const buckets = buildBuckets(rows, granularity, 30, now);
       expect(total(buckets)).toBe(11 + 13 + 17 + 2);
     });

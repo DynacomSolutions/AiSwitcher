@@ -3,10 +3,22 @@ import type { TokscaleReport, UsageResult } from "../types/api";
 
 export type SinceDays = 7 | 30 | 90 | 0;
 
-/** Local calendar day on or after the cutoff for the period, or every day for "All time". */
-export function withinSince(dateKey: string, since: SinceDays, nowMs: number = Date.now()): boolean {
-  if (since === 0) return true;
-  return dateKey >= formatDateMs(nowMs - since * 86_400_000);
+export interface UsageDayRange {
+  from?: string;
+  to?: string;
+}
+
+export function addDay(day: string, n: number): string {
+  return new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Both dates are inclusive. Today is the calendar day in the console zone. */
+export function periodRange(since: SinceDays, today: string): UsageDayRange {
+  return since === 0 ? {} : { from: addDay(today, 1 - since), to: today };
+}
+
+export function withinRange(dateKey: string, { from, to }: UsageDayRange): boolean {
+  return (from === undefined || dateKey >= from) && (to === undefined || dateKey <= to);
 }
 
 /** Human label for a period, used in card and column headings. */
@@ -14,10 +26,10 @@ export function periodLabel(since: SinceDays): string {
   return since === 0 ? "all time" : `last ${since} days`;
 }
 
-function reportFromDays(result: UsageResult, since: SinceDays, nowMs: number): TokscaleReport {
+function reportFromDays(result: UsageResult, range: UsageDayRange): TokscaleReport {
   let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, messages = 0, cost = 0;
   for (const [day, v] of Object.entries(result.dailyTotals ?? {})) {
-    if (!withinSince(day, since, nowMs)) continue;
+    if (!withinRange(day, range)) continue;
     input += v[0]; output += v[1]; cacheRead += v[2]; cacheWrite += v[3]; messages += v[4]; cost += v[5];
   }
   return { entries: [], totalInput: input, totalOutput: output, totalCacheRead: cacheRead, totalCacheWrite: cacheWrite, totalMessages: messages, totalCost: cost };
@@ -33,8 +45,8 @@ export interface PeriodRows {
  * figures. "All time" returns the reports untouched, so totals equal the CLI's
  * TOTAL row exactly. Nothing is estimated: a series whose source cannot split
  * by day is left out of a period view and counted in `withoutHistory`. */
-export function applyPeriod(results: UsageResult[], since: SinceDays, nowMs: number = Date.now()): PeriodRows {
-  if (since === 0) return { rows: results, withoutHistory: 0 };
+export function applyPeriod(results: UsageResult[], range: UsageDayRange): PeriodRows {
+  if (range.from === undefined && range.to === undefined) return { rows: results, withoutHistory: 0 };
   const rows: UsageResult[] = [];
   let withoutHistory = 0;
   for (const result of results) {
@@ -46,8 +58,8 @@ export function applyPeriod(results: UsageResult[], since: SinceDays, nowMs: num
       withoutHistory += 1;
       continue;
     }
-    const report = reportFromDays(result, since, nowMs);
-    if (report.totalMessages === 0 && report.totalCost === 0 && report.totalInput === 0 && report.totalCacheWrite === 0 && report.totalOutput === 0) continue;
+    const report = reportFromDays(result, range);
+    if (report.totalMessages === 0 && report.totalCost === 0 && report.totalInput === 0 && report.totalCacheRead === 0 && report.totalCacheWrite === 0 && report.totalOutput === 0) continue;
     rows.push({ ...result, report });
   }
   return { rows, withoutHistory };
@@ -91,9 +103,10 @@ function dailySeries(result: UsageResult, metric: ChartMetric): [string, number]
 /** Providers with in-period tokens (or cost), biggest first. */
 export function providersByTokens(results: UsageResult[], since: SinceDays, nowMs: number = Date.now(), metric: ChartMetric = "tokens"): string[] {
   const totals = new Map<string, number>();
+  const range = periodRange(since, formatDateMs(nowMs));
   for (const result of results) {
     for (const [date, value] of dailySeries(result, metric)) {
-      if (!withinSince(date, since, nowMs) || !Number.isFinite(value)) continue;
+      if (!withinRange(date, range) || !Number.isFinite(value)) continue;
       totals.set(result.provider, (totals.get(result.provider) ?? 0) + value);
     }
   }
@@ -115,9 +128,10 @@ export function buildBuckets(
 ): Bucket[] {
   const perProvider = new Map<string, Map<string, number>>();
   const totals = new Map<string, number>();
+  const range = periodRange(since, formatDateMs(nowMs));
   for (const result of results) {
     for (const [date, value] of dailySeries(result, metric)) {
-      if (!withinSince(date, since, nowMs) || !Number.isFinite(value)) continue;
+      if (!withinRange(date, range) || !Number.isFinite(value)) continue;
       const key = bucketKey(date, granularity);
       let series = perProvider.get(result.provider);
       if (!series) perProvider.set(result.provider, (series = new Map()));

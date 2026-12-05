@@ -10,8 +10,9 @@ import { usePricingQuery, useUsageProjectsQuery } from "@/hooks/queries";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { filterProjectRows, groupProjects, ledgerNotes, projectCoverage, type ProjectGrouping } from "@/lib/usage-projects";
-import { periodLabel, type SinceDays } from "@/lib/usage-period";
+import { filterProjectRows, groupProjects, ledgerNotes, projectTotals, type ProjectGrouping } from "@/lib/usage-projects";
+import { type UsageDayRange } from "@/lib/usage-period";
+import type { CubeTotals } from "@/lib/usage-cube";
 import { cn } from "@/lib/utils";
 
 const ROW_LIMIT = 25;
@@ -88,12 +89,12 @@ function ColumnGroup() {
  */
 const SKELETON_BAR_CLASS = "h-5 w-full";
 
-function ProjectsHead({ head }: { head: string }) {
+function ProjectsHead({ head, ledger }: { head: string; ledger: boolean }) {
   return (
     <TableHeader>
       <TableRow className="hover:bg-transparent">
         {HEADS.map((h, i) => (
-          <TableHead key={h || "name"} className={i >= 1 && i <= 5 ? "text-right" : undefined}>{i === 0 ? head : h}</TableHead>
+          <TableHead key={h || "name"} className={i >= 1 && i <= 5 ? "text-right" : undefined}>{i === 0 ? head : i === 1 && ledger ? "Requests" : h}</TableHead>
         ))}
       </TableRow>
     </TableHeader>
@@ -101,11 +102,11 @@ function ProjectsHead({ head }: { head: string }) {
 }
 
 /** The real head and column widths, with pulsing rows of the height of a loaded row. */
-function ProjectsTableSkeleton({ head, rows }: { head: string; rows: number }) {
+function ProjectsTableSkeleton({ head, rows, ledger }: { head: string; rows: number; ledger: boolean }) {
   return (
     <Table className="table-fixed" aria-hidden>
       <ColumnGroup />
-      <ProjectsHead head={head} />
+      <ProjectsHead head={head} ledger={ledger} />
       <TableBody>
         {Array.from({ length: rows }, (_, r) => (
           <TableRow key={r} className="hover:bg-transparent">
@@ -124,20 +125,21 @@ function ProjectsTableSkeleton({ head, rows }: { head: string; rows: number }) {
 /** Per project / repository / GitHub org usage from the native usage store. */
 export function UsageProjects({
   grouping,
-  since,
+  period,
+  range,
   provider,
   identity,
-  usageCost,
+  usageTotals,
   usageSettled,
   after,
 }: {
   grouping: ProjectGrouping;
-  since: SinceDays;
+  period: string;
+  range: UsageDayRange | undefined;
   provider: string;
   identity: string;
-  /** The Usage page's total for the same provider, identity and period filters. `undefined` until that answer is in: no figure
-   * is made up for it, so "Covers ... of ..." never shows a total of $0.00 that is not real. */
-  usageCost: number | undefined;
+  /** The totals shown in Overview, with its active filters. */
+  usageTotals: CubeTotals | undefined;
   /** True once the total is in or its read has failed for good. */
   usageSettled: boolean;
   /** The page's status box. It shows below this card and only when every late part of the card is known (see `after` at the end). */
@@ -147,12 +149,11 @@ export function UsageProjects({
   const copy = COPY[grouping];
 
   const filtered = useMemo(
-    () => filterProjectRows(query.data?.rows ?? [], { provider, identity, since }),
-    [query.data, provider, identity, since],
+    () => range ? filterProjectRows(query.data?.rows ?? [], { provider, identity }, range) : [],
+    [query.data, provider, identity, range],
   );
   const rows = useMemo(() => groupProjects(filtered, grouping), [filtered, grouping]);
-  const coverage = useMemo(() => projectCoverage(filtered, usageCost ?? 0), [filtered, usageCost]);
-  const totalCost = coverage.projectsCost;
+  const totals = useMemo(() => projectTotals(rows), [rows]);
   // Long tails (hundreds of task folders) would make the tab as long as the old page.
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? rows : rows.slice(0, ROW_LIMIT);
@@ -167,24 +168,18 @@ export function UsageProjects({
     () => (pricing.data?.models ?? []).filter((m) => m.used && m.source === "unpriced").map((m) => `${m.provider}/${m.model}`),
     [pricing.data],
   );
-  const coversText = (figures: { projectsCost: number; usageCost: number }, rest: string) =>
-    `Covers ${formatMoney(figures.projectsCost)} of ${formatMoney(figures.usageCost)} estimated for this period${rest}`;
-  const coversRest = coverage.remainder >= 0.005
-    ? (ledger ? "; the rest comes from other sources of the Usage page." : `; the remaining ${formatMoney(coverage.remainder)} has no session logs behind it (for example AWS Bedrock billing).`)
-    : ".";
   // The words above the table are fixed text. Only the source can change them, and the Slot holds the taller of the two.
-  const filters = " Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.";
+  const filters = " The project tabs use provider, identity and period filters.";
   const intro = (isLedger: boolean) => (isLedger
-    ? `Estimated cost per ${copy.noun === "working directory" ? "repository" : copy.noun}, ${periodLabel(since)}, from the gateway ledger (served requests).${filters}`
-    : `Estimated cost per ${copy.noun}, ${periodLabel(since)}, from the same native usage records as the totals above.${filters}`);
+    ? `Successful gateway requests, including zero-token requests, ${period}. Overview includes recorded usage from failed requests and local history where available. It omits gateway groups without usage.${filters}`
+    : `Estimated cost per ${copy.noun}, ${period}, from local session records.${filters}`);
   const description = <Slot visible={intro(ledger)} reserved={[intro(true), intro(false)]} />;
   // Text that the answer fills in has no length known in advance (the notes list grows with the rollup state, the amounts carry
   // as many digits as the ledger gives, a phone wraps them as it likes). It sits BELOW the table, where it pushes nothing the
   // reader looks at, so no reserved height can be too small.
-  const footer = query.data ? (
+  const footer = query.data && range ? (
     <div className="space-y-1 px-6 pt-3 text-sm text-muted-foreground" data-testid="projects-footer">
       {ledger ? <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced, unpricedModels).join(" ")}</p> : null}
-      {usageCost !== undefined ? <p className="tabular-nums" data-testid="projects-covers">{coversText(coverage, coversRest)}</p> : null}
     </div>
   ) : null;
 
@@ -195,25 +190,27 @@ export function UsageProjects({
   }, [query.data, rows.length, grouping]);
 
   let body: React.ReactNode;
-  if (query.isLoading || (query.data?.pending && (query.data.rows.length === 0))) {
-    body = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} />;
+  if (query.isLoading || (!range && !usageSettled) || (query.data?.pending && (query.data.rows.length === 0))) {
+    body = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} ledger={ledger} />;
   } else if (query.isError && !query.data) {
     body = (
       <div className="px-6">
         <ErrorBanner message={query.error.message} />
       </div>
     );
+  } else if (!range) {
+    body = <div className="px-6"><ErrorBanner message="The console time zone could not be loaded." /></div>;
   } else if (rows.length === 0) {
     body = (
       <div className="px-6">
-        <EmptyState title="No project activity" description={`No usage recorded for these filters, ${periodLabel(since)}.`} />
+        <EmptyState title="No project activity" description={`No usage recorded for these filters, ${period}.`} />
       </div>
     );
   } else {
     body = (
       <Table className="table-fixed">
         <ColumnGroup />
-        <ProjectsHead head={copy.head} />
+        <ProjectsHead head={copy.head} ledger={ledger} />
         <TableBody>
           {shown.map((row) => (
             <TableRow key={row.key}>
@@ -237,7 +234,7 @@ export function UsageProjects({
               <TableCell className="text-right tabular-nums text-muted-foreground" title={formatCount(row.cache)}>{formatTokens(row.cache)}</TableCell>
               <TableCell className="text-right tabular-nums">{formatMoney(row.cost)}</TableCell>
               <TableCell>
-                <ShareBar share={totalCost > 0 ? row.cost / totalCost : 0} />
+                <ShareBar share={totals.cost > 0 ? row.cost / totals.cost : 0} />
               </TableCell>
               <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                 {row.lastUsedAt ? formatDateMs(Date.parse(row.lastUsedAt)) : "-"}
@@ -271,6 +268,16 @@ export function UsageProjects({
         <CardHeader>
           <CardTitle className="text-base">{copy.title}</CardTitle>
           <CardDescription>{description}</CardDescription>
+          <div className="space-y-1 text-sm tabular-nums" data-testid="projects-totals">
+            <Slot
+              visible={query.data && range && !query.data.pending ? `Project tabs · ${formatCount(totals.tokens)} tokens · ${formatCount(totals.count)} ${ledger ? "requests" : "turns"} · ${formatMoney(totals.cost)} est.` : null}
+              reserved={["Project tabs · 000,000,000,000 tokens · 0,000,000 requests · $000,000.00 est."]}
+            />
+            <Slot
+              visible={usageTotals ? `Overview · ${formatCount(usageTotals.tokens)} tokens · ${formatCount(usageTotals.messages)} requests / messages · ${formatMoney(usageTotals.costEstimate)} est.` : null}
+              reserved={["Overview · 000,000,000,000 tokens · 0,000,000 requests / messages · $000,000.00 est."]}
+            />
+          </div>
         </CardHeader>
         <CardContent className="px-0">
           {body}

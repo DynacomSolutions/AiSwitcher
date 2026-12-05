@@ -1,4 +1,4 @@
-import { withinSince, type SinceDays } from "./usage-period";
+import { withinRange, type UsageDayRange } from "./usage-period";
 import type { UsageProjectRow } from "../types/api";
 
 export type ProjectGrouping = "project" | "repo" | "org";
@@ -9,17 +9,14 @@ export const NO_PROJECT_LABEL = "(no project reported)";
 export interface ProjectFilters {
   provider: string;
   identity: string;
-  since: SinceDays;
 }
 
-/** Rows the Usage page's provider, identity and period filters let through.
- * Period uses the row's local `date` exactly as applyPeriod does; "All time"
- * keeps every row. */
-export function filterProjectRows(rows: UsageProjectRow[], filters: ProjectFilters, nowMs: number = Date.now()): UsageProjectRow[] {
+/** Filter the rows by provider, identity and the inclusive usage range. */
+export function filterProjectRows(rows: UsageProjectRow[], filters: ProjectFilters, range: UsageDayRange): UsageProjectRow[] {
   return rows.filter((row) =>
     (filters.provider === "all" || row.provider === filters.provider) &&
     (filters.identity === "all" || row.identity === filters.identity) &&
-    withinSince(row.date, filters.since, nowMs));
+    withinRange(row.date, range));
 }
 
 export interface GroupRow {
@@ -126,18 +123,12 @@ export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping
   return out.sort((a, b) => b.cost - a.cost || b.turns - a.turns || a.label.localeCompare(b.label));
 }
 
-export interface Coverage {
-  /** Spend the project rows account for. */
-  projectsCost: number;
-  /** The Usage page's total for the same filters. */
-  usageCost: number;
-  /** Usage spend with no session logs behind it (e.g. AWS Bedrock billing); never negative. */
-  remainder: number;
-}
-
-export function projectCoverage(rows: UsageProjectRow[], usageCost: number): Coverage {
-  const projectsCost = rows.reduce((sum, row) => sum + row.cost, 0);
-  return { projectsCost, usageCost, remainder: Math.max(0, usageCost - projectsCost) };
+export function projectTotals(rows: readonly GroupRow[]): { tokens: number; count: number; cost: number } {
+  return rows.reduce((total, row) => ({
+    tokens: total.tokens + row.input + row.output + row.cache,
+    count: total.count + row.turns,
+    cost: total.cost + row.cost,
+  }), { tokens: 0, count: 0, cost: 0 });
 }
 
 /** The notes under a ledger answer: where project data starts, a rollup that is still catching up, older days left out, unpriced requests. */
