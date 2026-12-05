@@ -248,3 +248,34 @@ describe("estimateCost", () => {
     expect(cost).toBeCloseTo(0.11, 6);
   });
 });
+
+describe("usage tap, Moonshot (Kimi) chat shape", () => {
+  const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
+  const chunk = (o: unknown): string => `data: ${JSON.stringify(o)}\n\n`;
+
+  test("reads the usage that sits in the last choice of a stream", () => {
+    const sse =
+      chunk({ model: "kimi-for-coding", choices: [{ index: 0, delta: { content: "x" }, finish_reason: null }] }) +
+      chunk({ model: "kimi-for-coding", choices: [{ index: 0, delta: {}, finish_reason: "stop", usage: { prompt_tokens: 120, completion_tokens: 7, total_tokens: 127, cached_tokens: 100 } }] }) +
+      "data: [DONE]\n\n";
+    const t = new UsageTap("openai-chat", "text/event-stream");
+    t.write(enc(sse));
+    expect(t.status()).toBe("ok");
+    expect(t.result()).toEqual({ model: "kimi-for-coding", inputTokens: 20, outputTokens: 7, cacheReadTokens: 100, cacheWriteTokens: 0 });
+  });
+
+  test("reads the usage that sits in the choice of a plain JSON answer", () => {
+    const body = JSON.stringify({ model: "kimi-for-coding", choices: [{ index: 0, message: { role: "assistant", content: "x" }, finish_reason: "stop", usage: { prompt_tokens: 5, completion_tokens: 2 } }] });
+    const t = new UsageTap("openai-chat", "application/json");
+    t.write(enc(body));
+    expect(t.status()).toBe("ok");
+    expect(t.result()).toMatchObject({ inputTokens: 5, outputTokens: 2 });
+  });
+
+  test("the top-level usage wins over a choice usage", () => {
+    const sse = chunk({ model: "m", choices: [{ index: 0, usage: { prompt_tokens: 1, completion_tokens: 1 } }], usage: { prompt_tokens: 9, completion_tokens: 4 } });
+    const t = new UsageTap("openai-chat", "text/event-stream");
+    t.write(enc(sse));
+    expect(t.result()).toMatchObject({ inputTokens: 9, outputTokens: 4 });
+  });
+});
