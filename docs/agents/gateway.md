@@ -347,8 +347,33 @@ back; meeting it is the app's job.
   (`effectiveStyle`, `zaiPathFamily`) is removed: a chat completions POST on an Anthropic-style app now goes to the
   Anthropic base, and Z.AI answers what it answers. Kimi has no such rule: its apps keep one style. Tests:
   `test/gateway/zai-by-app.test.ts`.
-- Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
-  `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
+- Session id (ledger `session_key`) and account (`identity`) on every row, for every provider (owner rule, 5 Dec 2026: "track all the
+  data we can, including session and account per message, for all providers"). The id is read-only, from these headers: `x-claude-code-session-id`,
+  `session-id`, `session_id`, `x-session-id`, `x-opencode-session` and `x-grok-conv-id`; else from the end of a buffered body (`session_id`
+  of Claude `metadata.user_id`, then agy's `request.sessionId`, then `prompt_cache_key`); for Gemini, when the tail has none, from a parse of the whole
+  buffered body (`sessionKeyFromGeminiBody`: `request.sessionId`, `request.session_id`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message. A value must match the id shape (8 to 128 characters of letters, digits, `.`, `_`, `:`, `-`). No prompt text is stored. Where a client sends no id, the key stays NULL: the gateway never invents one.
+
+  | Provider (client) | Where the client puts its session id | Read | Ledger `session_key` |
+  | --- | --- | --- | --- |
+  | claude (Claude Code), also kimi and zai in Anthropic style, bedrock | header `x-claude-code-session-id`; body `metadata.user_id` | header, then body tail | the id |
+  | codex | header `session-id` (also `thread-id`); body `prompt_cache_key` | header, then body tail | the id |
+  | opencode | header `x-opencode-session` | header | the id |
+  | grok | header `x-grok-conv-id` | header (added 5 Dec 2026) | the id |
+  | gemini (agy 1.5.20) | body `request.sessionId` (no header) | body tail, then whole-body parse (added 5 Dec 2026) | the id |
+  | gemini (Gemini CLI) | body `request.session_id` | body tail, then whole-body parse | the id |
+  | kimi, zai, subq (chat clients) | body `prompt_cache_key` when the client sends one | body tail | the id, else NULL (no client id) |
+  | crush (zai CLI), kimi-cli without a cache key | none known | none | NULL (no client id) |
+
+  The grok header name comes from the owner's report of the client, and agy's field from the agy 1.5.20 capture (`test/gateway/gemini.test.ts`
+  envelope). Nothing here calls a live service. Tests: `test/gateway/ledger-session-account.test.ts` (one request per provider and client
+  form, a two-member pool whose second member has the headroom).
+
+  Account: `identity` is the pool MEMBER that served the request, never the pool name. A failover or retry records the member that gave the
+  final answer (one row). Gemini also writes a status-only row for each member that refused an attempt with a limit or a suspension
+  (`noteRefusedAttempt`), with the same session id. A refusal after a member answered the request (a pool left with no headroom after a
+  429, a model-capacity refusal) records the LAST member tried (5 Dec 2026; before that it recorded `-`). A refusal before any member was
+  tried (no headroom for any member, all logins dead, daily cap, path refused, model lists and served pool answers) keeps `-`, because no
+  account served it. The request log line uses the same value, so `"identity":"-"` in the gateway log means that no member served that call.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
   `console-web.md`, Running agents). That count reads MODEL-route requests only (`GET /usage/models?by=route_kind`). The gateway tags each
   ledger row with `route_kind` (`model`, `account` or `side`; migration `0038_usage_route_kind`). Account calls, model lists and served pool

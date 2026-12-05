@@ -17,7 +17,7 @@ import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayE
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
-import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "./session-key.ts";
+import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
@@ -977,7 +977,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (levelled !== publicCall.model) model = publicModel = levelled;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
-  if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
+  if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes) ?? (app.provider === "gemini" ? sessionKeyFromGeminiBody(body.bytes) : undefined);
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
     deps.metrics.rejection(app.name, "model");
     return reject(413, "request too large to verify the model allowlist", identityForRow, model, undefined, "body_too_large");
@@ -1392,7 +1392,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * answer with the real reset. A soft refusal can carry a quota body that the gateway downgraded, so this answer also replaces
    * the provider's own 429 after an upstream call.
    */
-  const geminiPoolLimit = async (reason: string, why: string | undefined): Promise<Response> => {
+  const geminiPoolLimit = async (reason: string, why: string | undefined, refusedBy: string = identityForRow): Promise<Response> => {
     await exhaustedNames();
     const readings = await Promise.all((await eligibleMembers(app, deps)).map(async (name) => ({
       name, reading: await deps.usageFor(app.provider, name).catch(() => undefined),
@@ -1453,10 +1453,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // A reading with no reset time must not hide the reset Google gave in its own 429. Never invent a time: this one is the provider's.
     if (!first && providerReset) first = providerReset;
     if (!first && !quotaBlocked && credential) {
-      record(identityForRow, "credential_error", 502, undefined, false, undefined, model, reason);
+      record(refusedBy, "credential_error", 502, undefined, false, undefined, model, reason);
       return providerError(style, 502, credential.message ?? "upstream credential unavailable", "credential_unavailable");
     }
-    record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
+    record(refusedBy, "rejected", 429, undefined, false, undefined, model, reason);
     const message = `AIS gateway: ${why ?? "no eligible Gemini pool member has headroom"}`;
     if (first?.at === undefined) {
       const res = limitError(style, `You've hit your usage limit (${message}). The provider reset time is unknown.`, "provider_limit");
@@ -1480,7 +1480,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * so that the provider's own 429 stands, except for Gemini (its own answer has the real reset).
    */
   const outOfCapacity = async (rejectKind: "no-headroom" | "reserve" | "no-identities", reason: string, why?: string, afterUpstream = false): Promise<Response | undefined> => {
-    if (app.provider === "gemini" && rejectKind !== "no-identities") return geminiPoolLimit(reason, why);
+    // After a member answered this request, the refusal is recorded against the last member that was tried (as the ledger rows of a
+    // failed recovery are); with no member tried it stays the app's own identity ("-" for a pool).
+    const refusedBy = afterUpstream ? identity : identityForRow;
+    if (app.provider === "gemini" && rejectKind !== "no-identities") return geminiPoolLimit(reason, why, refusedBy);
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
       // Only the short holds are ignored: members out for proven quota exhaustion stay excluded.
@@ -1507,7 +1510,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (h?.kind === "burst" && "identity" in free && trueReset === undefined) {
         const secs = Math.min(60, Math.max(1, Math.ceil(((exhausted.get(reasonKey(free.identity) ?? "") ?? 0) - deps.now().getTime()) / 1000)));
         if (afterUpstream) return undefined;
-        record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
+        record(refusedBy, "rejected", 429, undefined, false, undefined, model, reason);
         // The standard rate-limit answer (kind "rate"), with the real end of the short hold as its reset time. A short hold
         // is not a usage limit, so no provider-native usage shape (5h-utilization, usage_limit_reached) is built for it.
         const nowDate = deps.now();
@@ -1515,7 +1518,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         return genericLimitResponse(style, holdReset, nowDate, `AIS gateway: ${why ?? "no pool member has headroom below the reserve"}`, "rate");
       }
       if (h?.kind === "cred") {
-        record(identityForRow, "credential_error", 502, undefined, false, undefined, model, reason);
+        record(refusedBy, "credential_error", 502, undefined, false, undefined, model, reason);
         return providerError(style, 502, h.message ?? "upstream credential unavailable", "credential_unavailable");
       }
     }
@@ -1526,7 +1529,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const answer = nativeLimitResponse(app.provider, usages, reserve, now, limitResets, app.target.kind === "pool" && app.provider === "claude")
         ?? (why === undefined ? undefined : genericLimitResponse(style, summariseLimit(usages, reserve, now, limitResets).resetAtSec, now, `AIS gateway: ${why}`));
       if (answer) {
-        record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
+        record(refusedBy, "rejected", 429, undefined, false, undefined, model, reason);
         return answer;
       }
     }
@@ -1575,7 +1578,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const modelCapacityLimitResponse = (until: number, reason: string): Response => {
     const now = deps.now();
     deps.metrics.rejection(app.name, "model_capacity");
-    record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
+    // A member told the gateway it has no capacity, so the row names the last member tried; a request that tried none keeps "-".
+    record(identity, "rejected", 429, undefined, false, undefined, model, reason);
     const label = model !== undefined ? `model ${model}` : "this model";
     return genericLimitResponse(style, Math.ceil(until / 1000), now, `AIS gateway: Google reports no capacity for ${label}`, "rate");
   };
