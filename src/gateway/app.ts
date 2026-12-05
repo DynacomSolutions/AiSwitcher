@@ -848,6 +848,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
+  // Classify uploads for accounting. The pass-through still checks the provider's file status.
+  const fileUpload = mediaAware(app.provider) && isUploadRequest(req.method, rest);
   routeKind =
     route?.kind === "account" || route?.kind === "serve"
       ? "account"
@@ -857,7 +859,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           ? "model"
           : "side";
   // Only a route that is not a list, probe, account or served call is an agent turn (an unknown POST path is treated as one: it may be a model call).
-  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || /\/count_tokens\/?$/.test(rest) || codeAssist?.method === "countTokens" || req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD";
+  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || fileUpload || /\/count_tokens\/?$/.test(rest) || codeAssist?.method === "countTokens" || req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD";
   // Unknown POST paths stay inference (they may be model calls). An unknown GET or HEAD, a count call and a probe are meta.
   if (!metaCall && routeKind === "side") routeKind = "model";
   otelRouteKind = route?.kind === "account"
@@ -866,7 +868,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ? "serve"
       : route?.kind === "upstream" && route.models !== undefined
         ? "models_list"
-        : side
+        : side || fileUpload
           ? "side"
           : plainCall
             ? "plain"
@@ -2770,7 +2772,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
 
   // Retain only the two client flags for a diagnostic after the response ends.
-  const observeShape = up.status >= 200 && up.status < 300 && !plainCall;
+  const observeShape = up.status >= 200 && up.status < 300 && !plainCall && !fileUpload;
   const requestFlags = observeShape
     ? outgoingUsage?.flags ?? streamUsage(body.kind === "buffered" ? body.bytes : undefined).flags
     : undefined;
@@ -2867,7 +2869,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {
     req.signal.removeEventListener("abort", onAbort);
-    const counts = plainCall ? undefined : tap.result();
+    const counts = plainCall || fileUpload ? undefined : tap.result();
     // An error inside a 200 answer: the status line said success, the body said otherwise. It is logged and counted, and
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
     // A Gemini line carries no upstream message: Google's message can name the member's project.
@@ -2881,8 +2883,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // Observation must never affect the response.
       }
     }
-    // A Code Assist call that runs no model writes a row with the status only: no token counts, no tool metadata.
-    const tapStatus = plainCall ? undefined : tap.status();
+    // Code Assist probes and file uploads do not report token usage.
+    const tapStatus = plainCall || fileUpload ? undefined : tap.status();
     if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody && (tapStatus === "none" || tapStatus === "unparseable")) {
       rawShapeTap?.status();
       tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
