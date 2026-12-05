@@ -53,7 +53,7 @@ const INFERENCE: Case[] = [
   { provider: "claude", style: "anthropic", method: "POST", path: "/v1/messages", headers: { "x-claude-code-session-id": FIXED }, body: { model: "m-synthetic", max_tokens: 1 }, answer: MSG },
 ];
 
-async function send(c: Case, kinds: string[] = []): Promise<{ rows: UsageRow[]; logs: Array<Record<string, unknown>>; status: number }> {
+async function send(c: Case, kinds: string[] = [], extra: Partial<GatewayDeps> = {}): Promise<{ rows: UsageRow[]; logs: Array<Record<string, unknown>>; status: number }> {
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const t = generateToken();
@@ -79,6 +79,7 @@ async function send(c: Case, kinds: string[] = []): Promise<{ rows: UsageRow[]; 
       }
     },
     sleep: async () => {},
+    ...extra,
   } as unknown as GatewayDeps;
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${c.path}`, {
     method: c.method,
@@ -112,6 +113,39 @@ describe("meta requests are not agent sessions", () => {
       expect(kinds).toHaveLength(0);
     });
   }
+  test("an unknown POST path stays inference, an unknown GET is meta", async () => {
+    const post = await send({ provider: "claude", style: "anthropic", method: "POST", path: "/v1/unknown-thing", headers: { "x-claude-code-session-id": FIXED }, body: { x: 1 }, answer: "{}" });
+    expect(post.rows).toHaveLength(1);
+    expect(post.logs.find((l) => l.event === "request")).toMatchObject({ kind: "inference" });
+    for (const [provider, style, path] of [["claude", "anthropic", "/v1/messages/batches"], ["codex", "openai", "/backend-api/codex/unknown"], ["opencode", "openai", "/v1/unknown"], ["grok", "openai", "/v1/unknown"]] as const) {
+      const got = await send({ provider, style, method: "GET", path, headers: { "x-session-id": FIXED }, answer: "{}" });
+      expect(got.rows).toHaveLength(0);
+      expect(got.logs.find((l) => l.event === "request")).toMatchObject({ kind: "meta" });
+    }
+  });
+
+  test("count_tokens (Anthropic and Gemini) is meta: no row, no affinity lookup or record", async () => {
+    const calls: string[] = [];
+    const affinity = { enabled: () => true, lookup: async () => (calls.push("lookup"), undefined), reread: async () => (calls.push("reread"), undefined), record: () => (calls.push("record"), true) };
+    const kinds: string[] = [];
+    const anth = await send({ provider: "claude", style: "anthropic", method: "POST", path: "/v1/messages/count_tokens", headers: { "x-claude-code-session-id": FIXED }, body: { model: "m-synthetic", messages: [] }, answer: '{"input_tokens":5}' }, kinds, { affinity: affinity as unknown as GatewayDeps["affinity"] });
+    expect(anth.rows).toHaveLength(0);
+    expect(anth.logs.find((l) => l.event === "request")).toMatchObject({ kind: "meta" });
+    const gem = await send({ provider: "gemini", style: "gemini", method: "POST", path: "/v1internal:countTokens", headers: {}, body: { project: "SYNTHETIC_FIXTURE-project-x", request: { contents: [], sessionId: FIXED }, model: "models/m-synthetic" }, answer: '{"totalTokens":5}' }, kinds, { affinity: affinity as unknown as GatewayDeps["affinity"] });
+    expect(gem.rows).toHaveLength(0);
+    expect(gem.logs.find((l) => l.event === "request")).toMatchObject({ kind: "meta" });
+    expect(kinds).toHaveLength(2);
+    expect(calls).toEqual([]);
+  });
+
+  test("a meta call that the provider billed in tokens keeps its ledger row, with no session key", async () => {
+    const got = await send({ provider: "grok", style: "openai", method: "POST", path: "/xai/v1/tokenize-text", headers: { "x-grok-conv-id": FIXED }, body: { text: "x" }, answer: '{"usage":{"prompt_tokens":4,"completion_tokens":1}}' });
+    expect(got.rows).toHaveLength(1);
+    expect(got.rows[0]).toMatchObject({ inputTokens: 4, outputTokens: 1, routeKind: "side" });
+    expect(got.rows[0]!.sessionKey).toBeUndefined();
+    expect(got.logs.find((l) => l.event === "request")).toMatchObject({ kind: "meta" });
+  });
+
   test("legacy meta rows with a session key never show in the session view", async () => {
     const store = new MemoryGatewayStore();
     const base = { app: "t3-x", provider: "opencode", identity: "alice", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false, sessionKey: FIXED } as const;

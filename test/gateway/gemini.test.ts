@@ -704,8 +704,8 @@ describe("gateway: Gemini pass-through", () => {
       expect(res.headers.get("x-ais-gateway-error")).toBe("no_project");
     }
     expect(r.calls).toHaveLength(0);
-    // The one method that runs no model is meta and writes no ledger row; the others do.
-    expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502]]);
+    // countTokens and loadCodeAssist are meta and write no ledger row; generateContent does.
+    expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502]]);
   });
 
   test("a body that cannot take the member's project safely is refused before any call: 502 unsupported_request_body, and the upstream hears nothing", async () => {

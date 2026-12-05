@@ -840,7 +840,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           ? "model"
           : "side";
   // Only a route that is not a list, probe, account or served call is an agent turn (an unknown POST path is treated as one: it may be a model call).
-  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || /\/count_tokens\/?$/.test(rest);
+  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || /\/count_tokens\/?$/.test(rest) || codeAssist?.method === "countTokens" || req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD";
+  // Unknown POST paths stay inference (they may be model calls). An unknown GET or HEAD, a count call and a probe are meta.
   if (!metaCall && routeKind === "side") routeKind = "model";
   otelRouteKind = route?.kind === "account"
     ? "account"
@@ -1639,7 +1640,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const affinity = deps.affinity;
   // Only an id known to name one conversation counts: a header id, or a body id other than `prompt_cache_key`. A `prompt_cache_key` is
   // client-chosen and can be shared by every conversation of one user or project, so only Codex (whose key is the conversation id) may use it.
-  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && !sessionKeyIsQuoted && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
+  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && !metaCall && !sessionKeyIsQuoted && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
   let pinned: string | undefined;
   let affinityFailedOpen = false;
   if (affinity && affinitySession !== undefined) {

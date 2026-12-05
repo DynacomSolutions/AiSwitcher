@@ -138,7 +138,8 @@ session, and it can hold a user name or id, which the console shows as it is.
   provider and account). `0` when `error` is set. Only model-route requests count: account calls,
   model lists and dashboard probes are tagged as non-model routes (`route_kind`) and never make an agent,
   while model-route refusals with no model name still count. Legacy rows without `route_kind` fall back
-  to the model/token rule.
+  to the model/token rule. Since 5 Dec 2026 meta calls (model lists, usage and limit reads, token reads, `count_tokens`,
+  unknown GET paths) write no ledger rows at all, so request counts on `/usage/models` drop (old meta rows age out).
 - `gateway.groups`: one entry per gateway app and provider: `app`, `provider`,
   `sessions`, `noSessionId` (how many of the sessions have no session id), `identities` (the account that served the latest request of each session,
   with the sessions it serves now, most first) and `lastSeen`. The sessions of all
