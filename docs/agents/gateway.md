@@ -599,8 +599,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   folder `opencode.json` stays; a file that is not a JSON object fails that instance only and is left unchanged. The audit
   (`FILE_SPECS["opencode-subq"]`, `subqReasons`) checks the `subq` provider of that file and requires `source: "local"`, `commandPath`,
   `commandArgs: ["acp"]`, and no `agentId`.
-- **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
-  `/systemone`) as `openai-chat`. For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
+- **Usage.** The gateway reads Responses usage counters on `/responses` and `/systemone`. It uses Chat Completions counters on `/chat/completions`.
+  For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
   Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
   `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
   Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
