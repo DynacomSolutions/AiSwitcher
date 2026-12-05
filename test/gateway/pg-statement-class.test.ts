@@ -29,6 +29,13 @@ describe("classifyStatement", () => {
     expect(classifyStatement("INSERT INTO t (a) VALUES ($1) ON CONFLICT (id) DO UPDATE SET a = excluded.a")).toBe("other");
   });
 
+  test("SET LOCAL and SET TRANSACTION accept runs of whitespace", () => {
+    expect(classifyStatement("SET  LOCAL statement_timeout = 5000")).toBe("other");
+    expect(classifyStatement("SET\t\nTRANSACTION ISOLATION LEVEL SERIALIZABLE")).toBe("other");
+    expect(classifyStatement("SET /* note */ LOCAL lock_timeout = '1s'")).toBe("other");
+    expect(classifyStatement("SET  SESSION statement_timeout = 5000")).toBe("set");
+  });
+
   test("temp tables are session-only", () => {
     for (const q of ["CREATE TEMP TABLE t (a int)", "create temporary table t as select 1", "CREATE GLOBAL TEMPORARY TABLE t (a int)", "SELECT 1 INTO TEMP t"]) expect(classifyStatement(q)).toBe("temp_table");
     expect(classifyStatement("CREATE TABLE IF NOT EXISTS t (a int)")).toBe("other");
@@ -63,6 +70,17 @@ describe("classifyStatement", () => {
   test("set_config with a parameter or a false flag is session-only; only a literal true is transaction-local", () => {
     for (const q of ["SELECT set_config('x', $1, $2)", "SELECT set_config($1, $2, $3)", "SELECT set_config('x', '1', false)", "SELECT set_config('x', '1', 'f')", "SELECT set_config('x', $1, false)"]) expect(classifyStatement(q)).toBe("set");
     for (const q of ["SELECT set_config('x', $1, true)", "SELECT set_config('x', '1', TRUE)", "SELECT set_config('x', $1, 'on')", "SELECT set_config('x', $1, 't')"]) expect(classifyStatement(q)).toBe("other");
+  });
+
+  test("set_config calls in statements, views and function bodies retain their class", () => {
+    expect(classifyStatement(`SELECT pg_catalog."set_config"('x', '1', false)`)).toBe("set");
+    expect(classifyStatement("CREATE VIEW v AS SELECT set_config('x', '1', false) AS value")).toBe("set");
+    expect(classifyStatement("CREATE FUNCTION f() RETURNS text LANGUAGE sql RETURN set_config('x', '1', false)")).toBe("set");
+    expect(classifyStatement("CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT set_config('x', '1', false) $$")).toBe("set");
+    expect(classifyStatement("CREATE FUNCTION f() RETURNS text AS 'SELECT set_config(''x'', ''1'', true)' LANGUAGE sql")).toBe("other");
+    expect(classifyStatement("SELECT set_config('x', concat(')', ';'), false), set_config('y', '1', true)")).toBe("set");
+    expect(classifyStatement("SELECT set_config('x', concat(')', ';'), true)")).toBe("other");
+    expect(classifyStatement("SELECT 'set_config(''x'', ''1'', false)', $$set_config('x', '1', false)$$")).toBe("other");
   });
 
   test("a table that is called temp is not a temp table, a real SELECT INTO TEMP still is", () => {

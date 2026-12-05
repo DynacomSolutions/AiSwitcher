@@ -86,6 +86,97 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
     }
   });
 
+  test.each([
+    ["empty usage", {}, ["$.usage:object"]],
+    ["unrecognised counters", { total_tokens: 42 }, ["$.usage.total_tokens:number"]],
+    ["non-numeric counters", { input_tokens: "sk-SYNTHETIC_FIXTURE-private-counter" }, ["$.usage.input_tokens:string"]],
+  ] as const)("Kimi Anthropic JSON with %s reports no usage", async (_label, usage, paths) => {
+    const { log, taps } = await run("kimi", "anthropic", "/v1/messages", JSON.stringify({ usage }), "application/json");
+    expect(log).toMatchObject({ tap: "none", responseShape: { format: "json", paths: expect.arrayContaining([...paths]) } });
+    expect(JSON.stringify(log)).not.toContain("SYNTHETIC_FIXTURE");
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "none", format: "json" }]);
+  });
+
+  test("a recognised zero reports ok and logs the usage shape", async () => {
+    const usage = { cache_read_input_tokens: 0, total_tokens: 42 };
+    const reply = { usage, content: "sk-SYNTHETIC_FIXTURE-private-reply" };
+    for (const [body, contentType, format] of [
+      [JSON.stringify(reply), "application/json", "json"],
+      [sse({ type: "message_delta", ...reply }, { type: "message_stop" }), "text/event-stream", "sse"],
+    ] as const) {
+      const { rows, log, taps } = await run("kimi", "anthropic", "/v1/messages", body, contentType);
+      expect(rows[0]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
+      expect(log).toMatchObject({ tap: "ok", responseShape: { format, paths: expect.arrayContaining(["$.usage.cache_read_input_tokens:number", "$.usage.total_tokens:number"]) } });
+      expect(JSON.stringify(log)).not.toContain("SYNTHETIC_FIXTURE");
+      expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
+    }
+  });
+
+  test("a cache-only hit reports ok without a zero-usage diagnostic", async () => {
+    const answer = sse({ type: "message_start", message: { usage: { cache_read_input_tokens: 12 } } }, { type: "message_delta", usage: {} });
+    const { rows, log, taps } = await run("kimi", "anthropic", "/v1/messages", answer, "text/event-stream");
+    expect(rows[0]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 12, cacheWriteTokens: 0 });
+    expect(log).toMatchObject({ tap: "ok" });
+    expect(log).not.toHaveProperty("responseShape");
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
+  });
+
+  test("zero-usage diagnostics repeat only after the window for each app and provider", async () => {
+    let now = NOW.getTime();
+    const store = new MemoryGatewayStore();
+    const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+    const logs: Array<Record<string, unknown>> = [];
+    const taps: string[] = [];
+    const gateway = createGatewayApp({
+      store,
+      ledger,
+      creds: {
+        get: async () => ({ identity: "alice", accessToken: "SYNTHETIC_FIXTURE-tap-key" }),
+        refreshAfter401: async () => { throw new Error("unexpected credential refresh"); },
+      },
+      usageFor: async () => undefined,
+      poolMembers: async () => ["alice"],
+      fetch: (async () => Response.json({ usage: { input_tokens: 0, output_tokens: 0 } })) as unknown as typeof fetch,
+      now: () => new Date(now),
+      metrics: { ...noopMetrics, usageTap: (result) => void taps.push(result.result) },
+      log: (line) => logs.push(JSON.parse(line)),
+    });
+    const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "ns", provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "alice" }, state: "active", createdAt: NOW.toISOString() };
+    const addApp = async (name: string) => {
+      await store.putApp({ ...app, name });
+      const token = generateToken();
+      await store.addToken({ app: name, prefix: token.prefix, hash: token.hash, createdAt: NOW.toISOString() });
+      return async () => {
+        const res = await gateway.request(`http://gw.test/${name}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" }, body: "{}" });
+        expect(res.status).toBe(200);
+        await res.arrayBuffer();
+      };
+    };
+    const first = await addApp(app.name);
+    const second = await addApp("other-app");
+    const diagnostics = () => logs.filter((line) => line.event === "request" && line.responseShape).map((line) => [line.app, line.provider]);
+    try {
+      for (let i = 0; i < 12; i++) await first();
+      expect(diagnostics()).toEqual([[app.name, "kimi"]]);
+      await second();
+      await store.putApp({ ...app, provider: "zai" });
+      await first();
+      const firstWindow = [[app.name, "kimi"], ["other-app", "kimi"], [app.name, "zai"]];
+      expect(diagnostics()).toEqual(firstWindow);
+      await store.putApp(app);
+      now += 10 * 60_000 - 1;
+      await first();
+      expect(diagnostics()).toEqual(firstWindow);
+      now += 1;
+      await first();
+      expect(diagnostics()).toEqual([...firstWindow, [app.name, "kimi"]]);
+      expect(taps).toEqual(Array(16).fill("ok"));
+      expect(logs.filter((line) => line.event === "request")).toHaveLength(16);
+    } finally {
+      await ledger.close();
+    }
+  });
+
   test("an answer without usage is counted as none, never silent", async () => {
     const secret = "sk-SYNTHETIC_FIXTURE-private-content";
     const answer = `event: response.created\ndata: {"response":{"id":"${secret}"}}\n\nevent: ${secret}\ndata: {"choices":[{"delta":{"content":"${secret}"},"index":1}]}\n\ndata: [DONE]\n\n`;

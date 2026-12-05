@@ -3,7 +3,7 @@ import type { SQL } from "bun";
 import { DatabaseMetrics } from "../../src/gateway/pg-db-metrics.ts";
 import { pgPoolOptions, sessionPgPoolMax } from "../../src/gateway/pg-pool.ts";
 import { createNotifyHeartbeat } from "../../src/gateway/pg-heartbeat.ts";
-import { applicationName, closeDbRoutes, dbFeaturesFromEnv, getGatewayDbRoutes, openDbRoutes, preparedStatementsFromEnv, releaseGatewayDbRoutes, routePoolOptions, sessionUrlFromEnv, workloadFromEnv, type PgOptions } from "../../src/gateway/pg-routes.ts";
+import { applicationName, closeDbRoutes, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, getGatewayDbRoutes, openDbRoutes, preparedStatementsFromEnv, releaseGatewayDbRoutes, routePoolOptions, sessionUrlFromEnv, workloadFromEnv, type PgOptions } from "../../src/gateway/pg-routes.ts";
 
 /** A fake `new SQL`: it records the URL and options, and counts closes. */
 function opener() {
@@ -19,6 +19,27 @@ function opener() {
 }
 
 describe("route settings from the environment", () => {
+  test("the entry points pass the session routes and workload names to their consumers", async () => {
+    expect(GATEWAY_SESSION_URL_ENV).toBe("AIS_GATEWAY_SESSION_DATABASE_URL");
+    const [dispatch, gateway, shipper, consoleRoutes] = await Promise.all([
+      "src/cli/gateway/dispatch.ts",
+      "src/gateway/serve.ts",
+      "src/cli/gateway/transcript-ship.ts",
+      "src/server/transcripts/routes.ts",
+    ].map((path) => Bun.file(new URL(`../../${path}`, import.meta.url)).text()));
+    expect(dispatch).toContain("sessionUrlFromEnv(process.env, GATEWAY_SESSION_URL_ENV)");
+    expect(dispatch).toContain("...(sessionDatabaseUrl ? { sessionDatabaseUrl } : {})");
+    expect(gateway).toContain('const dbWorkload = workloadFromEnv(process.env, "gateway-node")');
+    expect(gateway).toContain("getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload })");
+    expect(gateway).toMatch(/getGatewayListener\(dbRoutes\.sessionUrl,\s*\{\s*workload: dbWorkload/);
+    expect(gateway).toMatch(/new PgLeader\(dbRoutes\.sessionUrl,[^\n]*workload: dbWorkload/);
+    expect(gateway).toMatch(/new PgRefreshBackend\(dbRoutes\.sessionUrl,\s*undefined,\s*dbRoutes\.session,[^\n]*holders: sessionPgPoolMax\(process\.env\)/);
+    expect(shipper).toContain('sessionUrl: cfg.sessionDatabaseUrl, workload: workloadFromEnv(process.env, "transcript-ship")');
+    expect(shipper).toContain("getGatewayDbRoutes(dbRoute).tx");
+    expect(consoleRoutes).toContain('const workload = workloadFromEnv(env, "console")');
+    expect(consoleRoutes).toContain('applicationName(workload, "tx")');
+  });
+
   test("the session URL is read from its own variable and a blank value counts as unset", () => {
     expect(sessionUrlFromEnv({ A: " postgres://x/y " }, "A")).toBe("postgres://x/y");
     expect(sessionUrlFromEnv({ A: "  " }, "A")).toBeUndefined();

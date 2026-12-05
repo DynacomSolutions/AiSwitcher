@@ -15,7 +15,7 @@ export interface ObjectStoreConfig {
 export const DEFAULT_TRANSCRIPT_BUCKET = "ais-agent-transcripts";
 
 export interface ShipperConfig {
-  /** Read-only mount of the agent identity folders. */
+  /** Read-only mount of the agent identity folders, set only by AIS_TRANSCRIPT_ROOT. */
   root: string;
   /** Name of this node. Labels the index rows and the metrics. */
   node: string;

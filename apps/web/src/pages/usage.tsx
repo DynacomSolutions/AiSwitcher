@@ -1,5 +1,5 @@
 import type * as React from "react";
-import { useMemo } from "react";
+import { Component, useMemo } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 import { TimeSeriesChart, ChartSkeleton, CHART_HEIGHT } from "@/components/charts/TimeSeriesChart";
@@ -62,9 +62,28 @@ const MODEL_SKELETON_ROWS = 6;
 
 function spanText(result: UsageResult): string {
   if (!result.dateSpan) return "-";
-  const first = formatDateMs(result.dateSpan.firstMs);
-  const last = formatDateMs(result.dateSpan.lastMs);
+  const { firstMs, lastMs } = result.dateSpan;
+  const first = formatDateMs(firstMs || undefined, "Unavailable");
+  const last = formatDateMs(lastMs || undefined, "Unavailable");
   return first === last ? first : `${first} to ${last}`;
+}
+
+class UsageTabBoundary extends Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error("Usage tab failed to render", error, info.componentStack);
+  }
+
+  render() {
+    return this.state.failed
+      ? <ErrorBanner message="This Usage tab could not be displayed. Select another tab or reload the page." />
+      : this.props.children;
+  }
 }
 
 /** Upper bound for an in-cell error reason: a chatty Cost Explorer failure
@@ -582,64 +601,66 @@ export function UsagePage() {
         </p>
       ) : null}
 
-      {active === "overview" ? (
-        <>
-          <QueryBoundary query={series} skeleton={<SummarySkeleton />} errorLabel="Usage data could not be loaded.">
-            {() => (view ? <SummaryCards view={view} period={period} /> : <SummarySkeleton />)}
-          </QueryBoundary>
-          <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
-            {view ? noteText(view, errorCount) : ""}
-          </p>
-          <ChartCard
-            view={view}
-            failed={series.isError && !series.data}
-            metric={state.metric}
-            granularity={state.g}
-            range={state.from && state.to ? { from: state.from, to: state.to } : null}
-            onMetric={(metric) => update({ metric })}
-            onGranularity={(g) => change({ g })}
-            onRange={onRange}
-          />
-        </>
-      ) : null}
+      <UsageTabBoundary key={active}>
+        {active === "overview" ? (
+          <>
+            <QueryBoundary query={series} skeleton={<SummarySkeleton />} errorLabel="Usage data could not be loaded.">
+              {() => (view ? <SummaryCards view={view} period={period} /> : <SummarySkeleton />)}
+            </QueryBoundary>
+            <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
+              {view ? noteText(view, errorCount) : ""}
+            </p>
+            <ChartCard
+              view={view}
+              failed={series.isError && !series.data}
+              metric={state.metric}
+              granularity={state.g}
+              range={state.from && state.to ? { from: state.from, to: state.to } : null}
+              onMetric={(metric) => update({ metric })}
+              onGranularity={(g) => change({ g })}
+              onRange={onRange}
+            />
+          </>
+        ) : null}
 
-      {active === "models" ? <ModelsTab view={view} failed={series.isError && !series.data} /> : null}
+        {active === "models" ? <ModelsTab view={view} failed={series.isError && !series.data} /> : null}
 
-      {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} range={range} /> : null}
+        {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} range={range} /> : null}
 
-      {active === "projects" || active === "repos" || active === "orgs" ? (
-        <>
-          {scope.widened ? (
-            <p className="text-meta text-muted-foreground">This tab follows one provider and one identity. With several selected it shows all of them.</p>
-          ) : null}
-          <UsageProjects
-            grouping={active === "projects" ? "project" : active === "repos" ? "repo" : "org"}
-            period={period}
-            range={range}
-            provider={scope.provider}
-            identity={scope.identity}
-            usageTotals={view?.totals}
-            usageSettled={view !== undefined || series.isError}
-            after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
-          />
-        </>
-      ) : null}
+        {active === "projects" || active === "repos" || active === "orgs" ? (
+          <>
+            {scope.widened ? (
+              <p className="text-meta text-muted-foreground">This tab follows one provider and one identity. With several selected it shows all of them.</p>
+            ) : null}
+            <UsageProjects
+              grouping={active === "projects" ? "project" : active === "repos" ? "repo" : "org"}
+              period={period}
+              range={range}
+              provider={scope.provider}
+              identity={scope.identity}
+              usageTotals={view?.totals}
+              usageSettled={view !== undefined || series.isError}
+              after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
+            />
+          </>
+        ) : null}
 
-      {active === "gateway" ? (
-        gateway.data?.configured ? (
-          <GatewayAppsCard data={gateway.data} days={7} />
-        ) : gateway.data?.configured === false ? (
-          <EmptyState title="Gateway not configured" description="This console has no gateway admin access, so per-app usage is not available." />
-        ) : gateway.isError ? (
-          <ErrorBanner message={`Gateway usage could not be loaded: ${gateway.error.message}`} />
-        ) : (
-          <Skeleton className="h-64 w-full rounded-xl" />
-        )
-      ) : null}
+        {active === "gateway" ? (
+          gateway.data?.configured ? (
+            <GatewayAppsCard data={gateway.data} days={7} />
+          ) : gateway.data?.configured === false ? (
+            <EmptyState title="Gateway not configured" description="This console has no gateway admin access, so per-app usage is not available." />
+          ) : gateway.isError ? (
+            <ErrorBanner message={`Gateway usage could not be loaded: ${gateway.error.message}`} />
+          ) : (
+            <Skeleton className="h-64 w-full rounded-xl" />
+          )
+        ) : null}
 
-      {/* Last on the page: the usage answer is the slowest, and its box wraps to a height nobody knows before it arrives.
-          Above the tabs it pushed the tab row down by its own height when it came in. */}
-      {active === "projects" || active === "repos" || active === "orgs" ? null : <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
+        {/* Last on the page: the usage answer is the slowest, and its box wraps to a height nobody knows before it arrives.
+            Above the tabs it pushed the tab row down by its own height when it came in. */}
+        {active === "projects" || active === "repos" || active === "orgs" ? null : <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
+      </UsageTabBoundary>
     </div>
   );
 }

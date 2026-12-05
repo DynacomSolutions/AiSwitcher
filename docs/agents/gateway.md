@@ -511,8 +511,8 @@ back; meeting it is the app's job.
     row (`gateway_usage`), a runaway observation and a Console session count.
   - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
     served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
-    list, search and speech side calls, `count_tokens` and Gemini `countTokens` (Code Assist and public form), Code Assist probes
-    without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), every unknown GET or HEAD path, and refused paths.
+    list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form),
+    Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
     An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record). Meta requests create no session and no ledger row, even when the client sends a FIXED session header on every call
     (the T3 OpenCode home sets `x-opencode-session: <app name>`). The `instance-token` route is an admin route: it never reaches `record()`.
   - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
@@ -599,8 +599,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   folder `opencode.json` stays; a file that is not a JSON object fails that instance only and is left unchanged. The audit
   (`FILE_SPECS["opencode-subq"]`, `subqReasons`) checks the `subq` provider of that file and requires `source: "local"`, `commandPath`,
   `commandArgs: ["acp"]`, and no `agentId`.
-- **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
-  `/systemone`) as `openai-chat`. For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
+- **Usage.** The gateway reads Responses usage counters on `/responses` and `/systemone`. It uses Chat Completions counters on `/chat/completions`.
+  For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
   Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
   `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
   Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
@@ -1954,12 +1954,17 @@ can read it):
   `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
   `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
   `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
-- For a 2xx response with `tap=none` or `tap=unparseable`, the request log includes the HTTP method and path, with free path segments masked.
+- The request log includes the HTTP method and masked path for 2xx tap misses.
+  For all usage styles, if `tap=ok` and every inference counter is zero, the log includes the same diagnostic.
+  Each replica includes the zero-counter diagnostic at most once per app and provider every 10 minutes.
+  A full map skips new pairs until a window expires. Each request still has a log entry and a tap result.
+  An Anthropic usage object needs a recognised numeric counter for `tap=ok`. A counter of zero meets this condition.
   It includes the client's `stream` flag, `includeUsageSet` and the upstream media type. Null flags mean the gateway could not read them.
   `responseShape` holds up to 1 KiB of sorted JSON key paths and types to depth four.
-  For SSE, it covers the last data frame before `[DONE]` and keeps up to 16 event names in order from the start and end.
+  For SSE, it covers the last data frame before `[DONE]`. For Anthropic, it prefers the last frame with fields in `usage`.
+  It keeps up to 16 event names in order from the start and end.
   Unknown keys and event names use placeholders. The diagnostic excludes the query, media-type parameters and JSON values.
-  The metric's `format` label is `json`, `sse` or `other` for these diagnostics and `-` for other results.
+  The metric's `format` label is `json`, `sse` or `other` for tap misses. It stays `-` for `tap=ok`, including zero counters.
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.
 - The usage table becomes a TimescaleDB hypertable only on the first migration.
@@ -2194,12 +2199,12 @@ holder count is the pool size minus two free connections, as before.) Per replic
 
 | Connection | Count | Route |
 | --- | --- | --- |
-| Transaction pool (`AIS_GATEWAY_PG_POOL_MAX`) | up to 6 | transaction |
-| Session pool (`AIS_GATEWAY_SESSION_PG_POOL_MAX`) | up to 2 | session |
+| Transaction pool (`AIS_GATEWAY_PG_POOL_MAX`) | 6 by default | transaction |
+| Session pool (`AIS_GATEWAY_SESSION_PG_POOL_MAX`) | 2 by default | session |
 | LISTEN connection | 1 | session |
 | Leader connection | 1 (only with the credential store) | session |
 
-That is up to 10 client connections per replica, of which 4 are session connections. For a fleet of 6 replicas: up to 60
+With the default limits, that is up to 10 client connections per replica, of which 4 are session connections. For 6 replicas: up to 60
 client connections, of which 24 are session connections. Check both limits before the canary: the pooler `max_client_conn`
 must hold the 60 client connections, and Postgres `max_connections` must hold the server connections the session route takes
 (24 pinned ones, plus the transaction pooler's own `default_pool_size`). Pools open connections only on use, so idle
@@ -2248,7 +2253,7 @@ edit. The gateway and the shipper expose them on `/metrics`.
 | `ais_database_leader{workload,role}` | gauge | 1 when this replica holds the leader role (`role="gateway"`). |
 | `ais_database_notify_age_seconds{workload}` | gauge | Seconds since this process last received any NOTIFY. A synthetic NOTIFY every 5 s (`pg-heartbeat.ts`, channel `ais_db_heartbeat`) keeps it under about 6 s on a healthy listener. Alert when it grows. |
 | `ais_database_refresh_lock_busy_total{workload}` | counter | Refresh lock attempts that found the lock held (once per attempt, however long it polls). |
-| `ais_database_operation_seconds_bucket{workload,route,le}` (with `_sum`, `_count`) | histogram | Seconds one statement took, per route. |
+| `ais_database_operation_seconds_bucket{workload,route,le}`, `ais_database_operation_seconds_sum{workload,route}`, `ais_database_operation_seconds_count{workload,route}` | histogram | Seconds one statement took, per route. |
 | `ais_database_statements_total{workload,route,class}` | counter | Statements by route and class. |
 | `ais_database_session_statement_on_tx_total{workload,class}` | counter | Session-only statements seen on the transaction route. The goal is that it stays at zero. |
 
@@ -2278,8 +2283,9 @@ CLIProxyAPI's refresh journal):
   session-level advisory lock on a reserved connection
   (`src/gateway/pg-refresh-backend.ts`). A holder that dies loses its session,
   so the database frees the lock. The journal queries run on that same
-  connection, and at most 8 locks are held at once (pool of 10), so the pool
-  cannot deadlock. Every backend call is bounded to about 5 s
+  connection. With a split, the session pool allows two concurrent holders by default.
+  With one pool, two connections stay free for ordinary queries, so the default pool of six allows four holders.
+  Every backend call is bounded to about 5 s
   (a client timeout, plus a best-effort `SET statement_timeout` on the reserved connection; never a startup parameter, which a connection pooler rejects).
 - Adopt first: the latest stored grant is re-read under the lock. A newer
   refresh token or expiry (or an access token that no longer matches the one
@@ -2954,6 +2960,26 @@ cannot run before the row filter and leak other rows.
 - Tests: `test/gateway/gemini-ledger-view.test.ts` (SQL text always; a database section runs when
   `AIS_GATEWAY_TEST_DATABASE_URL` is set).
 
+## Scoped count views (migration 0043)
+
+The cluster broker grants `SELECT` on two read-only views for its `db-read` scopes.
+Both views use `security_barrier = true`. The migration grants no privileges and creates no roles.
+
+- `ais_db_connections` reads `ais_gateway/public.pg_connection_counts_v` to count sessions in the current database.
+  Its columns are `application_name` (text), `state` (text), `details_visible` (boolean), and `connections` (bigint).
+  An empty application name shows as `(empty)`. PostgreSQL shows application names to all readers.
+  The querying role can see its own session state. The cluster controls `pg_read_all_stats` for other roles' session details.
+  If PostgreSQL hides the state and backend type, the view reports `(hidden)` with `details_visible = false`.
+  That group can include workers connected to the database because PostgreSQL hides their backend type too.
+  The view excludes query text, usernames, client addresses, process IDs, and wait events.
+- `ais_ledger_counts` reads `ais_gateway/public.gateway_usage_counts_v` for request, token, and estimated cost totals.
+  Its columns are `day_ict` (date), `provider`, `status`, `route_kind` (text), `zero_tokens`, `has_session` (boolean),
+  `requests`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` (bigint), and
+  `est_cost_usd` (double precision), in that order.
+  The first six columns define each group. The view uses Bangkok dates and includes the last 35 days.
+  A missing route kind stays NULL. A missing cost contributes zero.
+  The view excludes request IDs, session keys, identities, apps, projects, models, tool names, and request content.
+
 ## Runaway session alert (`src/gateway/runaway.ts`)
 
 Board row 23.408. The gateway flags one agent session that burns requests or tokens far above normal, or whose tool
@@ -3029,12 +3055,26 @@ cwd, project, model, times, message count, parent). It is off by default.
 
 ## Transcript archive (`src/gateway/transcripts/`, board row 23.451, release 2)
 
-Agent pods run on several nodes and write their transcripts under the host folder `.data/_host/identities` of their node. The
-console pod sees one node only. The transcript shipper moves every transcript to the HoardDB object store, and the console reads
-them back from there. It is a separate set of tables from the session store above (`ais_session_*`, age encrypted, shipped by
-`backup-client`): the archive tables are `ais_transcript_*` (migrations `0025_transcripts`, `0026_transcript_encryption`). Do not
-mix the two. Both encrypt parts with the same age handling (the `age-encryption` package, `src/gateway/transcripts/seal.ts` and
-`src/gateway/sessions/part-reader.ts`). Owner rule: transcripts and ledger live in HoardDB (Postgres for the index, the object store for the bytes), retention keeps all.
+Agent pods write transcripts under the identities root on their node. The transcript shipper copies each transcript to the HoardDB object store.
+The console reads the archive from the object store and the `ais_transcript_*` index tables (migrations `0025_transcripts`, `0026_transcript_encryption`).
+The session store uses `ais_session_*` tables. Both stores use age encryption for their parts. HoardDB keeps all transcript data and ledger rows.
+
+### Interim: identities root outside the shared tree (plan M)
+
+The cluster moves the node identities root outside the repositories tree. Each agent pod mounts only the subpaths for its own identity.
+Transcripts and hooks must also stay out of the shared `.data/_host/identities` tree.
+The node paths hold the interim copies. The target stores are the gateway database for gateway app tokens and Cloudwarden for `mcpOAuth`.
+
+Run `ais gateway identity-tree-check --root <path>` as root on the Linux node. The check is read-only and defaults to `AIS_TRANSCRIPT_ROOT` when `--root` is absent.
+Add `--json` for a JSON array with the same fields as the text output.
+
+- Claude `.credentials.json` classes are `gateway-entry`, `vendor-refresh`, `no-oauth` and `unknown-oauth` for other OAuth objects.
+- Codex `auth.json` classes are `placeholder` for the text `none` in `tokens.refresh_token`, `vendor-refresh` and `empty`.
+- `mcp-oauth-present` reports a top-level `mcpOAuth` key. `credential-variant` reports a backup or temporary file by name.
+- `unreadable` covers a login the check cannot classify. The check reads at most 1 MiB per file and skips symlink targets.
+- Symlinks have three classes: `tool-dir-symlink`, `identity-dir-symlink` and `credential-file-symlink`.
+- Exit `1` applies to all three symlink classes, `vendor-refresh`, `mcp-oauth-present`, `credential-variant`, `unreadable` and `unknown-oauth`.
+- The scan also fails if it cannot inspect the root or finds no real `claude` or `codex` directory. A clean scan exits `0`.
 
 ### The shipper (`ais gateway transcript-ship`)
 
@@ -3042,13 +3082,9 @@ Its own DaemonSet `ais-transcript-ship` in namespace `dev`, one pod per agent no
 Owner decision (3 Dec 2026): not a container in the gateway pod, because a second container that crashes or restarts makes the whole gateway pod
 NotReady (with or without a readiness probe) and can take a gateway out of service.
 
-**Where the shipper runs (checked 3 Dec 2026 on the live objects).** The agent pods (namespace `agents`, container `agent`) write their
-transcripts under the folder `.data/_host/identities/<tool>/<identity>` of the repositories root of THEIR node (a `hostPath` of that root,
-mounted by `subPath`, for example `claude/<identity>` and `claude/<identity>.projects/<project-key>`). The `gateway` container of the
-`ais-gateway-node` DaemonSet has an `emptyDir` and no host path, so it cannot see any transcript. So the shipper pod mounts the identities
-folder of its node read-only at `AIS_TRANSCRIPT_ROOT`. A shipper in the agent pods would not work: a pod ends with its run, and files that it
-wrote after the last pass would be lost. Without the shipper the archive stays empty (`/api/transcripts/status` shows `nodes: []`) and a
-cluster console has no sessions to show.
+The shipper DaemonSet mounts the node identities root read-only from a path outside the repositories tree. `AIS_TRANSCRIPT_ROOT` is the only setting for the mount location.
+The shipper classifies paths relative to that root, including `claude/<identity>` and sibling `claude/<identity>.projects` folders.
+Its separate pod can finish shipping transcripts after an agent pod exits.
 
 Shipper settings (set in `.cluster`, not here):
 
@@ -3119,7 +3155,7 @@ Shipper settings (set in `.cluster`, not here):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AIS_TRANSCRIPT_ROOT` | required | Read-only mount of the agent identity folders. `.cluster` mounts the host folder at `/agent-identities`. |
+| `AIS_TRANSCRIPT_ROOT` | required | Path to the read-only mount of the node identities root. |
 | `AIS_TRANSCRIPT_NODE` | required | Node name, from the downward API (`spec.nodeName`). Labels index rows and metrics. |
 | `AIS_TRANSCRIPT_STORE_URL` | required | S3 endpoint of the HoardDB object store (Bun `S3Client`, SigV4). Set by `.cluster`, never hard-coded. |
 | `AIS_TRANSCRIPT_BUCKET` | `ais-agent-transcripts` | Bucket. |
@@ -3273,5 +3309,8 @@ Check each point before the session URL is set on a replica:
 3. The leader and LISTEN connections must be exempt from `server_lifetime` and the idle timeouts of the pooler, or use a direct
    URL that has none. A reserved connection outlives the driver's `maxLifetime`, but a pooler timeout would still close it.
 4. The session URL is a direct or session-mode endpoint, never a transaction-mode one.
-5. The connection budget above fits `max_client_conn` and Postgres `max_connections` for all replicas.
-6. After the canary starts, `ais_database_session_statement_on_tx_total` has no series and `ais_database_notify_age_seconds` stays low.
+5. Check the connection budget against `max_client_conn` and Postgres `max_connections` for all replicas.
+   Use `AIS_GATEWAY_PG_POOL_MAX` (default 6) and `AIS_GATEWAY_SESSION_PG_POOL_MAX` (default 2).
+   Include one LISTEN connection and, if the credential store is enabled, one leader connection per gateway replica.
+6. After the canary starts, check that `ais_database_session_statement_on_tx_total{workload,class}` has no series.
+   Check that `ais_database_notify_age_seconds{workload}` stays below about 6 seconds for the gateway workload.

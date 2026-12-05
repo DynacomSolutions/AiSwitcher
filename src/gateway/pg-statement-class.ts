@@ -24,7 +24,7 @@ export const isSessionOnly = (c: StatementClass): boolean => SESSION_ONLY_CLASSE
 /**
  * One pass over the text that knows string literals, quoted names and dollar quotes. It returns two views:
  *  - `plain`: comments removed, literals kept (for the `set_config` check, which reads a literal `true`);
- *  - `blank`: comments removed and the inside of every literal emptied, so a verb or `--` inside a string cannot match or hide anything.
+ *  - `blank`: comments removed and quoted text masked at the same offsets as `plain`. Keep the exact quoted function name.
  * Standard conforming strings are assumed (no backslash escapes in `'...'`), which is the PostgreSQL default.
  */
 export function scanSql(text: string): { plain: string; blank: string } {
@@ -58,8 +58,9 @@ export function scanSql(text: string): { plain: string; blank: string } {
         } else j += 1;
       }
       const end = Math.min(j + 1, n);
-      plain += text.slice(i, end);
-      blank += c + c;
+      const quoted = text.slice(i, end);
+      plain += quoted;
+      blank += quoted === '"set_config"' ? quoted : c + " ".repeat(Math.max(0, quoted.length - 2)) + (quoted.length > 1 ? c : "");
       i = end;
     } else if (c === "$") {
       const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(i, i + 64));
@@ -67,7 +68,7 @@ export function scanSql(text: string): { plain: string; blank: string } {
         const close = text.indexOf(tag[0], i + tag[0].length);
         const end = close < 0 ? n : close + tag[0].length;
         plain += text.slice(i, end);
-        blank += "''";
+        blank += "'" + " ".repeat(end - i - 2) + "'";
         i = end;
       } else {
         plain += c;
@@ -85,10 +86,45 @@ export function scanSql(text: string): { plain: string; blank: string } {
 
 // Each verb pattern is anchored to the start of the text or to a `;` so a verb inside an identifier is not matched.
 const LISTEN = /(?:^|;)\s*(?:listen|unlisten)\b/i;
-const SET = /(?:^|;)\s*(?:set\s+(?!local\b|transaction\b)|set\s*$|reset\s+)/i;
-/** `set_config(name, value, is_local)`: session-wide unless the last argument is a literal true. A parameter or `false` counts as session. */
-const SET_CONFIG = /\bset_config\s*\(/i;
-const SET_CONFIG_LOCAL = /\bset_config\s*\([^;]*,\s*(?:true|'(?:t|true|on|yes|1)')\s*\)/i;
+const SET = /(?:^|;)\s*(?:set(?!\s+(?:local|transaction)\b)(?:\s|$)|reset\s+)/i;
+const SET_CONFIG_LOCAL = /^\s*(?:true|'(?:t|true|on|yes|1)')\s*$/i;
+const CREATE_FUNCTION = /^\s*create\s+(?:or\s+replace\s+)?function\b/i;
+
+/** Each call is session-wide unless its third argument is a literal true. */
+function hasSessionSetConfig(plain: string, blank: string): boolean {
+  for (const call of blank.matchAll(/(?<![\w$"\u0080-\uffff])(?:set_config|"set_config")\s*\(/gi)) {
+    // PostgreSQL folds unquoted names to lower case. The scanner kept only the exact quoted name.
+    let depth = 0;
+    let commas = 0;
+    let flag = 0;
+    for (let i = call.index + call[0].length; i < blank.length; i += 1) {
+      const c = blank[i];
+      if (c === "(" || c === "[") depth += 1;
+      else if (c === ")" && depth === 0) {
+        if (commas !== 2 || !SET_CONFIG_LOCAL.test(plain.slice(flag, i))) return true;
+        break;
+      } else if (c === ")" || c === "]") depth -= 1;
+      else if (c === "," && depth === 0) {
+        commas += 1;
+        flag = i + 1;
+      }
+    }
+  }
+  return false;
+}
+
+function hasSessionSetConfigInFunction(plain: string, blank: string): boolean {
+  if (!CREATE_FUNCTION.test(blank)) return false;
+  // SQL and PL/pgSQL functions can put their body in a string after AS.
+  const body = /\bas\s*('\s*')/id.exec(blank);
+  if (!body) return false;
+  const [start, end] = body.indices![1]!;
+  const quoted = plain.slice(start, end);
+  const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(quoted)?.[0];
+  const source = tag ? quoted.slice(tag.length, -tag.length) : quoted.slice(1, -1).replaceAll("''", "'");
+  const sql = scanSql(source);
+  return hasSessionSetConfig(sql.plain, sql.blank);
+}
 const TEMP_TABLE = /(?:^|;)\s*create\s+(?:global\s+|local\s+)?(?:temp|temporary)\b/i;
 /** `SELECT ... INTO TEMP[ORARY] [TABLE] name`. `INTO temp` followed by a clause word is a plain table that is called temp. */
 const SELECT_INTO_TEMP = /\bselect\b[^;]*?\binto\s+(?:(?:temp|temporary)\s+table\s+\S|(?:temp|temporary)\s+(?!(?:table|from|where|group|order|limit|union|intersect|except|having|window|offset|fetch|for|returning|as|values|select|default|overriding|with|on)\b)[a-z_"])/i;
@@ -99,7 +135,7 @@ const ADVISORY = /\bpg_(?:try_)?advisory_(?:lock|unlock)(?:_shared|_all)?\s*\(/i
 export function classifyStatement(text: string): StatementClass {
   const { plain, blank } = scanSql(text);
   if (LISTEN.test(blank)) return "listen";
-  if (SET.test(blank) || (SET_CONFIG.test(plain) && !SET_CONFIG_LOCAL.test(plain))) return "set";
+  if (SET.test(blank) || hasSessionSetConfig(plain, blank) || hasSessionSetConfigInFunction(plain, blank)) return "set";
   if (TEMP_TABLE.test(blank) || (!INSERT_OR_MERGE.test(blank) && SELECT_INTO_TEMP.test(blank))) return "temp_table";
   if (ADVISORY.test(blank)) return "advisory_lock";
   return "other";

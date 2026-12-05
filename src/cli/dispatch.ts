@@ -1,4 +1,4 @@
-import { boolFlag, parseArgs } from "./args.ts";
+import { boolFlag, foldValuedFlags, parseArgs } from "./args.ts";
 import { bold } from "./colors.ts";
 import { runDoctorCommand } from "./doctor/dispatch.ts";
 import { CliUsageError } from "./errors.ts";
@@ -45,14 +45,21 @@ export async function runCli(argv: string[]): Promise<void> {
   }
   const { positionals, flags } = parseArgs(argv);
   const [command, ...rest] = positionals;
+  const identityTreeCheck = command === "gateway" && rest[0] === "identity-tree-check";
 
   try {
     // `ais version`/`-v` wins; every other help form shares one text source.
-    const helpPath = command === "version" || command === "-v" ? undefined : helpRequest(argv);
+    const args = identityTreeCheck ? foldValuedFlags(argv, ["root"]) : argv;
+    const helpPath = command === "version" || command === "-v" ? undefined : helpRequest(args);
     if (helpPath) return void console.log(helpText(helpPath));
     // Raw host transport must not trigger home migration or launch background
     // sync before consuming its framed stdin/stdout protocol.
     if (command === "host") return await runHostCommand(rest, flags);
+    // The node audit must not migrate the caller's home before the scan.
+    if (identityTreeCheck) {
+      const { positionals, flags } = parseArgs(args);
+      return await runGatewayCommand(positionals.slice(1), flags);
+    }
 
     // Self-healing, idempotent, and must run before anything below reads a
     // path that now defaults under ~/.ais (sync config/cache, the managed

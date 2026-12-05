@@ -63,6 +63,31 @@ function cube(): UsageSeriesResponse {
   };
 }
 
+const BAD_SOURCE_DATES = [
+  ["missing", undefined], ["null", null], ["empty", ""], ["zero", 0],
+  ["malformed", "bad-date"], ["out-of-range", 1e20],
+] as const;
+let useBadSourceDates = false;
+let useThrowingSource = false;
+
+function usageWithBadSourceDates() {
+  const report = { entries: [], totalInput: 123, totalOutput: 10, totalCacheRead: 0, totalCacheWrite: 0, totalMessages: 3, totalCost: 1 };
+  return {
+    generatedAt: iso(0),
+    results: [
+      ...BAD_SOURCE_DATES.map(([name, date]) => ({
+        provider: "anthropic",
+        identity: identityDto(`synthetic-${name}`),
+        report,
+        dateSpan: { firstMs: date, lastMs: date },
+        dailyTotals: { [dayKey(0)]: [123, 10, 0, 0, 3, 1] },
+      })),
+      { provider: "anthropic", identity: identityDto("synthetic-pending"), pending: true },
+      { provider: "anthropic", identity: identityDto("synthetic-error"), error: "synthetic failure" },
+    ],
+  };
+}
+
 /** 21 sources, some with an error or still pending: the status box then wraps to two lines on a phone, as live. */
 function usageDoc(): UsageResponse {
   const results: UsageResult[] = IDENTITIES.map((id, i) => ({
@@ -139,7 +164,17 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 function body(path: string): unknown {
   switch (path) {
-    case "/api/usage": return usageDoc();
+    case "/api/usage": {
+      if (useBadSourceDates) return usageWithBadSourceDates();
+      const doc = usageDoc();
+      if (useThrowingSource) {
+        return {
+          ...doc,
+          results: [{ ...doc.results[0], extraCost: { label: { malformed: true }, active: false } }],
+        };
+      }
+      return doc;
+    }
     case "/api/usage/series": return cube();
     case "/api/usage/projects": return projectsDoc();
     case "/api/usage/breakdown/series": return breakdownDoc();
@@ -298,6 +333,64 @@ describe("Usage comparisons", () => {
     }
   }, 15_000);
 });
+
+test("a throwing Sources child shows the tab error banner and logs the exception", async () => {
+  const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const original = console.error;
+      console.error = (...args) => {
+        if (args[0] === "Usage tab failed to render") {
+          window.__usageError = { caught: args[1] instanceof Error, stack: args[2] };
+        }
+        original.apply(console, args);
+      };
+    })();`,
+  });
+  useThrowingSource = true;
+  try {
+    await page.send("Page.navigate", { url: `${base}/usage/sources` });
+    await waitFor("the Usage tab error banner", 5_000, () => page.eval<boolean>(
+      `document.querySelector("main")?.innerText.includes("This Usage tab could not be displayed.")`,
+    ));
+    const log = await waitFor("the Usage tab error log", 5_000, () =>
+      page.eval<{ caught: boolean; stack: string } | undefined>("window.__usageError"),
+    );
+    expect(log.caught).toBe(true);
+    expect(log.stack).toMatch(/\bat\s+\S/);
+  } finally {
+    useThrowingSource = false;
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  }
+}, 25_000);
+
+test("Sources retains rows with unavailable dates on direct load and tab navigation", async () => {
+  useBadSourceDates = true;
+  try {
+    await setViewport(1440, 900, false);
+    await page.send("Page.navigate", { url: `${base}/usage/sources?since=7` });
+    const checkRows = async () => {
+      const rows = await waitFor("source rows with invalid or absent spans", 5_000, async () => {
+        const cells = await page.eval<string[][]>(`[...document.querySelectorAll("main tbody tr")]
+          .slice(0, -1).map(row => [...row.cells].map(cell => cell.textContent.trim()))`);
+        return cells.length === BAD_SOURCE_DATES.length + 2 && cells;
+      });
+      expect(rows.map((cells) => cells.slice(1, 4))).toEqual([
+        ...BAD_SOURCE_DATES.map(([name]) => [`synthetic-${name}`, "Unavailable", "123"]),
+        ["synthetic-pending", "-", "-"],
+        ["synthetic-error", "-", "-"],
+      ]);
+    };
+
+    await checkRows();
+    await page.eval(`document.querySelector('main nav a[href^="/usage/models"]').click()`);
+    await waitFor("the Models tab", 5_000, () => page.eval<boolean>(`location.pathname === "/usage/models"`));
+    await page.eval(`document.querySelector('main nav a[href^="/usage/sources"]').click()`);
+    await checkRows();
+    await shot("sources-unavailable-dates.png");
+  } finally {
+    useBadSourceDates = false;
+  }
+}, 25_000);
 
 describe("Usage and Breakdown hold the title, the filter bar and the tab row while data arrives", () => {
   for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {

@@ -42,7 +42,7 @@ const UUID_TAIL = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 const stem = (name: string): string => (name.endsWith(".jsonl") ? name.slice(0, -".jsonl".length) : name);
 
-/** The transcript identity of a path under the root, or undefined when the file is not a transcript. */
+/** Classify a path relative to the supplied root. The root's location does not affect the result. */
 export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   const seg = relPath.split("/").filter((s) => s !== "");
   if (seg.length < 3 || seg.some((s) => s.startsWith("."))) return undefined;

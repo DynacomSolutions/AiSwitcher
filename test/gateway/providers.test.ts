@@ -102,11 +102,11 @@ describe("provider adapters", () => {
     expect(adapterFor("codex").usageStyle("openai")).toBe("openai-responses");
     expect(adapterFor("zai").usageStyle("anthropic")).toBe("anthropic");
     expect(adapterFor("zai").usageStyle("openai")).toBe("openai-chat");
-    // SubQ: a static key, no refresh; `/responses` answers in the Responses shape, every other path in the Chat Completions shape.
+    // SubQ uses a static key and reads Responses usage counters on `/responses` and `/systemone`.
     expect(adapterFor("subq").refreshable).toBe(false);
     expect(adapterFor("subq").usageStyle("openai", "/v1/responses")).toBe("openai-responses");
     expect(adapterFor("subq").usageStyle("openai", "/chat/completions")).toBe("openai-chat");
-    expect(adapterFor("subq").usageStyle("openai", "/systemone")).toBe("openai-chat");
+    expect(adapterFor("subq").usageStyle("openai", "/systemone")).toBe("openai-responses");
     expect(adapterFor("subq").usageStyle("openai")).toBe("openai-chat");
   });
 });

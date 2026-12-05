@@ -124,6 +124,19 @@ describe("subq through the gateway", () => {
     expect(seen.at(-1)!.headers.get("authorization")).toBe("Bearer SYNTHETIC_FIXTURE-subq-id1");
   });
 
+  test.each([false, true])("Snap decisions record Responses usage with stream=%s", async (stream) => {
+    const reply = { model: "subq-snap-1.2", usage: { input_tokens: 17, output_tokens: 8 } };
+    const payload = stream
+      ? `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: reply })}\n\n`
+      : JSON.stringify(reply);
+    answer = () => new Response(payload, { headers: { "content-type": stream ? "text/event-stream" : "application/json" } });
+    const res = await call("/sq/systemone", { method: "POST", body: JSON.stringify({ stream }), headers: { "content-type": "application/json" } });
+    expect(await res.text()).toBe(payload);
+    expect(requested[0]).toBe("https://api.subq.ai/v1/systemone");
+    await ledger.flush();
+    expect(store.written[0]).toMatchObject({ provider: "subq", model: "subq-snap-1.2", inputTokens: 17, outputTokens: 8, streamed: stream });
+  });
+
   test("a 401 from SubQ goes back to the client: a static key is never refreshed", async () => {
     answer = () => new Response(JSON.stringify({ error: { message: "invalid key" } }), { status: 401, headers: { "content-type": "application/json" } });
     const res = await call("/sq/chat/completions", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
