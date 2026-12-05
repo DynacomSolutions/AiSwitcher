@@ -42,6 +42,7 @@ import { S3PartSource, type PartSource } from "./sessions/part-reader.ts";
 import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState } from "./admin.ts";
 import { GeminiState } from "./gemini-state.ts";
 import { hoardKvFromEnv, type HoardKvClient } from "./kv-cache.ts";
+import { affinityConfigFromEnv, PoolAffinity } from "./affinity.ts";
 import { readGeminiRevoked } from "../identities/gemini-grant.ts";
 import { withGeminiUsage } from "./gemini-quota.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
@@ -1374,6 +1375,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     metrics: recoverOnSuccess(metrics, alerter),
     geminiState,
     ...(kvCache ? { kvCache } : {}),
+    // Pool session affinity: every provider flag is off unless AIS_GATEWAY_AFFINITY_<PROVIDER> is set (affinity.ts).
+    affinity: new PoolAffinity(affinityConfigFromEnv(process.env), kvCache, () => now().getTime()),
     holdShare: hooks.holdShare ?? (readingsSql ? new PgHoldShare(readingsSql) : new MemoryHoldShare()),
   };
   const proxy = createGatewayApp(appDeps);

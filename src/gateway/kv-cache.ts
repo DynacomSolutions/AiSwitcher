@@ -108,7 +108,8 @@ export class HoardKvClient {
     }
   }
 
-  async getJson<T>(key: string): Promise<T | undefined> {
+  /** Like `getJson`, but tells a missing key (404) from a failed read (error, timeout, 5xx, bad body). Never throws. */
+  async getJsonResult<T>(key: string): Promise<{ kind: "found"; value: T } | { kind: "missing" } | { kind: "error" }> {
     try {
       const res = await this.fetchImpl(this.valueUrl(key), {
         method: "GET",
@@ -117,18 +118,23 @@ export class HoardKvClient {
       });
       if (res.status === 404) {
         await discardBody(res);
-        return undefined;
+        return { kind: "missing" };
       }
       if (!res.ok) {
         await discardBody(res);
         this.warnOnce("get", `http_${res.status}`);
-        return undefined;
+        return { kind: "error" };
       }
-      return (await res.json()) as T;
+      return { kind: "found", value: (await res.json()) as T };
     } catch (err) {
       this.warnOnce("get", errorLabel(err));
-      return undefined;
+      return { kind: "error" };
     }
+  }
+
+  async getJson<T>(key: string): Promise<T | undefined> {
+    const r = await this.getJsonResult<T>(key);
+    return r.kind === "found" ? r.value : undefined;
   }
 
   async putJson(key: string, value: unknown, ttlSeconds: number): Promise<boolean> {

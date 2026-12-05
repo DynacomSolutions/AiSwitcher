@@ -45,6 +45,8 @@ export interface GatewayMetrics {
   rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity"): void;
   /** `reason` is `quota`, `credential`, `overloaded` or `server_error`. */
   failover(app: string, reason: string): void;
+  /** A pool session affinity decision for one request (affinity.ts), by app and provider. `outcome` is `hit` (the pinned member served), `new` (no pin yet), `repin` (another member served, so the pin moved) or `fail_open` (the lookup failed or ran out of time, the normal pick ran). */
+  affinity?(app: string, provider: string, outcome: "hit" | "new" | "repin" | "fail_open"): void;
   /** A safety check could not run and the request was let through (for example the daily cap while the database is down). */
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void;
   /** A Gemini 429 from the provider. `kind` is `quota` or `rate`; `model` is a model of the pool list, else "other". */
@@ -241,6 +243,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly poolReadingsGauge = new Gauge("ais_gateway_pool_members_with_reading", "Pool members with a weekly usage reading, by provider.");
   private readonly rejections = new Counter("ais_gateway_rejections_total", "Requests rejected before reaching a provider.");
   private readonly failovers = new Counter("ais_gateway_failovers_total", "Requests retried on another pool member.");
+  private readonly affinities = new Counter("ais_gateway_pool_affinity_total", "Pool session affinity decisions by app, provider and outcome: hit (the pinned member served), new (no pin yet), repin (another member served, so the pin moved) and fail_open (the lookup failed or ran out of time).");
   private readonly failOpens = new Counter("ais_gateway_fail_open_total", "Safety checks skipped so the request could proceed.");
   private readonly geminiRefusals = new Counter("ais_gateway_gemini_refusals_total", "Gemini 429 answers from the provider, by app, requested model and kind (quota or rate).");
   private readonly holdShareErrors = new Counter("ais_gateway_hold_share_errors_total", "Shared provider hold table calls that failed; the replica kept its own holds.");
@@ -365,6 +368,10 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void {
     this.failOpens.inc({ app, reason });
+  }
+
+  affinity(app: string, provider: string, outcome: "hit" | "new" | "repin" | "fail_open"): void {
+    this.affinities.inc({ app, provider, outcome });
   }
 
   geminiRefusal(app: string, model: string, kind: "quota" | "rate"): void {
@@ -582,7 +589,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.codexModels, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.failovers, this.failOpens, this.affinities, this.geminiRefusals, this.holdShareErrors, this.codexModels, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
     for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());

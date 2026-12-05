@@ -1,4 +1,4 @@
-import { chooseGatewayPoolMember, DEFAULT_RESERVE_PERCENT } from "../identities/pool/ops.ts";
+import { chooseBest, chooseGatewayPoolMember, DEFAULT_RESERVE_PERCENT } from "../identities/pool/ops.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
 import type { GatewayApp } from "./types.ts";
@@ -133,6 +133,7 @@ export async function pickIdentity(
   exclude?: string | ReadonlySet<string>,
   model?: string,
   allowFull = false,
+  prefer?: string,
 ): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" | "login-dead" }> {
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
   if (app.target.kind === "pin") {
@@ -155,8 +156,22 @@ export async function pickIdentity(
       return { name, usage: util === undefined ? undefined : ({ status: "live", maxUtilization: util, capturedAt: "", ...(usage?.extraUsage ? { extraUsage: usage.extraUsage } : {}) } as PoolUsage) };
     }),
   );
-  const identity = chooseGatewayPoolMember(rows, {
-    reservePercent: reserve, allowFull, canUseCredits: (usage) => creditsCoverFullWindow(app, usage),
-  });
+  const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage) => creditsCoverFullWindow(app, usage) };
+  // Session affinity (affinity.ts): the preferred member stays when it passes the same test as any other member (it is in `names`, so it is
+  // configured, not logged out and not excluded; its figure is below the reserve, or credits cover a full window, or it has no fresh figure and no other member has room).
+  // Headroom elsewhere is never a reason to leave it. A FULL member (100% or more) is the one exception: the normal pick spends credits
+  // or `allowFull` only when no member has plan room, so a full preferred member stays only when no other member is below the reserve.
+  // Anything else falls through to the least-used choice below.
+  if (prefer !== undefined) {
+    const own = rows.find((r) => r.name === prefer);
+    if (own) {
+      // A full member, and a member with no fresh figure (never read, or stale: for Claude a stale reading often means a 429), stay only
+      // while no other member has a known figure below the reserve.
+      const full = (own.usage?.maxUtilization ?? -1) >= 100;
+      const roomElsewhere = (full || own.usage === undefined) && chooseBest(rows, { belowPercent: Math.min(reserve, 99.999), requireKnown: true }) !== undefined;
+      if (!roomElsewhere && chooseGatewayPoolMember([own], options) === prefer) return { identity: prefer };
+    }
+  }
+  const identity = chooseGatewayPoolMember(rows, options);
   return identity ? { identity } : { reject: "no-headroom" };
 }

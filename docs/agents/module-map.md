@@ -325,6 +325,9 @@ src/
                              provider list against the list of each app, with the result of each
                              stage; reuses models-union.ts and routes.ts), admin route
                              `GET /models-check`, console page apps/web/src/pages/models.tsx
+                           Pool session affinity: src/gateway/affinity.ts (per-provider flags `AIS_GATEWAY_AFFINITY_<PROVIDER>`, memory plus
+                             HoardDB KV pins by session key, never refuses a request), `prefer` argument of `pickIdentity` in
+                             select.ts, outcome counter `ais_gateway_pool_affinity_total`; see gateway.md, "Pool session affinity"
                            SubQ (API key, OpenAI-compatible): src/gateway/providers/subq.ts (base `https://api.subq.ai/v1`,
                              bearer key, `refreshable: false`, `usageStyle` reads the request path: `/responses` is
                              Responses, the rest Chat Completions); credential loader in credentials.ts; see gateway.md, "SubQ"

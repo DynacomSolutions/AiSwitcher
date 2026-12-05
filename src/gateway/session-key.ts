@@ -42,20 +42,45 @@ export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | u
   return undefined;
 }
 
-/** The session id in the end of a buffered request body (Claude Code `metadata.user_id`), or undefined. Cheap: only the last bytes are decoded. */
-export function sessionKeyFromBodyTail(bytes: Uint8Array): string | undefined {
+/** The `metadata.user_id` field: a JSON string value (Claude Code writes its own JSON into it, so its quotes are escaped inside). */
+const USER_ID_VALUE = /"user_id"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+
+/**
+ * True when the session id matched as an ESCAPED field (`\"session_id\"`) that is not inside the `metadata.user_id` string. Such a match is
+ * text inside a message (a quoted request, a tool result), not the client's own id. The ledger keeps reading it (a change would alter
+ * recorded keys); pool affinity ignores it.
+ */
+function isQuotedSessionId(tail: string, matched: string, id: string): boolean {
+  if (!matched.includes("\\")) return false;
+  for (const m of tail.matchAll(USER_ID_VALUE)) if (m[1]!.includes(id)) return false;
+  return true;
+}
+
+/**
+ * The session id in the end of a buffered request body (Claude Code `metadata.user_id`), or undefined. Cheap: only the last bytes are decoded.
+ * `cacheKey` is true when the id is a `prompt_cache_key`: the client chooses it, and it can be one value per user or per project, so
+ * it is not known to name one conversation. Pool affinity (affinity.ts) takes it only for Codex, whose key is the conversation id.
+ * `quoted` is true for an escaped `session_id` that is not inside `metadata.user_id`: text of a message, which affinity ignores.
+ */
+export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: string; cacheKey: boolean; quoted: boolean } | undefined {
   if (bytes.length === 0) return undefined;
   const tail = new TextDecoder().decode(bytes.subarray(Math.max(0, bytes.length - BODY_TAIL_BYTES)));
-  const sid = SESSION_ID_PATTERN.exec(tail)?.[1];
-  if (sid && SHAPE.test(sid)) return sid;
+  const sidMatch = SESSION_ID_PATTERN.exec(tail);
+  const sid = sidMatch?.[1];
+  if (sid && SHAPE.test(sid)) return { key: sid, cacheKey: false, quoted: isQuotedSessionId(tail, sidMatch[0], sid) };
   let camel: string | undefined;
   for (const m of tail.matchAll(CAMEL_SESSION_ID)) camel = m[1];
-  if (camel !== undefined && SHAPE.test(camel)) return camel;
+  if (camel !== undefined && SHAPE.test(camel)) return { key: camel, cacheKey: false, quoted: false };
   let key: string | undefined;
   for (const m of tail.matchAll(PROMPT_CACHE_KEY)) key = m[1];
-  if (key !== undefined && SHAPE.test(key)) return key;
+  if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true, quoted: false };
   const suffix = SESSION_SUFFIX_PATTERN.exec(tail)?.[1];
-  return suffix && SHAPE.test(suffix) ? suffix : undefined;
+  return suffix && SHAPE.test(suffix) ? { key: suffix, cacheKey: false, quoted: false } : undefined;
+}
+
+/** The session id in the end of a buffered request body, or undefined (see `sessionKeyFromBodyTailWithSource`). */
+export function sessionKeyFromBodyTail(bytes: Uint8Array): string | undefined {
+  return sessionKeyFromBodyTailWithSource(bytes)?.key;
 }
 
 /**
