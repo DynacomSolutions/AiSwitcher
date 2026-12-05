@@ -160,10 +160,10 @@ replica sets them every 60 s from the shared usage readings, with the other gate
 
 ### Pool session affinity (`src/gateway/affinity.ts`)
 
-Owner rule (5 Dec 2026, final): each conversation stays on its own account until that account cannot serve it. Then it moves to
-another account and stays there. How many conversations share one account does not matter. There is NO balancing move: a
-conversation never leaves a working account because another account has more headroom. A new conversation (no pin yet) goes to the
-least-used eligible account, which is what `pickIdentity` does without affinity.
+Under the 5 December 2026 rule, each conversation stays on its account while that account can serve the request.
+When the account cannot serve, the next account that serves the request becomes the conversation's account.
+For a new conversation, `pickIdentity` selects the least-used eligible account.
+The number of conversations on an account has no effect on either choice.
 
 Why: the prompt cache is per account (Gemini: per Code Assist project of the member). When a conversation hops between members, each
 hop misses the cache and costs quota. `pickIdentity` chooses the least-used member for every request, so two members with close
@@ -259,10 +259,10 @@ Metric: `ais_gateway_pool_affinity_total{app,provider,outcome}`, one outcome per
 
 No label holds a session id or a pin. Requests with no key, side calls and a flag that is off count nothing.
 
-Roll out one provider at a time: gemini first, then claude, codex and the rest, each in the `.cluster` gateway values (a values change
-and a rollout, not a release). Check after a day: `fail_open` near zero, `hit` far above `repin`, and the member readings of the pool
-drifting apart no further than the sessions explain. Roll back: remove the variable (or set it to `0`) and roll out. The KV pins expire
-by TTL, and nothing needs repair.
+Enable one provider at a time in the `.cluster` gateway values. Start with Gemini, then enable Claude, Codex and the remaining providers.
+After one day, check for few `fail_open` events and more `hit` events than `repin` events.
+Check that `repin` events coincide with a member that cannot serve.
+To revert, remove the variable or set it to `0`, then roll out the change. The KV pins expire by TTL.
 
 Proof of the gain (compare the same models, the same weekday mix, before and after the flag):
 
