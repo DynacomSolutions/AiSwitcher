@@ -10,7 +10,7 @@ import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/
 const NOW = new Date("2026-12-05T08:00:00.000Z");
 const sse = (...events: unknown[]): string => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
 
-async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200) {
+async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200, requestModel = "m-synthetic") {
   const store = new MemoryGatewayStore();
   const written: UsageRow[] = [];
   const append = store.appendUsage.bind(store);
@@ -45,11 +45,11 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: "m-synthetic", messages: [], max_tokens: 1, stream: true }),
+    body: JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }),
   });
   await res.arrayBuffer();
   await ledger.flush();
-  return { rows: written, taps, log: logs.find((l) => l.event === "request") };
+  return { rows: written, taps, status: res.status, log: logs.find((l) => l.event === "request") };
 }
 
 describe("usage tap through the gateway app, Kimi and Z.ai", () => {
@@ -97,5 +97,27 @@ describe("usage tap counter", () => {
     const text = m.render();
     expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="none"} 1');
     expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="absent"} 1');
+  });
+});
+
+describe("served model and requested model", () => {
+  const anthropicAnswer = (model: string): string => `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { model, usage: { input_tokens: 3, output_tokens: 1 } } })}\n\n`;
+
+  test("the row names the model the upstream reported and keeps the requested name apart", async () => {
+    const { rows, status } = await run("zai", "anthropic", "/v1/messages", anthropicAnswer("glm-5.4"), "text/event-stream", 200, "claude-sonnet-5-5");
+    expect(status).toBe(200);
+    expect(rows[0]).toMatchObject({ model: "glm-5.4", requestedModel: "claude-sonnet-5-5" });
+  });
+
+  test("when the answer names no model the requested name is the model", async () => {
+    const { rows } = await run("kimi", "openai", "/chat/completions", sse({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 1 } }), "text/event-stream", 200, "kimi-for-coding");
+    expect(rows[0]).toMatchObject({ model: "kimi-for-coding", requestedModel: "kimi-for-coding" });
+  });
+
+  test("a Claude model name on a Z.ai or Kimi app is forwarded, not refused (a client may pin it)", async () => {
+    for (const provider of ["zai", "kimi"] as const) {
+      const { status } = await run(provider, "anthropic", "/v1/messages", anthropicAnswer("glm-5.4"), "text/event-stream", 200, "claude-sonnet-5-5");
+      expect(status).toBe(200);
+    }
   });
 });

@@ -683,6 +683,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Only a served request counts its tool errors: a client resends the same body after a refusal or a failure.
       ...(status === "ok" && toolErrors !== undefined ? { toolErrors } : {}),
       routeKind,
+      // `model` above is the served model (the upstream's own word); the name the client asked for stays apart.
+      ...(model ? { requestedModel: model } : {}),
     };
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";

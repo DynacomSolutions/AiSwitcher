@@ -1903,6 +1903,11 @@ can read it):
   half way). The counter `ais_gateway_stream_errors_total{app,provider,event,error_type}` counts each one; the Watchdog rule
   `ais-gateway-stream-errors` alerts on more than 5 in 15 minutes for one app.
   `kubectl -n <ns> logs deploy/ais-gateway | grep '"event":"stream_error"'`.
+- Served and requested model (5 Dec 2026). The gateway never maps or rewrites a model name on a Z.ai or Kimi route: the body goes upstream
+  unchanged. A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
+  The name the client asked for is kept apart in `requested_model` (migration `0040_usage_requested_model`). A `claude-*` request on a Z.ai
+  or Kimi app is NOT refused: a client may pin a Claude name on the Anthropic-compatible route and the provider maps it itself
+  (`test/gateway/usage-tap-kimi-zai.test.ts`). If the upstream echoes the requested `claude-*` name in its answer, the row shows that name.
 - Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result}` counts every model-route request that
   the upstream answered (HTTP below 400). `result` is `ok`, `none` (an answer with no usage), `unparseable`, `overflow` or `absent`
   (the request never reached the tap). The `request` log line carries the same value in `tap`. A rise of anything but `ok` for one
