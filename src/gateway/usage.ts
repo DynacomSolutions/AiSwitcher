@@ -588,7 +588,7 @@ export class UsageTap {
     this.setOpenAi(Math.floor(u.prompt_tokens), num(u.completion_tokens), cached);
     const reasoning = isObj(u.completion_tokens_details) ? num(u.completion_tokens_details.reasoning_tokens) : undefined;
     if (reasoning === undefined) delete this.counts.reasoningTokens;
-    else this.counts.reasoningTokens = reasoning;
+    else this.counts.reasoningTokens = Math.min(reasoning, this.counts.outputTokens, Number.MAX_SAFE_INTEGER);
   }
 
   private noteStop(v: unknown): void {

@@ -457,7 +457,10 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     const own = (await readJsonObject(join(folder, "opencode.json"))) ?? { $schema: "https://opencode.ai/config.json", permission: { "*": "allow", external_directory: "allow" } };
     const providers = obj(own.provider) ?? {};
     const gw = obj(providers.gateway) ?? {};
-    const options: Json = { ...obj(gw.options), baseURL: opts.gatewayUrl, apiKey: "{file:token}", headers: { "x-opencode-session": opts.id } };
+    const options: Json = { ...obj(gw.options), baseURL: opts.gatewayUrl, apiKey: "{file:token}" };
+    const headers = Object.entries(obj(options.headers) ?? {}).filter(([key]) => key.toLowerCase() !== "x-opencode-session");
+    delete options.headers;
+    if (headers.length > 0) options.headers = Object.fromEntries(headers);
     const gwOut: Json = { npm: "@ai-sdk/openai-compatible", name: "OpenCode Go (gateway)", ...gw, options };
     if (models.length > 0) gwOut.models = Object.fromEntries(models.map((m) => [m, { name: m }]));
     own.provider = { ...providers, gateway: gwOut };

@@ -36,6 +36,30 @@ describe("classifyStatement", () => {
     expect(classifyStatement("SET  SESSION statement_timeout = 5000")).toBe("set");
   });
 
+  test("SET recognises PostgreSQL token boundaries and scope modifiers", () => {
+    for (const q of [
+      'SET LOCAL"statement_timeout" = 1',
+      'SET LOCAL "transaction" = 1',
+      "SET/**/LOCAL/**/statement_timeout = 1",
+      "SET LOCAL toast.example TO 1",
+      "SET TRANSACTION SNAPSHOT 'example'",
+    ]) expect(classifyStatement(q)).toBe("other");
+
+    for (const q of [
+      'SET"statement_timeout" = 1',
+      'RESET"statement_timeout"',
+      'SET "local" TO 1',
+      "SET local TO 1",
+      "SET transaction = 1",
+      "SET local . example TO 1",
+      "SET local$example.value = 1",
+      "SET localé.value = 1",
+      "SET transaction . example = 1",
+      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+      'SET LOCAL"statement_timeout" = 1; SET statement_timeout = 2',
+    ]) expect(classifyStatement(q)).toBe("set");
+  });
+
   test("temp tables are session-only", () => {
     for (const q of ["CREATE TEMP TABLE t (a int)", "create temporary table t as select 1", "CREATE GLOBAL TEMPORARY TABLE t (a int)", "SELECT 1 INTO TEMP t"]) expect(classifyStatement(q)).toBe("temp_table");
     expect(classifyStatement("CREATE TABLE IF NOT EXISTS t (a int)")).toBe("other");
@@ -81,6 +105,10 @@ describe("classifyStatement", () => {
     expect(classifyStatement("SELECT set_config('x', concat(')', ';'), false), set_config('y', '1', true)")).toBe("set");
     expect(classifyStatement("SELECT set_config('x', concat(')', ';'), true)")).toBe("other");
     expect(classifyStatement("SELECT 'set_config(''x'', ''1'', false)', $$set_config('x', '1', false)$$")).toBe("other");
+  });
+
+  test("a view reference does not expose the set_config in its stored definition", () => {
+    expect(classifyStatement("SELECT value FROM settings_view")).toBe("other");
   });
 
   test("a table that is called temp is not a temp table, a real SELECT INTO TEMP still is", () => {

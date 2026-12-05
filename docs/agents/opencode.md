@@ -23,3 +23,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 33
   upgrade, and SSH profile sync. Usage, limits, doctor, and resume degrade to
   their existing honest unsupported result until native collectors are added.
 
+### Sessions through the T3 gateway
+
+- OpenCode v2.4.5 sends its conversation ID in `x-opencode-session-id` on model turn requests.
+- The gateway uses this ID for the request ledger and pool affinity. It sends the same ID to OpenCode Go in `x-opencode-session`.
+- OpenCode can share its cache affinity ID across conversations. The gateway gives the conversation header priority over the cache affinity headers.
+- T3 instance sync removes the old fixed `x-opencode-session` from managed gateway provider settings. It keeps other provider headers.
+- Clients that send only `x-opencode-session` can continue to use it as their session ID.

@@ -86,9 +86,18 @@ export function scanSql(text: string): { plain: string; blank: string } {
 
 // Each verb pattern is anchored to the start of the text or to a `;` so a verb inside an identifier is not matched.
 const LISTEN = /(?:^|;)\s*(?:listen|unlisten)\b/i;
-const SET = /(?:^|;)\s*(?:set(?!\s+(?:local|transaction)\b)(?:\s|$)|reset\s+)/i;
+const SET = /(?:^|;)[ \t\n\r\f\v]*(set|reset)(?=[ \t\n\r\f\v"])[ \t\n\r\f\v]*/gi;
+const TRANSACTION_SET = /^(?:local|transaction)(?=[ \t\n\r\f\v"])[ \t\n\r\f\v]*(?!to(?![a-z0-9_$\u0080-\uffff]))(?=[a-z_"\u0080-\uffff])/i;
 const SET_CONFIG_LOCAL = /^\s*(?:true|'(?:t|true|on|yes|1)')\s*$/i;
 const CREATE_FUNCTION = /^\s*create\s+(?:or\s+replace\s+)?function\b/i;
+
+function hasSessionSet(blank: string): boolean {
+  for (const verb of blank.matchAll(SET)) {
+    // LOCAL and TRANSACTION can be part of a setting name or the name before TO or =.
+    if (verb[1]?.toLowerCase() === "reset" || !TRANSACTION_SET.test(blank.slice(verb.index + verb[0].length))) return true;
+  }
+  return false;
+}
 
 /** Each call is session-wide unless its third argument is a literal true. */
 function hasSessionSetConfig(plain: string, blank: string): boolean {
@@ -135,7 +144,7 @@ const ADVISORY = /\bpg_(?:try_)?advisory_(?:lock|unlock)(?:_shared|_all)?\s*\(/i
 export function classifyStatement(text: string): StatementClass {
   const { plain, blank } = scanSql(text);
   if (LISTEN.test(blank)) return "listen";
-  if (SET.test(blank) || hasSessionSetConfig(plain, blank) || hasSessionSetConfigInFunction(plain, blank)) return "set";
+  if (hasSessionSet(blank) || hasSessionSetConfig(plain, blank) || hasSessionSetConfigInFunction(plain, blank)) return "set";
   if (TEMP_TABLE.test(blank) || (!INSERT_OR_MERGE.test(blank) && SELECT_INTO_TEMP.test(blank))) return "temp_table";
   if (ADVISORY.test(blank)) return "advisory_lock";
   return "other";

@@ -5,7 +5,8 @@
  *     (a JSON string in current versions, a `..._session_<id>` suffix in older ones). The transcript file is named for it.
  *   - Codex sends `session-id` (also `thread-id`). The rollout file name ends with it. Its Responses body also holds the same
  *     conversation id as `prompt_cache_key`, near the end, so a request whose header a proxy dropped still gets an id.
- *   - OpenCode sends `x-opencode-session`, one stable id per conversation (the OpenCode Go endpoint refuses a request without it).
+ *   - OpenCode v2 sends `x-opencode-session-id` for the conversation. Its other headers can share a cache affinity ID across sessions.
+ *     Older clients can still send `x-opencode-session` (required by OpenCode Go).
  *   - Grok sends `x-grok-conv-id`, one id per conversation.
  *   - The Antigravity CLI (agy 1.5.20, Code Assist) sends no header. Its generate body holds `request.sessionId` (camelCase). The Gemini CLI
  *     sends `request.session_id`, which the `session_id` pattern already reads. A body whose id lies before the tail is read by a parse
@@ -19,14 +20,15 @@
  * is never a login or a provider credential. Values are shape-checked and length-bound before they reach the ledger.
  */
 
-const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id"] as const;
+const OPENCODE_SESSION_ID_HEADER = "x-opencode-session-id";
+const SESSION_HEADERS = ["x-claude-code-session-id", OPENCODE_SESSION_ID_HEADER, "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id"] as const;
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
 const SESSION_ID_ALL = /\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/g;
 /** agy's `request.sessionId`: plain (unescaped) field only, the last one of the tail wins, so a copy quoted inside a message is skipped. */
 const CAMEL_SESSION_ID = /"sessionId"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
-const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
+const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 /**
  * `prompt_cache_key` is a top-level field of the body. It is read only when written plain (no escaped quote), and the LAST match of the tail
  * wins: a copy inside a message (a quoted request in a chat, a tool result) is a JSON string with escaped quotes, or comes earlier in the text.
@@ -34,21 +36,29 @@ const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const PROMPT_CACHE_KEY = /"prompt_cache_key"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
 
 /** A header value that looks like a session id, or undefined. */
+function readSessionHeader(headers: Pick<Headers, "get">, name: string): string | undefined {
+  const value = headers.get(name)?.trim();
+  return value && SHAPE.test(value) ? value : undefined;
+}
+
+export function openCodeSessionIdFromHeaders(headers: Pick<Headers, "get">): string | undefined {
+  return readSessionHeader(headers, OPENCODE_SESSION_ID_HEADER);
+}
+
 export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | undefined {
   for (const name of SESSION_HEADERS) {
-    const v = headers.get(name)?.trim();
-    if (v && SHAPE.test(v)) return v;
+    const value = readSessionHeader(headers, name);
+    if (value !== undefined) return value;
   }
   return undefined;
 }
 
 /** The `metadata.user_id` field: a JSON string value (Claude Code writes its own JSON into it, so its quotes are escaped inside). */
-const USER_ID_VALUE = /"user_id"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+const USER_ID_VALUE = /(?<!\\)"user_id"\s*:\s*"(?:[^"\\]|\\.)*"/g;
 
 /** The deepest level of JSON nesting where a plain id field is the client's own: top level, or one level in (`request.session_id`). */
 const OWN_FIELD_DEPTH = 2;
-/** `metadata.user_id` is one level in too. */
-const METADATA_OPEN = /"metadata"\s*:\s*\{/;
+const METADATA_OPEN = /(?<!\\)"metadata"\s*:\s*\{/g;
 
 /**
  * The nesting depth of each key that starts at one of the given tail positions (1 = a key of the top-level object, 2 = a key of an object
@@ -85,6 +95,58 @@ const lastOf = <T>(list: T[], test: (v: T) => boolean): T | undefined => {
   return undefined;
 };
 
+/** Scan backwards from the known JSON end state to find metadata and any string cut by the tail boundary. */
+function scanTail(tail: string, truncated: boolean): { metadata?: { start: number; end: number }; cutStringEnd: number } {
+  const starts = new Set(Array.from(tail.matchAll(METADATA_OPEN))
+    .filter((m) => !truncated || m.index > 0)
+    .map((m) => m.index + m[0].length - 1));
+  if (!truncated && starts.size === 0) return { cutStringEnd: 0 };
+  let metadata: { start: number; end: number } | undefined;
+  let depth = 0;
+  let end = 0;
+  let firstQuote = 0;
+  let inString = false;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const c = tail[i];
+    if (c === '"') {
+      let before = i - 1;
+      while (tail[before] === "\\") before--;
+      if (truncated && before < 0) break;
+      if ((i - 1 - before) % 2 === 0) {
+        inString = !inString;
+        firstQuote = i;
+      }
+      continue;
+    }
+    if (inString) continue;
+    if (c === "}" || c === "]") {
+      depth++;
+      if (depth === 2) end = i + 1;
+    } else if (c === "{" || c === "[") {
+      if (!metadata && depth === 2 && starts.has(i)) {
+        metadata = { start: i, end };
+        if (!truncated) break;
+      }
+      depth--;
+    }
+  }
+  return { metadata, cutStringEnd: truncated && inString ? firstQuote + 1 : 0 };
+}
+
+function claudeMetadataSession(metadata: string): string | undefined {
+  try {
+    const { user_id: userId } = JSON.parse(metadata) as { user_id?: unknown };
+    if (typeof userId !== "string") return undefined;
+    const suffix = SESSION_SUFFIX_PATTERN.exec(userId)?.[1];
+    if (suffix) return suffix;
+    const user = JSON.parse(userId) as { session_id?: unknown } | null;
+    const id = user?.session_id;
+    return typeof id === "string" && SHAPE.test(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The session id in the end of a buffered request body (Claude Code `metadata.user_id`), or undefined. Cheap: only the last bytes are decoded.
  * `cacheKey` is true when the id is a `prompt_cache_key`: the client chooses it, and it can be one value per user or per project, so
@@ -94,42 +156,34 @@ const lastOf = <T>(list: T[], test: (v: T) => boolean): T | undefined => {
  * only when the tail holds no other id.
  *
  * Order of choice (a plain field counts only at top level or one level in, so a model cannot replace the real id):
- * the `session_id` inside `metadata.user_id` (the last one), the `_session_` suffix inside `metadata.user_id`, the last plain `session_id`,
- * the last `request.sessionId`, `prompt_cache_key`, any `_session_` suffix, and at the end a quoted or nested `session_id` or `sessionId`.
- * `metadata.user_id` is a `user_id` key inside an object named `metadata` (the same field in a tool input does not count).
+ * the `session_id` or legacy `_session_` suffix inside `metadata.user_id`, the last plain `session_id`,
+ * the last `request.sessionId`, `prompt_cache_key`, and at the end a quoted or nested `session_id` or `sessionId`.
+ * Claude's `user_id` must be a direct field of the top-level `metadata` object.
  */
 export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: string; cacheKey: boolean; quoted: boolean } | undefined {
   if (bytes.length === 0) return undefined;
   const tail = new TextDecoder().decode(bytes.subarray(Math.max(0, bytes.length - BODY_TAIL_BYTES)));
-  const userKeys = [...tail.matchAll(USER_ID_VALUE)];
-  const sidAll = [...tail.matchAll(SESSION_ID_ALL)].filter((m) => SHAPE.test(m[1]!));
-  const camelAll = [...tail.matchAll(CAMEL_SESSION_ID)].filter((m) => SHAPE.test(m[1]!));
-  const metadataAt = userKeys.length > 0 ? tail.search(METADATA_OPEN) : -1;
-  const depth = depthsAt(tail, [...userKeys.map((m) => m.index), ...sidAll.filter((m) => !m[0].includes("\\")).map((m) => m.index), ...camelAll.map((m) => m.index)]);
-  const own = (index: number): boolean => (depth.get(index) ?? Number.POSITIVE_INFINITY) <= OWN_FIELD_DEPTH;
-  const ranges = userKeys
-    .filter((m) => metadataAt >= 0 && m.index > metadataAt && own(m.index))
-    .map((m) => ({ start: m.index, end: m.index + m[0].length, text: m[1]! }));
-  const sids = sidAll.map((m) => {
-    const escaped = m[0].includes("\\");
-    return { id: m[1]!, escaped, own: escaped ? false : own(m.index), inUserId: ranges.some((r) => m.index >= r.start && m.index < r.end) };
-  });
-  const fromUser = lastOf(sids, (m) => m.inUserId);
-  if (fromUser) return { key: fromUser.id, cacheKey: false, quoted: false };
-  for (let i = ranges.length - 1; i >= 0; i--) {
-    const suffix = SESSION_SUFFIX_PATTERN.exec(ranges[i]!.text)?.[1];
-    if (suffix && SHAPE.test(suffix)) return { key: suffix, cacheKey: false, quoted: false };
+  const { metadata, cutStringEnd } = scanTail(tail, bytes.length > BODY_TAIL_BYTES);
+  if (metadata) {
+    const key = claudeMetadataSession(tail.slice(metadata.start, metadata.end));
+    if (key) return { key, cacheKey: false, quoted: false };
   }
-  const plain = lastOf(sids, (m) => m.own);
-  if (plain) return { key: plain.id, cacheKey: false, quoted: false };
+  // Exclude session-like text inside user_id strings and fields inside metadata from the generic fallback.
+  const userKeys = [...tail.matchAll(USER_ID_VALUE)];
+  const eligible = (index: number): boolean => index >= cutStringEnd && (!metadata || index < metadata.start || index >= metadata.end);
+  const sidAll = [...tail.matchAll(SESSION_ID_ALL)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index)
+    && !userKeys.some((user) => m.index > user.index && m.index < user.index + user[0].length));
+  const camelAll = [...tail.matchAll(CAMEL_SESSION_ID)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index));
+  const depth = depthsAt(tail, [...sidAll.filter((m) => !m[0].includes("\\")).map((m) => m.index), ...camelAll.map((m) => m.index)]);
+  const own = (index: number): boolean => (depth.get(index) ?? Number.POSITIVE_INFINITY) <= OWN_FIELD_DEPTH;
+  const plain = lastOf(sidAll, (m) => !m[0].includes("\\") && own(m.index));
+  if (plain) return { key: plain[1]!, cacheKey: false, quoted: false };
   const camel = lastOf(camelAll, (m) => own(m.index));
   if (camel) return { key: camel[1]!, cacheKey: false, quoted: false };
   let key: string | undefined;
-  for (const m of tail.matchAll(PROMPT_CACHE_KEY)) key = m[1];
+  for (const m of tail.matchAll(PROMPT_CACHE_KEY)) if (eligible(m.index)) key = m[1];
   if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true, quoted: false };
-  const suffix = SESSION_SUFFIX_PATTERN.exec(tail)?.[1];
-  if (suffix && SHAPE.test(suffix)) return { key: suffix, cacheKey: false, quoted: false };
-  const other = lastOf(sids, () => true)?.id ?? camelAll.at(-1)?.[1];
+  const other = sidAll.at(-1)?.[1] ?? camelAll.at(-1)?.[1];
   return other !== undefined ? { key: other, cacheKey: false, quoted: true } : undefined;
 }
 
