@@ -2194,12 +2194,12 @@ holder count is the pool size minus two free connections, as before.) Per replic
 
 | Connection | Count | Route |
 | --- | --- | --- |
-| Transaction pool (`AIS_GATEWAY_PG_POOL_MAX`) | up to 6 | transaction |
-| Session pool (`AIS_GATEWAY_SESSION_PG_POOL_MAX`) | up to 2 | session |
+| Transaction pool (`AIS_GATEWAY_PG_POOL_MAX`) | 6 by default | transaction |
+| Session pool (`AIS_GATEWAY_SESSION_PG_POOL_MAX`) | 2 by default | session |
 | LISTEN connection | 1 | session |
 | Leader connection | 1 (only with the credential store) | session |
 
-That is up to 10 client connections per replica, of which 4 are session connections. For a fleet of 6 replicas: up to 60
+With the default limits, that is up to 10 client connections per replica, of which 4 are session connections. For 6 replicas: up to 60
 client connections, of which 24 are session connections. Check both limits before the canary: the pooler `max_client_conn`
 must hold the 60 client connections, and Postgres `max_connections` must hold the server connections the session route takes
 (24 pinned ones, plus the transaction pooler's own `default_pool_size`). Pools open connections only on use, so idle
@@ -2248,7 +2248,7 @@ edit. The gateway and the shipper expose them on `/metrics`.
 | `ais_database_leader{workload,role}` | gauge | 1 when this replica holds the leader role (`role="gateway"`). |
 | `ais_database_notify_age_seconds{workload}` | gauge | Seconds since this process last received any NOTIFY. A synthetic NOTIFY every 5 s (`pg-heartbeat.ts`, channel `ais_db_heartbeat`) keeps it under about 6 s on a healthy listener. Alert when it grows. |
 | `ais_database_refresh_lock_busy_total{workload}` | counter | Refresh lock attempts that found the lock held (once per attempt, however long it polls). |
-| `ais_database_operation_seconds_bucket{workload,route,le}` (with `_sum`, `_count`) | histogram | Seconds one statement took, per route. |
+| `ais_database_operation_seconds_bucket{workload,route,le}`, `ais_database_operation_seconds_sum{workload,route}`, `ais_database_operation_seconds_count{workload,route}` | histogram | Seconds one statement took, per route. |
 | `ais_database_statements_total{workload,route,class}` | counter | Statements by route and class. |
 | `ais_database_session_statement_on_tx_total{workload,class}` | counter | Session-only statements seen on the transaction route. The goal is that it stays at zero. |
 
@@ -2278,8 +2278,9 @@ CLIProxyAPI's refresh journal):
   session-level advisory lock on a reserved connection
   (`src/gateway/pg-refresh-backend.ts`). A holder that dies loses its session,
   so the database frees the lock. The journal queries run on that same
-  connection, and at most 8 locks are held at once (pool of 10), so the pool
-  cannot deadlock. Every backend call is bounded to about 5 s
+  connection. With a split, the session pool allows two concurrent holders by default.
+  With one pool, two connections stay free for ordinary queries, so the default pool of six allows four holders.
+  Every backend call is bounded to about 5 s
   (a client timeout, plus a best-effort `SET statement_timeout` on the reserved connection; never a startup parameter, which a connection pooler rejects).
 - Adopt first: the latest stored grant is re-read under the lock. A newer
   refresh token or expiry (or an access token that no longer matches the one
@@ -3273,5 +3274,8 @@ Check each point before the session URL is set on a replica:
 3. The leader and LISTEN connections must be exempt from `server_lifetime` and the idle timeouts of the pooler, or use a direct
    URL that has none. A reserved connection outlives the driver's `maxLifetime`, but a pooler timeout would still close it.
 4. The session URL is a direct or session-mode endpoint, never a transaction-mode one.
-5. The connection budget above fits `max_client_conn` and Postgres `max_connections` for all replicas.
-6. After the canary starts, `ais_database_session_statement_on_tx_total` has no series and `ais_database_notify_age_seconds` stays low.
+5. Check the connection budget against `max_client_conn` and Postgres `max_connections` for all replicas.
+   Use `AIS_GATEWAY_PG_POOL_MAX` (default 6) and `AIS_GATEWAY_SESSION_PG_POOL_MAX` (default 2).
+   Include one LISTEN connection and, if the credential store is enabled, one leader connection per gateway replica.
+6. After the canary starts, check that `ais_database_session_statement_on_tx_total{workload,class}` has no series.
+   Check that `ais_database_notify_age_seconds{workload}` stays below about 6 seconds for the gateway workload.
