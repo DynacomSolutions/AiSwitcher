@@ -171,10 +171,12 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
   if (input.name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; an account cannot use it`);
   // Accounts that already hold a login join the registry first, so the new row never hides a current pool member.
   // A failed migration refuses the add: the new row must never replace or drop an existing member.
-  try {
-    await migrateGeminiRegistry(deps);
-  } catch (e) {
-    throw storeFailure(e);
+  if (!deps.storeSettings) {
+    try {
+      await migrateGeminiRegistry(deps);
+    } catch (e) {
+      throw storeFailure(e);
+    }
   }
   const edit = await editGatewayRegistry(
     "gemini",

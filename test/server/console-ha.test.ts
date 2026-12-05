@@ -1,0 +1,283 @@
+import { expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { createApp } from "../../src/server/app.ts";
+import { consoleHaConfig, consoleHostReceiver } from "../../src/server/console-ha.ts";
+import { startConsoleServer } from "../../src/server/serve.ts";
+import { decryptFile, encryptFile } from "../../src/gateway/home-store.ts";
+import { registryStorePath } from "../../src/server/gateway-registry.ts";
+import { WidgetService, widgetsListenerFetch } from "../../src/server/widgets.ts";
+
+const consoleToken = "SYNTHETIC_FIXTURE-console-token";
+const previousToken = "SYNTHETIC_FIXTURE-previous-token";
+const adminToken = "SYNTHETIC_FIXTURE-admin-token";
+const hostToken = "SYNTHETIC_FIXTURE-host-token";
+const storeKey = Buffer.from("SYNTHETIC_FIXTURE".padEnd(32, "_"));
+const registryPath = registryStorePath("claude");
+const loopback = "127.0.0.1";
+const allowedHost = "console.example.test";
+const hostHeader = { host: allowedHost };
+const bearerHeader = { ...hostHeader, authorization: `Bearer ${consoleToken}` };
+const mutationHeaders = { ...bearerHeader, "x-ais-console": "1", "content-type": "application/json" };
+
+function settings(url = "https://gateway.example.test/"): NodeJS.ProcessEnv {
+  return {
+    AIS_CONSOLE_HA: "1",
+    AIS_CONSOLE_TOKEN: consoleToken,
+    AIS_CONSOLE_PREVIOUS_TOKEN: previousToken,
+    AIS_GATEWAY_ADMIN_URL: url,
+    AIS_GATEWAY_ADMIN_TOKEN: adminToken,
+    AIS_GATEWAY_STORE_KEY: storeKey.toString("base64"),
+  };
+}
+
+function appWith(env: NodeJS.ProcessEnv, extras: Partial<Parameters<typeof createApp>[0]> = {}) {
+  const ha = consoleHaConfig(env);
+  return createApp({
+    token: consoleToken,
+    port: 47129,
+    startedAt: Date.now(),
+    allowedHosts: new Set([allowedHost]),
+    ...(ha ? { ha } : {}),
+    ...extras,
+  });
+}
+
+function fakeGateway() {
+  let responseStatus = 200;
+  let badCipher = false;
+  let writes = 0;
+  let version = 1;
+  let content: Buffer = Buffer.from(JSON.stringify({ version: 1, identities: [] }));
+  const gateway = Bun.serve({
+    hostname: loopback,
+    port: 0,
+    async fetch(req) {
+      if (req.headers.get("authorization") !== `Bearer ${adminToken}`) return new Response(null, { status: 401 });
+      if (responseStatus !== 200) return new Response(null, { status: responseStatus });
+      const path = new URL(req.url).pathname;
+      const meta = { path: registryPath, kind: "registry", account: null, version };
+      if (path === "/store/files" && req.method === "GET") return Response.json({ files: [meta] });
+      if (path === "/store/files/read") {
+        const { paths } = await req.json() as { paths: string[] };
+        const cipher = badCipher ? "SYNTHETIC_FIXTURE-invalid-cipher" : encryptFile(storeKey, registryPath, content).toString("base64");
+        return Response.json({ files: paths.includes(registryPath) ? [{ ...meta, cipher }] : [] });
+      }
+      if (path === "/store/files" && req.method === "PUT") {
+        const row = await req.json() as { path: string; cipher: string; expectedVersion: number };
+        if (row.path !== registryPath || row.expectedVersion !== version) return Response.json({ current: meta }, { status: 409 });
+        content = decryptFile(storeKey, row.path, Buffer.from(row.cipher, "base64"));
+        writes += 1;
+        return Response.json({ version: ++version });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  return {
+    gateway,
+    get writes() { return writes; },
+    set responseStatus(status: number) { responseStatus = status; },
+    set badCipher(value: boolean) { badCipher = value; },
+  };
+}
+
+test("HA is off by default and requires explicit store settings before boot", async () => {
+  expect(consoleHaConfig({})).toBeUndefined();
+  expect(consoleHaConfig({ AIS_CONSOLE_HA: "0" })).toBeUndefined();
+  expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_STORE_KEY: "" })).toThrow("AIS_GATEWAY_STORE_KEY");
+  expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_STORE_KEY: "SYNTHETIC_FIXTURE-invalid-key" })).toThrow("32 bytes");
+  expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_TOKEN: "" })).toThrow("AIS_CONSOLE_TOKEN");
+  expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_ADMIN_URL: "SYNTHETIC_FIXTURE-invalid-url" })).toThrow("HTTP base URL");
+  expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_TOKEN: adminToken })).toThrow("must be distinct");
+  expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_HOST_DISPATCH: "1" })).toThrow("AIS_CONSOLE_HOST_URL");
+
+  const saved = process.env.AIS_CONSOLE_HA;
+  try {
+    process.env.AIS_CONSOLE_HA = "1";
+    await expect(startConsoleServer({ port: 0, managed: false })).rejects.toThrow("AIS_GATEWAY_ADMIN_URL");
+  } finally {
+    if (saved === undefined) delete process.env.AIS_CONSOLE_HA;
+    else process.env.AIS_CONSOLE_HA = saved;
+  }
+});
+
+test("HA requires a bearer on APIs and retains Host and mutation checks", async () => {
+  const fake = fakeGateway();
+  using gateway = fake.gateway;
+  const app = appWith(settings(gateway.url.href), { peerAddress: loopback, peerPort: 50001, peerUid: () => process.getuid?.() });
+  expect((await app.request("/api/status", { headers: hostHeader })).status).toBe(401);
+  expect((await app.request("/api/status", { headers: { ...bearerHeader, host: "wrong.example.test" } })).status).toBe(403);
+  expect((await app.request("/api/status", { headers: { ...hostHeader, authorization: `Bearer ${previousToken}` } })).status).toBe(200);
+  expect((await app.request("/api/identities/claude", { method: "POST", headers: bearerHeader })).status).toBe(403);
+  expect((await app.request("/api/health")).status).toBe(200);
+  expect((await app.request("/api/status", { headers: bearerHeader })).status).toBe(200);
+  expect((await app.request("/api/limits", { headers: bearerHeader })).status).toBe(503);
+  expect((await app.request("/api/files/file", { method: "PUT", headers: mutationHeaders })).status).toBe(503);
+  expect((await app.request("/browser/authorize")).status).toBe(503);
+});
+
+test("replicas use the live shared store for readiness and fail closed when settings disappear", async () => {
+  const fake = fakeGateway();
+  using gateway = fake.gateway;
+  const env = settings(gateway.url.href);
+  const old = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const replicas: Awaited<ReturnType<typeof startConsoleServer>>[] = [];
+  try {
+    for (let i = 0; i < 3; i++) replicas.push(await startConsoleServer({ port: 0, host: loopback, managed: false }));
+    const probe = (path: string) => Promise.all(replicas.map(async ({ port }) => {
+      const response = await fetch(`http://${loopback}:${port}${path}`);
+      await response.arrayBuffer();
+      return response.status;
+    }));
+    expect(await probe("/api/ready")).toEqual([200, 200, 200]);
+    fake.badCipher = true;
+    expect(await probe("/api/ready")).toEqual([503, 503, 503]);
+    fake.badCipher = false;
+    fake.responseStatus = 503;
+    expect(await probe("/api/ready")).toEqual([503, 503, 503]);
+    expect(await probe("/api/health")).toEqual([200, 200, 200]);
+    fake.responseStatus = 200;
+    expect(await probe("/api/ready")).toEqual([200, 200, 200]);
+
+    const app = appWith(process.env);
+    const post = () => app.request("/api/identities/claude", {
+      method: "POST", headers: mutationHeaders,
+      body: JSON.stringify({ name: "fixture-member", label: "Fixture", configDir: "/profiles/fixture-member" }),
+    });
+    expect((await post()).status).toBe(200);
+    expect(fake.writes).toBe(1);
+    delete process.env.AIS_GATEWAY_STORE_KEY;
+    expect(await probe("/api/ready")).toEqual([503, 503, 503]);
+    expect((await post()).status).toBe(503);
+    expect(fake.writes).toBe(1);
+  } finally {
+    for (const replica of replicas) replica.stop();
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("interim dispatch defaults off and forwards only the five authorised routes", async () => {
+  const calls: { method: string; path: string; body: string; headers: Headers }[] = [];
+  let drain = false;
+  using host = Bun.serve({
+    hostname: loopback,
+    port: 0,
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      calls.push({ method: req.method, path, body: await req.text(), headers: req.headers });
+      return Response.json(drain ? { ok: false, draining: true } : { path }, {
+        status: drain ? 503 : 200,
+        headers: { "set-cookie": "SYNTHETIC_FIXTURE=host-cookie" },
+      });
+    },
+  });
+  const env = { ...settings(), AIS_CONSOLE_HOST_URL: host.url.href, AIS_CONSOLE_HOST_TOKEN: hostToken };
+  const routes = [
+    ["PUT", "/api/gateway/pools/claude/fixture-pool/members/fixture-member"],
+    ["GET", "/api/gateway/apps"],
+    ["POST", "/api/auth/subq-key"],
+    ["GET", "/api/push"],
+    ["POST", "/api/push/reset-expiry/check"],
+  ] as const;
+  const send = (app: ReturnType<typeof appWith>, method: string, path: string) => app.request(path, {
+    method,
+    headers: { ...mutationHeaders, cookie: "SYNTHETIC_FIXTURE=caller-cookie", "x-forwarded-host": allowedHost },
+    ...(method === "GET" ? {} : { body: JSON.stringify({ text: "SYNTHETIC_FIXTURE-body" }) }),
+  });
+  const off = appWith(env);
+  for (const [method, path] of routes) {
+    const response = await send(off, method, path);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: "host_unavailable" });
+  }
+  expect(calls).toHaveLength(0);
+
+  const on = appWith({ ...env, AIS_CONSOLE_HOST_DISPATCH: "1" });
+  for (const [method, path] of routes) {
+    const response = await send(on, method, path);
+    expect(response.status).toBe(200);
+    expect(response.headers.has("set-cookie")).toBeFalse();
+    expect(await response.json()).toEqual({ path });
+    const call = calls.at(-1)!;
+    expect(call.headers.get("authorization")).toBe(`Bearer ${hostToken}`);
+    expect(call.headers.has("cookie")).toBeFalse();
+    expect(call.headers.has("x-forwarded-host")).toBeFalse();
+    expect(call.headers.get("x-ais-console")).toBe(method === "GET" ? null : "1");
+    if (method !== "GET") expect(JSON.parse(call.body)).toEqual({ text: "SYNTHETIC_FIXTURE-body" });
+  }
+  expect(calls).toHaveLength(5);
+  expect((await send(on, "POST", "/api/gateway/apps")).status).toBe(503);
+  expect(calls).toHaveLength(5);
+
+  drain = true;
+  expect((await send(on, "POST", "/api/auth/subq-key")).status).toBe(503);
+  expect(calls).toHaveLength(6);
+  await host.stop(true);
+  const unavailable = await send(on, "POST", "/api/auth/subq-key");
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toMatchObject({ code: "host_unavailable" });
+});
+
+test("host guard limits the service bearer and checks provisioning ownership before dispatch", async () => {
+  let poolWrites = 0;
+  const service = "console-host.example.test";
+  const host = appWith({}, {
+    hostReceiver: consoleHostReceiver({ AIS_CONSOLE_HOST_URL: `http://${service}`, AIS_CONSOLE_HOST_TOKEN: hostToken }),
+    gatewayApps: { list: async () => ({ configured: true, apps: [], consumers: [], defaultReservePercent: 0 }) },
+    gatewayPoolMemberAdd: async () => {
+      poolWrites += 1;
+      return { tool: "claude", pool: "fixture-pool", member: "fixture-member", changed: true, registryVersion: 1 };
+    },
+  });
+  const headers = { host: service, authorization: `Bearer ${hostToken}` };
+  const pool = "/api/gateway/pools/claude/fixture-pool/members/fixture-member";
+  expect((await host.request("/api/gateway/apps", { headers })).status).toBe(200);
+  expect((await host.request("/api/gateway/apps", { headers: { host: service } })).status).toBe(401);
+  expect((await host.request("/api/gateway/apps", { headers: { ...headers, ...hostHeader } })).status).toBe(403);
+  expect((await host.request("/api/status", { headers })).status).toBe(403);
+  expect((await host.request(pool, { method: "PUT", headers })).status).toBe(403);
+  expect((await host.request(pool, { method: "PUT", headers: { ...headers, "x-ais-console": "1" } })).status).toBe(503);
+  expect(poolWrites).toBe(0);
+});
+
+test("the portable widgets listener keeps its host and method guards without building panels", async () => {
+  const widgets = new WidgetService({} as ConstructorParameters<typeof WidgetService>[0]);
+  const request = (path: string, method = "GET") => new Request(`https://${allowedHost}${path}`, { method, headers: hostHeader });
+  const allowed = new Set([allowedHost]);
+  expect((await widgetsListenerFetch(widgets, request("/api/widgets-health"), allowed, true)).status).toBe(200);
+  expect((await widgetsListenerFetch(widgets, request("/api/widgets/limits"), allowed, true)).status).toBe(503);
+  expect((await widgetsListenerFetch(widgets, request("/api/widgets/limits", "POST"), allowed, true)).status).toBe(405);
+  expect((await widgetsListenerFetch(widgets, request("/api/widgets/limits"), new Set(), true)).status).toBe(403);
+});
+
+test("a new boot call outside the local jobs gate requires a review", async () => {
+  const source = await readFile(new URL("../../src/server/serve.ts", import.meta.url), "utf8");
+  const js = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
+  const startup = js.slice(js.indexOf("async function startConsoleServer("), js.indexOf("async function startLocalConsoleJobs("));
+  expect(startup).toContain("const local = ha ? undefined : await startLocalConsoleJobs();");
+  expect(startup).toMatch(/if \(local\) \{\s+local\.startManaged\(\);/);
+  const hostJobs = js.slice(js.indexOf("async function startLocalConsoleJobs("), js.indexOf("function startWidgetsListener("));
+  for (const job of [
+    "new AuthRefreshScheduler", "new SpendGuardScheduler", "new PoolSwapScheduler", "new ResetExpiryNotifier",
+    "migrateGeminiRegistry()", "startModelPriceRefresh()", "warmUsageCaches()", "gatewayEnsure.start()",
+  ]) {
+    expect(hostJobs).toContain(job);
+    expect(startup).not.toContain(job);
+  }
+
+  // Include all call sites here, even plain functions. A new starter might
+  // have neither a constructor nor a name ending in "start".
+  expect([...startup.matchAll(/\bnew ([\w.]+)\b/g)].map((match) => match[1]))
+    .toEqual(["AbortController", "ServerLifecycle", "Error", "URL", "Date"]);
+  const callees = [...startup.matchAll(/\b([\w]+(?:\?\.|\.)?[\w.]*)\(/g)].map((match) => match[1]);
+  expect(callees.join(" ")).toBe(
+    "startConsoleServer assertConsoleUserAllowed consoleHaConfig consoleHostReceiver ensureUsableCwd Number.parseInt startLocalConsoleJobs browserAuthFromEnv newConsoleToken isIP Date.now parseAllowedHosts parseWidgetsLinkBase console.error createWidgetService createApp Date.now " +
+    "app.fetch createConsoleWarmRequest Error validateWarmHtml warmResponse.text warmResponse.headers.get warmResponse.arrayBuffer import then m.announceSessionsSource catch app.fetch createConsoleWarmRequest response.arrayBuffer lifecycle.markReady " +
+    "Bun.serve Math.min fetch Date.now lifecycle.beginRequest Response.json bunServer.requestIP URL trackResponseBody Response.json checkReady then trackResponseBody Response.json finishRequest Promise.resolve then app.fetch then trackResponseBody finishRequest " +
+    "startWidgetsListener checkReady catch warmLimitsThenReady catch console.error String lifecycle.markReady local.startManaged writeServerState Date toISOString process.on lifecycle.waitForDrain stopScanWorkers clearServerState lifecycle.beginDrain consoleEvents.abort " +
+    "local?.stop widgetsServer?.stop stopServerAfterDrain then process.on process.on setInterval isIdleTooLong Date.now clearInterval shutdown idleCheckIntervalMs unref?. consoleEvents.abort local?.stop widgetsServer?.stop server.stop",
+  );
+});

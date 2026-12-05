@@ -30,6 +30,9 @@ At 03:47 ICT on 6 December 2026 (20:47 GMT on 5 December), the system resolver a
 | Primary edge | The DaemonSet runs one edge pod on each of the six Linux nodes. The edge Service sets `externalTrafficPolicy: Local`. Traffic addressed to a node reaches its local edge pod and preserves the client source address. |
 | Console backend | The edge routes to the backend Service by Host and HTTPRoute. A ClusterIP Service with default routing can reach any ready endpoint across the pod network. An ingress node can serve console requests even when it has no console pod. Keep the console Service settings at their defaults. Forbid `internalTrafficPolicy: Local` and `trafficDistribution: PreferClose`. |
 
+On 6 December 2026, the orchestrator verified the live console Service.
+Its type was `ClusterIP`, its `internalTrafficPolicy` was `Cluster`, and `trafficDistribution` was unset.
+
 Round-robin DNS gives no health check, so a client that selects a failed node needs to retry a safe read at another address.
 A second edge runs on four of the six Linux nodes.
 
@@ -199,6 +202,14 @@ Make console mode explicit. In HA mode use a pod-local home, packaged static ass
 
 ### Console authentication
 
+`AIS_CONSOLE_HA=1` enables portable mode. The default is the local console.
+Set `AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` explicitly.
+Set `AIS_CONSOLE_TOKEN` to the token that ingress injects.
+During rotation, set `AIS_CONSOLE_PREVIOUS_TOKEN` to accept the preceding version.
+The portable readiness probe renders the authenticated status response and checks a read from the gateway store.
+During development of the portable API, a route is available only after its shared data sources are connected.
+Keep HA disabled in production until the portable API and canary checks are complete.
+
 The API guard first checks the Host header. It then accepts a valid bearer, a same-UID loopback peer or an allowed virtual host (`vhostOk`).
 A reverse proxy with a Host in `AIS_WEB_ALLOWED_HOSTS` can use that last check for access.
 A shared secret changes no access checks unless HA mode sets `requireBearerToken` and the trusted ingress injects the bearer.
@@ -226,6 +237,9 @@ Use one allowlisted dispatch table with method and path, plus widget panel ID wh
 Verify uncertain host results before retrying. Keep portable readiness green during a host outage.
 
 PR 1 implements host dispatch and leaves it disabled by default.
+Set `AIS_CONSOLE_HOST_DISPATCH=1` and `AIS_CONSOLE_HOST_URL` on the canary to enable it.
+Set `AIS_CONSOLE_HOST_URL` and `AIS_CONSOLE_HOST_TOKEN` on the host service as well.
+The host accepts this bearer only on the five interim routes and checks the mutation header on writes.
 PR 2 enables it on the canary after staging the private host service.
 This includes the two provisioning writes and the three status or check requests marked in the portable inventory.
 The pool member and SubQ key writes currently call `deps.gatewayEnsure?.trigger`. Without an ensurer, that call does nothing.
@@ -307,6 +321,7 @@ The cluster uses Kustomize under `ais/k8s/`. Make the following changes in the c
 9. Verify that the gate skips all eight starters on all three replicas. Check interim owner dispatch and three Ready endpoints on distinct Linux nodes. Pass these checks before switching any console or dashboard route. Keep gateway routes on their existing backend.
 10. Keep the old console service as the rollback backend until acceptance. Restore its route weights or backend references on rollback. Keep images and schemas compatible across deployments. Retain one host owner for files and logins.
 11. Scrape HA by pod or endpoint. Keep host metrics on the host scrape. Update readiness and outage alerts before removing the old scrape target. Verify continuous collection in VictoriaMetrics.
+12. In the cluster rollout PR, disable router retries for writes. Verify one dispatch per write during a drain response or connection failure.
 
 On SIGTERM, fail readiness, stop new work and close SSE streams. Let accepted requests and response bodies finish.
 Use the lifecycle tracking in `serve.ts` and `lifecycle.ts`.

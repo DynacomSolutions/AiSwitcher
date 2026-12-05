@@ -72,6 +72,8 @@ export const isGatewayRegistryTool = (tool: string): tool is GatewayRegistryTool
 export const isGatewayEditableTool = (tool: string): tool is GatewayEditableTool => (GATEWAY_EDITABLE_TOOLS as readonly string[]).includes(tool);
 
 export interface GatewayRegistryDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath" | "fetch"> {
+  /** HA settings are explicit and checked every time a store opens. */
+  storeSettings?: () => StoreConfig;
   /** Tests: a store client instead of the one made from the admin address and the store key. An injected store means gateway mode. */
   store?: Pick<HomeStoreClient, "list" | "get" | "put" | "close">;
   /** False forces local-file mode, whatever the environment holds (tests that must never reach a gateway). */
@@ -88,6 +90,7 @@ interface StoreConfig {
 
 /** The store settings of this console, or undefined when it has none (local mode). Never throws. */
 async function storeConfig(deps: GatewayRegistryDeps): Promise<StoreConfig | undefined> {
+  if (deps.storeSettings) return deps.storeSettings();
   const admin = await gatewayAdminConfig(deps).catch(() => undefined);
   if (!admin) return undefined;
   let key: Buffer | undefined;

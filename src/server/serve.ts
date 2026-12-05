@@ -22,6 +22,7 @@ import { isAisLive, isLiveImageUser } from "../shared/live-mode.ts";
 import { warmLimitsThenReady } from "./limits-warm.ts";
 import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { ServerLifecycle, stopServerAfterDrain, trackResponseBody } from "./lifecycle.ts";
+import { consoleHaConfig, consoleHaEnabled, consoleHostReceiver } from "./console-ha.ts";
 
 export interface ServeOptions {
   port?: number;
@@ -122,9 +123,181 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   // The daemon outlives whatever directory launched it. A deleted cwd makes
   // every child spawn fail with a confusing POSIX permission/ENOENT error
   // (scan workers, sync kick-offs, fix actions), so land on $HOME up front.
-  ensureUsableCwd();
+  const ha = consoleHaConfig();
+  const hostReceiver = ha ? undefined : consoleHostReceiver();
+  if (!ha) ensureUsableCwd();
   const port = options.port ?? (Number.parseInt(process.env.AIS_WEB_PORT ?? "", 10) || DEFAULT_CONSOLE_PORT);
   const host = options.host ?? process.env.AIS_WEB_HOST ?? "127.0.0.1";
+  const local = ha ? undefined : await startLocalConsoleJobs();
+  const browserAuth = ha ? undefined : await browserAuthFromEnv();
+  const token = ha?.token ?? newConsoleToken();
+  const distDir = options.distDir ?? (ha ? process.env.AIS_WEB_DIST : undefined);
+  const consoleEvents = new AbortController();
+  const deps: ConsoleAppDeps = {
+    consoleEventSignal: consoleEvents.signal,
+    token,
+    port,
+    ...(isIP(host) && host !== "0.0.0.0" && host !== "::" ? { serverAddress: host } : {}),
+    startedAt: Date.now(),
+    allowedHosts: parseAllowedHosts(process.env.AIS_WEB_ALLOWED_HOSTS),
+    ...(local?.deps ?? {}),
+    ...(ha ? { ha } : {}),
+    ...(hostReceiver ? { hostReceiver } : {}),
+    ...(browserAuth ? { browserAuth } : {}),
+    ...(distDir ? { distDir } : {}),
+  };
+  // One widget panel service (one cache) for the main listener and the optional widgets listener.
+  const linkBase = parseWidgetsLinkBase(process.env.AIS_WIDGETS_LINK_BASE);
+  if (linkBase.error) console.error(`[ais] widget links stay empty: ${linkBase.error}`);
+  deps.widgets = createWidgetService(deps, linkBase.base);
+  const app = createApp(deps);
+  const lifecycle = new ServerLifecycle();
+
+  // Tracks the last time ANY request hit this daemon, for idleShutdownMs
+  // below. Every request counts, from every consumer (WebUI, TUI, herdr's
+  // overview panel, another herdr session sharing this same daemon) - the
+  // point is "is anything still using this console", not "did the caller
+  // that spawned it exit".
+  let lastActivityMs = Date.now();
+
+  // Make readiness reflect a real render. With the WebUI installed, render
+  // and consume the root document. Headless installs have no distDir, so
+  // exercise the API app itself through its existing liveness route.
+  const warmPath = distDir ? "/" : "/api/health";
+  const warmResponse = await app.fetch(createConsoleWarmRequest(warmPath, port, token));
+  if (warmResponse.status < 200 || warmResponse.status >= 400) {
+    throw new Error(`console warm render failed with HTTP ${warmResponse.status}`);
+  }
+  if (distDir) {
+    validateWarmHtml(await warmResponse.text(), warmResponse.headers.get("content-type") ?? "", distDir);
+  } else {
+    await warmResponse.arrayBuffer();
+  }
+  // The local console logs its session source. The portable console skips the host source probe.
+  if (!ha) void import("./sessions-db/source.ts").then((m) => m.announceSessionsSource()).catch(() => undefined);
+  const checkReady = async (): Promise<boolean> => {
+    if (ha) {
+      const response = await app.fetch(createConsoleWarmRequest("/api/status", port, token));
+      await response.arrayBuffer();
+      if (!response.ok) return false;
+      lifecycle.markReady();
+    }
+    return lifecycle.isReady;
+  };
+
+  const server = Bun.serve({
+    port,
+    hostname: host,
+    // Default is 10s, which silently killed any scan slower than that
+    // ("empty reply" at exactly T+10s, observed live). Our own deadlines
+    // (20-30s worker caps) are the real bound; this just has to sit above
+    // them. Bun caps idleTimeout at 255.
+    idleTimeout: Math.min(120, 255),
+    fetch(req, bunServer) {
+      lastActivityMs = Date.now();
+      const finishRequest = lifecycle.beginRequest();
+      if (!finishRequest) return Response.json({ ok: false, draining: true }, { status: 503 });
+      // Stamp the peer address so the guard can distinguish loopback peers
+      // from token-carrying remote ones when a non-loopback bind is used.
+      const ip = bunServer.requestIP(req);
+      (req as unknown as { __remoteAddress?: string }).__remoteAddress = ip?.address;
+      (req as unknown as { __remotePort?: number }).__remotePort = ip?.port;
+      const url = new URL(req.url);
+      if (url.pathname === "/api/ready" && req.method === "GET") {
+        if (!ha) {
+          const ok = lifecycle.isReady;
+          return trackResponseBody(Response.json({ ok, draining: lifecycle.isDraining }, { status: ok ? 200 : 503 }), finishRequest);
+        }
+        return checkReady().then((ok) => trackResponseBody(
+          Response.json({ ok, draining: lifecycle.isDraining }, { status: ok ? 200 : 503, headers: { "cache-control": "no-store" } }),
+          finishRequest,
+        ), (error) => {
+          finishRequest();
+          throw error;
+        });
+      }
+      return Promise.resolve()
+        .then(() => app.fetch(req))
+        .then((response) => trackResponseBody(response, finishRequest), (error) => {
+          finishRequest();
+          throw error;
+        });
+    },
+  });
+
+  // Optional read-only widgets listener (AIS_WIDGETS_PORT). Off by default. No auth: see docs/agents/console-web.md.
+  const widgetsServer = startWidgetsListener(process.env.AIS_WIDGETS_PORT, port, host, deps.widgets, lifecycle, console.error, deps.allowedHosts, !!ha);
+
+  if (ha) {
+    // Readiness continues to check the client path after this first warm request.
+    void checkReady().catch(() => undefined);
+  } else {
+    void warmLimitsThenReady(lifecycle, deps.widgets).catch((error) => {
+      console.error(`console: limits warm-up failed: ${error instanceof Error ? error.message : String(error)}`);
+      lifecycle.markReady();
+    });
+  }
+
+  if (options.managed !== false) {
+    if (local) {
+      local.startManaged();
+      const actualPort = server.port ?? port;
+      await writeServerState({ pid: process.pid, port: actualPort, token, startedAt: new Date().toISOString() });
+    }
+    // A detached daemon still belongs to the SPAWNING terminal's process
+    // group until it exits; when that terminal/pty closes, SIGHUP takes the
+    // daemon down with it (observed live: server "mysteriously" dying every
+    // time a launching TUI/browser session ended). Ignoring HUP here is
+    // what actually makes `ais web start`'s child survive its parent's
+    // whole session.
+    process.on("SIGHUP", () => {});
+    let shutdownStarted = false;
+    const finishShutdownWhenDrained = async () => {
+      await lifecycle.waitForDrain();
+      if (local) {
+        await stopScanWorkers();
+        await clearServerState();
+      }
+      process.exitCode = 0;
+    };
+    const shutdown = () => {
+      if (shutdownStarted) return;
+      shutdownStarted = true;
+      lifecycle.beginDrain();
+      consoleEvents.abort();
+      local?.stop(true);
+      void widgetsServer?.stop(false);
+      void stopServerAfterDrain(server, lifecycle).then(finishShutdownWhenDrained);
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+
+    // idleShutdownMs: ONLY set by an implicit spawn (see ServeOptions doc).
+    // An explicit `ais web start`/`--foreground`, and the k8s pod's direct
+    // `ais web --serve-internal`, never pass it, so they run forever exactly
+    // as before - this is opt-in per spawn, not a global behaviour change.
+    if (options.idleShutdownMs && options.idleShutdownMs > 0) {
+      const idleShutdownMs = options.idleShutdownMs;
+      const idleTimer = setInterval(() => {
+        if (isIdleTooLong(lastActivityMs, Date.now(), idleShutdownMs)) {
+          clearInterval(idleTimer);
+          shutdown();
+        }
+      }, idleCheckIntervalMs(idleShutdownMs));
+      idleTimer.unref?.();
+    }
+  }
+
+  return { port: server.port ?? port, token, stop: () => {
+    consoleEvents.abort();
+    local?.stop(false);
+    void widgetsServer?.stop(true);
+    server.stop(true);
+  } };
+}
+
+/** All jobs that read host state or start timers belong to the local console. */
+async function startLocalConsoleJobs() {
   // Daemon-side credential renewal (OAuth grants). Managed
   // runs only — tests create the bare app. AIS_AUTH_REFRESH_INTERVAL_MS=0
   // opts out entirely.
@@ -187,154 +360,24 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     resetExpiryPush.start();
   }
 
-  const browserAuth = await browserAuthFromEnv();
-  const token = newConsoleToken();
-  const consoleEvents = new AbortController();
-  const deps: ConsoleAppDeps = {
-    consoleEventSignal: consoleEvents.signal,
-    token,
-    port,
-    ...(isIP(host) && host !== "0.0.0.0" && host !== "::" ? { serverAddress: host } : {}),
-    startedAt: Date.now(),
-    allowedHosts: parseAllowedHosts(process.env.AIS_WEB_ALLOWED_HOSTS),
-    authRefresh: scheduler,
-    ...(spendGuard ? { spendGuard } : {}),
-    ...(claudeSwap ? { claudeSwap } : {}),
-    ...(resetExpiryPush ? { resetExpiryPush } : {}),
-    loginFlows,
-    geminiLogins,
-    gatewayEnsure,
-    ...(browserAuth ? { browserAuth } : {}),
-    ...(options.distDir ? { distDir: options.distDir } : {}),
-  };
-  // One widget panel service (one cache) for the main listener and the optional widgets listener.
-  const linkBase = parseWidgetsLinkBase(process.env.AIS_WIDGETS_LINK_BASE);
-  if (linkBase.error) console.error(`[ais] widget links stay empty: ${linkBase.error}`);
-  deps.widgets = createWidgetService(deps, linkBase.base);
-  const app = createApp(deps);
-  const lifecycle = new ServerLifecycle();
-
-  // Tracks the last time ANY request hit this daemon, for idleShutdownMs
-  // below. Every request counts, from every consumer (WebUI, TUI, herdr's
-  // overview panel, another herdr session sharing this same daemon) - the
-  // point is "is anything still using this console", not "did the caller
-  // that spawned it exit".
-  let lastActivityMs = Date.now();
-
-  // Make readiness reflect a real render. With the WebUI installed, render
-  // and consume the root document. Headless installs have no distDir, so
-  // exercise the API app itself through its existing liveness route.
-  const warmPath = options.distDir ? "/" : "/api/health";
-  const warmResponse = await app.fetch(createConsoleWarmRequest(warmPath, port, token));
-  if (warmResponse.status < 200 || warmResponse.status >= 400) {
-    throw new Error(`console warm render failed with HTTP ${warmResponse.status}`);
-  }
-  if (options.distDir) {
-    validateWarmHtml(await warmResponse.text(), warmResponse.headers.get("content-type") ?? "", options.distDir);
-  } else {
-    await warmResponse.arrayBuffer();
-  }
-  // Readiness also waits for the first limits panel build (see warmLimitsThenReady). That build reads the host scan and the gateway.
-  // A failed gateway read does not stop it: the panel is built without that part and is kept for a short time only.
-
-  // Resolve the Sessions page source once and log it (AIS_SESSIONS_SOURCE; defaults to db when configured, else files). A failure here never stops the console.
-  void import("./sessions-db/source.ts").then((m) => m.announceSessionsSource()).catch(() => undefined);
-
-  const server = Bun.serve({
-    port,
-    hostname: host,
-    // Default is 10s, which silently killed any scan slower than that
-    // ("empty reply" at exactly T+10s, observed live). Our own deadlines
-    // (20-30s worker caps) are the real bound; this just has to sit above
-    // them. Bun caps idleTimeout at 255.
-    idleTimeout: Math.min(120, 255),
-    fetch(req, bunServer) {
-      lastActivityMs = Date.now();
-      const finishRequest = lifecycle.beginRequest();
-      if (!finishRequest) return Response.json({ ok: false, draining: true }, { status: 503 });
-      // Stamp the peer address so the guard can distinguish loopback peers
-      // from token-carrying remote ones when a non-loopback bind is used.
-      const ip = bunServer.requestIP(req);
-      (req as unknown as { __remoteAddress?: string }).__remoteAddress = ip?.address;
-      (req as unknown as { __remotePort?: number }).__remotePort = ip?.port;
-      const url = new URL(req.url);
-      if (url.pathname === "/api/ready" && req.method === "GET") {
-        return trackResponseBody(Response.json({ ok: lifecycle.isReady, draining: lifecycle.isDraining }, { status: lifecycle.isReady ? 200 : 503 }), finishRequest);
-      }
-      return Promise.resolve()
-        .then(() => app.fetch(req))
-        .then((response) => trackResponseBody(response, finishRequest), (error) => {
-          finishRequest();
-          throw error;
-        });
+  return {
+    deps: { authRefresh: scheduler, spendGuard, claudeSwap, resetExpiryPush, loginFlows, geminiLogins, gatewayEnsure },
+    startManaged() {
+      startModelPriceRefresh();
+      warmUsageCaches();
+      gatewayEnsure.start();
     },
-  });
-
-  // Optional read-only widgets listener (AIS_WIDGETS_PORT). Off by default. No auth: see docs/agents/console-web.md.
-  const widgetsServer = startWidgetsListener(process.env.AIS_WIDGETS_PORT, port, host, deps.widgets, lifecycle, console.error, deps.allowedHosts);
-
-  // Not awaited: the listeners already run and /api/ready answers 503 until the first limits read ends (or times out).
-  void warmLimitsThenReady(lifecycle, deps.widgets).catch((error) => {
-    console.error(`console: limits warm-up failed: ${error instanceof Error ? error.message : String(error)}`);
-    lifecycle.markReady();
-  });
-
-  if (options.managed !== false) {
-    startModelPriceRefresh();
-    warmUsageCaches();
-    gatewayEnsure.start();
-    const actualPort = server.port ?? port;
-    await writeServerState({ pid: process.pid, port: actualPort, token, startedAt: new Date().toISOString() });
-    // A detached daemon still belongs to the SPAWNING terminal's process
-    // group until it exits; when that terminal/pty closes, SIGHUP takes the
-    // daemon down with it (observed live: server "mysteriously" dying every
-    // time a launching TUI/browser session ended). Ignoring HUP here is
-    // what actually makes `ais web start`'s child survive its parent's
-    // whole session.
-    process.on("SIGHUP", () => {});
-    let shutdownStarted = false;
-    const finishShutdownWhenDrained = async () => {
-      await lifecycle.waitForDrain();
-      await stopScanWorkers();
-      await clearServerState();
-      process.exitCode = 0;
-    };
-    const shutdown = () => {
-      if (shutdownStarted) return;
-      shutdownStarted = true;
+    stop(managed: boolean) {
       stopUsageSnapshotSampler();
-      lifecycle.beginDrain();
-      consoleEvents.abort();
       scheduler.stop();
       spendGuard?.stop();
       claudeSwap?.stop();
       resetExpiryPush?.stop();
       loginFlows.stop();
       geminiLogins.stop();
-      gatewayEnsure.stop();
-      void widgetsServer?.stop(false);
-      void stopServerAfterDrain(server, lifecycle).then(finishShutdownWhenDrained);
-    };
-    process.on("SIGTERM", shutdown);
-    process.on("SIGINT", shutdown);
-
-    // idleShutdownMs: ONLY set by an implicit spawn (see ServeOptions doc).
-    // An explicit `ais web start`/`--foreground`, and the k8s pod's direct
-    // `ais web --serve-internal`, never pass it, so they run forever exactly
-    // as before - this is opt-in per spawn, not a global behaviour change.
-    if (options.idleShutdownMs && options.idleShutdownMs > 0) {
-      const idleShutdownMs = options.idleShutdownMs;
-      const idleTimer = setInterval(() => {
-        if (isIdleTooLong(lastActivityMs, Date.now(), idleShutdownMs)) {
-          clearInterval(idleTimer);
-          shutdown();
-        }
-      }, idleCheckIntervalMs(idleShutdownMs));
-      idleTimer.unref?.();
-    }
-  }
-
-  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); geminiLogins.stop(); void widgetsServer?.stop(true); server.stop(true); } };
+      if (managed) gatewayEnsure.stop();
+    },
+  };
 }
 
 /** Starts the widgets-only listener when AIS_WIDGETS_PORT is valid. A bad value logs an error and starts nothing; the main server is not affected. */
@@ -346,6 +389,7 @@ export function startWidgetsListener(
   lifecycle: ServerLifecycle,
   log: (line: string) => void = console.error,
   allowedHosts: ReadonlySet<string> = new Set(),
+  portable = false,
 ): { stop(closeActiveConnections?: boolean): Promise<void> } | undefined {
   const parsed = parseWidgetsPort(raw, mainPort);
   if (parsed.error) {
@@ -362,7 +406,7 @@ export function startWidgetsListener(
         const finishRequest = lifecycle.beginRequest();
         if (!finishRequest) return Response.json({ ok: false, draining: true }, { status: 503 });
         try {
-          return trackResponseBody(await widgetsListenerFetch(widgets, req, allowedHosts), finishRequest);
+          return trackResponseBody(await widgetsListenerFetch(widgets, req, allowedHosts, portable), finishRequest);
         } catch (error) {
           finishRequest();
           throw error;
@@ -384,7 +428,7 @@ export function startWidgetsListener(
  * installed ais binary has no repo layout around it, so `install:shims`
  * style setups copy apps/web/dist there). */
 export function findDistDir(): string | undefined {
-  const candidates = [
+  const candidates = (consoleHaEnabled() ? [process.env.AIS_WEB_DIST] : [
     process.env.AIS_WEB_DIST,
     join(import.meta.dir, "..", "..", "apps", "web", "dist"),
     join(import.meta.dir, "..", "..", "..", "apps", "web", "dist"),
@@ -395,7 +439,7 @@ export function findDistDir(): string | undefined {
     // someone experimenting with the pod's isolation on the host) must not
     // blind an installed binary's WebUI discovery.
     join(homedir(), ".ais", "web", "dist"),
-  ].filter((p): p is string => typeof p === "string" && p.length > 0);
+  ]).filter((p): p is string => typeof p === "string" && p.length > 0);
   for (const candidate of candidates) {
     try {
       if (existsSync(join(candidate, "index.html")) && statSync(candidate).isDirectory()) return candidate;

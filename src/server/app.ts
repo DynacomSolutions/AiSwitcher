@@ -95,6 +95,7 @@ import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS,
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
 import { buildPermissions } from "./permissions.ts";
+import { consoleHaRoute, consoleHaStoreProbe, consoleHostRoute, consoleHostUnavailable, dispatchConsoleHost, mutationMethod, type ConsoleHa, type ConsoleHostReceiver } from "./console-ha.ts";
 
 export interface LocalModelsDto {
   online: boolean;
@@ -109,6 +110,9 @@ async function defaultLocalModels(onlineCachePath?: string): Promise<LocalModels
 
 export interface ConsoleAppDeps extends GuardDeps {
   startedAt: number;
+  ha?: ConsoleHa;
+  /** Private address and bearer for the five dispatch routes on the host owner. */
+  hostReceiver?: ConsoleHostReceiver;
   /** Ends event streams when the daemon begins draining. */
   consoleEventSignal?: AbortSignal;
   /** Shared widget panel service (one cache for every listener); createApp makes its own when absent. */
@@ -364,12 +368,14 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
 
 export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
+  const ha = deps.ha;
+  const checkHaStore = ha && consoleHaStoreProbe(ha);
   // Gateway mode: PostgreSQL is the only store for identities, pools and credentials (see gateway-registry.ts). Decided per request,
   // so the settings are read where they live and a console started before them still switches on.
-  const gw: GatewayRegistryDeps = deps.gatewayRegistry ?? {};
-  const gatewayMode = (): Promise<boolean> => gatewayModeActive(gw);
+  const gw: GatewayRegistryDeps = ha ? { ...deps.gatewayRegistry, storeSettings: ha.storeSettings } : deps.gatewayRegistry ?? {};
+  const gatewayMode = async (): Promise<boolean> => ha ? true : gatewayModeActive(gw);
 
-  app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + renderSnapshots(readSnapshots(favouritesStateDir())) + databaseMetrics.renderPgPools().join("\n") + "\n", 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
+  app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + (ha ? "" : renderSnapshots(readSnapshots(favouritesStateDir()))) + databaseMetrics.renderPgPools().join("\n") + "\n", 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json({ error: err.message }, err.status as 400);
@@ -385,10 +391,43 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     (c) => c.json({ ok: true as const, version: pkg.version }),
   );
 
-  app.use("/api/*", (c, next) => consoleGuard(deps, c, next));
+  app.use("/api/*", async (c, next) => {
+    const { method, path } = c.req;
+    const receiver = deps.hostReceiver;
+    const hostRoute = consoleHostRoute(method, path);
+    if (!ha && receiver) {
+      const requestHost = /^(?:\[([^\]]+)\]|([^:]+))(?::\d+)?$/.exec(c.req.header("host")?.toLowerCase() ?? "");
+      if ((requestHost?.[1] ?? requestHost?.[2]) === receiver.hostname) {
+        return consoleGuard({
+          port: receiver.port,
+          allowedHosts: new Set([receiver.hostname]),
+          token: receiver.token,
+          requireBearerToken: true,
+        }, c, async () => {
+          if (!hostRoute) throw new HttpError(403, "host dispatch route is not allowed");
+          if (hostRoute.needsEnsurer && !deps.gatewayEnsure) throw new HttpError(503, "automatic gateway apps are not running");
+          await next();
+        });
+      }
+      if (c.req.header("authorization") === `Bearer ${receiver.token}`) {
+        throw new HttpError(403, "host dispatch requires the private service address");
+      }
+    }
+    return consoleGuard(ha ? { ...deps, token: ha.token, previousToken: ha.previousToken, requireBearerToken: true } : deps, c, async () => {
+      if (!ha) return next();
+      if (mutationMethod(method)) ha.storeSettings();
+      if (hostRoute) {
+        c.res = ha.host ? await dispatchConsoleHost(c.req.raw, ha.host) : consoleHostUnavailable();
+      } else if (consoleHaRoute(method, path)) {
+        await next();
+      } else {
+        throw new HttpError(503, "this route is unavailable on the portable console");
+      }
+    });
+  });
 
   // Extension sign-in page (outside /api: opened by launchWebAuthFlow, guarded by its own CSRF cookie).
-  mountBrowserAuthorize(app, deps.browserAuth);
+  mountBrowserAuthorize(app, ha ? undefined : deps.browserAuth);
   // OAuth provider callback (outside /api: top-level browser redirect, guarded by Host check and OAuth state).
   mountOAuthCallback(app, {
     port: deps.port,
@@ -409,6 +448,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   /* --------------------------------- status -------------------------------- */
 
   app.get("/api/status", async (c) => {
+    if (checkHaStore) {
+      await checkHaStore();
+      return c.json({ ok: true, mode: "ha", version: pkg.version, registryAvailable: true, uptimeS: Math.round((Date.now() - deps.startedAt) / 1000) });
+    }
     const loaded = await loadAll();
     const tools = await Promise.all(
       loaded.map(async ({ cfg }) => ({
