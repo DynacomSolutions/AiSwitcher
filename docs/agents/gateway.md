@@ -2557,8 +2557,8 @@ The same route also answers the cost view. No new route, table or query path exi
 - Row cap: the route lists at most 1000 sessions (newest first). It always sends `truncated` and `totals` (`byProvider` and
   `all`, computed on the server over every session of the window). When `truncated` is true, the CLI shows a note and uses
   these totals, never the sum of the cut list. An older gateway sends neither field and the CLI uses the rows. The console
-  reader (`loadGatewaySessions`, `src/gateway/usage-view.ts`) always filters by session id (at most 500 ids, from
-  `src/server/agent-identity.ts`), so the 1000-session cap does not apply to it in practice.
+  reader (`loadGatewaySessions`, `src/gateway/usage-view.ts`) can filter by session id (at most 500 ids). No console code
+  uses that filter now: the process attribution that did was removed on 5 Dec 2026.
 - `client` of a session row is the largest client name over its served rows, in both stores, so it does not depend on row order.
 - The CLI shows times as Bangkok time (ICT, UTC+07:00) first, with the UK time alongside (Europe/London, GMT or BST by date).
 - `session_key` is the client's own session id (see above). The ledger holds no task id and no T3 thread id, and the

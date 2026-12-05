@@ -148,19 +148,6 @@ export interface AuthEntryLike {
   state: string;
   expiresAt?: string;
 }
-export interface ProcessLike {
-  tool: string | null;
-  /** The wrapper's session marker (the old field). */
-  identity: string | null;
-  startedAt: string | null;
-  /** From the agent scan (`server/agent-identity.ts`). Absent from an older source. */
-  pool?: string | null;
-  sessionIdentity?: string | null;
-  identitySource?: string;
-  sessionId?: string | null;
-  activeIdentity?: string | null;
-  identities?: AgentIdentityLike[];
-}
 export interface GatewayUsageLike {
   configured: boolean;
   error?: string;

@@ -76,7 +76,7 @@ export function useProcessesQuery() {
   const client = useQueryClient();
   return useQuery({
     queryKey: qk.processes,
-    queryFn: monotonicQueryFn(client, qk.processes, () => api.getProcesses(), (data) => data.scannedAt),
+    queryFn: monotonicQueryFn(client, qk.processes, () => api.getProcesses(), (data) => data.gateway.asOf),
     refetchInterval: POLL.live,
   });
 }

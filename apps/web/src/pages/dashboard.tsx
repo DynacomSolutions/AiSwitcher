@@ -1,7 +1,7 @@
 
-import { IdentityChip, ToolBadge } from "@/components/badges";
+import { ToolBadge } from "@/components/badges";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
-import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
+import { ErrorBanner, PageHeader } from "@/components/page-header";
 import { RelativeTime } from "@/components/updated-ago";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -20,11 +20,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { StatCard } from "@/components/data/stat-card";
 import { GlobalUsageCards } from "@/components/usage-counter";
 import { useProcessesQuery, useSpendGuardQuery, useStatusQuery } from "@/hooks/queries";
-import { clampPercent, durationSince, formatMoney, formatUptime } from "@/lib/format";
+import { clampPercent, formatMoney, formatUptime } from "@/lib/format";
 import type { SpendGuardAccountState, SpendGuardKillRecord } from "@/types/api";
 
 /** The count of running agents: the gateway's live sessions, grouped per app and provider. An unreadable gateway is an error, never 0. */
@@ -78,84 +77,6 @@ function GatewayAgentsCard({ query }: { query: ReturnType<typeof useProcessesQue
         <p className="text-xs text-muted-foreground">The gateway cut its session list. The total is complete; the table shows the newest sessions.</p>
       ) : null}
     </div>
-  );
-}
-
-function ProcessesTable() {
-  const query = useProcessesQuery();
-  const processes = query.data?.processes ?? [];
-
-  if (query.isLoading) {
-    return (
-      <div className="space-y-2.5 px-1 py-1">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <div
-            key={i}
-            className="h-8 animate-pulse rounded-md bg-muted"
-            style={{ width: `${92 - i * 7}%` }}
-          />
-        ))}
-      </div>
-    );
-  }
-
-  if (processes.length === 0) {
-    return (
-      <EmptyState
-        title="No agent processes on the console node"
-        description="Agent sessions in other pods are not here. They show in the count above and on the Sessions page."
-      />
-    );
-  }
-
-  return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead className="w-20">PID</TableHead>
-          <TableHead className="w-24">Tool</TableHead>
-          <TableHead className="w-36">Identity</TableHead>
-          <TableHead>Working directory</TableHead>
-          <TableHead className="w-24">Uptime</TableHead>
-          <TableHead className="w-80">Command</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {processes.map((p) => (
-          <TableRow key={p.pid}>
-            <TableCell className="font-mono text-xs tabular-nums">{p.pid}</TableCell>
-            <TableCell>
-              {p.tool ? <ToolBadge tool={p.tool} /> : <span className="text-muted-foreground">-</span>}
-            </TableCell>
-            <TableCell>
-              {p.identity ? (
-                <IdentityChip name={p.identity} />
-              ) : (
-                <span className="text-xs text-muted-foreground">direct</span>
-              )}
-            </TableCell>
-            <TableCell className="max-w-56">
-              <span className="block truncate font-mono text-xs" title={p.cwd ?? undefined}>
-                {p.cwd ?? "-"}
-              </span>
-            </TableCell>
-            <TableCell className="text-xs tabular-nums">
-              {p.startedAt ? durationSince(p.startedAt) : "-"}
-            </TableCell>
-            <TableCell className="max-w-80">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="block truncate font-mono text-xs">{p.command}</span>
-                </TooltipTrigger>
-                <TooltipContent side="top" className="font-mono">
-                  {p.command}
-                </TooltipContent>
-              </Tooltip>
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
   );
 }
 
@@ -380,28 +301,6 @@ export function DashboardPage() {
         </CardHeader>
         <CardContent>
           <GatewayAgentsCard query={processes} />
-        </CardContent>
-      </Card>
-      <Card className="gap-4">
-        <CardHeader>
-          <CardTitle className="text-base">
-            Processes on the console node (not counted){" "}
-            <span className="ml-1 align-middle font-normal text-muted-foreground">
-              {processes.data ? `(${processes.data.processes.length})` : ""}
-            </span>
-          </CardTitle>
-          <CardDescription>
-            {processes.data?.scannedAt ? (
-              <>
-                Process table of the console node scanned <RelativeTime iso={processes.data.scannedAt} />.
-              </>
-            ) : (
-              "Process table of the console node, attributed to AIS identities via session markers."
-            )}
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <ProcessesTable />
         </CardContent>
       </Card>
       </>

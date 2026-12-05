@@ -106,7 +106,7 @@ It checks project usage every 120 seconds and the breakdown rollup files (stat o
 
 `GET /api/processes`
 
-Gives the count of running agents and the agent processes of the console pod.
+Gives the count of running agents. The answer holds one field, `gateway`.
 
 **The count is `gateway`.** Agent sessions run in many pods, and the console sees only
 its own process table. So the console counts agents from the gateway session ledger
@@ -186,37 +186,10 @@ session, and it can hold a user name or id, which the console shows as it is.
   registry could not be read, so a pool agent has `pool: null`. `pool name unknown for <app>`: a pool app that has a row but no pool name (no pool record for its provider); its rows keep `route: pool` and `pool: null`.
   A failed pod, app or pool read never fails the count.
 
-**`processes` and `scannedAt` stay as before** and describe the console node only. The
-console pod shares the process table of its node (`hostPID`), so the rows are the agent
-processes of that one node, and never the gateway (`ais gateway serve` or `local`), the console (`ais web`) or a session sidecar. They
-are never part of `gateway.total`. A client that read `processes.length` as the number
-of running agents must read `gateway.total` instead.
-
-Each record of `processes` says where the agent runs and who it runs as. The wrapper's
-session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
-
-- `pool`: name of the registered swap pool the agent runs through, or `null` for a direct login.
-- `identity`: the real login now. A direct login is itself. For a pool it is the
-  member in use now: for a pool routed through the gateway, the account that served
-  the latest request of this agent's own session (`activeIdentity`); when the gateway
-  holds nothing for the session yet, the member it served last for the pool's tool
-  within 15 minutes; for a plain pool, the registry's active member.
-  `null` only when `identitySource` is `unresolved`.
-- `identitySource`: `session-marker` (the marker names a registered login),
-  `config-dir` (the tool's config-dir env var is a login folder), `pool-active`,
-  `gateway-session` (the gateway ledger holds requests of this session),
-  `gateway-ledger` (last member served for the tool, no session data) or `unresolved`.
-- `sessionId`: the id the tool sends to the gateway for this session, or `null`. It comes
-  from the tool's own session file (`<config dir>/sessions/<pid>.json`, used only while its
-  start time equals the live process), else from a file the process holds open (a Claude Code
-  task folder, a Codex rollout file).
-- `activeIdentity`: the account of the session's latest request. Set only with `gateway-session`, else `null`.
-- `identities`: every account the gateway served for the session, newest first. Each entry has
-  `identity`, `turns` (served requests), `inputTokens`, `outputTokens`, `cacheReadTokens`,
-  `cacheWriteTokens`, `firstSeen` and `lastSeen`. A session can use several accounts; this is the
-  exact split. Empty without `gateway-session`.
-- `sessionIdentity`: what `identity` held before (the raw
-  `AI_PROFILE_SWITCHER_SESSION` marker: a login, pool or T3 home name), or `null`.
+**The answer has no process list.** The console reads no process table for this route. Older
+versions also sent `processes` and `scannedAt`, the agent processes of the console node. Those
+fields are removed (5 Dec 2026). Every agent of that node is already counted through the gateway.
+A client must read `gateway.total` and `gateway.asOf`.
 
 ```jsonc
 {
@@ -239,28 +212,7 @@ session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
     "notes": [],               // for example "agent pods not read: access denied by the cluster"
     "error": null,
     "asOf": "2026-11-30T02:00:00.000Z"
-  },
-  "processes": [             // the console node only, never counted
-    {
-      "pid": 4242,
-      "tool": "claude",          // best-effort binary basename match
-      "identity": "work",        // the real login now (see above)
-      "pool": null,              // or the swap pool name
-      "identitySource": "session-marker",
-      "sessionId": null,         // the id the tool sends to the gateway, or null
-      "activeIdentity": null,    // set with identitySource "gateway-session"
-      "identities": [],          // per account split with identitySource "gateway-session"
-      "sessionIdentity": "work", // the raw wrapper marker, or null
-      "cwd": "/home/me/Projects/foo",
-      "startedAt": "2026-08-25T10:00:00Z",
-      "command": "claude --identity=work",
-      "wrapped": true,           // present only when the marker env was found
-      "identityEnv": {           // per-identity config-dir env vars, when present
-        "CODEX_HOME": "/home/me/.codex/identities/work"
-      }
-    }
-  ],
-  "scannedAt": "2026-08-25T12:00:00Z"
+  }
 }
 ```
 

@@ -92,31 +92,7 @@ export interface StatusResponse {
   sessionsSource?: "store" | "files";
 }
 
-/* Processes */
-
-export interface ProcessInfo {
-  pid: number;
-  tool: string | null;
-  identity: string | null;
-  cwd: string | null;
-  startedAt: string | null;
-  command: string;
-  /** True when the process carries the wrapper's session marker (a wrapped
-   * session; the spend guard's kill candidates are exclusively these). */
-  wrapped?: boolean;
-  identityEnv?: Record<string, string>;
-  /** Swap pool the agent runs through, or null for a direct login. `identity` is the real login now (the member in use for a pool). */
-  pool?: string | null;
-  identitySource?: "session-marker" | "config-dir" | "pool-active" | "gateway-session" | "gateway-ledger" | "unresolved";
-  /** The id the tool sends to the gateway for this session, or null. */
-  sessionId?: string | null;
-  /** The account that served the latest request of the session (gateway sessions only). */
-  activeIdentity?: string | null;
-  /** Each account the gateway served for the session, newest first, with turns and tokens by type. */
-  identities?: Array<{ identity: string; turns: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; firstSeen: string; lastSeen: string }>;
-  /** The raw wrapper marker (the value `identity` held before). */
-  sessionIdentity?: string | null;
-}
+/* Running agents */
 
 /** The running agents of one gateway app and provider. */
 export interface GatewayAgentGroup {
@@ -181,10 +157,8 @@ export interface GatewaySessionsResponse {
   asOf: string;
 }
 
+/** `GET /api/processes`: the running agents, counted from the gateway session ledger only. */
 export interface ProcessesResponse {
-  /** The agent processes of the console pod only. Never part of the count. */
-  processes: ProcessInfo[];
-  scannedAt: string;
   gateway: GatewayAgents;
 }
 
