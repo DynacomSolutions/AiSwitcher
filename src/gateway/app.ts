@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { isUnknownZaiClaudeModel } from "../identities/model-pricing.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
 import { isAutoResetProvider, type AutoResetProvider } from "./auto-reset-view.ts";
@@ -1015,17 +1014,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
-  if (app.provider === "zai" && !side && req.method === "POST") {
-    // The full scan sees the last model field. The stream head can only see the first.
-    if (body.kind === "stream") {
-      void body.stream.cancel().catch(() => undefined);
-      return reject(413, "request too large to verify the Z.ai model", identityForRow, model, undefined, "body_too_large");
-    }
-    if (model !== undefined && isUnknownZaiClaudeModel(model)) {
-      deps.metrics.rejection(app.name, "model");
-      return reject(404, "unknown model for Z.ai. Use a GLM model or an Opus, Sonnet or Haiku alias.", identityForRow, model, "model", "model_not_found");
-    }
-  }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   // Use the cached live model list for thinking-level mapping; on a cold or invalidated cache,

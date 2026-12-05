@@ -46,7 +46,7 @@ const ANTHROPIC_NOT_FOUND = JSON.stringify({ type: "error", error: { type: "not_
 let store: RecordingStore;
 let ledger: LedgerBuffer;
 let urls: string[];
-let reply: () => Response;
+let reply: (body: RequestInit["body"]) => Response | Promise<Response>;
 let deps: GatewayDeps;
 let tokens: Record<string, string>;
 let origInfo: typeof console.info;
@@ -72,9 +72,9 @@ beforeEach(() => {
     creds: { get: async (_p: string, member: string) => ({ identity: member, accessToken: "SYNTHETIC_FIXTURE-zai-key-0001" }) } as unknown as GatewayDeps["creds"],
     usageFor: async () => undefined,
     poolMembers: async () => ["a"],
-    fetch: (async (input: string | URL | Request) => {
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       urls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-      return reply();
+      return reply(init?.body);
     }) as typeof fetch,
     now: () => NOW,
     metrics: noopMetrics,
@@ -196,24 +196,73 @@ describe("an Anthropic-style zai app", () => {
     expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
   });
 
-  test.each(["claude-3-opus-20240229", "claude-fable-5", "claude-sonnet-unknown"])("rejects the unknown alias %s before forwarding", async (model) => {
+  test.each([
+    "claude-3-5-haiku-20241022",
+    "claude-3-7-sonnet-20250219",
+    "claude-3-opus-20240229",
+    "claude-sonnet-4-5-latest",
+    "claude-3-5-haiku-latest",
+    "claude-opus-4-5@20251101",
+    "claude-sonnet-4.5",
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-5[1m]",
+    "claude-fable-5",
+    "claude-sonnet-unknown",
+  ])("forwards %s unchanged and records the session without a guessed price", async (model) => {
     await addApp(app("agents-zai", "anthropic"));
-    const res = await post("agents-zai", "/v1/messages", { model, messages: [] });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-ais-gateway-error")).toBe("model_not_found");
-    expect(await res.json()).toMatchObject({ error: { type: "not_found_error", message: expect.stringContaining("unknown model for Z.ai") } });
-    expect(urls).toEqual([]);
+    const sessionKey = "SYNTHETIC_FIXTURE-zai-session";
+    const body = { model, messages: [], metadata: { user_id: JSON.stringify({ session_id: sessionKey }) } };
+    reply = async (sent) => {
+      expect(await new Response(sent).text()).toBe(JSON.stringify(body));
+      return Response.json({ type: "message", usage: { input_tokens: 12, output_tokens: 34 } });
+    };
+    const res = await post("agents-zai", "/v1/messages", body);
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
+    const recorded = await rows();
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({ identity: "a", sessionKey, model, requestedModel: model, status: "ok", inputTokens: 12, outputTokens: 34 });
+    expect(recorded[0]?.estCostUsd).toBeUndefined();
   });
 
-  test("rejects a body above the verification limit before forwarding", async () => {
+  test("streams a body larger than the replay limit to Z.ai", async () => {
     await addApp(app("agents-zai", "anthropic"));
+    const encoder = new TextEncoder();
+    const start = encoder.encode('{"model":"claude-sonnet-4-5-latest","messages":[{"role":"user","content":"');
+    const chunk = new Uint8Array(1024 * 1024).fill(0x61);
+    const end = encoder.encode('"}]}');
+    const chunkCount = Math.ceil(REPLAY_LIMIT_BYTES / chunk.length);
+    let remaining = chunkCount;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(start);
+      },
+      pull(controller) {
+        if (remaining > 0) {
+          controller.enqueue(chunk);
+          remaining--;
+        } else {
+          controller.enqueue(end);
+          controller.close();
+        }
+      },
+    });
+    reply = async (sent) => {
+      expect(sent).toBeInstanceOf(ReadableStream);
+      const reader = (sent as ReadableStream<Uint8Array>).getReader();
+      let bytes = 0;
+      for (let part = await reader.read(); !part.done; part = await reader.read()) bytes += part.value.length;
+      expect(bytes).toBe(start.length + chunkCount * chunk.length + end.length);
+      return Response.json({});
+    };
     const res = await createGatewayApp(deps).request("http://gw.test/agents-zai/v1/messages", {
       method: "POST",
-      body: '{"model":"claude-sonnet-5-5"}',
-      headers: { authorization: `Bearer ${tokens["agents-zai"]}`, "content-length": String(REPLAY_LIMIT_BYTES + 1) },
+      body,
+      headers: { authorization: `Bearer ${tokens["agents-zai"]}` },
     });
-    expect(res.status).toBe(413);
-    expect(urls).toEqual([]);
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
+    await res.arrayBuffer();
   });
 
   test("POST /v1/messages goes to the Anthropic base with the anthropic tap", async () => {

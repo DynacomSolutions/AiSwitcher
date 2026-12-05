@@ -94,8 +94,19 @@ describe("the vendor price rules", () => {
     expect(per("zai", "claude-haiku-5-5", "outputTokens")).toBeCloseTo(0.5, 6);
   });
 
-  test("an unknown Z.ai alias has no inferred price", () => {
-    const model = "claude-fable-5";
+  test.each([
+    "claude-3-5-haiku-20241022",
+    "claude-3-7-sonnet-20250219",
+    "claude-3-opus-20240229",
+    "claude-sonnet-4-5-latest",
+    "claude-3-5-haiku-latest",
+    "claude-opus-4-5@20251101",
+    "claude-sonnet-4.5",
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-5[1m]",
+    "claude-fable-5",
+    "claude-sonnet-unknown",
+  ])("Z.ai alias %s has no inferred price", (model) => {
     expect(per("zai", model, "inputTokens")).toBeUndefined();
     const observed = [{ provider: "zai", model }];
     const view = buildPricingResponse({ fetchedAt: 0, prices: {} }, observed, observed);
