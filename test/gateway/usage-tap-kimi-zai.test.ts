@@ -8,6 +8,7 @@ import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/
 
 /** Synthetic end-to-end proof: the usage tap records tokens for Kimi and Z.ai answers, and a request with no tap result is visible. */
 const NOW = new Date("2026-12-05T08:00:00.000Z");
+const SESSION_KEY = "kimi-chat-SYNTHETIC_FIXTURE";
 const sse = (...events: unknown[]): string => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
 
 async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200, requestModel = "m-synthetic", opts: { stream?: ReadableStream<Uint8Array>; cancelAfterFirstChunk?: boolean; reqBody?: string; method?: "GET" | "POST" } = {}) {
@@ -48,7 +49,7 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
   } as unknown as GatewayDeps;
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${path}`, {
     method: opts.method ?? "POST",
-    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "x-session-id": SESSION_KEY },
     ...(opts.method !== "GET" ? { body: opts.reqBody ?? JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }) } : {}),
   });
   let responseBody: string | undefined;
@@ -87,13 +88,48 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       model: kimiModel, inputTokens: 40, outputTokens: 6, cacheReadTokens: 10, cacheWriteTokens: 0,
-      reasoningTokens: 3, routeKind: "model", status: "ok", streamed: stream,
+      reasoningTokens: 3, routeKind: "model", status: "ok", streamed: stream, identity: "alice", sessionKey: SESSION_KEY,
     });
     expect(rows[0]?.estCostUsd).toBeCloseTo((40 * 2 + 6 * 10 + 10 * 0.2) / 1_000_000, 12);
     expect(log).toMatchObject({ kind: "inference", tap: "ok" });
     expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
     expect(forwardedBody).toBe(reqBody);
     expect(responseBody).toBe(answer);
+  });
+
+  test.each([
+    ["negative", false, -1, 6, undefined],
+    ["fractional", true, 3.75, 6, 3],
+    ["above output", false, 9, 6, 6],
+    ["outside bigint range", true, 1e30, 6, 6],
+    ["above the safe integer limit", false, 1e30, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER],
+  ] as const)("Kimi chat handles a reasoning count that is %s", async (_label, stream, count, output, expected) => {
+    const reply = {
+      ...topAnswer,
+      usage: { ...topUsage, total_tokens: topUsage.prompt_tokens + output, completion_tokens: output, completion_tokens_details: { reasoning_tokens: count } },
+    };
+    const body = stream ? sse({ ...reply, choices: [] }) : JSON.stringify(reply);
+    const reqBody = JSON.stringify({ model: kimiModel, stream });
+    const { rows, responseBody } = await run(
+      "kimi", "openai", "/chat/completions", body, stream ? "text/event-stream" : "application/json", 200, kimiModel, { reqBody },
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ inputTokens: 40, outputTokens: output, identity: "alice", sessionKey: SESSION_KEY });
+    if (expected === undefined) expect(rows[0]).not.toHaveProperty("reasoningTokens");
+    else expect(rows[0]?.reasoningTokens).toBe(expected);
+    expect(responseBody).toBe(body);
+  });
+
+  test("Kimi chat JSON without usage keeps the row and reports no usage", async () => {
+    const reply = { model: kimiModel, choices: topAnswer.choices };
+    const reqBody = JSON.stringify({ model: kimiModel, stream: false });
+    const { rows, taps } = await run("kimi", "openai", "/chat/completions", JSON.stringify(reply), "application/json", 200, kimiModel, { reqBody });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, identity: "alice", sessionKey: SESSION_KEY,
+    });
+    expect(rows[0]).not.toHaveProperty("reasoningTokens");
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "none", format: "json" }]);
   });
 
   test.each([
