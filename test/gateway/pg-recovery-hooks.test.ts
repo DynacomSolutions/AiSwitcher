@@ -28,7 +28,7 @@ describe("leader close hook (fake driver)", () => {
       made.push(rec);
       const conn = ((strings: TemplateStringsArray) => Promise.resolve(/pg_try_advisory_lock/.test(templateText(strings)) ? [{ got: true }] : [{ x: 1 }])) as unknown as Record<string, unknown>;
       conn.close = async () => void (rec.closed += 1);
-      const pool = { reserve: async () => conn, close: async () => undefined };
+      const pool = { reserve: async () => conn, close: async () => void (rec.closed += 1) };
       return pool as never;
     };
     return { open, made };
@@ -66,14 +66,36 @@ describe("leader close hook (fake driver)", () => {
     expect(metrics.leaderValue("w", "gateway")).toBe(0);
   });
 
-  test("the plain leader pool sends no application_name; the named one sends <workload>-session", () => {
+  test("a late close from the old session leaves the new leader in place", async () => {
+    const { open, made } = leaderDriver();
+    const metrics = new DatabaseMetrics();
+    const leader = new PgLeader("postgres://unused", 60_000, 50, { workload: "w", metrics, open });
+    try {
+      expect(await leader.tick()).toBe(true);
+      const oldClose = (made[0]!.options as { onclose: () => void }).onclose;
+      oldClose();
+      expect(await leader.tick()).toBe(true);
+
+      oldClose();
+      expect(leader.isLeader()).toBe(true);
+      expect(metrics.leaderValue("w", "gateway")).toBe(1);
+      expect(made).toHaveLength(2);
+      expect(made[1]!.closed).toBe(0);
+    } finally {
+      await leader.stop();
+    }
+  });
+
+  test("the plain leader pool sends no application_name; the named one sends <workload>-session", async () => {
     const plain = leaderSqlOptions("w", false, quiet) as Record<string, unknown>;
     expect(plain.max).toBe(1);
     expect("connection" in plain).toBe(false);
     expect(leaderSqlOptions("w", true, quiet)).toMatchObject({ max: 1, connection: { application_name: "w-session" } });
     const { open, made } = leaderDriver();
-    new PgLeader("postgres://unused", 60_000, 50, { workload: "w", open });
+    const leader = new PgLeader("postgres://unused", 60_000, 50, { workload: "w", open });
+    await leader.tick();
     expect("connection" in made[0]!.options).toBe(false);
+    await leader.stop();
   });
 });
 

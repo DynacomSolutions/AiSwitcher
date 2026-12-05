@@ -39,8 +39,10 @@ export function leaderSqlOptions(workload: string, named: boolean, onclose: () =
  * as the one reserved connection, which the leader keeps open for its whole life (a pinned session; it has no lifetime limit).
  */
 export class PgLeader {
-  private readonly sql: SQL;
+  private readonly openSql: (generation: number) => SQL;
   private readonly ownsSql: boolean;
+  private sql: SQL | undefined;
+  private generation = 0;
   private conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
   private leader = false;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -55,14 +57,16 @@ export class PgLeader {
     this.role = opts.role ?? GATEWAY_LEADER_ROLE;
     this.metrics = opts.metrics ?? databaseMetrics;
     this.ownsSql = !opts.sql;
-    if (opts.sql) this.sql = opts.sql;
-    else {
-      // The close hook drops leadership at once when the session is lost, instead of at the next tick (up to `tryMs` later).
+    this.openSql = (generation) => {
+      if (opts.sql) return opts.sql;
       const open = opts.open ?? ((u: string, o: PgOptions) => new SQL(u, o));
-      const raw = open(url, leaderSqlOptions(this.workload, opts.named === true, () => this.connectionLost()));
+      // Bun reports a close on the pool, so give each session its own pool and close hook.
+      const raw = open(url, leaderSqlOptions(this.workload, opts.named === true, () => {
+        if (!this.stopping && generation === this.generation) void this.disconnect();
+      }));
       // Counted on the session route (only when instrumented), so the dashboard shows it next to the lock holders.
-      this.sql = opts.instrumented ? instrumentSql(raw, { workload: this.workload, route: "session", metrics: this.metrics }) : raw;
-    }
+      return opts.instrumented ? instrumentSql(raw, { workload: this.workload, route: "session", metrics: this.metrics }) : raw;
+    };
     this.metrics.setLeader(this.workload, this.role, false);
   }
 
@@ -70,14 +74,18 @@ export class PgLeader {
     return this.leader;
   }
 
-  /** The server closed the leader's session: the advisory lock is gone, so this replica is no longer the leader. */
-  private connectionLost(): void {
-    if (this.stopping) return;
+  /** Clear this generation before closing it. No result or close from it can affect the next session. */
+  private async disconnect(unlock = false): Promise<void> {
+    const held = this.leader;
     const c = this.conn;
+    const sql = this.sql;
+    this.generation += 1;
     this.conn = undefined;
+    this.sql = undefined;
     this.setLeader(false);
-    // Best effort: free the dead handle. The next tick reserves a new connection.
-    if (c) void Promise.resolve(c.close()).catch(() => undefined);
+    if (c && held && unlock) await bounded(c`SELECT pg_advisory_unlock(hashtextextended(${LEADER_LOCK}, 0))`, this.callMs, "leader unlock").catch(() => undefined);
+    const close = this.ownsSql ? sql?.close({ timeout: 0 }) : c?.close();
+    if (close) await bounded(close, this.callMs, "leader close").catch(() => undefined);
   }
 
   private setLeader(value: boolean): void {
@@ -87,22 +95,25 @@ export class PgLeader {
 
   /** One attempt (also checks that a held lock's connection still answers). */
   async tick(): Promise<boolean> {
-    if (this.busy) return this.leader;
+    if (this.busy || this.stopping) return this.leader;
     this.busy = true;
+    const generation = this.generation;
     try {
-      this.conn ??= await bounded(this.sql.reserve(), this.callMs, "leader connection");
-      const c = this.conn;
+      const sql = this.sql ??= this.openSql(generation);
+      const c = this.conn ?? await bounded(sql.reserve(), this.callMs, "leader connection");
+      if (generation !== this.generation) {
+        if (!this.ownsSql) await bounded(c.close(), this.callMs, "leader close").catch(() => undefined);
+        return false;
+      }
+      this.conn = c;
       if (this.leader) {
         await bounded(c`SELECT 1`, this.callMs, "leader ping");
-        return true;
+        return this.leader;
       }
       const rows = await bounded(c`SELECT pg_try_advisory_lock(hashtextextended(${LEADER_LOCK}, 0)) AS got`, this.callMs, "leader lock");
-      this.setLeader(rows[0]?.got === true);
+      if (generation === this.generation) this.setLeader(rows[0]?.got === true);
     } catch {
-      this.setLeader(false);
-      const c = this.conn;
-      this.conn = undefined;
-      if (c) await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
+      if (generation === this.generation) await this.disconnect();
     } finally {
       this.busy = false;
     }
@@ -118,13 +129,6 @@ export class PgLeader {
   async stop(): Promise<void> {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
-    const held = this.leader;
-    this.setLeader(false);
-    const c = this.conn;
-    this.conn = undefined;
-    // Free the lock at once. Closing the connection frees it too, but only after the server ends the session.
-    if (c && held) await bounded(c`SELECT pg_advisory_unlock(hashtextextended(${LEADER_LOCK}, 0))`, this.callMs, "leader unlock").catch(() => undefined);
-    if (c) await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
-    if (this.ownsSql) await this.sql.close().catch(() => undefined);
+    await this.disconnect(true);
   }
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { DatabaseMetrics, DB_METRIC_NAMES } from "../../src/gateway/pg-db-metrics.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
+import { pgPoolOptions, sessionPgPoolMax } from "../../src/gateway/pg-pool.ts";
 
 describe("DatabaseMetrics", () => {
   test("every provisional metric is exposed under the one place that names it", () => {
@@ -39,5 +40,22 @@ describe("DatabaseMetrics", () => {
     m.refreshLockBusyInc("w");
     prom.sections.push(() => m.render());
     expect(await Promise.resolve(prom.render())).toContain('ais_database_refresh_lock_busy_total{workload="w"} 1');
+  });
+
+  test("the database go-live checklist gives the pool defaults and exact metric labels", async () => {
+    const doc = await Bun.file(new URL("../../docs/agents/gateway.md", import.meta.url)).text();
+    const checklist = doc.split("### Go-live checklist (cluster team)")[1] ?? "";
+    expect(checklist).toContain(`\`AIS_GATEWAY_PG_POOL_MAX\` (default ${pgPoolOptions({}, {}).max})`);
+    expect(checklist).toContain(`\`AIS_GATEWAY_SESSION_PG_POOL_MAX\` (default ${sessionPgPoolMax({})})`);
+
+    const m = new DatabaseMetrics();
+    m.sessionStatementOnTx("gateway-node", "set");
+    m.setNotifyAgeSource("gateway-node", () => 4.5);
+    const samples = m.render().filter((line) => !line.startsWith("#"));
+    expect(samples).toHaveLength(2);
+    for (const sample of samples) {
+      const selector = sample.split(" ")[0]!.replace(/="[^"]*"/g, "");
+      expect(checklist).toContain(`\`${selector}\``);
+    }
   });
 });
