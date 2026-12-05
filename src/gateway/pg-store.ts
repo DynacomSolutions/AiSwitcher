@@ -39,6 +39,7 @@ import usageProjectsDaily0036 from "./migrations/0036_usage_projects_daily.sql" 
 import usageProjectsSessionBackfill0037 from "./migrations/0037_usage_projects_session_backfill.sql" with { type: "text" };
 import usageRouteKind0038 from "./migrations/0038_usage_route_kind.sql" with { type: "text" };
 import geminiRequestLedgerView0039 from "./migrations/0039_gemini_request_ledger_view.sql" with { type: "text" };
+import geminiRequestLedgerView0040 from "./migrations/0040_gemini_request_ledger_view_agent_turns.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -94,6 +95,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0037_usage_projects_session_backfill", sql: usageProjectsSessionBackfill0037 },
   { version: "0038_usage_route_kind", sql: usageRouteKind0038 },
   { version: "0039_gemini_request_ledger_view", sql: geminiRequestLedgerView0039 },
+  { version: "0040_gemini_request_ledger_view_agent_turns", sql: geminiRequestLedgerView0040 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -531,6 +533,7 @@ export class PgGatewayStore implements GatewayStore {
       FROM gateway_usage
       WHERE ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
         AND session_key IS NOT NULL AND identity <> '-'
+        AND (route_kind IS NULL OR route_kind = 'model')
         AND (${filter.provider ?? null}::text IS NULL OR provider = ${filter.provider ?? null}::text)
         AND (${filter.app ?? null}::text IS NULL OR app = ${filter.app ?? null}::text)
         AND (${keys}::text[] IS NULL OR session_key = ANY(${keys}::text[]))

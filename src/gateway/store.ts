@@ -325,6 +325,8 @@ export class MemoryGatewayStore implements GatewayStore {
     for (const r of this.usage) {
       const t = Date.parse(r.ts);
       if (t < from || t >= to || !r.sessionKey || r.identity === "-") continue;
+      // Meta rows written before 5 Dec 2026 (model lists, usage reads) carry a session key but are not agent turns.
+      if (r.routeKind === "side" || r.routeKind === "account") continue;
       if ((filter.provider && r.provider !== filter.provider) || (filter.app && r.app !== filter.app) || (keys && !keys.has(r.sessionKey))) continue;
       if (filter.sessionPrefix && !r.sessionKey.startsWith(filter.sessionPrefix)) continue;
       const key = `${r.sessionKey}\u0000${r.provider}\u0000${r.app}\u0000${r.identity}`;

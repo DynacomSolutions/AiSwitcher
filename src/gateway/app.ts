@@ -651,12 +651,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let peekedUpload = false;
   /** Route kind recorded on the ledger row. Defaults to "side" until the route is classified in `run`. */
   let routeKind: RouteKind = "side";
+  /** True for a meta request (see `record`). Starts true: a refusal before the route is classified is not an agent turn. */
+  let metaCall = true;
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     recorded = true;
     const latencyMs = Math.round(performance.now() - started);
+    // Owner rule (5 Dec 2026): only a model call that serves an agent turn is `inference`. A model list, a usage or limit read, a token or
+    // profile read, a catalogue read and a refused path are `meta`: no session key, no ledger row, no runaway count. A meta call that the
+    // provider billed in tokens (an embedding, for example) still writes its row, without a session key, so real spend stays complete.
+    const inference = !metaCall;
     const c = counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
     const cost = counts ? estimateCostWarn(app.provider, { ...counts, model: counts.model ?? model }, log) : undefined;
     const row: UsageRow = {
@@ -674,7 +680,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       httpStatus,
       latencyMs,
       streamed,
-      ...(sessionKey ? { sessionKey } : {}),
+      ...(inference && sessionKey ? { sessionKey } : {}),
       ...(client ? { client } : {}),
       ...(project ? { project } : {}),
       ...(ttfbMs !== undefined ? { ttfbMs } : {}),
@@ -687,14 +693,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
     try {
-      deps.ledger.push(row);
+      if (inference || c.inputTokens + c.outputTokens + c.cacheReadTokens + c.cacheWriteTokens > 0) deps.ledger.push(row);
+      if (!inference) deps.metrics.metaRequest?.(app.name, app.provider, otelRouteKind === "model" ? "other" : otelRouteKind);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
       const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
-      const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
+      const runaway = !inference ? undefined : deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
       if (trace && deps.otel) {
         deps.otel.recordRootSpan({
@@ -832,6 +839,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         : isModelCall(req.method, rest) || (req.method.toUpperCase() === "POST" && adapter.modelFromPath?.(rest) !== undefined)
           ? "model"
           : "side";
+  // Only a route that is not a list, probe, account or served call is an agent turn (an unknown POST path is treated as one: it may be a model call).
+  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || /\/count_tokens\/?$/.test(rest);
+  if (!metaCall && routeKind === "side") routeKind = "model";
   otelRouteKind = route?.kind === "account"
     ? "account"
     : route?.kind === "serve"
@@ -2003,6 +2013,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * request to the next member. No tokens and no metric: the request itself keeps its one row and its one request count.
    */
   const noteRefusedAttempt = (member: string, httpStatus: number): void => {
+    if (metaCall) return; // a refused list or probe is meta: no ledger row
     try {
       deps.ledger.push({
         ts: deps.now().toISOString(),

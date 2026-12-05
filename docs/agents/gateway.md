@@ -486,6 +486,24 @@ back; meeting it is the app's job.
   ledger row with `route_kind` (`model`, `account` or `side`; migration `0038_usage_route_kind`). Account calls, model lists and served pool
   answers record `account` or `side` and never make an agent, while model-route refusals with no model name still count. Legacy rows with
   `route_kind` null fall back to the model/token rule.
+- Inference and meta requests (owner rule, 5 Dec 2026: "Enumerating model lists shouldn't be an agent session... agents are agents").
+  The gateway classifies every request in `record()` (`src/gateway/app.ts`) from its route class:
+  - `inference`: a model call (`routeKind` `model`) that produces output for an agent turn. Only inference writes a session key, a ledger
+    row (`gateway_usage`), a runaway observation and a Console session count.
+  - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
+    served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
+    list, search and speech side calls, Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads) and
+    refused paths. Meta requests create no session and no ledger row, even when the client sends a FIXED session header on every call
+    (the T3 OpenCode home sets `x-opencode-session: <app name>`). The `instance-token` route is an admin route: it never reaches `record()`.
+  - The one exception is spend: a meta call that the provider billed in tokens (an embedding, for example) still writes its row, with no
+    session key, so real spend stays complete.
+  - Every request log line has a field `kind` (`inference` or `meta`). Each meta request also adds one count to
+    `ais_gateway_meta_requests_total{app,provider,kind}`, where `kind` is the route class: `models_list`, `account`, `serve`, `side`,
+    `plain`, `deny` or `other` (a refusal before the route was classified). The existing request metrics still count every request.
+  - Reads of old data: `usageBySession` (the Console sessions and groups) leaves out rows with `route_kind` `side` or `account`, which
+    older gateways wrote with the app's fixed session key. Migration `0040_gemini_request_ledger_view_agent_turns` does the same for
+    `public.gemini_request_ledger_v` (same columns as 0039). Rows with a NULL route kind stay visible. The usage breakdown by model
+    keeps old meta rows until they age out: they are no longer written. Tests: `test/gateway/meta-not-session.test.ts`.
 - **bedrock** (anthropic or openai, AWS Bedrock; `src/gateway/providers/bedrock.ts`, added 3 Dec 2026): a gateway-only provider, DB-first, with
   no host file. The credential is a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) sent as `Authorization: Bearer <key>` (a static key,
   `refreshable: false`) and the AWS region it belongs to. One provider serves both endpoints, picked by the style of the app:

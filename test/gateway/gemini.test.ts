@@ -670,16 +670,8 @@ describe("gateway: Gemini pass-through", () => {
       expect(c.headers.get("user-agent")).toBe(CLIENT_UA);
       expect(c.headers.get("x-goog-api-client")).toBe("gl-go/1.0.0");
     }
-    const rows = await r.rows();
-    expect(rows).toHaveLength(2);
-    for (const row of rows) {
-      // A method that runs no model writes a row with the status only.
-      expect(row).toMatchObject({ provider: "gemini", identity: "a", status: "ok", httpStatus: 200, streamed: false, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
-      expect(row).not.toHaveProperty("model");
-      expect(row).not.toHaveProperty("estCostUsd");
-      expect(row).not.toHaveProperty("toolCalls");
-      expect(row).not.toHaveProperty("stopReason");
-    }
+    // A method that runs no model is meta (owner rule, 5 Dec 2026): it writes no ledger row.
+    expect(await r.rows()).toHaveLength(0);
     expect(requestLog(r).map((l) => l.method)).toEqual(["loadCodeAssist", "fetchAvailableModels"]);
   });
 
@@ -712,7 +704,8 @@ describe("gateway: Gemini pass-through", () => {
       expect(res.headers.get("x-ais-gateway-error")).toBe("no_project");
     }
     expect(r.calls).toHaveLength(0);
-    expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502], ["rejected", 502]]);
+    // The one method that runs no model is meta and writes no ledger row; the others do.
+    expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502]]);
   });
 
   test("a body that cannot take the member's project safely is refused before any call: 502 unsupported_request_body, and the upstream hears nothing", async () => {
@@ -727,7 +720,7 @@ describe("gateway: Gemini pass-through", () => {
       expect(res.headers.get("x-ais-gateway-error")).toBe("unsupported_request_body");
     }
     expect(r.calls).toHaveLength(0);
-    expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502], ["rejected", 502], ["rejected", 502]]);
+    expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502], ["rejected", 502]]); // the method that runs no model is meta: no row
     expect(JSON.stringify(r.logs)).not.toContain(CACHED);
   });
 
