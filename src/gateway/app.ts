@@ -1641,12 +1641,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && !sessionKeyIsQuoted && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
   let pinned: string | undefined;
   let affinityFailedOpen = false;
-  let pinReadFromStore = false;
+  let pinReadAt: number | undefined;
   if (affinity && affinitySession !== undefined) {
     try {
       const found = await affinity.lookup(app.provider, app.name, affinitySession);
       pinned = found.member;
-      pinReadFromStore = found.fromStore === true;
+      pinReadAt = found.readAt;
       affinityFailedOpen = found.failOpen;
     } catch {
       affinityFailedOpen = true; // Fail open: the normal pick.
@@ -1655,10 +1655,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned);
   while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
-  if (affinity && affinitySession !== undefined && pinned !== undefined && !pinReadFromStore && "identity" in picked && picked.identity !== pinned) {
+  if (affinity && affinitySession !== undefined && pinned !== undefined && !(pinReadAt !== undefined && affinity.recentRead(pinReadAt)) && "identity" in picked && picked.identity !== pinned) {
     // The preferred member could not serve. This replica may hold an old copy of the pin (another replica can have moved it within the trust
     // time), so read the store once, within the lookup budget, and prefer the stored member when it can serve. A lookup that read the store
-    // for this request already has the stored pin: no second read (it would cost the budget twice).
+    // a moment ago (younger than the lookup budget) already has the stored pin: no second read (it would cost the budget twice). After a
+    // wait for a short hold the read is older, so the store is read again: another request of the session may have moved the pin.
     const stored = await affinity.reread(app.provider, app.name, affinitySession);
     if (stored !== undefined && stored !== pinned) {
       pinned = stored;

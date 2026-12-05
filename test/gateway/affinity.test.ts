@@ -16,6 +16,7 @@ import {
   PoolAffinity,
   type AffinityConfig,
 } from "../../src/gateway/affinity.ts";
+import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { HoardKvClient } from "../../src/gateway/kv-cache.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics, PrometheusMetrics, type GatewayMetrics } from "../../src/gateway/metrics.ts";
@@ -130,7 +131,7 @@ describe("PoolAffinity store", () => {
     const two = new PoolAffinity(config(["gemini"]), kv.client, () => NOW.getTime());
     one.record("gemini", "pool-app", sid(1), "alice");
     await settle();
-    expect(await two.lookup("gemini", "pool-app", sid(1))).toEqual({ member: "alice", failOpen: false, fromStore: true });
+    expect(await two.lookup("gemini", "pool-app", sid(1))).toEqual({ member: "alice", failOpen: false, readAt: NOW.getTime() });
     expect(two.size).toBe(1);
   });
 
@@ -314,7 +315,7 @@ describe("PoolAffinity store", () => {
     expect(stored.size).toBe(1);
     delay = 0; // the store answers in time now
     const found = await a.lookup("claude", "p", sid(1));
-    expect(found).toEqual({ member: "bob", failOpen: false, fromStore: true }); // the real pin, not a clean miss
+    expect(found).toEqual({ member: "bob", failOpen: false, readAt: NOW.getTime() }); // the real pin, not a clean miss
     expect(a.record("claude", "p", sid(1), "bob", found.member)).toBe(true); // the pinned member served: the pin stays and nothing is written over it
     await settle();
     expect([...stored.values()].map((v) => (JSON.parse(v) as { member: string }).member)).toEqual(["bob"]);
@@ -599,6 +600,11 @@ interface HarnessOptions {
   loggedOut?: string[];
   by?: (member: string) => Response;
   throwingAffinity?: boolean;
+  /** A clock that the test moves (milliseconds). Default: the fixed `NOW`. */
+  clock?: { t: number };
+  sleep?: (ms: number) => Promise<void>;
+  /** A member whose credential fails with a short error (a short hold) while this returns true. */
+  credFail?: (member: string) => boolean;
 }
 
 function harness(spec: Spec, opts: HarnessOptions) {
@@ -607,7 +613,7 @@ function harness(spec: Spec, opts: HarnessOptions) {
   const usage = { ...opts.usage };
   const outcomes: Array<{ app: string; provider: string; outcome: string }> = [];
   const metrics: GatewayMetrics = { ...noopMetrics, affinity: (app, provider, outcome) => void outcomes.push({ app, provider, outcome }) };
-  const affinity = new PoolAffinity(config(opts.flags ?? []), opts.kv, () => NOW.getTime());
+  const affinity = new PoolAffinity(config(opts.flags ?? []), opts.kv, () => opts.clock?.t ?? NOW.getTime());
   const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "ns", provider: spec.provider, style: spec.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(opts.reserve ? { reservePercent: opts.reserve } : {}) };
   const t = generateToken();
   let ready: Promise<void> | undefined;
@@ -620,7 +626,7 @@ function harness(spec: Spec, opts: HarnessOptions) {
     ledger,
     affinity: opts.throwingAffinity ? ({ enabled: () => true, lookup: async () => { throw new Error("boom"); }, record: () => { throw new Error("boom"); } } as unknown as PoolAffinity) : affinity,
     creds: {
-      get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: `SYNTHETIC_FIXTURE-project-${identity}`, region: "eu-west-1" }),
+      get: async (_p: string, identity: string) => (opts.credFail?.(identity) ? Promise.reject(new GatewayCredentialError("refresh-failed", spec.provider, identity)) : { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: `SYNTHETIC_FIXTURE-project-${identity}`, region: "eu-west-1" }),
       loggedOut: async (_p: string, identity: string) => (opts.loggedOut ?? []).includes(identity),
     } as unknown as GatewayDeps["creds"],
     usageFor: async (_p: string, id: string) => live(usage[id] ?? 50),
@@ -630,10 +636,10 @@ function harness(spec: Spec, opts: HarnessOptions) {
       if (opts.by) return opts.by(member);
       return new Response(spec.answer, { headers: { "content-type": spec.provider === "gemini" ? "text/event-stream" : "application/json" } });
     }) as unknown as typeof fetch,
-    now: () => NOW,
+    now: () => (opts.clock ? new Date(opts.clock.t) : NOW),
     metrics,
     log: () => {},
-    sleep: async () => {},
+    sleep: opts.sleep ?? (async () => {}),
   } as unknown as GatewayDeps;
   const gateway = createGatewayApp(deps);
   return {
@@ -1002,6 +1008,72 @@ describe("follow-ups: the lookup that read the store is not read again; the clie
     expect(await h.send(sid(1))).toBe("bob");
     expect(h.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
     expect(h.rows.at(-1)!.sessionKey).toBe(sid(1));
+  });
+  test("a failover request that waited for a short hold reads the store again: another request moved the pin meanwhile, so the session does not go to a third member", async () => {
+    const kv = fakeKv();
+    const members = ["alice", "bob", "carol"];
+    const clock = { t: NOW.getTime() };
+    const one = harness(claude, { flags: ["claude"], usage: { alice: 5, bob: 40, carol: 50 }, members, kv: kv.client });
+    expect(await one.send(sid(1))).toBe("alice"); // the session is pinned to alice in the store
+    await settle();
+    const other = new PoolAffinity(config(["claude"]), kv.client, () => clock.t);
+    let carolFails = true;
+    const two = harness(claude, {
+      flags: ["claude"],
+      usage: { alice: 100, bob: 100, carol: 1 },
+      members,
+      kv: kv.client,
+      clock,
+      credFail: (member) => carolFails && member === "carol",
+      sleep: async (ms) => {
+        // While this request waits, another request of the session is served by bob and pins it.
+        other.record("claude", "pool-app", sid(1), "bob");
+        await settle();
+        two.setUsage({ alice: 100, bob: 10, carol: 1 });
+        carolFails = false;
+        clock.t += ms + 30_000;
+      },
+    });
+    await two.send(sid(99)); // carol's credential fails: a short hold on carol (the request goes to another member)
+    expect(await two.send(sid(1))).toBe("bob"); // alice is the stored pin but full; carol is held; the wait ends; bob is the stored pin now, not carol
+  });
+
+  test("session-key: a plain session_id nested in a tool input never replaces the real top-level id, and a user_id key outside metadata is not the client's", () => {
+    const enc = new TextEncoder();
+    const key = (v: unknown) => sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify(v)));
+    const tool = { role: "assistant", content: [{ type: "tool_use", input: { session_id: "model-made-0002" } }] };
+    expect(key({ session_id: "real-top-0001", messages: [tool] })).toEqual({ key: "real-top-0001", cacheKey: false, quoted: false });
+    // Only a nested id: it is reported as not the client's own (affinity ignores it).
+    expect(key({ messages: [tool] })).toEqual({ key: "model-made-0002", cacheKey: false, quoted: true });
+    // Gemini CLI request.session_id; a model-written user_id in function call args does not inject an id.
+    const inject = { functionCall: { args: { user_id: JSON.stringify({ session_id: "evil-inject-0006" }) } } };
+    expect(key({ request: { session_id: "gem-real-0005" }, tail: [inject] })).toEqual({ key: "gem-real-0005", cacheKey: false, quoted: false });
+    // The same inside a metadata object of a tool input is not metadata.user_id either.
+    expect(key({ request: { session_id: "gem-real-0005" }, tail: [{ functionCall: { args: { metadata: { user_id: JSON.stringify({ session_id: "evil-inject-0006" }) } } } }] })?.key).toBe("gem-real-0005");
+    // agy: a plain session_id in function call args does not beat request.sessionId.
+    expect(key({ request: { contents: [{ parts: [{ functionCall: { args: { session_id: "model-made-0003" } } }] }], sessionId: "agy-real-0004" } })).toEqual({ key: "agy-real-0004", cacheKey: false, quoted: false });
+    // Claude metadata.user_id still works with the model's own text around it, and braces inside strings do not confuse the depth.
+    const user = { metadata: { user_id: JSON.stringify({ device_id: "d", session_id: "claude-real-0007" }) } };
+    expect(key({ messages: [{ role: "user", content: "text with } and { and \"quotes\"" }, tool], ...user })?.key).toBe("claude-real-0007");
+  });
+
+  test("a late store error removes the miss marker: the next lookup fails open instead of giving a clean miss", async () => {
+    let mode: "missing" | "error" = "missing";
+    const client = new HoardKvClient({
+      baseUrl: KV_BASE,
+      log: () => {},
+      fetch: (async () => {
+        await settle(30);
+        return mode === "missing" ? new Response("nf", { status: 404 }) : new Response("busy", { status: 503 });
+      }) as unknown as typeof fetch,
+    });
+    const a = new PoolAffinity(config(["claude"], { lookupBudgetMs: 5 }), client, () => NOW.getTime());
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
+    await settle(60); // late "missing": the marker stands
+    mode = "error";
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: false }); // late again: the clean miss, the read has not ended yet
+    await settle(60); // the read ended with an error: the marker is gone
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
   });
 });
 

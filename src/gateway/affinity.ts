@@ -93,8 +93,8 @@ export interface AffinityLookup {
   member?: string;
   /** True when the store read failed or ran out of time. The request then uses the normal pick, and the caller must NOT record a pin for it. */
   failOpen: boolean;
-  /** True when this call read the pin from the shared store (not from memory). A second read for the same request would repeat it. */
-  fromStore?: boolean;
+  /** The time (ms) at which this call read the pin from the shared store, when it did (not when memory answered). See `recentRead`. */
+  readAt?: number;
 }
 
 type Read = { kind: "found"; stored: Stored } | { kind: "missing" } | { kind: "error" };
@@ -235,7 +235,10 @@ export class PoolAffinity {
       const outcome = await this.readWithinBudget(id, (r) => {
         if (r.kind === "found" && !this.l1.has(id)) this.adopt(id, r.stored.member, r.stored.at);
         else if (r.kind === "missing" && !this.l1.has(id)) this.noteMiss(id);
+        else if (r.kind === "error") this.misses.delete(id); // A store that now fails is not a clean miss: the next lookup fails open.
       });
+      // A late read gives the clean miss only while a marker lives (the store answered "missing" late before). The request cannot know
+      // whether this read is late with an error: a late error removes the marker, so the lookup after it fails open.
       if (outcome === "late") return { failOpen: !markerLive };
       if (outcome.kind === "error") return { failOpen: true };
       if (outcome.kind === "missing") {
@@ -243,10 +246,15 @@ export class PoolAffinity {
         return { failOpen: false };
       }
       this.adopt(id, outcome.stored.member, outcome.stored.at);
-      return { member: outcome.stored.member, failOpen: false, fromStore: true };
+      return { member: outcome.stored.member, failOpen: false, readAt: this.now() };
     } catch {
       return { failOpen: true };
     }
+  }
+
+  /** True when a store read at `readAt` is younger than the lookup budget: a second read for the same request would repeat it. */
+  recentRead(readAt: number): boolean {
+    return this.now() - readAt < this.cfg.lookupBudgetMs;
   }
 
   /**

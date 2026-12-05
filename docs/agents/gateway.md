@@ -173,9 +173,13 @@ Rules:
 
 - Only pool apps, only requests that carry an id known to name ONE conversation (`session-key.ts`): a header id
   (`x-claude-code-session-id`, `session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
-  `metadata.user_id`, Gemini `request.sessionId`). The tail of the body (last 4 KB) is searched for all `session_id` fields: the one inside
-  `metadata.user_id` wins (the last one), then the last plain one. A quoted copy in message text is the last choice, and for Gemini a quoted
-  result makes the gateway parse the whole body for `request.sessionId`. The ledger uses the same choice. A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
+  `metadata.user_id`, Gemini `request.sessionId`). The tail of the body (last 4 KB) is searched for all id fields, in this order: the
+  `session_id` inside `metadata.user_id` (the last one; `user_id` counts only inside an object named `metadata`, at the top level or one
+  level in), the `_session_` suffix inside `metadata.user_id` (older Claude Code), the last plain `session_id`, the last `request.sessionId`,
+  `prompt_cache_key`, any `_session_` suffix. A plain field counts only at the top level or one level in (`request.session_id`): a field
+  deeper (a tool input or function call that the model wrote) never replaces the real id. Such a field, and a quoted copy in message text,
+  are the last choice and are marked `quoted`; for Gemini a `quoted` result makes the gateway parse the whole body for `request.sessionId`.
+  The ledger uses the same choice. A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
   Grok, Kimi, Z.AI, SubQ and OpenCode it can be one value per user or project, so all new conversations of that user would take
   an old pin. An escaped `session_id` that sits in message text (not in `metadata.user_id`) is ignored too. The ledger still records
   both keys. A request with no usable id goes through the normal pick. The gateway never derives
@@ -231,11 +235,14 @@ value is the member name and the write time. The KV expires it by TTL.
   so a replica that starts late in the life of a pin still refreshes it in time. The stored pin lives at least half a TTL (3 h) after the last served request, and the memory pin a full TTL.
 - When the preferred member cannot serve, the replica reads the KV once more (within the lookup budget) before it picks, and prefers the
   stored member if that one can serve. A replica with an old copy therefore does not move the session to a third member. This holds
-  within the lookup budget only: a KV that is slow or fails gives no stored pin, and the normal pick runs. The read is skipped when the
-  lookup of the same request already read the KV (`fromStore`), so a failover request does not pay the budget twice.
+  within the lookup budget only: a KV that is slow or fails gives no stored pin, and the normal pick runs. The read is skipped only when the
+  lookup of the same request read the KV less than one lookup budget ago (`readAt`), so a failover request does not pay the budget twice.
+  After a wait for a short hold (up to 90 s) the lookup is older, so the KV is read again: another request of the session may have moved
+  the pin during the wait.
 - A KV that answers slower than the lookup budget still gives a clean miss: the late "missing" answer is kept for 30 s, so the next
   request can pin the session. The marker does not skip the read: each lookup still reads within the budget. A pin that another replica
-  wrote in the meantime is found and adopted. Only a read that is late again gives the clean miss.
+  wrote in the meantime is found and adopted. Only a read that is late again gives the clean miss. A late read that ends with an error removes the marker, so the lookup after it
+  fails open (the request that waited cannot know the read ended in an error).
 - The background read of a pin that stays sets its write time from the stored write time (not the larger of the two). A failed write
   therefore does not count as done, and the next served request writes again.
 - The KV has no compare-and-swap. Two replicas that pin one new session at the same time write twice: the last write wins, and both
