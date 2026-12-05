@@ -176,6 +176,7 @@ Rules:
   `metadata.user_id`, Gemini `request.sessionId`). The tail of the body (last 4 KB) is searched for all id fields, in this order: the
   `session_id` or legacy `_session_` suffix inside `metadata.user_id`, the last plain `session_id`, the last `request.sessionId`, and
   `prompt_cache_key`. For Claude, the tail must contain the full top-level `metadata` object. Its direct `user_id` field must be a string.
+  The scan skips an incomplete string at the start of the tail.
   A plain field counts only at the top level or one level in (`request.session_id`): a field
   deeper (a tool input or function call that the model wrote) never replaces the real id. Such a field, and a quoted copy in message text,
   are the last choice and are marked `quoted`; for Gemini a `quoted` result makes the gateway parse the whole body for `request.sessionId`.

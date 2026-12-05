@@ -64,6 +64,7 @@ describe("session key", () => {
     const padding = "é".repeat(BODY_TAIL_BYTES / 2);
     expect(bodyKey({ metadata, padding })).toBeUndefined();
     expect(bodyKey({ metadata: { padding, ...metadata } })).toBeUndefined();
+    expect(bodyKey({ metadata: { user_id: JSON.stringify({ padding, session_id: SID }) } })).toBeUndefined();
     expect(bodyKey({ padding, metadata })).toBe(SID);
   });
 

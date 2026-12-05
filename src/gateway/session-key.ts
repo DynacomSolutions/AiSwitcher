@@ -84,19 +84,27 @@ const lastOf = <T>(list: T[], test: (v: T) => boolean): T | undefined => {
   return undefined;
 };
 
-/** Locate a complete top-level metadata object from the end, where the JSON nesting and string state are known. */
-function claudeMetadata(tail: string): { start: number; end: number } | undefined {
-  const starts = new Set(Array.from(tail.matchAll(METADATA_OPEN), (m) => m.index + m[0].length - 1));
-  if (starts.size === 0) return undefined;
+/** Scan backwards from the known JSON end state to find metadata and any string cut by the tail boundary. */
+function scanTail(tail: string, truncated: boolean): { metadata?: { start: number; end: number }; cutStringEnd: number } {
+  const starts = new Set(Array.from(tail.matchAll(METADATA_OPEN))
+    .filter((m) => !truncated || m.index > 0)
+    .map((m) => m.index + m[0].length - 1));
+  if (!truncated && starts.size === 0) return { cutStringEnd: 0 };
+  let metadata: { start: number; end: number } | undefined;
   let depth = 0;
   let end = 0;
+  let firstQuote = 0;
   let inString = false;
   for (let i = tail.length - 1; i >= 0; i--) {
     const c = tail[i];
     if (c === '"') {
       let before = i - 1;
       while (tail[before] === "\\") before--;
-      if ((i - 1 - before) % 2 === 0) inString = !inString;
+      if (truncated && before < 0) break;
+      if ((i - 1 - before) % 2 === 0) {
+        inString = !inString;
+        firstQuote = i;
+      }
       continue;
     }
     if (inString) continue;
@@ -104,11 +112,14 @@ function claudeMetadata(tail: string): { start: number; end: number } | undefine
       depth++;
       if (depth === 2) end = i + 1;
     } else if (c === "{" || c === "[") {
-      if (depth === 2 && starts.has(i)) return { start: i, end };
+      if (!metadata && depth === 2 && starts.has(i)) {
+        metadata = { start: i, end };
+        if (!truncated) break;
+      }
       depth--;
     }
   }
-  return undefined;
+  return { metadata, cutStringEnd: truncated && inString ? firstQuote + 1 : 0 };
 }
 
 function claudeMetadataSession(metadata: string): string | undefined {
@@ -141,17 +152,17 @@ function claudeMetadataSession(metadata: string): string | undefined {
 export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: string; cacheKey: boolean; quoted: boolean } | undefined {
   if (bytes.length === 0) return undefined;
   const tail = new TextDecoder().decode(bytes.subarray(Math.max(0, bytes.length - BODY_TAIL_BYTES)));
-  const userKeys = [...tail.matchAll(USER_ID_VALUE)];
-  const metadata = claudeMetadata(tail);
+  const { metadata, cutStringEnd } = scanTail(tail, bytes.length > BODY_TAIL_BYTES);
   if (metadata) {
     const key = claudeMetadataSession(tail.slice(metadata.start, metadata.end));
     if (key) return { key, cacheKey: false, quoted: false };
   }
   // Exclude session-like text inside user_id strings and fields inside metadata from the generic fallback.
-  const outsideMetadata = (m: RegExpMatchArray): boolean => !metadata || m.index! < metadata.start || m.index! >= metadata.end;
-  const sidAll = [...tail.matchAll(SESSION_ID_ALL)].filter((m) => SHAPE.test(m[1]!) && outsideMetadata(m)
+  const userKeys = [...tail.matchAll(USER_ID_VALUE)];
+  const eligible = (index: number): boolean => index >= cutStringEnd && (!metadata || index < metadata.start || index >= metadata.end);
+  const sidAll = [...tail.matchAll(SESSION_ID_ALL)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index)
     && !userKeys.some((user) => m.index > user.index && m.index < user.index + user[0].length));
-  const camelAll = [...tail.matchAll(CAMEL_SESSION_ID)].filter((m) => SHAPE.test(m[1]!) && outsideMetadata(m));
+  const camelAll = [...tail.matchAll(CAMEL_SESSION_ID)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index));
   const depth = depthsAt(tail, [...sidAll.filter((m) => !m[0].includes("\\")).map((m) => m.index), ...camelAll.map((m) => m.index)]);
   const own = (index: number): boolean => (depth.get(index) ?? Number.POSITIVE_INFINITY) <= OWN_FIELD_DEPTH;
   const plain = lastOf(sidAll, (m) => !m[0].includes("\\") && own(m.index));
@@ -159,7 +170,7 @@ export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: stri
   const camel = lastOf(camelAll, (m) => own(m.index));
   if (camel) return { key: camel[1]!, cacheKey: false, quoted: false };
   let key: string | undefined;
-  for (const m of tail.matchAll(PROMPT_CACHE_KEY)) key = m[1];
+  for (const m of tail.matchAll(PROMPT_CACHE_KEY)) if (eligible(m.index)) key = m[1];
   if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true, quoted: false };
   const other = sidAll.at(-1)?.[1] ?? camelAll.at(-1)?.[1];
   return other !== undefined ? { key: other, cacheKey: false, quoted: true } : undefined;
