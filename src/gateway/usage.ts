@@ -19,6 +19,8 @@ export interface UsageCounts {
   model?: string;
   inputTokens: number;
   outputTokens: number;
+  /** Reasoning tokens already included in outputTokens when the chat API reports them. */
+  reasoningTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
 }
@@ -71,9 +73,21 @@ const MAX_EVENT_BYTES = 1024 * 1024;
 export type UsageStatus = "ok" | "none" | "unparseable" | "overflow";
 
 type Obj = Record<string, unknown>;
+type ChatUsage = Obj & { prompt_tokens: number };
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const anthropicUsage = (root: Obj, msg: Obj): Obj | undefined => isObj(msg.usage) ? msg.usage : isObj(root.usage) ? root.usage : undefined;
+const hasChatPromptCount = (usage: unknown): usage is ChatUsage => isObj(usage) && num(usage.prompt_tokens) !== undefined;
+
+/** Use the top-level count first. A placeholder usage object does not hide a count in a choice. */
+function chatUsage(root: Obj): ChatUsage | undefined {
+  if (hasChatPromptCount(root.usage)) return root.usage;
+  if (!Array.isArray(root.choices)) return undefined;
+  for (const choice of root.choices) {
+    if (isObj(choice) && hasChatPromptCount(choice.usage)) return choice.usage;
+  }
+  return undefined;
+}
 
 /**
  * An error the provider reported inside a response that began with HTTP 200 (the status is already sent, so the
@@ -567,23 +581,14 @@ export class UsageTap {
   private applyChat(root: Obj): void {
     this.setModel(root.model);
     this.noteChatMeta(root);
-    // Moonshot (Kimi) puts the streamed usage inside the last choice (`choices[0].usage`), with or without `stream_options`; the
-    // standard place is the top level. The top level wins; the choice is the fallback. A chunk with neither changes nothing.
-    let u: unknown = root.usage;
-    if (!isObj(u) && Array.isArray(root.choices)) {
-      for (const choice of root.choices) {
-        if (isObj(choice) && isObj(choice.usage)) {
-          u = choice.usage;
-          break;
-        }
-      }
-    }
-    if (!isObj(u)) return;
-    const prompt = num(u.prompt_tokens);
-    if (prompt === undefined) return;
+    const u = chatUsage(root);
+    if (!u) return;
     // Moonshot reports the cached prompt tokens as `cached_tokens` on the usage object itself.
     const cached = (isObj(u.prompt_tokens_details) ? num(u.prompt_tokens_details.cached_tokens) : undefined) ?? num(u.cached_tokens);
-    this.setOpenAi(prompt, num(u.completion_tokens), cached);
+    this.setOpenAi(Math.floor(u.prompt_tokens), num(u.completion_tokens), cached);
+    const reasoning = isObj(u.completion_tokens_details) ? num(u.completion_tokens_details.reasoning_tokens) : undefined;
+    if (reasoning === undefined) delete this.counts.reasoningTokens;
+    else this.counts.reasoningTokens = reasoning;
   }
 
   private noteStop(v: unknown): void {

@@ -10,7 +10,7 @@ import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/
 const NOW = new Date("2026-12-05T08:00:00.000Z");
 const sse = (...events: unknown[]): string => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
 
-async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200, requestModel = "m-synthetic", opts: { stream?: ReadableStream<Uint8Array>; cancelAfterFirstChunk?: boolean; reqBody?: string } = {}) {
+async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200, requestModel = "m-synthetic", opts: { stream?: ReadableStream<Uint8Array>; cancelAfterFirstChunk?: boolean; reqBody?: string; method?: "GET" | "POST" } = {}) {
   const store = new MemoryGatewayStore();
   const written: UsageRow[] = [];
   const append = store.appendUsage.bind(store);
@@ -47,9 +47,9 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
     sleep: async () => {},
   } as unknown as GatewayDeps;
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${path}`, {
-    method: "POST",
+    method: opts.method ?? "POST",
     headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
-    body: opts.reqBody ?? JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }),
+    ...(opts.method !== "GET" ? { body: opts.reqBody ?? JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }) } : {}),
   });
   let responseBody: string | undefined;
   if (opts.cancelAfterFirstChunk) {
@@ -58,11 +58,55 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
     await reader.cancel();
     await new Promise((r) => setTimeout(r, 20));
   } else responseBody = await res.text();
-  await ledger.flush();
+  await ledger.close();
   return { rows: written, taps, status: res.status, forwardedBody, responseBody, log: logs.find((l) => l.event === "request") };
 }
 
 describe("usage tap through the gateway app, Kimi and Z.ai", () => {
+  const kimiModel = "kimi-for-coding";
+  const topUsage = {
+    prompt_tokens: 50, completion_tokens: 6, total_tokens: 56, cached_tokens: 10,
+    prompt_tokens_details: { cached_tokens: 10 }, completion_tokens_details: { reasoning_tokens: 3 },
+  };
+  const choiceUsage = { prompt_tokens: 50, completion_tokens: 6, cached_tokens: 10, completion_tokens_details: { reasoning_tokens: 3 } };
+  const topAnswer = { model: kimiModel, choices: [{ index: 0, message: { content: "x" } }], usage: topUsage };
+  const choiceAnswer = { model: kimiModel, usage: {}, choices: [{ index: 0, message: { content: "x" }, usage: choiceUsage }] };
+
+  test.each([
+    ["anthropic", true, "top-level", { ...topAnswer, choices: [] }],
+    ["openai", true, "choice", { ...choiceAnswer, choices: [{ index: 0, delta: {}, finish_reason: "stop", usage: choiceUsage }] }],
+    ["anthropic", false, "choice", choiceAnswer],
+    ["openai", false, "top-level", topAnswer],
+  ] as const)("Kimi %s app records chat usage (streamed=%s, %s)", async (style, stream, _location, event) => {
+    const first = { model: kimiModel, choices: [{ index: 0, delta: { content: "x" } }] };
+    const answer = stream ? sse(first, event) : JSON.stringify(event);
+    const reqBody = JSON.stringify({ model: kimiModel, stream });
+    const { rows, taps, log, forwardedBody, responseBody } = await run(
+      "kimi", style, "/v1/chat/completions", answer, stream ? "text/event-stream" : "application/json", 200, kimiModel, { reqBody },
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      model: kimiModel, inputTokens: 40, outputTokens: 6, cacheReadTokens: 10, cacheWriteTokens: 0,
+      reasoningTokens: 3, routeKind: "model", status: "ok", streamed: stream,
+    });
+    expect(rows[0]?.estCostUsd).toBeCloseTo((40 * 2 + 6 * 10 + 10 * 0.2) / 1_000_000, 12);
+    expect(log).toMatchObject({ kind: "inference", tap: "ok" });
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
+    expect(forwardedBody).toBe(reqBody);
+    expect(responseBody).toBe(answer);
+  });
+
+  test.each([
+    ["GET", "/v1/models", { data: [] }],
+    ["POST", "/v1/files", { status: "ok" }],
+  ] as const)("Kimi %s %s stays out of the ledger", async (method, path, body) => {
+    const { rows, taps, log, status } = await run("kimi", "anthropic", path, JSON.stringify(body), "application/json", 200, kimiModel, { method });
+    expect(status).toBe(200);
+    expect(log).toMatchObject({ kind: "meta" });
+    expect(rows).toEqual([]);
+    expect(taps).toEqual([]);
+  });
+
   test("Kimi chat stream with the usage in the last choice records its tokens", async () => {
     const answer = sse({ model: "kimi-for-coding", choices: [{ index: 0, delta: { content: "x" } }] }, { model: "kimi-for-coding", choices: [{ index: 0, delta: {}, finish_reason: "stop", usage: { prompt_tokens: 50, completion_tokens: 6, cached_tokens: 10 } }] });
     const { rows, taps, log } = await run("kimi", "openai", "/chat/completions", answer, "text/event-stream");
@@ -180,9 +224,9 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
   test("an answer without usage is counted as none, never silent", async () => {
     const secret = "sk-SYNTHETIC_FIXTURE-private-content";
     const answer = `event: response.created\ndata: {"response":{"id":"${secret}"}}\n\nevent: ${secret}\ndata: {"choices":[{"delta":{"content":"${secret}"},"index":1}]}\n\ndata: [DONE]\n\n`;
-    const { taps, log, responseBody } = await run("kimi", "openai", `/chat/completions?sample=${secret}`, answer, `text/event-stream; sample=${secret}`);
+    const { taps, log, responseBody } = await run("kimi", "anthropic", `/v1/chat/completions?sample=${secret}`, answer, `text/event-stream; sample=${secret}`);
     expect(log).toMatchObject({
-      tap: "none", method: "POST", path: "/tap-app/chat/completions", stream: true, includeUsageSet: false,
+      tap: "none", method: "POST", path: "/tap-app/v1/chat/completions", stream: true, includeUsageSet: false,
       upstreamContentType: "text/event-stream",
       responseShape: {
         format: "sse", events: ["response.created", "other"],

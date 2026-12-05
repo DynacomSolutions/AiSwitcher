@@ -213,6 +213,8 @@ export interface UsageRow {
   model?: string;
   inputTokens: number;
   outputTokens: number;
+  /** Part of outputTokens. Absent when the upstream gives no reasoning count. */
+  reasoningTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
   estCostUsd?: number;

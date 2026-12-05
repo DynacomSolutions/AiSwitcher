@@ -19,5 +19,7 @@ export const kimiAdapter: ProviderAdapter = {
   authHeaders: (cred) => ({ authorization: bearer(cred.accessToken) }),
   stripRequestHeaders: BASE_STRIP_HEADERS,
   refreshable: true,
-  usageStyle: (style) => (style === "anthropic" ? "anthropic" : "openai-chat"),
+  // The Kimi CLI uses Chat Completions even with an Anthropic-style app.
+  usageStyle: (style, rest) =>
+    style === "openai" || /^(?:\/v1)?\/chat\/completions\/?$/.test(rest ?? "") ? "openai-chat" : "anthropic",
 };
