@@ -36,7 +36,7 @@ function archiveFromEnv(env: Record<string, string | undefined>): TranscriptArch
   const features = dbFeaturesFromEnv(env, sessionUrlFromEnv(env, GATEWAY_SESSION_URL_ENV) !== undefined);
   const options = { max: 2, idleTimeout: 30, connectionTimeout: 10, ...(features.named ? { connection: { application_name: applicationName(workload, "tx") } } : {}) };
   const raw = new SQL(cfg.databaseUrl, options);
-  const startOperation = databaseMetrics.registerPool("console", options.max, true);
+  const { startOperation } = databaseMetrics.registerPool("console", options.max, true);
   const sql = instrumentSql(raw, {
     workload,
     route: "tx",

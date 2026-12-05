@@ -114,6 +114,7 @@ export function routePoolOptions(workload: string, route: DbRouteLabel, env: Env
 }
 
 export interface DbRoutes {
+  close(): Promise<void>;
   /** Pool for every ordinary statement. On the unsplit setup this is also the session pool. */
   readonly tx: SQL;
   /** Pool for work that holds a connection (`reserve`): the refresh lock holders. */
@@ -149,33 +150,38 @@ export function openDbRoutes(init: DbRoutesInit): DbRoutes {
   const split = init.sessionUrl !== undefined && init.sessionUrl !== "";
   const features = dbFeaturesFromEnv(env, split);
   const guard = createRouteGuard(metrics, init.guard);
-  const pool = (url: string, route: DbRouteLabel, extra?: RoutePoolExtra): SQL => {
+  const pool = (url: string, route: DbRouteLabel, extra?: RoutePoolExtra) => {
     const options = routePoolOptions(init.workload, route, env, extra, features.named);
-    const sql = open(url, options);
+    const raw = open(url, options);
     const app = route === "session" ? (init.metricsApp === "gateway-node" ? "gateway-node-session" : undefined) : init.metricsApp;
-    const main = app !== undefined && route !== "session";
-    const startOperation = app ? metrics.registerPool(app, options.max, main) : undefined;
-    if (!features.instrument && !main) return sql;
-    return instrumentSql(sql, {
+    const registration = app ? metrics.registerPool(app, options.max, route !== "session") : undefined;
+    const startOperation = registration?.startOperation;
+    const sql = features.instrument || startOperation ? instrumentSql(raw, {
       workload: init.workload,
       route,
       metrics,
       statements: features.instrument,
       ...(route === "tx" ? { guard } : {}),
-      startOperation: main ? startOperation : undefined,
-    });
+      startOperation,
+    }) : raw;
+    const close = async (): Promise<void> => {
+      await raw.close().catch(() => undefined);
+      registration?.unregister();
+    };
+    return { sql, close };
   };
   if (!split) {
-    const sql = pool(init.txUrl, "single", init.poolExtra?.tx);
-    return { tx: sql, session: sql, split: false, txUrl: init.txUrl, sessionUrl: init.txUrl, workload: init.workload, features };
+    const { sql, close } = pool(init.txUrl, "single", init.poolExtra?.tx);
+    return { close, tx: sql, session: sql, split: false, txUrl: init.txUrl, sessionUrl: init.txUrl, workload: init.workload, features };
   }
   const tx = pool(init.txUrl, "tx", init.poolExtra?.tx);
   const session = pool(init.sessionUrl!, "session", init.poolExtra?.session);
-  return { tx, session, split: true, txUrl: init.txUrl, sessionUrl: init.sessionUrl!, workload: init.workload, features };
+  const close = async (): Promise<void> => { await Promise.all([tx.close(), session.close()]); };
+  return { close, tx: tx.sql, session: session.sql, split: true, txUrl: init.txUrl, sessionUrl: init.sessionUrl!, workload: init.workload, features };
 }
 
 export async function closeDbRoutes(routes: DbRoutes): Promise<void> {
-  await Promise.all([routes.tx.close().catch(() => undefined), routes.split ? routes.session.close().catch(() => undefined) : undefined]);
+  await routes.close();
 }
 
 const shared = new Map<string, { routes: DbRoutes; users: number }>();

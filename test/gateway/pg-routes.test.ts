@@ -176,6 +176,18 @@ describe("openDbRoutes", () => {
     expect((made[1]!.options as { maxLifetime?: number }).maxLifetime).toBe(1);
   });
 
+  test("adds capacity for pools with the same app and removes it when each closes", async () => {
+    const { open } = opener();
+    const metrics = new DatabaseMetrics();
+    const a = openDbRoutes({ txUrl: "postgres://a/db", workload: "w", metricsApp: "gateway-node", env: { AIS_GATEWAY_PG_POOL_MAX: "3" }, open, metrics });
+    const b = openDbRoutes({ txUrl: "postgres://b/db", workload: "w", metricsApp: "gateway-node", env: { AIS_GATEWAY_PG_POOL_MAX: "4" }, open, metrics });
+    expect(metrics.renderPgPools()).toContain('ais_pg_pool_max{app="gateway-node"} 7');
+    await closeDbRoutes(a);
+    expect(metrics.renderPgPools()).toContain('ais_pg_pool_max{app="gateway-node"} 4');
+    await closeDbRoutes(b);
+    expect(metrics.renderPgPools().join("\n")).not.toContain('ais_pg_pool_max{app="gateway-node"}');
+  });
+
   test("the shared routes are one object per key and close when the last user releases them", async () => {
     const { open, made } = opener();
     const init = { txUrl: "postgres://a/shared", sessionUrl: "postgres://b/shared", workload: "w-shared", env: {}, open, metrics: new DatabaseMetrics() };

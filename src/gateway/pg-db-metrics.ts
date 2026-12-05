@@ -27,7 +27,17 @@ export const DB_METRIC_NAMES = {
 /** Route label values. `single` is the unsplit setup (no session URL set): one pool serves both kinds of work. */
 export type DbRouteLabel = "session" | "tx" | "single";
 export type PgPoolApp = "gateway-node" | "gateway-node-session" | "console" | "transcript-ship";
-type DedicatedConnections = Record<"leader" | "listen", boolean>;
+type DedicatedConnections = { listen: boolean; leader?: boolean };
+
+interface PoolRegistration {
+  startOperation?: () => () => void;
+  unregister(): void;
+}
+
+interface PoolCapacity {
+  max: number;
+  trackOperations: boolean;
+}
 
 /** Seconds buckets for one statement: from a warm index read to a slow rollup chunk. */
 export const OPERATION_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30] as const;
@@ -42,28 +52,34 @@ export class DatabaseMetrics {
   private readonly sessionOnTx = new Counter(DB_METRIC_NAMES.sessionOnTx, "Session-only statements attempted on the transaction route (must stay at zero).");
   private readonly operations = new Map<string, Histogram>();
   private readonly notifyAges = new Map<string, () => number>();
-  private readonly pools = new Map<PgPoolApp, { max: number; inflight: number; peak: number; trackOperations: boolean }>();
+  private readonly pools = new Map<PgPoolApp, { active: Set<PoolCapacity>; inflight: number; peak: number }>();
 
-  registerPool(app: PgPoolApp, max: number, trackOperations: boolean): () => () => void {
-    const pool = this.pools.get(app) ?? { max, inflight: 0, peak: 0, trackOperations };
-    pool.max = max;
-    this.pools.set(app, pool);
-    return () => {
-      pool.inflight += 1;
-      pool.peak = Math.max(pool.peak, pool.inflight);
-      return () => { pool.inflight -= 1; };
-    };
+  registerPool(app: PgPoolApp, max: number, trackOperations: boolean): PoolRegistration {
+    const state = this.pools.get(app) ?? { active: new Set<PoolCapacity>(), inflight: 0, peak: 0 };
+    const pool = { max, trackOperations };
+    state.active.add(pool);
+    this.pools.set(app, state);
+    const registration: PoolRegistration = { unregister: () => { state.active.delete(pool); } };
+    if (trackOperations) {
+      registration.startOperation = () => {
+        state.inflight += 1;
+        state.peak = Math.max(state.peak, state.inflight);
+        return () => { state.inflight -= 1; };
+      };
+    }
+    return registration;
   }
 
   renderPgPools(): string[] {
     const max = new Gauge(DB_METRIC_NAMES.poolMax, "Configured maximum connections for the PostgreSQL pool.");
     const inflight = new Gauge(DB_METRIC_NAMES.operationsInflight, "Unsettled operations on the main PostgreSQL pool, including driver queue time.");
     const peak = new Gauge(DB_METRIC_NAMES.operationsInflightPeak, "Highest number of unsettled main-pool operations since process start.");
-    for (const [app, pool] of this.pools) {
-      max.set({ app }, pool.max);
-      if (pool.trackOperations) {
-        inflight.set({ app }, pool.inflight);
-        peak.set({ app }, pool.peak);
+    for (const [app, state] of this.pools) {
+      const active = [...state.active];
+      if (active.length > 0) max.set({ app }, active.reduce((sum, pool) => sum + pool.max, 0));
+      if (active.some((pool) => pool.trackOperations)) {
+        inflight.set({ app }, state.inflight);
+        peak.set({ app }, state.peak);
       }
     }
     return [...max.render(), ...inflight.render(), ...peak.render()];

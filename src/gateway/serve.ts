@@ -784,7 +784,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), fileStore: pgCreds?.fileStore === true }) : undefined;
   const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named }) : undefined;
-  metrics.sections.push(() => databaseMetrics.render({ leader: leader?.connectionUp ?? false, listen: sharedListener.connectionUp }));
+  metrics.sections.push(() => databaseMetrics.render({ listen: sharedListener.connectionUp, ...(leader ? { leader: leader.connectionUp } : {}) }));
   // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It runs only against a real store, and only when the
   // routes are split (or AIS_DATABASE_HEARTBEAT=1). With the session URL unset no timer and no extra statement exists.
   const heartbeat = hooks.openStore ? undefined : createNotifyHeartbeat(dbRoutes.features, { listener: sharedListener, notify: (channel, payload) => sharedSql`SELECT pg_notify(${channel}, ${payload})`, workload: dbWorkload, sender: process.env.HOSTNAME ?? "gateway" });

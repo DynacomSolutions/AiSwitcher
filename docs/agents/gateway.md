@@ -2261,7 +2261,7 @@ The gateway, console and transcript shipper expose these PostgreSQL gauges on th
 
 | Metric | Meaning |
 | --- | --- |
-| `ais_pg_pool_max{app}` | Configured connection limit of the long-lived pool. |
+| `ais_pg_pool_max{app}` | Sum of the configured connection limits of registered pools for the app. |
 | `ais_pg_operations_inflight{app}` | Started queries and transactions on the main pool that have not settled. |
 | `ais_pg_operations_inflight_peak{app}` | Highest in-flight count since process start. A scrape does not reset it. |
 | `ais_pg_dedicated_connection_up{app,kind}` | 1 when the gateway holds the dedicated connection, else 0. `kind` is `leader` or `listen`. |
@@ -2271,11 +2271,14 @@ configured limit of the separate gateway session pool. The console reports its t
 The shipper reports its index pool after the start steps succeed. The optional shipper session route carries no work.
 Short-lived migration pools are outside this scope. The dedicated connection gauges use `app="gateway-node"`.
 The leader gauge tracks the reserved connection from a successful reservation, even if another replica holds the lock.
+The series is absent when the credential store is disabled.
 The LISTEN gauge reads 1 after the first successful subscription. It returns to 0 on a drop, close or final unsubscribe.
+The LISTEN gauge relies on Bun's `onclose` callback. If it misses a socket failure, the gauge stays at 1 until the next LISTEN or close.
 
 The operation count includes time in Bun's queue. In-flight above the pool limit is a saturation signal for driver queuing.
 One transaction counts as one operation through commit or rollback. The statements inside it do not add
-to the count. Work on a reserved connection is outside this count. Bun SQL 1.4.4 keeps its open and idle counts and its
+to the count. Work on a reserved connection is outside this count. The count excludes `sql.file(...)`, so it is a lower bound for all pool operations.
+Bun SQL 1.4.4 keeps its open and idle counts and its
 queue private. Its close callback can run without a matching connect callback. Exact open, idle and waiting connection
 counts are unavailable through the public API.
 
