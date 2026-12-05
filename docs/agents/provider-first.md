@@ -288,10 +288,19 @@ column and never mixes with them. The rules:
 - A Claude name sent to the Z.ai or Kimi route is what the client sent, not what ran (`ROUTE_MODEL_ALIASES`, `routeUpstreamModel`). The
   gateway forwards the body unchanged, so the route maps the name. Z.ai maps it to a GLM model (default GLM-5.3-Flash on
   docs.z.ai/devpack/tool/claude; the same page sample uses glm-5.4 for sonnet and opus). The Kimi coding endpoint serves `kimi-for-coding`.
-  These names never price as Anthropic. The real model of one past request is not in our logs, so the default is an estimate.
+  These names never price as Anthropic. The real model of one past request is NOT in our logs and is not proven. A sonnet or opus name may map to
+  `glm-5.4` (about 9 times dearer than `glm-5.3-flash`), so the cost of these requests is a LOWER BOUND.
+- Image models bill mostly image tokens and the ledger does not split tokens by modality, so `gemini-3.1-flash-image` uses the image output rate
+  (60) and `gpt-image-2` uses the image input rate (8), cached image input 2 and image output 30 (litellm keys, read 5 Dec 2026).
 - `estimateCost` (`src/gateway/usage.ts`) is the one cost function. A stored row with tokens and no cost is priced from tokens at read time
-  (`priceNullCostGroup`) and, for the project rollup, by `backfillNullCosts` (`src/gateway/cost-backfill-pg.ts`). It writes
-  `est_cost_usd` for NULL rows only, then rewinds the rollup so the old days are rolled up again. It runs once per leader process.
+  (`priceNullCostGroup`) and, for the project rollup, by `backfillNullCosts` (`src/gateway/cost-backfill-pg.ts`, called by `store.backfillCosts` in the rollup tick of `serve.ts`).
+  It writes `est_cost_usd` for NULL rows only (a zero cost is a cost and stays). Work is cut into 7-day windows, 2 windows per tick, each one
+  transaction with `SET LOCAL statement_timeout` and `lock_timeout`, every statement bounded by `ts`. One full pass runs from the oldest
+  ledger row and also runs a one-off repricing (Kimi rows with a Claude name to the `kimi-for-coding` price, Z.ai `glm-5.3-flash` rows from the
+  old rate to the new one; never Anthropic or Bedrock rows). The hourly wide tick then re-runs the last 3 days, for rows that old pods write
+  during a rolling update. It waits for the LiteLLM table and goes ahead after 3 skipped ticks. After a change it rewinds BOTH the project and
+  the tool rollup to the day before the oldest changed row. Count what the repricing touches with:
+  `SELECT provider, count(*) FROM gateway_usage WHERE status='ok' AND ((provider='kimi' AND lower(model) LIKE 'claude-%') OR (provider='zai' AND lower(model)='glm-5.3-flash')) GROUP BY 1`.
 - The Pricing page and `GET /api/pricing` give every row a `vendor` and a `note`. The "have no price" note of the Usage ledger names the
   models. It shows only when a request has no price.
 - `test/gateway/price-every-model.test.ts` lists the (provider, model) pairs seen in usage. It fails when one has no price. Add a new

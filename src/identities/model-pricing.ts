@@ -259,8 +259,10 @@ const VENDOR_PRICE_ROWS: ReadonlyArray<{ model: string; vendor: string; rates: R
   { model: "grok-build-latest", vendor: "xAI", rates: [2, 6, 0.3, 2], source: "litellm xai/grok-build-latest" },
   { model: "grok-build-0.1", vendor: "xAI", rates: [1, 2, 0.2, 1], source: "litellm xai/grok-build-0.1" },
   { model: "deepseek-v4.1-flash", vendor: "DeepSeek", rates: [0.3, 1.2, 0.006, 0.3], source: "litellm deepseek/deepseek-v4-flash (same rate as litellm opencode_go/deepseek-v4.1-flash)" },
-  { model: "gemini-3.1-flash-image", vendor: "Google", rates: [0.5, 3, 0.05, 0.5], source: "litellm gemini/gemini-3.1-flash-image" },
-  { model: "gpt-image-2", vendor: "OpenAI", rates: [5, 30, 1.25, 5], source: "litellm gpt-image-2 (text input 5, cached 1.25, image output 30)" },
+  // Image models bill mostly image tokens and the ledger does not split tokens by modality, so the IMAGE rates apply: output image token 60 (text output is 3).
+  { model: "gemini-3.1-flash-image", vendor: "Google", rates: [0.5, 60, 0.05, 0.5], source: "litellm gemini/gemini-3.1-flash-image (input 0.5, image output 60; litellm cites the Google Cloud pricing page)" },
+  // Image input token 8 (text input is 5), cached image input 2, image output 30.
+  { model: "gpt-image-2", vendor: "OpenAI", rates: [8, 30, 2, 8], source: "litellm gpt-image-2 (image input 8, cached image input 2, image output 30; litellm cites the OpenAI pricing page)" },
 ];
 
 /** Names that clients send but the vendor does not list. Each prices as the target; the owner confirms every one. */
@@ -286,7 +288,8 @@ const VENDOR_CHAT_PRICES: Record<string, ListModelPrice> = Object.fromEntries(
  * never prices as Anthropic.
  * - Z.ai: the gateway forwards the body unchanged to the Z.ai Anthropic endpoint (src/gateway/providers/zai.ts) and Z.ai maps the Claude
  *   name to a GLM model on its side. docs.z.ai/devpack/tool/claude (read 2026-12-05) names GLM-5.3-Flash as the default for the opus, sonnet
- *   and haiku names. The same page sample sets sonnet and opus to glm-5.4, so the real model of a past request cannot be proven from our logs.
+ *   and haiku names. The same page sample sets sonnet and opus to glm-5.4 (about 9 times dearer than GLM-5.3-Flash), so the real model of a past
+ *   request is NOT proven by our logs and these costs are a LOWER BOUND.
  * - Kimi: the Kimi coding endpoint serves one model, "kimi-for-coding", whatever name arrives.
  */
 export const ROUTE_MODEL_ALIASES: Record<string, { claude: string }> = {

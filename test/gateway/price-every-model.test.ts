@@ -86,6 +86,13 @@ describe("the vendor price rules", () => {
     expect(per("grok", "grok-4.3", "inputTokens")).toBeCloseTo(1.25, 6);
   });
 
+  test("image models use the vendor image rates", () => {
+    expect(per("gemini", "gemini-3.1-flash-image", "outputTokens")).toBeCloseTo(60, 6);
+    expect(per("codex", "gpt-image-2", "inputTokens")).toBeCloseTo(8, 6);
+    expect(per("codex", "gpt-image-2", "cacheReadTokens")).toBeCloseTo(2, 6);
+    expect(per("codex", "gpt-image-2", "outputTokens")).toBeCloseTo(30, 6);
+  });
+
   test("every vendor price row names its vendor, source and date", () => {
     expect(MODEL_PRICE_SOURCES.length).toBeGreaterThan(10);
     for (const row of MODEL_PRICE_SOURCES) {

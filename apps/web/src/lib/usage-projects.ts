@@ -155,7 +155,9 @@ export function ledgerNotes(
   if (data.complete === false) notes.push("The rollup is still catching up.");
   if (data.truncatedBefore) notes.push(`Days before ${data.truncatedBefore} are left out because the answer is too large.`);
   if (unpriced > 0) {
-    const named = unpricedModels.length > 0 ? ` Models with no price: ${unpricedModels.join(", ")}.` : "";
+    const named = unpricedModels.length > 0
+      ? ` Models with no price: ${unpricedModels.join(", ")}.`
+      : " The gateway prices stored requests in the background, so this number falls as that work runs.";
     notes.push(`${unpriced.toLocaleString("en-GB")} requests have no price, so their cost is not in the totals.${named}`);
   }
   return notes;

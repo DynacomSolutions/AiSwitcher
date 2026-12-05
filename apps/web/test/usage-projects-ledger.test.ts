@@ -70,4 +70,7 @@ describe("ledgerNotes unpriced models", () => {
     expect(text).toContain("12 requests have no price");
     expect(text).toContain("zai/glm-9, grok/grok-9");
   });
+  test("explains the count when the price table has no unpriced model", () => {
+    expect(ledgerNotes({ projectDataFrom: "2026-12-02", complete: true }, 5, []).join(" ")).toContain("prices stored requests in the background");
+  });
 });
