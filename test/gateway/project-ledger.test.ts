@@ -167,4 +167,37 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect(body.rows.reduce((n, r) => n + r.requests, 0)).toBe(5);
     expect(body.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(240);
   });
+  test("restores the project of old and new requests from the transcript archive, one rule, totals unchanged", async () => {
+    const WT = "-srv-repositories--worktrees-Acme-task-9-Widget";
+    const { inner, call } = await admin([
+      // New request with a session id: the archive file of the same session names the project.
+      row("2026-12-04T10:00:00.000Z", { sessionKey: "sess-archive-0001", inputTokens: 10, estCostUsd: 1 }),
+      // Header and session record keep priority over the archive.
+      row("2026-12-04T10:05:00.000Z", { sessionKey: "sess-archive-0001", project: "acme/explicit", inputTokens: 20, estCostUsd: 2 }),
+      row("2026-12-04T10:10:00.000Z", { sessionKey: "sess-record-00001", inputTokens: 30, estCostUsd: 3 }),
+      // Old requests (before the ledger kept a session id): one project in the hour attributes, two projects stay unattributed.
+      row("2026-11-10T09:15:00.000Z", { identity: "alice", inputTokens: 40, estCostUsd: 4 }),
+      row("2026-11-10T11:15:00.000Z", { identity: "alice", inputTokens: 50, estCostUsd: 5 }),
+      // Another account with no archive file stays unattributed.
+      row("2026-11-10T09:20:00.000Z", { identity: "bob", inputTokens: 60, estCostUsd: 6 }),
+      // A tool with no cwd in the archive stays unattributed.
+      row("2026-12-04T10:20:00.000Z", { provider: "codex", sessionKey: "sess-codex-000001", inputTokens: 70, estCostUsd: 7 }),
+    ]);
+    inner.putSessionProject("claude", "sess-record-00001", { project: "Acme/Recorded" });
+    inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: WT, sessionId: "sess-archive-0001", firstEventAt: "2026-12-04T09:59:00.000Z", lastEventAt: "2026-12-04T10:30:00.000Z" });
+    inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: WT, sessionId: "old-1", firstEventAt: "2026-11-10T09:00:00.000Z", lastEventAt: "2026-11-10T09:50:00.000Z" });
+    inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: WT, sessionId: "old-2", firstEventAt: "2026-11-10T11:00:00.000Z", lastEventAt: "2026-11-10T11:40:00.000Z" });
+    inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: "-srv-repositories-Acme-Other", sessionId: "old-3", firstEventAt: "2026-11-10T11:05:00.000Z", lastEventAt: "2026-11-10T11:30:00.000Z" });
+    inner.putArchiveFile({ tool: "codex", identity: "alice", projectKey: "_", sessionId: "sess-codex-000001", firstEventAt: "2026-12-04T10:00:00.000Z", lastEventAt: "2026-12-04T10:30:00.000Z" });
+    const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>> };
+    const sum = (project: string, field: string): number => body.rows.filter((r) => r.project === project).reduce((n, r) => n + r[field], 0);
+    expect(sum("acme/widget", "inputTokens")).toBe(10 + 40);
+    expect(sum("acme/explicit", "inputTokens")).toBe(20);
+    expect(sum("acme/recorded", "inputTokens")).toBe(30);
+    // 11:15 sees two projects (acme/widget and acme/other): ambiguous. bob has no file. codex has no cwd.
+    expect(sum("", "inputTokens")).toBe(50 + 60 + 70);
+    expect(body.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(280);
+    expect(body.rows.reduce((n, r) => n + r.requests, 0)).toBe(7);
+    expect(body.rows.reduce((n, r) => n + r.estCostUsd, 0)).toBe(28);
+  });
 });

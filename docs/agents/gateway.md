@@ -2653,6 +2653,18 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   layout rule to lower-case `org/repo` matching `validProjectLabel`). Requests with `X-AIS-Project` always keep it, unmatched requests stay under
   `''` ("(no project reported)"), and totals never double-count. Migration `0037_usage_projects_session_backfill.sql` rewinds
   `gateway_usage_projects_state` while keeping existing rows readable until replaced.
+- *Transcript archive rule (5 Dec 2026, owner decision: restore from stored data, no new files, no shipper).* Cause of the lost attribution: the project of a
+  request without the header came only from `ais_session_file.cwd/project`, which the enrichment loop (`sessions/enrich.ts`) fills OLDEST file first, 128 MiB
+  per pass, claude and codex only. Against an archive of 25,000 files the loop stopped near 28 Nov 2026, so newer sessions had no cwd (inferred from the code and
+  the live data; the gateway metrics `ais_sessions_unindexed_files` and `ais_sessions_enrich_lag_seconds` prove it). The rollup now also reads
+  `ais_transcript_file`, which needs no enrichment (`transcript-project.ts`, one rule, in this order): (1) the header; (2) the session record;
+  (3) the archive file of the same session (tool = provider, session id = `session_key`, newest generation): Claude's `project_key` is the encoded cwd,
+  decoded against the labels already reported (lossy encoding: a hyphenated repository without a known label is read as its last segment only in the
+  worktree layout and only for two-part `org-repo` in the plain layout); (4) a request with NO session id (all rows before 22 Nov): the archive files of the
+  same tool and account whose event window covers the same UTC hour, used only when exactly one project is left (two or more stay unattributed);
+  (5) the empty project. The rule only picks a label, so request, token and cost totals equal the ledger. Migration `0040` rewinds the state so every day is rolled up again.
+  Not covered: Codex (its archive `project_key` is `_`; its cwd is in the rollout's first line and reaches `ais_session_file` only through the enrichment loop,
+  so `AIS_SESSIONS_ENRICH=1` and its S3 settings in `.cluster` are needed), and grok, kimi, pi, opencode, zai and agy (no archive project; only the header).
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is
   the first day with a reported or session-attributed project, and the tabs say "Project data starts on <day>".
 - *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway

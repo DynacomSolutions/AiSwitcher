@@ -77,6 +77,6 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^/]+/[^/]+/[^/]+'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, '')");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, wp.project, '')");
   });
 });

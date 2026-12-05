@@ -1154,6 +1154,8 @@ Per project, repository and org usage for the Projects, Repos and Orgs tabs. Two
   `<cache>/usage/projects.json` after each refresh cycle and this endpoint only reads it. Before the first cycle it answers
   `{ "source": "file", "pending": true, "rows": [] }`.
 
+A row's label comes from the request header, else the session record, else the transcript archive (by session id, else by account and hour when one project is left), else it is empty ("no project reported"). The order is in `docs/agents/gateway.md` ("Transcript archive rule"). It never changes the totals.
+
 Ledger rows hold a repository label and never a folder:
 
 ```jsonc
