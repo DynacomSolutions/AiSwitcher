@@ -51,6 +51,8 @@ import { estimateCostWarn, UsageTap } from "./usage.ts";
 import type { ResponseMeta, UsageCounts } from "./usage.ts";
 import type { ResetLogger } from "./reset-log.ts";
 import { countToolErrors } from "./request-meta.ts";
+import { streamUsage, type StreamFlags } from "./stream-usage.ts";
+import { usageLogContentType, usageLogMethod, usageLogPath, type UsageShape } from "./usage-shape.ts";
 
 export interface GatewayDeps {
   store: GatewayStore;
@@ -653,6 +655,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let routeKind: RouteKind = "side";
   /** True for a meta request (see `record`). Starts true: a refusal before the route is classified is not an agent turn. */
   let metaCall = true;
+  let tapDiagnostic: (StreamFlags & { upstreamContentType: string; responseShape: UsageShape }) | undefined;
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
@@ -705,9 +708,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const tapExpected = !metaCall && routeKind === "model" && httpStatus < 400;
       const cut = status === "client_aborted" || status === "stream_error";
       const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
-      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent" });
+      const diagnostic = loggedTap === "none" || loggedTap === "unparseable" ? tapDiagnostic : undefined;
+      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic ? { format: diagnostic.responseShape.format } : {}) });
       const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname } : {}), ...(loggedTap ? { tap: loggedTap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      const pathFields = diagnostic
+        ? { method: usageLogMethod(req.method), path: `/${app.name}${app.provider === "gemini" ? sanitiseSurfacePath(rest) : usageLogPath(rest)}` }
+        : httpStatus >= 400
+          ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname }
+          : {};
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = !inference ? undefined : deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
@@ -1788,6 +1797,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
   const upstreamUrl = (route?.kind === "upstream" ? route.url : adapter.upstreamBase(style) + rest) + url.search;
   const replayable = body.kind !== "stream";
+  const injectFlag = process.env.AIS_GATEWAY_STREAM_USAGE_INJECT;
+  const encoding = req.headers.get("content-encoding")?.trim().toLowerCase();
+  const injectUsage = (injectFlag === "1" || injectFlag === "true") && route === undefined &&
+    (app.provider === "subq" || app.provider === "kimi") && style === "openai" &&
+    req.method === "POST" && /^(?:\/v1)?\/chat\/completions\/?$/.test(rest) && (!encoding || encoding === "identity");
+  let outgoingUsage = injectUsage && body.kind === "buffered" ? streamUsage(body.bytes, true) : undefined;
 
   /** Answers that the adapter's `prepare` refused (slug as value): not sent upstream, so never an upstream error. */
   const refusals = new WeakMap<Response, string>();
@@ -1811,7 +1826,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // Bun's own 300 s fetch timeout must not abort a slow upstream LLM call (a long first-token wait).
     // The client abort, the drain and the call budget still cancel it through `signal`.
     (init as { timeout?: boolean }).timeout = false;
-    if (body.kind === "buffered" && body.bytes.length > 0) init.body = body.bytes;
+    if (body.kind === "buffered" && body.bytes.length > 0) init.body = outgoingUsage?.rewritten ?? body.bytes;
     else if (body.kind === "stream") {
       init.body = body.stream;
       init.duplex = "half";
@@ -2754,7 +2769,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
 
 
+  // Retain only the two client flags for a diagnostic after the response ends.
+  const observeShape = up.status >= 200 && up.status < 300 && !plainCall;
+  const requestFlags = observeShape
+    ? outgoingUsage?.flags ?? streamUsage(body.kind === "buffered" ? body.bytes : undefined).flags
+    : undefined;
+  const upstreamType = up.headers.get("content-type") ?? "";
+  const upstreamContentType = observeShape ? usageLogContentType(upstreamType) : undefined;
   // The upstream has answered: no replay is possible or needed any more, so the request bytes can go.
+  outgoingUsage = undefined;
   body = { kind: "none" };
   releaseBody?.();
   // The provider reads its own answer for the client (Gemini: the credit balances, the marker header of a suspension) after every
@@ -2788,6 +2811,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let sideTap: ((chunk: Uint8Array) => void) | undefined;
   /** Digest bytes that the adapter wrote before the tap existed (a JSON frame is read whole inside `transformResponse`). */
   const pendingTap: Uint8Array[] = [];
+  // A Gemini public response is reframed, and its usage tap can receive only a digest.
+  let rawShapeTap: UsageTap | undefined;
+  if (observeShape && publicCall && !refused && up.body) {
+    const raw = new UsageTap(adapter.usageStyle(style, rest), upstreamType, "shape");
+    const observed = up.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        raw.write(chunk);
+        controller.enqueue(chunk);
+      },
+    }));
+    up = new Response(observed, up);
+    rawShapeTap = raw;
+  }
   if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()), ...(publicCall ? { frame: publicFrameOf(publicCall.method, url.search), ...(geminiCall.project ? { project: geminiCall.project } : {}), tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}) });
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
   if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended" && !blockedHere.has(servedBy)) await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
@@ -2806,7 +2842,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const contentType = up.headers.get("content-type") ?? "";
   const sideFed = publicCall !== undefined && !refused && up.status < 400 && publicFrameOf(publicCall.method, url.search) !== "sse";
   // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
-  const tap = new UsageTap(adapter.usageStyle(style, rest), sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType);
+  const tap = new UsageTap(adapter.usageStyle(style, rest), sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
   if (sideFed) {
     sideTap = (chunk) => tap.write(chunk);
     for (const chunk of pendingTap.splice(0)) tap.write(chunk);
@@ -2847,6 +2883,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // A Code Assist call that runs no model writes a row with the status only: no token counts, no tool metadata.
     const tapStatus = plainCall ? undefined : tap.status();
+    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody && (tapStatus === "none" || tapStatus === "unparseable")) {
+      rawShapeTap?.status();
+      tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
+    }
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = !plainCall && httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
     record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta);
