@@ -3,7 +3,7 @@ import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { userInfo } from "node:os";
 import { Admin, mintedToken, proxyUrl, type GatewayCliDeps } from "../cli/gateway/apps.ts";
-import { KUBECTL_REQUEST_TIMEOUT as REQUEST_TIMEOUT, runKubectl, writeAppSecret, type KubectlRunner } from "../cli/gateway/kube-secret.ts";
+import { KUBECTL_REQUEST_TIMEOUT as REQUEST_TIMEOUT, runKubectl, podCanCreateSecret, secretName, writeAppSecret, type KubeApiOptions, type KubectlRunner } from "../cli/gateway/kube-secret.ts";
 import { appTokenKey, appendSecretsFile, defaultSecretsPath, readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { refreshRegisteredCodexHomes } from "../identities/codex-gateway-home.ts";
@@ -112,6 +112,8 @@ export interface EnsureDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath
   timeoutMs?: number;
   /** Environment for the pod check (KUBERNETES_SERVICE_HOST). Default process.env. */
   env?: Record<string, string | undefined>;
+  /** Kubernetes API access in a pod. Default: the real one, except an injected `kubectl` without this means kubectl only. */
+  kubeApi?: KubeApiOptions;
 }
 
 /** Gemini eligibility: a stored login, a live identity in at least one registry, and no Google block. */
@@ -417,6 +419,7 @@ export class GatewayAppsEnsurer {
     const cli: GatewayCliDeps = {
       fetch: doFetch,
       kubectl: this.deps.kubectl ?? runKubectl,
+      kubeApi: this.kubeApi(),
       ...(this.deps.secretsPath ? { secretsPath: this.deps.secretsPath } : {}),
       ...(this.deps.codexHomesPath ? { codexHomesPath: this.deps.codexHomesPath } : {}),
       // Nothing of the delivery is printed: the token never reaches a line.
@@ -485,18 +488,29 @@ export class GatewayAppsEnsurer {
     return host !== undefined && host !== "";
   }
 
-  /** True when this console has no usable kube access for the namespace. Probed once per pass and namespace. */
-  private noKube(cli: GatewayCliDeps, namespace: string): Promise<boolean> {
-    let probe = this.kubeProbes.get(namespace);
+  /** Kubernetes API options. An injected kubectl alone (a test) keeps the API path off. */
+  private kubeApi(): KubeApiOptions {
+    return this.deps.kubeApi ?? (this.deps.kubectl ? { env: {} } : {});
+  }
+
+  /** True when this console has no usable kube access for the Secret of `app`. Probed once per pass, namespace and Secret. */
+  private noKube(cli: GatewayCliDeps, namespace: string, app: string): Promise<boolean> {
+    const key = `${namespace}/${secretName(app)}`;
+    let probe = this.kubeProbes.get(key);
     if (!probe) {
       const inPod = this.inPod();
-      probe = cli
-        .kubectl(["auth", "can-i", "create", "secrets", "--namespace", namespace, REQUEST_TIMEOUT], "")
-        // Exit 0 is "yes". Another exit is "no kube access" in a pod (no Role, no in-cluster credentials, an API that refuses) or when the
-        // text says the API or the config is not there; elsewhere the apply gets its own try and its own error.
-        .then((res) => res.code !== 0 && (inPod || NO_KUBE.test(res.stderr)))
+      // In a pod the probe is a SelfSubjectAccessReview with the Secret name (the Role is name-scoped).
+      probe = podCanCreateSecret(namespace, secretName(app), cli.kubeApi)
+        .catch(() => false)
+        .then(async (allowed): Promise<boolean> => {
+          if (allowed !== undefined) return !allowed;
+          const res = await cli.kubectl(["auth", "can-i", "create", "secrets", "--namespace", namespace, REQUEST_TIMEOUT], "");
+          // Exit 0 is "yes". Another exit is "no kube access" in a pod (no Role, no in-cluster credentials, an API that refuses) or when the
+          // text says the API or the config is not there; elsewhere the apply gets its own try and its own error.
+          return res.code !== 0 && (inPod || NO_KUBE.test(res.stderr));
+        })
         .catch(() => true);
-      this.kubeProbes.set(namespace, probe);
+      this.kubeProbes.set(key, probe);
     }
     return probe;
   }
@@ -514,7 +528,7 @@ export class GatewayAppsEnsurer {
       if (p.token === undefined) {
         // No kube access here: T3 gets its token through /apps/<app>/instance-token, so a minted token for a T3 app would be thrown away.
         // An app with another user is minted only when the secrets file can take the token.
-        if (await this.noKube(cli, p.namespace)) {
+        if (await this.noKube(cli, p.namespace, p.name)) {
           if (t3Uses(p) || !secretsWritable(cli.secretsPath)) {
             this.pending.delete(p.name);
             this.note(p.name);
@@ -547,10 +561,10 @@ export class GatewayAppsEnsurer {
           const res = await cli.kubectl(args, stdin);
           return { ...res, stderr: firstLine(res.stderr) };
         };
-        if (await this.noKube(cli, p.namespace)) this.note(p.name, t3Uses(p));
+        if (await this.noKube(cli, p.namespace, p.name)) this.note(p.name, t3Uses(p));
         else {
           try {
-            await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, short);
+            await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, short, cli.kubeApi);
           } catch (e) {
             // In a pod an explicit RBAC/auth refusal on the apply (Forbidden/Unauthorized) skips the Secret and keeps the token in the file.
             // A timeout or other transient error is retried on the next pass, never skipped permanently.
@@ -639,7 +653,7 @@ export class GatewayAppsEnsurer {
         // is a rotation (it expires the tokens other holders use), and two replicas could both do it. A person rotates by hand.
         if (found.name === name && !this.pending.has(name) && this.emptyAndOld(found)) {
           // With no kube access here, a T3 app is expected to hold no delivered token: T3 uses the instance-token route.
-          if (t3Uses({ name, provider, target }) && found.namespace && (await this.noKube(cli, found.namespace))) {
+          if (t3Uses({ name, provider, target }) && found.namespace && (await this.noKube(cli, found.namespace, name))) {
             this.note(name);
             return;
           }
