@@ -101,9 +101,9 @@ function dailySeries(result: UsageResult, metric: ChartMetric): [string, number]
 }
 
 /** Providers with in-period tokens (or cost), biggest first. */
-export function providersByTokens(results: UsageResult[], since: SinceDays, nowMs: number = Date.now(), metric: ChartMetric = "tokens"): string[] {
+export function providersByTokens(results: UsageResult[], since: SinceDays, today: string, metric: ChartMetric = "tokens"): string[] {
   const totals = new Map<string, number>();
-  const range = periodRange(since, formatDateMs(nowMs));
+  const range = periodRange(since, today);
   for (const result of results) {
     for (const [date, value] of dailySeries(result, metric)) {
       if (!withinRange(date, range) || !Number.isFinite(value)) continue;
@@ -123,12 +123,12 @@ export function buildBuckets(
   results: UsageResult[],
   granularity: Granularity,
   since: SinceDays,
-  nowMs: number = Date.now(),
+  today: string,
   metric: ChartMetric = "tokens",
 ): Bucket[] {
   const perProvider = new Map<string, Map<string, number>>();
   const totals = new Map<string, number>();
-  const range = periodRange(since, formatDateMs(nowMs));
+  const range = periodRange(since, today);
   for (const result of results) {
     for (const [date, value] of dailySeries(result, metric)) {
       if (!withinRange(date, range) || !Number.isFinite(value)) continue;
