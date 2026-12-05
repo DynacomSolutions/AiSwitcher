@@ -425,6 +425,31 @@ describe("ensureGatewayApps", () => {
     expect(r.failed.every((f) => !f.reason.includes("not delivered"))).toBe(true);
   });
 
+  describe("in a pod the ensurer uses the Kubernetes API", () => {
+    test("the probe and the Secret write go through fetch, never kubectl", async () => {
+      const files: Record<string, string> = {
+        "/var/run/secrets/kubernetes.io/serviceaccount/token": "SYNTHETIC_FIXTURE_sa_token",
+        "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt": "SYNTHETIC_FIXTURE_ca",
+      };
+      const env = { KUBERNETES_SERVICE_HOST: "192.0.2.1", KUBERNETES_SERVICE_PORT: "443" };
+      const seen: Array<{ method: string; url: string }> = [];
+      const kubeFetch = (async (url: string, init: { method: string }) => {
+        seen.push({ method: init.method, url });
+        return new Response(JSON.stringify({ status: { allowed: true } }), { status: 200 });
+      }) as unknown as typeof fetch;
+      const kubectlCalls: string[][] = [];
+      const e = ensurer(
+        { gemini: { pins: [], pool: true } },
+        { kubectl: async (args) => (kubectlCalls.push(args), { code: 1, stderr: "kubectl must not run" }), env, kubeApi: { env, readFile: (path) => files[path]!, fetch: kubeFetch } },
+      );
+      const r = await e.run();
+      expect(r.failed).toEqual([]);
+      expect(kubectlCalls).toEqual([]);
+      expect(seen.some((c) => c.method === "POST" && c.url.endsWith("/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"))).toBe(true);
+      expect(seen.some((c) => c.method === "PATCH" && /\/api\/v1\/namespaces\/[^/]+\/secrets\/ais-gateway-[^?]+\?fieldManager=ais-gateway&force=true$/.test(c.url))).toBe(true);
+    });
+  });
+
   describe("no kube access (a pod with no Role)", () => {
     const refused = "The connection to the server localhost:6443 was refused - did you specify the right host or port?";
     const noKube = (calls: string[][] = []) => async (args: string[]) => (calls.push(args), { code: 1, stderr: refused });

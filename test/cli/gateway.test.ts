@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parseArgs } from "../../src/cli/args.ts";
 import { runGatewayCommand, type GatewayCliDeps } from "../../src/cli/gateway/dispatch.ts";
 import { appendSecretsFile } from "../../src/cli/gateway/secrets-file.ts";
-import { writeAppSecret } from "../../src/cli/gateway/kube-secret.ts";
+import { podCanCreateSecret, writeAppSecret } from "../../src/cli/gateway/kube-secret.ts";
 
 // Scratch lives in AIS_TEST_SCRATCH_DIR, or in the repo-local test/gateway/.tmp (gitignored).
 const SCRATCH = process.env.AIS_TEST_SCRATCH_DIR ? join(process.env.AIS_TEST_SCRATCH_DIR, "gw-t7-cli") : join(import.meta.dir, "..", "gateway", ".tmp", "gw-t7-cli");
@@ -304,6 +304,77 @@ describe("writeAppSecret", () => {
     });
     expect(seen!.args.join(" ")).not.toContain(TOKEN);
     expect(seen!.stdin).toContain(TOKEN);
+  });
+
+  const POD_FILES: Record<string, string> = {
+    "/var/run/secrets/kubernetes.io/serviceaccount/token": "SYNTHETIC_FIXTURE_sa_token\n",
+    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt": "SYNTHETIC_FIXTURE_ca",
+  };
+  const podApi = (fetchImpl: typeof fetch, env: NodeJS.ProcessEnv = { KUBERNETES_SERVICE_HOST: "192.0.2.1", KUBERNETES_SERVICE_PORT: "443" }) => ({ env, readFile: (p: string) => POD_FILES[p]!, fetch: fetchImpl });
+  const noKubectl = async () => {
+    throw new Error("kubectl must not run in a pod");
+  };
+
+  test("in a pod it applies through the Kubernetes API with the service account", async () => {
+    const calls: Array<{ url: string; init: any }> = [];
+    const f = (async (url: string, init: any) => {
+      calls.push({ url, init });
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    await writeAppSecret("agents", "agents-subq", { url: "u", username: "agents-subq", token: TOKEN }, noKubectl, podApi(f));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://192.0.2.1:443/api/v1/namespaces/agents/secrets/ais-gateway-agents-subq?fieldManager=ais-gateway&force=true");
+    expect(calls[0]!.url).not.toContain(TOKEN);
+    expect(calls[0]!.init.method).toBe("PATCH");
+    expect(calls[0]!.init.headers.Authorization).toBe("Bearer SYNTHETIC_FIXTURE_sa_token");
+    expect(calls[0]!.init.headers["Content-Type"]).toBe("application/apply-patch+yaml");
+    const body = JSON.parse(calls[0]!.init.body);
+    expect(body).toMatchObject({ apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: { name: "ais-gateway-agents-subq", namespace: "agents" }, stringData: { AIS_GATEWAY_TOKEN: TOKEN } });
+    expect(body.metadata.ownerReferences).toBeUndefined();
+  });
+
+  test("a 403 or 401 reads as a refusal and never holds the token", async () => {
+    for (const [status, word] of [[403, /forbidden/i], [401, /unauthorized/i]] as const) {
+      const f = (async () => new Response(`denied ${TOKEN}`, { status })) as unknown as typeof fetch;
+      const err = await writeAppSecret("agents", "agents-subq", { url: "u", username: "a", token: TOKEN }, noKubectl, podApi(f)).catch((e: Error) => e);
+      expect((err as Error).message).toMatch(word);
+      expect((err as Error).message).not.toContain(TOKEN);
+    }
+  });
+
+  test("a network error is redacted", async () => {
+    const f = (async () => {
+      throw new Error(`connect failed ${TOKEN}`);
+    }) as unknown as typeof fetch;
+    const err = (await writeAppSecret("agents", "agents-subq", { url: "u", username: "a", token: TOKEN }, noKubectl, podApi(f)).catch((e: Error) => e)) as Error;
+    expect(err.message).toContain("[redacted]");
+    expect(err.message).not.toContain(TOKEN);
+  });
+
+  test("without a pod it still calls kubectl", async () => {
+    let ran = false;
+    const f = (async () => {
+      throw new Error("no fetch");
+    }) as unknown as typeof fetch;
+    await writeAppSecret("ns", "app", { url: "u", username: "app", token: TOKEN }, async () => ((ran = true), { code: 0, stderr: "" }), podApi(f, {}));
+    expect(ran).toBe(true);
+  });
+
+  test("the access probe posts a SelfSubjectAccessReview with the Secret name", async () => {
+    const calls: Array<{ url: string; init: any }> = [];
+    const f = (async (url: string, init: any) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ status: { allowed: true } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    expect(await podCanCreateSecret("agents", "ais-gateway-agents-subq", podApi(f))).toBe(true);
+    expect(calls[0]!.url).toBe("https://192.0.2.1:443/apis/authorization.k8s.io/v1/selfsubjectaccessreviews");
+    expect(calls[0]!.init.method).toBe("POST");
+    expect(JSON.parse(calls[0]!.init.body).spec.resourceAttributes).toEqual({ namespace: "agents", verb: "create", resource: "secrets", name: "ais-gateway-agents-subq" });
+    const no = (async () => new Response(JSON.stringify({ status: { allowed: false } }), { status: 201 })) as unknown as typeof fetch;
+    expect(await podCanCreateSecret("agents", "x", podApi(no))).toBe(false);
+    const forbidden = (async () => new Response("{}", { status: 403 })) as unknown as typeof fetch;
+    expect(await podCanCreateSecret("agents", "x", podApi(forbidden))).toBe(false);
+    expect(await podCanCreateSecret("agents", "x", podApi(f, {}))).toBeUndefined();
   });
 });
 

@@ -10,7 +10,7 @@ import type { SessionUsage, SessionUsageTotals } from "../../gateway/types.ts";
 import { validSessionText } from "../../gateway/session-usage.ts";
 import { mapGatewaySessions } from "../../gateway/usage-view.ts";
 import { buildSessionCost, formatSessionCost, mergeTotals, parseTotals } from "./session-cost.ts";
-import { writeAppSecret, type KubectlRunner } from "./kube-secret.ts";
+import { writeAppSecret, type KubeApiOptions, type KubectlRunner } from "./kube-secret.ts";
 import { appTokenKey, appendSecretsFile, readSecretsKey } from "./secrets-file.ts";
 
 type Flags = ParsedArgs["flags"];
@@ -18,6 +18,8 @@ type Flags = ParsedArgs["flags"];
 export interface GatewayCliDeps {
   fetch: typeof fetch;
   kubectl: KubectlRunner;
+  /** Kubernetes API access in a pod (default: process env, service account files, global fetch). */
+  kubeApi?: KubeApiOptions;
   /** Path of the secrets file (default ~/.secrets). */
   secretsPath?: string;
   out(line: string): void;
@@ -175,7 +177,7 @@ export async function deliverToken(deps: GatewayCliDeps, app: string, namespace:
   let kubeError: unknown;
   let fileError: unknown;
   try {
-    await writeAppSecret(namespace, app, { url, username: app, token }, deps.kubectl);
+    await writeAppSecret(namespace, app, { url, username: app, token }, deps.kubectl, deps.kubeApi);
   } catch (e) {
     kubeError = e;
   }
