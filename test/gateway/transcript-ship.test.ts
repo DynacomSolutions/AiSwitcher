@@ -121,6 +121,13 @@ describe("config", () => {
     expect(c.concurrency).toBe(3);
   });
 
+  test("the shipper uses its own session route alongside the gateway transaction route", () => {
+    const sessionUrl = "postgres://session.example.com/x";
+    const cfg = shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SESSION_DATABASE_URL: ` ${sessionUrl} ` });
+    expect(cfg.sessionDatabaseUrl).toBe(sessionUrl);
+    expect(cfg.databaseUrl).toBe(env.AIS_GATEWAY_DATABASE_URL);
+  });
+
   test("a missing setting names the variable only", () => {
     const { AIS_TRANSCRIPT_NODE: _omit, ...rest } = env;
     expect(() => shipperConfigFromEnv(rest)).toThrow("AIS_TRANSCRIPT_NODE is not set");
