@@ -23,7 +23,7 @@ const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id",
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
-const SESSION_ID_PATTERN = /\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/;
+const SESSION_ID_ALL = /\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/g;
 /** agy's `request.sessionId`: plain (unescaped) field only, the last one of the tail wins, so a copy quoted inside a message is skipped. */
 const CAMEL_SESSION_ID = /"sessionId"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
 const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
@@ -45,29 +45,62 @@ export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | u
 /** The `metadata.user_id` field: a JSON string value (Claude Code writes its own JSON into it, so its quotes are escaped inside). */
 const USER_ID_VALUE = /"user_id"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
 
-/**
- * True when the session id matched as an ESCAPED field (`\"session_id\"`) that is not inside the `metadata.user_id` string. Such a match is
- * text inside a message (a quoted request, a tool result), not the client's own id. The ledger keeps reading it (a change would alter
- * recorded keys); pool affinity ignores it.
- */
-function isQuotedSessionId(tail: string, matched: string, id: string): boolean {
-  if (!matched.includes("\\")) return false;
-  for (const m of tail.matchAll(USER_ID_VALUE)) if (m[1]!.includes(id)) return false;
-  return true;
+/** One `session_id` field found in the tail. `escaped`: written as `\\"session_id\\"` (text inside a string). `inUserId`: inside the `metadata.user_id` string. */
+interface SessionIdMatch {
+  id: string;
+  escaped: boolean;
+  inUserId: boolean;
 }
+
+/** The ranges (in the tail) of the `metadata.user_id` string values, with their text. */
+function userIdRanges(tail: string): Array<{ start: number; end: number; text: string }> {
+  const out: Array<{ start: number; end: number; text: string }> = [];
+  for (const m of tail.matchAll(USER_ID_VALUE)) out.push({ start: m.index, end: m.index + m[0].length, text: m[1]! });
+  return out;
+}
+
+/**
+ * Every `session_id` of the tail, in order. The first one is not always the client's: a message can quote one before the real
+ * `metadata.user_id`, and a tool call can carry a plain one in its input. So the choice looks at all of them.
+ */
+function sessionIdMatches(tail: string, ranges: ReturnType<typeof userIdRanges>): SessionIdMatch[] {
+  const out: SessionIdMatch[] = [];
+  for (const m of tail.matchAll(SESSION_ID_ALL)) {
+    const id = m[1]!;
+    if (!SHAPE.test(id)) continue;
+    out.push({ id, escaped: m[0].includes("\\"), inUserId: ranges.some((r) => m.index >= r.start && m.index < r.end) });
+  }
+  return out;
+}
+
+const lastOf = <T>(list: T[], test: (v: T) => boolean): T | undefined => {
+  for (let i = list.length - 1; i >= 0; i--) if (test(list[i]!)) return list[i];
+  return undefined;
+};
 
 /**
  * The session id in the end of a buffered request body (Claude Code `metadata.user_id`), or undefined. Cheap: only the last bytes are decoded.
  * `cacheKey` is true when the id is a `prompt_cache_key`: the client chooses it, and it can be one value per user or per project, so
  * it is not known to name one conversation. Pool affinity (affinity.ts) takes it only for Codex, whose key is the conversation id.
- * `quoted` is true for an escaped `session_id` that is not inside `metadata.user_id`: text of a message, which affinity ignores.
+ * `quoted` is true for an escaped `session_id` that is not inside `metadata.user_id`: text of a message, which affinity ignores. It is
+ * the last choice: it is used only when the tail holds no other id.
+ *
+ * Order of choice: the `session_id` inside `metadata.user_id` (the last one), the `_session_` suffix inside `metadata.user_id`, the last
+ * plain `session_id`, `request.sessionId`, `prompt_cache_key`, any `_session_` suffix, and at the end a quoted `session_id`.
  */
 export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: string; cacheKey: boolean; quoted: boolean } | undefined {
   if (bytes.length === 0) return undefined;
   const tail = new TextDecoder().decode(bytes.subarray(Math.max(0, bytes.length - BODY_TAIL_BYTES)));
-  const sidMatch = SESSION_ID_PATTERN.exec(tail);
-  const sid = sidMatch?.[1];
-  if (sid && SHAPE.test(sid)) return { key: sid, cacheKey: false, quoted: isQuotedSessionId(tail, sidMatch[0], sid) };
+  const ranges = userIdRanges(tail);
+  const matches = sessionIdMatches(tail, ranges);
+  const own = lastOf(matches, (m) => m.inUserId);
+  if (own) return { key: own.id, cacheKey: false, quoted: false };
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const suffix = SESSION_SUFFIX_PATTERN.exec(ranges[i]!.text)?.[1];
+    if (suffix && SHAPE.test(suffix)) return { key: suffix, cacheKey: false, quoted: false };
+  }
+  const plain = lastOf(matches, (m) => !m.escaped);
+  if (plain) return { key: plain.id, cacheKey: false, quoted: false };
   let camel: string | undefined;
   for (const m of tail.matchAll(CAMEL_SESSION_ID)) camel = m[1];
   if (camel !== undefined && SHAPE.test(camel)) return { key: camel, cacheKey: false, quoted: false };
@@ -75,7 +108,9 @@ export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: stri
   for (const m of tail.matchAll(PROMPT_CACHE_KEY)) key = m[1];
   if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true, quoted: false };
   const suffix = SESSION_SUFFIX_PATTERN.exec(tail)?.[1];
-  return suffix && SHAPE.test(suffix) ? { key: suffix, cacheKey: false, quoted: false } : undefined;
+  if (suffix && SHAPE.test(suffix)) return { key: suffix, cacheKey: false, quoted: false };
+  const quoted = lastOf(matches, () => true);
+  return quoted ? { key: quoted.id, cacheKey: false, quoted: true } : undefined;
 }
 
 /** The session id in the end of a buffered request body, or undefined (see `sessionKeyFromBodyTailWithSource`). */

@@ -38,7 +38,7 @@ const sid = (n: number | string): string => `SYNTHETIC_FIXTURE-session-${n}`;
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Shared store double (the HoardDB KV HTTP API) and clock.
 
-function fakeKv(mode: { value: "ok" | "throw" | "hang" } = { value: "ok" }) {
+function fakeKv(mode: { value: "ok" | "throw" | "hang"; failPut?: boolean } = { value: "ok" }) {
   const entries = new Map<string, { body: string; ttl: string | null }>();
   const ops: Array<{ method: string; key: string; ttl: string | null }> = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -53,6 +53,7 @@ function fakeKv(mode: { value: "ok" | "throw" | "hang" } = { value: "ok" }) {
       return hit ? new Response(hit.body, { headers: { "content-type": "application/json" } }) : new Response("not found", { status: 404 });
     }
     if (method === "PUT") {
+      if (mode.failPut) return new Response("busy", { status: 503 });
       entries.set(key, { body: typeof init?.body === "string" ? init.body : "", ttl: url.searchParams.get("expiration_ttl") });
       return new Response(null, { status: 200 });
     }
@@ -129,7 +130,7 @@ describe("PoolAffinity store", () => {
     const two = new PoolAffinity(config(["gemini"]), kv.client, () => NOW.getTime());
     one.record("gemini", "pool-app", sid(1), "alice");
     await settle();
-    expect(await two.lookup("gemini", "pool-app", sid(1))).toEqual({ member: "alice", failOpen: false });
+    expect(await two.lookup("gemini", "pool-app", sid(1))).toEqual({ member: "alice", failOpen: false, fromStore: true });
     expect(two.size).toBe(1);
   });
 
@@ -279,9 +280,77 @@ describe("PoolAffinity store", () => {
     expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
     await settle(80);
     expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: false }); // a clean miss: the caller may pin
-    expect(calls).toBe(1);
+    expect(calls).toBe(2); // the live marker does not skip the read; it is late again, so it is the clean miss
     expect(a.record("claude", "p", sid(1), "bob")).toBe(true);
     expect(await a.lookup("claude", "p", sid(1))).toEqual({ member: "bob", failOpen: false });
+  });
+
+  test("a live miss marker still reads the store: a pin that another replica wrote since is adopted, never written over; an always-slow store still gets the clean miss", async () => {
+    const stored = new Map<string, string>();
+    let delay = 40;
+    let gets = 0;
+    const client = new HoardKvClient({
+      baseUrl: KV_BASE,
+      log: () => {},
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const key = decodeURIComponent(/\/values\/(.+)$/.exec(new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).pathname)![1]!);
+        if ((init?.method ?? "GET") === "PUT") {
+          stored.set(key, typeof init?.body === "string" ? init.body : "");
+          return new Response(null, { status: 200 });
+        }
+        gets++;
+        await settle(delay);
+        const hit = stored.get(key);
+        return hit ? new Response(hit, { headers: { "content-type": "application/json" } }) : new Response("nf", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+    const a = new PoolAffinity(config(["claude"], { lookupBudgetMs: 5 }), client, () => NOW.getTime());
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
+    await settle(80); // the late "missing" answer set the 30 s marker
+    // Another replica pins the session now.
+    const other = new PoolAffinity(config(["claude"]), client, () => NOW.getTime());
+    other.record("claude", "p", sid(1), "bob");
+    await settle();
+    expect(stored.size).toBe(1);
+    delay = 0; // the store answers in time now
+    const found = await a.lookup("claude", "p", sid(1));
+    expect(found).toEqual({ member: "bob", failOpen: false, fromStore: true }); // the real pin, not a clean miss
+    expect(a.record("claude", "p", sid(1), "bob", found.member)).toBe(true); // the pinned member served: the pin stays and nothing is written over it
+    await settle();
+    expect([...stored.values()].map((v) => (JSON.parse(v) as { member: string }).member)).toEqual(["bob"]);
+    // A store that is always slow still gives the clean miss while the marker lives, and the read happens each time (the budget is paid).
+    delay = 40;
+    const b = new PoolAffinity(config(["claude"], { lookupBudgetMs: 5 }), client, () => NOW.getTime());
+    const getsBefore = gets;
+    expect(await b.lookup("claude", "p", sid(9))).toEqual({ failOpen: true });
+    await settle(80);
+    expect(await b.lookup("claude", "p", sid(9))).toEqual({ failOpen: false });
+    expect(gets - getsBefore).toBe(2);
+  });
+
+  test("a failed refresh write does not count as written: the background read sets the write time from the stored pin, so the pin is written again in time", async () => {
+    const ttl = 60 * 60_000;
+    let t = NOW.getTime();
+    const mode = { value: "ok" as const, failPut: false };
+    const kv = fakeKv(mode);
+    const a = new PoolAffinity(config(["claude"], { ttlMs: ttl }), kv.client, () => t);
+    a.record("claude", "p", sid(1), "bob");
+    await settle();
+    const storedAt = () => (JSON.parse([...kv.entries.values()][0]!.body) as { at: number }).at;
+    expect(storedAt()).toBe(NOW.getTime());
+    t += 31 * 60_000;
+    mode.failPut = true;
+    a.record("claude", "p", sid(1), "bob", "bob"); // half a TTL is gone: the stay path reads, then the write fails
+    await settle();
+    expect(storedAt()).toBe(NOW.getTime()); // the store still holds the old write time
+    mode.failPut = false;
+    t += 60_000;
+    await a.lookup("claude", "p", sid(1)); // the trust time is over: the background read sets the write time from the store
+    await settle();
+    t += 60_000;
+    a.record("claude", "p", sid(1), "bob", "bob");
+    await settle();
+    expect(storedAt()).toBe(t); // written again; before the fix the next write came a half TTL after the failed one, after the stored pin had expired
   });
 
   test("a failing store is fail-open: the lookup says so, and a pin in memory still answers", async () => {
@@ -868,6 +937,71 @@ describe("a prompt_cache_key is not a conversation id (only Codex's is)", () => 
     g.setUsage({ alice: 5, bob: 30 });
     expect(await g.send(sid(1))).toBe("bob");
     expect(g.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
+  });
+});
+
+describe("follow-ups: the lookup that read the store is not read again; the client's own session id is found", () => {
+  const claude = SPECS.find((x) => x.provider === "claude")!;
+  const gemini = SPECS.find((x) => x.provider === "gemini")!;
+  const bodySpec = (base: Spec, body: (id: string) => Record<string, unknown>): Spec => ({ ...base, request: (id) => ({ body: body(id ?? "") }) });
+
+  test("a failover request whose lookup read the store does not read it a second time", async () => {
+    const kv = fakeKv();
+    const members = ["alice", "bob", "carol"];
+    const one = harness(claude, { flags: ["claude"], usage: { alice: 5, bob: 40, carol: 50 }, members, kv: kv.client });
+    expect(await one.send(sid(1))).toBe("alice");
+    await settle();
+    const two = harness(claude, { flags: ["claude"], usage: { alice: 100, bob: 40, carol: 50 }, members, kv: kv.client }); // no pin in memory
+    const before = kv.ops.filter((o) => o.method === "GET").length;
+    expect(await two.send(sid(1))).toBe("bob"); // alice cannot serve: the least-used eligible member
+    expect(kv.ops.filter((o) => o.method === "GET").length - before).toBe(1); // the lookup read; no second read
+  });
+
+  test("session-key: a quoted session_id before the real metadata.user_id does not hide it, and a plain session_id in a tool input does not replace it", () => {
+    const enc = new TextEncoder();
+    const REAL = "real-session-0001";
+    const user = { metadata: { user_id: JSON.stringify({ device_id: "d", session_id: REAL }) } };
+    const quotedFirst = JSON.stringify({ messages: [{ role: "user", content: `see {"session_id":"quoted-text-0002"}` }], ...user });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(quotedFirst))).toEqual({ key: REAL, cacheKey: false, quoted: false });
+    const toolInput = JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t", name: "n", input: { session_id: "tool-input-0003" } }] }], ...user });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(toolInput))).toEqual({ key: REAL, cacheKey: false, quoted: false });
+    // The older shape: the suffix inside user_id wins over a plain field of a tool input.
+    const uuid = "12345678-1234-1234-1234-123456789abc";
+    const old = JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", input: { session_id: "tool-input-0003" } }] }], metadata: { user_id: `user_abc_account_${uuid}_session_${uuid.replace("1234567", "7654321")}` } });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(old))?.key).toBe(uuid.replace("1234567", "7654321"));
+    // Without a user_id the last plain field wins; a quoted field is the last choice, and a plain field of another source beats it.
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ a: { session_id: "plain-first-0004" }, b: { session_id: "plain-last-0005" } })))?.key).toBe("plain-last-0005");
+    const quotedAndCache = JSON.stringify({ input: [{ role: "user", content: `see {"session_id":"quoted-text-0002"}` }], prompt_cache_key: "cache-key-0006" });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(quotedAndCache))).toEqual({ key: "cache-key-0006", cacheKey: true, quoted: false });
+  });
+
+  test("claude: a quoted session_id in an earlier message does not hide the real metadata.user_id, so the conversation pins; the ledger records the real id", async () => {
+    const spec = bodySpec(claude, (id) => ({
+      model: "m-synthetic",
+      max_tokens: 1,
+      messages: [{ role: "user", content: `see {"session_id":"quoted-text-0002"}` }],
+      metadata: { user_id: JSON.stringify({ device_id: "d", session_id: id }) },
+    }));
+    const h = harness(spec, { flags: ["claude"], usage: { alice: 30, bob: 5 } });
+    expect(await h.send(sid(1))).toBe("bob");
+    h.setUsage({ alice: 5, bob: 30 });
+    expect(await h.send(sid(1))).toBe("bob");
+    expect(h.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
+    expect(h.rows.at(-1)!.sessionKey).toBe(sid(1));
+  });
+
+  test("gemini: only a quoted session_id in the tail: the whole body is parsed for the client's own request.sessionId, so the conversation pins", async () => {
+    const spec = bodySpec(gemini, (id) => {
+      const env = geminiEnvelope({});
+      (env as { request: unknown }).request = { sessionId: id, contents: [{ role: "user", parts: [{ text: `${"x".repeat(6000)} see {"session_id":"quoted-text-0002"}` }] }] };
+      return env;
+    });
+    const h = harness(spec, { flags: ["gemini"], usage: { alice: 30, bob: 5 } });
+    expect(await h.send(sid(1))).toBe("bob");
+    h.setUsage({ alice: 5, bob: 30 });
+    expect(await h.send(sid(1))).toBe("bob");
+    expect(h.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
+    expect(h.rows.at(-1)!.sessionKey).toBe(sid(1));
   });
 });
 
