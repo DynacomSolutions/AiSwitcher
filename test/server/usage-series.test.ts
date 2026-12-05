@@ -3,11 +3,14 @@ import { gunzipSync } from "node:zlib";
 import type { ModelDailyUsageRow, ModelUsageRow, UsageHistoryRow } from "../../src/gateway/types.ts";
 import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../../src/gateway/usage-view.ts";
 import { createApp } from "../../src/server/app.ts";
-import { mergeGatewayUsageWithHistory } from "../../src/server/gateway-usage.ts";
+import { mergeGatewayUsageWithHistory, usageBucketZone } from "../../src/server/gateway-usage.ts";
 import { buildUsageSeries, encodeUsageSeries, etagMatches, sliceUsageSeries, weekStart } from "../../src/server/usage-series.ts";
 import { NO_MODEL_LABEL } from "../../src/shared/model-id.ts";
 import { bucketCube, decodeUsageSeries, filterCube, identityKey, modelOptions, totalsOf } from "../../apps/web/src/lib/usage-cube.ts";
-import type { UsageSeriesResponse } from "../../apps/web/src/types/api.ts";
+import { filterCounterEvidence, USAGE_SCHEMA, type UsageState } from "../../apps/web/src/lib/usage-view.ts";
+import { parseUrlState } from "../../apps/web/src/lib/url-state-core.ts";
+import { groupProjects, projectTotals } from "../../apps/web/src/lib/usage-projects.ts";
+import type { UsageProjectsResponse, UsageSeriesResponse } from "../../apps/web/src/types/api.ts";
 
 /** Synthetic fixtures only. Providers are gateway tool names, as the admin sends them. */
 const zero = { cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 1 };
@@ -284,6 +287,8 @@ test("from and to cut the days, and the ETag follows the data and not the clock"
   expect(etagMatches('"other"', a.etag)).toBe(false);
 });
 
+const seriesHeaders = { Host: "localhost", Authorization: "Bearer SYNTHETIC_FIXTURE_console_token" };
+
 test("GET /api/usage/series serves gzip, an ETag and 304, from the shared cache", async () => {
   let reads = 0;
   const app = createApp({
@@ -292,7 +297,7 @@ test("GET /api/usage/series serves gzip, an ETag and 304, from the shared cache"
     gatewayUsageHistory: async () => history,
     usagePools: async () => pools,
   });
-  const headers = { Host: "localhost", Authorization: "Bearer SYNTHETIC_FIXTURE_console_token" };
+  const headers = seriesHeaders;
   const first = await app.request("/api/usage/series", { headers: { ...headers, "Accept-Encoding": "gzip" } });
   expect(first.status).toBe(200);
   expect(first.headers.get("content-encoding")).toBe("gzip");
@@ -316,6 +321,72 @@ test("GET /api/usage/series serves gzip, an ETag and 304, from the shared cache"
   const cut = (await (await app.request("/api/usage/series?from=2026-11-19", { headers })).json()) as UsageSeriesResponse;
   expect(cut.dict.day).toEqual(["2026-11-19"]);
   expect(reads).toBe(1);
+});
+
+test("SubQ counter evidence is dated metadata and leaves overlapping ledger totals intact", async () => {
+  const daily = ["2026-12-03", "2026-12-04"].map((d) => (
+    day(d, "subq", "synthetic-account", "subq-savant-1.4", 100, 10, { requests: 2, estCostUsd: 0.25 })
+  ));
+  const app = createApp({
+    token: "SYNTHETIC_FIXTURE_console_token", port: 47129, startedAt: 0, requireBearerToken: true,
+    gatewayModelUsage: async () => ({ configured: true, rows: total(daily), daily, dailyZone: usageBucketZone() }),
+    gatewayUsageHistory: async () => ({ configured: true, rows: [] }),
+    usagePools: async () => new Map(),
+    gatewayProjectsDaily: async () => ({ configured: true, view: {
+      zone: "Asia/Bangkok", rolledThrough: "2026-12-06", updatedAt: "2026-12-06T00:00:00Z",
+      backfilled: true, projectDataFrom: null, truncated: false, truncatedBefore: null,
+      rows: daily.map((r) => ({ ...r, client: "", project: "", lastTs: null })),
+    } }),
+  });
+  const headers = seriesHeaders;
+  const read = (range: string) => app.request(`/api/usage/series${range}`, { headers });
+  const response = await read("?from=2026-12-02&to=2026-12-05");
+  expect(response.status).toBe(200);
+  const body = await response.json() as UsageSeriesResponse;
+  expect(body.rows).toBe(2);
+  expect(totalsOf(decodeUsageSeries(body).rows)).toMatchObject({ input: 200, tokens: 220, messages: 4, costEstimate: 0.5 });
+  const projects = await (await app.request("/api/usage/projects", { headers })).json() as UsageProjectsResponse;
+  for (const grouping of ["project", "repo", "org"] as const) {
+    expect(projectTotals(groupProjects(projects.rows, grouping))).toEqual({ tokens: 220, count: 4, cost: 0.5 });
+  }
+  const evidence = body.counterEvidence!;
+  expect(evidence.map((r) => [r.day, r.state, r.observedUncachedInput])).toEqual([
+    ["2026-12-02", "no-series", null],
+    ["2026-12-03", "observed", 677_937],
+    ["2026-12-04", "observed", 161_321],
+    ["2026-12-05", "no-usable-input", null],
+  ]);
+  expect(evidence.map((r) => "observedInputEstimateUsd" in r)).toEqual([false, true, true, false]);
+  expect(evidence[1]).toMatchObject({ zone: "Asia/Bangkok", provider: "subq", observedModel: "subq-savant-1.4", observedInputEstimateUsd: 0.0677937 });
+  expect(evidence[2]).toMatchObject({ observedInputEstimateUsd: 0.0161321 });
+  for (const record of evidence) {
+    expect(record).toMatchObject({ source: "victoriametrics", sourceLabel: "daily metric counters", observedOn: "2026-12-06" });
+  }
+  expect(evidence[3]).toMatchObject({ note: expect.stringContaining("745 outcomes with missing usage") });
+
+  const single = await read("?from=2026-12-05&to=2026-12-05");
+  const outside = await read("?from=2026-12-06");
+  const singleBody = await single.json() as UsageSeriesResponse;
+  const outsideBody = await outside.json() as UsageSeriesResponse;
+  expect(singleBody.rows).toBe(0);
+  const { counterEvidence: singleEvidence, ...emptyCube } = singleBody;
+  expect(singleEvidence).toEqual(evidence.slice(-1));
+  expect(outsideBody).toStrictEqual(emptyCube);
+  expect(single.headers.get("etag")).not.toBe(outside.headers.get("etag"));
+  const conditional = await app.request("/api/usage/series?from=2026-12-05&to=2026-12-05", {
+    headers: { ...headers, "If-None-Match": single.headers.get("etag")! },
+  });
+  expect(conditional.status).toBe(304);
+
+  const filter = (query: string, now: string) => filterCounterEvidence(
+    evidence, parseUrlState(USAGE_SCHEMA, new URLSearchParams(query)) as UsageState, Date.parse(now),
+  );
+  const before = "2026-12-08T16:59:59Z";
+  expect(filter("provider=openai,subq&since=7", before)).toEqual(evidence);
+  expect(filter("provider=subq&since=7", "2026-12-08T17:00:00Z")).toEqual(evidence.slice(1));
+  for (const query of ["provider=openai", "identity=subq.synthetic-account", "pool=subq.synthetic-pool", "model=subq-savant-1.4", "app=synthetic-app"]) {
+    expect(filter(query, before)).toEqual([]);
+  }
 });
 
 test("host rows keep the real model of the report, with dated and undated rows, and the totals do not change", async () => {

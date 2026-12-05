@@ -1410,6 +1410,19 @@ export interface UsageSeriesSegment {
   grain: "day" | "week";
 }
 
+export type UsageCounterEvidence = {
+  zone: string;
+  day: string;
+  provider: string;
+  source: string;
+  sourceLabel: string;
+  observedOn: string;
+} & (
+  | { state: "observed"; observedModel: string; observedUncachedInput: number; observedInputEstimateUsd?: number }
+  | { state: "no-series"; observedModel?: never; observedUncachedInput: null }
+  | { state: "no-usable-input"; observedModel: string; observedUncachedInput: null; note: string }
+);
+
 export interface UsageSeriesResponse {
   generatedAt: string;
   /** IANA zone of every day key. */
@@ -1425,6 +1438,7 @@ export interface UsageSeriesResponse {
   /** False when the gateway day rows carry no app (older admin): app is then null on every row. */
   gatewayAppGrain: boolean;
   segments: UsageSeriesSegment[];
+  counterEvidence?: UsageCounterEvidence[];
   rows: number;
   /** Each name column holds an index into its list. -1 means null (day, pool, app, consumer, model). */
   dict: {

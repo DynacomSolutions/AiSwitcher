@@ -15,7 +15,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
+import * as playwright from "playwright-core";
 import { Cdp, type Session } from "../../chrome-extension/test/e2e/cdp.ts";
+import { buildUsageSeries, sliceUsageSeries } from "../../../src/server/usage-series.ts";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse, UsageProjectRow, UsageResponse, UsageResult, UsageSeriesResponse } from "../src/types/api.ts";
 
 const repoRoot = join(import.meta.dir, "../../..");
@@ -153,10 +155,12 @@ let runDir = "";
 let shortTmp = "";
 let chrome: ReturnType<typeof Bun.spawn> | undefined;
 let cdp: Cdp | undefined;
+let browserEndpoint = "";
 let page: Session;
 let base = "";
 let statusDelay = 0;
 let seriesUnavailable = false;
+let showCounterEvidence = false;
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -175,7 +179,9 @@ function body(path: string): unknown {
       }
       return doc;
     }
-    case "/api/usage/series": return cube();
+    case "/api/usage/series": return showCounterEvidence
+      ? { ...cube(), counterEvidence: sliceUsageSeries(buildUsageSeries({ payload: {}, zone: "UTC" })).counterEvidence }
+      : cube();
     case "/api/usage/projects": return projectsDoc();
     case "/api/usage/breakdown/series": return breakdownDoc();
     case "/api/identities": return { registries: REGISTRIES };
@@ -263,13 +269,13 @@ beforeAll(async () => {
     chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
     `--user-data-dir=${join(runDir, "profile")}`, "--remote-debugging-port=0", "about:blank",
   ], { stdout: "ignore", stderr: Bun.file(join(runDir, "chromium.log")), env: { ...process.env, TMPDIR: shortTmp } });
-  const wsUrl = await waitFor("DevToolsActivePort", 45_000, async () => {
+  browserEndpoint = await waitFor("DevToolsActivePort", 45_000, async () => {
     const f = Bun.file(join(runDir, "profile", "DevToolsActivePort"));
     if (!(await f.exists())) return undefined;
     const [p, path] = (await f.text()).trim().split("\n");
     return p && path ? `ws://127.0.0.1:${p}${path}` : undefined;
   });
-  cdp = await Cdp.connect(wsUrl);
+  cdp = await Cdp.connect(browserEndpoint);
   const { targetInfos } = await cdp.send<{ targetInfos: { targetId: string; type: string }[] }>("Target.getTargets");
   const tab = targetInfos.find(t => t.type === "page");
   if (!tab) throw new Error("no page target");
@@ -306,6 +312,70 @@ const ROUTES: { path: string; needs: string[] }[] = [
 ];
 
 describe("Usage comparisons", () => {
+  test("Overview fits the SubQ counter note on mobile and desktop", async () => {
+    const browser = await playwright.chromium.connectOverCDP(browserEndpoint);
+    showCounterEvidence = true;
+    try {
+      for (const width of [390, 1440]) {
+        const mobile = width === 390;
+        const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 1440 }, isMobile: mobile, hasTouch: mobile });
+        try {
+          const overview = await context.newPage();
+          await overview.goto(`${base}/usage`);
+          const table = overview.getByRole("table", { name: "SubQ daily counter evidence" });
+          await table.waitFor({ timeout: 10_000 });
+          const card = overview.locator('[data-slot="card"]').filter({ has: table });
+          const rows = await table.innerText();
+          for (const value of ["Asia/Bangkok", "No counter data", "No usable input data", "677,937", "161,321", "0.0677937", "0.0161321"]) {
+            expect(rows).toContain(value);
+          }
+          const footer = await card.locator('[data-slot="card-footer"]').innerText();
+          expect(footer).toContain("745 outcomes with missing usage");
+          expect(footer).toContain("Source: daily metric counters, read on 6 Dec 2026");
+          if (mobile) {
+            const layout = await table.evaluate((element) => {
+              const scroller = element.parentElement!;
+              const card = element.closest('[data-slot="card"]')!.getBoundingClientRect();
+              const area = scroller.getBoundingClientRect();
+              const root = document.documentElement;
+              scroller.scrollLeft = scroller.scrollWidth;
+              const canScroll = scroller.scrollLeft > 0;
+              scroller.scrollLeft = 0;
+              return {
+                viewport: root.clientWidth,
+                pageWidth: Math.max(root.scrollWidth, document.body.scrollWidth),
+                tableStaysInside: area.left >= card.left && area.right <= card.right,
+                canScroll,
+              };
+            });
+            expect(layout).toEqual({ viewport: 390, pageWidth: 390, tableStaysInside: true, canScroll: true });
+          }
+          if (evidence) {
+            await mkdir(evidence, { recursive: true });
+            await card.scrollIntoViewIfNeeded();
+            for (const theme of ["dark", "light"]) {
+              await overview.evaluate((dark) => document.documentElement.classList.toggle("dark", dark), theme === "dark");
+              await overview.screenshot({ path: join(evidence, `subq-counter-evidence-${width}-${theme}.png`), animations: "disabled" });
+            }
+          }
+          if (!mobile) {
+            await overview.goto(`${base}/usage/models`);
+            const totals = overview.getByText(/\d tokens · [\d,]+ requests \/ messages · .* estimated/);
+            const withEvidence = await totals.innerText({ timeout: 10_000 });
+            showCounterEvidence = false;
+            await overview.reload();
+            expect(await totals.innerText({ timeout: 10_000 })).toBe(withEvidence);
+          }
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      showCounterEvidence = false;
+      await browser.close();
+    }
+  }, 30_000);
+
   test("the project totals identify the extra Overview filters", async () => {
     await setViewport(1440, 900, false);
     await page.send("Page.navigate", { url: `${base}/usage/projects?model=${MODELS[0]}&app=${APPS[0]}` });

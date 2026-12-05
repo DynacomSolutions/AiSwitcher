@@ -20,7 +20,7 @@ import { UsageDataStatus } from "@/components/usage-data-status";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hooks/queries";
@@ -30,13 +30,13 @@ import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/form
 import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
 import { decodeUsageSeries } from "@/lib/usage-cube";
 import {
-  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
+  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterCounterEvidence, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
   type UsageMetric, type UsageState, type UsageView,
 } from "@/lib/usage-view";
 import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
 import { exclusionBadge } from "@/lib/exclusion";
 import type { BucketGranularity } from "@/lib/usage-cube";
-import type { GatewayUsageResponse, RealCostInfo, UsageResult } from "@/types/api";
+import type { GatewayUsageResponse, RealCostInfo, UsageCounterEvidence, UsageResult } from "@/types/api";
 
 const GRANULARITIES: { value: BucketGranularity; label: string }[] = [
   { value: "day", label: "Daily" },
@@ -246,6 +246,58 @@ function noteText(view: UsageView, errorCount: number): string {
   }
   if (errorCount > 0) parts.push(`${errorCount} usage ${errorCount === 1 ? "source" : "sources"} could not be read, so totals may be partial.`);
   return parts.join(" ");
+}
+
+const COUNTER_STATUS = {
+  observed: "Recorded traffic observed",
+  "no-series": "No counter data",
+  "no-usable-input": "No usable input data",
+};
+const COUNTER_DATE = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
+
+function CounterEvidenceNote({ records }: { records: UsageCounterEvidence[] }) {
+  const [first] = records;
+  if (!first) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">SubQ daily counter evidence</CardTitle>
+        <CardDescription>Estimated from daily counters, no per-request rows.</CardDescription>
+      </CardHeader>
+      <CardContent className="min-w-0 px-3 sm:px-5">
+        <Table aria-label="SubQ daily counter evidence" className="min-w-96">
+          <TableHeader>
+            <TableRow>
+              <TableHead scope="col" className="whitespace-normal">Day ({first.zone})</TableHead>
+              <TableHead scope="col" className="whitespace-normal">Evidence status</TableHead>
+              <TableHead scope="col">Model</TableHead>
+              <TableHead scope="col" className="whitespace-normal text-right">Observed uncached input</TableHead>
+              <TableHead scope="col" className="whitespace-normal text-right">Observed input estimate (USD)</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {records.map((record) => (
+              <TableRow key={record.day}>
+                <TableCell>{record.day}</TableCell>
+                <TableCell className="whitespace-normal">{COUNTER_STATUS[record.state]}</TableCell>
+                <TableCell className="whitespace-normal">{record.observedModel ?? "-"}</TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {record.state === "observed" ? formatCount(record.observedUncachedInput) : "-"}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {record.state === "observed" ? record.observedInputEstimateUsd?.toFixed(7) ?? "-" : "-"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </CardContent>
+      <CardFooter className="flex-col items-start gap-2 text-meta text-muted-foreground">
+        {records.map((record) => record.state === "no-usable-input" ? <p key={record.day}>{record.note}</p> : null)}
+        <p>Source: {first.sourceLabel}, read on {COUNTER_DATE.format(new Date(first.observedOn))}</p>
+      </CardFooter>
+    </Card>
+  );
 }
 
 /** The cards row: the Total tokens card with its stacked bar, then the other figures. */
@@ -559,6 +611,8 @@ export function UsagePage() {
     [cube, needsTree, state, tree, today],
   );
   const options = useMemo(() => (cube ? usageOptions(cube.rows) : undefined), [cube]);
+  const counterEvidence = filterCounterEvidence(series.data?.counterEvidence, state, Date.now());
+  const providers = [...new Set([...(options?.providers ?? []), ...(series.data?.counterEvidence ?? []).map((record) => record.provider)])].sort();
   const errorCount = series.data?.errors.length ?? 0;
 
   if (invalid) return <PageTabRedirect to={`${USAGE_BASE}${search}`} />;
@@ -587,7 +641,7 @@ export function UsagePage() {
         activeCount={activeFilterCount(state)}
         onClear={() => update({ provider: [], identity: [], pool: [], model: [], app: [], since: 0, from: "", to: "" })}
       >
-        <MultiSelect label="Provider" options={(options?.providers ?? []).map((p) => ({ value: p, label: p }))} selected={state.provider} onChange={(provider) => change({ provider })} />
+        <MultiSelect label="Provider" options={providers.map((p) => ({ value: p, label: p }))} selected={state.provider} onChange={(provider) => change({ provider })} />
         <IdentityTreeSelect tree={tree} selection={{ identity: state.identity, pool: state.pool }} onChange={(s) => change({ identity: s.identity, pool: s.pool })} />
         <MultiSelect label="Model" options={(options?.models ?? []).map((m) => ({ value: m, label: m }))} selected={state.model} onChange={(model) => change({ model })} />
         <MultiSelect label="App" options={(options?.apps ?? []).map((a) => ({ value: a, label: a }))} selected={state.app} onChange={(app) => change({ app })} />
@@ -620,6 +674,7 @@ export function UsagePage() {
               onGranularity={(g) => change({ g })}
               onRange={onRange}
             />
+            <CounterEvidenceNote records={counterEvidence} />
           </>
         ) : null}
 
@@ -640,7 +695,16 @@ export function UsagePage() {
               identity={scope.identity}
               usageTotals={view?.totals}
               usageSettled={view !== undefined || series.isError}
-              after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
+              after={(
+                <>
+                  <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />
+                  {counterEvidence.length > 0 ? (
+                    <Link className="self-start text-meta text-muted-foreground underline" to={`${USAGE_BASE}${search}`}>
+                      See SubQ daily counter evidence in Overview
+                    </Link>
+                  ) : null}
+                </>
+              )}
             />
           </>
         ) : null}

@@ -1,6 +1,7 @@
 import { expandSelection, type AccountTree } from "./account-tree";
 import { isReportableModel } from "./model-id";
-import { addDay, periodRange, type SinceDays } from "./usage-period";
+import { addDay, periodRange, withinRange, type SinceDays } from "./usage-period";
+import type { UsageCounterEvidence } from "../types/api";
 import { enumField, sortedListField, numberEnumField, type UrlField } from "./url-state-core";
 import {
   bucketStart, filterCube, identityKey, modelOptions, totalsByModel, totalsOf,
@@ -86,6 +87,17 @@ export function dayInZone(nowMs: number, zone: string): string {
   } catch {
     return new Date(nowMs).toISOString().slice(0, 10);
   }
+}
+
+export function filterCounterEvidence(
+  evidence: readonly UsageCounterEvidence[] | undefined, state: UsageState, nowMs: number,
+): UsageCounterEvidence[] {
+  if (!evidence || state.identity.length + state.pool.length + state.model.length + state.app.length > 0) return [];
+  const providers = new Set(state.provider);
+  return evidence.filter((record) =>
+    (providers.size === 0 || providers.has(record.provider)) &&
+    withinRange(record.day, periodRange(state.since, dayInZone(nowMs, record.zone))),
+  );
 }
 
 /** Build the shared selection filters. A pool token expands to its members through the tree. */

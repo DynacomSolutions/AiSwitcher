@@ -3,6 +3,7 @@ import { gzipSync } from "node:zlib";
 import { consumerOf } from "../gateway/types.ts";
 import type { GatewayModelUsageView, PoolMembership } from "../gateway/usage-view.ts";
 import { isRemovedUsageProvider } from "../cli/usage/providers.ts";
+import { estimateChatModelTokenCost } from "../identities/model-pricing.ts";
 import { NO_MODEL_LABEL, reportableModelOrLabel } from "../shared/model-id.ts";
 import { GATEWAY_NO_ACCOUNT_NAME, NO_ACCOUNT_LEDGER_IDENTITY, PROVIDER_BY_TOOL, TOOL_BY_PROVIDER, bucketKey, mergeProviderKey, noUsageBuckets } from "./gateway-usage.ts";
 
@@ -34,6 +35,38 @@ export const MAX_SERIES_ROWS = 200_000;
 export const WEEK_AFTER_DAYS = 180;
 
 export type SeriesGrain = "day" | "week";
+
+type CounterEvidence = {
+  zone: "Asia/Bangkok";
+  day: string;
+  provider: "subq";
+  source: "victoriametrics";
+  sourceLabel: string;
+  observedOn: string;
+} & (
+  | { state: "observed"; observedModel: string; observedUncachedInput: number; observedInputEstimateUsd?: number }
+  | { state: "no-series"; observedModel?: never; observedUncachedInput: null }
+  | { state: "no-usable-input"; observedModel: string; observedUncachedInput: null; note: string }
+);
+
+const SUBQ_COUNTER_SOURCE = {
+  zone: "Asia/Bangkok",
+  provider: "subq",
+  source: "victoriametrics",
+  sourceLabel: "daily metric counters",
+  observedOn: "2026-12-06",
+} as const;
+// These fixed observations overlap ledger usage. They stay outside the cube rows.
+const SUBQ_COUNTER_EVIDENCE: readonly CounterEvidence[] = [
+  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-02", state: "no-series", observedUncachedInput: null },
+  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-03", state: "observed", observedModel: "subq-savant-1.4", observedUncachedInput: 677_937 },
+  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-04", state: "observed", observedModel: "subq-savant-1.4", observedUncachedInput: 161_321 },
+  {
+    ...SUBQ_COUNTER_SOURCE, day: "2026-12-05", state: "no-usable-input",
+    observedModel: "subq-snap-1.2", observedUncachedInput: null,
+    note: "On 5 December, the Snap input counter showed zero increase. The usage tap recorded 745 outcomes with missing usage.",
+  },
+];
 
 export interface UsageSeriesError {
   source: "gateway" | "host";
@@ -103,6 +136,7 @@ export interface UsageSeriesResponse {
   dict: UsageSeriesDict;
   columns: UsageSeriesColumns;
   errors: UsageSeriesError[];
+  counterEvidence?: CounterEvidence[];
 }
 
 /** One cube row with name indexes, the shape the builder works on. */
@@ -750,6 +784,13 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
   }
   const first = days[0] ?? null;
   const last = days.length > 0 ? days[days.length - 1]! : null;
+  const counterEvidence = SUBQ_COUNTER_EVIDENCE
+    .filter((record) => inRange(record.day, "day", rangeFrom, rangeTo))
+    .map((record) => {
+      if (record.state !== "observed") return record;
+      const estimate = estimateChatModelTokenCost(record.observedModel, record.observedUncachedInput, 0, 0, 0);
+      return estimate === undefined ? record : { ...record, observedInputEstimateUsd: estimate };
+    });
   return {
     generatedAt: cube.generatedAt,
     zone: cube.zone,
@@ -766,6 +807,7 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     dict: { day: days, ...cube.dict },
     columns,
     errors: cube.errors,
+    ...(counterEvidence.length > 0 ? { counterEvidence } : {}),
   };
 }
 
