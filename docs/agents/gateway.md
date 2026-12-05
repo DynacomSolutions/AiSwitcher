@@ -160,11 +160,10 @@ replica sets them every 60 s from the shared usage readings, with the other gate
 
 ### Pool session affinity (`src/gateway/affinity.ts`)
 
-Under the 5 December 2026 rule, each conversation stays on its account while that account can serve the request.
-When the account cannot serve, the next account that serves the request becomes the conversation's account.
-There is no balancing move. A conversation stays on an eligible account even if another account has more headroom.
-For a new conversation, `pickIdentity` selects the least-used eligible account.
-The number of conversations on an account has no effect on either choice.
+Owner rule (5 Dec 2026, final): each conversation stays on its own account until that account cannot serve it. Then it moves to
+another account and stays there. How many conversations share one account does not matter. There is NO balancing move: a
+conversation never leaves a working account because another account has more headroom. A new conversation (no pin yet) goes to the
+least-used eligible account, which is what `pickIdentity` does without affinity.
 
 Why: the prompt cache is per account (Gemini: per Code Assist project of the member). When a conversation hops between members, each
 hop misses the cache and costs quota. `pickIdentity` chooses the least-used member for every request, so two members with close
