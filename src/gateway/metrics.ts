@@ -95,7 +95,7 @@ export interface GatewayMetrics {
   /** An error event inside a response that began with HTTP 200 (stream or body). Labels are bounded by the implementation. */
   streamError?(e: { app: string; provider: string; event: string; errorType?: string | undefined }): void;
   /** What the usage tap found for one model-route request that the upstream answered (HTTP below 400): ok, none, unparseable, overflow or absent (the request never reached the tap). */
-  usageTap?(e: { app: string; provider: string; result: string }): void;
+  usageTap?(e: { app: string; provider: string; result: string; format?: string }): void;
   /** Requests currently queued for request-body budget. */
   bodyBudgetWaiting?(n: number): void;
   /** Members of a provider's pool with a weekly figure, and how many of them are below `threshold` percent weekly use. No member names. */
@@ -256,7 +256,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly unreadable = new Counter("ais_gateway_credential_unreadable_total", "Credential reads that failed at warm-up, per app identity.");
   private readonly streamErrors = new Counter("ais_gateway_stream_errors_total", "Error events inside a response that began with HTTP 200, by app, provider, event and error type.");
   private readonly streamErrorTypes = new Set<string>();
-  private readonly usageTaps = new Counter("ais_gateway_usage_tap_total", "Usage tap outcome of model-route requests that the upstream answered, by app, provider and result (ok, none, unparseable, overflow, aborted, absent). A rise of none, unparseable, overflow or absent on a served request means tokens are not recorded. aborted is a cut answer, not a miss.");
+  private readonly usageTaps = new Counter("ais_gateway_usage_tap_total", "Usage tap outcome of model-route requests that the upstream answered, by app, provider, result and format (json, sse, other or -). A rise of none, unparseable, overflow or absent on a served request means tokens are not recorded. aborted is a cut answer, not a miss.");
   private readonly browserCalls = new Counter("ais_gateway_browser_calls_total", "Browser tool calls by tool and outcome.");
   private readonly browserMcpRequests = new Counter("ais_gateway_browser_mcp_requests_total", "Browser MCP endpoint requests by JSON-RPC method and outcome.");
   private readonly devicePairs = new Counter("ais_gateway_device_pair_total", "Device pairing events by event (start, approval, claim, lan_push, revocation, app_token) and outcome.");
@@ -307,7 +307,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   constructor(private readonly gauges: { ledgerDepth(): number; ledgerDropped(): number; otelDropped?(): number; otelQueueDepth?(): number }) {
     // A zero sample, so the series exists (and its first real increase is visible to rate()) before any stream fails.
     this.streamErrors.inc({ app: "-", provider: "-", event: "none", error_type: "none" }, 0);
-    this.usageTaps.inc({ app: "-", provider: "-", result: "ok" }, 0);
+    this.usageTaps.inc({ app: "-", provider: "-", result: "ok", format: "-" }, 0);
   }
 
   request(e: Parameters<GatewayMetrics["request"]>[0]): void {
@@ -598,9 +598,10 @@ export class PrometheusMetrics implements GatewayMetrics {
     );
   }
 
-  usageTap(e: { app: string; provider: string; result: string }): void {
+  usageTap(e: { app: string; provider: string; result: string; format?: string }): void {
     const result = ["ok", "none", "unparseable", "overflow", "aborted", "absent"].includes(e.result) ? e.result : "absent";
-    this.usageTaps.inc({ app: e.app, provider: e.provider, result });
+    const format = (result === "none" || result === "unparseable") && e.format && ["json", "sse", "other"].includes(e.format) ? e.format : "-";
+    this.usageTaps.inc({ app: e.app, provider: e.provider, result, format });
   }
 
   render(): string {

@@ -3,7 +3,7 @@ import { bearer, BASE_STRIP_HEADERS, type ProviderAdapter } from "./shared.ts";
 /**
  * Sources (SubQ API docs, 3 Dec 2026):
  * - base https://api.subq.ai/v1, OpenAI-compatible: `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` and
- *   `POST /v1/systemone` (SubQ Snap decisions). Every path passes through as the client sent it.
+ *   `POST /v1/systemone` (SubQ Snap decisions). The gateway can request usage on Chat Completions streams.
  * - Authorization: `Bearer <API key>`. A static key, so there is nothing to refresh.
  * - SubQ Savant takes `temperature` omitted or 1: the body passes unchanged, the gateway never adds a temperature.
  * - credential: `<member store>/subq/<identity>/api-key.json` (src/identities/subq-key.ts).

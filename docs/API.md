@@ -728,6 +728,9 @@ provider POST. Both routes use the Console guard. The POST also requires
 
 ### Gateway apps
 
+`AIS_GATEWAY_STREAM_USAGE_INJECT=1` or `true` enables usage requests for buffered SubQ and Kimi OpenAI Chat Completions streams.
+The default is off. The gateway adds `stream_options.include_usage=true` when `stream=true` and the client omitted the option.
+
 All gateway reads and writes go through the gateway admin API server-side
 (`AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` from `~/.secrets` or the
 environment); the admin token never reaches the page. Reads time out after 15s.

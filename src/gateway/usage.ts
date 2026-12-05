@@ -3,6 +3,7 @@ import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedM
 import type { UsageStyle } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 import { redactText, summariseErrorJson, type UpstreamErrorSummary } from "./upstream-error.ts";
+import { MAX_SHAPE_EVENTS, usageLogEvent, usageShape, type UsageShape } from "./usage-shape.ts";
 
 /**
  * Token counts for one upstream response.
@@ -90,7 +91,7 @@ function num(v: unknown): number | undefined {
 /**
  * Observes response bytes and extracts token usage. It never alters or delays
  * the bytes (callers pass the same chunk on), never throws, and holds at most
- * one partial SSE event or a capped JSON body.
+ * one partial SSE event or a capped JSON body. When it observes the shape, it also holds the last SSE data frame.
  */
 /** Largest AWS event-stream frame the tap buffers (real frames are a few KiB). A larger length prefix ends the observation. */
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -119,6 +120,10 @@ export class UsageTap {
   private eventTooBig = false;
   private eventName = "";
   private streamErr: StreamErrorEvent | undefined;
+  private readonly eventNames: string[] = [];
+  private eventsTruncated = false;
+  private lastData: string | undefined;
+  private jsonShape: UsageShape | undefined;
   // Response metadata (never content)
   private stopReason: string | undefined;
   private toolCalls = 0;
@@ -131,7 +136,7 @@ export class UsageTap {
   private frameBuf: Buffer = Buffer.alloc(0);
   private frameDead = false;
 
-  constructor(private readonly style: UsageStyle, contentType: string) {
+  constructor(private readonly style: UsageStyle, contentType: string, private readonly observeShape?: "miss" | "shape") {
     const ct = contentType.toLowerCase();
     this.framed = style === "bedrock" && ct.includes("eventstream");
     this.sse = ct.includes("text/event-stream");
@@ -171,6 +176,21 @@ export class UsageTap {
   /** True when the body is being read as SSE (named by the upstream or sniffed). */
   isSse(): boolean {
     return this.sse;
+  }
+
+  /** Call after status(). [DONE] is a terminator, so the shape describes the preceding data frame. */
+  shape(): UsageShape {
+    if (this.framed) return { format: "other" };
+    if (!this.sse) return this.jsonShape ?? { format: "json", data: this.overflow ? "overflow" : this.bad ? "unparseable" : "empty" };
+    const events = this.eventNames;
+    const lastData = this.lastData;
+    this.lastData = undefined;
+    try {
+      if (lastData !== undefined) return usageShape(JSON.parse(lastData), "sse", events, this.eventsTruncated);
+    } catch {
+      return { format: "sse", events, data: "unparseable", ...(this.eventsTruncated ? { truncated: true } : {}) };
+    }
+    return { format: "sse", events, data: "empty", ...(this.eventsTruncated ? { truncated: true } : {}) };
   }
 
   /**
@@ -226,8 +246,10 @@ export class UsageTap {
         this.parts.length = 0;
         const parsed: unknown = JSON.parse(new TextDecoder().decode(buf));
         // A Gemini stream without `alt=sse` is a JSON array of chunks; usage is cumulative, so the last one wins.
-        if (this.style === "gemini" && Array.isArray(parsed)) for (const chunk of parsed) this.apply(chunk);
+        if (this.observeShape === "shape") this.jsonShape = usageShape(parsed, "json");
+        else if (this.style === "gemini" && Array.isArray(parsed)) for (const chunk of parsed) this.apply(chunk);
         else this.apply(parsed);
+        if (this.observeShape === "miss" && !this.found) this.jsonShape = usageShape(parsed, "json");
       }
     } catch {
       this.bad = true; // Malformed body: keep whatever was parsed so far.
@@ -380,8 +402,18 @@ export class UsageTap {
     if (skip || data.length === 0) return;
     const joined = data.join("\n");
     if (joined === "[DONE]") return;
+    if (this.observeShape && !this.found) {
+      if (this.eventNames.length === MAX_SHAPE_EVENTS) {
+        this.eventNames.splice(MAX_SHAPE_EVENTS / 2, 1);
+        this.eventsTruncated = true;
+      }
+      this.eventNames.push(usageLogEvent(eventName));
+      this.lastData = joined;
+    }
+    if (this.observeShape === "shape") return;
     try {
       this.apply(JSON.parse(joined), eventName);
+      if (this.found) this.lastData = undefined;
     } catch {
       this.bad = true; // Not JSON: ignore the event.
     }

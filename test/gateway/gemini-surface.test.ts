@@ -202,6 +202,20 @@ describe("gemini surface: the public v1beta routes", () => {
     expect(upstreamCalls(r)).toHaveLength(0);
   });
 
+  test("a usage miss shows the upstream envelope before the public response is reframed", async () => {
+    const r = await rig(() => Response.json(wrapEvent(part("SYNTHETIC_FIXTURE-response-text"))));
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(toolBody));
+    expect(res.status).toBe(200);
+    const line = r.logs.find((log) => log.includes('"event":"request"'))!;
+    const log = JSON.parse(line);
+    expect(log).toMatchObject({
+      tap: "none", method: "POST", path: "/gem/v1beta/models/{id}:generateContent", upstreamContentType: "application/json",
+      responseShape: { format: "json", paths: expect.arrayContaining(["$.response:object", "$.response.candidates:array"]) },
+    });
+    expect(line).not.toContain("SYNTHETIC_FIXTURE");
+    expect(await res.json()).toEqual(part("SYNTHETIC_FIXTURE-response-text"));
+  });
+
   test("generateContent: the envelope has the member project, the model and the body; the app token and the client headers never go upstream", async () => {
     const r = await rig(() => Response.json(wrapEvent({ ...part("hello"), usageMetadata })));
     const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent?key=${r.token}&x=1`, { ...post(toolBody), auth: false, headers: { "content-type": "application/json", "x-goog-user-project": "SYNTHETIC_FIXTURE-billing", "x-goog-api-client": "genai-js/1.0" } });

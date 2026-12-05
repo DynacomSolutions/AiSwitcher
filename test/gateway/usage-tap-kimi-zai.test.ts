@@ -23,14 +23,18 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
   const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "ns", provider, style, target: { kind: "pin", identity: "alice" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
-  const taps: Array<{ app: string; provider: string; result: string }> = [];
-  const metrics = { ...noopMetrics, usageTap: (e: { app: string; provider: string; result: string }) => void taps.push(e) } as unknown as GatewayMetrics;
+  const taps: Parameters<NonNullable<GatewayMetrics["usageTap"]>>[0][] = [];
+  const metrics: GatewayMetrics = { ...noopMetrics, usageTap: (e) => void taps.push(e) };
   const logs: Array<Record<string, unknown>> = [];
+  let forwardedBody: string | undefined;
   const deps = {
     store,
     ledger,
     creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }), loggedOut: async () => false } as unknown as GatewayDeps["creds"],
-    fetch: (async () => new Response(opts.stream ?? answer, { status, headers: { "content-type": contentType } })) as unknown as typeof fetch,
+    fetch: (async (_url: unknown, init?: RequestInit) => {
+      if (init?.body) forwardedBody = await new Response(init.body).text();
+      return new Response(opts.stream ?? answer, { status, headers: { "content-type": contentType } });
+    }) as typeof fetch,
     now: () => NOW,
     metrics,
     log: (line: string) => {
@@ -45,16 +49,17 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }),
+    body: opts.reqBody ?? JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }),
   });
+  let responseBody: string | undefined;
   if (opts.cancelAfterFirstChunk) {
     const reader = res.body!.getReader();
     await reader.read();
     await reader.cancel();
     await new Promise((r) => setTimeout(r, 20));
-  } else await res.arrayBuffer();
+  } else responseBody = await res.text();
   await ledger.flush();
-  return { rows: written, taps, status: res.status, log: logs.find((l) => l.event === "request") };
+  return { rows: written, taps, status: res.status, forwardedBody, responseBody, log: logs.find((l) => l.event === "request") };
 }
 
 describe("usage tap through the gateway app, Kimi and Z.ai", () => {
@@ -82,14 +87,97 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
   });
 
   test("an answer without usage is counted as none, never silent", async () => {
-    const { taps, log } = await run("kimi", "openai", "/chat/completions", sse({ model: "kimi-for-coding", choices: [{ index: 0, delta: { content: "x" } }] }), "text/event-stream");
-    expect(log).toMatchObject({ tap: "none" });
-    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "none" }]);
+    const secret = "sk-SYNTHETIC_FIXTURE-private-content";
+    const answer = `event: response.created\ndata: {"response":{"id":"${secret}"}}\n\nevent: ${secret}\ndata: {"choices":[{"delta":{"content":"${secret}"},"index":1}]}\n\ndata: [DONE]\n\n`;
+    const { taps, log, responseBody } = await run("kimi", "openai", `/chat/completions?sample=${secret}`, answer, `text/event-stream; sample=${secret}`);
+    expect(log).toMatchObject({
+      tap: "none", method: "POST", path: "/tap-app/chat/completions", stream: true, includeUsageSet: false,
+      upstreamContentType: "text/event-stream",
+      responseShape: {
+        format: "sse", events: ["response.created", "other"],
+        paths: ["$:object", "$.choices:array", "$.choices[]:object", "$.choices[].delta:object", "$.choices[].delta.content:string", "$.choices[].index:number"],
+      },
+    });
+    expect(JSON.stringify(log)).not.toContain(secret);
+    expect(responseBody).toBe(answer);
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "none", format: "sse" }]);
+  });
+
+  test("a JSON body with no usage shows its shape and masks path identifiers", async () => {
+    const secret = "sk-SYNTHETIC_FIXTURE-private-name";
+    const { log } = await run("subq", "openai", `/v1/embeddings/${secret}`, JSON.stringify({ id: secret, [secret]: true }), "application/json", 201, "m-synthetic", { reqBody: '{"stream_options":{"include_usage":false}}' });
+    expect(log).toMatchObject({
+      tap: "none", method: "POST", path: "/tap-app/v1/embeddings/{id}", stream: false, includeUsageSet: true,
+      upstreamContentType: "application/json", responseShape: { format: "json", paths: ["$:object", "$.*:boolean", "$.id:string"] },
+    });
+    expect(JSON.stringify(log)).not.toContain(secret);
+  });
+
+  test("unparseable success logs no body text", async () => {
+    const secret = "sk-SYNTHETIC_FIXTURE-malformed";
+    const { log, taps } = await run("subq", "openai", "/responses", secret, "application/json");
+    expect(log).toMatchObject({
+      tap: "unparseable", method: "POST", path: "/tap-app/responses", stream: true, includeUsageSet: false,
+      upstreamContentType: "application/json", responseShape: { format: "json", data: "unparseable" },
+    });
+    expect(JSON.stringify(log)).not.toContain(secret);
+    expect(taps).toEqual([{ app: "tap-app", provider: "subq", result: "unparseable", format: "json" }]);
   });
 
   test("an upstream error is not counted as a tap miss", async () => {
     const { taps } = await run("kimi", "openai", "/chat/completions", '{"error":{"message":"x"}}', "application/json", 500);
     expect(taps).toEqual([]);
+  });
+});
+
+describe("stream usage injection", () => {
+  const key = "AIS_GATEWAY_STREAM_USAGE_INJECT";
+  const answer = sse({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 1 } });
+  const call = (provider: GatewayProvider, path: string, reqBody: string) =>
+    run(provider, "openai", path, answer, "text/event-stream", 200, "m-synthetic", { reqBody });
+
+  test("the unset and off flag forward the original bytes", async () => {
+    const old = process.env[key];
+    try {
+      const body = '{ "stream": true, "messages": [] }';
+      delete process.env[key];
+      expect((await call("subq", "/chat/completions", body)).forwardedBody).toBe(body);
+      process.env[key] = "0";
+      expect((await call("kimi", "/chat/completions", body)).forwardedBody).toBe(body);
+    } finally {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    }
+  });
+
+  test("the enabled flag adds only the missing option to SubQ and Kimi chat streams", async () => {
+    const old = process.env[key];
+    process.env[key] = "1";
+    try {
+      const subq = await call("subq", "/chat/completions", '{ "stream": true, "seed": 9007199254740993 }');
+      expect(subq.forwardedBody).toBe('{"stream_options":{"include_usage":true}, "stream": true, "seed": 9007199254740993 }');
+      expect(subq.responseBody).toBe(answer);
+      expect(subq.rows[0]).toMatchObject({ inputTokens: 3, outputTokens: 1 });
+      expect(subq.log).not.toHaveProperty("responseShape");
+
+      process.env[key] = "true";
+      const kimi = await call("kimi", "/chat/completions", '{"stream":true,"stream_options":{"other":1},"stream_\\u006fptions":{ "extra": 2 }}');
+      expect(kimi.forwardedBody).toBe('{"stream":true,"stream_options":{"other":1},"stream_\\u006fptions":{"include_usage":true, "extra": 2 }}');
+      expect((await call("kimi", "/chat/completions", '{"stream":true,"stream_options":{ }}')).forwardedBody).toBe('{"stream":true,"stream_options":{"include_usage":true }}');
+
+      for (const body of [
+        '{"stream":true,"stream_options":{"include_usage":true}}',
+        '{"stream":true,"stream_options":{"include_usage":false}}',
+        '{"stream":true,"stream_options":{"include_usage":null}}',
+        '{"stream":false,"stream_options":{}}',
+        '{"messages":[]}',
+      ]) expect((await call("subq", "/chat/completions", body)).forwardedBody).toBe(body);
+      expect((await call("subq", "/responses", '{"stream":true}')).forwardedBody).toBe('{"stream":true}');
+      expect((await call("zai", "/chat/completions", '{"stream":true}')).forwardedBody).toBe('{"stream":true}');
+    } finally {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    }
   });
 });
 
@@ -127,13 +215,15 @@ describe("usage tap counter", () => {
   test("renders by app, provider and result; an unknown result counts as absent", async () => {
     const { PrometheusMetrics } = await import("../../src/gateway/metrics.ts");
     const m = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
-    m.usageTap({ app: "a", provider: "kimi", result: "none" });
-    m.usageTap({ app: "a", provider: "kimi", result: "weird" });
+    m.usageTap({ app: "a", provider: "kimi", result: "none", format: "sse" });
+    m.usageTap({ app: "a", provider: "kimi", result: "unparseable", format: "arbitrary" });
+    m.usageTap({ app: "a", provider: "kimi", result: "weird", format: "json" });
     m.usageTap({ app: "a", provider: "kimi", result: "aborted" });
     const text = m.render();
-    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="none"} 1');
-    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="absent"} 1');
-    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="aborted"} 1');
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="none",format="sse"} 1');
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="unparseable",format="-"} 1');
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="absent",format="-"} 1');
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="aborted",format="-"} 1');
   });
 });
 

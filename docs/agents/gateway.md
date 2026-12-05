@@ -426,6 +426,11 @@ is recorded for it. Anthropic Messages (the final `message_delta` usage) and
 Responses API (`response.usage` on completion) bodies are read as sent, with no
 extra option.
 
+Set `AIS_GATEWAY_STREAM_USAGE_INJECT=1` or `true` on the gateway to request usage for SubQ and Kimi OpenAI Chat Completions streams.
+The default is off. The gateway adds `stream_options.include_usage=true` to a buffered JSON request when `stream=true` and the option is absent.
+It preserves client values, including `false`. A request above the replay limit passes through without injection.
+The provider can then send a final usage chunk with an empty `choices` array. The gateway forwards that chunk as received.
+
 ## Per-provider notes
 
 Subscription endpoints can insist on the request shape of their own CLI. The gateway
@@ -570,7 +575,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 - **Upstream.** One base, `https://api.subq.ai/v1` (`src/gateway/providers/subq.ts`, allowlisted as `api.subq.ai` in `scripts/identifier-allowlist.ts`).
   The gateway forwards `POST /chat/completions` (streamed SSE or not), `POST /responses`, `GET /models` (a side route, `routes.ts`)
   and `POST /systemone` (Snap decisions) as the client sent them. The credential is `Authorization: Bearer <key>`. The client's own
-  credential headers are stripped (`BASE_STRIP_HEADERS`). The body is never changed: SubQ Savant takes `temperature` omitted or `1`, and
+  credential headers are stripped (`BASE_STRIP_HEADERS`). The optional stream usage flag affects Chat Completions only.
+  SubQ Savant takes `temperature` omitted or `1`, and
   the gateway adds none. A 401 from SubQ passes to the client (`refreshable: false`, so `NotRefreshableError`: replace the key).
 - **App.** `ais gateway app add <name> --provider=subq (--identity=<name> | --pool)`. The style is `openai` and is filled in. A pool app
   uses every non-retired SubQ login (there are no swap pools, so `appPoolMemberNames` keeps every real login).
@@ -594,8 +600,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   (`FILE_SPECS["opencode-subq"]`, `subqReasons`) checks the `subq` provider of that file and requires `source: "local"`, `commandPath`,
   `commandArgs: ["acp"]`, and no `agentId`.
 - **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
-  `/systemone`) as `openai-chat`. For a streamed Chat Completions call the client must ask for usage (`stream_options.include_usage`, see
-  "Per-provider notes"). Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
+  `/systemone`) as `openai-chat`. For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
+  Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
   `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
   Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
 - **Consumer migration.** `0034_app_consumer_subq` regroups app consumers with `subq` in the provider list (same rule as 0030 and
@@ -1937,17 +1943,23 @@ can read it):
   half way). The counter `ais_gateway_stream_errors_total{app,provider,event,error_type}` counts each one; the Watchdog rule
   `ais-gateway-stream-errors` alerts on more than 5 in 15 minutes for one app.
   `kubectl -n <ns> logs deploy/ais-gateway | grep '"event":"stream_error"'`.
-- Served and requested model (5 Dec 2026). The gateway never maps or rewrites a model name on a Z.ai or Kimi route: the body goes upstream
-  unchanged. A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
+- Served and requested model (5 Dec 2026). The gateway forwards the client's model name on Z.ai and Kimi routes.
+  A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
   The model name that the gateway read from the request is kept apart in `requested_model` (migration `0040_usage_requested_model`). For a Gemini public call this is the levelled id (the client name with the thinking level applied), not the original client name. A `claude-*` request on a Z.ai
   or Kimi app is NOT refused: a client may pin a Claude name on the Anthropic-compatible route and the provider maps it itself
   (`test/gateway/usage-tap-kimi-zai.test.ts`). If the upstream echoes the requested `claude-*` name in its answer, the row shows that name.
-- Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result}` counts every model-route request that
+- Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result,format}` counts every model-route request that
   the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
   with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a
   `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
   `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
   `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
+- For a 2xx response with `tap=none` or `tap=unparseable`, the request log includes the HTTP method and path, with free path segments masked.
+  It includes the client's `stream` flag, `includeUsageSet` and the upstream media type. Null flags mean the gateway could not read them.
+  `responseShape` holds up to 1 KiB of sorted JSON key paths and types to depth four.
+  For SSE, it covers the last data frame before `[DONE]` and keeps up to 16 event names in order from the start and end.
+  Unknown keys and event names use placeholders. The diagnostic excludes the query, media-type parameters and JSON values.
+  The metric's `format` label is `json`, `sse` or `other` for these diagnostics and `-` for other results.
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.
 - The usage table becomes a TimescaleDB hypertable only on the first migration.
