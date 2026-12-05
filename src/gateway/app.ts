@@ -692,6 +692,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ...(c.model ?? model ? { model: c.model ?? model } : {}),
       inputTokens: c.inputTokens,
       outputTokens: c.outputTokens,
+      ...(counts?.reasoningTokens !== undefined ? { reasoningTokens: counts.reasoningTokens } : {}),
       cacheReadTokens: c.cacheReadTokens,
       cacheWriteTokens: c.cacheWriteTokens,
       ...(cost !== undefined ? { estCostUsd: cost } : {}),
@@ -2829,10 +2830,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let sideTap: ((chunk: Uint8Array) => void) | undefined;
   /** Digest bytes that the adapter wrote before the tap existed (a JSON frame is read whole inside `transformResponse`). */
   const pendingTap: Uint8Array[] = [];
+  const usageStyle = adapter.usageStyle(style, rest);
   // A Gemini public response is reframed, and its usage tap can receive only a digest.
   let rawShapeTap: UsageTap | undefined;
   if (observeShape && publicCall && !refused && up.body) {
-    const raw = new UsageTap(adapter.usageStyle(style, rest), upstreamType, "shape");
+    const raw = new UsageTap(usageStyle, upstreamType, "shape");
     const observed = up.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         raw.write(chunk);
@@ -2860,7 +2862,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const contentType = up.headers.get("content-type") ?? "";
   const sideFed = publicCall !== undefined && !refused && up.status < 400 && publicFrameOf(publicCall.method, url.search) !== "sse";
   // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
-  const tap = new UsageTap(adapter.usageStyle(style, rest), sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
+  const tap = new UsageTap(usageStyle, sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
   if (sideFed) {
     sideTap = (chunk) => tap.write(chunk);
     for (const chunk of pendingTap.splice(0)) tap.write(chunk);
@@ -2894,7 +2896,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       try {
         const requestId = inBody.requestId ?? upstreamRequestId(up.headers);
         deps.metrics.streamError?.({ app: app.name, provider: app.provider, event: inBody.event, errorType: inBody.type });
-        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: adapter.usageStyle(style), ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message && app.provider !== "gemini" ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
+        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: usageStyle, ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message && app.provider !== "gemini" ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
       } catch {
         // Observation must never affect the response.
       }

@@ -420,11 +420,9 @@ provider itself refuses (see "Kimi uploads the provider marked as failed" below)
 
 ## Usage recording
 
-Chat Completions streams carry no usage unless the request sets
-`stream_options={"include_usage": true}`. Without it the stream works but no usage
-is recorded for it. Anthropic Messages (the final `message_delta` usage) and
-Responses API (`response.usage` on completion) bodies are read as sent, with no
-extra option.
+Some Chat Completions providers send usage only when the request sets
+`stream_options={"include_usage": true}`. The gateway records usage when the provider sends it.
+Anthropic Messages carry usage in `message_delta`. Responses API streams carry it in `response.usage` on completion.
 
 Set `AIS_GATEWAY_STREAM_USAGE_INJECT=1` or `true` on the gateway to request usage for SubQ and Kimi OpenAI Chat Completions streams.
 The default is off. The gateway adds `stream_options.include_usage=true` to a buffered JSON request when `stream=true` and the option is absent.
@@ -453,6 +451,8 @@ back; meeting it is the app's job.
   (`event:`, `data:` or `:` first means SSE) so usage is still recorded.
 - **kimi** (anthropic or openai): the Kimi Coding endpoint; choose the style that
   matches your SDK. kimi-code (`type = "kimi"`) speaks the OpenAI-style API under `/v1` whatever style the app has.
+  The gateway reads Chat Completions usage on `/v1/chat/completions` and `/chat/completions` for either app style.
+  The app style still selects the upstream base. The tap reads both JSON responses and SSE streams without requiring request injection.
 - **grok** (openai style): Chat Completions. The endpoint answers 426 to a caller
   with no Grok CLI version; send the header `x-grok-client-version: 1.0.70` (any
   version from 1.0.13 up). Grok 1.0.79 talks to two upstream hosts
@@ -1952,8 +1952,11 @@ can read it):
   the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
   with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a
   `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
-  `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
-  `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
+  `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded.
+  The Chat Completions tap uses the top-level `usage` when it has a numeric prompt count. Otherwise, it checks `choices[].usage`.
+  It reads the cached count from `prompt_tokens_details.cached_tokens` or `usage.cached_tokens`.
+  Migration `0044_usage_reasoning_tokens` adds a nullable ledger field for `completion_tokens_details.reasoning_tokens`.
+  The output count and vendor cost already include these reasoning tokens through `completion_tokens`.
 - The request log includes the HTTP method and masked path for 2xx tap misses.
   For all usage styles, if `tap=ok` and every inference counter is zero, the log includes the same diagnostic.
   Each replica includes the zero-counter diagnostic at most once per app and provider every 10 minutes.
