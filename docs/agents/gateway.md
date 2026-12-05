@@ -1954,12 +1954,14 @@ can read it):
   `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
   `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
   `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
-- For a 2xx response with `tap=none` or `tap=unparseable`, the request log includes the HTTP method and path, with free path segments masked.
+- The request log includes the HTTP method and masked path for 2xx tap misses and for inference replies with all counters at zero.
+  An Anthropic usage object needs a recognised numeric counter for `tap=ok`. A counter of zero meets this condition.
   It includes the client's `stream` flag, `includeUsageSet` and the upstream media type. Null flags mean the gateway could not read them.
   `responseShape` holds up to 1 KiB of sorted JSON key paths and types to depth four.
-  For SSE, it covers the last data frame before `[DONE]` and keeps up to 16 event names in order from the start and end.
+  For SSE, it covers the last data frame before `[DONE]`. For Anthropic, it prefers the last frame with fields in `usage`.
+  It keeps up to 16 event names in order from the start and end.
   Unknown keys and event names use placeholders. The diagnostic excludes the query, media-type parameters and JSON values.
-  The metric's `format` label is `json`, `sse` or `other` for these diagnostics and `-` for other results.
+  The metric's `format` label is `json`, `sse` or `other` for tap misses. It stays `-` for `tap=ok`, including zero counters.
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.
 - The usage table becomes a TimescaleDB hypertable only on the first migration.

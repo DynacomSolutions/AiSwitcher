@@ -86,6 +86,41 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
     }
   });
 
+  test.each([
+    ["empty usage", {}, ["$.usage:object"]],
+    ["unrecognised counters", { total_tokens: 42 }, ["$.usage.total_tokens:number"]],
+    ["non-numeric counters", { input_tokens: "sk-SYNTHETIC_FIXTURE-private-counter" }, ["$.usage.input_tokens:string"]],
+  ] as const)("Kimi Anthropic JSON with %s reports no usage", async (_label, usage, paths) => {
+    const { log, taps } = await run("kimi", "anthropic", "/v1/messages", JSON.stringify({ usage }), "application/json");
+    expect(log).toMatchObject({ tap: "none", responseShape: { format: "json", paths: expect.arrayContaining([...paths]) } });
+    expect(JSON.stringify(log)).not.toContain("SYNTHETIC_FIXTURE");
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "none", format: "json" }]);
+  });
+
+  test("a recognised zero reports ok and logs the usage shape", async () => {
+    const usage = { cache_read_input_tokens: 0, total_tokens: 42 };
+    const reply = { usage, content: "sk-SYNTHETIC_FIXTURE-private-reply" };
+    for (const [body, contentType, format] of [
+      [JSON.stringify(reply), "application/json", "json"],
+      [sse({ type: "message_delta", ...reply }, { type: "message_stop" }), "text/event-stream", "sse"],
+    ] as const) {
+      const { rows, log, taps } = await run("kimi", "anthropic", "/v1/messages", body, contentType);
+      expect(rows[0]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
+      expect(log).toMatchObject({ tap: "ok", responseShape: { format, paths: expect.arrayContaining(["$.usage.cache_read_input_tokens:number", "$.usage.total_tokens:number"]) } });
+      expect(JSON.stringify(log)).not.toContain("SYNTHETIC_FIXTURE");
+      expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
+    }
+  });
+
+  test("a cache-only hit reports ok without a zero-usage diagnostic", async () => {
+    const answer = sse({ type: "message_start", message: { usage: { cache_read_input_tokens: 12 } } }, { type: "message_delta", usage: {} });
+    const { rows, log, taps } = await run("kimi", "anthropic", "/v1/messages", answer, "text/event-stream");
+    expect(rows[0]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 12, cacheWriteTokens: 0 });
+    expect(log).toMatchObject({ tap: "ok" });
+    expect(log).not.toHaveProperty("responseShape");
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
+  });
+
   test("an answer without usage is counted as none, never silent", async () => {
     const secret = "sk-SYNTHETIC_FIXTURE-private-content";
     const answer = `event: response.created\ndata: {"response":{"id":"${secret}"}}\n\nevent: ${secret}\ndata: {"choices":[{"delta":{"content":"${secret}"},"index":1}]}\n\ndata: [DONE]\n\n`;

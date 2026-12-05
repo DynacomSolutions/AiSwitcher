@@ -47,7 +47,7 @@ import { verifyToken } from "./tokens.ts";
 export { scanModel };
 import type { ApiStyle, GatewayApp, GatewayProvider, RouteKind, UsageRow } from "./types.ts";
 import { ErrorPeek, failureName, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
-import { estimateCostWarn, UsageTap } from "./usage.ts";
+import { estimateCostWarn, hasUsageTokens, UsageTap } from "./usage.ts";
 import type { ResponseMeta, UsageCounts } from "./usage.ts";
 import type { ResetLogger } from "./reset-log.ts";
 import { countToolErrors } from "./request-meta.ts";
@@ -698,7 +698,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
     try {
-      if (inference || c.inputTokens + c.outputTokens + c.cacheReadTokens + c.cacheWriteTokens > 0) deps.ledger.push(row);
+      if (inference || hasUsageTokens(c)) deps.ledger.push(row);
       if (!inference) deps.metrics.metaRequest?.(app.name, app.provider, otelRouteKind === "model" ? "other" : otelRouteKind);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
@@ -708,8 +708,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const tapExpected = !metaCall && routeKind === "model" && httpStatus < 400;
       const cut = status === "client_aborted" || status === "stream_error";
       const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
-      const diagnostic = loggedTap === "none" || loggedTap === "unparseable" ? tapDiagnostic : undefined;
-      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic ? { format: diagnostic.responseShape.format } : {}) });
+      const diagnostic = tapDiagnostic;
+      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic && loggedTap !== "ok" ? { format: diagnostic.responseShape.format } : {}) });
       const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
       const pathFields = diagnostic
         ? { method: usageLogMethod(req.method), path: `/${app.name}${app.provider === "gemini" ? sanitiseSurfacePath(rest) : usageLogPath(rest)}` }
@@ -2885,7 +2885,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // Code Assist probes and file uploads do not report token usage.
     const tapStatus = plainCall || fileUpload ? undefined : tap.status();
-    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody && (tapStatus === "none" || tapStatus === "unparseable")) {
+    const zeroUsage = !metaCall && tapStatus === "ok" && counts !== undefined && !hasUsageTokens(counts);
+    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody && (zeroUsage || tapStatus === "none" || tapStatus === "unparseable")) {
       rawShapeTap?.status();
       tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
     }

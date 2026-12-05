@@ -23,6 +23,10 @@ export interface UsageCounts {
   cacheWriteTokens: number;
 }
 
+export function hasUsageTokens(counts: UsageCounts): boolean {
+  return counts.inputTokens + counts.outputTokens + counts.cacheReadTokens + counts.cacheWriteTokens > 0;
+}
+
 /** Most distinct tool names kept for one response, and the longest kept name. Names are labels only: no tool input or result is read. */
 export const MAX_TOOL_NAMES = 32;
 export const MAX_TOOL_NAME_CHARS = 64;
@@ -69,6 +73,7 @@ export type UsageStatus = "ok" | "none" | "unparseable" | "overflow";
 type Obj = Record<string, unknown>;
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const anthropicUsage = (root: Obj, msg: Obj): Obj | undefined => isObj(msg.usage) ? msg.usage : isObj(root.usage) ? root.usage : undefined;
 
 /**
  * An error the provider reported inside a response that began with HTTP 200 (the status is already sent, so the
@@ -123,6 +128,7 @@ export class UsageTap {
   private readonly eventNames: string[] = [];
   private eventsTruncated = false;
   private lastData: string | undefined;
+  private lastDataHasUsage = false;
   private jsonShape: UsageShape | undefined;
   // Response metadata (never content)
   private stopReason: string | undefined;
@@ -178,7 +184,7 @@ export class UsageTap {
     return this.sse;
   }
 
-  /** Call after status(). [DONE] is a terminator, so the shape describes the preceding data frame. */
+  /** Call after status(). For Anthropic streams, prefer a frame with usage to the final stop frame. */
   shape(): UsageShape {
     if (this.framed) return { format: "other" };
     if (!this.sse) return this.jsonShape ?? { format: "json", data: this.overflow ? "overflow" : this.bad ? "unparseable" : "empty" };
@@ -249,7 +255,7 @@ export class UsageTap {
         if (this.observeShape === "shape") this.jsonShape = usageShape(parsed, "json");
         else if (this.style === "gemini" && Array.isArray(parsed)) for (const chunk of parsed) this.apply(chunk);
         else this.apply(parsed);
-        if (this.observeShape === "miss" && !this.found) this.jsonShape = usageShape(parsed, "json");
+        if (this.observeShape === "miss" && !hasUsageTokens(this.counts)) this.jsonShape = usageShape(parsed, "json");
       }
     } catch {
       this.bad = true; // Malformed body: keep whatever was parsed so far.
@@ -402,20 +408,31 @@ export class UsageTap {
     if (skip || data.length === 0) return;
     const joined = data.join("\n");
     if (joined === "[DONE]") return;
-    if (this.observeShape && !this.found) {
+    let parsed: unknown;
+    if (this.observeShape !== "shape") {
+      try {
+        parsed = JSON.parse(joined);
+        this.apply(parsed, eventName);
+      } catch {
+        this.bad = true; // Not JSON: ignore the event.
+      }
+    }
+    if (this.observeShape && !hasUsageTokens(this.counts)) {
       if (this.eventNames.length === MAX_SHAPE_EVENTS) {
         this.eventNames.splice(MAX_SHAPE_EVENTS / 2, 1);
         this.eventsTruncated = true;
       }
       this.eventNames.push(usageLogEvent(eventName));
-      this.lastData = joined;
-    }
-    if (this.observeShape === "shape") return;
-    try {
-      this.apply(JSON.parse(joined), eventName);
-      if (this.found) this.lastData = undefined;
-    } catch {
-      this.bad = true; // Not JSON: ignore the event.
+      const usage = this.style === "anthropic" && isObj(parsed) ? anthropicUsage(parsed, isObj(parsed.message) ? parsed.message : parsed) : undefined;
+      if (usage && Object.keys(usage).length > 0) {
+        this.lastDataHasUsage = true;
+        this.lastData = joined;
+      } else if (!this.lastDataHasUsage) {
+        this.lastData = joined;
+      }
+    } else {
+      this.lastData = undefined;
+      this.lastDataHasUsage = false;
     }
   }
 
@@ -491,16 +508,21 @@ export class UsageTap {
     const msg = isObj(root.message) ? root.message : root;
     this.setModel(msg.model);
     this.noteAnthropicMeta(root, msg);
-    const u = isObj(msg.usage) ? msg.usage : isObj(root.usage) ? root.usage : undefined;
+    const u = anthropicUsage(root, msg);
     if (!u) return;
+    const input = num(u.input_tokens);
+    const output = num(u.output_tokens);
+    const cacheRead = num(u.cache_read_input_tokens);
+    const cacheWrite = num(u.cache_creation_input_tokens);
+    if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return;
     // Values are cumulative, so keep the max: a compat provider sending
     // input_tokens:0 in message_delta must not zero the earlier input count.
     const c = this.counts;
     this.found = true;
-    c.inputTokens = Math.max(c.inputTokens, num(u.input_tokens) ?? 0);
-    c.outputTokens = Math.max(c.outputTokens, num(u.output_tokens) ?? 0);
-    c.cacheReadTokens = Math.max(c.cacheReadTokens, num(u.cache_read_input_tokens) ?? 0);
-    c.cacheWriteTokens = Math.max(c.cacheWriteTokens, num(u.cache_creation_input_tokens) ?? 0);
+    c.inputTokens = Math.max(c.inputTokens, input ?? 0);
+    c.outputTokens = Math.max(c.outputTokens, output ?? 0);
+    c.cacheReadTokens = Math.max(c.cacheReadTokens, cacheRead ?? 0);
+    c.cacheWriteTokens = Math.max(c.cacheWriteTokens, cacheWrite ?? 0);
   }
 
   private applyResponses(root: Obj): void {
