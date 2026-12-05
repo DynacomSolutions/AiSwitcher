@@ -61,6 +61,7 @@ export interface StoreTreeQuery {
   identity?: string;
   days: number;
   active: boolean;
+  strict?: boolean;
 }
 
 const lastLogged = new Map<string, number>();
@@ -80,7 +81,11 @@ const unavailableTree = (q: StoreTreeQuery, reason: string): SessionTreeEnvelope
 /** The session tree from the archive index. Bounded: one indexed read, a deadline, at most `STORE_TREE_LIMIT` sessions. */
 export async function storeTree(deps: TranscriptRoutesDeps, q: StoreTreeQuery): Promise<SessionTreeEnvelope> {
   const archive = archiveOf(deps);
-  if (!archive) return unavailableTree(q, `the transcript archive is not configured (set ${archiveMissing(deps).join(", ")})`);
+  if (!archive) {
+    const reason = `the transcript archive is not configured (set ${archiveMissing(deps).join(", ")})`;
+    if (q.strict) throw new HttpError(503, reason);
+    return unavailableTree(q, reason);
+  }
   const now = Date.now();
   const sinceMs = now - (q.active ? ACTIVE_WINDOW_MS : q.days * 86_400_000);
   let read: Awaited<ReturnType<TranscriptArchive["sessions"]>>;
@@ -88,6 +93,7 @@ export async function storeTree(deps: TranscriptRoutesDeps, q: StoreTreeQuery): 
     read = await withDeadline(() => archive.sessions({ ...(q.tool ? { tool: q.tool } : {}), ...(q.identity ? { identity: q.identity } : {}), sinceMs, limit: STORE_TREE_LIMIT }), deps.deadlineMs ?? ARCHIVE_LIST_DEADLINE_MS, "the transcript archive");
   } catch (err) {
     logStoreFailure(err instanceof HttpError ? "deadline" : err instanceof Error ? err.name : "unknown", err instanceof HttpError ? err.status : undefined);
+    if (q.strict) throw new HttpError(503, "the transcript archive could not be read");
     return unavailableTree(q, err instanceof HttpError ? err.message : "the transcript archive could not be read");
   }
   const slices = new Map<string, ToolTreeDto>();

@@ -93,9 +93,10 @@ import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
 import { scanFailureStatus, sessionsSourceOf, storeTranscript, storeTree } from "./sessions-store.ts";
 import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
-import { WidgetService } from "./widgets.ts";
+import { WidgetService, type WidgetResult } from "./widgets.ts";
 import * as filesApi from "./files.ts";
 import { buildPermissions } from "./permissions.ts";
+import { consoleUsageZone, createConsoleHaReaders, sharedReadUnavailable } from "./console-ha-readers.ts";
 import { consoleHaRoute, consoleHaStoreProbe, consoleHostRoute, consoleHostUnavailable, dispatchConsoleHost, mutationMethod, type ConsoleHa, type ConsoleHostReceiver } from "./console-ha.ts";
 
 export interface LocalModelsDto {
@@ -112,7 +113,7 @@ async function defaultLocalModels(onlineCachePath?: string): Promise<LocalModels
 export interface ConsoleAppDeps extends GuardDeps {
   startedAt: number;
   ha?: ConsoleHa;
-  /** Private address and bearer for the five dispatch routes on the host owner. */
+  /** Private address and bearer for dispatch routes on the host owner. */
   hostReceiver?: ConsoleHostReceiver;
   /** Ends event streams when the daemon begins draining. */
   consoleEventSignal?: AbortSignal;
@@ -228,6 +229,19 @@ export interface ConsoleAppDeps extends GuardDeps {
   pushFetch?: typeof fetch;
 }
 
+const haReaders = new WeakMap<ConsoleAppDeps, ReturnType<typeof createConsoleHaReaders>>();
+
+function portableReaders(deps: ConsoleAppDeps) {
+  if (!deps.ha) return undefined;
+  let readers = haReaders.get(deps);
+  if (!readers) {
+    const env = deps.env ?? process.env;
+    readers = createConsoleHaReaders(deps.ha, deps.gatewayRegistry ?? {}, () => consoleUsageZone(env), env);
+    haReaders.set(deps, readers);
+  }
+  return readers;
+}
+
 /** Refresh status with stale revoked pins dropped, so a re-login shows at once. */
 async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): Promise<RefreshStatusDto[]> {
   if (!scheduler) return [];
@@ -251,6 +265,8 @@ async function registryPoolKeys(): Promise<Set<string>> {
 
 /** The `/api/limits` answer: the host scan merged with the gateway limits, with accounts per row. */
 async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, maxAgeS: number, onGateway?: (view: GatewayLimitsView | undefined) => void, freshCodexIdentity?: string, refresh = false, raw = false): Promise<unknown> {
+  const portable = portableReaders(deps);
+  if (portable) return portable.limits(filters, freshCodexIdentity, refresh, raw);
   // The cluster gateway is the source of truth for the limits of the identities it manages; the host scan covers the rest.
   // Both reads run together; a gateway failure keeps the host scan unchanged (never blank the page).
   const [result, gateway] = await Promise.all([
@@ -272,6 +288,8 @@ async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string;
 
 /** The host usage snapshot or the gateway ledger merged with imported history, and the gateway view behind it (absent for a host scan). */
 async function loadUsageSources(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, byApp = false): Promise<{ payload: unknown; gateway?: GatewayModelUsageView }> {
+  const portable = portableReaders(deps);
+  if (portable) return portable.usage(filters, byApp);
   // With a gateway admin configured, everything comes from the gateway: the ledger plus the imported host history
   // for the days before the ledger. The host scan never runs. A failed gateway read is an honest 502, never host numbers.
   const gateway = await (deps.gatewayModelUsage ?? (() => loadGatewayModelUsage(GATEWAY_USAGE_WINDOW_DAYS, { zone: usageBucketZone(), ...(byApp ? { byApp: true } : {}) })))().catch((): GatewayModelUsageView => ({ configured: true, rows: [], error: "admin unreachable" }));
@@ -298,7 +316,9 @@ async function loadUsagePayload(deps: ConsoleAppDeps, filters: { tool?: string; 
 type BreakdownSource = { source: "gateway-ledger"; revision: string; rev: import("../gateway/types.ts").ToolsRevision } | { source: "transcripts"; revision: string; files: number };
 
 async function loadBreakdownSource(deps: ConsoleAppDeps): Promise<BreakdownSource> {
-  const gateway = await (deps.gatewayToolsRevision ?? (() => loadGatewayToolsRevision()))();
+  const portable = portableReaders(deps);
+  const gateway = await (portable?.breakdownRevision ?? deps.gatewayToolsRevision ?? (() => loadGatewayToolsRevision()))();
+  if (portable && (!gateway.configured || gateway.error || !gateway.revision)) throw sharedReadUnavailable("gateway tool rollup");
   if (!gateway.configured) return { source: "transcripts", ...breakdownSeriesRevision(deps.breakdownRollupRoot) };
   if (gateway.error || !gateway.revision) throw new HttpError(gateway.outdated ? 503 : 502, `gateway tool rollup unavailable: ${gateway.error ?? "empty answer"}`);
   return { source: "gateway-ledger", revision: ledgerRevisionKey(gateway.revision), rev: gateway.revision };
@@ -309,8 +329,10 @@ async function loadBreakdownSource(deps: ConsoleAppDeps): Promise<BreakdownSourc
  * host file: that file is frozen on a cluster host and nothing marks it stale. Without a gateway admin (a host install) the host file stays the source.
  */
 async function loadUsageProjects(deps: ConsoleAppDeps): Promise<unknown> {
-  if (deps.usageProjects) return deps.usageProjects() ?? { pending: true, rows: [] };
-  const gateway = await (deps.gatewayProjectsDaily ?? (() => loadGatewayProjectsDaily()))();
+  if (!deps.ha && deps.usageProjects) return deps.usageProjects() ?? { pending: true, rows: [] };
+  const portable = portableReaders(deps);
+  const gateway = await (portable?.projects ?? deps.gatewayProjectsDaily ?? (() => loadGatewayProjectsDaily()))();
+  if (portable && !gateway.view && !gateway.notRun) throw sharedReadUnavailable("gateway project rollup");
   if (!gateway.configured) {
     // A cluster console that lost its gateway admin must say so. The host file there is frozen and nothing marks it stale.
     if (isGatewayOnlyConsole(deps.env ?? process.env)) throw new HttpError(503, "gateway admin is not configured: the project tabs read the gateway database, never the host file");
@@ -323,18 +345,22 @@ async function loadUsageProjects(deps: ConsoleAppDeps): Promise<unknown> {
 
 /** The day cube behind GET /api/usage/series: the same sources and merge as /api/usage, with the gateway day rows per app. */
 async function loadUsageSeriesCube(deps: ConsoleAppDeps): Promise<UsageSeriesCube> {
-  const { payload, gateway } = await loadUsageSources(deps, {}, true);
-  const pools = await (deps.usagePools ?? (() => loadPoolsByProvider()))().catch(() => undefined);
-  const zone = usageBucketZone();
+  const portable = portableReaders(deps);
+  const [{ payload, gateway }, pools, counterInputRate] = portable
+    ? await Promise.all([loadUsageSources(deps, {}, true), portable.usagePools(), portable.usageCounterInputRate().then((rate) => rate ?? null)])
+    : await loadUsageSources(deps, {}, true).then(async (sources) =>
+      [sources, await (deps.usagePools ?? loadPoolsByProvider)().catch(() => undefined), undefined] as const);
+  const zone = portable ? consoleUsageZone(deps.env ?? process.env) : usageBucketZone();
   // An unchanged refresh costs nothing: the cube is reused while the digest of its inputs stays the same.
   // The digest leaves out the clock fields (`generatedAt`), which change on every refresh.
   const digest = createHash("sha256")
-    .update(JSON.stringify([(payload as { results?: unknown } | null | undefined)?.results ?? null, gateway ?? null, pools ? [...pools] : null, zone]))
+    .update(JSON.stringify([(payload as { results?: unknown } | null | undefined)?.results ?? null, gateway ?? null, pools ? [...pools] : null, zone, counterInputRate]))
     .digest("hex");
   const last = seriesCubeCache.get(deps);
   if (last?.digest === digest) return last.cube;
   await new Promise<void>((resolve) => setImmediate(resolve)); // The build is heavy: let pending requests run first.
   const cube = buildUsageSeries({ payload, ...(gateway ? { gateway } : {}), ...(pools ? { pools } : {}), zone });
+  if (counterInputRate !== undefined) cube.counterInputRate = counterInputRate;
   seriesCubeCache.set(deps, { digest, cube });
   return cube;
 }
@@ -344,6 +370,26 @@ const seriesCubeCache = new WeakMap<ConsoleAppDeps, { digest: string; cube: Usag
 
 /** The widget panel service over the same engines the `/api/*` routes use. serve.ts creates one and shares it with the widgets listener. */
 export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): WidgetService {
+  const portable = portableReaders(deps);
+  if (portable) {
+    const hostPanel = async (id: string): Promise<WidgetResult> => {
+      const host = deps.ha?.host;
+      const response = host
+        ? await dispatchConsoleHost(new Request(`${host.url}/api/widgets/${id}`), host)
+        : consoleHostUnavailable();
+      const body = await response.json().catch(() => undefined) as { error?: string } | undefined;
+      if (response.ok && body) return { status: 200, body };
+      return { status: 503, body: { ...body, error: body?.error ?? "host panel unavailable" } };
+    };
+    return new WidgetService({
+      limits: () => portable.limits({}),
+      auth: portable.auth,
+      gatewayAgents: portable.agents,
+      gatewayUsage: portable.gatewayUsage,
+      claudeSwap: async () => undefined,
+      pools: portable.pools,
+    }, () => new Date(), linkBase, { hostPanel });
+  }
   // A gateway read that failed (for example a timeout) leaves the host rows only. Such a panel is kept for a short time.
   let limitsDegraded = false;
   const gw: GatewayRegistryDeps = deps.gatewayRegistry ?? {};
@@ -370,7 +416,8 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
 export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
   const ha = deps.ha;
-  const checkHaStore = ha && consoleHaStoreProbe(ha);
+  const portable = portableReaders(deps);
+  const checkHaStore = ha && consoleHaStoreProbe(ha, deps.gatewayRegistry?.fetch);
   const guard = ha ? { ...deps, token: ha.token, previousToken: ha.previousToken, requireBearerToken: true } : deps;
   // Gateway mode: PostgreSQL is the only store for identities, pools and credentials (see gateway-registry.ts). Decided per request,
   // so the settings are read where they live and a console started before them still switches on.
@@ -380,6 +427,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + (ha ? "" : renderSnapshots(readSnapshots(favouritesStateDir()))) + databaseMetrics.renderPgPools().join("\n") + "\n", 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
 
   app.onError((err, c) => {
+    if (ha && !mutationMethod(c.req.method) && (!(err instanceof HttpError) || err.status >= 500) &&
+      c.req.path !== "/api/status" && c.req.path !== "/api/pricing" && consoleHaRoute(c.req.method, c.req.path)) {
+      if (err instanceof HttpError && err.code === "registry_migration_pending") {
+        return c.json({ error: err.message, code: err.code }, 503, { "cache-control": "no-store" });
+      }
+      return c.json({ error: "the console shared source is unavailable" }, 503, { "cache-control": "no-store" });
+    }
     if (err instanceof HttpError) return c.json({ error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status as 400);
     console.error("console: unhandled error:", err);
     return c.json({ error: err instanceof Error ? err.message : "internal error" }, 500);
@@ -429,9 +483,17 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
 
   // Extension sign-in page (outside /api: opened by launchWebAuthFlow, guarded by its own CSRF cookie).
-  mountBrowserAuthorize(app, ha ? undefined : deps.browserAuth);
+  if (portable) {
+    app.use("/browser/authorize", (c, next) => consoleGuard({ ...guard, browserPairingForm: true }, c, next));
+  }
+  mountBrowserAuthorize(app, portable && deps.browserAuth
+    ? { ...deps.browserAuth, portable: true, targets: portable.targets }
+    : deps.browserAuth);
   // OAuth provider callback (outside /api: top-level browser redirect, guarded by Host check and OAuth state).
-  mountOAuthCallback(app, {
+  if (ha) app.get("/auth/callback", (c, next) => consoleGuard(guard, c, next), () => {
+    throw new HttpError(503, "this route is unavailable on the portable console");
+  });
+  else mountOAuthCallback(app, {
     port: deps.port,
     allowedHosts: deps.allowedHosts,
     geminiLogins: deps.geminiLogins,
@@ -452,7 +514,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/status", async (c) => {
     if (checkHaStore) {
       await checkHaStore();
-      return c.json({ ok: true, mode: "ha", version: pkg.version, registryAvailable: true, uptimeS: Math.round((Date.now() - deps.startedAt) / 1000) });
+      return c.json({ ok: true, mode: "ha", sessionsSource: "store", version: pkg.version, registryAvailable: true, uptimeS: Math.round((Date.now() - deps.startedAt) / 1000) });
     }
     const loaded = await loadAll();
     const tools = await Promise.all(
@@ -480,7 +542,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   // The running agents: the gateway session ledger is the only count. The console reads no process table for it.
   app.get("/api/processes", async (c) => {
-    const gateway = await (deps.gatewayAgents ?? defaultGatewayAgents)();
+    const gateway = await (portable?.agents ?? deps.gatewayAgents ?? defaultGatewayAgents)();
     return c.json({ gateway });
   });
 
@@ -495,7 +557,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   // Connected extensions, read from the gateway admin API server-side so the admin token never reaches the page.
   // "configured: false" when this process has no admin URL and token.
-  app.get("/api/browsers", async (c) => c.json(await (deps.browserBindings ?? loadBrowserBindings)()));
+  app.get("/api/browsers", async (c) => c.json(await (portable?.browsers ?? deps.browserBindings ?? loadBrowserBindings)()));
   // Mutating, so consoleGuard already demands X-AIS-Console and a loopback or allowed Host.
   app.post("/api/browsers/:name/revoke", async (c) =>
     c.json(await (deps.browserRevoke ?? ((name) => revokeBrowserBinding(name)))(decodeSegment(c.req.param("name")))),
@@ -525,7 +587,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   /* ------------------------------- identities ------------------------------ */
 
-  app.get("/api/identities", async (c) => c.json(await (deps.registries ?? (async () => ((await gatewayMode()) ? listGatewayRegistries(gw) : listRegistries())))()));
+  app.get("/api/identities", async (c) => c.json(await (portable?.registries ?? deps.registries ?? (async () => ((await gatewayMode()) ? listGatewayRegistries(gw) : listRegistries())))()));
   // Adds a login slot through the gateway store (never a host file); the Auth page's Login button signs it in.
   app.post("/api/gateway/identities/:tool", async (c) =>
     c.json(await (deps.gatewayIdentityAdd ?? ((t, b) => addGatewayIdentity(t, b, gw)))(decodeSegment(c.req.param("tool")), await c.req.json().catch(() => undefined)), 201),
@@ -592,13 +654,18 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // Heavy scans run on worker threads (see workers.ts): a stalled scan must
   // never take the HTTP loop down with it.
 
-  const autoReset = createGatewayAutoResetRequest(deps.gatewayAutoReset);
-  const gatewayUsage = deps.gatewayUsage ?? loadGatewayUsage;
+  const askAutoReset = createGatewayAutoResetRequest(portable?.adminDeps ?? deps.gatewayAutoReset);
+  const autoReset: typeof askAutoReset = async (...args) => {
+    const view = await askAutoReset(...args);
+    if (portable && args[0] === "GET" && view.configured !== true) throw sharedReadUnavailable("gateway auto-reset settings");
+    return view;
+  };
+  const gatewayUsage = portable?.gatewayUsage ?? deps.gatewayUsage ?? loadGatewayUsage;
   const events = new ConsoleEvents({
     limits: { load: () => loadLimitsPayload(deps, {}, 45), intervalMs: 45_000 },
     usage: { load: () => loadUsagePayload(deps, {}), intervalMs: 60_000, pendingIntervalMs: 3_000 },
     "usage-series": { load: () => loadUsageSeriesCube(deps), intervalMs: 60_000 },
-    "pools-usage": { load: deps.poolsUsage ?? poolsUsage, intervalMs: 60_000 },
+    "pools-usage": { load: portable?.poolsUsage ?? deps.poolsUsage ?? poolsUsage, intervalMs: 60_000 },
     "gateway-usage": { load: () => gatewayUsage(7), intervalMs: 60_000 },
     "usage-projects": { load: () => loadUsageProjects(deps), intervalMs: 120_000, pendingIntervalMs: 5_000 },
     // Revision of the daily breakdown rollups (file stats only): a change tells the page to revalidate /api/usage/breakdown/series.
@@ -606,7 +673,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     "usage-breakdown": { load: () => loadBreakdownSource(deps), intervalMs: 60_000 },
     "auto-reset": { load: () => autoReset("GET"), intervalMs: 10_000 },
   }, deps.consoleEventSignal);
-  app.get("/api/events", (c) => events.stream(c));
+  app.get("/api/events", async (c) => {
+    if (checkHaStore) await checkHaStore();
+    return events.stream(c);
+  });
 
   app.get("/api/limits", async (c) => {
     const filters = {
@@ -622,7 +692,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // 45 second event cache, and the default answer carries no body.
     const raw = queryValue(c, "raw") === "1";
     if (raw && filters.tool !== "claude") throw new HttpError(400, "raw=1 needs tool=claude");
-    if (!raw && !filters.tool && !filters.identity && !freshCodexIdentity && maxAge === 45) return c.json(await events.read("limits"));
+    if (!raw && !filters.tool && !filters.identity && !freshCodexIdentity && (portable || maxAge === 45)) {
+      return c.json(await events.read("limits", portable ? Math.min(45, Math.max(5, maxAge)) * 1000 : undefined));
+    }
     return c.json(await loadLimitsPayload(deps, filters, maxAge, undefined, freshCodexIdentity, refresh, raw));
   });
   app.get("/api/usage", async (c) => {
@@ -726,10 +798,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     read: () => events.read("auto-reset"),
     changed: () => events.invalidate("auto-reset"),
   });
-  registerGatewayResetLog(app, deps.gatewayResetLog);
-  registerTranscriptRoutes(app, deps.transcripts);
-  const sharedPricing = process.env.AIS_CONSOLE_HA === "1";
-  const pricingAdminConfig: NonNullable<GatewayModelsDeps["adminConfig"]> = deps.gatewayModels?.adminConfig ?? (async () => {
+  registerGatewayResetLog(app, portable?.adminDeps ?? deps.gatewayResetLog);
+  registerTranscriptRoutes(app, portable ? { ...deps.transcripts, strict: true } : deps.transcripts);
+  const sharedPricing = !!ha || process.env.AIS_CONSOLE_HA === "1";
+  const pricingAdminConfig: NonNullable<GatewayModelsDeps["adminConfig"]> = portable?.adminConfig ?? deps.gatewayModels?.adminConfig ?? (async () => {
     const url = process.env.AIS_GATEWAY_ADMIN_URL?.trim().replace(/\/+$/, "");
     const token = process.env.AIS_GATEWAY_ADMIN_TOKEN?.trim();
     return url && token ? { url, token } : undefined;
@@ -738,6 +810,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   registerGatewayModels(app, {
     ...deps.gatewayModels,
     ...(sharedPricing ? { adminConfig: pricingAdminConfig } : {}),
+    ...(portable ? { fetch: deps.gatewayModels?.fetch ?? portable.adminDeps.fetch } : {}),
     onReport: (report) => {
       if (!sharedPricing) latestCatalogueModels = extractCatalogueObservedModels(report);
       deps.gatewayModels?.onReport?.(report);
@@ -749,9 +822,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       sharedSnapshot: createSharedPricingReader({
         adminConfig: pricingAdminConfig,
         store: deps.gatewayRegistry?.store,
-        storeKey: process.env.AIS_GATEWAY_STORE_KEY,
+        storeKey: ha ? ha.storeSettings().key.toString("base64") : process.env.AIS_GATEWAY_STORE_KEY,
         fetch: deps.gatewayModels?.fetch,
-        zone: deps.usageZone?.() ?? (process.env.AIS_CONSOLE_USAGE_ZONE?.trim() || "UTC"),
+        zone: ha ? consoleUsageZone(deps.env ?? process.env) : deps.usageZone?.() ?? (process.env.AIS_CONSOLE_USAGE_ZONE?.trim() || "UTC"),
       }),
     } : {}),
     liveUsageModels:
@@ -764,7 +837,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       }),
     liveCatalogueModels: deps.pricing?.liveCatalogueModels ?? (async () => latestCatalogueModels),
   });
-  registerGatewayPoolReset(app, deps.gatewayAutoReset, (status) => {
+  registerGatewayPoolReset(app, portable?.adminDeps ?? deps.gatewayAutoReset, (status) => {
     resetChanged();
     if (status === "confirmed") void deps.resetExpiryPush?.tickPools?.();
   });
@@ -830,9 +903,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
           ...(queryValue(c, "group") !== undefined ? { group: list("group") as SeriesDimension[] } : {}),
         };
         // A pool filter needs the live pools. A failed load is a 502, never an "unknown pool" answer.
-        const pools = list("pool").length > 0 ? await (deps.usagePools ?? (() => loadPoolsByProvider()))().catch(() => { throw new HttpError(502, "pool list unavailable"); }) : undefined;
-        const consoleZone = (deps.usageZone ?? usageBucketZone)();
-        const etag = ledgerEtag(origin.rev, query, pools, consoleZone);
+        const [pools, accounts] = await Promise.all([
+          list("pool").length > 0
+            ? (portable?.usagePools ?? deps.usagePools ?? loadPoolsByProvider)().catch(() => { throw new HttpError(portable ? 503 : 502, "pool list unavailable"); })
+            : undefined,
+          portable?.breakdownAccounts(),
+        ]);
+        const consoleZone = portable ? consoleUsageZone(deps.env ?? process.env) : (deps.usageZone ?? usageBucketZone)();
+        const etag = ledgerEtag(origin.rev, query, pools, consoleZone, accounts);
         c.header("ETag", etag);
         c.header("Cache-Control", "no-cache");
         const sent = c.req.header("If-None-Match");
@@ -841,9 +919,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         if (kept) return c.json(kept);
         // Reads only the requested range, with apps summed. A bad query is a 400 before any read.
         normalizeBreakdownSeriesQuery(query);
-        const rows = await (deps.gatewayToolsDaily ?? ((q: GatewayToolsQuery) => loadGatewayToolsDaily(q)))({ ...(query.from ? { from: query.from } : {}), ...(query.to ? { to: query.to } : {}) });
+        const rows = await (portable?.breakdownDaily ?? deps.gatewayToolsDaily ?? ((q: GatewayToolsQuery) => loadGatewayToolsDaily(q)))({ ...(query.from ? { from: query.from } : {}), ...(query.to ? { to: query.to } : {}) });
         if (rows.error || !rows.view) throw new HttpError(rows.outdated ? 503 : 502, `gateway tool rollup unavailable: ${rows.error ?? "empty answer"}`);
-        const body = buildLedgerSeries(query, rows.view, { ...(pools ? { pools } : {}), consoleZone });
+        const body = buildLedgerSeries(query, rows.view, { ...(pools ? { pools } : {}), consoleZone, ...(accounts ? { accounts } : {}) });
         ledgerBodies.set(etag, body);
         if (ledgerBodies.size > 16) ledgerBodies.delete(ledgerBodies.keys().next().value!);
         return c.json(body);
@@ -871,14 +949,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   // A cluster console (`sessionsSourceOf` = "store") never scans host folders: the routes below answer from the transcript
   // archive within seconds. A host install keeps the file readers.
-  const fromStore = (): boolean => sessionsSourceOf(deps.sessionsEnv) === "store";
+  const fromStore = (): boolean => !!portable || sessionsSourceOf(deps.sessionsEnv) === "store";
 
   // Agent sessions of every node, from the gateway session ledger (active and historical). The console's own folders
   // cannot list them: agent pods write their transcripts on their own nodes.
   app.get("/api/sessions/gateway", async (c) => {
     const providers = parseQueryList(queryValue(c, "provider"));
     const identities = parseQueryList(queryValue(c, "identity"));
-    return c.json(await (deps.gatewaySessions ?? defaultGatewaySessions)({
+    return c.json(await (portable?.sessions ?? deps.gatewaySessions ?? defaultGatewaySessions)({
       days: numberQuery(c, "days", SESSION_LIST_DEFAULT_DAYS),
       active: queryValue(c, "active") === "1",
       ...(providers.length > 0 ? { providers } : {}),
@@ -895,6 +973,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       return c.json(await storeTree(deps.transcripts ?? {}, {
         ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
         ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
+        ...(portable ? { strict: true } : {}),
         days: Math.min(3650, Math.max(1, numberQuery(c, "days", 30))),
         active: queryValue(c, "active") === "1",
       }), 200, { "cache-control": "no-store" });
@@ -936,6 +1015,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   /* ---------------------------------- auth --------------------------------- */
 
   app.get("/api/auth", async (c) => {
+    if (portable) return c.json(await portable.auth());
     const status = await authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal);
     // Google One AI logins are not a tool config: their rows come from the member store. A read problem leaves them out.
     const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
@@ -1030,6 +1110,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   /* ----------------------- credential refresh scheduler -------------------- */
 
   app.get("/api/auth/refresh", async (c) => {
+    if (portable) {
+      const [gateway, pools] = await Promise.all([portable.renewal(), portable.poolKeys()]);
+      return c.json({ results: [], gateway, rows: buildRenewalRows([], gateway, pools), hostAvailable: false });
+    }
     const [results, gateway, pools] = await Promise.all([
       freshRefreshStatus(deps.authRefresh),
       (deps.gatewayRenewal ?? (() => loadGatewayRenewal()))(),

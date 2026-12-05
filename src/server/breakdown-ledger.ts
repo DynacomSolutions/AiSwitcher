@@ -55,7 +55,14 @@ function parseToken(token: string, field: string): { tool?: string; name: string
   return { name: value };
 }
 
+export interface LedgerAccount {
+  tool: string;
+  identity: string;
+  aliases?: string[];
+}
+
 export interface LedgerSeriesDeps {
+  accounts?: readonly LedgerAccount[];
   /** Live pools by tool, to resolve a `pool` filter into its members. */
   pools?: ReadonlyMap<string, readonly PoolMembership[]>;
   /** Row cap override. */
@@ -72,9 +79,11 @@ export function ledgerRevisionKey(rev: ToolsRevision): string {
 }
 
 /** ETag of one answer: the rollup revision, the whole input query, the console zone and the pool membership that a `pool` filter used. */
-export function ledgerEtag(rev: ToolsRevision, input: Partial<BreakdownSeriesQuery>, pools?: ReadonlyMap<string, readonly PoolMembership[]>, consoleZone?: string): string {
+export function ledgerEtag(rev: ToolsRevision, input: Partial<BreakdownSeriesQuery>, pools?: ReadonlyMap<string, readonly PoolMembership[]>, consoleZone?: string, accounts?: readonly LedgerAccount[]): string {
   const members = pools ? [...pools.entries()].sort(([a], [b]) => a.localeCompare(b)) : null;
-  return `"${createHash("sha256").update(JSON.stringify([ledgerRevisionKey(rev), input, members, consoleZone ?? null])).digest("hex").slice(0, 32)}"`;
+  const parts: unknown[] = [ledgerRevisionKey(rev), input, members, consoleZone ?? null];
+  if (accounts) parts.push(accounts);
+  return `"${createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32)}"`;
 }
 
 /** Builds the series answer from the rollup view. Throws a 400 `BreakdownSeriesError` for a bad query. */
@@ -89,13 +98,13 @@ export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: To
   const inRange = (day: string): boolean => (from === undefined || day >= from) && (to === undefined || day <= to);
 
   // Every account of the ledger, and the live pools that contain them.
-  const accounts = new Map<string, { tool: string; identity: string }>();
-  for (const r of view.rows) accounts.set(`${ledgerKey(r.provider)}.${identityName(r.identity)}`, { tool: ledgerKey(r.provider), identity: identityName(r.identity) });
+  const accounts = new Map<string, LedgerAccount>(deps.accounts?.map((account) => [`${account.tool}.${account.identity}`, account]));
+  for (const r of view.rows) if (!accounts.has(`${ledgerKey(r.provider)}.${identityName(r.identity)}`)) accounts.set(`${ledgerKey(r.provider)}.${identityName(r.identity)}`, { tool: ledgerKey(r.provider), identity: identityName(r.identity) });
   const allowed = new Set<string>();
   const hasSelection = query.identity.length > 0 || query.pool.length > 0;
   for (const token of query.identity) {
     const parsed = parseToken(token, "identity");
-    const found = [...accounts.entries()].filter(([, a]) => (!parsed.tool || a.tool === parsed.tool) && a.identity === parsed.name);
+    const found = [...accounts.entries()].filter(([, a]) => (!parsed.tool || a.tool === parsed.tool) && (a.identity === parsed.name || a.aliases?.includes(parsed.name)));
     if (found.length === 0) throw new BreakdownSeriesError(400, `unknown identity: ${token}`);
     for (const [id] of found) allowed.add(id);
   }

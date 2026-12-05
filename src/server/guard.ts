@@ -131,6 +131,8 @@ export interface GuardDeps {
   serverAddress?: string;
   /** Require a bearer even from an allowed virtual host or a local peer. */
   requireBearerToken?: boolean;
+  /** Browser pairing uses its same-site form token on POST. */
+  browserPairingForm?: boolean;
 }
 
 function sameUserLoopback(deps: GuardDeps, address: string | undefined, peerPort: unknown): boolean {
@@ -180,7 +182,7 @@ export async function consoleGuard(deps: GuardDeps, c: Context, next: Next): Pro
       ? "rejected: missing valid bearer token"
       : "rejected: missing valid bearer token and peer is not a same-user loopback peer");
   }
-  if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.header("X-AIS-Console") !== "1") {
+  if (!deps.browserPairingForm && c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.header("X-AIS-Console") !== "1") {
     throw new HttpError(403, "rejected: mutating requests require the X-AIS-Console header");
   }
   await next();

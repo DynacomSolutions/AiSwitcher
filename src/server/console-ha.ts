@@ -107,6 +107,7 @@ const HOST_ROUTES: readonly HostRoute[] = [
   { method: "POST", path: /^\/api\/auth\/subq-key$/, needsEnsurer: true },
   { method: "GET", path: /^\/api\/push$/ },
   { method: "POST", path: /^\/api\/push\/reset-expiry\/check$/ },
+  { method: "GET", path: /^\/api\/widgets\/(?:claude-swap|spend-guard)$/ },
 ];
 
 export function consoleHostRoute(method: string, path: string): HostRoute | undefined {
@@ -154,10 +155,45 @@ export async function dispatchConsoleHost(request: Request, host: HostDispatch):
   }
 }
 
+/** GET routes whose data sources run on the portable replica. */
+export const CONSOLE_HA_READ_ROUTES = [
+  "/api/status",
+  "/api/processes",
+  "/api/browsers",
+  "/api/identities",
+  "/api/events",
+  "/api/limits",
+  "/api/pools/usage",
+  "/api/limits/auto-reset",
+  "/api/limits/:provider/auto-reset",
+  "/api/limits/pools/:tool/:pool",
+  "/api/logs/resets",
+  "/api/gateway/usage",
+  "/api/models",
+  "/api/models/:id",
+  "/api/pricing",
+  "/api/usage",
+  "/api/usage/series",
+  "/api/usage/breakdown/series",
+  "/api/usage/projects",
+  "/api/sessions/gateway",
+  "/api/sessions/tree",
+  "/api/sessions/transcript",
+  "/api/transcripts/status",
+  "/api/transcripts/sessions",
+  "/api/transcripts/transcript",
+  "/api/auth",
+  "/api/auth/refresh",
+  "/api/widgets",
+  "/api/widgets/:id",
+] as const;
+
+const readPaths = new RegExp(`^(?:${CONSOLE_HA_READ_ROUTES.map((route) => route.replace(/:\w+/g, "[^/]+")).join("|")})$`);
+
 /** Admit routes as their shared sources are wired. Every other route stays closed on the portable tier. */
 export function consoleHaRoute(method: string, path: string): boolean {
   if (!mutationMethod(method)) {
-    return path === "/api/status" || path === "/api/widgets";
+    return readPaths.test(path);
   }
   if (method === "POST") {
     return /^\/api\/identities\/[^/]+(?:\/[^/]+\/(?:retire|unretire|directories|aliases))?$/.test(path) ||
@@ -169,12 +205,12 @@ export function consoleHaRoute(method: string, path: string): boolean {
 }
 
 /** Exercise the real read API without reading home or changing a row. A new store can be empty. */
-export function consoleHaStoreProbe(ha: ConsoleHa): () => Promise<void> {
+export function consoleHaStoreProbe(ha: ConsoleHa, doFetch = fetch): () => Promise<void> {
   let pending: Promise<void> | undefined;
   const paths = (["claude", "codex", "gemini"] as const).map(registryStorePath);
   const probe = async (settings: ReturnType<ConsoleHa["storeSettings"]>) => {
     try {
-      const response = await fetch(`${settings.url}/store/files/read`, {
+      const response = await doFetch(`${settings.url}/store/files/read`, {
         method: "POST",
         headers: { authorization: `Bearer ${settings.token}`, "content-type": "application/json" },
         body: JSON.stringify({ paths }),

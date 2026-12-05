@@ -331,6 +331,7 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
 }
 
 export interface GatewayAgentsSourceDeps {
+  strict?: boolean;
   /** The gateway session read for the window [since, until). Default: the admin API through `loadGatewaySessions`. */
   sessions?: (since: Date, until: Date) => Promise<GatewaySessionsView>;
   /** The gateway request read (every request, with or without a session id) for the same window. Default: the admin API through `loadGatewayRecentUsage`. */
@@ -372,6 +373,8 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
         readPods ? readPods().catch((): AgentPodsView => ({ configured: true, pods: [], cut: false, error: "unreachable" })) : Promise.resolve(undefined),
         readPoolNames ? readPoolNames().catch(() => null) : Promise.resolve(undefined),
       ]).then(([sessions, requests, apps, pods, poolNames]) => {
+        if (deps.strict && (!sessions.configured || sessions.error || !requests.configured || requests.error ||
+          !apps.configured || apps.error || poolNames === null)) throw new Error("gateway agent sources unavailable");
         const named = poolNames ? withAppPoolNames(apps, poolNames) : apps;
         const dto = summariseGatewayAgents(sessions, new Date(t), requests, named);
         const merged = pods ? mergeAgentPods(dto, pods, named) : dto;

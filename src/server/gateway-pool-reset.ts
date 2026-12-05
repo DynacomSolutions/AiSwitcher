@@ -3,7 +3,7 @@ import { CONSOLE_POOL_CONFIRM_MS, withPoolResetDeadline, POOL_LIMITS_ROUTE, POOL
 import { gatewayAdminConfig } from "./gateway-apps.ts";
 import { HttpError } from "./types.ts";
 
-type GatewayPoolDeps = { adminConfig?: typeof gatewayAdminConfig; fetch?: typeof fetch; confirmTimeoutMs?: number };
+type GatewayPoolDeps = { adminConfig?: typeof gatewayAdminConfig; fetch?: typeof fetch; confirmTimeoutMs?: number; strict?: boolean };
 
 async function request(path: string, deps: GatewayPoolDeps, body?: unknown, signal = AbortSignal.timeout(18_000)): Promise<Response | undefined> {
   const admin = await (deps.adminConfig ?? gatewayAdminConfig)({});
@@ -56,6 +56,7 @@ export function registerGatewayPoolReset(app: Hono, deps: GatewayPoolDeps = {}, 
       });
       if (!response) throw new HttpError(503, "The gateway admin API is unavailable.");
       if (isPost && response.status >= 500) return { result: { status: "pending" } satisfies PoolResetResult, status: 200 };
+      if (!isPost && deps.strict && response.status >= 500) throw new HttpError(503, "The gateway pool is unavailable.");
       const result = await response.json().catch(() => undefined) as { status?: unknown } | undefined;
       if (!result && !isPost) throw new HttpError(502, "The gateway response was invalid.");
       return { result: result ?? { status: "pending" } satisfies PoolResetResult, status: result ? response.status : 200 };

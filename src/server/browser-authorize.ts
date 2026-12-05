@@ -31,6 +31,7 @@ export interface BrowserAuthConfig {
   extensionIds: string[];
   fetch?: typeof fetch;
   targets?: () => Promise<AuthorizeTargets>;
+  portable?: boolean;
 }
 
 const MAX_LABEL = 80;
@@ -49,10 +50,10 @@ export function checkRedirect(uri: string | null | undefined, allowed: readonly 
 }
 
 /** Builds the config from env (and ~/.secrets for the admin values); undefined when the gateway is not configured. */
-export async function browserAuthFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<BrowserAuthConfig | undefined> {
+export async function browserAuthFromEnv(env: NodeJS.ProcessEnv = process.env, admin?: { url: string; token: string }): Promise<BrowserAuthConfig | undefined> {
   const proxyUrl = env.AIS_GATEWAY_PROXY_URL;
-  const adminUrl = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL")) ?? env.AIS_GATEWAY_ADMIN_URL;
-  const adminToken = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN")) ?? env.AIS_GATEWAY_ADMIN_TOKEN;
+  const adminUrl = admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL")) ?? env.AIS_GATEWAY_ADMIN_URL;
+  const adminToken = admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN")) ?? env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!proxyUrl || !adminUrl || !adminToken) return undefined;
   const relayUrl = env.AIS_CONSOLE_GATEWAY_WSS_URL ?? proxyUrl.replace(/^http/, "ws");
   const extensionIds = (env.AIS_CONSOLE_EXTENSION_IDS ?? "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -146,7 +147,7 @@ export async function approveViaGateway(cfg: BrowserAuthConfig, label: string, t
   const { code, pollSecret } = (await start.json()) as { code?: string; pollSecret?: string };
   if (!code || !pollSecret) throw new Error("The gateway sent an unexpected pairing answer.");
   const approve = await f(`${trim(cfg.adminUrl)}/browser/pairings/${encodeURIComponent(code)}/approve`, {
-    method: "POST", headers: { ...json, authorization: `Bearer ${cfg.adminToken}` }, body: JSON.stringify({ target }), signal: AbortSignal.timeout(10_000),
+    method: "POST", headers: { ...json, authorization: `Bearer ${cfg.adminToken}` }, body: JSON.stringify({ target }), ...(cfg.portable ? { redirect: "error" } : {}), signal: AbortSignal.timeout(10_000),
   }).catch(() => { throw new Error("The AIS gateway admin is not reachable from the console."); });
   if (!approve.ok) {
     const msg = ((await approve.json().catch(() => ({}))) as { error?: string }).error;
@@ -166,6 +167,9 @@ export async function approveViaGateway(cfg: BrowserAuthConfig, label: string, t
 export function mountBrowserAuthorize(app: Hono, config: BrowserAuthConfig | undefined): void {
   const page = (html: string, status: 200 | 400 | 403 | 502 | 503 = 200, extra: Record<string, string> = {}): Response =>
     new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8", ...HEADERS, ...extra } });
+  const targetsError = () => page(renderError("The gateway registry is unavailable."), 503);
+  const readTargets = (): Promise<AuthorizeTargets | undefined> => (config?.targets ?? defaultTargets)().catch(() =>
+    config?.portable ? undefined : { pools: [], identities: [] } satisfies AuthorizeTargets);
   const notConfigured = (): Response => page(renderError("Browser sign-in is not configured on this AIS (gateway URL, admin URL and admin token are missing)."), 503);
 
   app.get("/browser/authorize", async (c) => {
@@ -175,7 +179,8 @@ export function mountBrowserAuthorize(app: Hono, config: BrowserAuthConfig | und
     if ("error" in redirect) return page(renderError(redirect.error), 400);
     const state = q.get("state") ?? "";
     if (!state || state.length > MAX_STATE || !STATE_RE.test(state)) return page(renderError("The request has no valid state."), 400);
-    const targets = await (config.targets ?? defaultTargets)().catch((): AuthorizeTargets => ({ pools: [], identities: [] }));
+    const targets = await readTargets();
+    if (!targets) return targetsError();
     const selected = targets.pools[0] ? `pool:${targets.pools[0]}` : targets.identities[0] ? `identity:${targets.identities[0]}` : "";
     if (!selected) return page(renderError("No pools or identities are set up on this AIS yet."), 400);
     const csrf = Buffer.from(crypto.getRandomValues(new Uint8Array(24))).toString("base64url");
@@ -204,13 +209,21 @@ export function mountBrowserAuthorize(app: Hono, config: BrowserAuthConfig | und
     const kind = raw.slice(0, sep);
     const name = raw.slice(sep + 1);
     if (sep < 0 || !name || (kind !== "pool" && kind !== "identity")) return page(renderError("Pick a pool or identity."), 400);
-    const targets = await (config.targets ?? defaultTargets)().catch((): AuthorizeTargets => ({ pools: [], identities: [] }));
+    const targets = await readTargets();
+    if (!targets) return targetsError();
+    if (config.portable && !(kind === "pool" ? targets.pools : targets.identities).includes(name)) {
+      return page(renderError("Pick an available pool or identity."), 400);
+    }
     const chosen = chooseProvider(form.get("provider"), raw, targets);
     if ("error" in chosen) return page(renderError(chosen.error), 400);
+    if (config.portable && chosen.provider && !targets.providers?.[raw]?.includes(chosen.provider)) {
+      return page(renderError("The provider has no such pool or identity."), 400);
+    }
     try {
       const r = await approveViaGateway(config, cleanLabel(form.get("label")), { ...(kind === "pool" ? { kind, pool: name } : { kind, identity: name }), ...chosen });
       return go({ token: r.token, binding: r.binding, gateway: config.relayUrl, target_kind: r.target.kind, target_name: r.target.kind === "pool" ? r.target.pool : r.target.identity });
     } catch (e) {
+      if (config.portable) return page(renderError("The gateway could not approve the browser pairing."), 503);
       return page(renderError(e instanceof Error ? e.message : "Approval failed."), 502);
     }
   });

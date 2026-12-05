@@ -1,3 +1,5 @@
+import { addDays, dayInZone } from "../gateway/tools-rollup.ts";
+import { zoneDayStartMs } from "./gateway-usage.ts";
 import { TOOL_CONFIGS, loadAll, type LoadedFile } from "../cli/identities/resolve-tool.ts";
 import { poolsOf } from "../identities/pool/swap-pool.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
@@ -41,6 +43,7 @@ export function isGatewayOnlyConsole(env: NodeJS.ProcessEnv = process.env): bool
 const key = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 export interface PoolsUsageDeps {
+  zone?: string;
   pools?: () => Promise<PoolRef[]>;
   gateway?: (since: Date) => Promise<GatewayIdentityUsageView>;
   now?: () => Date;
@@ -151,13 +154,16 @@ export async function loadPoolRefs(
 /** Pool membership plus the gateway ledger by identity for today and the last 7 calendar days (server local time). */
 export async function poolsUsage(deps: PoolsUsageDeps = {}): Promise<PoolsUsageResponse> {
   const now = (deps.now ?? (() => new Date()))();
-  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  const todayKey = deps.zone ? dayInZone(now, deps.zone) : key(now);
+  const localWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  const weekStartKey = deps.zone ? addDays(todayKey, -6) : key(localWeekStart);
+  const dayStart = deps.zone ? new Date(zoneDayStartMs(todayKey, deps.zone)) : new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const weekStart = deps.zone ? new Date(zoneDayStartMs(weekStartKey, deps.zone)) : localWeekStart;
   const load = deps.gateway ?? ((since: Date) => loadGatewayIdentityUsage(since));
   const [pools, today, week] = await Promise.all([(deps.pools ?? loadPoolRefs)(), load(dayStart), load(weekStart)]);
   const withAccounts = await addMemberAccounts(pools, deps.accounts ?? (async () => collectAccounts(await loadAll(Object.values(TOOL_CONFIGS)))));
   const period = (v: GatewayIdentityUsageView): GatewayPeriod => ({ configured: v.configured, rows: v.rows, ...(v.error ? { error: v.error } : {}) });
-  return { todayKey: key(now), weekStartKey: key(weekStart), pools: withAccounts, gateway: { today: period(today), week: period(week) }, ...(isGatewayOnlyConsole(deps.env) ? { gatewayOnly: true } : {}) };
+  return { todayKey, weekStartKey, pools: withAccounts, gateway: { today: period(today), week: period(week) }, ...(deps.zone || isGatewayOnlyConsole(deps.env) ? { gatewayOnly: true } : {}) };
 }
 
 /** Adds each member's account (same keys as the Auth page). A failed read leaves the pools unchanged. */

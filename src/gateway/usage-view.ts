@@ -66,6 +66,7 @@ export function formatGatewayUsageSection(view: GatewayUsageView): string {
 }
 
 export interface LoadGatewayUsageDeps {
+  admin?: { url: string; token: string };
   fetch?: typeof fetch;
   secretsPath?: string;
   timeoutMs?: number;
@@ -82,8 +83,8 @@ export interface LoadGatewayUsageDeps {
  * or the console.
  */
 export async function loadGatewayUsage(days: number, deps: LoadGatewayUsageDeps = {}): Promise<GatewayUsageView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
@@ -131,8 +132,8 @@ export function mapGatewayIdentityUsage(json: unknown): IdentityUsageRow[] {
 
 /** Ledger totals per provider and identity since `since`, from the admin API. Failures come back as a short `error`, never thrown. */
 export async function loadGatewayIdentityUsage(since: Date, deps: LoadGatewayUsageDeps = {}): Promise<GatewayIdentityUsageView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
@@ -186,8 +187,6 @@ export function mapGatewayModelDaily(json: unknown): ModelDailyUsageRow[] {
 }
 
 export interface LoadGatewayModelUsageDeps extends LoadGatewayUsageDeps {
-  /** Explicit admin settings bypass host discovery. */
-  admin?: { url: string; token: string };
   /** IANA zone the per-day rows are bucketed in; the same zone the host usage view buckets in. Default UTC. */
   zone?: string;
   now?: () => Date;
@@ -203,8 +202,8 @@ export interface GatewayRecentUsageView {
 
 /** Ledger rows per provider, identity, app and model since `since`, each with the time of its newest request (`lastTs`). Never throws. */
 export async function loadGatewayRecentUsage(since: Date, deps: LoadGatewayUsageDeps = {}): Promise<GatewayRecentUsageView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
@@ -271,8 +270,8 @@ export function mapGatewayAppRoutes(json: unknown): Map<string, "pool" | "pin"> 
 
 /** How each gateway app routes (admin `GET /apps`): the app list says if an agent runs through a pool. The pool name is not in it (see `poolNames`). Never throws. */
 export async function loadGatewayAppRoutes(deps: LoadGatewayUsageDeps = {}): Promise<GatewayAppRoutesView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, routes: new Map() };
   const doFetch = deps.fetch ?? fetch;
   try {
@@ -386,8 +385,8 @@ export function mapGatewaySessions(json: unknown): SessionUsage[] {
 
 /** Sessions of the gateway ledger since `since` (admin `GET /usage/sessions`), limited to `sessionKeys` when given. Never throws. */
 export async function loadGatewaySessions(since: Date, sessionKeys: string[] = [], deps: LoadGatewayUsageDeps = {}): Promise<GatewaySessionsView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, sessions: [] };
   const doFetch = deps.fetch ?? fetch;
   const base = url.replace(/\/+$/, "");
@@ -536,8 +535,8 @@ export function mapGatewayUsageHistory(json: unknown): UsageHistoryRow[] {
  * source). Never throws: a failed read is the view's `error`, never a partial answer.
  */
 export async function loadGatewayUsageHistory(deps: LoadGatewayUsageDeps = {}): Promise<GatewayUsageHistoryView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   const base = url.replace(/\/+$/, "");

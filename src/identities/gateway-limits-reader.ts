@@ -270,6 +270,7 @@ export function mapGatewayLimits(json: unknown, options: MapGatewayRowOptions = 
 }
 
 export interface LoadGatewayLimitsDeps {
+  admin?: { url: string; token: string };
   fetch?: typeof fetch;
   secretsPath?: string;
   timeoutMs?: number;
@@ -294,8 +295,8 @@ export interface LoadGatewayLimitsDeps {
  * Failures come back as a short `error`, never thrown, so a down gateway cannot blank the Limits page.
  */
 export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promise<GatewayLimitsView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
