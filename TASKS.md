@@ -549,7 +549,7 @@ ETA: 2026-12-12 18:00 ICT
 | 391 | Choose backup scope for mixed OpenCode and Cursor stores | done | | | | | Decision confirmed: use session-only SQLite copies.<br>Verify restored session rows and exclude login data. |
 
 ## 21. Gateway identities and agent pools
-ETA: 2026-12-03 18:00 ICT
+ETA: 2026-12-09 18:00 ICT
 - Clean up gateway identities, give each provider an agent pool and make T3 read pools live from the gateway.
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
@@ -569,6 +569,7 @@ ETA: 2026-12-03 18:00 ICT
 | 439 | Follow-ups from the Gemini release reviews | done | claude | review-followups-gemini | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/974 (`6be61e4`), ships in v0.5.139.<br>https://github.com/DynacomSolutions/AiSwitcher/pull/974<br>13 non-blocking findings of the reviews of #967, #970 and #971.<br>Ensure: empty app mint, lost mint answer, revoke stops retries, pool rule.<br>T3: no pod `.gemini/.env`, one key file. Console: exclusion reason. |
 | 441 | Ensurer kube hardening | done | claude | ensure-kube-hardening | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/978 (`cb98619`), ships in v0.5.139.<br>https://github.com/DynacomSolutions/AiSwitcher/pull/978<br>Fixes from the Opus review of #974.<br>A Forbidden apply on a host is a real failure; only a pod skips the Secret.<br>`--request-timeout=10s` on every ensurer kubectl call, 20 s process limit in `runKubectl`.<br>A non-finite reset time gives no label instead of a RangeError (Codex limits). |
 | 485 | Track OpenCode pool capacity for gateway/beam-free | blocked | AiSwitcher coordinator | | | | The gateway returned HTTP 429 twice on 30 Nov. No pool member had headroom below reserve.<br>The session reached the gateway. The turn failed.<br>Reported reset 18 Dec 2026 at 12:22:26 ICT (05:22:26 GMT). Verify headroom and a successful turn when capacity returns. |
+| 544 | Identity data off node disk: logins, transcripts, hooks in the gateway database | todo | claude | | | | 5 Dec owner order. Keep data outside `.data/_host/identities`. Object store allowed for now.<br>Audit both HQ nodes. Stop and check login mirrors. Verify 100% of transcripts (23.451). Move the spool. Render hooks and settings at pod start.<br>Remove hide mounts after a clean audit and spool move. Keep restic. Get owner approval before deletion.<br>Cluster orchestrator and AIS coordinator. |
 
 ## 22. T3 question cards for ZCode threads
 - ZCode questions must show their options as buttons in T3, and every answer must reach the agent.
