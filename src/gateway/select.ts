@@ -133,6 +133,7 @@ export async function pickIdentity(
   exclude?: string | ReadonlySet<string>,
   model?: string,
   allowFull = false,
+  prefer?: string,
 ): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" | "login-dead" }> {
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
   if (app.target.kind === "pin") {
@@ -155,8 +156,14 @@ export async function pickIdentity(
       return { name, usage: util === undefined ? undefined : ({ status: "live", maxUtilization: util, capturedAt: "", ...(usage?.extraUsage ? { extraUsage: usage.extraUsage } : {}) } as PoolUsage) };
     }),
   );
-  const identity = chooseGatewayPoolMember(rows, {
-    reservePercent: reserve, allowFull, canUseCredits: (usage) => creditsCoverFullWindow(app, usage),
-  });
+  const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage) => creditsCoverFullWindow(app, usage) };
+  // Session affinity (affinity.ts): the preferred member stays when it passes the same test as any other member (it is in `names`, so it is
+  // configured, not logged out and not excluded; its figure is below the reserve, or credits cover a full window, or it has no figure).
+  // Headroom elsewhere is never a reason to leave it. Anything else falls through to the least-used choice below.
+  if (prefer !== undefined) {
+    const own = rows.find((r) => r.name === prefer);
+    if (own && chooseGatewayPoolMember([own], options) === prefer) return { identity: prefer };
+  }
+  const identity = chooseGatewayPoolMember(rows, options);
   return identity ? { identity } : { reject: "no-headroom" };
 }

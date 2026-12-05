@@ -35,6 +35,7 @@ import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type Re
 import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
+import type { PoolAffinity } from "./affinity.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
@@ -79,6 +80,8 @@ export interface GatewayDeps {
   kvCache?: HoardKvClient;
   /** Optional pre-built account state (tests). */
   accountState?: AccountState;
+  /** Pool session affinity (affinity.ts, docs/agents/gateway.md "Pool session affinity"). Absent, or a provider flag off: the normal pick, exactly as before. */
+  affinity?: PoolAffinity;
   /**
    * Gemini holds shared by every gateway replica (hold-share.ts). Absent: each replica keeps its own holds. A table that
    * cannot be reached never stops a request: the replica keeps its own holds.
@@ -1612,8 +1615,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
     }
   }
-  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model);
-  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model);
+  // Session affinity: a pool request with a session key prefers the member its session is pinned to. `pickIdentity` keeps that member only
+  // when it passes every normal check; otherwise the least-used pick runs. The lookup is fail-open and never refuses or delays the request.
+  const affinity = deps.affinity;
+  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side ? sessionKey : undefined;
+  let pinned: string | undefined;
+  let affinityFailedOpen = false;
+  if (affinity && affinitySession !== undefined) {
+    try {
+      const found = await affinity.lookup(app.provider, app.name, affinitySession);
+      pinned = found.member;
+      affinityFailedOpen = found.failOpen;
+    } catch {
+      affinityFailedOpen = true; // Fail open: the normal pick.
+    }
+    if (affinityFailedOpen) deps.metrics.affinity?.(app.name, app.provider, "fail_open");
+  }
+  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned);
+  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
   if ("reject" in picked && picked.reject === "no-headroom" && app.target.kind === "pool") {
     // Nobody has headroom and a quota hold stands in the way. The hold only ends early on a live usage reading, and the
     // usage endpoint itself answers 429 for full accounts, so a reset spent out of band (or an early provider reset) would
@@ -2740,6 +2759,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   const httpStatus = up.status;
   const okStatus = refused ? "rejected" : httpStatus >= 400 ? "upstream_error" : "ok";
+  // A member served the request: it is the session's pin from now on (also after a failover). The key is the member name as the pool lists it,
+  // which is the ledger identity of this request. Only this moment pins; a refused or failed request never moves a pin.
+  if (affinity && affinitySession !== undefined && okStatus === "ok") {
+    let recorded = false;
+    try {
+      recorded = affinity.record(app.provider, app.name, affinitySession, servedBy);
+    } catch {
+      // Fail open: the response goes on.
+    }
+    // A lookup that failed open was counted already: one outcome per request.
+    if (!affinityFailedOpen || !recorded) deps.metrics.affinity?.(app.name, app.provider, !recorded ? "fail_open" : pinned === undefined ? "new" : pinned === servedBy ? "hit" : "repin");
+  }
   /** The provider's own words for a refusal, for the request log: the first bytes of the error body as it streams to the client. */
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {
