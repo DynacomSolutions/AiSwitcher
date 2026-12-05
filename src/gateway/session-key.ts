@@ -42,20 +42,29 @@ export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | u
   return undefined;
 }
 
-/** The session id in the end of a buffered request body (Claude Code `metadata.user_id`), or undefined. Cheap: only the last bytes are decoded. */
-export function sessionKeyFromBodyTail(bytes: Uint8Array): string | undefined {
+/**
+ * The session id in the end of a buffered request body (Claude Code `metadata.user_id`), or undefined. Cheap: only the last bytes are decoded.
+ * `cacheKey` is true when the id is a `prompt_cache_key`: the client chooses it, and it can be one value per user or per project, so
+ * it is not known to name one conversation. Pool affinity (affinity.ts) takes it only for Codex, whose key is the conversation id.
+ */
+export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: string; cacheKey: boolean } | undefined {
   if (bytes.length === 0) return undefined;
   const tail = new TextDecoder().decode(bytes.subarray(Math.max(0, bytes.length - BODY_TAIL_BYTES)));
   const sid = SESSION_ID_PATTERN.exec(tail)?.[1];
-  if (sid && SHAPE.test(sid)) return sid;
+  if (sid && SHAPE.test(sid)) return { key: sid, cacheKey: false };
   let camel: string | undefined;
   for (const m of tail.matchAll(CAMEL_SESSION_ID)) camel = m[1];
-  if (camel !== undefined && SHAPE.test(camel)) return camel;
+  if (camel !== undefined && SHAPE.test(camel)) return { key: camel, cacheKey: false };
   let key: string | undefined;
   for (const m of tail.matchAll(PROMPT_CACHE_KEY)) key = m[1];
-  if (key !== undefined && SHAPE.test(key)) return key;
+  if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true };
   const suffix = SESSION_SUFFIX_PATTERN.exec(tail)?.[1];
-  return suffix && SHAPE.test(suffix) ? suffix : undefined;
+  return suffix && SHAPE.test(suffix) ? { key: suffix, cacheKey: false } : undefined;
+}
+
+/** The session id in the end of a buffered request body, or undefined (see `sessionKeyFromBodyTailWithSource`). */
+export function sessionKeyFromBodyTail(bytes: Uint8Array): string | undefined {
+  return sessionKeyFromBodyTailWithSource(bytes)?.key;
 }
 
 /**

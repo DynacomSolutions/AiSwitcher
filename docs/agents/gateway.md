@@ -171,20 +171,29 @@ readings swap places many times per hour.
 
 Rules:
 
-- Only pool apps, only requests that carry a session key (`session-key.ts`: the client's own id; for Gemini, `request.sessionId`; for
-  Grok, `x-grok-conv-id`). A request with no key goes through the normal pick. The gateway never derives a key. Side calls (lists,
-  search, speech) never use affinity.
+- Only pool apps, only requests that carry an id known to name ONE conversation (`session-key.ts`): a header id
+  (`x-claude-code-session-id`, `session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
+  `metadata.user_id`, Gemini `request.sessionId`). A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
+  Grok, Kimi, Z.AI, SubQ and OpenCode it can be one value per user or project, so all new conversations of that user would take
+  an old pin. The ledger still records that key. A request with no usable id goes through the normal pick. The gateway never derives
+  a key. Side calls (lists, search, speech) never use affinity.
 - "Cannot serve" is the test that `pickIdentity` applies to every member. The pin is checked by the same function: the pinned member
   stays only when it is a live pool member, not logged out, not in the held or exhausted list (quota hold, rate hold, credential hold,
   model capacity, Gemini model-scoped hold), and its figure for the request model is under the app reserve, or credits cover a full
   Gemini window, or it has no figure. A member with no figure may still serve: the provider's own answer decides. The pre-send recheck
   and the failover paths are unchanged.
 - Failover inside one request keeps its old behaviour (same picks, same holds). The member that finally served becomes the pin.
-- The pin is written only when a member has served the request (a 2xx answer, the same `identity` as the ledger row). A refused or
-  failed request never moves a pin. The key stored is the member name as the pool lists it.
+- The pin is written only when a member has served the request (a 2xx answer has started). A refused or failed request never moves a
+  pin. The pin is the member name as the pool lists it (`servedBy`). The ledger row names `canon(servedBy)`: the same name, because
+  the pool lists canonical names. A 200 answer whose body later fails (`stream_error`) still pins: the member did answer, and waiting
+  for the end of a stream would leave parallel requests of one session unpinned.
+- A full member (100% or more) is not "able to serve" while another member is below the reserve. The normal pick spends credits (Gemini) or
+  `allowFull` only when no member has plan room, and so does a preferred member. A full pinned member stays only when no other member has room.
 - The pin lives 6 hours after the last served request (sliding). `AIS_GATEWAY_AFFINITY_TTL_MINUTES` (default 360) sets it.
-- Affinity never refuses, delays or fails a request. Every call is in `try/catch`. A store that fails, or does not answer within
-  `AIS_GATEWAY_AFFINITY_LOOKUP_MS` (default 20 ms), gives no pin: the request uses the normal pick. Memory is the fallback store.
+- Affinity never refuses, delays or fails a request. Every call is in `try/catch`. A store read has three results: found, missing (404)
+  and error. An error, or no answer within `AIS_GATEWAY_AFFINITY_LOOKUP_MS` (default 20 ms), is `fail_open`: the request uses the
+  normal pick and records NOTHING (no store write, no memory write), because the real pin may still stand in the store. A late answer
+  is kept in memory. Memory is the fallback only for a pin that this replica already holds.
 - The Claude swap pools (`claude-swap-pools.md`) are a separate mechanism and are not touched.
 
 Flags (all off by default; one per provider; a replica restart reads them):
@@ -204,21 +213,27 @@ Flags (all off by default; one per provider; a replica restart reads them):
 A flag is on for `1`, `true`, `on` or `yes`; anything else is off. Other variables: `AIS_GATEWAY_AFFINITY_TTL_MINUTES`,
 `AIS_GATEWAY_AFFINITY_LOOKUP_MS`, and the optional `AIS_GATEWAY_AFFINITY_SALT` (keys the hash of the shared store key).
 
-Store: memory of each replica (at most 50,000 pins, oldest first out) in front of the shared HoardDB KV (`AIS_GATEWAY_KV_URL`, the
-client of `kv-cache.ts`), prefix `affinity:v1:`. The KV key is a SHA-256 (HMAC with the salt, when set) of provider, app and session id:
-the session id never reaches the store in clear text, because a client may put a user name in it. The value is the member name and the
-write time. The KV expires it by TTL. A memory pin is trusted for 60 s, then the next lookup answers at once and re-reads the KV in the
-background, so a move made by another replica is adopted. A write goes out at once for a new or moved pin, and at most once per quarter
-TTL for a pin that stays. Without KV configured, each replica keeps its own pins (six replicas, so a client that opens a new
-connection may land on a replica with no pin: that is a new pin, not an error). The KV has no compare-and-swap: two replicas that pin
-one new session at the same time write twice, the last write wins, and both adopt it within 60 s.
+Store: memory of each replica (at most 50,000 pins, least recently used first out) in front of the shared HoardDB KV
+(`AIS_GATEWAY_KV_URL`, the client of `kv-cache.ts`), prefix `affinity:v1:`. The KV key is a SHA-256 (HMAC with the salt, when set) of
+provider, app and session id: the session id never reaches the store in clear text, because a client may put a user name in it. The
+value is the member name and the write time. The KV expires it by TTL.
+
+- A memory pin is trusted for 60 s. After that the next lookup answers at once from memory and re-reads the KV in the background, so
+  a move made by another replica is adopted. For up to 60 s two replicas can disagree about one session. This is accepted.
+- A new or moved pin is written at once (the last write wins). A pin that stays is refreshed in the KV when less than half of the
+  stored TTL is left, and only after a read: when the KV holds another member (another replica moved the pin), this replica adopts it and
+  writes nothing. So the stored pin lives at least half a TTL (3 h) after the last served request, and the memory pin a full TTL.
+- The KV has no compare-and-swap. Two replicas that pin one new session at the same time write twice: the last write wins, and both
+  adopt it within 60 s.
+- Without KV configured, each replica keeps its own pins (six replicas, so a client that opens a new connection may land on a replica
+  with no pin: that is a new pin, not an error).
 
 Metric: `ais_gateway_pool_affinity_total{app,provider,outcome}`, one outcome per request that used affinity:
 
 - `new`: the session had no pin, and the member that served is now its pin.
 - `hit`: the pinned member served.
 - `repin`: another member served (the pinned member could not serve, or a failover), and the pin moved.
-- `fail_open`: the lookup or the record failed or ran out of time. The normal pick ran.
+- `fail_open`: the store read failed or ran out of time, or the record failed. The normal pick ran and no pin was written.
 
 No label holds a session id or a pin. Requests with no key, side calls and a flag that is off count nothing.
 

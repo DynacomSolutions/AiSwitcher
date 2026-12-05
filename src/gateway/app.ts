@@ -17,7 +17,7 @@ import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayE
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
-import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
+import { clientFamily, sessionKeyFromBodyTailWithSource, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
@@ -633,6 +633,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let otelRouteKind = "model";
   // The client's own session id and tool family: a header read now, the body tail once the body is read.
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
+  /** True when the id came from a body `prompt_cache_key`: a client-chosen key that may be one value per user or project. Pool affinity ignores it (except for Codex). */
+  let sessionKeyIsCacheKey = false;
   const client = clientFamily(req.headers.get("user-agent"));
   // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
   const project = validProjectLabel(req.headers.get(PROJECT_HEADER));
@@ -980,7 +982,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (levelled !== publicCall.model) model = publicModel = levelled;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
-  if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes) ?? (app.provider === "gemini" ? sessionKeyFromGeminiBody(body.bytes) : undefined);
+  if (!sessionKey && body.kind === "buffered") {
+    const fromBody = sessionKeyFromBodyTailWithSource(body.bytes);
+    sessionKey = fromBody?.key ?? (app.provider === "gemini" ? sessionKeyFromGeminiBody(body.bytes) : undefined);
+    sessionKeyIsCacheKey = fromBody?.cacheKey === true;
+  }
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
     deps.metrics.rejection(app.name, "model");
     return reject(413, "request too large to verify the model allowlist", identityForRow, model, undefined, "body_too_large");
@@ -1618,7 +1624,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // Session affinity: a pool request with a session key prefers the member its session is pinned to. `pickIdentity` keeps that member only
   // when it passes every normal check; otherwise the least-used pick runs. The lookup is fail-open and never refuses or delays the request.
   const affinity = deps.affinity;
-  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side ? sessionKey : undefined;
+  // Only an id known to name one conversation counts: a header id, or a body id other than `prompt_cache_key`. A `prompt_cache_key` is
+  // client-chosen and can be shared by every conversation of one user or project, so only Codex (whose key is the conversation id) may use it.
+  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
   let pinned: string | undefined;
   let affinityFailedOpen = false;
   if (affinity && affinitySession !== undefined) {
@@ -2759,17 +2767,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   const httpStatus = up.status;
   const okStatus = refused ? "rejected" : httpStatus >= 400 ? "upstream_error" : "ok";
-  // A member served the request: it is the session's pin from now on (also after a failover). The key is the member name as the pool lists it,
-  // which is the ledger identity of this request. Only this moment pins; a refused or failed request never moves a pin.
-  if (affinity && affinitySession !== undefined && okStatus === "ok") {
-    let recorded = false;
+  // A member served the request (a 2xx answer has started): it is the session's pin from now on, also after a failover. The pin is the member
+  // name as the pool lists it (`servedBy`). The ledger row names `canon(servedBy)`: the same name, because the pool lists canonical names.
+  // Only this moment pins; a refused or failed request never moves a pin. A 200 whose body later fails (`stream_error`) still pins: the
+  // member did answer, and waiting for the end of the stream would leave parallel requests of one session unpinned.
+  // A request whose lookup failed open records nothing: the real pin may still stand in the store.
+  if (affinity && affinitySession !== undefined && okStatus === "ok" && !affinityFailedOpen) {
+    let pinWritten = false;
     try {
-      recorded = affinity.record(app.provider, app.name, affinitySession, servedBy);
+      pinWritten = affinity.record(app.provider, app.name, affinitySession, servedBy);
     } catch {
       // Fail open: the response goes on.
     }
-    // A lookup that failed open was counted already: one outcome per request.
-    if (!affinityFailedOpen || !recorded) deps.metrics.affinity?.(app.name, app.provider, !recorded ? "fail_open" : pinned === undefined ? "new" : pinned === servedBy ? "hit" : "repin");
+    deps.metrics.affinity?.(app.name, app.provider, !pinWritten ? "fail_open" : pinned === undefined ? "new" : pinned === servedBy ? "hit" : "repin");
   }
   /** The provider's own words for a refusal, for the request log: the first bytes of the error body as it streams to the client. */
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;

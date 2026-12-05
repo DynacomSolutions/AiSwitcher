@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resetGeminiSettingsCache } from "../../src/gateway/gemini-settings.ts";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import {
@@ -16,6 +20,7 @@ import { HoardKvClient } from "../../src/gateway/kv-cache.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics, PrometheusMetrics, type GatewayMetrics } from "../../src/gateway/metrics.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
+import { sessionKeyFromBodyTailWithSource } from "../../src/gateway/session-key.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/gateway/types.ts";
@@ -141,7 +146,7 @@ describe("PoolAffinity store", () => {
     expect((await a.lookup("claude", "p", sid(1))).member).toBeUndefined();
   });
 
-  test("a pin that stays is written to the shared store at most once per quarter TTL; a moved pin is written at once", async () => {
+  test("a pin that stays is refreshed in the shared store when less than half of its TTL is left, after a read; a moved pin is written at once", async () => {
     let t = NOW.getTime();
     const kv = fakeKv();
     const a = new PoolAffinity(config(["claude"], { ttlMs: 60 * 60_000 }), kv.client, () => t);
@@ -152,13 +157,40 @@ describe("PoolAffinity store", () => {
     }
     await settle();
     expect(kv.ops.filter((o) => o.method === "PUT")).toHaveLength(1);
-    t += 15 * 60_000;
+    expect(kv.ops.filter((o) => o.method === "GET")).toHaveLength(0);
+    t += 30 * 60_000;
     a.record("claude", "p", sid(1), "bob");
     await settle();
+    expect(kv.ops.filter((o) => o.method === "GET")).toHaveLength(1); // read first
     expect(kv.ops.filter((o) => o.method === "PUT")).toHaveLength(2);
     a.record("claude", "p", sid(1), "alice");
     await settle();
     expect(kv.ops.filter((o) => o.method === "PUT")).toHaveLength(3);
+  });
+
+  test("a replica with an old pin never writes it over a newer pin: the stay path reads first and adopts the stored member", async () => {
+    let t = NOW.getTime();
+    const cfg = config(["claude"], { ttlMs: 180 * 60_000 });
+    const kv = fakeKv();
+    const a = new PoolAffinity(cfg, kv.client, () => t);
+    const b = new PoolAffinity(cfg, kv.client, () => t);
+    a.record("claude", "p", sid(1), "alice");
+    await settle();
+    t += 91 * 60_000;
+    expect((await a.lookup("claude", "p", sid(1))).member).toBe("alice"); // trust time passed: refreshed behind, the store still says alice
+    await settle();
+    t += 5_000;
+    expect((await b.lookup("claude", "p", sid(1))).member).toBe("alice"); // cold replica reads the store
+    b.record("claude", "p", sid(1), "bob"); // failover on replica b moves the pin
+    await settle();
+    t += 10_000; // replica a still trusts its memory (inside the 60 s trust time) and serves from alice
+    expect((await a.lookup("claude", "p", sid(1))).member).toBe("alice");
+    a.record("claude", "p", sid(1), "alice"); // the write is due: it must read first
+    await settle();
+    const stored = [...kv.entries.values()].map((e) => JSON.parse(e.body) as { member: string });
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.member).toBe("bob");
+    expect((await a.lookup("claude", "p", sid(1))).member).toBe("bob"); // adopted
   });
 
   test("a pin that another replica moved is adopted after the trust time, read in the background", async () => {
@@ -178,34 +210,64 @@ describe("PoolAffinity store", () => {
     expect((await one.lookup("claude", "p", sid(1))).member).toBe("alice");
   });
 
-  test("the store failing is fail-open: no pin from the store, memory still keeps the pin of this replica", async () => {
+  test("a failing store is fail-open: the lookup says so, and a pin in memory still answers", async () => {
     const kv = fakeKv({ value: "throw" });
     const a = new PoolAffinity(config(["claude"]), kv.client, () => NOW.getTime());
-    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: false });
-    expect(a.record("claude", "p", sid(1), "bob")).toBe(true);
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
+    expect(a.size).toBe(0);
+    expect(a.record("claude", "p", sid(1), "bob")).toBe(true); // a caller that served a request whose lookup was clean
     expect(await a.lookup("claude", "p", sid(1))).toEqual({ member: "bob", failOpen: false });
   });
 
-  test("a store that hangs costs the request at most the lookup budget, then the request goes on without a pin", async () => {
+  test("a missing key (404) is not an error: no pin and no fail-open", async () => {
+    const kv = fakeKv();
+    const a = new PoolAffinity(config(["claude"]), kv.client, () => NOW.getTime());
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: false });
+  });
+
+  test("a store that answers 500 is an error, not a missing pin", async () => {
+    const client = new HoardKvClient({ baseUrl: KV_BASE, fetch: (async () => new Response("busy", { status: 503 })) as unknown as typeof fetch, log: () => {} });
+    const a = new PoolAffinity(config(["claude"]), client, () => NOW.getTime());
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
+  });
+
+  test("a store that hangs costs the request at most the lookup budget; a late answer is kept in memory", async () => {
     const kv = fakeKv({ value: "hang" });
     const a = new PoolAffinity(config(["claude"], { lookupBudgetMs: 15 }), kv.client, () => NOW.getTime());
     const t0 = performance.now();
     expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
     expect(performance.now() - t0).toBeLessThan(250);
+    // A slow but working store: the late answer is adopted.
+    const slow = new HoardKvClient({
+      baseUrl: KV_BASE,
+      log: () => {},
+      fetch: (async () => {
+        await settle(40);
+        return new Response(JSON.stringify({ member: "alice", at: NOW.getTime() }), { headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch,
+    });
+    const b = new PoolAffinity(config(["claude"], { lookupBudgetMs: 5 }), slow, () => NOW.getTime());
+    expect(await b.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
+    await settle(80);
+    expect(await b.lookup("claude", "p", sid(1))).toEqual({ member: "alice", failOpen: false });
   });
 
   test("a store client that throws never reaches the caller", async () => {
-    const broken = { getJson: async () => { throw new Error("boom"); }, putJson: () => { throw new Error("boom"); } } as unknown as HoardKvClient;
+    const broken = { getJson: async () => { throw new Error("boom"); }, getJsonResult: async () => { throw new Error("boom"); }, putJson: () => { throw new Error("boom"); } } as unknown as HoardKvClient;
     const a = new PoolAffinity(config(["claude"]), broken, () => NOW.getTime());
     expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
     expect(a.record("claude", "p", sid(1), "bob")).toBe(true); // the write error is swallowed, memory has the pin
     expect((await a.lookup("claude", "p", sid(1))).member).toBe("bob");
   });
 
-  test("memory is bounded", () => {
+  test("memory is bounded and drops the least recently used pin first", async () => {
     const a = new PoolAffinity(config(["claude"]), undefined, () => NOW.getTime());
-    for (let i = 0; i < AFFINITY_MAX_ENTRIES + 25; i++) a.record("claude", "p", sid(i), "bob");
-    expect(a.size).toBeLessThanOrEqual(AFFINITY_MAX_ENTRIES);
+    for (let i = 0; i < AFFINITY_MAX_ENTRIES; i++) a.record("claude", "p", sid(i), "bob");
+    expect((await a.lookup("claude", "p", sid(0))).member).toBe("bob"); // use moves it to the young end
+    a.record("claude", "p", sid("new"), "bob");
+    expect(a.size).toBe(AFFINITY_MAX_ENTRIES);
+    expect((await a.lookup("claude", "p", sid(0))).member).toBe("bob");
+    expect((await a.lookup("claude", "p", sid(1))).member).toBeUndefined();
   });
 });
 
@@ -236,6 +298,38 @@ describe("pickIdentity with a preferred member", () => {
   test("a full preferred member stays only when the call allows a full member", async () => {
     const d = depsFor({ alice: live(40), bob: live(100) });
     expect(await pickIdentity(pool(), d, undefined, undefined, false, "bob")).toEqual({ identity: "alice" });
+  });
+
+  test("a full preferred member moves while another member is below the reserve, and stays only when none is (allowFull)", async () => {
+    const d = depsFor({ alice: live(40), bob: live(100) });
+    expect(await pickIdentity(pool(), d, undefined, undefined, true, "bob")).toEqual({ identity: "alice" }); // allowFull is not a reason to stay while plan room exists
+    const none = depsFor({ alice: live(100), bob: live(100) });
+    expect(await pickIdentity(pool(), none, undefined, undefined, true, "bob")).toEqual({ identity: "bob" });
+    expect(await pickIdentity(pool(), none, undefined, undefined, false, "bob")).toEqual({ reject: "no-headroom" });
+  });
+
+  test("Gemini credits: a full pinned member keeps spending credits only when no member has plan room", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "affinity-gemini-"));
+    const file = join(dir, "gateway-gemini.json");
+    writeFileSync(file, JSON.stringify({ enabledCreditTypes: ["GOOGLE_ONE_AI"] }));
+    const saved = process.env.AIS_GATEWAY_GEMINI_SETTINGS;
+    process.env.AIS_GATEWAY_GEMINI_SETTINGS = file;
+    resetGeminiSettingsCache();
+    try {
+      const withCredits = (u: number): PoolUsage => ({ ...live(u), extraUsage: { available: true } as PoolUsage["extraUsage"] });
+      const gem = pool({ provider: "gemini", style: "gemini" });
+      // Bob is full and has credits; alice has plan room: the session moves to alice.
+      expect(await pickIdentity(gem, depsFor({ alice: live(40), bob: withCredits(100) }), undefined, undefined, false, "bob")).toEqual({ identity: "alice" });
+      // Every member is full: bob stays and spends its credits.
+      expect(await pickIdentity(gem, depsFor({ alice: live(100), bob: withCredits(100) }), undefined, undefined, false, "bob")).toEqual({ identity: "bob" });
+      // Bob is full with no credits and alice is full too: bob is refused.
+      expect(await pickIdentity(gem, depsFor({ alice: live(100), bob: live(100) }), undefined, undefined, false, "bob")).toEqual({ reject: "no-headroom" });
+    } finally {
+      if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_SETTINGS;
+      else process.env.AIS_GATEWAY_GEMINI_SETTINGS = saved;
+      resetGeminiSettingsCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a held (excluded) preferred member moves; the list of the others decides", async () => {
@@ -334,9 +428,9 @@ const SPECS: Spec[] = [
   { provider: "codex", style: "openai", path: "/v1/responses", answer: OPENAI_ANSWER, request: (id) => ({ ...(id ? { headers: { "session-id": id } } : {}), body: { model: "m-synthetic", input: [] } }) },
   { provider: "opencode", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-opencode-session")(id), body: { model: "m-synthetic", messages: [] } }) },
   { provider: "grok", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-grok-conv-id")(id), body: { model: "m-synthetic", messages: [] } }) },
-  { provider: "kimi", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ body: { model: "m-synthetic", messages: [], ...(id ? { prompt_cache_key: id } : {}) } }) },
+  { provider: "kimi", style: "anthropic", path: "/v1/messages", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { model: "m-synthetic", max_tokens: 1 } }) },
   { provider: "zai", style: "anthropic", path: "/v1/messages", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { model: "m-synthetic", max_tokens: 1 } }) },
-  { provider: "subq", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ body: { model: "m-synthetic", messages: [], ...(id ? { prompt_cache_key: id } : {}) } }) },
+  { provider: "subq", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-session-id")(id), body: { model: "m-synthetic", messages: [] } }) },
   { provider: "bedrock", style: "anthropic", path: "/model/m-synthetic/invoke", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { anthropic_version: "bedrock-2023-05-31", max_tokens: 1 } }) },
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", answer: GEMINI_ANSWER, request: (id) => ({ body: geminiEnvelope(id ? { sessionId: id } : {}) }) },
 ];
@@ -546,26 +640,37 @@ describe("affinity rules in the gateway app", () => {
     expect(h.outcomes.map((o) => o.outcome)).toEqual(["new", "repin", "hit"]);
   });
 
-  test("the store failing never fails or changes the request: the old pick, then the pin of this replica", async () => {
+  test("the store failing never fails the request: the normal pick serves, no pin is written, and the outcome is fail_open", async () => {
     const kv = fakeKv({ value: "throw" });
     const h = harness(claude, { flags: ["claude"], usage: { alice: 30, bob: 5 }, kv: kv.client });
     expect(await h.send(sid(1))).toBe("bob");
     h.setUsage({ alice: 5, bob: 30 });
-    expect(await h.send(sid(1))).toBe("bob");
+    expect(await h.send(sid(1))).toBe("alice"); // no pin was recorded: the normal pick
+    expect(h.outcomes.map((o) => o.outcome)).toEqual(["fail_open", "fail_open"]);
+    expect(h.affinity.size).toBe(0);
+    expect(kv.entries.size).toBe(0);
   });
 
-  test("a store that hangs delays the first request of a session by the budget at most and counts one fail_open", async () => {
-    const kv = fakeKv({ value: "hang" });
-    const h = harness(claude, { flags: ["claude"], usage: { alice: 30, bob: 5 }, kv: kv.client });
-    const t0 = performance.now();
-    expect(await h.send(sid(1))).toBe("bob");
-    expect(performance.now() - t0).toBeLessThan(1_000);
-    expect(h.outcomes.map((o) => o.outcome)).toEqual(["fail_open"]);
-    // The pin of this replica is in memory now: the next request does not wait for the store.
-    h.setUsage({ alice: 5, bob: 30 });
-    expect(await h.send(sid(1))).toBe("bob");
-    expect(h.outcomes.map((o) => o.outcome)).toEqual(["fail_open", "hit"]);
-  });
+  for (const failure of ["throw", "hang"] as const) {
+    test(`a cold replica whose store ${failure === "throw" ? "fails" : "hangs"} serves by the normal pick, writes nothing over the real pin, and goes back to the pinned member when the store answers`, async () => {
+      const kv = fakeKv();
+      const one = harness(claude, { flags: ["claude"], usage: { alice: 5, bob: 30 }, kv: kv.client });
+      expect(await one.send(sid(1))).toBe("alice");
+      await settle();
+      const two = harness(claude, { flags: ["claude"], usage: { alice: 30, bob: 5 }, kv: kv.client });
+      kv.mode.value = failure;
+      const t0 = performance.now();
+      expect(await two.send(sid(1))).toBe("bob"); // the normal pick: bob is the least used
+      expect(performance.now() - t0).toBeLessThan(1_000);
+      expect(two.outcomes.map((o) => o.outcome)).toEqual(["fail_open"]);
+      expect(two.affinity.size).toBe(0);
+      await settle();
+      expect([...kv.entries.values()].map((e) => (JSON.parse(e.body) as { member: string }).member)).toEqual(["alice"]);
+      kv.mode.value = "ok";
+      expect(await two.send(sid(1))).toBe("alice"); // the store says alice again
+      expect(two.outcomes.map((o) => o.outcome)).toEqual(["fail_open", "hit"]);
+    });
+  }
 
   test("an affinity module that throws never fails the request", async () => {
     const h = harness(claude, { flags: ["claude"], usage: { alice: 30, bob: 5 }, throwingAffinity: true });
@@ -597,6 +702,54 @@ describe("affinity rules in the gateway app", () => {
     await h.send(sid(1));
     expect((await h.affinity.lookup("claude", "pool-app", sid(1))).member).toBe("bob");
     expect((await h.affinity.lookup("claude", "other-app", sid(1))).member).toBeUndefined();
+  });
+});
+
+describe("a prompt_cache_key is not a conversation id (only Codex's is)", () => {
+  const cacheKeyBody = (extra: Record<string, unknown> = {}) => (id: string | undefined) => ({ body: { model: "m-synthetic", messages: [], input: [], ...(id ? { prompt_cache_key: id } : {}), ...extra } });
+  const CACHE_KEY_SPECS: Spec[] = [
+    { provider: "grok", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: cacheKeyBody() },
+    { provider: "kimi", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: cacheKeyBody() },
+    { provider: "zai", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: cacheKeyBody() },
+    { provider: "subq", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: cacheKeyBody() },
+    { provider: "opencode", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: cacheKeyBody() },
+  ];
+  for (const spec of CACHE_KEY_SPECS) {
+    test(`${spec.provider}: a body with only a prompt_cache_key gets no affinity (the normal pick, no pin, no metric)`, async () => {
+      const h = harness(spec, { flags: [spec.provider], usage: { alice: 30, bob: 5 } });
+      expect(await h.send(sid(1))).toBe("bob");
+      expect(h.rows.at(-1)!.sessionKey).toBe(sid(1)); // the ledger still records it
+      h.setUsage({ alice: 5, bob: 30 });
+      expect(await h.send(sid(1))).toBe("alice");
+      expect(h.outcomes).toEqual([]);
+      expect(h.affinity.size).toBe(0);
+    });
+  }
+
+  test("codex: its prompt_cache_key is the conversation id, so it pins", async () => {
+    const codex: Spec = { provider: "codex", style: "openai", path: "/v1/responses", answer: OPENAI_ANSWER, request: cacheKeyBody() };
+    const h = harness(codex, { flags: ["codex"], usage: { alice: 30, bob: 5 } });
+    expect(await h.send(sid(1))).toBe("bob");
+    h.setUsage({ alice: 5, bob: 30 });
+    expect(await h.send(sid(1))).toBe("bob");
+    expect(h.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
+  });
+
+  test("a header id beside a prompt_cache_key is used (the header names one conversation)", async () => {
+    const grok: Spec = { provider: "grok", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-grok-conv-id")(id), body: { model: "m-synthetic", messages: [], prompt_cache_key: "SYNTHETIC_FIXTURE-user-wide-key" } }) };
+    const h = harness(grok, { flags: ["grok"], usage: { alice: 30, bob: 5 } });
+    expect(await h.send(sid(1))).toBe("bob");
+    h.setUsage({ alice: 5, bob: 30 });
+    expect(await h.send(sid(1))).toBe("bob");
+    expect(h.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
+  });
+
+  test("session-key reports where a body id came from", () => {
+    const enc = new TextEncoder();
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ prompt_cache_key: sid(1) })))).toEqual({ key: sid(1), cacheKey: true });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ request: { sessionId: sid(2) } })))).toEqual({ key: sid(2), cacheKey: false });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ metadata: { user_id: JSON.stringify({ session_id: sid(3) }) } })))).toEqual({ key: sid(3), cacheKey: false });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode("{}"))).toBeUndefined();
   });
 });
 

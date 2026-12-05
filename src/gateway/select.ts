@@ -1,4 +1,4 @@
-import { chooseGatewayPoolMember, DEFAULT_RESERVE_PERCENT } from "../identities/pool/ops.ts";
+import { chooseBest, chooseGatewayPoolMember, DEFAULT_RESERVE_PERCENT } from "../identities/pool/ops.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
 import type { GatewayApp } from "./types.ts";
@@ -159,10 +159,16 @@ export async function pickIdentity(
   const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage) => creditsCoverFullWindow(app, usage) };
   // Session affinity (affinity.ts): the preferred member stays when it passes the same test as any other member (it is in `names`, so it is
   // configured, not logged out and not excluded; its figure is below the reserve, or credits cover a full window, or it has no figure).
-  // Headroom elsewhere is never a reason to leave it. Anything else falls through to the least-used choice below.
+  // Headroom elsewhere is never a reason to leave it. A FULL member (100% or more) is the one exception: the normal pick spends credits
+  // or `allowFull` only when no member has plan room, so a full preferred member stays only when no other member is below the reserve.
+  // Anything else falls through to the least-used choice below.
   if (prefer !== undefined) {
     const own = rows.find((r) => r.name === prefer);
-    if (own && chooseGatewayPoolMember([own], options) === prefer) return { identity: prefer };
+    if (own) {
+      const full = (own.usage?.maxUtilization ?? -1) >= 100;
+      const planRoomElsewhere = full && chooseBest(rows, { belowPercent: Math.min(reserve, 99.999), requireKnown: true }) !== undefined;
+      if (!planRoomElsewhere && chooseGatewayPoolMember([own], options) === prefer) return { identity: prefer };
+    }
   }
   const identity = chooseGatewayPoolMember(rows, options);
   return identity ? { identity } : { reject: "no-headroom" };
