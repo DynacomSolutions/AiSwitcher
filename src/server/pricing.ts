@@ -50,7 +50,14 @@ export interface PricingResponse {
   /** False when no live usage data was available (the read failed or held no models): `used` is then false on every row. */
   usageAvailable: boolean;
   models: PricingModelRow[];
+  stale?: true;
+  catalogueRevision?: string;
+  usageRevision?: string;
+  snapshotAgeSeconds?: number;
 }
+
+export const PRICING_RETRY_SECONDS = 5;
+export class PricingUnavailable extends Error {}
 
 export interface ObservedModel {
   provider: string;
@@ -58,6 +65,8 @@ export interface ObservedModel {
 }
 
 export interface PricingRouteDeps {
+  /** Shared snapshot reader for the portable console. */
+  sharedSnapshot?: () => Promise<PricingResponse>;
   /** Override for tests; defaults to the process-wide LiteLLM price source. */
   priceSource?: Pick<ModelPriceSource, "snapshot">;
   /** Recent live usage models (provider + model); errors are caught so pricing always responds. */
@@ -534,6 +543,15 @@ export function registerPricingRoutes(app: Hono, deps: PricingRouteDeps = {}): v
   };
 
   app.get("/api/pricing", async (c) => {
+    const headers = { "cache-control": "no-store" };
+    if (deps.sharedSnapshot) {
+      try {
+        return c.json(await deps.sharedSnapshot(), 200, headers);
+      } catch (error) {
+        if (!(error instanceof PricingUnavailable)) throw error;
+        return c.json({ error: "catalogue_unavailable" }, 503, { ...headers, "retry-after": String(PRICING_RETRY_SECONDS) });
+      }
+    }
     const source = deps.priceSource ?? modelPriceSource;
     const snapshot = source ? source.snapshot() : { fetchedAt: 0, prices: {} };
     const [usageModels, catalogueModels] = await Promise.all([
@@ -541,6 +559,6 @@ export function registerPricingRoutes(app: Hono, deps: PricingRouteDeps = {}): v
       deps.liveCatalogueModels ? deps.liveCatalogueModels().catch(() => []) : Promise.resolve([]),
     ]);
     const payload = buildPricingResponse(snapshot, [...usageModels, ...catalogueModels], usageModels);
-    return c.json(payload, 200, { "cache-control": "no-store" });
+    return c.json(payload, 200, headers);
   });
 }

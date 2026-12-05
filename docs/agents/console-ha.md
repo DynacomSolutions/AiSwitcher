@@ -276,6 +276,22 @@ Keep file backups with the host file owner. Serialise edits per canonical path. 
 
 Keep bounded read caches per replica. These include widgets, usage series, model and pricing data, archive parts and event responses. Cache keys must contain the relevant query, registry or rollup revision and configured zone. Apply per-key single-flight and bounded upstream concurrency. Size the PostgreSQL pools for three replicas plus surge. Avoid multiplying provider refresh calls by the number of views or replicas.
 
+Pricing stores one snapshot in the gateway store at `console/pricing/snapshot-v1.json`.
+Each snapshot records the catalogue report time, the price fetch time, and the usage cut-off and zone.
+After 60 seconds, the next request can claim the refresh with a compare-and-swap.
+The gateway store version prevents a replica with an expired lease from replacing a newer snapshot.
+The catalogue and usage refresh together. The price table refreshes daily and keeps its last valid rates on failure.
+Pricing gives the request ten seconds, including store reads and writes. Source reads have an eight-second limit.
+With a saved snapshot, the console serves it while the lease owner refreshes in the background.
+An empty catalogue or failed provider entry or stage causes the refresh to fail.
+The console keeps the last snapshot, marks it stale, and retries on demand after five seconds.
+The stale age measures time since the catalogue report.
+A replica treats a corrupt row as missing and uses its store version to claim a refresh.
+Set the same `AIS_CONSOLE_USAGE_ZONE` on all replicas. The default is UTC.
+Set `AIS_CONSOLE_HA` before process start. It applies to the whole process and must stay fixed for its lifetime.
+HA skips the price-cache probe at import. Other pricing paths, such as usage cost, can still read that file on first use.
+Part 2 must remove those host-file reads from portable routes.
+
 `ConsoleEvents.invalidate()` clears caches and notifies listeners in its own process.
 When a mutation on replica A changes shared data, clients on replica B see it at B's next successful poll.
 Normal limits and usage poll intervals range from 45 to 120 seconds. The auto-reset topic polls every 10 seconds.

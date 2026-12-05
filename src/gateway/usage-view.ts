@@ -186,6 +186,8 @@ export function mapGatewayModelDaily(json: unknown): ModelDailyUsageRow[] {
 }
 
 export interface LoadGatewayModelUsageDeps extends LoadGatewayUsageDeps {
+  /** Explicit admin settings bypass host discovery. */
+  admin?: { url: string; token: string };
   /** IANA zone the per-day rows are bucketed in; the same zone the host usage view buckets in. Default UTC. */
   zone?: string;
   now?: () => Date;
@@ -460,19 +462,24 @@ export function mapGatewayModelUsage(json: unknown): ModelUsageRow[] {
  * daily read only sets `dailyError` (the totals still show, without day history). Never throws.
  */
 export async function loadGatewayModelUsage(days: number, deps: LoadGatewayModelUsageDeps = {}): Promise<GatewayModelUsageView> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   const base = url.replace(/\/+$/, "");
   // A minute inside the admin's 90-day bound, so clock skew between the console and the gateway never gives a 400.
-  const since = encodeURIComponent(new Date((deps.now?.() ?? new Date()).getTime() - days * 86400_000 + 60_000).toISOString());
+  const since = encodeURIComponent(new Date((deps.until ?? deps.now?.() ?? new Date()).getTime() - days * 86400_000 + 60_000).toISOString());
+  const window = `since=${since}${deps.until ? `&until=${encodeURIComponent(deps.until.toISOString())}` : ""}`;
   const zone = deps.zone ?? "UTC";
-  const get = (path: string) => doFetch(`${base}${path}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(deps.timeoutMs ?? 15_000) });
+  const get = (path: string) => doFetch(`${base}${path}`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(deps.timeoutMs ?? 15_000),
+    ...(deps.admin ? { redirect: "error" } : {}),
+  });
   try {
     const [res, dailyRes] = await Promise.all([
-      get(`/usage/models?since=${since}`),
-      get(`/usage/models/daily?since=${since}&tz=${encodeURIComponent(zone)}${deps.byApp ? "&by=app" : ""}`).catch(() => undefined),
+      get(`/usage/models?${window}`),
+      get(`/usage/models/daily?${window}&tz=${encodeURIComponent(zone)}${deps.byApp ? "&by=app" : ""}`).catch(() => undefined),
     ]);
     if (!res.ok) return { configured: true, rows: [], error: res.status === 404 ? "gateway admin has no per-model usage yet (older version)" : `admin answered ${res.status}` };
     const rows = mapGatewayModelUsage(await res.json());

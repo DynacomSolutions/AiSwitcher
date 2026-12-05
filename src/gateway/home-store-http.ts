@@ -75,8 +75,8 @@ export class StoreApi {
   }
 
   /** Like `call`, and throws StoreApiError for any status outside `ok`. */
-  async ok(method: string, path: string, body?: unknown, ok: number[] = [200]): Promise<{ status: number; json: Record<string, unknown> }> {
-    const r = await this.call(method, path, body);
+  async ok(method: string, path: string, body?: unknown, ok: number[] = [200], signal?: AbortSignal): Promise<{ status: number; json: Record<string, unknown> }> {
+    const r = await this.call(method, path, body, signal);
     if (!ok.includes(r.status)) throw new StoreApiError(r.status, `${method} ${path.split("?")[0]}`);
     return r;
   }
@@ -113,11 +113,11 @@ export class HttpHomeStore {
     return metas;
   }
 
-  async get(paths: string[]): Promise<HomeFileRow[]> {
+  async get(paths: string[], signal?: AbortSignal): Promise<HomeFileRow[]> {
     if (paths.length === 0) return [];
     const out: HomeFileRow[] = [];
     // The gateway caps one read; the mirror's changed-path lists can be longer.
-    for (let i = 0; i < paths.length; i += 200) out.push(...(await this.read({ paths: paths.slice(i, i + 200) })));
+    for (let i = 0; i < paths.length; i += 200) out.push(...(await this.read({ paths: paths.slice(i, i + 200) }, signal)));
     return out;
   }
 
@@ -125,8 +125,8 @@ export class HttpHomeStore {
     return this.read({ account, extraPaths });
   }
 
-  private async read(body: object): Promise<HomeFileRow[]> {
-    const { json } = await this.api.ok("POST", "/store/files/read", body);
+  private async read(body: object, signal?: AbortSignal): Promise<HomeFileRow[]> {
+    const { json } = await this.api.ok("POST", "/store/files/read", body, undefined, signal);
     const out: HomeFileRow[] = [];
     // biome-ignore lint/suspicious/noExplicitAny: wire rows are checked field by field
     for (const r of (Array.isArray(json.files) ? json.files : []) as any[]) {
@@ -145,10 +145,10 @@ export class HttpHomeStore {
    * Same contract as PgHomeStore.put, except that a version is required: null = only when absent, a number =
    * compare-and-swap. The gateway refuses an unconditional write, so a leaked admin token cannot roll a row back.
    */
-  async put(path: string, content: Buffer, opts: { account: string | null; kind: HomeFileKind; expectedVersion?: number | null }): Promise<PutResult> {
+  async put(path: string, content: Buffer, opts: { account: string | null; kind: HomeFileKind; expectedVersion?: number | null }, signal?: AbortSignal): Promise<PutResult> {
     if (opts.expectedVersion === undefined) throw new Error("gateway store API: a write needs an expected version (null to create)");
     const body = { path, account: opts.account, kind: opts.kind, cipher: encryptFile(this.key, path, content).toString("base64"), sha256: sha256Hex(content), expectedVersion: opts.expectedVersion };
-    const { status, json } = await this.api.ok("PUT", "/store/files", body, [200, 409, 422]);
+    const { status, json } = await this.api.ok("PUT", "/store/files", body, [200, 409, 422], signal);
     // A refusal (placeholder login, registry that drops identities) is no lost race: retrying the same write never helps.
     if (status === 422 || (status === 409 && (json.error === "placeholder" || json.error === "drops-identities"))) throw new Error(`gateway store API: the gateway refused the write of ${path} (${json.error})`);
     if (status === 409) return { ok: false, ...(json.current ? { current: toMeta(json.current) } : {}) };

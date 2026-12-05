@@ -1392,6 +1392,10 @@ export interface PricingResponse {
   /** False when no live usage data was available, so `used` is false on every row. */
   usageAvailable: boolean;
   models: PricingModelRow[];
+  stale?: true;
+  catalogueRevision?: string;
+  usageRevision?: string;
+  snapshotAgeSeconds?: number;
 }
 
 /** `GET /api/usage/series`: the usage day cube. Columnar rows with name dictionaries; see docs/API.md. */

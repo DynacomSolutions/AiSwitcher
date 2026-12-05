@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
+import type { HomeFileRow } from "../../src/gateway/home-store.ts";
+import type { ModelsCheckReport } from "../../src/gateway/models-check.ts";
+import type { GatewayModelsDeps } from "../../src/server/gateway-models.ts";
+import { createSharedPricingReader } from "../../src/server/pricing-snapshot.ts";
 import {
   buildPricingResponse,
   extractUsageObservedModels,
@@ -18,6 +22,162 @@ const base = {
 };
 const headers = { Host: "127.0.0.1:47129" };
 const appWith = (extra: Partial<ConsoleAppDeps> = {}) => createApp({ ...base, ...extra });
+
+const catalogueModel = "SYNTHETIC_FIXTURE-catalogue-model";
+const filteredModel = "SYNTHETIC_FIXTURE-filtered-model";
+const usageModel = "SYNTHETIC_FIXTURE-usage-model";
+const catalogue = (model: string, generatedAt = new Date().toISOString()): ModelsCheckReport => ({
+  generatedAt,
+  entries: [{
+    id: ["grok", "synthetic-fixture"].join("."),
+    provider: "grok",
+    kind: "identity",
+    name: "synthetic-fixture",
+    upstream: { ok: true, models: [model], stages: [] },
+    apps: [],
+    mismatches: 0,
+  }],
+});
+
+function pricingApp(ha: boolean, deps: Partial<ConsoleAppDeps>) {
+  const previous = process.env.AIS_CONSOLE_HA;
+  process.env.AIS_CONSOLE_HA = ha ? "1" : "0";
+  try {
+    return appWith(deps);
+  } finally {
+    if (previous === undefined) delete process.env.AIS_CONSOLE_HA;
+    else process.env.AIS_CONSOLE_HA = previous;
+  }
+}
+
+const pricing = async (app: ReturnType<typeof createApp>): Promise<PricingResponse> => {
+  const response = await app.request("/api/pricing", { headers });
+  expect(response.status).toBe(200);
+  return response.json() as Promise<PricingResponse>;
+};
+
+const gatewayAdmin: NonNullable<GatewayModelsDeps["adminConfig"]> = async () => ({ url: `http://${headers.Host}`, token: "SYNTHETIC_FIXTURE_ADMIN" });
+
+function testClock() {
+  let elapsed = 0;
+  const queue: { at: number; run: () => void }[] = [];
+  const delay = (ms: number) => new Promise<void>((run) => { queue.push({ at: elapsed + ms, run }); });
+  return {
+    get elapsed() { return elapsed; },
+    now: () => Date.UTC(2026, 11, 6) + elapsed,
+    timeout: (ms: number) => {
+      const controller = new AbortController();
+      queue.push({ at: elapsed + ms, run: () => controller.abort(new DOMException("Deadline elapsed", "TimeoutError")) });
+      return controller.signal;
+    },
+    delay,
+    async advance(ms: number) {
+      const end = elapsed + ms;
+      await Bun.sleep(0);
+      for (;;) {
+        queue.sort((a, b) => a.at - b.at);
+        const timer = queue[0];
+        if (!timer || timer.at > end) break;
+        queue.shift();
+        elapsed = timer.at;
+        timer.run();
+        await Bun.sleep(0);
+      }
+      elapsed = end;
+    },
+  };
+}
+
+function sharedPricingFixture(clock?: ReturnType<typeof testClock>) {
+  let revision: HomeFileRow | undefined;
+  let storeDelay = 0;
+  const now = clock?.now ?? Date.now;
+  const edition = new Date(now()).toISOString();
+  const storageDelay = async (signal: AbortSignal | undefined) => {
+    if (storeDelay) await clock?.delay(storeDelay);
+    signal?.throwIfAborted();
+  };
+  const path = "console/pricing/snapshot-v1.json";
+  const store = {
+    list: async () => [],
+    close: async () => {},
+    get: async (paths: string[], signal?: AbortSignal) => {
+      await storageDelay(signal);
+      return revision && paths.includes(path) ? [revision] : [];
+    },
+    put: async (name: string, content: Buffer, { account, kind, expectedVersion }: Pick<HomeFileRow, "account" | "kind"> & { expectedVersion?: number | null }, signal?: AbortSignal) => {
+      await storageDelay(signal);
+      expect(name).toBe(path);
+      if (expectedVersion !== (revision?.version ?? null)) return { ok: false } as const;
+      const version = (revision?.version ?? 0) + 1;
+      revision = { path, content, account, kind, version, sha256: "" };
+      return { ok: true, version } as const;
+    },
+  };
+  const requests: string[] = [];
+  let mode: "ok" | "failed upstream" | "failed stage" | "empty" | "offline" | "hanging" = "ok";
+  let catalogueAbortedAt: number | undefined;
+  const gatewayFetch = (async (input, init) => {
+    const url = new URL(String(input));
+    requests.push(url.pathname + url.search);
+    if (url.pathname === "/models-check") {
+      if (mode === "offline") return new Response(null, { status: 503 });
+      if (mode === "hanging") {
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => {
+          catalogueAbortedAt = clock?.elapsed;
+          reject(init.signal?.reason);
+        }, { once: true }));
+      }
+      const report = catalogue(url.search ? filteredModel : catalogueModel, edition);
+      if (mode === "empty") report.entries.length = 0;
+      if (mode === "failed upstream" || mode === "failed stage") {
+        report.entries.push({
+          ...report.entries[0]!,
+          id: ["kimi", "synthetic-fixture"].join("."),
+          provider: "kimi",
+          upstream: {
+            ok: mode === "failed stage", models: [],
+            stages: mode === "failed stage" ? [{ stage: "upstream", ok: false, detail: "Synthetic refusal" }] : [],
+          },
+        });
+      }
+      return Response.json(report);
+    }
+    if (url.pathname === "/usage/models") {
+      expect(url.searchParams.get("until")).toBeTruthy();
+      return Response.json({ models: [{ provider: "grok", identity: "synthetic-fixture", model: usageModel, inputTokens: 10 }] });
+    }
+    if (url.pathname === "/usage/models/daily") {
+      expect(url.searchParams.get("tz")).toBe("Asia/Bangkok");
+      return Response.json({ days: [] });
+    }
+    expect(init?.headers).toBeUndefined();
+    expect(url.pathname).toEndWith("model_prices_and_context_window.json");
+    return Response.json({ "grok-SYNTHETIC_FIXTURE-priced": { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 } });
+  }) as typeof fetch;
+  const deps = {
+    gatewayModels: { adminConfig: gatewayAdmin, fetch: gatewayFetch },
+    gatewayRegistry: { store },
+    usageZone: () => "Asia/Bangkok",
+    pricing: { priceSource: { snapshot: () => { throw new Error("Local source read"); } } },
+  };
+  return {
+    replica: () => clock ? pricingApp(false, {
+      ...deps,
+      pricing: { sharedSnapshot: createSharedPricingReader({ adminConfig: gatewayAdmin, store, fetch: gatewayFetch, zone: "Asia/Bangkok", now, timeout: clock.timeout }) },
+    }) : pricingApp(true, deps),
+    requests,
+    edition,
+    get catalogueAbortedAt() { return catalogueAbortedAt; },
+    get version() { return revision?.version; },
+    row: () => JSON.parse(revision!.content.toString()),
+    replace: (content: string) => {
+      revision = { path, kind: "derived", account: null, sha256: "", version: revision?.version ?? 1, content: Buffer.from(content) };
+    },
+    setMode: (next: typeof mode) => { mode = next; },
+    delayStore: (ms: number) => { storeDelay = ms; },
+  };
+}
 
 describe("pricing helpers", () => {
   test("infers canonical providers from model identifiers", () => {
@@ -43,6 +203,183 @@ describe("pricing helpers", () => {
 });
 
 describe("GET /api/pricing", () => {
+  test("HA replicas use one shared snapshot with the full catalogue", async () => {
+    const fixture = sharedPricingFixture();
+    const first = fixture.replica();
+    const second = fixture.replica();
+    expect((await first.request("/api/models?provider=grok", { headers })).status).toBe(200);
+    const [a, b] = await Promise.all([pricing(first), pricing(second)]);
+    expect(a.models).toEqual(b.models);
+    expect(a.unpricedCount).toBe(2);
+    expect(a.unpricedCount).toBe(b.unpricedCount);
+    expect(a.models.find((m) => m.model.toLowerCase() === catalogueModel.toLowerCase())?.used).toBe(false);
+    expect(a.models.find((m) => m.model.toLowerCase() === usageModel.toLowerCase())?.used).toBe(true);
+    expect(a.models.some((m) => m.model.toLowerCase() === filteredModel.toLowerCase())).toBe(false);
+    expect(fixture.requests.filter((path) => path === "/models-check")).toHaveLength(1);
+    expect(fixture.requests.filter((path) => path.endsWith("model_prices_and_context_window.json"))).toHaveLength(1);
+    expect(fixture.version).toBe(2);
+  });
+
+  test.each(["empty", "failed stage", "failed upstream"] as const)("%s catalogue keeps the last snapshot", async (mode) => {
+    const fixture = sharedPricingFixture();
+    const first = fixture.replica();
+    const fresh = await pricing(first);
+    const row = fixture.row();
+    expect(row.snapshot.catalogue.revision).toBe(fixture.edition);
+    expect(row.snapshot.usage.revision).toBeTruthy();
+    expect(row.snapshot.prices.fetchedAt).toBeGreaterThan(0);
+
+    row.refreshAfter = 0;
+    fixture.replace(JSON.stringify(row));
+    fixture.setMode(mode);
+    const second = fixture.replica();
+    expect((await pricing(first)).stale).toBe(true);
+    await Bun.sleep(0);
+    const saved = fixture.row();
+    expect(saved.snapshot).toEqual(row.snapshot);
+    expect(saved.stale).toBe(true);
+    expect(saved.refreshing).toBeUndefined();
+    expect(saved.refreshAfter - Date.now()).toBeLessThanOrEqual(5_000);
+    expect(fixture.version).toBe(4);
+    const { snapshotAgeSeconds: _freshAge, ...freshBody } = fresh;
+    for (const replica of [first, second]) {
+      const { snapshotAgeSeconds, ...body } = await pricing(replica);
+      expect(snapshotAgeSeconds).toBeGreaterThanOrEqual(0);
+      expect(body).toEqual({ ...freshBody, stale: true });
+    }
+  });
+
+  test("one ten-second cold deadline covers the cumulative store delays", async () => {
+    const clock = testClock();
+    const fixture = sharedPricingFixture(clock);
+    fixture.delayStore(4_000);
+    const response = fixture.replica().request("/api/pricing", { headers });
+    await clock.advance(10_000);
+    const result = await response;
+    expect(result.status).toBe(503);
+    expect(result.headers.get("retry-after")).toBe("5");
+    expect(await result.json()).toEqual({ error: "catalogue_unavailable" });
+    expect(fixture.version).toBe(1);
+    await clock.advance(2_000);
+    expect(fixture.version).toBe(1);
+  }, 1_000);
+
+  test("a cold store read that exceeds the deadline returns a retryable 503", async () => {
+    const clock = testClock();
+    const fixture = sharedPricingFixture(clock);
+    fixture.delayStore(15_000);
+    const response = fixture.replica().request("/api/pricing", { headers });
+    await clock.advance(10_000);
+    expect((await response).status).toBe(503);
+    expect(fixture.requests).toEqual([]);
+  }, 1_000);
+
+  test("the catalogue fetch is cancelled after eight seconds", async () => {
+    const clock = testClock();
+    const fixture = sharedPricingFixture(clock);
+    fixture.setMode("hanging");
+    const response = fixture.replica().request("/api/pricing", { headers });
+    await clock.advance(8_000);
+    expect((await response).status).toBe(503);
+    expect(fixture.catalogueAbortedAt).toBe(8_000);
+    expect(fixture.row().refreshAfter - clock.now()).toBe(5_000);
+  }, 1_000);
+
+  test("warm requests return stale prices while one replica refreshes under a lease", async () => {
+    const clock = testClock();
+    const fixture = sharedPricingFixture(clock);
+    const owner = fixture.replica();
+    const reader = fixture.replica();
+    const fresh = await pricing(owner);
+    await clock.advance(180_000);
+    const row = fixture.row();
+    row.snapshot.usage.revision = new Date(clock.now()).toISOString();
+    fixture.replace(JSON.stringify(row));
+    fixture.setMode("hanging");
+    const stale = await pricing(owner);
+    expect(stale.stale).toBe(true);
+    expect(stale.snapshotAgeSeconds).toBe(180);
+    expect(stale.models).toEqual(fresh.models);
+    await Bun.sleep(0);
+    expect(fixture.row().refreshing).toBe(true);
+    const held = fixture.row();
+    delete held.stale;
+    fixture.replace(JSON.stringify(held));
+    expect((await pricing(reader)).stale).toBe(true);
+    expect(fixture.requests.filter((path) => path === "/models-check")).toHaveLength(2);
+    await clock.advance(8_000);
+  }, 1_000);
+
+  test("a slow store falls back to the last snapshot observed by this replica", async () => {
+    const clock = testClock();
+    const fixture = sharedPricingFixture(clock);
+    const replica = fixture.replica();
+    const fresh = await pricing(replica);
+    fixture.delayStore(15_000);
+    const response = pricing(replica);
+    await clock.advance(10_000);
+    expect((await response).models).toEqual(fresh.models);
+    expect((await response).stale).toBe(true);
+  }, 1_000);
+
+  test("a cold catalogue failure returns a retryable JSON error and an expired lease can be reclaimed", async () => {
+    const fixture = sharedPricingFixture();
+    const app = fixture.replica();
+    fixture.setMode("offline");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await app.request("/api/pricing", { headers });
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "catalogue_unavailable" });
+    }
+    expect(fixture.requests.filter((path) => path === "/models-check")).toHaveLength(1);
+
+    fixture.replace(JSON.stringify({ refreshing: true, refreshAfter: Date.now() - 1 }));
+    fixture.setMode("ok");
+    expect((await pricing(app)).unpricedCount).toBe(2);
+    expect(fixture.version).toBe(4);
+  });
+
+  test("a replica replaces a corrupt shared row", async () => {
+    const fixture = sharedPricingFixture();
+    fixture.replace("SYNTHETIC_FIXTURE-invalid-json");
+    expect((await pricing(fixture.replica())).unpricedCount).toBe(2);
+    fixture.replace(JSON.stringify({ refreshAfter: Date.now() + 60_000, snapshot: {} }));
+    expect((await pricing(fixture.replica())).unpricedCount).toBe(2);
+    expect(fixture.version).toBe(5);
+  });
+
+  test("local pricing still uses the last catalogue observed by that app", async () => {
+    let catalogueReads = 0;
+    let usageReads = 0;
+    const priceSnapshot = { fetchedAt: 0, prices: {} };
+    const usage = [{ provider: "grok", model: usageModel }];
+    const app = pricingApp(false, {
+      gatewayModels: {
+        adminConfig: gatewayAdmin,
+        fetch: (async (_input: Parameters<typeof fetch>[0]) => {
+          catalogueReads++;
+          return Response.json(catalogue(catalogueModel));
+        }) as typeof fetch,
+      },
+      pricing: {
+        priceSource: { snapshot: () => priceSnapshot },
+        liveUsageModels: async () => {
+          usageReads++;
+          return usage;
+        },
+      },
+    });
+    // The pre-HA handler renders the same fallback table with its observed inputs.
+    const legacy = (models = usage) => buildPricingResponse(priceSnapshot, models, usage);
+    expect(await pricing(app)).toEqual(legacy());
+    expect(catalogueReads).toBe(0);
+    expect((await app.request("/api/models", { headers })).status).toBe(200);
+    expect(await pricing(app)).toEqual(legacy([...usage, { provider: "grok", model: catalogueModel }]));
+    expect(catalogueReads).toBe(1);
+    expect(usageReads).toBe(1);
+  });
+
   test("requires the console guard", async () => {
     const app = appWith({ peerAddress: "203.0.113.9" });
     expect((await app.request("/api/pricing", { headers })).status).toBe(401);

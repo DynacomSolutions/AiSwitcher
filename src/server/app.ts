@@ -39,6 +39,7 @@ import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAu
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
 import { extractCatalogueObservedModels, extractUsageObservedModels, registerPricingRoutes, type ObservedModel, type PricingRouteDeps } from "./pricing.ts";
+import { createSharedPricingReader } from "./pricing-snapshot.ts";
 import { registerGatewayResetLog, type GatewayResetLogDeps } from "./gateway-reset-log.ts";
 import { registerTranscriptRoutes, type TranscriptRoutesDeps } from "./transcripts/routes.ts";
 import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult } from "./gateway-identities.ts";
@@ -727,16 +728,32 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
   registerGatewayResetLog(app, deps.gatewayResetLog);
   registerTranscriptRoutes(app, deps.transcripts);
+  const sharedPricing = process.env.AIS_CONSOLE_HA === "1";
+  const pricingAdminConfig: NonNullable<GatewayModelsDeps["adminConfig"]> = deps.gatewayModels?.adminConfig ?? (async () => {
+    const url = process.env.AIS_GATEWAY_ADMIN_URL?.trim().replace(/\/+$/, "");
+    const token = process.env.AIS_GATEWAY_ADMIN_TOKEN?.trim();
+    return url && token ? { url, token } : undefined;
+  });
   let latestCatalogueModels: ObservedModel[] = [];
   registerGatewayModels(app, {
     ...deps.gatewayModels,
+    ...(sharedPricing ? { adminConfig: pricingAdminConfig } : {}),
     onReport: (report) => {
-      latestCatalogueModels = extractCatalogueObservedModels(report);
+      if (!sharedPricing) latestCatalogueModels = extractCatalogueObservedModels(report);
       deps.gatewayModels?.onReport?.(report);
     },
   });
   registerPricingRoutes(app, {
     ...deps.pricing,
+    ...(sharedPricing ? {
+      sharedSnapshot: createSharedPricingReader({
+        adminConfig: pricingAdminConfig,
+        store: deps.gatewayRegistry?.store,
+        storeKey: process.env.AIS_GATEWAY_STORE_KEY,
+        fetch: deps.gatewayModels?.fetch,
+        zone: deps.usageZone?.() ?? (process.env.AIS_CONSOLE_USAGE_ZONE?.trim() || "UTC"),
+      }),
+    } : {}),
     liveUsageModels:
       deps.pricing?.liveUsageModels ??
       (async () => {
