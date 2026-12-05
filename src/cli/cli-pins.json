@@ -164,10 +164,10 @@
         ],
         "pin": {
           "kind": "source",
-          "version": "1.5.20",
-          "probeVersion": "1.5.20",
-          "sha256": "7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb",
-          "sha512": "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c"
+          "version": "1.5.25",
+          "probeVersion": "1.5.25",
+          "sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
+          "sha512": "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a"
         },
         "podArgs": {
           "version": "AGY_VERSION",
