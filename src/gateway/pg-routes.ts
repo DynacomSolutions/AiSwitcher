@@ -1,7 +1,7 @@
 import { SQL } from "bun";
 import { type DatabaseMetrics, type DbRouteLabel, databaseMetrics } from "./pg-db-metrics.ts";
 import { createRouteGuard, instrumentSql, type RouteGuardOptions } from "./pg-instrument.ts";
-import { pgPoolOptions } from "./pg-pool.ts";
+import { pgPoolOptions, sessionPgPoolMax } from "./pg-pool.ts";
 
 /**
  * Two database routes.
@@ -13,21 +13,29 @@ import { pgPoolOptions } from "./pg-pool.ts";
  * explicit transaction.
  *
  * The session URL comes from its own variable. When it is unset the gateway behaves as before: ONE pool on the single URL
- * serves both kinds of work (route label `single`), and nothing is split. When it is set, two pools open (lazily: Bun
- * connects on the first statement), each with its own `application_name`.
+ * serves both kinds of work (route label `single`), nothing is split, and nothing else changes: no `application_name`, no
+ * statement wrapper, no synthetic NOTIFY. (One intended fix stays on: the LISTEN connection reports its close, so missed
+ * notices are replayed. See `pg-listen.ts`.) When the session URL is set, two pools open (lazily: Bun connects on the
+ * first statement), each with its own `application_name`, and the statement counters, guard and heartbeat run.
  *
  * Variables (the transaction URL is the existing one of each workload):
  *   AIS_GATEWAY_SESSION_DATABASE_URL     session route of `ais gateway serve` (transaction route: AIS_GATEWAY_DATABASE_URL)
- *   AIS_TRANSCRIPT_SESSION_DATABASE_URL  session route of `ais gateway transcript-ship` (transaction route: AIS_TRANSCRIPT_DATABASE_URL)
+ *   AIS_TRANSCRIPT_SESSION_DATABASE_URL  session route of `ais gateway transcript-ship` (transaction route: AIS_GATEWAY_DATABASE_URL)
  *   AIS_DATABASE_WORKLOAD                workload name for application_name and metric labels (default per entry point)
+ *   AIS_GATEWAY_SESSION_PG_POOL_MAX      size of the session pool when split (default 2; the transaction pool keeps AIS_GATEWAY_PG_POOL_MAX)
  *   AIS_GATEWAY_PG_PREPARE               `0`, `false` or `off` turns prepared statements off on the transaction route (default: on, as Bun)
- *   AIS_GATEWAY_PG_APPLICATION_NAME      `0`, `false` or `off` stops sending application_name
+ *   AIS_GATEWAY_PG_APPLICATION_NAME      application_name switch. Default: sent only when split. A value other than `0`, `false`,
+ *                                        `off` or `no` sends it on an unsplit pool too; an off value stops it on a split pool.
+ *   AIS_DATABASE_METRICS                 `1` turns on the statement counters and timing wrapper on an unsplit pool (default: off)
+ *   AIS_DATABASE_HEARTBEAT               `1` turns on the synthetic NOTIFY on an unsplit setup (default: off)
  */
 export const GATEWAY_SESSION_URL_ENV = "AIS_GATEWAY_SESSION_DATABASE_URL";
 export const TRANSCRIPT_SESSION_URL_ENV = "AIS_TRANSCRIPT_SESSION_DATABASE_URL";
 export const WORKLOAD_ENV = "AIS_DATABASE_WORKLOAD";
 export const PREPARE_ENV = "AIS_GATEWAY_PG_PREPARE";
 export const APPLICATION_NAME_ENV = "AIS_GATEWAY_PG_APPLICATION_NAME";
+export const METRICS_ENV = "AIS_DATABASE_METRICS";
+export const HEARTBEAT_ENV = "AIS_DATABASE_HEARTBEAT";
 
 type Env = Record<string, string | undefined>;
 
@@ -35,6 +43,33 @@ type Env = Record<string, string | undefined>;
 export type PgOptions = SQL.PostgresOrMySQLOptions;
 
 const OFF = /^\s*(?:0|false|off|no)\s*$/i;
+const ON = /^\s*(?:1|true|on|yes)\s*$/i;
+
+/**
+ * What runs beyond the plain pools. With the session URL unset every part is OFF unless its own variable asks for it, so
+ * the default gateway sends the same startup parameters, runs the same statements and sets the same timers as before.
+ */
+export interface DbFeatures {
+  /** Session URL set: two pools. */
+  split: boolean;
+  /** Send `application_name` on the connections. */
+  named: boolean;
+  /** Wrap the clients to count and time statements (and run the guard on the transaction route). */
+  instrument: boolean;
+  /** Run the synthetic NOTIFY heartbeat. */
+  heartbeat: boolean;
+}
+
+export function dbFeaturesFromEnv(env: Env, split: boolean): DbFeatures {
+  const nameVar = env[APPLICATION_NAME_ENV];
+  const named = nameVar === undefined || nameVar.trim() === "" ? split : !OFF.test(nameVar);
+  return {
+    split,
+    named,
+    instrument: split || ON.test(env[METRICS_ENV] ?? ""),
+    heartbeat: split || ON.test(env[HEARTBEAT_ENV] ?? ""),
+  };
+}
 
 /** The session URL from `key`, or undefined when unset or blank (then the session route falls back to the transaction URL). */
 export function sessionUrlFromEnv(env: Env, key: string): string | undefined {
@@ -63,11 +98,14 @@ export interface RoutePoolExtra {
   maxLifetimeS?: number;
 }
 
-/** Bun SQL options of one route. Pool sizes come from `pgPoolOptions` and are unchanged by the split. */
-export function routePoolOptions(workload: string, route: DbRouteLabel, env: Env = process.env, extra: RoutePoolExtra = {}): PgOptions {
-  const named = !OFF.test(env[APPLICATION_NAME_ENV] ?? "");
+/**
+ * Bun SQL options of one route. The unsplit pool and the transaction pool keep the existing size. The session pool has its
+ * own size. `application_name` is added only when `named` (see `dbFeaturesFromEnv`; the default for an unsplit pool is off).
+ */
+export function routePoolOptions(workload: string, route: DbRouteLabel, env: Env = process.env, extra: RoutePoolExtra = {}, named: boolean = dbFeaturesFromEnv(env, route !== "single").named): PgOptions {
   return {
     ...pgPoolOptions({}, env),
+    ...(route === "session" ? { max: sessionPgPoolMax(env) } : {}),
     ...(named ? { connection: { application_name: applicationName(workload, route) } } : {}),
     // Only the route that serves ordinary statements can use prepared statements through a transaction pooler.
     ...(route !== "session" && !preparedStatementsFromEnv(env) ? { prepare: false } : {}),
@@ -86,6 +124,8 @@ export interface DbRoutes {
   /** URL for dedicated session connections (the LISTEN connection and the leader lock). The transaction URL when unsplit. */
   readonly sessionUrl: string;
   readonly workload: string;
+  /** What runs beyond the plain pools (all off on the default, unsplit setup). */
+  readonly features: DbFeatures;
 }
 
 export interface DbRoutesInit {
@@ -106,14 +146,17 @@ export function openDbRoutes(init: DbRoutesInit): DbRoutes {
   const metrics = init.metrics ?? databaseMetrics;
   const open = init.open ?? ((url: string, options: PgOptions) => new SQL(url, options));
   const split = init.sessionUrl !== undefined && init.sessionUrl !== "";
+  const features = dbFeaturesFromEnv(env, split);
   const guard = createRouteGuard(metrics, init.guard);
+  const wrap = <T extends object>(sql: T, route: DbRouteLabel, withGuard: boolean): T => (features.instrument ? instrumentSql(sql, { workload: init.workload, route, metrics, ...(withGuard ? { guard } : {}) }) : sql);
   if (!split) {
-    const sql = instrumentSql(open(init.txUrl, routePoolOptions(init.workload, "single", env, init.poolExtra?.tx)), { workload: init.workload, route: "single", metrics });
-    return { tx: sql, session: sql, split: false, txUrl: init.txUrl, sessionUrl: init.txUrl, workload: init.workload };
+    // The default setup: the plain pool of before, unwrapped, with no application_name.
+    const sql = wrap(open(init.txUrl, routePoolOptions(init.workload, "single", env, init.poolExtra?.tx, features.named)), "single", false);
+    return { tx: sql, session: sql, split: false, txUrl: init.txUrl, sessionUrl: init.txUrl, workload: init.workload, features };
   }
-  const tx = instrumentSql(open(init.txUrl, routePoolOptions(init.workload, "tx", env, init.poolExtra?.tx)), { workload: init.workload, route: "tx", metrics, guard });
-  const session = instrumentSql(open(init.sessionUrl!, routePoolOptions(init.workload, "session", env, init.poolExtra?.session)), { workload: init.workload, route: "session", metrics });
-  return { tx, session, split: true, txUrl: init.txUrl, sessionUrl: init.sessionUrl!, workload: init.workload };
+  const tx = wrap(open(init.txUrl, routePoolOptions(init.workload, "tx", env, init.poolExtra?.tx, features.named)), "tx", true);
+  const session = wrap(open(init.sessionUrl!, routePoolOptions(init.workload, "session", env, init.poolExtra?.session, features.named)), "session", false);
+  return { tx, session, split: true, txUrl: init.txUrl, sessionUrl: init.sessionUrl!, workload: init.workload, features };
 }
 
 export async function closeDbRoutes(routes: DbRoutes): Promise<void> {

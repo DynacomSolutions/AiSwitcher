@@ -9,7 +9,7 @@ import { SQL } from "bun";
 import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
 import { instrumentSql } from "./pg-instrument.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
-import { applicationName } from "./pg-routes.ts";
+import { applicationName, type PgOptions } from "./pg-routes.ts";
 
 /** One open LISTEN connection. `onNotify` and `onClose` are given when it opens. */
 export interface ListenConn {
@@ -90,13 +90,20 @@ export class SharedListener implements PgListener {
     if (this.conn) return this.conn;
     this.opening ??= (async () => {
       const gen = ++this.generation;
+      // Set when the connection closes before it is stored in `this.conn` (while it opens or listens).
+      let droppedWhileOpening = false;
       const conn = await this.open(
         (channel, payload) => {
           if (gen === this.generation) this.dispatch(channel, payload);
         },
         () => {
+          if (gen !== this.generation) return;
+          if (!this.conn) {
+            // A close during the open: `ensure` sees the flag and retries. Without it the drop would pass unseen.
+            droppedWhileOpening = true;
+            return;
+          }
           // A dropped connection is forgotten. The next `listen` or `reconnect` opens a new one.
-          if (gen !== this.generation || !this.conn) return;
           this.conn = undefined;
           this.scheduleReconnect();
         },
@@ -110,6 +117,11 @@ export class SharedListener implements PgListener {
       if (this.closed) {
         await conn.close().catch(() => undefined);
         throw new Error("listener closed");
+      }
+      if (droppedWhileOpening) {
+        await conn.close().catch(() => undefined);
+        this.scheduleReconnect();
+        throw new Error("listen connection closed while it opened");
       }
       this.conn = conn;
       const again = this.everConnected;
@@ -192,6 +204,17 @@ export class SharedListener implements PgListener {
 export interface ListenContext {
   workload?: string;
   metrics?: DatabaseMetrics;
+  /** Count statements (the session route counters). Default false: the plain connection of before the split. */
+  instrumented?: boolean;
+  /** Send `application_name`. Default false. */
+  named?: boolean;
+  /** Test seam: replaces `new SQL`. Receives the options, including the `onclose` hook. */
+  open?: (url: string, options: PgOptions) => SQL;
+}
+
+/** Options of the LISTEN instance: one connection, no idle timeout, a close hook, and (only when asked) `application_name`. */
+export function listenSqlOptions(workload: string, named: boolean, onclose: () => void): PgOptions {
+  return { ...pgPoolOptions({ maxCap: 1, idle: false }), ...(named ? { connection: { application_name: applicationName(workload, "session") } } : {}), onclose };
 }
 
 /**
@@ -203,24 +226,25 @@ export interface ListenContext {
  * Bun listens again by itself after a server drop, but notices sent during the gap are gone and nobody would know. So a
  * close is reported (`onClose`): the instance is closed, and the shared listener opens a fresh connection, listens on
  * every channel again and then tells the components, so they read their state again (the replay of missed events).
+ * This fix is on for every setup, also when the session URL is unset: it is the one intended change of behaviour there.
  */
 export function bunListenConn(url: string, ctx: ListenContext = {}): OpenListenConn {
   const workload = ctx.workload ?? "gateway";
   const metrics = ctx.metrics ?? databaseMetrics;
+  const open = ctx.open ?? ((u: string, o: PgOptions) => new SQL(u, o));
   return async (onNotify, onClose) => {
     let closing = false;
-    const raw = new SQL(url, {
-      ...pgPoolOptions({ maxCap: 1, idle: false }),
-      connection: { application_name: applicationName(workload, "session") },
-      onclose: () => {
+    const raw: SQL = open(
+      url,
+      listenSqlOptions(workload, ctx.named === true, () => {
         if (closing) return;
         closing = true;
         // Stop Bun's own reconnect: the shared listener opens the replacement itself.
-        void raw.close().catch(() => undefined);
+        void Promise.resolve(raw.close()).catch(() => undefined);
         onClose();
-      },
-    });
-    const sql = instrumentSql(raw, { workload, route: "session", metrics });
+      }),
+    );
+    const sql = ctx.instrumented ? instrumentSql(raw, { workload, route: "session", metrics }) : raw;
     // biome-ignore lint/suspicious/noExplicitAny: Bun's SQL listen is not in the published types yet
     const listening = sql as any;
     const handles = new Map<string, { unlisten?: () => unknown }>();

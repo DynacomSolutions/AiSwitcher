@@ -59,4 +59,27 @@ describe("classifyStatement", () => {
     expect(classifyText("LISTEN x")).toBe("listen");
     expect(classifyText("LISTEN x")).toBe("listen");
   });
+
+  test("set_config with a parameter or a false flag is session-only; only a literal true is transaction-local", () => {
+    for (const q of ["SELECT set_config('x', $1, $2)", "SELECT set_config($1, $2, $3)", "SELECT set_config('x', '1', false)", "SELECT set_config('x', '1', 'f')", "SELECT set_config('x', $1, false)"]) expect(classifyStatement(q)).toBe("set");
+    for (const q of ["SELECT set_config('x', $1, true)", "SELECT set_config('x', '1', TRUE)", "SELECT set_config('x', $1, 'on')", "SELECT set_config('x', $1, 't')"]) expect(classifyStatement(q)).toBe("other");
+  });
+
+  test("a table that is called temp is not a temp table, a real SELECT INTO TEMP still is", () => {
+    for (const q of ["INSERT INTO temp (a) VALUES ($1)", "INSERT INTO temp AS t (a) VALUES ($1)", "INSERT INTO temp SELECT 1", "INSERT INTO temporary DEFAULT VALUES", "WITH x AS (SELECT 1) INSERT INTO temp SELECT * FROM x", "SELECT 1 INTO temp FROM t", "SELECT * INTO temp", "MERGE INTO temp USING s ON true WHEN MATCHED THEN DO NOTHING"]) expect(classifyStatement(q)).toBe("other");
+    for (const q of ["SELECT 1 INTO TEMP t", "SELECT 1 INTO TEMPORARY t FROM x", "SELECT a INTO TEMP TABLE t FROM x", "select a into temporary table t from x"]) expect(classifyStatement(q)).toBe("temp_table");
+  });
+
+  test("a comment marker inside a string does not hide the next statement, and a verb inside a string does not match", () => {
+    expect(classifyStatement("SELECT '--'; SET x = 1")).toBe("set");
+    expect(classifyStatement("SELECT 'a--b' AS v; LISTEN chan")).toBe("listen");
+    expect(classifyStatement('SELECT "a--b" FROM t; SELECT pg_advisory_lock(1)')).toBe("advisory_lock");
+    expect(classifyStatement("SELECT $$--$$; SET x = 1")).toBe("set");
+    expect(classifyStatement("SELECT 'x; set y = 1' AS v")).toBe("other");
+    expect(classifyStatement("SELECT 'it''s; listen z'")).toBe("other");
+    expect(classifyStatement("SELECT $tag$ ; set a = 1 $tag$")).toBe("other");
+    // Real comments are still removed.
+    expect(classifyStatement("-- LISTEN x\nSELECT 1")).toBe("other");
+    expect(classifyStatement("/* a /* nested */ b */ SET x = 1")).toBe("set");
+  });
 });

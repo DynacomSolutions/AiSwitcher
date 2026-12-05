@@ -18,6 +18,8 @@ export interface PgPoolOptions {
  */
 export const DEFAULT_PG_POOL_MAX = 6;
 export const DEFAULT_PG_IDLE_TIMEOUT_S = 30;
+/** Size of the session pool when the routes are split. It holds only the refresh lock connections (see `PgRefreshBackend`). */
+export const DEFAULT_SESSION_PG_POOL_MAX = 2;
 
 function positiveInt(raw: string | undefined, fallback: number): number {
   if (raw === undefined || !/^\s*\d+\s*$/.test(raw)) return fallback;
@@ -35,6 +37,11 @@ export function pgPoolOptions(opts: { maxCap?: number; idle?: boolean } = {}, en
   if (opts.maxCap !== undefined) max = Math.min(max, opts.maxCap);
   if (opts.idle === false) return { max };
   return { max, idleTimeout: positiveInt(env.AIS_GATEWAY_PG_IDLE_TIMEOUT_S, DEFAULT_PG_IDLE_TIMEOUT_S) };
+}
+
+/** Size of the session pool: AIS_GATEWAY_SESSION_PG_POOL_MAX, else 2. Used only when a session URL is set. */
+export function sessionPgPoolMax(env: Record<string, string | undefined> = process.env): number {
+  return positiveInt(env.AIS_GATEWAY_SESSION_PG_POOL_MAX, DEFAULT_SESSION_PG_POOL_MAX);
 }
 
 const shared = new Map<string, { sql: SQL; users: number }>();

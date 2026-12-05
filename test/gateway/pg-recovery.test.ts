@@ -262,16 +262,16 @@ if (!url && process.env.CI && !optOut) {
 
   describe("recovery on a real database", () => {
     test("two leaders on one database: one at a time, and the other takes over after the leader's backend is terminated", async () => {
-      const a = new PgLeader(url, 60_000, 2_000, { workload: "rehearsal-a", metrics: new DatabaseMetrics() });
-      const b = new PgLeader(url, 60_000, 2_000, { workload: "rehearsal-b", metrics: new DatabaseMetrics() });
+      const a = new PgLeader(url, 60_000, 2_000, { workload: "rehearsal-a", metrics: new DatabaseMetrics(), named: true, instrumented: true });
+      const b = new PgLeader(url, 60_000, 2_000, { workload: "rehearsal-b", metrics: new DatabaseMetrics(), named: true, instrumented: true });
       cleanups.push(() => a.stop(), () => b.stop());
       const sql = admin();
       await a.tick();
       await b.tick();
       expect([a.isLeader(), b.isLeader()]).toEqual([true, false]);
       expect(await terminate(sql, "rehearsal-a-session")).toBeGreaterThan(0);
-      await sleep(100);
-      await a.tick();
+      // The old leader is NOT ticked: its close hook steps it down at once, before the next try.
+      for (let i = 0; i < 40 && a.isLeader(); i += 1) await sleep(25);
       expect(a.isLeader()).toBe(false);
       await b.tick();
       expect([a.isLeader(), b.isLeader()]).toEqual([false, true]);
@@ -283,7 +283,7 @@ if (!url && process.env.CI && !optOut) {
       const sql = admin();
       await sql.unsafe("CREATE TABLE IF NOT EXISTS pgr_rehearsal (seq bigserial PRIMARY KEY, v text NOT NULL)");
       await sql.unsafe("TRUNCATE pgr_rehearsal");
-      const listener = new SharedListener(bunListenConn(url, { workload: "rehearsal-l", metrics: new DatabaseMetrics() }), quiet, 100);
+      const listener = new SharedListener(bunListenConn(url, { workload: "rehearsal-l", metrics: new DatabaseMetrics(), named: true, instrumented: true }), quiet, 100);
       cleanups.push(() => listener.close(), () => sql.unsafe("DROP TABLE IF EXISTS pgr_rehearsal"));
       const applied: string[] = [];
       let lastSeq = 0;
@@ -326,7 +326,7 @@ if (!url && process.env.CI && !optOut) {
     test("the heartbeat reaches the listener through the database, and the age stays under one interval", async () => {
       const metrics = new DatabaseMetrics();
       const routes = openDbRoutes({ txUrl: url, sessionUrl: url, workload: "rehearsal-h", metrics });
-      const listener = new SharedListener(bunListenConn(routes.sessionUrl, { workload: "rehearsal-h", metrics }), quiet, 100);
+      const listener = new SharedListener(bunListenConn(routes.sessionUrl, { workload: "rehearsal-h", metrics, named: true, instrumented: true }), quiet, 100);
       const hb = new NotifyHeartbeat({ listener, notify: (channel, payload) => routes.tx`SELECT pg_notify(${channel}, ${payload})`, workload: "rehearsal-h", sender: "t", metrics, intervalMs: 100 });
       cleanups.push(() => closeDbRoutes(routes), () => listener.close(), () => hb.stop());
       await hb.start();

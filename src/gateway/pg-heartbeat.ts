@@ -1,4 +1,5 @@
 import { type DatabaseMetrics, databaseMetrics, NOTIFY_HEARTBEAT_MS } from "./pg-db-metrics.ts";
+import type { DbFeatures } from "./pg-routes.ts";
 import type { PgListener } from "./pg-listen.ts";
 
 /** NOTIFY channel of the synthetic heartbeat. The payload is the sender, for a human reading a trace. */
@@ -89,4 +90,9 @@ export class NotifyHeartbeat {
     this.off = undefined;
     await off?.().catch(() => undefined);
   }
+}
+
+/** The heartbeat, or undefined when the features say it is off (the default, unsplit setup). Nothing is created then: no timer, no statement. */
+export function createNotifyHeartbeat(features: Pick<DbFeatures, "heartbeat">, options: NotifyHeartbeatOptions): NotifyHeartbeat | undefined {
+  return features.heartbeat ? new NotifyHeartbeat(options) : undefined;
 }

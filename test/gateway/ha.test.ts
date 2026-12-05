@@ -232,7 +232,8 @@ if (!url && process.env.CI && !optOut) {
       const names = new SQL(url);
       const apps = (await names`SELECT DISTINCT application_name AS n FROM pg_stat_activity WHERE application_name LIKE 'ha-%'`).map((r: { n: string }) => r.n);
       await names.close();
-      expect(apps).toContain("ha-plain");
+      // The unsplit replica sends no application_name at all (the default setup is unchanged).
+      expect(apps.filter((n: string) => n.startsWith("ha-plain"))).toEqual([]);
       expect(apps).toContain("ha-split-tx");
       expect(apps).toContain("ha-split-session");
       const metricsText = await (await fetch(`http://127.0.0.1:${b.port}/metrics`)).text();

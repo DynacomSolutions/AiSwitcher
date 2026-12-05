@@ -42,6 +42,11 @@ export interface PgRefreshBackendOptions {
    * connection for its whole life, so `sql` must be the SESSION route.
    */
   txSql?: SQL;
+  /**
+   * Lock holders allowed at once. Set when the routes are split: the session pool then serves ONLY lock holders, so every
+   * connection can be one (no free connections are kept back). Without it: pool size minus two, as before the split.
+   */
+  holders?: number;
   /** Workload label of the busy counter. */
   workload?: string;
   metrics?: DatabaseMetrics;
@@ -76,7 +81,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     this.txSql = opts.txSql ?? this.sql;
     this.workload = opts.workload ?? "gateway";
     this.metrics = opts.metrics ?? databaseMetrics;
-    this.maxHolders = maxHoldersFor(sql ? poolMax : OWN_POOL_MAX);
+    this.maxHolders = opts.holders !== undefined ? Math.max(1, opts.holders) : maxHoldersFor(sql ? poolMax : OWN_POOL_MAX);
   }
 
   /** Closes the backend's own pool. A shared pool stays open. */

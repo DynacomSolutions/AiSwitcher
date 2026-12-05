@@ -18,8 +18,9 @@ import { TOOLS_ROLLUP_WIDE_TRAIL_DAYS } from "./tools-rollup-pg.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
 import { geminiUserAgent, warnGeminiUserAgentOverride } from "./gemini-ua.ts";
 import { databaseMetrics } from "./pg-db-metrics.ts";
-import { NotifyHeartbeat } from "./pg-heartbeat.ts";
+import { createNotifyHeartbeat } from "./pg-heartbeat.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
+import { sessionPgPoolMax } from "./pg-pool.ts";
 import { getGatewayDbRoutes, releaseGatewayDbRoutes, workloadFromEnv } from "./pg-routes.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { PgRefreshBackend } from "./pg-refresh-backend.ts";
@@ -759,7 +760,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const dbWorkload = workloadFromEnv(process.env, "gateway-node");
   const dbRoutes = getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload });
   const sharedSql = dbRoutes.tx;
-  const sharedListener = getGatewayListener(dbRoutes.sessionUrl, { workload: dbWorkload });
+  const sharedListener = getGatewayListener(dbRoutes.sessionUrl, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named });
   const inner = (hooks.openStore ?? ((url: string) => new PgGatewayStore(url, { sql: sharedSql, listener: sharedListener })))(opts.databaseUrl);
   const store = new CachedGatewayStore(inner);
   const publicHosts = hooks.publicHosts ?? publicHostsFromEnv();
@@ -778,14 +779,15 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   if (publicHosts.length === 0) console.warn("gateway: AIS_GATEWAY_PUBLIC_HOSTS is empty, so /metrics, /healthz, /readyz and /browser/pair answer on every host, including a public tunnel; set it to the public host names");
   const alerter = createAlerter(hooks.notify ?? stderrNotifier);
   const failedTokens = new Map<string, string>();
-  const refreshBackend = hooks.refreshBackend ?? new PgRefreshBackend(dbRoutes.sessionUrl, undefined, dbRoutes.session, undefined, { txSql: dbRoutes.tx, workload: dbWorkload });
+  const refreshBackend = hooks.refreshBackend ?? new PgRefreshBackend(dbRoutes.sessionUrl, undefined, dbRoutes.session, undefined, { txSql: dbRoutes.tx, workload: dbWorkload, ...(dbRoutes.split ? { holders: sessionPgPoolMax(process.env) } : {}) });
   // PostgreSQL credential store: this replica's HOME follows the store; refreshes pull and push under the account lock.
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), fileStore: pgCreds?.fileStore === true }) : undefined;
-  const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload }) : undefined;
-  // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It starts with the leader loop and only against a real store.
-  const heartbeat = hooks.openStore ? undefined : new NotifyHeartbeat({ listener: sharedListener, notify: (channel, payload) => sharedSql`SELECT pg_notify(${channel}, ${payload})`, workload: dbWorkload, sender: process.env.HOSTNAME ?? "gateway" });
+  const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named }) : undefined;
+  // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It runs only against a real store, and only when the
+  // routes are split (or AIS_DATABASE_HEARTBEAT=1). With the session URL unset no timer and no extra statement exists.
+  const heartbeat = hooks.openStore ? undefined : createNotifyHeartbeat(dbRoutes.features, { listener: sharedListener, notify: (channel, payload) => sharedSql`SELECT pg_notify(${channel}, ${payload})`, workload: dbWorkload, sender: process.env.HOSTNAME ?? "gateway" });
   // Session enrichment (off unless AIS_SESSIONS_ENRICH is set): runs on the leader only; without a leader election it runs here alone.
   // The modules load only when the flag is on: every `ais` process reads its imports at start.
   const sessionsEnrich = hooks.openStore || !sessionsEnrichEnabled(process.env) ? undefined : (await import("./sessions/enrich-setup.ts")).createSessionsEnrichment({ env: process.env, sql: sharedSql, isLeader: () => !leader || leader.isLeader() });

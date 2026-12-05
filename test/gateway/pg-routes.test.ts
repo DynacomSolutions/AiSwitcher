@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
 import { DatabaseMetrics } from "../../src/gateway/pg-db-metrics.ts";
-import { pgPoolOptions } from "../../src/gateway/pg-pool.ts";
-import { applicationName, closeDbRoutes, getGatewayDbRoutes, openDbRoutes, preparedStatementsFromEnv, releaseGatewayDbRoutes, routePoolOptions, sessionUrlFromEnv, workloadFromEnv, type PgOptions } from "../../src/gateway/pg-routes.ts";
+import { pgPoolOptions, sessionPgPoolMax } from "../../src/gateway/pg-pool.ts";
+import { createNotifyHeartbeat } from "../../src/gateway/pg-heartbeat.ts";
+import { applicationName, closeDbRoutes, dbFeaturesFromEnv, getGatewayDbRoutes, openDbRoutes, preparedStatementsFromEnv, releaseGatewayDbRoutes, routePoolOptions, sessionUrlFromEnv, workloadFromEnv, type PgOptions } from "../../src/gateway/pg-routes.ts";
 
 /** A fake `new SQL`: it records the URL and options, and counts closes. */
 function opener() {
-  const made: Array<{ url: string; options: PgOptions; closed: number }> = [];
+  const made: Array<{ url: string; options: PgOptions; closed: number; sql: SQL }> = [];
   const open = (url: string, options: PgOptions): SQL => {
-    const rec = { url, options, closed: 0 };
-    made.push(rec);
     const sql = (() => undefined) as unknown as Record<string, unknown>;
+    const rec = { url, options, closed: 0, sql: sql as never as SQL };
+    made.push(rec);
     sql.close = async () => void (rec.closed += 1);
     return sql as never;
   };
@@ -43,15 +44,39 @@ describe("route settings from the environment", () => {
     expect(applicationName("gateway-node", "single")).toBe("gateway-node");
   });
 
-  test("pool sizes are the existing ones on every route, and the default adds no prepare key", () => {
-    for (const route of ["tx", "session", "single"] as const) {
+  test("the unsplit and transaction pools keep the existing size; the session pool has its own size (default 2)", () => {
+    for (const route of ["tx", "single"] as const) {
       const o = routePoolOptions("w", route, {}) as Record<string, unknown>;
       expect(o.max).toBe(pgPoolOptions({}, {}).max);
       expect(o.idleTimeout).toBe(pgPoolOptions({}, {}).idleTimeout);
       expect("prepare" in o).toBe(false);
-      expect(o.connection).toEqual({ application_name: applicationName("w", route) });
     }
-    expect(routePoolOptions("w", "tx", { AIS_GATEWAY_PG_POOL_MAX: "9" })).toMatchObject({ max: 9 });
+    expect(routePoolOptions("w", "session", {})).toMatchObject({ max: 2, idleTimeout: pgPoolOptions({}, {}).idleTimeout });
+    expect(sessionPgPoolMax({})).toBe(2);
+    expect(sessionPgPoolMax({ AIS_GATEWAY_SESSION_PG_POOL_MAX: "5" })).toBe(5);
+    expect(sessionPgPoolMax({ AIS_GATEWAY_SESSION_PG_POOL_MAX: "0" })).toBe(2);
+    expect(routePoolOptions("w", "session", { AIS_GATEWAY_SESSION_PG_POOL_MAX: "4", AIS_GATEWAY_PG_POOL_MAX: "9" })).toMatchObject({ max: 4 });
+    expect(routePoolOptions("w", "tx", { AIS_GATEWAY_SESSION_PG_POOL_MAX: "4", AIS_GATEWAY_PG_POOL_MAX: "9" })).toMatchObject({ max: 9 });
+  });
+
+  test("application_name is sent only when split, or when its variable asks for it", () => {
+    expect(dbFeaturesFromEnv({}, false).named).toBe(false);
+    expect(dbFeaturesFromEnv({}, true).named).toBe(true);
+    expect(dbFeaturesFromEnv({ AIS_GATEWAY_PG_APPLICATION_NAME: "1" }, false).named).toBe(true);
+    expect(dbFeaturesFromEnv({ AIS_GATEWAY_PG_APPLICATION_NAME: "off" }, true).named).toBe(false);
+    expect(dbFeaturesFromEnv({ AIS_GATEWAY_PG_APPLICATION_NAME: "" }, false).named).toBe(false);
+    expect("connection" in (routePoolOptions("w", "single", {}) as object)).toBe(false);
+    expect(routePoolOptions("w", "tx", {})).toMatchObject({ connection: { application_name: "w-tx" } });
+    expect(routePoolOptions("w", "session", {})).toMatchObject({ connection: { application_name: "w-session" } });
+    expect(routePoolOptions("w", "single", { AIS_GATEWAY_PG_APPLICATION_NAME: "yes" })).toMatchObject({ connection: { application_name: "w" } });
+  });
+
+  test("the wrapper and the heartbeat follow the split, or their own variables", () => {
+    expect(dbFeaturesFromEnv({}, false)).toEqual({ split: false, named: false, instrument: false, heartbeat: false });
+    expect(dbFeaturesFromEnv({}, true)).toEqual({ split: true, named: true, instrument: true, heartbeat: true });
+    expect(dbFeaturesFromEnv({ AIS_DATABASE_METRICS: "1" }, false)).toMatchObject({ instrument: true, heartbeat: false });
+    expect(dbFeaturesFromEnv({ AIS_DATABASE_HEARTBEAT: "1" }, false)).toMatchObject({ instrument: false, heartbeat: true });
+    expect(dbFeaturesFromEnv({ AIS_DATABASE_METRICS: "0", AIS_DATABASE_HEARTBEAT: "no" }, false)).toMatchObject({ instrument: false, heartbeat: false });
   });
 
   test("prepare off reaches the transaction route and the unsplit pool, never the session route; application_name can be turned off", () => {
@@ -64,18 +89,43 @@ describe("route settings from the environment", () => {
 });
 
 describe("openDbRoutes", () => {
-  test("with no session URL one pool serves both routes, on the existing URL", async () => {
+  test("with the env unset: one pool, the plain options, no application_name, no proxy, no heartbeat", async () => {
     const { open, made } = opener();
-    const routes = openDbRoutes({ txUrl: "postgres://pooler/db", workload: "gateway-node", env: {}, open, metrics: new DatabaseMetrics() });
+    const metrics = new DatabaseMetrics();
+    const routes = openDbRoutes({ txUrl: "postgres://pooler/db", workload: "gateway-node", env: {}, open, metrics });
     expect(routes.split).toBe(false);
     expect(routes.session).toBe(routes.tx);
     expect(routes.sessionUrl).toBe("postgres://pooler/db");
     expect(made).toHaveLength(1);
     expect(made[0]!.url).toBe("postgres://pooler/db");
-    // Same options as before the split, plus the connection name only.
-    expect(made[0]!.options).toEqual({ ...pgPoolOptions({}, {}), connection: { application_name: "gateway-node" } });
+    // Exactly the options of before the split: the pool size and the idle timeout, and nothing else.
+    expect(made[0]!.options).toEqual(pgPoolOptions({}, {}));
+    expect("connection" in made[0]!.options).toBe(false);
+    // No proxy: the caller gets the object the driver made, so no statement is wrapped, counted or timed.
+    expect(routes.tx).toBe(made[0]!.sql);
+    expect(routes.features).toEqual({ split: false, named: false, instrument: false, heartbeat: false });
+    // No heartbeat: nothing is created, so no timer exists.
+    const beat = createNotifyHeartbeat(routes.features, { listener: { listen: async () => async () => undefined }, notify: async () => undefined, workload: "w", sender: "s", metrics });
+    expect(beat).toBeUndefined();
     await closeDbRoutes(routes);
     expect(made[0]!.closed).toBe(1);
+  });
+
+  test("the env unset: nothing is counted when the pool runs a statement", async () => {
+    const metrics = new DatabaseMetrics();
+    const seen: string[] = [];
+    const open = (): SQL => ((strings: TemplateStringsArray) => (seen.push(strings.join("?")), Promise.resolve([]))) as never;
+    const routes = openDbRoutes({ txUrl: "postgres://pooler/db", workload: "w", env: {}, open, metrics });
+    await (routes.tx as unknown as (s: TemplateStringsArray) => Promise<unknown>)`LISTEN x`;
+    expect(seen).toEqual(["LISTEN x"]);
+    expect(metrics.render().join("\n")).not.toContain("ais_database_statements_total{");
+  });
+
+  test("the unsplit pool is wrapped, and named, only when its own variables ask for it", () => {
+    const { open, made } = opener();
+    const routes = openDbRoutes({ txUrl: "postgres://pooler/db", workload: "w", env: { AIS_DATABASE_METRICS: "1", AIS_GATEWAY_PG_APPLICATION_NAME: "1" }, open, metrics: new DatabaseMetrics() });
+    expect(routes.tx).not.toBe(made[0]!.sql);
+    expect(made[0]!.options).toMatchObject({ connection: { application_name: "w" } });
   });
 
   test("with a session URL two pools open, each with its own name; both may use the same URL", async () => {
@@ -83,6 +133,8 @@ describe("openDbRoutes", () => {
     const routes = openDbRoutes({ txUrl: "postgres://pooler/db", sessionUrl: "postgres://pooler/db", workload: "gateway-node", env: {}, open, metrics: new DatabaseMetrics() });
     expect(routes.split).toBe(true);
     expect(routes.session).not.toBe(routes.tx);
+    expect(routes.features).toEqual({ split: true, named: true, instrument: true, heartbeat: true });
+    expect(made.map((m) => (m.options as { max: number }).max)).toEqual([pgPoolOptions({}, {}).max, 2]);
     expect(made.map((m) => [m.url, (m.options as { connection: { application_name: string } }).connection.application_name])).toEqual([
       ["postgres://pooler/db", "gateway-node-tx"],
       ["postgres://pooler/db", "gateway-node-session"],

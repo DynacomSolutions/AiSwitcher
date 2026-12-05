@@ -1,7 +1,7 @@
 import { SQL } from "bun";
 import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
 import { instrumentSql } from "./pg-instrument.ts";
-import { applicationName } from "./pg-routes.ts";
+import { applicationName, type PgOptions } from "./pg-routes.ts";
 import { bounded } from "./refresh-guard.ts";
 
 const LEADER_LOCK = "ais-gateway-leader";
@@ -16,6 +16,17 @@ export interface PgLeaderOptions {
   metrics?: DatabaseMetrics;
   /** A ready SQL object (a test fake). The leader then never closes it. Without it the leader opens its own one-connection pool on `url`. */
   sql?: SQL;
+  /** Count statements (the session route counters). Default false: the plain one-connection pool of before the split. */
+  instrumented?: boolean;
+  /** Send `application_name` (`<workload>-session`). Default false. */
+  named?: boolean;
+  /** Test seam: replaces `new SQL`. Receives the options, including the `onclose` hook. */
+  open?: (url: string, options: PgOptions) => SQL;
+}
+
+/** Options of the leader's own pool: one connection, a close hook, and (only when asked) `application_name`. */
+export function leaderSqlOptions(workload: string, named: boolean, onclose: () => void): PgOptions {
+  return { max: 1, ...(named ? { connection: { application_name: applicationName(workload, "session") } } : {}), onclose };
 }
 
 /**
@@ -34,6 +45,7 @@ export class PgLeader {
   private leader = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private busy = false;
+  private stopping = false;
   private readonly workload: string;
   private readonly role: string;
   private readonly metrics: DatabaseMetrics;
@@ -43,13 +55,29 @@ export class PgLeader {
     this.role = opts.role ?? GATEWAY_LEADER_ROLE;
     this.metrics = opts.metrics ?? databaseMetrics;
     this.ownsSql = !opts.sql;
-    // A dedicated session connection: counted on the session route, so the dashboard shows it next to the lock holders.
-    this.sql = opts.sql ?? instrumentSql(new SQL(url, { max: 1, connection: { application_name: applicationName(this.workload, "session") } }), { workload: this.workload, route: "session", metrics: this.metrics });
+    if (opts.sql) this.sql = opts.sql;
+    else {
+      // The close hook drops leadership at once when the session is lost, instead of at the next tick (up to `tryMs` later).
+      const open = opts.open ?? ((u: string, o: PgOptions) => new SQL(u, o));
+      const raw = open(url, leaderSqlOptions(this.workload, opts.named === true, () => this.connectionLost()));
+      // Counted on the session route (only when instrumented), so the dashboard shows it next to the lock holders.
+      this.sql = opts.instrumented ? instrumentSql(raw, { workload: this.workload, route: "session", metrics: this.metrics }) : raw;
+    }
     this.metrics.setLeader(this.workload, this.role, false);
   }
 
   isLeader(): boolean {
     return this.leader;
+  }
+
+  /** The server closed the leader's session: the advisory lock is gone, so this replica is no longer the leader. */
+  private connectionLost(): void {
+    if (this.stopping) return;
+    const c = this.conn;
+    this.conn = undefined;
+    this.setLeader(false);
+    // Best effort: free the dead handle. The next tick reserves a new connection.
+    if (c) void Promise.resolve(c.close()).catch(() => undefined);
   }
 
   private setLeader(value: boolean): void {
@@ -88,6 +116,7 @@ export class PgLeader {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     const held = this.leader;
     this.setLeader(false);
