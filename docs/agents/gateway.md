@@ -3036,6 +3036,7 @@ The session store uses `ais_session_*` tables. Both stores use age encryption fo
 ### Interim: identities root outside the shared tree (plan M)
 
 The cluster moves the node identities root outside the repositories tree. Each agent pod mounts only the subpaths for its own identity.
+Transcripts and hooks must also stay out of the shared `.data/_host/identities` tree.
 The node paths hold the interim copies. The target stores are the gateway database for gateway app tokens and Cloudwarden for `mcpOAuth`.
 
 Run `ais gateway identity-tree-check --root <path>` as root on the Linux node. The check is read-only and defaults to `AIS_TRANSCRIPT_ROOT` when `--root` is absent.
@@ -3043,9 +3044,11 @@ Add `--json` for a JSON array with the same fields as the text output.
 
 - Claude `.credentials.json` classes are `gateway-entry`, `vendor-refresh`, `no-oauth` and `unknown-oauth` for other OAuth objects.
 - Codex `auth.json` classes are `placeholder` for the text `none` in `tokens.refresh_token`, `vendor-refresh` and `empty`.
-- `mcp-oauth-present` reports a top-level `mcpOAuth` key. The check also reports backup and temporary file names without opening them.
+- `mcp-oauth-present` reports a top-level `mcpOAuth` key. `credential-variant` reports a backup or temporary file by name.
 - `unreadable` covers a login the check cannot classify. The check reads at most 1 MiB per file and skips symlink targets.
-- Exit `1` reports a vendor refresh token, an `mcpOAuth` key or a credential-file symlink. Other completed scans exit `0`.
+- Symlinks have three classes: `tool-dir-symlink`, `identity-dir-symlink` and `credential-file-symlink`.
+- Exit `1` applies to all three symlink classes, `vendor-refresh`, `mcp-oauth-present`, `credential-variant`, `unreadable` and `unknown-oauth`.
+- The scan also fails if it cannot inspect the root or finds no real `claude` or `codex` directory. A clean scan exits `0`.
 
 ### The shipper (`ais gateway transcript-ship`)
 

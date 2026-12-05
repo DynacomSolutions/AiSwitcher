@@ -13,12 +13,14 @@ export async function runIdentityTreeCheckCommand(
   const root = stringFlag(flags, "root") ?? process.env.AIS_TRANSCRIPT_ROOT?.trim();
   if (!root) throw new CliUsageError("Set AIS_TRANSCRIPT_ROOT or pass --root <path>");
   if (process.platform !== "linux") throw new CliUsageError("The identity tree check requires Linux");
-  const findings = await checkIdentityTree(root).catch(() => {
-    throw new CliUsageError("Cannot scan the identity root");
+  const findings = await checkIdentityTree(root).catch((error: unknown) => {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    const suffix = typeof code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(code) ? ` (${code})` : "";
+    throw new CliUsageError(`Cannot scan the identity root${suffix}`);
   });
   if (boolFlag(flags, "json")) out(JSON.stringify(findings));
   else for (const { tool, identity, class: classification, file } of findings) {
-    out(`${tool} ${JSON.stringify(identity)} ${classification}${file === undefined ? "" : ` ${JSON.stringify(file)}`}`);
+    out(`${tool}${identity === undefined ? "" : ` ${JSON.stringify(identity)}`} ${classification}${file === undefined ? "" : ` ${JSON.stringify(file)}`}`);
   }
   return identityTreeCheckExitCode(findings);
 }

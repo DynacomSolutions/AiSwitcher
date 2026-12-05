@@ -32,7 +32,8 @@ describe.skipIf(process.platform !== "linux")("identity tree check", () => {
       "claude/absent gateway-entry", "claude/no-oauth no-oauth", "claude/null gateway-entry", "claude/unknown unknown-oauth",
       "claude/vendor vendor-refresh", "codex/empty empty", "codex/missing empty", "codex/placeholder placeholder", "codex/vendor vendor-refresh",
     ]);
-    expect(identityTreeCheckExitCode(findings)).toBe(1);
+    expect(identityTreeCheckExitCode(findings.filter((row) => row.class === "unknown-oauth"))).toBe(1);
+    expect(identityTreeCheckExitCode(findings.filter((row) => row.class === "vendor-refresh"))).toBe(1);
   });
 
   test("reports a top-level MCP key and inspects only the names of variants", async () => {
@@ -45,11 +46,11 @@ describe.skipIf(process.platform !== "linux")("identity tree check", () => {
     expect(findings.filter((row) => row.class === "credential-variant").map((row) => row.file).sort()).toEqual(variants.sort());
     expect(findings.find((row) => row.class === "vendor-refresh")).toBeUndefined();
     expect(findings.find((row) => row.class === "mcp-oauth-present")).toEqual({ tool: "claude", identity: "base", class: "mcp-oauth-present" });
-    expect(identityTreeCheckExitCode(findings)).toBe(1);
-    expect(identityTreeCheckExitCode(findings.filter((row) => row.class !== "mcp-oauth-present"))).toBe(0);
+    expect(identityTreeCheckExitCode(findings.filter((row) => row.class === "mcp-oauth-present"))).toBe(1);
+    expect(identityTreeCheckExitCode(findings.filter((row) => row.class === "credential-variant"))).toBe(1);
   });
 
-  test("skips linked directories and flags login and variant symlinks", async () => {
+  test("reports symlinks to tool directories, identity directories and credential files", async () => {
     await write("foreign/auth.json", { tokens: { refresh_token: refresh } });
     await mkdir(join(root, "codex", "base"), { recursive: true });
     await symlink(join(root, "foreign"), join(root, "codex", "linked"));
@@ -60,12 +61,24 @@ describe.skipIf(process.platform !== "linux")("identity tree check", () => {
 
     const findings = await checkIdentityTree(root);
     expect(findings).toEqual([
+      { tool: "claude", class: "tool-dir-symlink" },
       { tool: "codex", identity: "base", class: "credential-file-symlink" },
       { tool: "codex", identity: "base", class: "credential-file-symlink", file: "auth.json.bak" },
+      { tool: "codex", identity: "linked", class: "identity-dir-symlink" },
     ]);
-    expect(identityTreeCheckExitCode(findings)).toBe(1);
+    for (const finding of findings) expect(identityTreeCheckExitCode([finding])).toBe(1);
     await expect(checkIdentityTree(join(root, "linked-root"))).rejects.toThrow();
     await expect(checkIdentityTree(join(root, "linked-root", "base"))).rejects.toThrow();
+  });
+
+  test("rejects a root without a real tool directory", async () => {
+    await expect(checkIdentityTree(root)).rejects.toThrow("The identity root has no Claude or Codex directory");
+    await write("claude", {});
+    await expect(checkIdentityTree(root)).rejects.toThrow("The identity root has no Claude or Codex directory");
+    await symlink(join(root, "missing"), join(root, "codex"));
+    const findings = await checkIdentityTree(root);
+    expect(findings).toEqual([{ tool: "codex", class: "tool-dir-symlink" }]);
+    expect(identityTreeCheckExitCode(findings)).toBe(1);
   });
 
   test("reads at most 1 MiB and does not expose invalid JSON", async () => {
@@ -78,6 +91,7 @@ describe.skipIf(process.platform !== "linux")("identity tree check", () => {
     expect(findings.map((row) => `${row.identity} ${row.class}`).sort()).toEqual([
       "corrupt unreadable", "exact gateway-entry", "over unreadable",
     ]);
+    expect(identityTreeCheckExitCode(findings)).toBe(1);
   });
 
   test("CLI supports both root sources and prints only findings", async () => {
@@ -97,5 +111,17 @@ describe.skipIf(process.platform !== "linux")("identity tree check", () => {
     expect(text.stdout.toString()).toBe('codex "base" placeholder\n');
     expect(text.stderr.toString()).toBe("");
     expect(await readdir(home)).not.toContain(".ais");
+  });
+
+  test("CLI scan errors include only a code and no path", async () => {
+    const argv = [process.execPath, join(import.meta.dir, "../../src/ais.ts"), "gateway", "identity-tree-check", "--root"];
+    const env = { ...process.env, HOME: root, NO_COLOR: "1" };
+    const cases = [[root, "NO_TOOL_DIRECTORIES"], [join(root, "missing"), "ENOENT"]] as const;
+    for (const [path, code] of cases) {
+      const result = Bun.spawnSync([...argv, path], { env });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toBe("");
+      expect(result.stderr.toString()).toBe(`Error: Cannot scan the identity root (${code})\n`);
+    }
   });
 });

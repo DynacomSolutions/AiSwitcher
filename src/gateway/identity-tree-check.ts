@@ -8,17 +8,22 @@ const LOGIN_FILES = { claude: ".credentials.json", codex: "auth.json" } as const
 type Tool = keyof typeof LOGIN_FILES;
 
 type LoginClass = "gateway-entry" | "vendor-refresh" | "no-oauth" | "unknown-oauth" | "placeholder" | "empty";
-type FileClass = LoginClass | "mcp-oauth-present" | "credential-variant" | "credential-file-symlink" | "unreadable";
+type FindingClass = LoginClass | "mcp-oauth-present" | "credential-variant" | "credential-file-symlink" |
+  "tool-dir-symlink" | "identity-dir-symlink" | "unreadable";
 
 export interface IdentityTreeFinding {
   tool: Tool;
-  identity: string;
-  class: FileClass;
+  identity?: string;
+  class: FindingClass;
   file?: string;
 }
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const FAILING_CLASSES = new Set<FindingClass>([
+  "vendor-refresh", "mcp-oauth-present", "credential-variant", "credential-file-symlink",
+  "tool-dir-symlink", "identity-dir-symlink", "unreadable", "unknown-oauth",
+]);
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -48,7 +53,7 @@ function isVariant(file: string, login: string): boolean {
     (name.endsWith(".bak") || name.endsWith(".tmp") || name.startsWith(`${login}.pre-heal.`) || name.startsWith(`${login}.tmp-`));
 }
 
-async function inspectFile(tool: Tool, path: string, variant: boolean): Promise<FileClass[]> {
+async function inspectFile(tool: Tool, path: string, variant: boolean): Promise<FindingClass[]> {
   try {
     const listed = await lstat(path, { bigint: true });
     if (listed.isSymbolicLink()) return ["credential-file-symlink"];
@@ -72,7 +77,7 @@ async function inspectFile(tool: Tool, path: string, variant: boolean): Promise<
 
       const login = asObject(JSON.parse(buffer.toString("utf8")));
       if (!login) return ["unreadable"];
-      const classes: FileClass[] = [classifyLogin(tool, login)];
+      const classes: FindingClass[] = [classifyLogin(tool, login)];
       if (Object.hasOwn(login, "mcpOAuth")) classes.push("mcp-oauth-present");
       return classes;
     } finally {
@@ -102,9 +107,15 @@ async function openRoot(root: string): Promise<FileHandle> {
 }
 
 async function* scanTool(tool: Tool, directory: FileHandle): AsyncGenerator<IdentityTreeFinding> {
-  const entries = await readdir(directoryPath(directory), { withFileTypes: true });
-  for (const identity of entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()) {
-    const handle = await openHomeDirectory(`${directoryPath(directory)}/${identity}`);
+  for (const identity of (await readdir(directoryPath(directory))).sort()) {
+    const path = `${directoryPath(directory)}/${identity}`;
+    const entry = await lstat(path);
+    if (entry.isSymbolicLink()) {
+      yield { tool, identity, class: "identity-dir-symlink" };
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
+    const handle = await openHomeDirectory(path);
     try {
       const login = LOGIN_FILES[tool];
       for (const file of (await readdir(directoryPath(handle))).sort()) {
@@ -127,14 +138,26 @@ export async function checkIdentityTree(root: string): Promise<IdentityTreeFindi
   try {
     const findings: IdentityTreeFinding[] = [];
     const entries = await readdir(directoryPath(directory), { withFileTypes: true });
+    let foundToolDirectory = false;
     for (const tool of Object.keys(LOGIN_FILES) as Tool[]) {
-      if (!entries.some((entry) => entry.name === tool && entry.isDirectory())) continue;
-      const handle = await openHomeDirectory(`${directoryPath(directory)}/${tool}`);
+      if (!entries.some((entry) => entry.name === tool)) continue;
+      const path = `${directoryPath(directory)}/${tool}`;
+      const entry = await lstat(path);
+      if (entry.isSymbolicLink()) {
+        findings.push({ tool, class: "tool-dir-symlink" });
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      const handle = await openHomeDirectory(path);
       try {
+        foundToolDirectory = true;
         for await (const finding of scanTool(tool, handle)) findings.push(finding);
       } finally {
         await handle.close();
       }
+    }
+    if (!foundToolDirectory && !findings.length) {
+      throw Object.assign(new Error("The identity root has no Claude or Codex directory"), { code: "NO_TOOL_DIRECTORIES" });
     }
     return findings;
   } finally {
@@ -143,7 +166,5 @@ export async function checkIdentityTree(root: string): Promise<IdentityTreeFindi
 }
 
 export function identityTreeCheckExitCode(findings: readonly IdentityTreeFinding[]): number {
-  return findings.some(({ class: classification }) =>
-    classification === "vendor-refresh" || classification === "mcp-oauth-present" || classification === "credential-file-symlink",
-  ) ? 1 : 0;
+  return findings.some(({ class: classification }) => FAILING_CLASSES.has(classification)) ? 1 : 0;
 }

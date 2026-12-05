@@ -143,7 +143,7 @@ export const HELP: Record<string, HelpNode> = {
       ),
       "identity-tree-check": sub(
         "ais gateway identity-tree-check [--root <path>] [--json]",
-        "Scan the identity root on a Linux node as root. The read-only check reports login classes and backup or temporary file names. If --root is absent, use AIS_TRANSCRIPT_ROOT.",
+        "Scan the identity root on a Linux node as root. If --root is absent, use AIS_TRANSCRIPT_ROOT. The check fails if it cannot scan the root. Failing classes are vendor-refresh, mcp-oauth-present, credential-variant, credential-file-symlink, tool-dir-symlink, identity-dir-symlink, unreadable and unknown-oauth.",
       ),
       "favourites-token": sub(
         "ais gateway favourites-token",
