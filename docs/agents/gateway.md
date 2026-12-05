@@ -2704,10 +2704,10 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   the live data; the gateway metrics `ais_sessions_unindexed_files` and `ais_sessions_enrich_lag_seconds` prove it). The rollup now also reads
   `ais_transcript_file`, which needs no enrichment (`transcript-project.ts`, one rule, in this order): (1) the header; (2) the session record;
   (3) the archive file of the same session (tool = provider, session id = `session_key`, newest generation): Claude's `project_key` is the encoded cwd,
-  decoded against the labels already reported (lossy encoding: a hyphenated repository without a known label is read as its last segment only in the
-  worktree layout and only for two-part `org-repo` in the plain layout); (4) a request with NO session id (all rows before 22 Nov): the archive files of the
+  read ONLY against labels already reported (header labels, session records, rollup rows) and only as a full-segment match: the encoding is lossy (`-` stands for `/`, `.` and `-`), so a key whose repository was never reported, a longer name that only starts like a known one, or a key that fits two known labels gets NO label, never a guess; (4) a request with NO session id (all rows before 22 Nov): the archive files of the
   same tool and account whose event window covers the same UTC hour, used only when exactly one project is left (two or more stay unattributed);
-  (5) the empty project. The rule only picks a label, so request, token and cost totals equal the ledger. Migration `0042` rewinds the state so every day is rolled up again.
+  (5) the empty project. The rule only picks a label, so request, token and cost totals equal the ledger. Migration `0042` rewinds EVERY state row (complete or not) so every day is rolled up again.
+  Rolling-deploy caveat: a gateway replica still on the old code that holds the leader lock can re-roll rewound days with the old rule and move the position forward. After every replica runs the new code, run the same `UPDATE gateway_usage_projects_state` as in `0042` once more (there is no admin route for a manual re-roll).
   Not covered: Codex (its archive `project_key` is `_`; its cwd is in the rollout's first line and reaches `ais_session_file` only through the enrichment loop,
   so `AIS_SESSIONS_ENRICH=1` and its S3 settings in `.cluster` are needed), and grok, kimi, pi, opencode, zai and agy (no archive project; only the header).
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is

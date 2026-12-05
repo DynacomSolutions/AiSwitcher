@@ -151,8 +151,23 @@ interface WindowRow { provider: string; identity: string; bucket: Date | string;
  */
 async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
   const tools = [...ARCHIVE_PROJECT_TOOLS];
-  const knownRows = (await tx`SELECT DISTINCT project FROM gateway_usage_projects_daily WHERE zone = ${zone} AND project <> ''`) as Array<{ project: string }>;
-  const known = knownRows.map((r) => r.project);
+  // Labels already reported: the rows the rollup holds (kept across a rewind), the header labels of this chunk, and the session records
+  // (project, or the cwd layouts of `projectLabelFromSession`), so the pod and the memory store agree.
+  const knownRows = (await tx`
+    SELECT project FROM gateway_usage_projects_daily WHERE zone = ${zone} AND project <> '' GROUP BY project
+    UNION
+    SELECT lower(project) FROM gateway_usage
+     WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+       AND status = 'ok' AND COALESCE(project, '') <> '' GROUP BY lower(project)
+    UNION
+    SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
+    UNION
+    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^/]+)/[^/]+/([^/]+)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/\\.worktrees/[^/]+/[^/]+/[^/]+' GROUP BY 1
+    UNION
+    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/([^/]+)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/repositories/[^./][^/]*/[^/]+' GROUP BY 1`) as Array<{ project: string }>;
+  const known = knownRows.map((r) => Object.values(r)[0] as string);
   const bySessionRows = (await tx`
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
