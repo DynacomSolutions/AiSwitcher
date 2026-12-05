@@ -3030,12 +3030,26 @@ cwd, project, model, times, message count, parent). It is off by default.
 
 ## Transcript archive (`src/gateway/transcripts/`, board row 23.451, release 2)
 
-Agent pods run on several nodes and write their transcripts under the host folder `.data/_host/identities` of their node. The
-console pod sees one node only. The transcript shipper moves every transcript to the HoardDB object store, and the console reads
-them back from there. It is a separate set of tables from the session store above (`ais_session_*`, age encrypted, shipped by
-`backup-client`): the archive tables are `ais_transcript_*` (migrations `0025_transcripts`, `0026_transcript_encryption`). Do not
-mix the two. Both encrypt parts with the same age handling (the `age-encryption` package, `src/gateway/transcripts/seal.ts` and
-`src/gateway/sessions/part-reader.ts`). Owner rule: transcripts and ledger live in HoardDB (Postgres for the index, the object store for the bytes), retention keeps all.
+Agent pods write transcripts under the identities root on their node. The transcript shipper copies each transcript to the HoardDB object store.
+The console reads the archive from the object store and the `ais_transcript_*` index tables (migrations `0025_transcripts`, `0026_transcript_encryption`).
+The session store uses `ais_session_*` tables. Both stores use age encryption for their parts. HoardDB keeps all transcript data and ledger rows.
+
+### Interim: identities root outside the shared tree (plan M)
+
+The cluster moves the node identities root outside the repositories tree. Each agent pod mounts only the subpaths for its own identity.
+Transcripts and hooks must also stay out of the shared `.data/_host/identities` tree.
+The node paths hold the interim copies. The target stores are the gateway database for gateway app tokens and Cloudwarden for `mcpOAuth`.
+
+Run `ais gateway identity-tree-check --root <path>` as root on the Linux node. The check is read-only and defaults to `AIS_TRANSCRIPT_ROOT` when `--root` is absent.
+Add `--json` for a JSON array with the same fields as the text output.
+
+- Claude `.credentials.json` classes are `gateway-entry`, `vendor-refresh`, `no-oauth` and `unknown-oauth` for other OAuth objects.
+- Codex `auth.json` classes are `placeholder` for the text `none` in `tokens.refresh_token`, `vendor-refresh` and `empty`.
+- `mcp-oauth-present` reports a top-level `mcpOAuth` key. `credential-variant` reports a backup or temporary file by name.
+- `unreadable` covers a login the check cannot classify. The check reads at most 1 MiB per file and skips symlink targets.
+- Symlinks have three classes: `tool-dir-symlink`, `identity-dir-symlink` and `credential-file-symlink`.
+- Exit `1` applies to all three symlink classes, `vendor-refresh`, `mcp-oauth-present`, `credential-variant`, `unreadable` and `unknown-oauth`.
+- The scan also fails if it cannot inspect the root or finds no real `claude` or `codex` directory. A clean scan exits `0`.
 
 ### The shipper (`ais gateway transcript-ship`)
 
@@ -3043,13 +3057,9 @@ Its own DaemonSet `ais-transcript-ship` in namespace `dev`, one pod per agent no
 Owner decision (3 Dec 2026): not a container in the gateway pod, because a second container that crashes or restarts makes the whole gateway pod
 NotReady (with or without a readiness probe) and can take a gateway out of service.
 
-**Where the shipper runs (checked 3 Dec 2026 on the live objects).** The agent pods (namespace `agents`, container `agent`) write their
-transcripts under the folder `.data/_host/identities/<tool>/<identity>` of the repositories root of THEIR node (a `hostPath` of that root,
-mounted by `subPath`, for example `claude/<identity>` and `claude/<identity>.projects/<project-key>`). The `gateway` container of the
-`ais-gateway-node` DaemonSet has an `emptyDir` and no host path, so it cannot see any transcript. So the shipper pod mounts the identities
-folder of its node read-only at `AIS_TRANSCRIPT_ROOT`. A shipper in the agent pods would not work: a pod ends with its run, and files that it
-wrote after the last pass would be lost. Without the shipper the archive stays empty (`/api/transcripts/status` shows `nodes: []`) and a
-cluster console has no sessions to show.
+The shipper DaemonSet mounts the node identities root read-only from a path outside the repositories tree. `AIS_TRANSCRIPT_ROOT` is the only setting for the mount location.
+The shipper classifies paths relative to that root, including `claude/<identity>` and sibling `claude/<identity>.projects` folders.
+Its separate pod can finish shipping transcripts after an agent pod exits.
 
 Shipper settings (set in `.cluster`, not here):
 
@@ -3120,7 +3130,7 @@ Shipper settings (set in `.cluster`, not here):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AIS_TRANSCRIPT_ROOT` | required | Read-only mount of the agent identity folders. `.cluster` mounts the host folder at `/agent-identities`. |
+| `AIS_TRANSCRIPT_ROOT` | required | Path to the read-only mount of the node identities root. |
 | `AIS_TRANSCRIPT_NODE` | required | Node name, from the downward API (`spec.nodeName`). Labels index rows and metrics. |
 | `AIS_TRANSCRIPT_STORE_URL` | required | S3 endpoint of the HoardDB object store (Bun `S3Client`, SigV4). Set by `.cluster`, never hard-coded. |
 | `AIS_TRANSCRIPT_BUCKET` | `ais-agent-transcripts` | Bucket. |

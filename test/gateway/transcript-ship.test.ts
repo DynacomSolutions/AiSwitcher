@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFile, chmod, readdir, readFile, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { classifyTranscript, keySegment, partObjectKey } from "../../src/gateway/transcripts/classify.ts";
+import { classifyTranscript, keySegment, partObjectKey, walkTranscripts, type TranscriptFile } from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
 import { TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
@@ -77,6 +77,22 @@ const plainOf = async (store: MemoryStore, keys: string[]): Promise<string> => (
 const KEY_RE = (prefix: string, start: number, end: number): RegExp => new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${start}-${end}\\.[0-9a-f]{24}\\.jsonl\\.gz\\.age$`);
 
 describe("classifyTranscript", () => {
+  test("walks a standalone identities root, including sibling Claude projects", async () => {
+    const r = await root();
+    const subagent = `claude/alpha.projects/-srv-example-repo/${UUID_A}/subagents/deep/agent-a1.jsonl`;
+    const paths = [CLAUDE_A, CLAUDE_B, CODEX_C, subagent];
+    for (const path of paths) await writeRel(r, path, "{}\n");
+
+    const found = new Map<string, TranscriptFile>();
+    for await (const file of walkTranscripts(r)) found.set(file.relPath, file);
+
+    expect([...found.keys()].sort()).toEqual(paths.sort());
+    expect(found.get(CLAUDE_A)).toMatchObject({ identity: "alpha", sessionId: UUID_A, path: join(r, CLAUDE_A) });
+    expect(found.get(CLAUDE_B)).toMatchObject({ identity: "alpha" });
+    expect(found.get(subagent)).toMatchObject({ identity: "alpha", sessionId: `${UUID_A}/a1` });
+    expect(found.get(CODEX_C)).toMatchObject({ identity: "beta" });
+  });
+
   test("maps tool folders to tool, identity, project key and session", () => {
     expect(classifyTranscript(CLAUDE_A)).toEqual({ tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A });
     expect(classifyTranscript(`claude/alpha/projects/-srv-p/${UUID_A}/subagents/deep/agent-a1.jsonl`)).toEqual({ tool: "claude", identity: "alpha", projectKey: "-srv-p", sessionId: `${UUID_A}/a1` });
@@ -132,6 +148,10 @@ describe("config", () => {
     const { AIS_TRANSCRIPT_NODE: _omit, ...rest } = env;
     expect(() => shipperConfigFromEnv(rest)).toThrow("AIS_TRANSCRIPT_NODE is not set");
     expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SECRET_ACCESS_KEY: "" })).toThrow(/^AIS_TRANSCRIPT_SECRET_ACCESS_KEY is not set$/);
+  });
+
+  test("the shipper requires an explicit root", () => {
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ROOT: undefined })).toThrow("AIS_TRANSCRIPT_ROOT is not set");
   });
 
   test("the console reader needs its own read key: there is no fallback to the shipper write key", () => {
