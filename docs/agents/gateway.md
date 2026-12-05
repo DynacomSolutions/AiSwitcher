@@ -2604,6 +2604,23 @@ adds five nullable columns to `gateway_usage` with no index (the same reason as 
   client retries do not skew them or use up model labels.
 - Do not add a content field here, and do not add a per-session or per-tool-name metric label (cardinality and privacy).
 
+## Gemini request ledger view (`gemini_request_ledger_v`, migration 0039)
+
+A read-only view for analysis of the Gemini pool traffic. It is plain SQL over `gateway_usage` (no copy of data) and uses
+`CREATE OR REPLACE VIEW`, so a second run is safe. It has `security_barrier = true`, so a predicate that a caller pushes down
+cannot run before the row filter and leak other rows.
+
+- Rows: `provider = 'gemini'`, `app = 'agents-gemini'` or `app LIKE 't3-gemini-%'`, and `ts >= now() - interval '30 days'`.
+  Other providers, other Gemini apps and older rows are not visible.
+- Columns, in this order: `ts`, `app`, `account` (the `identity` column), `model`, `session_hash`, `client`, `status`,
+  `http_status`, `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`, `latency_ms`, `streamed`,
+  `tool_calls`, `tool_names`, `stop_reason`.
+- Privacy rule: the session key is exposed only as `md5(session_key)` (`session_hash`; NULL stays NULL). The view has no
+  `session_key`, `project`, `est_cost_usd`, `route_kind`, credential or content column. Do not add one.
+- Access: this migration grants no privilege and creates no role. The cluster broker grants `SELECT` to a dedicated role.
+- Tests: `test/gateway/gemini-ledger-view.test.ts` (SQL text always; a database section runs when
+  `AIS_GATEWAY_TEST_DATABASE_URL` is set).
+
 ## Runaway session alert (`src/gateway/runaway.ts`)
 
 Board row 23.408. The gateway flags one agent session that burns requests or tokens far above normal, or whose tool
