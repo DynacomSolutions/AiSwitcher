@@ -511,8 +511,8 @@ back; meeting it is the app's job.
     row (`gateway_usage`), a runaway observation and a Console session count.
   - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
     served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
-    list, search and speech side calls, `count_tokens` and Gemini `countTokens` (Code Assist and public form), Code Assist probes
-    without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), every unknown GET or HEAD path, and refused paths.
+    list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form),
+    Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
     An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record). Meta requests create no session and no ledger row, even when the client sends a FIXED session header on every call
     (the T3 OpenCode home sets `x-opencode-session: <app name>`). The `instance-token` route is an admin route: it never reaches `record()`.
   - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
@@ -599,8 +599,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   folder `opencode.json` stays; a file that is not a JSON object fails that instance only and is left unchanged. The audit
   (`FILE_SPECS["opencode-subq"]`, `subqReasons`) checks the `subq` provider of that file and requires `source: "local"`, `commandPath`,
   `commandArgs: ["acp"]`, and no `agentId`.
-- **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
-  `/systemone`) as `openai-chat`. For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
+- **Usage.** The gateway reads Responses usage counters on `/responses` and `/systemone`. It uses Chat Completions counters on `/chat/completions`.
+  For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
   Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
   `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
   Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
@@ -1954,12 +1954,17 @@ can read it):
   `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
   `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
   `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
-- For a 2xx response with `tap=none` or `tap=unparseable`, the request log includes the HTTP method and path, with free path segments masked.
+- The request log includes the HTTP method and masked path for 2xx tap misses.
+  For all usage styles, if `tap=ok` and every inference counter is zero, the log includes the same diagnostic.
+  Each replica includes the zero-counter diagnostic at most once per app and provider every 10 minutes.
+  A full map skips new pairs until a window expires. Each request still has a log entry and a tap result.
+  An Anthropic usage object needs a recognised numeric counter for `tap=ok`. A counter of zero meets this condition.
   It includes the client's `stream` flag, `includeUsageSet` and the upstream media type. Null flags mean the gateway could not read them.
   `responseShape` holds up to 1 KiB of sorted JSON key paths and types to depth four.
-  For SSE, it covers the last data frame before `[DONE]` and keeps up to 16 event names in order from the start and end.
+  For SSE, it covers the last data frame before `[DONE]`. For Anthropic, it prefers the last frame with fields in `usage`.
+  It keeps up to 16 event names in order from the start and end.
   Unknown keys and event names use placeholders. The diagnostic excludes the query, media-type parameters and JSON values.
-  The metric's `format` label is `json`, `sse` or `other` for these diagnostics and `-` for other results.
+  The metric's `format` label is `json`, `sse` or `other` for tap misses. It stays `-` for `tap=ok`, including zero counters.
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.
 - The usage table becomes a TimescaleDB hypertable only on the first migration.

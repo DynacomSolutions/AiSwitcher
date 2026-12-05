@@ -132,7 +132,7 @@ const upload = (bytes: string) => {
   const form = new FormData();
   form.set("purpose", "image");
   form.set("file", new File([bytes], "synthetic.png", { type: "image/png" }));
-  return call("/k/v1/files", { method: "POST", body: form });
+  return call("/k/v1/files", { method: "POST", body: form, headers: { "x-session-id": "SYNTHETIC_FIXTURE-upload-session" } });
 };
 
 const image = (id: string) => ({ type: "image_url", image_url: { url: `ms://${id}`, id } });
@@ -167,16 +167,16 @@ describe("upload rejection", () => {
     expect(res.status).toBe(422);
     expect(JSON.parse(res.text)).toMatchObject({ error: { type: "invalid_request_error", message: "AIS gateway: upload rejected by provider: image moderation unavailable" } });
     expect(res.text).not.toContain("file_synthetic");
-    const r = await rows();
-    expect(r[0]).toMatchObject({ status: "upstream_error", httpStatus: 422 });
-    expect(events("request")[0]).toMatchObject({ status: "upstream_error", http: 422, reason: "upload_rejected", upstream: { type: "file_status_error", message: "image moderation unavailable" } });
+    expect(await rows()).toEqual([]);
+    expect(events("request")[0]).toMatchObject({ kind: "meta", status: "upstream_error", http: 422, reason: "upload_rejected", upstream: { type: "file_status_error", message: "image moderation unavailable" } });
   });
 
   test("a usable upload passes through unchanged", async () => {
     const res = await upload("SYNTHETIC_FIXTURE fine image bytes");
     expect(res.status).toBe(200);
     expect(JSON.parse(res.text)).toMatchObject({ id: "file_synthetic1", status: "ready" });
-    expect(events("request")[0]).toMatchObject({ status: "ok", http: 200 });
+    expect(await rows()).toEqual([]);
+    expect(events("request")[0]).toMatchObject({ kind: "meta", status: "ok", http: 200 });
   });
 });
 

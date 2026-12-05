@@ -47,7 +47,7 @@ import { verifyToken } from "./tokens.ts";
 export { scanModel };
 import type { ApiStyle, GatewayApp, GatewayProvider, RouteKind, UsageRow } from "./types.ts";
 import { ErrorPeek, failureName, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
-import { estimateCostWarn, UsageTap } from "./usage.ts";
+import { estimateCostWarn, hasUsageTokens, UsageTap } from "./usage.ts";
 import type { ResponseMeta, UsageCounts } from "./usage.ts";
 import type { ResetLogger } from "./reset-log.ts";
 import { countToolErrors } from "./request-meta.ts";
@@ -488,6 +488,8 @@ function upstreamRequestId(h: Headers): string | undefined {
 
 /** Set on every response the gateway app itself produces. A 5xx without it came from an edge in front (for example "no healthy upstream" during a restart). */
 export const GATEWAY_MARK_HEADER = "x-ais-gateway";
+const ZERO_USAGE_DIAGNOSTIC_WINDOW_MS = 10 * 60_000;
+const ZERO_USAGE_DIAGNOSTIC_MAX_KEYS = 256;
 
 /** Marks `res` as gateway-made; returns a copy when the headers are immutable. */
 export function markGatewayResponse(res: Response): Response {
@@ -508,6 +510,20 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     c.res = markGatewayResponse(c.res);
   });
   const log = deps.log ?? defaultLog;
+  const zeroUsageDiagnosticUntil = new Map<string, number>();
+  const allowZeroUsageDiagnostic = (app: GatewayApp): boolean => {
+    const key = `${app.provider}:${app.name}`;
+    const now = deps.now().getTime();
+    if ((zeroUsageDiagnosticUntil.get(key) ?? -Infinity) > now) return false;
+    if (zeroUsageDiagnosticUntil.size === ZERO_USAGE_DIAGNOSTIC_MAX_KEYS) {
+      for (const [name, until] of zeroUsageDiagnosticUntil) {
+        if (until <= now) zeroUsageDiagnosticUntil.delete(name);
+      }
+      if (zeroUsageDiagnosticUntil.size === ZERO_USAGE_DIAGNOSTIC_MAX_KEYS) return false;
+    }
+    zeroUsageDiagnosticUntil.set(key, now + ZERO_USAGE_DIAGNOSTIC_WINDOW_MS);
+    return true;
+  };
   const budget = new BodyBudget(deps.bodyBudgetBytes ?? bodyBudgetFromEnv(), (n) => deps.metrics.bodyBudgetWaiting?.(n));
   const exhausted = new Map<string, number>();
   /** Provider-confirmed subscription exhaustion, keyed by member and (when needed) requested model scope. */
@@ -555,7 +571,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     onError: (op) => deps.metrics.holdShareError?.(op),
   });
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, geminiQuotaChecks, geminiHoldSync)
+    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, geminiQuotaChecks, allowZeroUsageDiagnostic, geminiHoldSync)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -575,7 +591,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, holdSync?: HoldSync): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, holdSync?: HoldSync): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -698,7 +714,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
     try {
-      if (inference || c.inputTokens + c.outputTokens + c.cacheReadTokens + c.cacheWriteTokens > 0) deps.ledger.push(row);
+      if (inference || hasUsageTokens(c)) deps.ledger.push(row);
       if (!inference) deps.metrics.metaRequest?.(app.name, app.provider, otelRouteKind === "model" ? "other" : otelRouteKind);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
@@ -708,8 +724,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const tapExpected = !metaCall && routeKind === "model" && httpStatus < 400;
       const cut = status === "client_aborted" || status === "stream_error";
       const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
-      const diagnostic = loggedTap === "none" || loggedTap === "unparseable" ? tapDiagnostic : undefined;
-      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic ? { format: diagnostic.responseShape.format } : {}) });
+      const diagnostic = tapDiagnostic;
+      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic && loggedTap !== "ok" ? { format: diagnostic.responseShape.format } : {}) });
       const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
       const pathFields = diagnostic
         ? { method: usageLogMethod(req.method), path: `/${app.name}${app.provider === "gemini" ? sanitiseSurfacePath(rest) : usageLogPath(rest)}` }
@@ -848,6 +864,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
+  // Classify uploads for accounting. The pass-through still checks the provider's file status.
+  const fileUpload = mediaAware(app.provider) && isUploadRequest(req.method, rest);
   routeKind =
     route?.kind === "account" || route?.kind === "serve"
       ? "account"
@@ -857,7 +875,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           ? "model"
           : "side";
   // Only a route that is not a list, probe, account or served call is an agent turn (an unknown POST path is treated as one: it may be a model call).
-  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || /\/count_tokens\/?$/.test(rest) || codeAssist?.method === "countTokens" || req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD";
+  metaCall = route?.kind === "account" || route?.kind === "serve" || side || plainCall || fileUpload || /\/count_tokens\/?$/.test(rest) || codeAssist?.method === "countTokens" || req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD";
   // Unknown POST paths stay inference (they may be model calls). An unknown GET or HEAD, a count call and a probe are meta.
   if (!metaCall && routeKind === "side") routeKind = "model";
   otelRouteKind = route?.kind === "account"
@@ -866,7 +884,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ? "serve"
       : route?.kind === "upstream" && route.models !== undefined
         ? "models_list"
-        : side
+        : side || fileUpload
           ? "side"
           : plainCall
             ? "plain"
@@ -2770,7 +2788,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
 
   // Retain only the two client flags for a diagnostic after the response ends.
-  const observeShape = up.status >= 200 && up.status < 300 && !plainCall;
+  const observeShape = up.status >= 200 && up.status < 300 && !plainCall && !fileUpload;
   const requestFlags = observeShape
     ? outgoingUsage?.flags ?? streamUsage(body.kind === "buffered" ? body.bytes : undefined).flags
     : undefined;
@@ -2867,7 +2885,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {
     req.signal.removeEventListener("abort", onAbort);
-    const counts = plainCall ? undefined : tap.result();
+    const counts = plainCall || fileUpload ? undefined : tap.result();
     // An error inside a 200 answer: the status line said success, the body said otherwise. It is logged and counted, and
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
     // A Gemini line carries no upstream message: Google's message can name the member's project.
@@ -2881,9 +2899,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // Observation must never affect the response.
       }
     }
-    // A Code Assist call that runs no model writes a row with the status only: no token counts, no tool metadata.
-    const tapStatus = plainCall ? undefined : tap.status();
-    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody && (tapStatus === "none" || tapStatus === "unparseable")) {
+    // Code Assist probes and file uploads do not report token usage.
+    const tapStatus = plainCall || fileUpload ? undefined : tap.status();
+    const zeroUsage = !metaCall && tapStatus === "ok" && counts !== undefined && !hasUsageTokens(counts);
+    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody &&
+      (tapStatus === "none" || tapStatus === "unparseable" || (zeroUsage && allowZeroUsageDiagnostic(app)))) {
       rawShapeTap?.status();
       tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
     }
