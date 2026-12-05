@@ -1,6 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { Hono } from "hono";
 import { encryptFile, type HomeFileKind } from "../../src/gateway/home-store.ts";
+import { ObjectStoreError } from "../../src/gateway/transcripts/object-store.ts";
+import { modelPriceSource } from "../../src/identities/model-price-source.ts";
 import { createApp, createWidgetService, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { authStatus } from "../../src/server/auth.ts";
 import { buildLedgerSeries, ledgerEtag } from "../../src/server/breakdown-ledger.ts";
@@ -13,7 +16,7 @@ import { registerGatewayModels } from "../../src/server/gateway-models.ts";
 import { registryStorePath } from "../../src/server/gateway-registry.ts";
 import { mapGatewayToolsDaily } from "../../src/server/gateway-tools.ts";
 import { storeTree } from "../../src/server/sessions-store.ts";
-import type { TranscriptArchive } from "../../src/server/transcripts/archive.ts";
+import { TranscriptArchive, type ArchiveReadStore, type ArchiveSessionRow } from "../../src/server/transcripts/archive.ts";
 import type { GatewayAgentsDto } from "../../src/server/types.ts";
 import { buildUsageSeries, encodeUsageSeries } from "../../src/server/usage-series.ts";
 import { usageBucketZone } from "../../src/server/gateway-usage.ts";
@@ -36,6 +39,8 @@ const row = { provider: "claude", identity: accountName, app: "sample-app", mode
 const revision = { zone: "Asia/Bangkok", rolledThrough: stamp, updatedAt: stamp, toolDataFrom: day, projectDataFrom: day, backfilled: false };
 const fixtureSecret = "SYNTHETIC_FIXTURE-must-not-leak";
 const pricingPath = "console/pricing/snapshot-v1.json";
+const modelEntryId = ["claude", accountName].join(".");
+const hostPriceCache = "/synthetic/model-prices.json";
 
 function app(extras: Partial<ConsoleAppDeps> = {}) {
   return createApp({ token, port: 47129, startedAt: Date.now(), env: {}, allowedHosts: new Set([headers.host]), ...extras });
@@ -44,6 +49,20 @@ function app(extras: Partial<ConsoleAppDeps> = {}) {
 function wireRow(path: string, kind: HomeFileKind, account: string | null, json: unknown) {
   const cipher = encryptFile(storeKey, path, Buffer.from(JSON.stringify(json))).toString("base64");
   return { path, kind, account, version: 1, cipher };
+}
+
+function pricingRow() {
+  const now = Date.now();
+  const snapshotRevision = new Date(now).toISOString();
+  return wireRow(pricingPath, "derived", null, {
+    refreshAfter: now + 60_000,
+    snapshot: {
+      prices: { fetchedAt: now, prices: { "subq-savant-1.4": [8, 20, 1, 2] } },
+      pricesRefreshAfter: now + 60_000,
+      catalogue: { revision: snapshotRevision, models: [] },
+      usage: { revision: snapshotRevision, zone: revision.zone, models: [] },
+    },
+  });
 }
 
 function fixture() {
@@ -64,7 +83,10 @@ function fixture() {
     "/limits/claude/auto-reset": { pools: [] },
     "/limits/pools/claude/sample-pool": { status: "available" },
     "/reset-log": { rows: [], identities: [] },
-    "/models-check": { generatedAt: stamp, entries: [] },
+    "/models-check": { generatedAt: stamp, entries: [{
+      id: modelEntryId, provider: "claude", kind: "identity", name: accountName,
+      upstream: { ok: true, models: [row.model], stages: [] }, apps: [], mismatches: 0,
+    }] },
     "/logins/renewal": { logins: [{ provider: "claude", identity: accountName, expiresAt: stamp, renewedBy: "gateway" }] },
     "/browser/bindings": { bindings: [] },
     "/usage": { usage: [] },
@@ -78,13 +100,16 @@ function fixture() {
     "/usage/sessions": { sessions: [] },
   };
   const calls: Array<{ url: URL; method: string }> = [];
+  const fileReads: string[][] = [];
   const outages = new Set<string>();
+  const unreachableRows = new Set<string>();
   const fetchAdmin = (async (input: string, init: RequestInit = {}) => {
     const url = new URL(input);
     expect(url.origin).toBe(new URL(admin.url).origin);
-    expect(init.redirect).toBe("error");
     expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${adminToken}`);
     const path = url.pathname.replace(/^\/admin/, "");
+    // The shared pricing reader uses the store client directly.
+    if (path !== "/store/files/read") expect(init.redirect).toBe("error");
     const method = init.method ?? "GET";
     calls.push({ url, method });
     if (outages.has(path)) return Response.json({ error: fixtureSecret }, { status: 502 });
@@ -95,12 +120,14 @@ function fixture() {
     if (path === "/store/files/read") {
       expect(method).toBe("POST");
       const body = JSON.parse(String(init.body)) as { paths: string[] };
+      fileReads.push(body.paths);
+      if (body.paths.some((name) => unreachableRows.has(name))) throw new TypeError("Store connection refused");
       return Response.json({ files: files.filter((entry) => body.paths.includes(entry.path)) });
     }
     expect(method).toBe("GET");
     return path in payload ? Response.json(payload[path]) : new Response(null, { status: 404 });
   }) as typeof fetch;
-  return { files, payload, calls, outages, gatewayRegistry: { fetch: fetchAdmin } };
+  return { files, payload, calls, fileReads, outages, unreachableRows, gatewayRegistry: { fetch: fetchAdmin }, gatewayModels: { fetch: fetchAdmin } };
 }
 
 async function getJson(server: ReturnType<typeof app>, path: string) {
@@ -175,15 +202,7 @@ test("HA usage carries gateway costs, uses one zone and resolves series selector
   const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, env: { AIS_CONSOLE_USAGE_ZONE: revision.zone } });
   const usage = await getJson(server, "/api/usage");
   expect(usage.results[0]).toMatchObject({ identity: { label: member.label }, report: { totalCost: row.estCostUsd } });
-  fake.files.push(wireRow(pricingPath, "derived", null, {
-    refreshAfter: 1,
-    snapshot: {
-      prices: { fetchedAt: 1, prices: { "subq-savant-1.4": [8, 20, 1, 2] } },
-      pricesRefreshAfter: 2,
-      catalogue: { revision: stamp, models: [] },
-      usage: { revision: stamp, zone: revision.zone, models: [] },
-    },
-  }));
+  fake.files.push(pricingRow());
   const series = await server.request("/api/usage/series", { headers });
   expect(series.status).toBe(200);
   expect(await series.json()).toMatchObject({
@@ -197,6 +216,87 @@ test("HA usage carries gateway costs, uses one zone and resolves series selector
   expect((await getJson(server, "/api/usage/projects")).source).toBe("gateway-ledger");
   expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/models/daily"))
     .every(({ url }) => url.searchParams.get("tz") === revision.zone)).toBe(true);
+});
+
+test("HA pricing returns its retryable 503 when a cold snapshot store is unreachable", async () => {
+  const fake = fixture();
+  fake.unreachableRows.add(pricingPath);
+  const server = app({ ha: shared, gatewayModels: fake.gatewayModels });
+  const response = await server.request("/api/pricing", { headers });
+  expect(fake.fileReads).toEqual([[pricingPath]]);
+  expect(response.status).toBe(503);
+  expect(response.headers.get("Retry-After")).toBe("5");
+  expect(await response.json()).toEqual({ error: "catalogue_unavailable" });
+});
+
+test("HA usage series returns 503 when a cold snapshot store is unreachable", async () => {
+  const fake = fixture();
+  fake.unreachableRows.add(pricingPath);
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const response = await server.request("/api/usage/series", { headers });
+  expect(fake.fileReads).toContainEqual([pricingPath]);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ error: "the console shared source is unavailable" });
+});
+
+test("HA pricing serves a warm snapshot marked stale when the store is unreachable", async () => {
+  const fake = fixture();
+  fake.files.push(pricingRow());
+  const server = app({ ha: shared, gatewayModels: fake.gatewayModels });
+  const fresh = await getJson(server, "/api/pricing");
+  expect(fresh.stale).toBeUndefined();
+  expect(fresh.models).toContainEqual(expect.objectContaining({ model: "subq-savant-1.4", inputPer1M: 8 }));
+
+  fake.unreachableRows.add(pricingPath);
+  const stale = await getJson(server, "/api/pricing");
+  expect(fake.fileReads).toEqual([[pricingPath], [pricingPath]]);
+  expect(stale).toMatchObject({
+    stale: true, models: fresh.models, catalogueRevision: fresh.catalogueRevision, usageRevision: fresh.usageRevision,
+  });
+});
+
+const hostPriceGuardTest = "HA usage routes do not call the host price source or read its cache";
+test(hostPriceGuardTest, async () => {
+  // Bun normally turns off the singleton for tests. Boot it in HA mode in a separate process.
+  if (process.env.AIS_HA_PRICE_GUARD_CHILD !== "1") {
+    const child = Bun.spawn([process.execPath, "test", import.meta.path, "-t", hostPriceGuardTest], {
+      env: {
+        ...process.env, NODE_ENV: "production", AIS_CONSOLE_HA: "1", AIS_MODEL_PRICES: "on",
+        AIS_MODEL_PRICES_CACHE: hostPriceCache, AIS_HA_PRICE_GUARD_CHILD: "1",
+      },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+    expect(code, stdout + stderr).toBe(0);
+    expect(stdout + stderr).toContain("1 pass");
+    return;
+  }
+  const source = modelPriceSource;
+  expect(source).toBeDefined();
+  const lookup = spyOn(source!, "lookup");
+  const snapshot = spyOn(source!, "snapshot");
+  const preload = spyOn(source!, "preload");
+  const refresh = spyOn(source!, "refreshIfStale");
+  const readFile = spyOn(fs, "readFileSync");
+  const cacheReads = () => readFile.mock.calls.filter(([path]) => String(path).endsWith("/model-prices.json"));
+  try {
+    const fake = fixture();
+    fake.files.push(pricingRow());
+    const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, gatewayModels: fake.gatewayModels });
+    for (const path of [
+      "/api/usage", "/api/usage/series", "/api/usage/breakdown/series", "/api/usage/projects",
+      "/api/gateway/usage", "/api/pools/usage", "/api/models", "/api/pricing", "/api/sessions/gateway",
+    ]) {
+      await getJson(server, path);
+      for (const method of [lookup, snapshot, preload, refresh]) expect(method, path).not.toHaveBeenCalled();
+      expect(cacheReads(), path).toEqual([]);
+    }
+    // Prove the filesystem spy observes reads from the real singleton.
+    source!.preload();
+    expect(cacheReads()).toHaveLength(1);
+  } finally {
+    for (const spy of [lookup, snapshot, preload, refresh, readFile]) spy.mockRestore();
+  }
 });
 
 for (const [path, upstream] of [
@@ -221,8 +321,10 @@ for (const [path, upstream] of [
   ["/api/limits/pools/claude/sample-pool", "/limits/pools/claude/sample-pool"],
   ["/api/logs/resets", "/reset-log"],
   ["/api/models", "/models-check"],
+  [`/api/models/${modelEntryId}`, "/models-check"],
   ["/api/sessions/gateway", "/usage/sessions"],
   ["/api/widgets/limits", "/limits"],
+  ["/api/widgets/identities", "/store/files"],
   ["/api/events", "/store/files/read"],
 ] as const) {
   test(`${path} returns 503 when ${upstream} fails`, async () => {
@@ -259,6 +361,53 @@ test("archive routes use the archive in HA even without cluster detection", asyn
     expect((await absent.request(path, { headers })).status).toBe(503);
   }
 });
+
+const archiveSession: ArchiveSessionRow = {
+  fileId: 1, node: "sample-node", tool: "claude", identity: accountName, projectKey: "sample-project",
+  sessionId: "sample-session", relPath: "sample.jsonl", generation: 1, shippedBytes: 1, parts: 1,
+  firstEventAtMs: null, lastEventAtMs: null, lastShippedAtMs: null, divergedGenerations: 0,
+};
+const archiveQuery = new URLSearchParams({
+  node: archiveSession.node, project: archiveSession.projectKey,
+  tool: archiveSession.tool, identity: archiveSession.identity, id: archiveSession.sessionId,
+});
+const archiveRef = new URLSearchParams({ tool: archiveSession.tool, identity: archiveSession.identity, id: archiveSession.sessionId });
+
+for (const [path, upstream] of [
+  ["/api/transcripts/status", "node status index"],
+  ["/api/transcripts/sessions", "session index"],
+  [`/api/transcripts/transcript?${archiveQuery}`, "object store"],
+  [`/api/sessions/transcript?${archiveRef}`, "object store"],
+] as const) {
+  test(`${path.split("?")[0]} returns 503 when the archive ${upstream} fails`, async () => {
+    const calls: string[] = [];
+    const fail = async (name: typeof upstream): Promise<never> => {
+      calls.push(name);
+      if (name === "object store") throw new ObjectStoreError("get", "Unavailable");
+      throw new Error(fixtureSecret);
+    };
+    const index: ArchiveReadStore = {
+      nodes: async () => upstream === "node status index" ? fail(upstream) : [],
+      sessions: async () => upstream === "session index" ? fail(upstream) : [archiveSession],
+      session: async () => archiveSession,
+      find: async () => archiveSession,
+      parts: async () => [{
+        startOffset: 0, endOffset: 1, plainBytes: 1, objectBytes: 1, objectKey: "sample-part",
+        sha256: "", storedSha256: null, encrypted: false,
+      }],
+      ledger: async () => [],
+    };
+    const archive = new TranscriptArchive(index, {
+      get: () => fail("object store"),
+      put: async () => { throw new Error("Unexpected archive write"); },
+      exists: async () => false,
+    });
+    const response = await app({ ha: shared, transcripts: { archive } }).request(path, { headers });
+    expect(calls).toEqual([upstream]);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "the console shared source is unavailable" });
+  });
+}
 
 const extensionRedirect = "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/cb";
 const browserPath = `/browser/authorize?${new URLSearchParams({ redirect_uri: extensionRedirect, state: "fixture-state" })}`;

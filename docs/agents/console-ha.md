@@ -123,7 +123,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/browsers` | Gateway browser bindings | List redacted binding state. |
 | `GET /api/identities` | Gateway registry rows and Gemini login metadata | List identities, retirement and pool membership. |
 | `GET /api/events` | Gateway store and portable topic loaders | Check the store before streaming. Poll shared data on the existing intervals. |
-| `GET /api/limits` | Gateway limits, registry and redacted account metadata | Keep tool and account filters, raw Claude bodies and scoped refresh. |
+| `GET /api/limits` | Gateway limits, registry and redacted account metadata | Keep tool and account filters and raw Claude bodies. With a tool filter, `GET /api/limits?refresh=1` makes the gateway do a fresh upstream read. The console sends a GET request. |
 | `GET /api/pools/usage` | Gateway identity ledger, registry and redacted account metadata | Report current pools and both usage periods in the configured zone. |
 | `GET /api/limits/auto-reset` | Gateway settings | List settings for all providers. |
 | `GET /api/limits/:provider/auto-reset` | Gateway settings | List settings for one provider. |
@@ -136,7 +136,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/usage` | Gateway usage ledger, imported history and registry rows | Use gateway costs and registry labels. |
 | `GET /api/usage/series` | Gateway daily ledger, imported history, registries and shared prices | Build the cube with pool attribution and a content-derived ETag. Price counter evidence from the shared snapshot. |
 | `GET /api/usage/breakdown/series` | Gateway tool rollup and registry rows | Resolve pool and identity filters. Include registry inputs in the ETag. |
-| `GET /api/usage/projects` | Gateway project rollup | Report ledger costs. Show the pending state before the first rollup. |
+| `GET /api/usage/projects` | Gateway project rollup | Report ledger costs. Return HTTP 200 with a pending state before the first rollup runs. Return HTTP 503 on a source outage. |
 | `GET /api/sessions/gateway` | Gateway session ledger | Apply the existing time and account filters. |
 | `GET /api/sessions/tree` | Transcript archive index | Use the archive on every replica. |
 | `GET /api/sessions/transcript` | Transcript archive index and object store | Keep tool normalisation and return 404 for a missing session. |
