@@ -158,6 +158,90 @@ members that have a weekly figure, so a missing reading never counts as headroom
 replica sets them every 60 s from the shared usage readings, with the other gateway gauges, and the cluster's scrape of
 `/metrics` takes them into VictoriaMetrics. The .cluster alert fires when the claude figure is under 2 for 15 minutes.
 
+### Pool session affinity (`src/gateway/affinity.ts`)
+
+Owner rule (5 Dec 2026, final): each conversation stays on its own account until that account cannot serve it. Then it moves to
+another account and stays there. How many conversations share one account does not matter. There is NO balancing move: a
+conversation never leaves a working account because another account has more headroom. A new conversation (no pin yet) goes to the
+least-used eligible account, which is what `pickIdentity` does without affinity.
+
+Why: the prompt cache is per account (Gemini: per Code Assist project of the member). When a conversation hops between members, each
+hop misses the cache and costs quota. `pickIdentity` chooses the least-used member for every request, so two members with close
+readings swap places many times per hour.
+
+Rules:
+
+- Only pool apps, only requests that carry a session key (`session-key.ts`: the client's own id; for Gemini, `request.sessionId`; for
+  Grok, `x-grok-conv-id`). A request with no key goes through the normal pick. The gateway never derives a key. Side calls (lists,
+  search, speech) never use affinity.
+- "Cannot serve" is the test that `pickIdentity` applies to every member. The pin is checked by the same function: the pinned member
+  stays only when it is a live pool member, not logged out, not in the held or exhausted list (quota hold, rate hold, credential hold,
+  model capacity, Gemini model-scoped hold), and its figure for the request model is under the app reserve, or credits cover a full
+  Gemini window, or it has no figure. A member with no figure may still serve: the provider's own answer decides. The pre-send recheck
+  and the failover paths are unchanged.
+- Failover inside one request keeps its old behaviour (same picks, same holds). The member that finally served becomes the pin.
+- The pin is written only when a member has served the request (a 2xx answer, the same `identity` as the ledger row). A refused or
+  failed request never moves a pin. The key stored is the member name as the pool lists it.
+- The pin lives 6 hours after the last served request (sliding). `AIS_GATEWAY_AFFINITY_TTL_MINUTES` (default 360) sets it.
+- Affinity never refuses, delays or fails a request. Every call is in `try/catch`. A store that fails, or does not answer within
+  `AIS_GATEWAY_AFFINITY_LOOKUP_MS` (default 20 ms), gives no pin: the request uses the normal pick. Memory is the fallback store.
+- The Claude swap pools (`claude-swap-pools.md`) are a separate mechanism and are not touched.
+
+Flags (all off by default; one per provider; a replica restart reads them):
+
+| Variable | Provider |
+|---|---|
+| `AIS_GATEWAY_AFFINITY_GEMINI` | gemini (Antigravity, first to enable in production) |
+| `AIS_GATEWAY_AFFINITY_CLAUDE` | claude |
+| `AIS_GATEWAY_AFFINITY_CODEX` | codex |
+| `AIS_GATEWAY_AFFINITY_KIMI` | kimi |
+| `AIS_GATEWAY_AFFINITY_ZAI` | zai |
+| `AIS_GATEWAY_AFFINITY_SUBQ` | subq |
+| `AIS_GATEWAY_AFFINITY_OPENCODE` | opencode |
+| `AIS_GATEWAY_AFFINITY_GROK` | grok |
+| `AIS_GATEWAY_AFFINITY_BEDROCK` | bedrock |
+
+A flag is on for `1`, `true`, `on` or `yes`; anything else is off. Other variables: `AIS_GATEWAY_AFFINITY_TTL_MINUTES`,
+`AIS_GATEWAY_AFFINITY_LOOKUP_MS`, and the optional `AIS_GATEWAY_AFFINITY_SALT` (keys the hash of the shared store key).
+
+Store: memory of each replica (at most 50,000 pins, oldest first out) in front of the shared HoardDB KV (`AIS_GATEWAY_KV_URL`, the
+client of `kv-cache.ts`), prefix `affinity:v1:`. The KV key is a SHA-256 (HMAC with the salt, when set) of provider, app and session id:
+the session id never reaches the store in clear text, because a client may put a user name in it. The value is the member name and the
+write time. The KV expires it by TTL. A memory pin is trusted for 60 s, then the next lookup answers at once and re-reads the KV in the
+background, so a move made by another replica is adopted. A write goes out at once for a new or moved pin, and at most once per quarter
+TTL for a pin that stays. Without KV configured, each replica keeps its own pins (six replicas, so a client that opens a new
+connection may land on a replica with no pin: that is a new pin, not an error). The KV has no compare-and-swap: two replicas that pin
+one new session at the same time write twice, the last write wins, and both adopt it within 60 s.
+
+Metric: `ais_gateway_pool_affinity_total{app,provider,outcome}`, one outcome per request that used affinity:
+
+- `new`: the session had no pin, and the member that served is now its pin.
+- `hit`: the pinned member served.
+- `repin`: another member served (the pinned member could not serve, or a failover), and the pin moved.
+- `fail_open`: the lookup or the record failed or ran out of time. The normal pick ran.
+
+No label holds a session id or a pin. Requests with no key, side calls and a flag that is off count nothing.
+
+Roll out one provider at a time: gemini first, then claude, codex and the rest, each in the `.cluster` gateway values (a values change
+and a rollout, not a release). Check after a day: `fail_open` near zero, `hit` far above `repin`, and the member readings of the pool
+drifting apart no further than the sessions explain. Roll back: remove the variable (or set it to `0`) and roll out. The KV pins expire
+by TTL, and nothing needs repair.
+
+Proof of the gain (compare the same models, the same weekday mix, before and after the flag):
+
+1. Cache-read share per account and model. From the ledger table `gateway_usage`: the sum of `cache_read_tokens` divided by the sum of
+   `input_tokens` plus `cache_read_tokens`, grouped by `identity`, `model` and day. For Gemini read the view `gemini_request_ledger_v`
+   (columns `account`, `model`, `input_tokens`, `cache_read_tokens`). With affinity the share per account rises towards the
+   single-member value (Gemini neon: from about 87% towards 93%). Check that `input_tokens` excludes cache reads for the usage style
+   of the provider before you compare providers.
+2. Uncached input tokens per served request per model fall (Gemini neon: from about 22k towards 13k).
+3. Accounts per session. Group the view by `session_hash` (the md5 of the session key) and count `DISTINCT account`. Without
+   affinity a long session shows several accounts. With affinity it shows one, unless a member could not serve. For the other
+   providers use `usageBySession` or the console Sessions page.
+4. Weighted spend per 1% of the weekly quota falls (the method of the Gemini quota notes).
+
+Tests: `test/gateway/affinity.test.ts` (every provider through the app, the store, the flags, `pickIdentity` with a preferred member).
+
 ## Consumer (app group, migration 0029)
 
 A gateway app is one key. The `consumer` field joins the keys of one consumer: `agents-claude`, `agents-codex` and
