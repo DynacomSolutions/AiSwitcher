@@ -1,4 +1,5 @@
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
+import { openCodeSessionIdFromHeaders } from "../session-key.ts";
 
 /**
  * Sources:
@@ -19,7 +20,10 @@ export const opencodeAdapter: ProviderAdapter = {
     if (style !== "openai") throw unsupportedStyle("opencode", style);
     return "https://opencode.ai/zen/go/v1";
   },
-  authHeaders: (cred) => ({ authorization: bearer(cred.accessToken) }),
+  authHeaders: (cred, incoming) => {
+    const sessionId = incoming && openCodeSessionIdFromHeaders(incoming);
+    return { authorization: bearer(cred.accessToken), ...(sessionId ? { "x-opencode-session": sessionId } : {}) };
+  },
   stripRequestHeaders: BASE_STRIP_HEADERS,
   refreshable: false,
   usageStyle: () => "openai-chat",

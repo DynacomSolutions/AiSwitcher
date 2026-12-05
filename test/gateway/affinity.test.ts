@@ -578,7 +578,13 @@ const header = (name: string) => (id: string | undefined) => ({ ...(id ? { heade
 const SPECS: Spec[] = [
   { provider: "claude", style: "anthropic", path: "/v1/messages", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { model: "m-synthetic", max_tokens: 1 } }) },
   { provider: "codex", style: "openai", path: "/v1/responses", answer: OPENAI_ANSWER, request: (id) => ({ ...(id ? { headers: { "session-id": id } } : {}), body: { model: "m-synthetic", input: [] } }) },
-  { provider: "opencode", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-opencode-session")(id), body: { model: "m-synthetic", messages: [] } }) },
+  {
+    provider: "opencode", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER,
+    request: (id) => ({
+      ...(id ? { headers: { "x-opencode-session-id": id, "x-session-id": sid(0), "x-opencode-session": sid(0) } } : {}),
+      body: { model: "m-synthetic", messages: [] },
+    }),
+  },
   { provider: "grok", style: "openai", path: "/v1/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-grok-conv-id")(id), body: { model: "m-synthetic", messages: [] } }) },
   { provider: "kimi", style: "anthropic", path: "/v1/messages", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { model: "m-synthetic", max_tokens: 1 } }) },
   { provider: "zai", style: "anthropic", path: "/v1/messages", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { model: "m-synthetic", max_tokens: 1 } }) },

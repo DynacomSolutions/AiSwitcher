@@ -172,7 +172,7 @@ readings swap places many times per hour.
 Rules:
 
 - Only pool apps, only requests that carry an id known to name ONE conversation (`session-key.ts`): a header id
-  (`x-claude-code-session-id`, `session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
+  (`x-claude-code-session-id`, `session-id`, `x-opencode-session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
   `metadata.user_id`, Gemini `request.sessionId`). The tail of the body (last 4 KB) is searched for all id fields, in this order: the
   `session_id` inside `metadata.user_id` (the last one; `user_id` counts only inside an object named `metadata`, at the top level or one
   level in), the `_session_` suffix inside `metadata.user_id` (older Claude Code), the last plain `session_id`, the last `request.sessionId`,
@@ -481,7 +481,7 @@ back; meeting it is the app's job.
   `test/gateway/zai-by-app.test.ts`.
 - Session id (ledger `session_key`) and account (`identity`) on every row, for every provider (owner rule, 5 Dec 2026: "track all the
   data we can, including session and account per message, for all providers"). The id is read-only, from these headers: `x-claude-code-session-id`,
-  `session-id`, `session_id`, `x-session-id`, `x-opencode-session` and `x-grok-conv-id`; else from the end of a buffered body (`session_id`
+  `x-opencode-session-id`, `session-id`, `session_id`, `x-session-id`, `x-opencode-session` and `x-grok-conv-id`; else from the end of a buffered body (`session_id`
   of Claude `metadata.user_id`, then agy's `request.sessionId`, then `prompt_cache_key`); for Gemini, when the tail has none, from a parse of the whole
   buffered body (`sessionKeyFromGeminiBody`: `request.sessionId`, `request.session_id`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message. A value must match the id shape (8 to 128 characters of letters, digits, `.`, `_`, `:`, `-`). No prompt text is stored. Where a client sends no id, the key stays NULL: the gateway never invents one.
 
@@ -489,7 +489,7 @@ back; meeting it is the app's job.
   | --- | --- | --- | --- |
   | claude (Claude Code), also kimi and zai in Anthropic style, bedrock | header `x-claude-code-session-id`; body `metadata.user_id` | header, then body tail | the id |
   | codex | header `session-id` (also `thread-id`); body `prompt_cache_key` | header, then body tail | the id |
-  | opencode | header `x-opencode-session` | header | the id |
+  | opencode | header `x-opencode-session-id` (v2), or `x-opencode-session` (legacy clients) | conversation header first | the id |
   | grok | header `x-grok-conv-id` | header (added 5 Dec 2026) | the id |
   | gemini (agy 1.5.20) | body `request.sessionId` (no header) | body tail, then whole-body parse (added 5 Dec 2026) | the id |
   | gemini (Gemini CLI) | body `request.session_id` | body tail, then whole-body parse | the id |
@@ -519,8 +519,8 @@ back; meeting it is the app's job.
     served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
     list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form),
     Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
-    An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record). Meta requests create no session and no ledger row, even when the client sends a FIXED session header on every call
-    (the T3 OpenCode home sets `x-opencode-session: <app name>`). The `instance-token` route is an admin route: it never reaches `record()`.
+    An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record).
+    A meta request with a session header still creates no session or ledger row. The `instance-token` admin route bypasses `record()`.
   - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
     session key, so real spend stays complete. Embeddings are inference, not meta.
   - Every request log line has a field `kind` (`inference` or `meta`). Each meta request also adds one count to
@@ -564,9 +564,10 @@ back; meeting it is the app's job.
   - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): automatic apps, a T3 instance kind, limits and a pool adapter.
     Bedrock quotas are AWS service quotas, so there is no per-key window to read. A pool app uses every Bedrock account that holds a key.
   - Limit: a body over the replay cap is refused with 413 (the adapter has `prepare` and no `prepareStream`).
-- **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
-  header (any stable id per conversation); without it the endpoint answers 400
-  `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
+- **opencode** (openai style only): OpenCode Go. The gateway forwards the OpenCode v2 conversation ID from
+  `x-opencode-session-id` as `x-opencode-session`. It also accepts a client-supplied `x-opencode-session` when the conversation header is absent.
+  OpenCode Go requires `x-opencode-session` for inference. It returns 400 `MissingSessionID` when the header is absent.
+  `GET /models` lists the models the plan serves; `glm-5` is
   not one of them.
   The ledger uses these rates to estimate usage against the OpenCode Go subscription allowance.
   Pay-as-you-go prices are separate.
@@ -1461,7 +1462,7 @@ under `~/.t3/gateway/` (`T3CODE_HOME` honoured), and reads the ZCode ACP launche
   model. A file whose content already matches is not rewritten, whatever its formatting.
 - `opencode.json`: for each `provider.<p>` with `options.baseURL`, `options.apiKey` and a `models` map, the map becomes the
   gateway ids; an entry that stays keeps its keys and `name` follows the gateway. `{file:...}` and `{env:...}` in the key,
-  base URL and headers are resolved as OpenCode does; the request sends the provider's headers (`x-opencode-session`).
+  base URL and headers are resolved as OpenCode does. The request sends any configured provider headers.
 - ZCode personal provider config (JSON): for each `acpRegistry` instance in settings.json. A managed Z.ai instance (`t3-zai-<x>-acp`)
   names its file by `ZCODE_HOME` (`<ZCODE_HOME>/v2/provider_config.json`); any other instance (one a user made, `t3-zcode-*`) by the
   `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` its launcher exports (a quoted path with spaces is read whole). Only the rule `ais-gateway`

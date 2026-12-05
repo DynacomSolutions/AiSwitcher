@@ -5,7 +5,8 @@
  *     (a JSON string in current versions, a `..._session_<id>` suffix in older ones). The transcript file is named for it.
  *   - Codex sends `session-id` (also `thread-id`). The rollout file name ends with it. Its Responses body also holds the same
  *     conversation id as `prompt_cache_key`, near the end, so a request whose header a proxy dropped still gets an id.
- *   - OpenCode sends `x-opencode-session`, one stable id per conversation (the OpenCode Go endpoint refuses a request without it).
+ *   - OpenCode v2 sends `x-opencode-session-id` for the conversation. Its other headers can share a cache affinity ID across sessions.
+ *     Older clients can still send `x-opencode-session` (required by OpenCode Go).
  *   - Grok sends `x-grok-conv-id`, one id per conversation.
  *   - The Antigravity CLI (agy 1.5.20, Code Assist) sends no header. Its generate body holds `request.sessionId` (camelCase). The Gemini CLI
  *     sends `request.session_id`, which the `session_id` pattern already reads. A body whose id lies before the tail is read by a parse
@@ -19,7 +20,8 @@
  * is never a login or a provider credential. Values are shape-checked and length-bound before they reach the ledger.
  */
 
-const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id"] as const;
+const OPENCODE_SESSION_ID_HEADER = "x-opencode-session-id";
+const SESSION_HEADERS = ["x-claude-code-session-id", OPENCODE_SESSION_ID_HEADER, "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id"] as const;
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
@@ -34,10 +36,19 @@ const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const PROMPT_CACHE_KEY = /"prompt_cache_key"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
 
 /** A header value that looks like a session id, or undefined. */
+function readSessionHeader(headers: Pick<Headers, "get">, name: string): string | undefined {
+  const value = headers.get(name)?.trim();
+  return value && SHAPE.test(value) ? value : undefined;
+}
+
+export function openCodeSessionIdFromHeaders(headers: Pick<Headers, "get">): string | undefined {
+  return readSessionHeader(headers, OPENCODE_SESSION_ID_HEADER);
+}
+
 export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | undefined {
   for (const name of SESSION_HEADERS) {
-    const v = headers.get(name)?.trim();
-    if (v && SHAPE.test(v)) return v;
+    const value = readSessionHeader(headers, name);
+    if (value !== undefined) return value;
   }
   return undefined;
 }
