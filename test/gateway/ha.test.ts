@@ -90,11 +90,11 @@ if (!url && process.env.CI && !optOut) {
     return p;
   };
 
-  async function startReplica(home: string): Promise<{ proc: Subprocess; port: number; adminPort: number }> {
+  async function startReplica(home: string, split = false): Promise<{ proc: Subprocess; port: number; adminPort: number }> {
     const adminPort = freePort();
     const proc = Bun.spawn(["bun", join(ROOT, "test/gateway/fixtures/ha-replica.ts")], {
       cwd: ROOT,
-      env: childEnv({ HOME: home, HA_FAKE_PROVIDER: `http://127.0.0.1:${fake.port}`, HA_DATABASE_URL: url!, HA_ADMIN_TOKEN: ADMIN, HA_ADMIN_PORT: String(adminPort), AIS_GATEWAY_STORE_KEY: KEY, AIS_GATEWAY_PUBLIC_HOSTS: "" }),
+      env: childEnv({ HOME: home, HA_FAKE_PROVIDER: `http://127.0.0.1:${fake.port}`, HA_DATABASE_URL: url!, HA_ADMIN_TOKEN: ADMIN, HA_ADMIN_PORT: String(adminPort), AIS_GATEWAY_STORE_KEY: KEY, AIS_GATEWAY_PUBLIC_HOSTS: "", AIS_DATABASE_WORKLOAD: split ? "ha-split" : "ha-plain", ...(split ? { HA_SESSION_DATABASE_URL: url! } : {}) }),
       stdout: "pipe",
       stderr: "inherit",
     });
@@ -179,7 +179,8 @@ if (!url && process.env.CI && !optOut) {
       const homeA = await mkdtemp(join(tmpdir(), "ais-ha-a-"));
       const homeB = await mkdtemp(join(tmpdir(), "ais-ha-b-"));
       dirs.push(homeA, homeB);
-      const [a, b] = await Promise.all([startReplica(homeA), startReplica(homeB)]);
+      // Replica B runs on split database routes (a session URL is set), replica A as before: the fleet is mixed, as in a canary.
+      const [a, b] = await Promise.all([startReplica(homeA), startReplica(homeB, true)]);
 
       // Both serve from the store's copy.
       expect((await ask(a.port, appToken.token)).status).toBe(200);
@@ -225,6 +226,20 @@ if (!url && process.env.CI && !optOut) {
       expect(call.ok).toBe(true);
       expect(call.content?.[0]?.text).toBe("from-a");
       ws.close();
+
+      // The split replica names its two routes, keeps its leader and refresh locks on the session route, and its guard saw no
+      // session statement on the transaction route (the guard throws under test, so a miss would have failed the calls above).
+      const names = new SQL(url);
+      const apps = (await names`SELECT DISTINCT application_name AS n FROM pg_stat_activity WHERE application_name LIKE 'ha-%'`).map((r: { n: string }) => r.n);
+      await names.close();
+      // The unsplit replica sends no application_name at all (the default setup is unchanged).
+      expect(apps.filter((n: string) => n.startsWith("ha-plain"))).toEqual([]);
+      expect(apps).toContain("ha-split-tx");
+      expect(apps).toContain("ha-split-session");
+      const metricsText = await (await fetch(`http://127.0.0.1:${b.port}/metrics`)).text();
+      expect(metricsText).toContain('ais_database_statements_total{workload="ha-split",route="session",class="advisory_lock"}');
+      expect(metricsText).toContain('ais_database_leader{workload="ha-split",role="gateway"}');
+      expect(metricsText).not.toContain("ais_database_session_statement_on_tx_total{");
 
       // The replica that rotated dies hard (the journal names it). The other keeps serving, and refreshes on its own when the
       // token dies again (the survivor has not refreshed itself yet, so the per-replica 401 cooldown does not apply).

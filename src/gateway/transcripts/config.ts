@@ -20,7 +20,10 @@ export interface ShipperConfig {
   /** Name of this node. Labels the index rows and the metrics. */
   node: string;
   store: ObjectStoreConfig;
+  /** The transaction route: AIS_GATEWAY_DATABASE_URL. A transaction pooler URL is fine. */
   databaseUrl: string;
+  /** The session route (AIS_TRANSCRIPT_SESSION_DATABASE_URL), when set. The shipper holds no session state today; the route is ready for it. */
+  sessionDatabaseUrl?: string;
   /** Public age recipient (`age1...`) that every part is encrypted for. The shipper never holds the private key. */
   recipient: string;
   /** Seconds between two scans of the root. */
@@ -73,6 +76,7 @@ export function shipperConfigFromEnv(env: Record<string, string | undefined>): S
     node: need(env, "AIS_TRANSCRIPT_NODE"),
     store: storeConfig(env, key),
     databaseUrl: need(env, "AIS_GATEWAY_DATABASE_URL"),
+    ...(env.AIS_TRANSCRIPT_SESSION_DATABASE_URL?.trim() ? { sessionDatabaseUrl: env.AIS_TRANSCRIPT_SESSION_DATABASE_URL.trim() } : {}),
     recipient,
     scanSeconds: posInt(env.AIS_TRANSCRIPT_SCAN_SECONDS, 20, 1, 3600),
     concurrency: posInt(env.AIS_TRANSCRIPT_CONCURRENCY, 3, 1, 16),

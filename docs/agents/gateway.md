@@ -2134,6 +2134,138 @@ Command: `ais t3 favourites sync --metrics-listen=0.0.0.0:<port>`.
 
 Metrics of the host sync: `ais_t3_favourites_sync_{pulls,pushes,writes,refused,errors}_total` and `..._last_success_timestamp_seconds`, `..._last_write_timestamp_seconds`, `..._started_timestamp_seconds`, labelled `home` (a short hash and the optional `--origin` label, never a path), `role` (`daemon` or `cli`) and `pid`. Each sync process writes its own snapshot file, `~/.ais/state/t3-favourites/<home hash>.<role>-<pid>.metrics.json`, so two processes for one home never overwrite each other and no counter runs backwards. A process that ends clean removes its file; the console skips a file whose pid is gone. The console `/metrics` serves these files, and `--metrics-listen` serves the counters from the process.
 
+## Database routes: session and transaction (`src/gateway/pg-routes.ts`)
+
+A transaction-mode pooler (PgBouncer, pgpool) gives each transaction its own server connection. So work that needs ONE
+connection for its whole life cannot use it. The gateway therefore has two database routes:
+
+- The SESSION route is a direct or session-mode URL. It carries LISTEN, the leader lock, the refresh locks and anything
+  else that holds a connection across statements.
+- The TRANSACTION route is the existing URL, and a transaction pooler is fine there. It carries every other read and write.
+  State that must last for one transaction (`SET LOCAL`, `pg_advisory_xact_lock`, `pg_try_advisory_xact_lock`) lives inside
+  an explicit transaction.
+
+**No default change.** With no session URL set, the gateway runs as it did before this change:
+
+- ONE pool on the existing URL serves both kinds of work (route label `single`). It has the same size and options.
+- No `application_name` is sent. A pooler may reject an unknown startup parameter, and `pg-refresh-backend.ts` left it out on purpose.
+- The statement wrapper (`instrumentSql`) does not wrap any client, so no statement is counted or timed.
+- The synthetic NOTIFY heartbeat does not run: no timer and no extra statement.
+- The start order is the same.
+
+**The one intended change with the flag off** is the LISTEN reconnect fix (see Recovery). The LISTEN connection now reports
+its close, so a fresh connection opens, every channel is listened on again and the components replay what they missed.
+Before this fix a notice sent during the gap was lost without a sound. This fix stays on in every setup.
+
+Setting the session URL splits the pools and turns on the names, counters, guard and heartbeat. Bun opens a connection only
+on the first statement. The two URLs may be equal, so a first canary can point both at the same pooler.
+The two extra switches `AIS_DATABASE_METRICS=1` and `AIS_DATABASE_HEARTBEAT=1` turn on the counters and the heartbeat
+without a split (default: off). `AIS_GATEWAY_PG_APPLICATION_NAME=1` sends the name without a split.
+
+### Variables
+
+| Variable | Route | Notes |
+| --- | --- | --- |
+| `AIS_GATEWAY_DATABASE_URL` | transaction | Existing. Read by `ais gateway serve` and by the transcript shipper. |
+| `AIS_GATEWAY_SESSION_DATABASE_URL` | session | New. `ais gateway serve`. Unset: the session work uses `AIS_GATEWAY_DATABASE_URL`. |
+| `AIS_TRANSCRIPT_DATABASE_URL` | transaction | Existing. The console transcript reader (falls back to `AIS_GATEWAY_DATABASE_URL`). |
+| `AIS_TRANSCRIPT_SESSION_DATABASE_URL` | session | New. Read by the transcript shipper. The shipper holds no session state today, so nothing opens on it yet. |
+| `AIS_DATABASE_WORKLOAD` | both | Workload name for `application_name` and metric labels. Default: `gateway-node` (serve), `transcript-ship`, `console`. Only `a-z 0-9 . _ -` are kept. |
+| `AIS_GATEWAY_PG_PREPARE` | transaction | `0`, `false`, `off` or `no` turns prepared statements off. Default: ON (the Bun default, unchanged). Turn it off only when the pooler cannot track prepared statements. The session route always keeps them on. |
+| `AIS_GATEWAY_SESSION_PG_POOL_MAX` | session | New. Size of the session pool when split. Default 2. The transaction pool keeps `AIS_GATEWAY_PG_POOL_MAX` (default 6). |
+| `AIS_GATEWAY_PG_APPLICATION_NAME` | both | Default: sent only when the routes are split. Any value except `0`, `false`, `off`, `no` sends it on an unsplit pool too. An off value stops it on a split pool (for a pooler that refuses it). |
+| `AIS_DATABASE_METRICS` | both | `1` turns on the statement counters and timing on an unsplit pool. Always on when split. Default: off. |
+| `AIS_DATABASE_HEARTBEAT` | session | `1` turns on the synthetic NOTIFY on an unsplit setup. Always on when split. Default: off. |
+
+Secret contract for the cluster team: the Secret `postgres-ais-gateway` keeps key `uri` (the pooler URL, the transaction
+route). The cluster team adds a key `session_uri` (a direct or session-mode URL) next to it and maps it to
+`AIS_GATEWAY_SESSION_DATABASE_URL` (and `AIS_TRANSCRIPT_SESSION_DATABASE_URL` for the shipper). Until the key exists and the
+variable is set, nothing changes. The cluster side is not part of this repository.
+
+`application_name` is `<workload>-session` and `<workload>-tx` on a split setup. On a single pool it is the plain `<workload>`, and
+only when `AIS_GATEWAY_PG_APPLICATION_NAME` asks for it. The LISTEN connection and the leader connection carry
+`<workload>-session` under the same rule.
+
+### Connection budget
+
+The session pool has its own size, `AIS_GATEWAY_SESSION_PG_POOL_MAX` (default 2). It serves only the refresh lock holders, and
+each holder pins one connection, so the session pool allows as many concurrent holders as it has connections. (Unsplit, a
+holder count is the pool size minus two free connections, as before.) Per replica, on a split setup:
+
+| Connection | Count | Route |
+| --- | --- | --- |
+| Transaction pool (`AIS_GATEWAY_PG_POOL_MAX`) | up to 6 | transaction |
+| Session pool (`AIS_GATEWAY_SESSION_PG_POOL_MAX`) | up to 2 | session |
+| LISTEN connection | 1 | session |
+| Leader connection | 1 (only with the credential store) | session |
+
+That is up to 10 client connections per replica, of which 4 are session connections. For a fleet of 6 replicas: up to 60
+client connections, of which 24 are session connections. Check both limits before the canary: the pooler `max_client_conn`
+must hold the 60 client connections, and Postgres `max_connections` must hold the server connections the session route takes
+(24 pinned ones, plus the transaction pooler's own `default_pool_size`). Pools open connections only on use, so idle
+replicas hold fewer.
+
+### Every use of the connection and its route
+
+| Use | Where | Route | Why |
+| --- | --- | --- | --- |
+| LISTEN and UNLISTEN (apps, home files, browser cluster, chat, heartbeat) | `pg-listen.ts` (`bunListenConn`, `SharedListener`) | session | A LISTEN lives on one connection. A pooler would drop it with the first server connection. |
+| Leader lock `pg_try_advisory_lock` on `sql.reserve()` | `pg-leader.ts` | session | A session advisory lock lasts as long as its connection. The connection stays open for the life of the process. |
+| Refresh lock: `reserve()`, `SET statement_timeout`, `pg_try_advisory_lock`, unlock, `RESET`, and the journal calls made while the lock is held | `pg-refresh-backend.ts` (`acquire`) | session | Same reason. The journal calls stay on the lock's connection so a holder never needs a second connection. |
+| `resolveFresh`, journal `summary`, journal `prune` | `pg-refresh-backend.ts` | transaction | Single statements that hold no state. `resolveFresh` runs on a pool on purpose, because the lock connection may be the broken one. |
+| Store reads and writes (apps, tokens, caps, usage, ledger, holds, reset log, credit cache) | `pg-store.ts`, `usage-readings.ts`, `reset-log.ts`, `reset-credit-cache.ts`, `hold-share.ts`, `ledger-buffer.ts` | transaction | Plain statements. The driver may use prepared statements (see `AIS_GATEWAY_PG_PREPARE`). |
+| `pg_notify` (apps, home files, browser, chat, heartbeat) | `pg-store.ts`, `home-store.ts`, `chat/bus.ts`, `browser/cluster.ts`, `pg-heartbeat.ts` | transaction | NOTIFY is one statement. It needs no session. |
+| Explicit transactions with `SET LOCAL` and `pg_try_advisory_xact_lock` (usage rollups) | `tools-rollup-pg.ts`, `projects-rollup-pg.ts` | transaction | The setting and the lock end with the transaction. |
+| Claim lock `pg_advisory_xact_lock` inside a transaction | `auto-reset-store.ts`, `chat/pg-chat-store.ts`, `chat/pg-favourites-store.ts`, `sessions/session-store.ts` | transaction | The lock only guards that one transaction. |
+| Migrations: one transaction with `pg_advisory_xact_lock`, `SET LOCAL lock_timeout` and savepoints | `pg-store.ts` (`migrate`) | transaction | Everything is inside one transaction. It opens its own pool and closes it at the end. |
+| Transcript index reads and the part commit transaction | `transcripts/index-store.ts`, `cli/gateway/transcript-ship.ts` | transaction | Plain statements and one short transaction. |
+| Console archive reads: `begin` with `SET LOCAL statement_timeout` | `server/transcripts/archive.ts`, `routes.ts` | transaction | Named `console-tx`. |
+| Session enrichment and session restore store | `sessions/enrich-setup.ts`, `sessions/session-store.ts` | transaction | They take the shared transaction pool. They run on the leader, but the leader flag comes from the session route, not from a statement of theirs. |
+| `store import`, `store prune`, `store sync` (direct database path) and `verify-host` | `cli/gateway/dispatch.ts`, `gateway/host-sync.ts`, `cli/sessions/verify-host.ts` | not routed | Short commands on one URL that the caller chooses. The direct path needs a direct or session-mode URL because it holds a refresh lock and a LISTEN. |
+| A component built without the shared listener (CLI and tests) that calls `sql.listen` on its own pool | `pg-store.ts`, `home-store.ts`, `browser/cluster.ts` | session | `serve` always passes the shared listener. The statement guard counts any other use on the transaction pool. |
+
+### Statement classes and the guard
+
+Every statement of a pool is counted by route and class (`pg-instrument.ts`, `pg-statement-class.ts`). The session-only
+classes are `listen`, `advisory_lock` (session-level locks and their unlocks; the `_xact_` forms are NOT in this class),
+`set` (`SET`, `SET SESSION`, `RESET`, and `set_config` unless its last argument is a literal `true`, so a parameter counts as
+session; `SET LOCAL` and `SET TRANSACTION` are NOT), `temp_table` (`CREATE TEMP TABLE`, `SELECT ... INTO TEMP`; a table that is
+named `temp` is not one) and `reserve`. Everything else is `other`. The classifier reads the text only, and it skips comments and
+the inside of string literals, quoted names and dollar quotes. It is a safety net and not a SQL parser.
+
+On the transaction route of a split setup a session-only statement is counted in
+`ais_database_session_statement_on_tx_total{workload,class}` and logged at most once per minute. It still runs, so the guard
+never turns a working call into an outage. Under `bun test` (`NODE_ENV=test`) it throws `SessionStatementOnTxRoute`.
+The proof for a canary is that this counter has no series.
+
+### Metrics
+
+The names are provisional. All of them are defined in `src/gateway/pg-db-metrics.ts` (`DB_METRIC_NAMES`), so a rename is one
+edit. The gateway and the shipper expose them on `/metrics`.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `ais_database_leader{workload,role}` | gauge | 1 when this replica holds the leader role (`role="gateway"`). |
+| `ais_database_notify_age_seconds{workload}` | gauge | Seconds since this process last received any NOTIFY. A synthetic NOTIFY every 5 s (`pg-heartbeat.ts`, channel `ais_db_heartbeat`) keeps it under about 6 s on a healthy listener. Alert when it grows. |
+| `ais_database_refresh_lock_busy_total{workload}` | counter | Refresh lock attempts that found the lock held (once per attempt, however long it polls). |
+| `ais_database_operation_seconds_bucket{workload,route,le}` (with `_sum`, `_count`) | histogram | Seconds one statement took, per route. |
+| `ais_database_statements_total{workload,route,class}` | counter | Statements by route and class. |
+| `ais_database_session_statement_on_tx_total{workload,class}` | counter | Session-only statements seen on the transaction route. The goal is that it stays at zero. |
+
+### Recovery
+
+- The LISTEN connection reports a close (Bun's `onclose`). The shared listener then opens a fresh connection, listens on
+  every channel again, and only then calls the reconnect handlers, so each component reads its state again and replays what
+  it missed. Before this change Bun re-listened by itself and no handler ran, so a notice sent during the gap was lost.
+  A close that arrives while a new connection is still opening is not ignored: the listener drops that connection and tries again.
+  This fix is the one behaviour change that is on with the session URL unset.
+- The leader lock is a session lock. If its connection dies, the connection reports the close (`onclose`) and the old leader
+  steps down at once, not at the next tick. The database frees the lock, and exactly one other replica takes it.
+- A reserved (pinned) connection is not recycled by the pool's `maxLifetime`. Bun replaces idle pool connections at that age
+  and leaves a reserved one alone. A pooler's own `server_lifetime` (3600 s by default) is a pooler setting: keep the
+  session route away from a pooler that enforces one on busy connections. `test/gateway/pg-recovery.test.ts` proves the driver
+  behaviour with a 1 s lifetime and the failover scenarios with fake and real drivers.
+
 ## Refresh guard
 
 The gateway alone refreshes account logins, and a provider rotates the refresh
@@ -3130,3 +3262,16 @@ Owner order, 25 Nov 2026. `ais` enforces it in three places.
   (`t3-telemetry-ticker.ts`). `ais gateway codex-home` also sets them.
 
 Never patch T3. A cluster T3 pod takes its env from the chart (`deployment.yaml`), not from `service.env`.
+
+### Go-live checklist (cluster team)
+
+Check each point before the session URL is set on a replica:
+
+1. The transaction pooler tracks prepared statements (`max_prepared_statements` in PgBouncer 1.21 or later), or the gateway runs with
+   `AIS_GATEWAY_PG_PREPARE=0` (the session route keeps prepared statements either way).
+2. `server_reset_query` and `DISCARD ALL` must never run on the session pool. They would drop the session locks and the LISTEN.
+3. The leader and LISTEN connections must be exempt from `server_lifetime` and the idle timeouts of the pooler, or use a direct
+   URL that has none. A reserved connection outlives the driver's `maxLifetime`, but a pooler timeout would still close it.
+4. The session URL is a direct or session-mode endpoint, never a transaction-mode one.
+5. The connection budget above fits `max_client_conn` and Postgres `max_connections` for all replicas.
+6. After the canary starts, `ais_database_session_statement_on_tx_total` has no series and `ais_database_notify_age_seconds` stays low.

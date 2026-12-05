@@ -131,6 +131,10 @@ Sync, data and upgrades:
   `src/shared/ais-home.ts`. Existing env overrides (`AIS_SYNC_CONFIG`,
   `AI_PROFILE_SWITCHER_REAL_BIN_DIR`) skip migration. Never auto-delete old
   backups. Backup commits must use the same pathspec as the staging step.
+- Database routes: session-only work (LISTEN, session advisory locks, persistent SET, temp tables, `reserve`) uses the
+  session route (`AIS_GATEWAY_SESSION_DATABASE_URL`); everything else is transaction-pooler safe. With the session URL
+  unset one pool serves both. Never run a session-only statement on the transaction pool
+  (`ais_database_session_statement_on_tx_total` must stay empty). Table and metrics: `docs/agents/gateway.md`, "Database routes".
 - `ais upgrade` installs deterministically (managed npm prefix / xAI installer);
   never trust exit codes alone, always re-probe `--version`; never use
   `--dangerously-allow-all-scripts`; native updaters only as capability-checked fallback.
