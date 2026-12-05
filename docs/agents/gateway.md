@@ -2154,7 +2154,7 @@ connection for its whole life cannot use it. The gateway therefore has two datab
 
 - ONE pool on the existing URL serves both kinds of work (route label `single`). It has the same size and options.
 - No `application_name` is sent. A pooler may reject an unknown startup parameter, and `pg-refresh-backend.ts` left it out on purpose.
-- The statement wrapper (`instrumentSql`) does not wrap any client, so no statement is counted or timed.
+- The main pool reports in-flight operations. Statement classification and timing stay off.
 - The synthetic NOTIFY heartbeat does not run: no timer and no extra statement.
 - The start order is the same.
 
@@ -2256,6 +2256,28 @@ edit. The gateway and the shipper expose them on `/metrics`.
 | `ais_database_operation_seconds_bucket{workload,route,le}`, `ais_database_operation_seconds_sum{workload,route}`, `ais_database_operation_seconds_count{workload,route}` | histogram | Seconds one statement took, per route. |
 | `ais_database_statements_total{workload,route,class}` | counter | Statements by route and class. |
 | `ais_database_session_statement_on_tx_total{workload,class}` | counter | Session-only statements seen on the transaction route. The goal is that it stays at zero. |
+
+The gateway, console and transcript shipper expose these PostgreSQL gauges on their existing `/metrics` paths:
+
+| Metric | Meaning |
+| --- | --- |
+| `ais_pg_pool_max{app}` | Configured connection limit of the long-lived pool. |
+| `ais_pg_operations_inflight{app}` | Started queries and transactions on the main pool that have not settled. |
+| `ais_pg_operations_inflight_peak{app}` | Highest in-flight count since process start. A scrape does not reset it. |
+| `ais_pg_dedicated_connection_up{app,kind}` | 1 when the gateway holds the dedicated connection, else 0. `kind` is `leader` or `listen`. |
+
+The `app` label is `gateway-node`, `console` or `transcript-ship` on the main pool. `gateway-node-session` reports the
+configured limit of the separate gateway session pool. The console reports its transcript archive pool once it loads.
+The shipper reports its index pool after the start steps succeed. The optional shipper session route carries no work.
+Short-lived migration pools are outside this scope. The dedicated connection gauges use `app="gateway-node"`.
+The leader gauge tracks the reserved connection from a successful reservation, even if another replica holds the lock.
+The LISTEN gauge reads 1 after the first successful subscription. It returns to 0 on a drop, close or final unsubscribe.
+
+The operation count includes time in Bun's queue. In-flight above the pool limit is a saturation signal for driver queuing.
+One transaction counts as one operation through commit or rollback. The statements inside it do not add
+to the count. Work on a reserved connection is outside this count. Bun SQL 1.4.4 keeps its open and idle counts and its
+queue private. Its close callback can run without a matching connect callback. Exact open, idle and waiting connection
+counts are unavailable through the public API.
 
 ### Recovery
 

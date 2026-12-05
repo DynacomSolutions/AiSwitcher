@@ -30,7 +30,7 @@ describe("route settings from the environment", () => {
     expect(dispatch).toContain("sessionUrlFromEnv(process.env, GATEWAY_SESSION_URL_ENV)");
     expect(dispatch).toContain("...(sessionDatabaseUrl ? { sessionDatabaseUrl } : {})");
     expect(gateway).toContain('const dbWorkload = workloadFromEnv(process.env, "gateway-node")');
-    expect(gateway).toContain("getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload })");
+    expect(gateway).toContain('getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload, metricsApp: "gateway-node" })');
     expect(gateway).toMatch(/getGatewayListener\(dbRoutes\.sessionUrl,\s*\{\s*workload: dbWorkload/);
     expect(gateway).toMatch(/new PgLeader\(dbRoutes\.sessionUrl,[^\n]*workload: dbWorkload/);
     expect(gateway).toMatch(/new PgRefreshBackend\(dbRoutes\.sessionUrl,\s*undefined,\s*dbRoutes\.session,[^\n]*holders: sessionPgPoolMax\(process\.env\)/);
@@ -67,7 +67,7 @@ describe("route settings from the environment", () => {
 
   test("the unsplit and transaction pools keep the existing size; the session pool has its own size (default 2)", () => {
     for (const route of ["tx", "single"] as const) {
-      const o = routePoolOptions("w", route, {}) as Record<string, unknown>;
+      const o = routePoolOptions("w", route, {});
       expect(o.max).toBe(pgPoolOptions({}, {}).max);
       expect(o.idleTimeout).toBe(pgPoolOptions({}, {}).idleTimeout);
       expect("prepare" in o).toBe(false);
@@ -151,7 +151,8 @@ describe("openDbRoutes", () => {
 
   test("with a session URL two pools open, each with its own name; both may use the same URL", async () => {
     const { open, made } = opener();
-    const routes = openDbRoutes({ txUrl: "postgres://pooler/db", sessionUrl: "postgres://pooler/db", workload: "gateway-node", env: {}, open, metrics: new DatabaseMetrics() });
+    const metrics = new DatabaseMetrics();
+    const routes = openDbRoutes({ txUrl: "postgres://pooler/db", sessionUrl: "postgres://pooler/db", workload: "gateway-node", metricsApp: "gateway-node", env: {}, open, metrics });
     expect(routes.split).toBe(true);
     expect(routes.session).not.toBe(routes.tx);
     expect(routes.features).toEqual({ split: true, named: true, instrument: true, heartbeat: true });
@@ -160,6 +161,10 @@ describe("openDbRoutes", () => {
       ["postgres://pooler/db", "gateway-node-tx"],
       ["postgres://pooler/db", "gateway-node-session"],
     ]);
+    expect(metrics.renderPgPools()).toContain('ais_pg_pool_max{app="gateway-node"} 6');
+    expect(metrics.renderPgPools()).toContain('ais_pg_pool_max{app="gateway-node-session"} 2');
+    expect(metrics.renderPgPools()).toContain('ais_pg_operations_inflight{app="gateway-node"} 0');
+    expect(metrics.renderPgPools().some((line) => line.startsWith('ais_pg_operations_inflight{app="gateway-node-session"}'))).toBe(false);
     await closeDbRoutes(routes);
     expect(made.map((m) => m.closed)).toEqual([1, 1]);
   });

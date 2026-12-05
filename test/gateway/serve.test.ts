@@ -1998,7 +1998,13 @@ describe("usage warm readiness", () => {
     expect(cold.status).toBe(503);
     expect(cold.text).toBe("warming usage cache\n");
     expect(g.ready()).toBe(false);
-    expect(await (await fetch(`${base(g)}/metrics`)).text()).toContain('ais_gateway_readiness_state{state="cold"} 1');
+    const coldMetrics = await metricsText(g);
+    expect(coldMetrics).toContain('ais_gateway_readiness_state{state="cold"} 1');
+    expect(coldMetrics).toMatch(/ais_pg_pool_max\{app="gateway-node"\} \d+/);
+    expect(coldMetrics).toContain('ais_pg_operations_inflight{app="gateway-node"} 0');
+    expect(coldMetrics).toContain('ais_pg_operations_inflight_peak{app="gateway-node"} 0');
+    expect(coldMetrics).toContain('ais_pg_dedicated_connection_up{app="gateway-node",kind="listen"} 0');
+    expect(coldMetrics).toContain('ais_pg_dedicated_connection_up{app="gateway-node",kind="leader"} 0');
     finish();
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
     const m = await metricsText(g);

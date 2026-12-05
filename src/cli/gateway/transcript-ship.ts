@@ -20,7 +20,7 @@ export async function runTranscriptShipCommand(): Promise<void> {
   }
   const log = (m: string): void => console.info(`transcript-ship: ${m}`);
   // The shipper holds no session state: every statement is a plain read or a short transaction, so it uses the transaction route.
-  const dbRoute = { txUrl: cfg.databaseUrl, sessionUrl: cfg.sessionDatabaseUrl, workload: workloadFromEnv(process.env, "transcript-ship") };
+  const dbRoute = { txUrl: cfg.databaseUrl, sessionUrl: cfg.sessionDatabaseUrl, workload: workloadFromEnv(process.env, "transcript-ship"), metricsApp: "transcript-ship" as const };
   // The start steps (migrations, the pool) run inside the loop with a back-off: a database that is down at start is retried
   // in this process and never ends it, so a dependency outage cannot make a container restart loop.
   const running = await runShipper(

@@ -38,12 +38,15 @@ describe("leader close hook (fake driver)", () => {
     const { open, made } = leaderDriver();
     const metrics = new DatabaseMetrics();
     const leader = new PgLeader("postgres://unused", 60_000, 50, { workload: "w", metrics, open });
+    expect(leader.connectionUp).toBe(false);
     await leader.tick();
+    expect(leader.connectionUp).toBe(true);
     expect(leader.isLeader()).toBe(true);
     expect(metrics.leaderValue("w", "gateway")).toBe(1);
 
     // The server closes the session. The driver calls `onclose`. No tick runs after that.
     (made[0]!.options as { onclose: () => void }).onclose();
+    expect(leader.connectionUp).toBe(false);
     expect(leader.isLeader()).toBe(false);
     expect(metrics.leaderValue("w", "gateway")).toBe(0);
     expect(made[0]!.closed).toBe(1);
@@ -52,6 +55,7 @@ describe("leader close hook (fake driver)", () => {
     await leader.tick();
     expect(leader.isLeader()).toBe(true);
     await leader.stop();
+    expect(leader.connectionUp).toBe(false);
   });
 
   test("closing the leader on purpose does not report a lost session", async () => {
@@ -124,24 +128,33 @@ describe("LISTEN close hook (fake driver)", () => {
   test("a close of the driver connection is reported: a new connection listens on every channel, then the components replay", async () => {
     const { open, made } = listenDriver();
     const listener = new SharedListener(bunListenConn("postgres://unused", { open, metrics: new DatabaseMetrics() }), quiet, 10);
+    expect(listener.connectionUp).toBe(false);
     const got: string[] = [];
     let replays = 0;
     listener.onReconnect(() => void (replays += 1));
-    await listener.listen("chan-a", (p) => got.push(p));
-    await listener.listen("chan-b", (p) => got.push(p));
+    const unsubscribeA = await listener.listen("chan-a", (p) => got.push(p));
+    const unsubscribeB = await listener.listen("chan-b", (p) => got.push(p));
+    expect(listener.connectionUp).toBe(true);
     made[0]!.listening.get("chan-a")!("one");
     expect(got).toEqual(["one"]);
 
     // The driver reports the close (a failover, a pooler restart). Without `onClose()` in this hook nothing below happens.
     (made[0]!.options as { onclose: () => void }).onclose();
+    expect(listener.connectionUp).toBe(false);
     await until(() => replays === 1);
     expect(replays).toBe(1);
+    expect(listener.connectionUp).toBe(true);
     expect(made).toHaveLength(2);
     expect(made[0]!.closed).toBeGreaterThanOrEqual(1);
     expect([...made[1]!.listening.keys()].sort()).toEqual(["chan-a", "chan-b"]);
     made[1]!.listening.get("chan-b")!("two");
     expect(got).toEqual(["one", "two"]);
+    await unsubscribeA();
+    expect(listener.connectionUp).toBe(true);
+    await unsubscribeB();
+    expect(listener.connectionUp).toBe(false);
     await listener.close();
+    expect(listener.connectionUp).toBe(false);
   });
 
   test("the close hook reports once, even when the driver calls it again", async () => {

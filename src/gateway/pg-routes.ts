@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { type DatabaseMetrics, type DbRouteLabel, databaseMetrics } from "./pg-db-metrics.ts";
+import { type DatabaseMetrics, type DbRouteLabel, type PgPoolApp, databaseMetrics } from "./pg-db-metrics.ts";
 import { createRouteGuard, instrumentSql, type RouteGuardOptions } from "./pg-instrument.ts";
 import { pgPoolOptions, sessionPgPoolMax } from "./pg-pool.ts";
 
@@ -14,7 +14,7 @@ import { pgPoolOptions, sessionPgPoolMax } from "./pg-pool.ts";
  *
  * The session URL comes from its own variable. When it is unset the gateway behaves as before: ONE pool on the single URL
  * serves both kinds of work (route label `single`), nothing is split, and nothing else changes: no `application_name`, no
- * statement wrapper, no synthetic NOTIFY. (One intended fix stays on: the LISTEN connection reports its close, so missed
+ * statement classification, no synthetic NOTIFY. (The LISTEN connection reports its close, so missed
  * notices are replayed. See `pg-listen.ts`.) When the session URL is set, two pools open (lazily: Bun connects on the
  * first statement), each with its own `application_name`, and the statement counters, guard and heartbeat run.
  *
@@ -102,7 +102,7 @@ export interface RoutePoolExtra {
  * Bun SQL options of one route. The unsplit pool and the transaction pool keep the existing size. The session pool has its
  * own size. `application_name` is added only when `named` (see `dbFeaturesFromEnv`; the default for an unsplit pool is off).
  */
-export function routePoolOptions(workload: string, route: DbRouteLabel, env: Env = process.env, extra: RoutePoolExtra = {}, named: boolean = dbFeaturesFromEnv(env, route !== "single").named): PgOptions {
+export function routePoolOptions(workload: string, route: DbRouteLabel, env: Env = process.env, extra: RoutePoolExtra = {}, named: boolean = dbFeaturesFromEnv(env, route !== "single").named): PgOptions & { max: number } {
   return {
     ...pgPoolOptions({}, env),
     ...(route === "session" ? { max: sessionPgPoolMax(env) } : {}),
@@ -134,6 +134,7 @@ export interface DbRoutesInit {
   workload: string;
   env?: Env;
   metrics?: DatabaseMetrics;
+  metricsApp?: Extract<PgPoolApp, "gateway-node" | "transcript-ship">;
   guard?: RouteGuardOptions;
   poolExtra?: { session?: RoutePoolExtra; tx?: RoutePoolExtra };
   /** Test seam: replaces `new SQL`. */
@@ -148,14 +149,28 @@ export function openDbRoutes(init: DbRoutesInit): DbRoutes {
   const split = init.sessionUrl !== undefined && init.sessionUrl !== "";
   const features = dbFeaturesFromEnv(env, split);
   const guard = createRouteGuard(metrics, init.guard);
-  const wrap = <T extends object>(sql: T, route: DbRouteLabel, withGuard: boolean): T => (features.instrument ? instrumentSql(sql, { workload: init.workload, route, metrics, ...(withGuard ? { guard } : {}) }) : sql);
+  const pool = (url: string, route: DbRouteLabel, extra?: RoutePoolExtra): SQL => {
+    const options = routePoolOptions(init.workload, route, env, extra, features.named);
+    const sql = open(url, options);
+    const app = route === "session" ? (init.metricsApp === "gateway-node" ? "gateway-node-session" : undefined) : init.metricsApp;
+    const main = app !== undefined && route !== "session";
+    const startOperation = app ? metrics.registerPool(app, options.max, main) : undefined;
+    if (!features.instrument && !main) return sql;
+    return instrumentSql(sql, {
+      workload: init.workload,
+      route,
+      metrics,
+      statements: features.instrument,
+      ...(route === "tx" ? { guard } : {}),
+      startOperation: main ? startOperation : undefined,
+    });
+  };
   if (!split) {
-    // The default setup: the plain pool of before, unwrapped, with no application_name.
-    const sql = wrap(open(init.txUrl, routePoolOptions(init.workload, "single", env, init.poolExtra?.tx, features.named)), "single", false);
+    const sql = pool(init.txUrl, "single", init.poolExtra?.tx);
     return { tx: sql, session: sql, split: false, txUrl: init.txUrl, sessionUrl: init.txUrl, workload: init.workload, features };
   }
-  const tx = wrap(open(init.txUrl, routePoolOptions(init.workload, "tx", env, init.poolExtra?.tx, features.named)), "tx", true);
-  const session = wrap(open(init.sessionUrl!, routePoolOptions(init.workload, "session", env, init.poolExtra?.session, features.named)), "session", false);
+  const tx = pool(init.txUrl, "tx", init.poolExtra?.tx);
+  const session = pool(init.sessionUrl!, "session", init.poolExtra?.session);
   return { tx, session, split: true, txUrl: init.txUrl, sessionUrl: init.sessionUrl!, workload: init.workload, features };
 }
 

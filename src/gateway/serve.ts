@@ -758,7 +758,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // The transaction pool serves every ordinary statement. The session route (LISTEN, the leader lock, the refresh locks)
   // uses `sessionDatabaseUrl`; when that is unset one pool on `databaseUrl` serves both, as before the split.
   const dbWorkload = workloadFromEnv(process.env, "gateway-node");
-  const dbRoutes = getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload });
+  const dbRoutes = getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload, metricsApp: "gateway-node" });
   const sharedSql = dbRoutes.tx;
   const sharedListener = getGatewayListener(dbRoutes.sessionUrl, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named });
   const inner = (hooks.openStore ?? ((url: string) => new PgGatewayStore(url, { sql: sharedSql, listener: sharedListener })))(opts.databaseUrl);
@@ -774,7 +774,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const runaway = new RunawayTracker(runawayFromEnv(process.env));
   metrics.sections.push(() => runaway.render(LIMITS_PROVIDERS));
   metrics.publicHostsConfigured(publicHosts.length);
-  metrics.sections.push(() => databaseMetrics.render());
   metrics.appNoticesUp = () => (store.listening ? 1 : 0);
   if (publicHosts.length === 0) console.warn("gateway: AIS_GATEWAY_PUBLIC_HOSTS is empty, so /metrics, /healthz, /readyz and /browser/pair answer on every host, including a public tunnel; set it to the public host names");
   const alerter = createAlerter(hooks.notify ?? stderrNotifier);
@@ -785,6 +784,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), fileStore: pgCreds?.fileStore === true }) : undefined;
   const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named }) : undefined;
+  metrics.sections.push(() => databaseMetrics.render({ leader: leader?.connectionUp ?? false, listen: sharedListener.connectionUp }));
   // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It runs only against a real store, and only when the
   // routes are split (or AIS_DATABASE_HEARTBEAT=1). With the session URL unset no timer and no extra statement exists.
   const heartbeat = hooks.openStore ? undefined : createNotifyHeartbeat(dbRoutes.features, { listener: sharedListener, notify: (channel, payload) => sharedSql`SELECT pg_notify(${channel}, ${payload})`, workload: dbWorkload, sender: process.env.HOSTNAME ?? "gateway" });
