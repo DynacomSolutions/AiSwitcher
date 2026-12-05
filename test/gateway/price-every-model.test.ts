@@ -94,6 +94,14 @@ describe("the vendor price rules", () => {
     expect(per("zai", "claude-haiku-5-5", "outputTokens")).toBeCloseTo(0.5, 6);
   });
 
+  test("an unknown Z.ai alias has no inferred price", () => {
+    const model = "claude-fable-5";
+    expect(per("zai", model, "inputTokens")).toBeUndefined();
+    const observed = [{ provider: "zai", model }];
+    const view = buildPricingResponse({ fetchedAt: 0, prices: {} }, observed, observed);
+    expect(view.models).toContainEqual(expect.objectContaining({ provider: "zai", model, source: "unpriced", used: true }));
+  });
+
   test("a Kimi model served by OpenCode Go uses the Moonshot price", () => {
     expect(per("opencode", "kimi-k3.1-pro", "inputTokens")).toBeCloseTo(2, 6);
     expect(per("opencode", "kimi-k3.1-pro", "outputTokens")).toBeCloseTo(10, 6);

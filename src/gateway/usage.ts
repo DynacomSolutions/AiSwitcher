@@ -1,5 +1,5 @@
 import "../identities/model-price-source.ts";
-import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, routeUpstreamModel } from "../identities/model-pricing.ts";
+import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, isUnknownZaiClaudeModel, routeUpstreamModel } from "../identities/model-pricing.ts";
 import type { UsageStyle } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 import { redactText, summariseErrorJson, type UpstreamErrorSummary } from "./upstream-error.ts";
@@ -682,6 +682,7 @@ export class UsageTap {
  */
 export function estimateCost(provider: GatewayProvider, c: UsageCounts): number | undefined {
   if (!c.model) return undefined;
+  if (provider === "zai" && isUnknownZaiClaudeModel(c.model)) return undefined;
   // A Claude name sent to Z.ai or Kimi is what the client sent, not what ran: price the model the route serves (routeUpstreamModel).
   const model = routeUpstreamModel(provider, c.model);
   if (provider === "zai") {

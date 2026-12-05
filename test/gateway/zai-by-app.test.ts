@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, REPLAY_LIMIT_BYTES, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { routeFor } from "../../src/gateway/routes.ts";
@@ -188,6 +188,34 @@ describe("an OpenAI-style zai app", () => {
 });
 
 describe("an Anthropic-style zai app", () => {
+  test.each(["claude-opus-5", "claude-sonnet-5-5", "claude-haiku-4-5-20260101"])("forwards the supported alias %s to Z.ai", async (model) => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = () => Response.json({});
+    const res = await post("agents-zai", "/v1/messages", { model, messages: [] });
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
+  });
+
+  test.each(["claude-3-opus-20240229", "claude-fable-5", "claude-sonnet-unknown"])("rejects the unknown alias %s before forwarding", async (model) => {
+    await addApp(app("agents-zai", "anthropic"));
+    const res = await post("agents-zai", "/v1/messages", { model, messages: [] });
+    expect(res.status).toBe(404);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("model_not_found");
+    expect(await res.json()).toMatchObject({ error: { type: "not_found_error", message: expect.stringContaining("unknown model for Z.ai") } });
+    expect(urls).toEqual([]);
+  });
+
+  test("rejects a body above the verification limit before forwarding", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    const res = await createGatewayApp(deps).request("http://gw.test/agents-zai/v1/messages", {
+      method: "POST",
+      body: '{"model":"claude-sonnet-5-5"}',
+      headers: { authorization: `Bearer ${tokens["agents-zai"]}`, "content-length": String(REPLAY_LIMIT_BYTES + 1) },
+    });
+    expect(res.status).toBe(413);
+    expect(urls).toEqual([]);
+  });
+
   test("POST /v1/messages goes to the Anthropic base with the anthropic tap", async () => {
     await addApp(app("agents-zai", "anthropic"));
     reply = () => new Response(ANTHROPIC_JSON, { headers: { "content-type": "application/json" } });
