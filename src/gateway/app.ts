@@ -17,7 +17,7 @@ import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayE
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
-import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
+import { clientFamily, sessionKeyFromBodyTailWithSource, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
@@ -35,6 +35,7 @@ import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type Re
 import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
+import type { PoolAffinity } from "./affinity.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
@@ -79,6 +80,8 @@ export interface GatewayDeps {
   kvCache?: HoardKvClient;
   /** Optional pre-built account state (tests). */
   accountState?: AccountState;
+  /** Pool session affinity (affinity.ts, docs/agents/gateway.md "Pool session affinity"). Absent, or a provider flag off: the normal pick, exactly as before. */
+  affinity?: PoolAffinity;
   /**
    * Gemini holds shared by every gateway replica (hold-share.ts). Absent: each replica keeps its own holds. A table that
    * cannot be reached never stops a request: the replica keeps its own holds.
@@ -630,6 +633,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let otelRouteKind = "model";
   // The client's own session id and tool family: a header read now, the body tail once the body is read.
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
+  /** True when the id came from a body `prompt_cache_key`: a client-chosen key that may be one value per user or project. Pool affinity ignores it (except for Codex). */
+  let sessionKeyIsCacheKey = false;
+  /** True when the id was an escaped `session_id` inside message text (not the client's own field). Pool affinity ignores it. */
+  let sessionKeyIsQuoted = false;
   const client = clientFamily(req.headers.get("user-agent"));
   // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
   const project = validProjectLabel(req.headers.get(PROJECT_HEADER));
@@ -676,6 +683,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Only a served request counts its tool errors: a client resends the same body after a refusal or a failure.
       ...(status === "ok" && toolErrors !== undefined ? { toolErrors } : {}),
       routeKind,
+      // `model` above is the served model (the upstream's own word); the name the client asked for stays apart.
+      ...(model ? { requestedModel: model } : {}),
     };
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
@@ -684,8 +693,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
+      // A served model-route request must carry a tap result. "absent" says it never reached the tap, so a silent drop shows in the log and the metric.
+      // A client abort or a stream error inside a 200 answer is no tap miss: the answer was cut, so it logs and counts "aborted". A Gemini countTokens call runs no model and has no usage.
+      const tapExpected = routeKind === "model" && httpStatus < 400 && geminiCall.method !== "countTokens";
+      const cut = status === "client_aborted" || status === "stream_error";
+      const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
+      if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent" });
       const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname } : {}), ...(loggedTap ? { tap: loggedTap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
@@ -977,7 +992,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (levelled !== publicCall.model) model = publicModel = levelled;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
-  if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes) ?? (app.provider === "gemini" ? sessionKeyFromGeminiBody(body.bytes) : undefined);
+  if (!sessionKey && body.kind === "buffered") {
+    const fromBody = sessionKeyFromBodyTailWithSource(body.bytes);
+    sessionKey = fromBody?.key;
+    sessionKeyIsCacheKey = fromBody?.cacheKey === true;
+    sessionKeyIsQuoted = fromBody?.quoted === true;
+    if (app.provider === "gemini" && (sessionKey === undefined || sessionKeyIsQuoted)) {
+      // No id in the tail, or only an id quoted in message text: the whole body is parsed for the client's own `request.sessionId`.
+      const own = sessionKeyFromGeminiBody(body.bytes);
+      if (own !== undefined) {
+        sessionKey = own;
+        sessionKeyIsCacheKey = false;
+        sessionKeyIsQuoted = false;
+      }
+    }
+  }
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
     deps.metrics.rejection(app.name, "model");
     return reject(413, "request too large to verify the model allowlist", identityForRow, model, undefined, "body_too_large");
@@ -1612,8 +1641,40 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
     }
   }
-  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model);
-  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model);
+  // Session affinity: a pool request with a session key prefers the member its session is pinned to. `pickIdentity` keeps that member only
+  // when it passes every normal check; otherwise the least-used pick runs. The lookup is fail-open and never refuses or delays the request.
+  const affinity = deps.affinity;
+  // Only an id known to name one conversation counts: a header id, or a body id other than `prompt_cache_key`. A `prompt_cache_key` is
+  // client-chosen and can be shared by every conversation of one user or project, so only Codex (whose key is the conversation id) may use it.
+  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && !sessionKeyIsQuoted && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
+  let pinned: string | undefined;
+  let affinityFailedOpen = false;
+  let pinReadAt: number | undefined;
+  if (affinity && affinitySession !== undefined) {
+    try {
+      const found = await affinity.lookup(app.provider, app.name, affinitySession);
+      pinned = found.member;
+      pinReadAt = found.readAt;
+      affinityFailedOpen = found.failOpen;
+    } catch {
+      affinityFailedOpen = true; // Fail open: the normal pick.
+    }
+    if (affinityFailedOpen) deps.metrics.affinity?.(app.name, app.provider, "fail_open");
+  }
+  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned);
+  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
+  if (affinity && affinitySession !== undefined && pinned !== undefined && !(pinReadAt !== undefined && affinity.recentRead(pinReadAt)) && "identity" in picked && picked.identity !== pinned) {
+    // The preferred member could not serve. This replica may hold an old copy of the pin (another replica can have moved it within the trust
+    // time), so read the store once, within the lookup budget, and prefer the stored member when it can serve. A lookup that read the store
+    // a moment ago (younger than the lookup budget) already has the stored pin: no second read (it would cost the budget twice). After a
+    // wait for a short hold the read is older, so the store is read again: another request of the session may have moved the pin.
+    const stored = await affinity.reread(app.provider, app.name, affinitySession);
+    if (stored !== undefined && stored !== pinned) {
+      pinned = stored;
+      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored);
+      if ("identity" in again) picked = again;
+    }
+  }
   if ("reject" in picked && picked.reject === "no-headroom" && app.target.kind === "pool") {
     // Nobody has headroom and a quota hold stands in the way. The hold only ends early on a live usage reading, and the
     // usage endpoint itself answers 429 for full accounts, so a reset spent out of band (or an early provider reset) would
@@ -2740,6 +2801,20 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   const httpStatus = up.status;
   const okStatus = refused ? "rejected" : httpStatus >= 400 ? "upstream_error" : "ok";
+  // A member served the request (a 2xx answer has started): it is the session's pin from now on, also after a failover. The pin is the member
+  // name as the pool lists it (`servedBy`). The ledger row names `canon(servedBy)`: the same name, because the pool lists canonical names.
+  // Only this moment pins; a refused or failed request never moves a pin. A 200 whose body later fails (`stream_error`) still pins: the
+  // member did answer, and waiting for the end of the stream would leave parallel requests of one session unpinned.
+  // A request whose lookup failed open records nothing: the real pin may still stand in the store.
+  if (affinity && affinitySession !== undefined && okStatus === "ok" && !affinityFailedOpen) {
+    let pinWritten = false;
+    try {
+      pinWritten = affinity.record(app.provider, app.name, affinitySession, servedBy, pinned);
+    } catch {
+      // Fail open: the response goes on.
+    }
+    deps.metrics.affinity?.(app.name, app.provider, !pinWritten ? "fail_open" : pinned === undefined ? "new" : pinned === servedBy ? "hit" : "repin");
+  }
   /** The provider's own words for a refusal, for the request log: the first bytes of the error body as it streams to the client. */
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {

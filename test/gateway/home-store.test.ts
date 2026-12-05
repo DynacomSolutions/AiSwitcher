@@ -236,7 +236,14 @@ if (!url && process.env.CI && !optOut) {
       expect([la, lb].filter(Boolean)).toHaveLength(1);
       const [leader, other] = la ? [a, b] : [b, a];
       await leader.stop();
-      expect(await other.tick()).toBe(true);
+      // The database frees the lock when the old session ends; wait for that condition, never a fixed delay.
+      const deadline = Date.now() + 15_000;
+      let took = await other.tick();
+      while (!took && Date.now() < deadline) {
+        await sleep(50);
+        took = await other.tick();
+      }
+      expect(took).toBe(true);
       await other.stop();
     });
   });
