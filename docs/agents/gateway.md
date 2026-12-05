@@ -3097,12 +3097,14 @@ It reads the archive index in the gateway database, as migration `0042` does.
 The gateway DaemonSet needs access to the same read-only transcript bucket as the console for this job.
 
 The scan covers Bangkok calendar days and leaves a 15-minute buffer for ingestion. It checkpoints each short time window after a successful write.
+The scan selects only ledger rows marked as model calls. It excludes metadata calls such as model lists.
 It reports matched and unmatched candidate counts and before and after sums for each provider and day. A partial report covers the processed part of today.
 Kimi's journal holds dated step starts and ends. The step end can hold uncached input, output, cache reads and cache writes.
 Kimi's normalised step usage has no separate reasoning count. Unknown reasoning stays NULL.
 The match requires the exact native session ID and one gateway request within one archive step window, with a 500 ms clock allowance.
 Incomplete steps, competing requests, duplicate ledger keys, missing sessions and incomplete archive reads leave candidates unmatched.
-SubQ's OpenCode sessions use SQLite, which the shipper excludes. SubQ candidates include requests with input but zero output. They remain unmatched.
+SubQ's Decisions endpoint bills input only and reports zero output tokens. The scan counts only rows with zero input from 2 to 5 December.
+SubQ's OpenCode sessions use SQLite, which the shipper excludes. Those candidates remain unmatched.
 
 The backup and ledger changes commit together. The ledger has no row ID. The job uses the unique combination of timestamp, provider, app and session.
 It recomputes estimated cost with the current price table. A missing price leaves NULL for the regular cost backfill.

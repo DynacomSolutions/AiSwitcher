@@ -3,6 +3,7 @@ import { estimateCostWarn, type UsageCounts } from "./usage.ts";
 import { matchKimiStep, MAX_KIMI_STEP_MS, type KimiStep } from "./transcripts/kimi-usage.ts";
 
 const START = Date.parse("2026-12-02T00:00:00+07:00");
+const SUBQ_END = Date.parse("2026-12-06T00:00:00+07:00");
 const END = Date.parse("2026-12-07T00:00:00+07:00");
 const DAY = 86_400_000;
 const SLICE = 900_000;
@@ -12,6 +13,7 @@ const PROVIDERS = ["kimi", "subq"] as const;
 type Provider = typeof PROVIDERS[number];
 
 interface Row {
+  candidate: boolean;
   ts: string;
   app: string;
   provider: Provider;
@@ -31,7 +33,6 @@ interface Row {
 type Counters = Required<Pick<UsageCounts, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens">>;
 const zero = (): Counters => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 });
 const fromRow = (r: Row): Counters => ({ inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens), cacheReadTokens: Number(r.cache_read_tokens), cacheWriteTokens: Number(r.cache_write_tokens), reasoningTokens: Number(r.reasoning_tokens ?? 0) });
-const eligible = (provider: Provider, tokens: Counters): boolean => tokens.outputTokens === 0 && (provider === "subq" || Object.values(tokens).every((n) => n === 0));
 function add(target: Counters, counts: Counters): void {
   for (const key of Object.keys(target) as Array<keyof Counters>) target[key] += counts[key];
 }
@@ -101,9 +102,8 @@ export class UsageRestore {
     const changes: Change[] = [];
     for (const row of rows) {
       if (!canWrite()) return true;
-      if (at(row) < cursor || at(row) >= until) continue;
+      if (!row.candidate) continue;
       const before = fromRow(row);
-      if (!eligible(row.provider, before)) continue;
       const summary = totals[row.provider];
       add(summary.before, before);
       const counts = await this.match(row, sessions);
@@ -131,6 +131,7 @@ export class UsageRestore {
   private logDay(start: number, totals: Totals, partial: boolean): void {
     const day = iso(start + 25_200_000).slice(0, 10);
     for (const provider of PROVIDERS) {
+      if (provider === "subq" && start >= SUBQ_END) continue;
       this.log(JSON.stringify({ event: "usage_restore_20261206", provider, day, dryRun: this.dryRun, partial, ...totals[provider] }));
     }
   }
@@ -156,21 +157,25 @@ export class UsageRestore {
       await tx`SET LOCAL statement_timeout = '2s'`;
       return tx<Row[]>`
         WITH batch AS MATERIALIZED (
-          SELECT * FROM gateway_usage
+          SELECT *, true AS candidate FROM gateway_usage
           WHERE ts >= ${iso(from)}::timestamptz AND ts < ${iso(until)}::timestamptz
-            AND provider IN ('kimi', 'subq') AND output_tokens = 0
-            AND (provider = 'subq' OR (input_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0))
+            AND route_kind = 'model' AND input_tokens = 0
+            AND (
+              (provider = 'subq' AND ts < ${iso(SUBQ_END)}::timestamptz)
+              OR (provider = 'kimi' AND output_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0)
+            )
           LIMIT ${ROW_LIMIT + 1}
         ), peers AS (
-          SELECT g.* FROM gateway_usage g
+          SELECT g.*, false AS candidate FROM gateway_usage g
           WHERE g.ts >= ${iso(from - margin)}::timestamptz AND g.ts < ${iso(until + margin)}::timestamptz
             AND g.provider = 'kimi'
-            AND NOT (g.ts >= ${iso(from)}::timestamptz AND g.ts < ${iso(until)}::timestamptz AND g.input_tokens = 0 AND g.output_tokens = 0
-                     AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0 AND coalesce(g.reasoning_tokens, 0) = 0)
+            AND (g.ts >= ${iso(from)}::timestamptz AND g.ts < ${iso(until)}::timestamptz AND g.route_kind = 'model'
+                 AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
+                 AND coalesce(g.reasoning_tokens, 0) = 0) IS NOT TRUE
             AND g.session_key IN (SELECT session_key FROM batch WHERE provider = 'kimi')
           LIMIT ${ROW_LIMIT + 1}
         )
-        SELECT ts::text, app, provider, session_key, client, model, status, route_kind, latency_ms,
+        SELECT candidate, ts::text, app, provider, session_key, client, model, status, route_kind, latency_ms,
           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens
         FROM (SELECT * FROM batch UNION ALL SELECT * FROM peers) AS rows
         LIMIT ${ROW_LIMIT + 1}`;
@@ -198,6 +203,7 @@ export class UsageRestore {
               g.cache_read_tokens, g.cache_write_tokens, g.reasoning_tokens, g.est_cost_usd
             FROM gateway_usage g JOIN plan p USING (ts, provider, app, session_key)
             WHERE g.ts >= ${iso(expected)}::timestamptz AND g.ts < ${iso(next.cursor)}::timestamptz
+              AND g.route_kind = 'model'
               AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
               AND coalesce(g.reasoning_tokens, 0) = 0
             RETURNING ts, provider, app, session_key
@@ -208,6 +214,7 @@ export class UsageRestore {
           FROM plan p JOIN backup b USING (ts, provider, app, session_key)
           WHERE g.ts = p.ts AND g.provider = p.provider AND g.app = p.app AND g.session_key = p.session_key
             AND g.ts >= ${iso(expected)}::timestamptz AND g.ts < ${iso(next.cursor)}::timestamptz
+            AND g.route_kind = 'model'
             AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
             AND coalesce(g.reasoning_tokens, 0) = 0
           RETURNING 1`;
