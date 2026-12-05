@@ -137,9 +137,16 @@ export function tokenSegments(totals: CubeTotals): Array<{ key: TokenSegmentKey;
   ];
 }
 
+/** Tokens of host rows inside an active model filter: their per-day model split is an estimate. Null when no model filter is active or none are in. */
+export function hostModelEstimate(rows: readonly CubeRow[], filter: CubeFilter): number | null {
+  if (!filter.models || filter.models.size === 0) return null;
+  const tokens = totalsOf(filterCube(rows, filter).filter((r) => r.source === "host")).tokens;
+  return tokens > 0 ? tokens : null;
+}
+
 const hasNoModel = (r: CubeRow): boolean => r.model === null || !isReportableModel(r.model);
 
-/** Tokens that an active model filter leaves out because the row has no model (host usage). Null when no model filter is active. */
+/** Tokens that an active model filter leaves out because the row names no real model. Null when no model filter is active. */
 export function modelLeftOut(rows: readonly CubeRow[], filter: CubeFilter): number | null {
   if (!filter.models || filter.models.size === 0) return null;
   return totalsOf(filterCube(rows, { ...filter, models: undefined }).filter(hasNoModel)).tokens;
@@ -245,6 +252,7 @@ export interface UsageView {
   chart: ChartData;
   models: ModelRow[];
   modelLeftOut: number | null;
+  hostModelEstimate: number | null;
   appLeftOut: number | null;
   undatedLeftOut: number | null;
   noModelLabel: string;
@@ -260,6 +268,7 @@ export function buildUsageView(cube: DecodedCube, state: UsageState, tree: Accou
     chart: buildChartData(rows, state.g, state.metric),
     models: modelRows(rows, cube.noModelLabel),
     modelLeftOut: modelLeftOut(cube.rows, filter),
+    hostModelEstimate: hostModelEstimate(cube.rows, filter),
     appLeftOut: appLeftOut(cube.rows, filter),
     undatedLeftOut: undatedLeftOut(cube.rows, filter),
     noModelLabel: cube.noModelLabel,

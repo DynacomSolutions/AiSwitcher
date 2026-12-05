@@ -253,6 +253,7 @@ export function spliceHostWithGateway(host: UsageResult, gateway: UsageResult, z
     const have = models.get(e.model);
     if (!have) { models.set(e.model, scaled); continue; }
     have.input += scaled.input; have.output += scaled.output; have.cacheRead += scaled.cacheRead; have.cacheWrite += scaled.cacheWrite; have.messageCount += scaled.messageCount; have.cost += scaled.cost;
+    mergeSpan(have, scaled);
   }
   for (const e of gw.entries) {
     const have = models.get(e.model);
@@ -299,6 +300,7 @@ export function combineHostRows(rows: UsageResult[]): UsageResult {
       const have = models.get(e.model);
       if (!have) { models.set(e.model, { ...e }); continue; }
       for (const f of NUMERIC_ENTRY_FIELDS) have[f] += e[f];
+      mergeSpan(have, e);
     }
   }
   const entries = [...models.values()];
@@ -518,6 +520,12 @@ export async function mergeGatewayUsage(
     merged.push(...added.map((row) => ({ ...row, ...(row.report ? { report: publicReport(row.report) } : {}) })));
   }
   return { ...(payload as object), results: merged };
+}
+
+/** Widens the first and last day of `have` by those of `add`: one model seen in several host rows spans all of them. */
+export function mergeSpan(have: { firstDay?: string; lastDay?: string }, add: { firstDay?: string; lastDay?: string }): void {
+  if (add.firstDay !== undefined && (have.firstDay === undefined || add.firstDay < have.firstDay)) have.firstDay = add.firstDay;
+  if (add.lastDay !== undefined && (have.lastDay === undefined || add.lastDay > have.lastDay)) have.lastDay = add.lastDay;
 }
 
 /** The day after a "YYYY-MM-DD" day. */

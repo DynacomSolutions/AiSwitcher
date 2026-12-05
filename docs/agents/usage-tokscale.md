@@ -507,6 +507,12 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
     in proportion to the model weights, limited to the span of each model, with parts below one token dropped. Exact:
     the total of an identity and a provider, and every gateway row. Estimate: the day split of a host model; the total of
     a model is exact only when the host day totals equal the sum of the model totals.
+    Method (`splitHostRows`): one pass over the host rows per field, in whole units (cost in millionths of a dollar).
+    Each model target is its weight scaled to the sum of the rows. Each row is shared by the pace a model still needs,
+    inside the bounds that keep an exact split reachable, and rounded by largest remainder, so a small model gets its
+    units later and every model with a target of one unit or more appears. Models count only inside their span. If the
+    rows pass `MAX_SERIES_ROWS`, the fold to week grain starts at the oldest week start that makes the count fit (never
+    newer than 180 days back), so day grain stays as long as the cap allows, and totals and models stay exact.
   - **No double count.** The cube is built from the merged `/api/usage` payload (`mergeGatewayUsageWithHistory` or the host
     scan) and the same gateway view behind it. The merge already cuts each provider and identity at its first gateway day.
     The cube follows that cut: a day with gateway rows takes them from the gateway, any other day is a host row. So the

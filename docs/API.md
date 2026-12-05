@@ -884,6 +884,12 @@ trailing aggregate row per provider where applicable:
   "cached": true, "stale": false, "lastError": "...", "lastErrorAt": "..." }
 ```
 
+A `report.entries[]` item built from imported host history may carry the optional
+`firstDay` and `lastDay` (`YYYY-MM-DD`): the first and last day that the history saw
+the model. When one model comes from several host rows, the span covers all of
+them. The day cube uses the span to place a model only on days inside it. Entries
+from a live host scan have no span.
+
 Retired identities stay in the report: their `identity` object carries
 `retired: true` and the numbers come from local session data only. No live
 call is made for them (no OAuth limits/extra-cost lookups, no AWS Cost

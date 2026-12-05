@@ -212,20 +212,24 @@ const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v)
 
 type ModelTotals = { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; messages: number; cost: number };
 const FIELDS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "messages", "cost"] as const;
+const NF = FIELDS.length;
 /** A weight below this share of its report total is float noise, not usage. */
 const WEIGHT_EPS = 1e-9;
-/** Cost parts are kept to a millionth of a dollar, so a share too small to matter makes no row. */
+/** Cost is allocated in millionths of a dollar, so a share below that makes no row. */
 const COST_UNIT = 1e6;
-const FIT_ROUNDS = 40;
 
 /**
  * Shares the host rows without a model (`rows[from..]`, source host, model -1) across the models of the report entries.
- * The weight of a model is its report total minus what the gateway ledger already holds for it, per field. A model
- * counts on a day only inside the first and last day its entry names (an entry with no span counts on every day; a day
- * where no model counts falls back to all models). Shares are fitted by iterative proportional scaling, so each row
- * keeps its value and each model gets close to its weight over all rows. Parts are rounded cumulatively with the rest
- * on the last active model, never below zero. A part that rounds to nothing in every field makes no row.
- * Returns null when nothing changes.
+ * One pass over the rows, per field in whole units (cost in millionths of a dollar):
+ *  - the target of a model is its weight (report total minus the ledger share) scaled to the sum of the rows, rounded
+ *    by largest remainder, so the targets add up to the rows exactly;
+ *  - a model counts on a dated row only inside the first and last day its entry names (an entry with no span counts
+ *    on every day, an undated row and a day with no active model use every model);
+ *  - each row is shared by the pace each model still needs (target left over the volume it can still receive), kept
+ *    inside the bounds that make an exact answer reachable (what it must take, what it can still take), and rounded by
+ *    largest remainder. The shortfall of a row stays in the target left, so small models get their units later.
+ * Every model with a target of one unit or more appears, and the rows add up to the original values. A field that no
+ * model carries stays on the row under no model. Returns null when nothing changes.
  */
 function splitHostRows(
   rows: Row[],
@@ -246,100 +250,139 @@ function splitHostRows(
     host.set(model, have);
   }
   const names = [...host.keys()].sort();
-  const weight = new Map<string, ModelTotals>();
-  const sums: ModelTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
-  for (const name of names) {
-    const h = host.get(name)!;
-    const g = gwByModel.get(name);
-    const w = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
-    for (const f of FIELDS) {
-      const diff = h[f] - (g?.[f] ?? 0);
-      w[f] = diff > WEIGHT_EPS * Math.max(h[f], g?.[f] ?? 0, 1) ? diff : 0;
-      sums[f] += w[f];
-    }
-    weight.set(name, w);
-  }
+  const n = names.length;
   const target: number[] = [];
   for (let i = from; i < rows.length; i++) if (rows[i]!.source === hostId && rows[i]!.model === -1) target.push(i);
-  if (target.length === 0 || names.length === 0 || FIELDS.every((f) => sums[f] <= RESIDUAL_EPS)) return null;
+  if (target.length === 0 || n === 0) return null;
+  const m = target.length;
 
-  const n = names.length;
-  // parts[row][model] is a Row built on first use.
-  const parts: Array<Map<number, Row>> = target.map(() => new Map());
-  const left: Row[] = target.map((i) => ({ ...rows[i]! }));
-  for (const f of FIELDS) {
-    if (sums[f] <= RESIDUAL_EPS) continue;
-    const w = names.map((name) => weight.get(name)![f]);
-    const live = w.map((x) => x > 0);
-    const values = target.map((i) => rows[i]![f]);
-    const total = values.reduce((a, b) => a + b, 0);
-    if (total <= 0) continue;
-    // The share matrix: a model counts on a dated row only inside its span.
-    const x: Float64Array[] = target.map((i, k) => {
-      const day = rows[i]!.day;
-      const row = new Float64Array(n);
-      let any = false;
-      if (day !== null && values[k]! > 0) {
-        names.forEach((name, j) => {
-          const m = host.get(name)!;
-          if (live[j] && (m.first === undefined || day >= m.first) && (m.last === undefined || day <= m.last)) { row[j] = w[j]!; any = true; }
-        });
-      }
-      if (!any) names.forEach((_, j) => { if (live[j]) row[j] = w[j]!; });
-      return row;
+  // Weights per field and model, and the sum of the rows per field.
+  const weight = new Float64Array(NF * n);
+  const wsum = new Float64Array(NF);
+  names.forEach((name, j) => {
+    const h = host.get(name)!;
+    const g = gwByModel.get(name);
+    FIELDS.forEach((f, fi) => {
+      const diff = h[f] - (g?.[f] ?? 0);
+      const w = diff > WEIGHT_EPS * Math.max(h[f], g?.[f] ?? 0, 1) ? diff : 0;
+      weight[fi * n + j] = w;
+      wsum[fi] += w;
     });
-    const want = w.map((v) => (v / sums[f]) * total);
-    const scaleRows = () => {
-      for (let k = 0; k < x.length; k++) {
-        let s = 0;
-        for (let j = 0; j < n; j++) s += x[k]![j]!;
-        const r = s > 0 ? values[k]! / s : 0;
-        for (let j = 0; j < n; j++) x[k]![j]! *= r;
-      }
-    };
-    scaleRows();
-    for (let round = 0; round < FIT_ROUNDS; round++) {
-      for (let j = 0; j < n; j++) {
-        let c = 0;
-        for (let k = 0; k < x.length; k++) c += x[k]![j]!;
-        if (c <= 0 || want[j]! <= 0) continue;
-        const r = want[j]! / c;
-        for (let k = 0; k < x.length; k++) x[k]![j]! *= r;
-      }
-      scaleRows();
-    }
-    // Round each row cumulatively over its active models. The last one takes the rest.
-    target.forEach((i, k) => {
-      const src = rows[i]!;
-      const value = values[k]!;
-      if (value <= 0) return;
-      let last = -1;
-      for (let j = n - 1; j >= 0; j--) if (x[k]![j]! > 0) { last = j; break; }
-      if (last < 0) return;
-      let prev = 0;
-      let cum = 0;
-      for (let j = 0; j <= last; j++) {
-        cum += x[k]![j]! / value;
-        const raw = j === last ? value : value * Math.min(1, cum);
-        const upto = j === last ? value : Math.min(value, f === "cost" ? Math.round(raw * COST_UNIT) / COST_UNIT : Math.round(raw));
-        const part = Math.max(0, upto - prev);
-        prev = Math.max(prev, upto);
-        if (part === 0) continue;
-        const row = parts[k]!.get(j) ?? { ...src, model: modelId(names[j]!), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
-        row[f] = part;
-        parts[k]!.set(j, row);
-      }
-      left[k]![f] = 0;
-    });
+  });
+  const scale = FIELDS.map((f) => (f === "cost" ? COST_UNIT : 1));
+  const total = new Float64Array(NF);
+  for (const i of target) FIELDS.forEach((f, fi) => { total[fi] += rows[i]![f] * scale[fi]!; });
+  const live = new Uint8Array(NF); // Is any model able to carry this field?
+  FIELDS.forEach((_, fi) => { live[fi] = wsum[fi]! > RESIDUAL_EPS && total[fi]! > 0 ? 1 : 0; });
+  if (!live.some((x) => x === 1)) return null;
+
+  // Targets by largest remainder.
+  const need = new Float64Array(NF * n);
+  for (let fi = 0; fi < NF; fi++) {
+    if (!live[fi]) continue;
+    const want: number[] = [];
+    let floorSum = 0;
+    for (let j = 0; j < n; j++) { const v = (weight[fi * n + j]! / wsum[fi]!) * total[fi]!; want.push(v); need[fi * n + j] = Math.floor(v); floorSum += Math.floor(v); }
+    let left = Math.round(total[fi]!) === total[fi] || Math.abs(Math.round(total[fi]!) - total[fi]!) < 1e-6 ? Math.round(total[fi]!) - floorSum : Math.floor(total[fi]!) - floorSum;
+    const order = want.map((v, j) => j).filter((j) => weight[fi * n + j]! > 0).sort((a, b) => (want[b]! - Math.floor(want[b]!)) - (want[a]! - Math.floor(want[a]!)) || a - b);
+    for (let k = 0; left >= 1 && order.length > 0; k = (k + 1) % order.length) { need[fi * n + order[k]!]! += 1; left -= 1; }
   }
+
+  // Which models count on which row, and the volume each can still receive.
+  const active = new Uint8Array(m * n);
+  const room = new Float64Array(NF * n);
+  for (let k = 0; k < m; k++) {
+    const day = rows[target[k]!]!.day;
+    let any = false;
+    if (day !== null) {
+      for (let j = 0; j < n; j++) {
+        const h = host.get(names[j]!)!;
+        if ((h.first === undefined || day >= h.first) && (h.last === undefined || day <= h.last)) { active[k * n + j] = 1; any = true; }
+      }
+    }
+    if (!any) for (let j = 0; j < n; j++) active[k * n + j] = 1;
+    for (let fi = 0; fi < NF; fi++) {
+      if (!live[fi]) continue;
+      const v = rows[target[k]!]![FIELDS[fi]!] * scale[fi]!;
+      for (let j = 0; j < n; j++) if (active[k * n + j] && weight[fi * n + j]! > 0) room[fi * n + j] += v;
+    }
+  }
+
   const at = new Map<number, number>();
   target.forEach((i, k) => at.set(i, k));
   const result: Row[] = [];
+  const share = new Float64Array(n);
+  const lo = new Float64Array(n);
+  const hi = new Float64Array(n);
+  const part = new Float64Array(NF * n);
+  const free = new Uint8Array(n);
+  const taken = new Uint8Array(n);
+  const idx: number[] = [];
   for (let i = from; i < rows.length; i++) {
     const k = at.get(i);
-    if (k === undefined) { result.push(rows[i]!); continue; }
-    for (const row of parts[k]!.values()) if (!isEmptyRow(row)) result.push(row);
-    if (!isEmptyRow(left[k]!)) result.push(left[k]!);
+    const src = rows[i]!;
+    if (k === undefined) { result.push(src); continue; }
+    part.fill(0);
+    const rest = { ...src };
+    for (let fi = 0; fi < NF; fi++) {
+      if (!live[fi]) continue;
+      const u = src[FIELDS[fi]!] * scale[fi]!;
+      if (u <= 0) continue;
+      idx.length = 0;
+      for (let j = 0; j < n; j++) if (active[k * n + j] && weight[fi * n + j]! > 0) idx.push(j);
+      if (idx.length === 0) continue;
+      let rateSum = 0;
+      for (const j of idx) {
+        const r = Math.max(0, need[fi * n + j]!);
+        const v = room[fi * n + j]!;
+        lo[j] = Math.max(0, r - (v - u));
+        hi[j] = Math.min(r, u);
+        share[j] = v > 0 ? r / v : 0;
+        rateSum += share[j]!;
+      }
+      if (rateSum <= 0) { for (const j of idx) { share[j] = weight[fi * n + j]!; rateSum += share[j]!; } }
+      for (const j of idx) { share[j] = (u * share[j]!) / rateSum; free[j] = 1; }
+      // Keep each share inside its bounds, moving the difference to the models that are still free.
+      for (let pass = 0; pass < 6; pass++) {
+        for (const j of idx) if (free[j]) { if (share[j]! < lo[j]!) { share[j] = lo[j]!; free[j] = 0; } else if (share[j]! > hi[j]!) { share[j] = hi[j]!; free[j] = 0; } }
+        let sum = 0;
+        let freeSum = 0;
+        for (const j of idx) { sum += share[j]!; if (free[j]) freeSum += share[j]!; }
+        const diff = u - sum;
+        if (Math.abs(diff) < 1e-9 || freeSum <= 0) break;
+        for (const j of idx) if (free[j]) share[j] = share[j]! + (diff * share[j]!) / freeSum;
+      }
+      // Whole units by largest remainder. The shares add up to the value to rounding error.
+      let floors = 0;
+      for (const j of idx) { const fl = Math.floor(share[j]! + 1e-9); part[fi * n + j] = fl; floors += fl; }
+      let left = u - floors;
+      // The units left go to the largest fractions, one pass per round (a round gives at most one unit to each model).
+      let top = idx[0]!;
+      while (left >= 1 - 1e-9) {
+        taken.fill(0);
+        for (let r = 0; r < idx.length && left >= 1 - 1e-9; r++) {
+          let best = -1;
+          let bestFrac = -1;
+          for (const j of idx) { if (taken[j]) continue; const fr = share[j]! - Math.floor(share[j]! + 1e-9); if (fr > bestFrac) { bestFrac = fr; best = j; } }
+          if (best < 0) break;
+          taken[best] = 1; part[fi * n + best]! += 1; left -= 1;
+        }
+      }
+      for (const j of idx) if (share[j]! > share[top]!) top = j;
+      if (left > 1e-9) part[fi * n + top]! += left;
+      for (const j of idx) need[fi * n + j]! -= part[fi * n + j]!;
+      for (let j = 0; j < n; j++) if (active[k * n + j] && weight[fi * n + j]! > 0) room[fi * n + j]! -= u;
+      (rest as unknown as Record<string, number>)[FIELDS[fi]!] = 0;
+    }
+    for (let j = 0; j < n; j++) {
+      let any = false;
+      for (let fi = 0; fi < NF; fi++) if (part[fi * n + j]! !== 0) { any = true; break; }
+      if (!any) continue;
+      const row: Row = { ...src, model: modelId(names[j]!), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+      for (let fi = 0; fi < NF; fi++) (row as unknown as Record<string, number>)[FIELDS[fi]!] = part[fi * n + j]! / scale[fi]!;
+      result.push(row);
+    }
+    if (!isEmptyRow(rest)) result.push(rest);
   }
   return result;
 }
@@ -565,7 +608,23 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
   let finalRows = rows;
   let segments: UsageSeriesSegment[] = first && last ? [{ from: first, to: last, grain: "day" }] : [];
   if (rows.length > maxRows && first && last) {
-    const cutoff = addDays(now.toISOString().slice(0, 10), -(input.weekAfterDays ?? WEEK_AFTER_DAYS));
+    const limit = addDays(now.toISOString().slice(0, 10), -(input.weekAfterDays ?? WEEK_AFTER_DAYS));
+    // Fold as few old days as the cap needs: the oldest week start, up to `limit`, whose row count fits. Rows are sorted by day.
+    const weekOf = new Map<string, string>();
+    const wk = (day: string): string => { let w = weekOf.get(day); if (w === undefined) { w = weekStart(day); weekOf.set(day, w); } return w; };
+    const candidates = [...new Set(rows.filter((r) => r.day !== null && r.day <= limit).map((r) => wk(r.day!)))].filter((d) => d < limit).sort().concat(limit);
+    let cutoff = limit;
+    const nUndated = rows.reduce((c, r) => c + (r.day === null ? 1 : 0), 0);
+    const keys = new Set<string>();
+    let ptr = nUndated;
+    for (const c of candidates) {
+      while (ptr < rows.length && rows[ptr]!.day! < c) {
+        const r = rows[ptr]!;
+        keys.add(`${wk(r.day!)}|${r.provider}|${r.identity}|${r.pool}|${r.app}|${r.consumer}|${r.model}|${r.source}|${r.costKind}`);
+        ptr += 1;
+      }
+      if (nUndated + (rows.length - ptr) + keys.size <= maxRows) { cutoff = c; break; }
+    }
     const undated: Row[] = [];
     const merged = new Map<string, Row>();
     const kept: Row[] = [];

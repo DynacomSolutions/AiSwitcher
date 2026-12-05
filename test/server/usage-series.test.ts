@@ -92,7 +92,7 @@ test("filtering by one model gives exactly that model's tokens, with the exact t
   expect(bucketCube(sonnet, "day").map((b) => [b.key, b.tokens])).toEqual([["2026-11-18", 65], ["2026-11-19", 13]]);
   // Another model of the same day is not in it.
   expect(totalsOf(filterCube(rows, { models: new Set(["opus-x"]) })).tokens).toBe(15);
-  // A model filter keeps the host rows that took this model out of this filter: here the host model is old-model.
+  // Every row of this filter is a gateway row: the only host model, old-model, is not sonnet-x.
   expect(sonnet.every((r) => r.source === "gateway")).toBe(true);
   // App and consumer filters are exact too.
   expect(totalsOf(filterCube(rows, { apps: new Set(["t3-claude-m1"]), models: new Set(["sonnet-x"]) })).tokens).toBe(9);
@@ -427,22 +427,97 @@ test("when the host days and the model totals differ, the identity total stays e
   expect(totalsOf(rows.filter((r) => r.model === "b")).input).toBe(60);
 });
 
-test("a large host history keeps day grain and a bounded row count", () => {
+const history1871 = (n: number, entries: () => Entry[]) => {
   const results = [];
   const start = Date.parse("2021-10-01T00:00:00Z");
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < n; i++) {
     const days: Record<string, number[]> = {};
     for (let d = 0; d < 1871; d++) days[new Date(start + d * 86_400_000).toISOString().slice(0, 10)] = [1000, 500, 0, 0, 3, 1.5];
-    const entries: Entry[] = [{ model: "big-a", input: 1_000_000, output: 500_000, cost: 1000 }, { model: "big-b", input: 1_000_000, output: 500_000, cost: 1000 }];
-    // Eighteen models whose share is far below one token a day: they must not make a row on every day.
-    for (let m = 0; m < 18; m++) entries.push({ model: `tiny-${m}`, input: 1, output: 1, messageCount: 1, cost: 1e-9 });
-    results.push(hostResult("anthropic", `big-${i}`, entries, days));
+    results.push(hostResult("anthropic", `big-${i}`, entries(), days));
   }
+  return results;
+};
+
+test("a large host history keeps a bounded row count and every model, within a time budget", () => {
+  // Two big models and eighteen whose share is far below one token a day: they appear, but not on every day.
+  const results = history1871(7, () => {
+    const e: Entry[] = [{ model: "big-a", input: 1_000_000, output: 500_000, cost: 1000 }, { model: "big-b", input: 1_000_000, output: 500_000, cost: 1000 }];
+    for (let m = 0; m < 18; m++) e.push({ model: `tiny-${m}`, input: 900, output: 450, messageCount: 10, cost: 0.5 });
+    return e;
+  });
   const t0 = performance.now();
   const cube = cubeOf(results);
   const ms = performance.now() - t0;
   const res = sliceUsageSeries(cube);
+  const rows = decodeUsageSeries(res).rows;
   expect(res.rows).toBeLessThan(200_000);
-  expect(res.segments.every((s) => s.grain === "day")).toBe(true);
-  expect(ms).toBeLessThan(15_000);
+  // The oldest weeks may fold to fit the cap, never the newest 180 days, and no model is lost.
+  expect(res.segments[res.segments.length - 1]!.grain).toBe("day");
+  for (let i = 0; i < 7; i++) {
+    const mine = rows.filter((r) => r.identity === `big-${i}`);
+    expect(new Set(mine.map((r) => r.model)).size).toBe(20);
+    expect(totalsOf(mine.filter((r) => r.model === "tiny-3")).input).toBeGreaterThanOrEqual(899);
+    expect(totalsOf(mine.filter((r) => r.model === "tiny-3")).messages).toBeGreaterThanOrEqual(9);
+  }
+  expect(ms).toBeLessThan(2000);
+});
+
+test("twenty equal models without spans over seven identities: totals exact, no model lost, the fold only as far as the cap needs", () => {
+  const results = history1871(7, () => Array.from({ length: 20 }, (_, m) => ({ model: `eq-${m}`, input: 100_000, output: 50_000, cost: 100 })));
+  const cube = cubeOf(results);
+  const res = sliceUsageSeries(cube);
+  const rows = decodeUsageSeries(res).rows;
+  expect(res.rows).toBeLessThanOrEqual(200_000);
+  for (let i = 0; i < 7; i++) {
+    const mine = rows.filter((r) => r.identity === `big-${i}`);
+    expect(new Set(mine.map((r) => r.model)).size).toBe(20);
+    // The report total (2,000,000) is the identity total: the host days hold 1,871,000 and the rest is an undated row.
+    expect(totalsOf(mine).input).toBe(2_000_000);
+    expect(totalsOf(mine.filter((r) => r.model === "eq-7")).input).toBeGreaterThan(1871 * 1000 / 20 - 20);
+  }
+  // The newest 180 days stay at day grain.
+  expect(res.segments[res.segments.length - 1]!.grain).toBe("day");
+});
+
+test("a small model carries its rounding across the rows: every model appears and each lands on its target", () => {
+  const days: Record<string, number[]> = {};
+  const start = Date.parse("2021-10-01T00:00:00Z");
+  for (let d = 0; d < 1871; d++) days[new Date(start + d * 86_400_000).toISOString().slice(0, 10)] = [10, 0, 0, 0, 3, 0];
+  const mk = (name: string, input: number, msg: number): Entry => ({ model: name, input, output: 0, messageCount: msg, cost: 0 });
+  const cube = cubeOf([hostResult("anthropic", "sm", [mk("big", 18_000, 3000), mk("tiny", 900, 10)], days)]);
+  const rows = hostRowsOf(cube, "sm");
+  const tiny = totalsOf(rows.filter((r) => r.model === "tiny"));
+  expect(tiny.messages).toBeGreaterThanOrEqual(1);
+  // The report holds 18,900 tokens (the host days 18,710, the rest is undated): tiny lands on 900.
+  expect(Math.abs(tiny.input - 900)).toBeLessThanOrEqual(0.5);
+  expect(totalsOf(rows).input).toBe(18_900);
+  // Three messages a day over five equal models: about 1122.6 each (whole units: 1122 or 1123), never 1871, 0, 1871, 0, 1871.
+  const eq = Array.from({ length: 5 }, (_, j) => mk(`e${j}`, 1000, 100));
+  const days3: Record<string, number[]> = {};
+  for (let d = 0; d < 1871; d++) days3[new Date(start + d * 86_400_000).toISOString().slice(0, 10)] = [5, 0, 0, 0, 3, 0];
+  const rows3 = hostRowsOf(cubeOf([hostResult("anthropic", "e3", eq, days3)]), "e3");
+  for (let j = 0; j < 5; j++) expect(Math.abs(totalsOf(rows3.filter((r) => r.model === `e${j}`)).messages - 1122.6)).toBeLessThan(1);
+  expect(totalsOf(rows3).messages).toBe(1871 * 3);
+});
+
+test("models with overlapping spans land exactly on their totals when an exact split exists", () => {
+  const days: Record<string, number[]> = {};
+  const list = Array.from({ length: 20 }, (_, i) => dayOf(i));
+  for (const d of list) days[d] = [100_000, 0, 0, 0, 1, 0];
+  const cube = cubeOf([hostResult("anthropic", "ov", [
+    { model: "opus", input: 1_000_000, output: 0, cost: 0, firstDay: list[0]!, lastDay: list[19]! },
+    { model: "sonnet", input: 1_000_000, output: 0, cost: 0, firstDay: list[10]!, lastDay: list[19]! },
+  ], days)]);
+  const rows = hostRowsOf(cube, "ov");
+  expect(totalsOf(rows.filter((r) => r.model === "opus")).input).toBe(1_000_000);
+  expect(totalsOf(rows.filter((r) => r.model === "sonnet")).input).toBe(1_000_000);
+  expect(rows.filter((r) => r.model === "sonnet" && r.day! < list[10]!)).toEqual([]);
+});
+function dayOf(i: number): string { return new Date(Date.parse("2026-10-01T00:00:00Z") + i * 86_400_000).toISOString().slice(0, 10); }
+
+test("the host history merge widens the span of a model that appears in several host rows", async () => {
+  const { combineHostRows } = await import("../../src/server/gateway-usage.ts");
+  const e = (first: string, last: string) => ({ provider: "anthropic", identity: { name: "sp2" }, report: { entries: [{ client: "host", model: "m", provider: "anthropic", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 1, cost: 0, firstDay: first, lastDay: last }], totalInput: 1, totalOutput: 1, totalCacheRead: 0, totalCacheWrite: 0, totalMessages: 1, totalCost: 0 } });
+  const merged = combineHostRows([e("2026-02-01", "2026-03-01"), e("2026-01-01", "2026-02-15")] as never) as { report: { entries: Array<{ firstDay?: string; lastDay?: string; input: number }> } };
+  expect(merged.report.entries[0]).toMatchObject({ firstDay: "2026-01-01", lastDay: "2026-03-01", input: 2 });
 });
