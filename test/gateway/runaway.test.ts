@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
@@ -191,9 +192,21 @@ describe("runaway through the proxy", () => {
       const runLines = logs.filter((l) => l.includes('"event":"runaway_session"'));
       expect(runLines).toHaveLength(1);
       const parsed = JSON.parse(runLines[0]!);
-      expect(parsed).toMatchObject({ session: SESSION, identity: "id1", provider: "claude", reasons: ["requests"] });
+      expect(parsed).toMatchObject({
+        session: createHash("sha256").update(SESSION).digest("hex").slice(0, 12),
+        identity: "id1",
+        provider: "claude",
+        requests: 5,
+        tokens: 230,
+        windowSeconds: 600,
+        reasons: ["requests"],
+      });
+      expect(runLines[0]).not.toContain(SESSION);
       expect(runLines[0]).not.toContain("CANARY_PROMPT_TEXT");
       await ledger.close();
+      const rows = await store.usageBySession(new Date(0), undefined, {});
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ sessionKey: SESSION, identity: "id1", turns: 8 });
     } finally {
       await upstream.stop(true);
     }
