@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { filterProjectRows, groupProjects, ledgerNotes, NO_PROJECT_LABEL, projectCoverage } from "../src/lib/usage-projects";
+import { filterProjectRows, groupProjects, ledgerNotes, NO_PROJECT_LABEL, projectTotals } from "../src/lib/usage-projects";
 import type { UsageProjectRow } from "../src/types/api";
 
 const row = (extra: Partial<UsageProjectRow>): UsageProjectRow => ({
@@ -40,13 +40,13 @@ describe("ledger rows in the Projects, Repos and Orgs tabs", () => {
     }
   });
 
-  test("the provider, identity and period filters apply and coverage sums the cost", () => {
-    const now = Date.parse("2026-12-03T12:00:00Z");
-    expect(filterProjectRows(rows, { provider: "codex", identity: "all", since: 0 }, now)).toEqual([]);
+  test("the provider, identity and period filters apply and the totals include unlabelled rows", () => {
+    const range = { from: "2026-11-27", to: "2026-12-03" };
+    expect(filterProjectRows(rows, { provider: "codex", identity: "all" }, {})).toEqual([]);
     const old = row({ date: "2026-10-01" });
-    expect(filterProjectRows([...rows, old], { provider: "all", identity: "alice", since: 7 }, now)).toHaveLength(rows.length);
-    expect(filterProjectRows([...rows, old], { provider: "all", identity: "alice", since: 0 }, now)).toHaveLength(rows.length + 1);
-    expect(projectCoverage(rows, 20)).toEqual({ projectsCost: 10, usageCost: 20, remainder: 10 });
+    expect(filterProjectRows([...rows, old], { provider: "all", identity: "alice" }, range)).toHaveLength(rows.length);
+    expect(filterProjectRows([...rows, old], { provider: "all", identity: "alice" }, {})).toHaveLength(rows.length + 1);
+    expect(projectTotals(groupProjects(rows, "org"))).toEqual({ tokens: 72, count: 12, cost: 10 });
   });
 });
 

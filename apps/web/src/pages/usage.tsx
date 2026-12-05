@@ -27,7 +27,7 @@ import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hook
 import { useUrlState } from "@/lib/url-state";
 import { expandSelection, type AccountTree } from "@/lib/account-tree";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { applyPeriod, periodLabel } from "@/lib/usage-period";
+import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
 import { decodeUsageSeries } from "@/lib/usage-cube";
 import {
   activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
@@ -48,6 +48,8 @@ const METRICS: { value: UsageMetric; label: string }[] = [
   { value: "tokens", label: "Tokens" },
   { value: "cost", label: "Cost" },
 ];
+
+const SOURCES_FALLBACK_ZONE = "Asia/Bangkok";
 
 /** Compact dollar ticks for the cost axis: $0.50, $12, $1.2K. */
 const AXIS_MONEY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2 });
@@ -94,7 +96,7 @@ function shortReason(error: string): string {
 
 /** The real-cost cell aligned under the Notes column (this table's real-spend
  * slot, the same place kimi's overage rides): REAL AWS-reported spend plus
- * the compact budget context, never in the Est. cost column. An errored
+ * the compact budget context, never in the Estimated cost column. An errored
  * query reads "unavailable": a missing real figure is not a zero. */
 function realCostValue(real: RealCostInfo): string {
   if (real.monthToDateUsd === undefined) {
@@ -258,8 +260,8 @@ function SummaryCards({ view, period }: { view: UsageView; period: string }) {
       <StatCard label="Input tokens" value={formatCount(totals.input + totals.cacheWrite)} sub={`incl. cache writes, ${period}`} />
       <StatCard label="Output tokens" value={formatCount(totals.output)} sub={period} />
       <StatCard label="Cache read" value={formatCount(totals.cacheRead)} sub={period} />
-      <StatCard label="Messages" value={formatCount(totals.messages)} sub={period} />
-      <StatCard label={`Est. cost (${period})`} value={formatMoney(totals.costEstimate)} sub="estimate, not real spend" />
+      <StatCard label="Requests / messages" value={formatCount(totals.messages)} sub={period} />
+      <StatCard label={`Estimated cost (${period})`} value={formatMoney(totals.costEstimate)} sub="Vendor list price" />
     </div>
   );
 }
@@ -299,7 +301,7 @@ function ChartCard({ view, failed, metric, granularity, range, onMetric, onGranu
     <Card className="gap-3">
       <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
         <div className="space-y-1">
-          <CardTitle className="text-section">{cost ? "Est. cost over time" : "Tokens over time"}</CardTitle>
+          <CardTitle className="text-section">{cost ? "Estimated cost over time" : "Tokens over time"}</CardTitle>
           <CardDescription>
             {cost ? "Estimated USD, stacked by provider. Not real spend." : "All token types, stacked by provider."} Scroll sideways, zoom with the buttons, pinch or ctrl and wheel.
           </CardDescription>
@@ -334,7 +336,7 @@ function ChartCard({ view, failed, metric, granularity, range, onMetric, onGranu
             granularity={granularity}
             formatValue={cost ? formatMoney : formatTokens}
             formatAxis={cost ? (v) => AXIS_MONEY.format(v) : formatTokens}
-            totalSuffix={cost ? "est." : "tokens"}
+            totalSuffix={cost ? "estimated" : "tokens"}
             ariaLabel={cost ? "Estimated cost over time, stacked by provider" : "Tokens over time, stacked by provider"}
             range={range}
             onRangeChange={onRange}
@@ -354,6 +356,7 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
         <CardDescription>
           Per-model totals for the selected filters and period. Host history has no per-day model data, so the per-day model values of host usage are estimates. Gateway usage is exact.
         </CardDescription>
+        <p className="min-h-5 text-sm tabular-nums">{view ? `${formatCount(total)} tokens · ${formatCount(view.totals.messages)} requests / messages · ${formatMoney(view.totals.costEstimate)} estimated` : null}</p>
       </CardHeader>
       <CardContent className="px-0">
         <Table>
@@ -364,8 +367,8 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
               <TableHead className="text-right">Input</TableHead>
               <TableHead className="text-right">Output</TableHead>
               <TableHead className="text-right">Cache</TableHead>
-              <TableHead className="text-right">Messages</TableHead>
-              <TableHead className="text-right">Est. cost</TableHead>
+              <TableHead className="text-right">Requests / messages</TableHead>
+              <TableHead className="text-right">Estimated cost</TableHead>
               <TableHead className="w-40">Share</TableHead>
             </TableRow>
           </TableHeader>
@@ -411,12 +414,12 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
   );
 }
 
-function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
+function SourcesTab({ state, tree, range }: { state: UsageState; tree: AccountTree; range: UsageDayRange | undefined }) {
   const query = useUsageQuery();
   const results = query.data?.results ?? [];
   const loading = query.isLoading || (query.data?.pending === true && results.length === 0);
   const filtered = useMemo(() => filterSources(results, state, tree), [results, state, tree]);
-  const { rows: shown } = useMemo(() => applyPeriod(filtered, state.since), [filtered, state.since]);
+  const shown = useMemo(() => range ? applyPeriod(filtered, range).rows : [], [filtered, range]);
   const period = periodLabel(state.since);
   const totalCost = sumReport(shown, (r) => r.totalCost);
   const totalInput = sumReport(shown, (r) => r.totalInput);
@@ -435,7 +438,7 @@ function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
   const hasRealTotal = shown.some((r) => typeof r.realCost?.monthToDateUsd === "number");
 
   if (query.isError && !query.data) return <ErrorBanner message="Usage data could not be loaded. Try again shortly." />;
-  if (loading) return <Skeleton className="h-64 w-full rounded-xl" />;
+  if (loading || !range) return <Skeleton className="h-64 w-full rounded-xl" />;
   if (results.length === 0) {
     return <EmptyState title="No usage recorded" description="Token usage appears once identities have local session history." />;
   }
@@ -454,7 +457,7 @@ function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
               <TableHead className="text-right">Cache read</TableHead>
               <TableHead className="text-right">Cache write</TableHead>
               <TableHead className="text-right">Messages</TableHead>
-              <TableHead className="text-right">Est. cost ({period})</TableHead>
+              <TableHead className="text-right">Estimated cost ({period})</TableHead>
               <TableHead>Notes</TableHead>
             </TableRow>
           </TableHeader>
@@ -483,7 +486,7 @@ function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
               </TableRow>,
               // Real-cost sub-row: a genuine row in the same column grid (label under Identity, dashes across the
               // numeric columns), with the real dollars ONLY in the Notes cell, so real AWS spend never sits in
-              // the Est. cost column.
+              // the Estimated cost column.
               r.realCost ? (
                 <TableRow key={`${r.provider}/${r.identity.name}/${index}/real`} className="hover:bg-transparent">
                   <TableCell className="border-none py-1" />
@@ -543,9 +546,13 @@ export function UsagePage() {
   const gateway = useGatewayUsageQuery(7);
   const { tree } = useAccountTree();
   const { search } = useLocation();
+  const { active, invalid } = usePageTab(TABS);
 
   const cube = useMemo(() => (series.data ? decodeUsageSeries(series.data) : undefined), [series.data]);
-  const today = useMemo(() => (cube ? dayInZone(Date.now(), cube.zone) : ""), [cube]);
+  const fallbackZone = active === "sources" && series.isError && !cube ? SOURCES_FALLBACK_ZONE : undefined;
+  const zone = cube?.zone ?? fallbackZone;
+  const today = zone ? dayInZone(Date.now(), zone) : "";
+  const range = useMemo(() => state.since === 0 || today ? periodRange(state.since, today) : undefined, [state.since, today]);
   const needsTree = state.pool.length + state.identity.length > 0 && tree === undefined;
   const view = useMemo(
     () => (cube && !needsTree ? buildUsageView(cube, state, tree ?? EMPTY_TREE, today) : undefined),
@@ -554,7 +561,6 @@ export function UsagePage() {
   const options = useMemo(() => (cube ? usageOptions(cube.rows) : undefined), [cube]);
   const errorCount = series.data?.errors.length ?? 0;
 
-  const { active, invalid } = usePageTab(TABS);
   if (invalid) return <PageTabRedirect to={`${USAGE_BASE}${search}`} />;
 
   // A filter, the period or the granularity change what the buckets are, so the chart opens at the newest bucket again.
@@ -585,10 +591,15 @@ export function UsagePage() {
         <IdentityTreeSelect tree={tree} selection={{ identity: state.identity, pool: state.pool }} onChange={(s) => change({ identity: s.identity, pool: s.pool })} />
         <MultiSelect label="Model" options={(options?.models ?? []).map((m) => ({ value: m, label: m }))} selected={state.model} onChange={(model) => change({ model })} />
         <MultiSelect label="App" options={(options?.apps ?? []).map((a) => ({ value: a, label: a }))} selected={state.app} onChange={(app) => change({ app })} />
-        <PeriodSelect value={state.since} onChange={(since) => change({ since })} disabled={cube === undefined} />
+        <PeriodSelect value={state.since} onChange={(since) => change({ since })} disabled={zone === undefined} />
       </FilterBar>
 
       <PageTabs tabs={TABS} active={active} base={USAGE_BASE} search={search} />
+      {state.since > 0 && active !== "gateway" ? (
+        <p className="min-h-5 text-meta text-muted-foreground">
+          {range?.from && zone ? <>{range.from} to {range.to} ({zone}{fallbackZone ? " fallback while Usage series is unavailable" : ""})</> : null}
+        </p>
+      ) : null}
 
       <UsageTabBoundary key={active}>
         {active === "overview" ? (
@@ -614,7 +625,7 @@ export function UsagePage() {
 
         {active === "models" ? <ModelsTab view={view} failed={series.isError && !series.data} /> : null}
 
-        {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} /> : null}
+        {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} range={range} /> : null}
 
         {active === "projects" || active === "repos" || active === "orgs" ? (
           <>
@@ -623,10 +634,11 @@ export function UsagePage() {
             ) : null}
             <UsageProjects
               grouping={active === "projects" ? "project" : active === "repos" ? "repo" : "org"}
-              since={state.since}
+              period={period}
+              range={range}
               provider={scope.provider}
               identity={scope.identity}
-              usageCost={view?.totals.costEstimate}
+              usageTotals={view?.totals}
               usageSettled={view !== undefined || series.isError}
               after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
             />

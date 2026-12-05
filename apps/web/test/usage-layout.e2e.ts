@@ -95,6 +95,7 @@ function usageDoc(): UsageResponse {
     ...(i % 7 === 3 ? { error: "synthetic failure" } : i % 7 === 5 ? { pending: true as const } : {
       report: { entries: [], totalInput: 10, totalOutput: 10, totalCacheRead: 10, totalCacheWrite: 10, totalMessages: 3, totalCost: 1 },
       dateSpan: { firstMs: NOW - 86_400_000, lastMs: NOW },
+      dailyTotals: { [dayKey(0)]: [10, 10, 10, 10, 3, 1] },
     }),
   }));
   return { results, generatedAt: iso(0) };
@@ -155,6 +156,7 @@ let cdp: Cdp | undefined;
 let page: Session;
 let base = "";
 let statusDelay = 0;
+let seriesUnavailable = false;
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -184,6 +186,7 @@ function body(path: string): unknown {
 
 async function serve(req: Request): Promise<Response> {
   const url = new URL(req.url);
+  if (seriesUnavailable && url.pathname === "/api/usage/series") return json({ error: "synthetic failure" }, 503);
   const doc = body(url.pathname);
   if (doc !== undefined) {
     await sleep(DELAYS[url.pathname] ?? 0);
@@ -301,6 +304,35 @@ const ROUTES: { path: string; needs: string[] }[] = [
   { path: "/usage/orgs", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"] },
   { path: "/breakdown", needs: ["/api/usage/breakdown/series"] },
 ];
+
+describe("Usage comparisons", () => {
+  test("the project totals identify the extra Overview filters", async () => {
+    await setViewport(1440, 900, false);
+    await page.send("Page.navigate", { url: `${base}/usage/projects?model=${MODELS[0]}&app=${APPS[0]}` });
+    const text = await waitFor("the project comparison", 10_000, async () => {
+      const totals = await page.eval<string>('document.querySelector("[data-testid=projects-totals]")?.innerText ?? ""');
+      return totals.includes("Project tabs") && totals.includes("Overview") ? totals : undefined;
+    });
+    expect(text).toContain("Overview (also uses model and app filters)");
+    expect(text).toContain("3,780 requests / messages");
+    expect(text).toContain("150 requests");
+  }, 15_000);
+
+  test("Sources shows usage with the labelled console zone fallback", async () => {
+    seriesUnavailable = true;
+    try {
+      await page.send("Page.navigate", { url: `${base}/usage/sources?since=7` });
+      await waitFor("the labelled fallback", 10_000, async () => page.eval<boolean>(
+        'document.querySelector("main")?.innerText.includes("Asia/Bangkok fallback while Usage series is unavailable")',
+      ));
+      await waitFor("the usage rows", 10_000, async () => page.eval<boolean>(
+        'document.querySelector("main table")?.innerText.includes("SYNTHETIC_FIXTURE-anthropic-1")',
+      ));
+    } finally {
+      seriesUnavailable = false;
+    }
+  }, 15_000);
+});
 
 test("a throwing Sources child shows the tab error banner and logs the exception", async () => {
   const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {

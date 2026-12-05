@@ -1,5 +1,6 @@
 import { expandSelection, type AccountTree } from "./account-tree";
 import { isReportableModel } from "./model-id";
+import { addDay, periodRange, type SinceDays } from "./usage-period";
 import { enumField, sortedListField, numberEnumField, type UrlField } from "./url-state-core";
 import {
   bucketStart, filterCube, identityKey, modelOptions, totalsByModel, totalsOf,
@@ -14,7 +15,8 @@ import {
 export const GRANULARITIES = ["day", "week", "month"] as const;
 export const METRICS = ["tokens", "cost"] as const;
 export type UsageMetric = (typeof METRICS)[number];
-export type UsagePeriod = 7 | 30 | 90 | 0;
+export type UsagePeriod = SinceDays;
+export { periodRange };
 
 /** A day key (`YYYY-MM-DD`) that names a real day. Anything else gives the default. */
 export function dayField(): UrlField<string> {
@@ -84,15 +86,6 @@ export function dayInZone(nowMs: number, zone: string): string {
   } catch {
     return new Date(nowMs).toISOString().slice(0, 10);
   }
-}
-
-export function addDay(day: string, n: number): string {
-  return new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
-}
-
-/** The day range of a period that ends today. The last N days include today. "All time" has no bounds. */
-export function periodRange(since: UsagePeriod, today: string): { from?: string; to?: string } {
-  return since === 0 ? {} : { from: addDay(today, -(since - 1)), to: today };
 }
 
 /** Build the shared selection filters. A pool token expands to its members through the tree. */
