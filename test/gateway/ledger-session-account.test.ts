@@ -51,6 +51,7 @@ const CASES: Case[] = [
   { provider: "claude", style: "anthropic", path: "/v1/messages", body: { model: "m-synthetic", metadata: { user_id: JSON.stringify({ device_id: "d", session_id: SID }) } }, answer: ANTHROPIC_ANSWER },
   { provider: "codex", style: "openai", path: "/v1/responses", headers: { "session-id": SID, "user-agent": "codex_exec/0.167.0" }, body: { model: "m-synthetic", input: [] }, answer: OPENAI_ANSWER },
   { provider: "codex", style: "openai", path: "/v1/responses", body: { model: "m-synthetic", input: [], prompt_cache_key: SID }, answer: OPENAI_ANSWER },
+  { provider: "opencode", style: "openai", path: "/v1/chat/completions", headers: { "x-opencode-session-id": SID, "x-session-id": "SYNTHETIC_FIXTURE-affinity", "x-opencode-session": "SYNTHETIC_FIXTURE-affinity" }, body: { model: "m-synthetic", messages: [] }, answer: OPENAI_ANSWER },
   { provider: "opencode", style: "openai", path: "/v1/chat/completions", headers: { "x-opencode-session": SID }, body: { model: "m-synthetic", messages: [] }, answer: OPENAI_ANSWER },
   { provider: "grok", style: "openai", path: "/v1/chat/completions", headers: { "x-grok-conv-id": SID }, body: { model: "m-synthetic", messages: [] }, answer: OPENAI_ANSWER },
   { provider: "kimi", style: "openai", path: "/chat/completions", body: { model: "m-synthetic", messages: [], prompt_cache_key: SID }, answer: OPENAI_ANSWER },
@@ -78,7 +79,9 @@ async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ 
     usageFor: async (_p: string, id: string) => live(c.usage?.[id] ?? (id === "bob" ? 5 : 70)),
     poolMembers: async () => members,
     fetch: (async (_u: string | URL | Request, init?: RequestInit) => {
-      const member = /tok-(\w+?)-SYNTHETIC/.exec(new Headers(init?.headers).get("authorization") ?? "")?.[1] ?? "";
+      const headers = new Headers(init?.headers);
+      const member = /tok-(\w+?)-SYNTHETIC/.exec(headers.get("authorization") ?? "")?.[1] ?? "";
+      if (c.provider === "opencode") expect(headers.get("x-opencode-session")).toBe(SID);
       if (c.by) return c.by(member);
       return new Response(c.answer, { headers: { "content-type": c.provider === "gemini" ? "text/event-stream" : "application/json" } });
     }) as unknown as typeof fetch,

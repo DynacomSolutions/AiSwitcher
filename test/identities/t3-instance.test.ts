@@ -136,6 +136,7 @@ test("opencode create: own folder, env, auth.json with only the app token, then 
   expect(await mode(join(folder, "opencode", "auth.json"))).toBe(0o600);
   const cfg = JSON.parse(await readFile(join(folder, "opencode.json"), "utf8"));
   expect(cfg.provider.gateway.options.baseURL).toBe("https://gw.example/gateway/oc");
+  expect(cfg.provider.gateway.options.headers).toBeUndefined();
   expect(cfg.disabled_providers).toContain("opencode-go");
   expect(JSON.stringify(cfg)).not.toContain(TOKEN);
   expect(r.usage?.some((u) => u.status === "updated")).toBe(true);
@@ -143,6 +144,22 @@ test("opencode create: own folder, env, auth.json with only the app token, then 
   const c = await applyT3Instance({ ...o, check: true });
   expect(c.status).toBe("current");
   expect((await applyT3Instance({ ...o, remove: true })).status).toBe("removed");
+});
+
+test("opencode sync removes the fixed session header and keeps other provider headers", async () => {
+  const o = opts({ id: "opencode-fixture", driver: "opencode", app: "oc", gatewayUrl: "https://gw.example/gateway/oc" });
+  await applyT3Instance(o);
+  const configPath = join(home, ".t3", "gateway", o.id, "opencode.json");
+  const config = JSON.parse(await readFile(configPath, "utf8"));
+  const options = config.provider.gateway.options;
+  options.headers = { "x-opencode-session": o.id, "X-OpenCode-Session": o.id, "x-example": "synthetic" };
+  await writeFile(configPath, JSON.stringify(config));
+
+  expect((await applyT3Instance({ ...o, check: true })).status).toBe("updated");
+  expect(JSON.parse(await readFile(configPath, "utf8")).provider.gateway.options.headers).toEqual(options.headers);
+  expect((await applyT3Instance(o)).status).toBe("updated");
+  expect(JSON.parse(await readFile(configPath, "utf8")).provider.gateway.options.headers).toEqual({ "x-example": "synthetic" });
+  expect((await applyT3Instance(o)).status).toBe("current");
 });
 
 test("--remove drops the entry, keeps the folder and others", async () => {
