@@ -4,7 +4,7 @@
  *
  * Rules (docs/agents/gateway.md, "Runaway session alert"):
  *  - Detection only. `observe` is synchronous, allocation-light and never throws; nothing here blocks, slows or throttles a request.
- *  - No per-session metric labels. The session key lives in the tracker only, and in one JSON log line when a session starts to run away.
+ *  - No per-session metric labels. The log records a fingerprint of the session key when a session starts to run away.
  *  - Bounded memory: at most `maxSessions` entries, each a fixed set of buckets. The oldest entry goes first, and idle entries expire.
  *  - No content. It reads counts only (requests, tokens, tool error flags), never a prompt, answer or tool name.
  *  - One tracker for each replica: a session whose requests reach several replicas is counted on each of them separately.

@@ -3,7 +3,7 @@ import { createAdminApp } from "../../src/gateway/admin.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
-import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "../../src/gateway/session-key.ts";
+import { BODY_TAIL_BYTES, clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "../../src/gateway/session-key.ts";
 import { foldSessionUsage } from "../../src/gateway/session-usage.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -36,6 +36,35 @@ describe("session key", () => {
     expect(sessionKeyFromBodyTail(enc.encode(older))).toBe(SID);
     expect(sessionKeyFromBodyTail(enc.encode(JSON.stringify({ model: "m" })))).toBeUndefined();
     expect(sessionKeyFromBodyTail(new Uint8Array())).toBeUndefined();
+  });
+
+  const bodyKey = (body: unknown) => sessionKeyFromBodyTail(new TextEncoder().encode(JSON.stringify(body)));
+
+  test("Claude needs the direct user_id field of the top-level metadata object", () => {
+    const userId = JSON.stringify({ session_id: SID });
+    expect(bodyKey({ metadata: {}, other: { user_id: userId } })).toBeUndefined();
+    expect(bodyKey({ other: { metadata: { user_id: userId } } })).toBeUndefined();
+    expect(bodyKey({ metadata: { other: { user_id: userId } } })).toBeUndefined();
+    expect(bodyKey({ metadata: { other: userId } })).toBeUndefined();
+    expect(bodyKey({ metadata: { user_id: { session_id: SID } } })).toBeUndefined();
+  });
+
+  test("Claude reads only a session-shaped string in user_id", () => {
+    const key = (user_id: string) => bodyKey({ metadata: { user_id } });
+    expect(key(JSON.stringify({ nested: { session_id: SID } }))).toBeUndefined();
+    expect(key(JSON.stringify({ note: JSON.stringify({ session_id: SID }) }))).toBeUndefined();
+    expect(key(JSON.stringify({ session_id: SID + '"suffix' }))).toBeUndefined();
+    expect(key(JSON.stringify({ note: 'a "quote" with {braces}', session_id: SID }))).toBe(SID);
+    expect(key(`user_fixture_session_${SID}suffix`)).toBeUndefined();
+    expect(bodyKey({ other: `user_fixture_session_${SID}` })).toBeUndefined();
+  });
+
+  test("Claude reads only the final 4 KiB of an oversized body", () => {
+    const metadata = { user_id: JSON.stringify({ session_id: SID }) };
+    const padding = "é".repeat(BODY_TAIL_BYTES / 2);
+    expect(bodyKey({ metadata, padding })).toBeUndefined();
+    expect(bodyKey({ metadata: { padding, ...metadata } })).toBeUndefined();
+    expect(bodyKey({ padding, metadata })).toBe(SID);
   });
 
   test("OpenCode header and the prompt cache key of a Responses or chat body are read as the session id", () => {

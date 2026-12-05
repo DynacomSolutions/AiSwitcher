@@ -174,9 +174,9 @@ Rules:
 - Only pool apps, only requests that carry an id known to name ONE conversation (`session-key.ts`): a header id
   (`x-claude-code-session-id`, `session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
   `metadata.user_id`, Gemini `request.sessionId`). The tail of the body (last 4 KB) is searched for all id fields, in this order: the
-  `session_id` inside `metadata.user_id` (the last one; `user_id` counts only inside an object named `metadata`, at the top level or one
-  level in), the `_session_` suffix inside `metadata.user_id` (older Claude Code), the last plain `session_id`, the last `request.sessionId`,
-  `prompt_cache_key`, any `_session_` suffix. A plain field counts only at the top level or one level in (`request.session_id`): a field
+  `session_id` or legacy `_session_` suffix inside `metadata.user_id`, the last plain `session_id`, the last `request.sessionId`, and
+  `prompt_cache_key`. For Claude, the tail must contain the full top-level `metadata` object. Its direct `user_id` field must be a string.
+  A plain field counts only at the top level or one level in (`request.session_id`): a field
   deeper (a tool input or function call that the model wrote) never replaces the real id. Such a field, and a quoted copy in message text,
   are the last choice and are marked `quoted`; for Gemini a `quoted` result makes the gateway parse the whole body for `request.sessionId`.
   The ledger uses the same choice. A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
@@ -3064,8 +3064,8 @@ A bad or negative value falls back to its default.
   `ais_gateway_runaway_events_total{provider}` (counter, one for each start), `ais_gateway_runaway_tracked_sessions`
   (gauge) and `ais_gateway_runaway_evicted_total` (counter, a full tracker dropped a live session).
 - Log: one JSON line `{"event":"runaway_session","session","app","provider","identity","reasons","requests","tokens",
-  "toolErrorStreak","windowSeconds"}` when a session starts to run away. It has the session key and the identity, never
-  content. Read it to find which session to stop.
+  "toolErrorStreak","windowSeconds"}` when a session starts to run away. The `session` field contains the first 12 hexadecimal characters
+  of the session key's SHA-256 hash.
 - Alert: `ais-gateway-runaway-session` in the .cluster watchdog values (`watchdog/k8s/values.yaml`), next to
   `ais-gateway-ledger-dropped`. It reads the events counter, not the gauge, so a short loop that ends is still reported.
 - Do not add a per-session metric label, and do not turn this into throttling without a new owner decision.

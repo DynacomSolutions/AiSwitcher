@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
@@ -736,7 +737,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = !inference ? undefined : deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
-      if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
+      if (runaway) {
+        const fingerprint = createHash("sha256").update(runaway.sessionKey).digest("hex").slice(0, 12);
+        log(JSON.stringify({
+          event: "runaway_session",
+          session: fingerprint,
+          app: runaway.app,
+          provider: runaway.provider,
+          identity: runaway.identity,
+          reasons: runaway.reasons,
+          requests: runaway.requests,
+          tokens: runaway.tokens,
+          toolErrorStreak: runaway.toolErrorStreak,
+          windowSeconds: runaway.windowSeconds,
+        }));
+      }
       if (trace && deps.otel) {
         deps.otel.recordRootSpan({
           traceId: trace.traceId,
