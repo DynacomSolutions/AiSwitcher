@@ -5,7 +5,7 @@
  * plan's allowance.
  *
  * Z.ai prices are USD per million tokens from
- * https://docs.z.ai/guides/overview/pricing (checked 8 August 2026).
+ * https://docs.z.ai/guides/overview/pricing (checked 8 August 2026; glm-5.4 and glm-5.3-flash re-read 5 December 2026).
  */
 export interface ModelTokenPrice {
   cost_per_1m_in: number;
@@ -15,7 +15,9 @@ export interface ModelTokenPrice {
 }
 
 export const ZAI_MODEL_PRICES: Record<string, ModelTokenPrice> = {
-  "glm-5.3-flash": { cost_per_1m_in: 0.075, cost_per_1m_out: 0.25, cost_per_1m_in_cached: 0.015, cost_per_1m_out_cached: 0 },
+  // Z.ai pricing page, read 2026-12-05: GLM-5.4 and GLM-5.3 1.4 / 0.26 / 4.4, GLM-5.3-Flash 0.15 / 0.03 / 0.50.
+  "glm-5.4": { cost_per_1m_in: 1.4, cost_per_1m_out: 4.4, cost_per_1m_in_cached: 0.26, cost_per_1m_out_cached: 0 },
+  "glm-5.3-flash": { cost_per_1m_in: 0.15, cost_per_1m_out: 0.5, cost_per_1m_in_cached: 0.03, cost_per_1m_out_cached: 0 },
   "glm-5.3": { cost_per_1m_in: 1.4, cost_per_1m_out: 4.4, cost_per_1m_in_cached: 0.26, cost_per_1m_out_cached: 0 },
   "glm-5.2": { cost_per_1m_in: 1.4, cost_per_1m_out: 4.4, cost_per_1m_in_cached: 0.26, cost_per_1m_out_cached: 0 },
   "glm-5.1": { cost_per_1m_in: 1.4, cost_per_1m_out: 4.4, cost_per_1m_in_cached: 0.26, cost_per_1m_out_cached: 0 },
@@ -217,6 +219,92 @@ function listPrice(input: number, output: number, cacheRead: number, cacheWrite 
   return { usdPer1mInput: input, usdPer1mOutput: output, usdPer1mCacheRead: cacheRead, usdPer1mCacheWrite: cacheWrite };
 }
 
+/**
+ * OWNER RULE (5 December 2026): every model is priced by the VENDOR that owns it, at that vendor's own API per-token list price,
+ * whatever route or plan served the request (OpenCode Go, Kimi for Coding, the Z.ai coding plan and so on). Costs are ESTIMATES at API
+ * list price, never real spend. Each row below names the vendor, the source and the date it was read.
+ * Source "litellm <key>" means the vendor-prefixed entry of
+ * https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json (the generic fetch skips vendor-prefixed keys).
+ */
+export interface ModelPriceSource {
+  model: string;
+  vendor: string;
+  source: string;
+  checked: string;
+}
+
+export interface ModelPriceAlias {
+  alias: string;
+  target: string;
+  vendor: string;
+  /** Why the vendor price of the target is the right one for the alias. The owner confirms each alias. */
+  reason: string;
+  checked: string;
+}
+
+const CHECKED = "2026-12-05";
+const XAI_PAGE = "https://docs.grok.com/docs/models";
+
+/** [input, output, cache read, cache write] USD per 1M tokens. A cache write that the vendor does not publish bills as input. */
+type RateTuple = readonly [number, number, number, number];
+const VENDOR_PRICE_ROWS: ReadonlyArray<{ model: string; vendor: string; rates: RateTuple; source: string }> = [
+  { model: "glm-5.4", vendor: "Z.ai", rates: [1.4, 4.4, 0.26, 1.4], source: "https://docs.z.ai/guides/overview/pricing" },
+  { model: "qwen4-max", vendor: "Alibaba (Qwen)", rates: [1.5, 4.5, 0.075, 1.875], source: "litellm dashscope/qwen4-max" },
+  { model: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", rates: [2, 10, 0.2, 2], source: "litellm moonshot/kimi-k3.1-pro" },
+  { model: "kimi-k3", vendor: "Moonshot (Kimi)", rates: [3, 15, 0.3, 3], source: "litellm moonshot/kimi-k3" },
+  { model: "grok-4.7", vendor: "xAI", rates: [2, 6, 0.5, 2], source: XAI_PAGE },
+  { model: "grok-4.6", vendor: "xAI", rates: [2, 6, 0.5, 2], source: "litellm xai/grok-4.6" },
+  { model: "grok-4.5", vendor: "xAI", rates: [2, 6, 0.3, 2], source: "litellm xai/grok-4.5" },
+  { model: "grok-4.3", vendor: "xAI", rates: [1.25, 2.5, 0.2, 1.25], source: XAI_PAGE },
+  { model: "grok-build-latest", vendor: "xAI", rates: [2, 6, 0.3, 2], source: "litellm xai/grok-build-latest" },
+  { model: "grok-build-0.1", vendor: "xAI", rates: [1, 2, 0.2, 1], source: "litellm xai/grok-build-0.1" },
+  { model: "deepseek-v4.1-flash", vendor: "DeepSeek", rates: [0.3, 1.2, 0.006, 0.3], source: "litellm deepseek/deepseek-v4-flash (same rate as litellm opencode_go/deepseek-v4.1-flash)" },
+  // Image models bill mostly image tokens and the ledger does not split tokens by modality, so the IMAGE rates apply: output image token 60 (text output is 3).
+  { model: "gemini-3.1-flash-image", vendor: "Google", rates: [0.5, 60, 0.05, 0.5], source: "litellm gemini/gemini-3.1-flash-image (input 0.5, image output 60; litellm cites the Google Cloud pricing page)" },
+  // Image input token 8 (text input is 5), cached image input 2, image output 30.
+  { model: "gpt-image-2", vendor: "OpenAI", rates: [8, 30, 2, 8], source: "litellm gpt-image-2 (image input 8, cached image input 2, image output 30; litellm cites the OpenAI pricing page)" },
+];
+
+/** Names that clients send but the vendor does not list. Each prices as the target; the owner confirms every one. */
+export const MODEL_PRICE_ALIASES: readonly ModelPriceAlias[] = [
+  { alias: "grok-4.7-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.7 build model. grok-build-latest is the xAI build price (2 / 6 / 0.3)." },
+  { alias: "grok-4.7-build-fast", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the fast build model. It prices at the xAI build rate. A fast tier may cost more." },
+  { alias: "grok-4.6-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.6 build model. It prices at the xAI build rate." },
+  { alias: "grok-4.5-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.5 build model. It prices at the xAI build rate." },
+  { alias: "kimi-for-coding", target: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", checked: CHECKED, reason: "Kimi for Coding is the Moonshot coding endpoint. It serves the current Kimi flagship, kimi-k3.1-pro. Moonshot lists no price for kimi-latest; the Fireworks kimi-latest router uses the same 2 / 10 rate." },
+  { alias: "gemini-3.8-flash-tiered", target: "gemini-3.8-flash", vendor: "Google", checked: CHECKED, reason: "Google lists no tiered variant. The base gemini-3.8-flash price applies (0.75 / 3.75 / 0.075)." },
+  { alias: "gemini-flash-worker-agy", target: "gemini-3.8-flash", vendor: "Google", checked: CHECKED, reason: "A worker name of the Antigravity CLI for the current Gemini Flash model. Priced as gemini-3.8-flash." },
+  { alias: "gpt-reserve", target: "gpt-5.6-sol", vendor: "OpenAI", checked: CHECKED, reason: "A hidden reserve slug of the Codex model list. OpenAI lists no price for it. It prices as gpt-5.6-sol, the Codex standard tier." },
+];
+
+export const MODEL_PRICE_SOURCES: readonly ModelPriceSource[] = VENDOR_PRICE_ROWS.map((r) => ({ model: r.model, vendor: r.vendor, source: r.source, checked: CHECKED }));
+
+const VENDOR_CHAT_PRICES: Record<string, ListModelPrice> = Object.fromEntries(
+  VENDOR_PRICE_ROWS.map((r) => [r.model, listPrice(r.rates[0], r.rates[1], r.rates[2], r.rates[3])]),
+);
+
+/**
+ * The model a SUBSCRIPTION ROUTE really serves when a client sends a Claude name. The name is what the client sent, not what ran, so it
+ * never prices as Anthropic.
+ * - Z.ai: the gateway forwards the body unchanged to the Z.ai Anthropic endpoint (src/gateway/providers/zai.ts) and Z.ai maps the Claude
+ *   name to a GLM model on its side. docs.z.ai/devpack/tool/claude (read 2026-12-05) names GLM-5.3-Flash as the default for the opus, sonnet
+ *   and haiku names. The same page sample sets sonnet and opus to glm-5.4 (about 9 times dearer than GLM-5.3-Flash), so the real model of a past
+ *   request is NOT proven by our logs and these costs are a LOWER BOUND.
+ * - Kimi: the Kimi coding endpoint serves one model, "kimi-for-coding", whatever name arrives.
+ */
+export const ROUTE_MODEL_ALIASES: Record<string, { claude: string }> = {
+  zai: { claude: "glm-5.3-flash" },
+  kimi: { claude: "kimi-for-coding" },
+};
+
+/** The upstream model of a Claude-named request on a route that remaps it; every other model returns unchanged. */
+export function routeUpstreamModel(provider: string, model: string): string {
+  const target = ROUTE_MODEL_ALIASES[provider]?.claude;
+  if (!target) return model;
+  const id = (model.includes("/") ? model.slice(model.indexOf("/") + 1) : model).toLowerCase();
+  return id.startsWith("claude-") ? target : model;
+}
+
 export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   "claude-fable-5": listPrice(10, 50, 1, 12.5),
   "claude-fable-5-1": listPrice(10, 50, 0.25, 12.5),
@@ -253,6 +341,7 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   // SubQ list prices (SubQ API docs, 3 Dec 2026). Savant reads cached input at $0.01. Snap publishes no cache rate, so cache reads bill at its input rate.
   "subq-savant-1.4": listPrice(0.1, 0.5, 0.01),
   "subq-snap-1.2": listPrice(0.04, 0, 0.04),
+  ...VENDOR_CHAT_PRICES,
 };
 
 export const CHAT_MODEL_ALIASES: Record<string, string> = {
@@ -260,6 +349,7 @@ export const CHAT_MODEL_ALIASES: Record<string, string> = {
   "gemini-pro-orchestrator-neon": "gemini-4-neon",
   "subq-savant-latest": "subq-savant-1.4",
   "subq-snap-latest": "subq-snap-1.2",
+  ...Object.fromEntries(MODEL_PRICE_ALIASES.map((a) => [a.alias, a.target])),
 };
 
 function hasChatModelPrice(id: string): boolean {

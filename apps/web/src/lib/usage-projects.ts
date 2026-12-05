@@ -141,7 +141,12 @@ export function projectCoverage(rows: UsageProjectRow[], usageCost: number): Cov
 }
 
 /** The notes under a ledger answer: where project data starts, a rollup that is still catching up, older days left out, unpriced requests. */
-export function ledgerNotes(data: { projectDataFrom?: string | null; complete?: boolean; truncatedBefore?: string }, unpriced: number): string[] {
+export function ledgerNotes(
+  data: { projectDataFrom?: string | null; complete?: boolean; truncatedBefore?: string },
+  unpriced: number,
+  /** Models in use that the price table cannot price (provider/model). The note names them. */
+  unpricedModels: readonly string[] = [],
+): string[] {
   const notes: string[] = [
     data.projectDataFrom
       ? `Project data starts on ${data.projectDataFrom}. Earlier requests, and tools that do not report a project, show as ${NO_PROJECT_LABEL}.`
@@ -149,6 +154,11 @@ export function ledgerNotes(data: { projectDataFrom?: string | null; complete?: 
   ];
   if (data.complete === false) notes.push("The rollup is still catching up.");
   if (data.truncatedBefore) notes.push(`Days before ${data.truncatedBefore} are left out because the answer is too large.`);
-  if (unpriced > 0) notes.push(`${unpriced.toLocaleString("en-GB")} requests have no price, so their cost is not in the totals.`);
+  if (unpriced > 0) {
+    const named = unpricedModels.length > 0
+      ? ` Models with no price: ${unpricedModels.join(", ")}.`
+      : " The gateway prices stored requests in the background, so this number falls as that work runs.";
+    notes.push(`${unpriced.toLocaleString("en-GB")} requests have no price, so their cost is not in the totals.${named}`);
+  }
   return notes;
 }

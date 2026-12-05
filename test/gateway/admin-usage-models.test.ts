@@ -139,7 +139,8 @@ describe("admin GET /usage/models", () => {
 
     const rows = await proxyStore.usageByModel(new Date(now.getTime() - 10 * 60_000), undefined, { byRouteKind: true });
     expect(rows.find((r) => r.app === "cap-app")).toMatchObject({ model: null, routeKind: "model", requests: 1 });
-    expect(rows.filter((r) => r.app === "probe-app").map((r) => r.routeKind).sort()).toEqual(["account", "side"]);
+    // Meta calls (a model list, a usage read) write no ledger row at all (owner rule, 5 Dec 2026).
+    expect(rows.filter((r) => r.app === "probe-app")).toEqual([]);
 
     const summary = summariseGatewayAgents({ configured: true, sessions: [] }, now, { configured: true, rows });
     expect(summary.total).toBe(1);

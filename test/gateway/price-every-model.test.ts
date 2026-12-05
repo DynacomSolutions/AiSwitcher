@@ -1,0 +1,112 @@
+import { describe, expect, test } from "bun:test";
+import { estimateCost } from "../../src/gateway/usage.ts";
+import type { GatewayProvider } from "../../src/gateway/types.ts";
+import { buildPricingResponse, type ObservedModel } from "../../src/server/pricing.ts";
+import { MODEL_PRICE_SOURCES, ROUTE_MODEL_ALIASES } from "../../src/identities/model-pricing.ts";
+
+/** Synthetic list of (gateway provider, model) pairs that real usage reported. Every pair must have a price. */
+const SEEN: ReadonlyArray<readonly [GatewayProvider, string]> = [
+  ["zai", "glm-5.4"],
+  ["zai", "claude-sonnet-5"],
+  ["zai", "claude-sonnet-5-5"],
+  ["zai", "claude-haiku-5-5"],
+  ["opencode", "qwen4-max"],
+  ["opencode", "kimi-k3.1-pro"],
+  ["opencode", "grok-4.7"],
+  ["opencode", "deepseek-v4.1-flash"],
+  ["grok", "grok-4.7-build"],
+  ["grok", "grok-4.7-build-fast"],
+  ["grok", "grok-4.3"],
+  ["grok", "grok-build-0.1"],
+  ["grok", "grok-4.5-build"],
+  ["grok", "grok-4.6-build"],
+  ["kimi", "kimi-for-coding"],
+  ["kimi", "claude-sonnet-5-5"],
+  ["gemini", "gemini-flash-worker-agy"],
+  ["gemini", "gemini-3.1-flash-image"],
+  ["gemini", "gemini-3.8-flash-tiered"],
+  ["codex", "gpt-reserve"],
+  ["codex", "gpt-image-2"],
+];
+
+const ONE_MILLION = { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+describe("every model that usage reports has a price", () => {
+  for (const [provider, model] of SEEN) {
+    test(`${provider} ${model}`, () => {
+      const cost = estimateCost(provider, { model, ...ONE_MILLION });
+      expect(cost).toBeGreaterThan(0);
+    });
+  }
+
+  test("the pricing table has no unpriced row for the seen models", () => {
+    const observed: ObservedModel[] = SEEN.map(([provider, model]) => ({ provider, model }));
+    const view = buildPricingResponse({ fetchedAt: 0, prices: {} }, observed, observed);
+    const unpriced = view.models.filter((m) => m.source === "unpriced").map((m) => `${m.provider}/${m.model}`);
+    expect(unpriced).toEqual([]);
+    expect(view.unpricedCount).toBe(0);
+  });
+
+  test("cube provider names (xai, opencode-go, google) price like the gateway names", () => {
+    const observed: ObservedModel[] = [
+      { provider: "xai", model: "grok-4.7-build" },
+      { provider: "opencode-go", model: "qwen4-max" },
+      { provider: "google", model: "gemini-3.8-flash-tiered" },
+    ];
+    const view = buildPricingResponse({ fetchedAt: 0, prices: {} }, observed, observed);
+    expect(view.models.filter((m) => m.source === "unpriced")).toEqual([]);
+  });
+});
+
+describe("the vendor price rules", () => {
+  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens") =>
+    estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: 1_000_000 });
+
+  test("glm-5.4 uses the Z.ai list price", () => {
+    expect(per("zai", "glm-5.4", "inputTokens")).toBeCloseTo(1.4, 6);
+    expect(per("zai", "glm-5.4", "outputTokens")).toBeCloseTo(4.4, 6);
+    expect(per("zai", "glm-5.4", "cacheReadTokens")).toBeCloseTo(0.26, 6);
+  });
+
+  test("a Claude name sent to Z.ai is priced as the GLM model the route serves, never as Anthropic", () => {
+    const target = ROUTE_MODEL_ALIASES.zai?.claude;
+    expect(target).toBe("glm-5.3-flash");
+    expect(per("zai", "claude-sonnet-5-5", "inputTokens")).toBeCloseTo(0.15, 6);
+    expect(per("zai", "claude-haiku-5-5", "outputTokens")).toBeCloseTo(0.5, 6);
+  });
+
+  test("a Kimi model served by OpenCode Go uses the Moonshot price", () => {
+    expect(per("opencode", "kimi-k3.1-pro", "inputTokens")).toBeCloseTo(2, 6);
+    expect(per("opencode", "kimi-k3.1-pro", "outputTokens")).toBeCloseTo(10, 6);
+  });
+
+  test("Qwen uses the Alibaba price and Grok uses the xAI price on any route", () => {
+    expect(per("opencode", "qwen4-max", "inputTokens")).toBeCloseTo(1.5, 6);
+    expect(per("opencode", "grok-4.7", "outputTokens")).toBeCloseTo(6, 6);
+    expect(per("grok", "grok-4.3", "inputTokens")).toBeCloseTo(1.25, 6);
+  });
+
+  test("image models use the vendor image rates", () => {
+    expect(per("gemini", "gemini-3.1-flash-image", "outputTokens")).toBeCloseTo(60, 6);
+    expect(per("codex", "gpt-image-2", "inputTokens")).toBeCloseTo(8, 6);
+    expect(per("codex", "gpt-image-2", "cacheReadTokens")).toBeCloseTo(2, 6);
+    expect(per("codex", "gpt-image-2", "outputTokens")).toBeCloseTo(30, 6);
+  });
+
+  test("every vendor price row names its vendor, source and date", () => {
+    expect(MODEL_PRICE_SOURCES.length).toBeGreaterThan(10);
+    for (const row of MODEL_PRICE_SOURCES) {
+      expect(row.vendor).not.toBe("");
+      expect(row.source).not.toBe("");
+      expect(row.checked).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    }
+  });
+});
+
+describe("stored rows get the vendor price", () => {
+  test("ratesFor returns the four rates of a priced model and nothing for an unknown model", async () => {
+    const { ratesFor } = await import("../../src/gateway/cost-backfill-pg.ts");
+    expect(ratesFor("grok", "grok-4.3")).toEqual([1.25 / 1e6, 2.5 / 1e6, 0.2 / 1e6, 1.25 / 1e6]);
+    expect(ratesFor("grok", "grok-no-such-model")).toBeUndefined();
+  });
+});

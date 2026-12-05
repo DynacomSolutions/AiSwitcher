@@ -93,6 +93,8 @@ export interface AffinityLookup {
   member?: string;
   /** True when the store read failed or ran out of time. The request then uses the normal pick, and the caller must NOT record a pin for it. */
   failOpen: boolean;
+  /** The time (ms) at which this call read the pin from the shared store, when it did (not when memory answered). See `recentRead`. */
+  readAt?: number;
 }
 
 type Read = { kind: "found"; stored: Stored } | { kind: "missing" } | { kind: "error" };
@@ -193,7 +195,8 @@ export class PoolAffinity {
       .then((r) => {
         if (r.kind !== "found" || this.l1.get(id) !== entry) return;
         const writtenAt = Math.min(r.stored.at, this.now());
-        if (r.stored.member === entry.member) entry.wroteAt = Math.max(entry.wroteAt, writtenAt);
+        // The stored write time is the truth: a write that failed must not count as done (the pin would then end up to half a TTL early).
+        if (r.stored.member === entry.member) entry.wroteAt = writtenAt;
         else {
           entry.member = r.stored.member;
           entry.wroteAt = writtenAt;
@@ -206,7 +209,8 @@ export class PoolAffinity {
    * The pinned member of a session, or none. Memory answers at once. On a memory miss the shared store is read for at most
    * `lookupBudgetMs`. A store that fails or does not answer in time gives `failOpen`: the request goes on with the normal pick and the
    * caller records nothing for it, because the real pin may still stand in the store. A late answer is kept in memory: a pin is adopted,
-   * and a "missing" answer is remembered for a short time, so that the next lookup is a clean miss and the session can be pinned.
+   * and a "missing" answer is remembered for a short time. While that marker lives the store is still read within the budget (a pin that
+   * another replica wrote must be found); only a read that is late again gives the clean miss, so that the session can be pinned.
    */
   async lookup(provider: GatewayProvider, app: string, session: string): Promise<AffinityLookup> {
     try {
@@ -223,23 +227,34 @@ export class PoolAffinity {
       }
       if (entry) this.l1.delete(id);
       if (!this.kv) return { failOpen: false };
+      // A live miss marker does not skip the read: another replica may have pinned the session since the late "missing" answer, and
+      // `record` would then write over that pin. Only a late answer (a store that is always slow) falls back to the clean miss.
       const marker = this.misses.get(id);
-      if (marker !== undefined) {
-        if (marker > t) return { failOpen: false };
-        this.misses.delete(id);
-      }
+      const markerLive = marker !== undefined && marker > t;
+      if (marker !== undefined && !markerLive) this.misses.delete(id);
       const outcome = await this.readWithinBudget(id, (r) => {
         if (r.kind === "found" && !this.l1.has(id)) this.adopt(id, r.stored.member, r.stored.at);
         else if (r.kind === "missing" && !this.l1.has(id)) this.noteMiss(id);
+        else if (r.kind === "error") this.misses.delete(id); // A store that now fails is not a clean miss: the next lookup fails open.
       });
-      if (outcome === "late") return { failOpen: true };
+      // A late read gives the clean miss only while a marker lives (the store answered "missing" late before). The request cannot know
+      // whether this read is late with an error: a late error removes the marker, so the lookup after it fails open.
+      if (outcome === "late") return { failOpen: !markerLive };
       if (outcome.kind === "error") return { failOpen: true };
-      if (outcome.kind === "missing") return { failOpen: false };
+      if (outcome.kind === "missing") {
+        this.misses.delete(id);
+        return { failOpen: false };
+      }
       this.adopt(id, outcome.stored.member, outcome.stored.at);
-      return { member: outcome.stored.member, failOpen: false };
+      return { member: outcome.stored.member, failOpen: false, readAt: this.now() };
     } catch {
       return { failOpen: true };
     }
+  }
+
+  /** True when a store read at `readAt` is younger than the lookup budget: a second read for the same request would repeat it. */
+  recentRead(readAt: number): boolean {
+    return this.now() - readAt < this.cfg.lookupBudgetMs;
   }
 
   /**

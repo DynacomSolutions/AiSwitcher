@@ -359,6 +359,10 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.usageToolsDaily(filter, zone, maxRows);
   }
 
+  backfillCosts(opts?: { wide?: boolean; now?: Date; ready?: () => boolean }): ReturnType<GatewayStore["backfillCosts"]> {
+    return this.inner.backfillCosts(opts);
+  }
+
   rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult> {
     return this.inner.rollupProjectsDaily(zone, opts);
   }

@@ -1062,6 +1062,141 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  describe("PgGatewayStore cost backfill (owner rule, 5 Dec 2026)", () => {
+    const ZONE = "Asia/Bangkok";
+    const NOW = new Date("2026-11-20T05:00:00.000Z");
+    const day = (daysAgo: number) => new Date(Date.UTC(2026, 10, 20 - daysAgo, 3)).toISOString();
+    const row = (provider: UsageRow["provider"], model: string, daysAgo: number, estCostUsd?: number, inputTokens = 1_000_000): UsageRow => ({
+      ts: day(daysAgo), provider, identity: "m1", app: "web", client: "x", model, inputTokens, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      status: "ok", httpStatus: 200, latencyMs: 1, streamed: false, ...(estCostUsd === undefined ? {} : { estCostUsd }),
+    });
+    const costs = async (): Promise<Record<string, number | null>> => {
+      const sql = new SQL(url as string);
+      try {
+        const r = (await sql`SELECT provider, model, est_cost_usd FROM gateway_usage ORDER BY provider, model, ts`) as Array<{ provider: string; model: string; est_cost_usd: number | null }>;
+        return Object.fromEntries(r.map((x, i) => [`${x.provider}/${x.model}/${i}`, x.est_cost_usd === null ? null : Number(x.est_cost_usd)]));
+      } finally {
+        await sql.close();
+      }
+    };
+    const state = async (table: "gateway_usage_tools_state" | "gateway_usage_projects_state") => {
+      const sql = new SQL(url as string);
+      try {
+        return (await sql.unsafe(`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS day, complete FROM ${table}`))[0] as { day: string; complete: boolean };
+      } finally {
+        await sql.close();
+      }
+    };
+
+    test("prices NULL rows, leaves costs (zero too) alone, reprices the two groups, rewinds both rollups, and is idempotent", async () => {
+      const s = await fresh();
+      await s.appendUsage([
+        row("grok", "grok-4.3", 10),                    // NULL cost: priced 1.25
+        row("grok", "grok-4.3", 9, 0),                  // zero cost: untouched
+        row("grok", "grok-4.3", 8, 5),                  // own cost: untouched
+        row("grok", "no-such-model-9", 7),              // no price: stays NULL, reported
+        row("kimi", "claude-sonnet-5-5", 6, 99),        // stored at Anthropic price: repriced to kimi-for-coding (2)
+        row("zai", "glm-5.3-flash", 5, 0.075),          // stored at the old rate: repriced to 0.15
+        row("claude", "claude-opus-5", 4, 7),           // Anthropic: never touched
+        row("claude", "claude-sonnet-5", 3, 8),         // Anthropic with the same name as a Kimi row: never touched
+        row("bedrock", "claude-sonnet-5", 3, 9),        // Bedrock: never touched
+        row("kimi", "anthropic/claude-sonnet-5", 2, 98),// prefixed Claude name on Kimi: repriced to 2
+        row("kimi", "claude-haiku-5-5", 2, 0),          // zero cost: stays zero
+      ]);
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const before = await state("gateway_usage_projects_state");
+      expect(before.day >= "2026-11-20").toBe(true);
+
+      const first = await s.backfillCosts({ now: NOW, ready: () => true });
+      expect(first).toMatchObject({ updated: 1, repriced: 3, failed: false, skipped: false, behind: false });
+      expect(first.stillUnpriced).toEqual([{ provider: "grok", model: "no-such-model-9", requests: 1 }]);
+      const after = Object.values(await costs());
+      expect(after.filter((c) => c === 1.25).length).toBe(1);
+      expect(after.filter((c) => c === 0).length).toBe(2);
+      expect(after.filter((c) => c === 5).length).toBe(1);
+      expect(after.filter((c) => c === 99).length).toBe(0);
+      expect(after.filter((c) => c === 2).length).toBe(2);
+      expect(after.filter((c) => c === 98).length).toBe(0);
+      expect(after.filter((c) => c === 8).length).toBe(1);
+      expect(after.filter((c) => c === 9).length).toBe(1);
+      expect(after.filter((c) => c !== null && Math.abs(c - 0.15) < 1e-9).length).toBe(1);
+      expect(after.filter((c) => c === 7).length).toBe(1);
+      expect(after.filter((c) => c === null).length).toBe(1);
+
+      // Both rollups were rewound to before the oldest changed row (day 10 ago, 2026-11-10 in the zone) and marked incomplete.
+      for (const t of ["gateway_usage_projects_state", "gateway_usage_tools_state"] as const) {
+        const st = await state(t);
+        expect(st.complete).toBe(false);
+        expect(st.day <= "2026-11-10").toBe(true);
+      }
+
+      // The full pass is done: a second, wide call changes nothing.
+      const again = await s.backfillCosts({ wide: true, now: NOW, ready: () => true });
+      expect(again).toMatchObject({ updated: 0, repriced: 0, failed: false });
+      expect(Object.values(await costs())).toEqual(after);
+    });
+
+    test("a second full pass of a fresh store on the same data reprices nothing and does not rewind the rollups again", async () => {
+      const s = await fresh();
+      await s.appendUsage([row("grok", "grok-4.3", 10), row("kimi", "claude-sonnet-5-5", 6, 99), row("zai", "glm-5.3-flash", 5, 0.075)]);
+      expect(await s.backfillCosts({ now: NOW, ready: () => true })).toMatchObject({ updated: 1, repriced: 2 });
+      // The rollups run again and are complete.
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const tools = await state("gateway_usage_tools_state");
+      const projects = await state("gateway_usage_projects_state");
+      expect(tools.complete).toBe(true);
+      expect(projects.complete).toBe(true);
+      // A new process (leader change or restart) starts a new full pass on the same data.
+      const second = new PgGatewayStore(url as string);
+      stores.push(second);
+      expect(await second.backfillCosts({ now: NOW, ready: () => true })).toMatchObject({ updated: 0, repriced: 0, failed: false, skipped: false });
+      expect(await state("gateway_usage_tools_state")).toEqual(tools);
+      expect(await state("gateway_usage_projects_state")).toEqual(projects);
+    });
+
+    test("the wide pass prices rows written later by an old pod, within the last days only", async () => {
+      const s = await fresh();
+      await s.appendUsage([row("grok", "grok-4.3", 30)]);
+      // Finish the full pass first (a few windows a call).
+      let first = 0;
+      for (let i = 0; i < 20; i += 1) {
+        const r = await s.backfillCosts({ now: NOW, ready: () => true });
+        first += r.updated;
+        if (!r.behind) break;
+      }
+      expect(first).toBe(1);
+      await s.appendUsage([row("grok", "grok-4.3", 1), row("grok", "grok-4.3", 20)]);
+      const wide = await s.backfillCosts({ wide: true, now: NOW, ready: () => true });
+      expect(wide.updated).toBe(1);
+      expect(Object.values(await costs()).filter((c) => c === null).length).toBe(1);
+    });
+
+    test("it waits for the price table, then goes ahead without it after three skipped calls", async () => {
+      const s = await fresh();
+      await s.appendUsage([row("grok", "grok-4.3", 2)]);
+      for (let i = 0; i < 3; i += 1) expect(await s.backfillCosts({ now: NOW, ready: () => false })).toMatchObject({ skipped: true, behind: true, updated: 0 });
+      expect((await s.backfillCosts({ now: NOW, ready: () => false })).updated).toBe(1);
+    });
+
+    test("a pass that is cut by the window cap goes on at its cursor", async () => {
+      const s = await fresh();
+      await s.appendUsage([row("grok", "grok-4.3", 40), row("grok", "grok-4.3", 1)]);
+      let total = 0;
+      let calls = 0;
+      for (;;) {
+        const r = await s.backfillCosts({ now: NOW, ready: () => true });
+        total += r.updated;
+        calls += 1;
+        if (!r.behind) break;
+        expect(calls).toBeLessThan(20);
+      }
+      expect(total).toBe(2);
+      expect(calls).toBeGreaterThan(1);
+    });
+  });
+
   describe("PgGatewayStore daily project rollup (migration 0036)", () => {
     const ZONE = "Asia/Bangkok";
     const NOW = new Date("2026-11-20T05:00:00.000Z");

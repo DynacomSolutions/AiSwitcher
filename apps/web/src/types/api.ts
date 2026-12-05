@@ -1373,6 +1373,10 @@ export interface PricingModelRow {
   cacheWritePer1M: number | null;
   source: PricingSource;
   resolvedTo?: string;
+  /** Vendor that owns the model and set the price. */
+  vendor?: string;
+  /** Source and date of the price, or the reason for an alias. */
+  note?: string;
   /** True when this provider and model pair is in recent live usage. */
   used: boolean;
 }

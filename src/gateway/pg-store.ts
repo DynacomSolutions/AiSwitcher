@@ -6,6 +6,8 @@ import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
+import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
+import { modelPriceSource } from "../identities/model-price-source.ts";
 import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
@@ -39,7 +41,9 @@ import usageProjectsDaily0036 from "./migrations/0036_usage_projects_daily.sql" 
 import usageProjectsSessionBackfill0037 from "./migrations/0037_usage_projects_session_backfill.sql" with { type: "text" };
 import usageRouteKind0038 from "./migrations/0038_usage_route_kind.sql" with { type: "text" };
 import geminiRequestLedgerView0039 from "./migrations/0039_gemini_request_ledger_view.sql" with { type: "text" };
-import usageProjectsArchiveBackfill0040 from "./migrations/0040_usage_projects_archive_backfill.sql" with { type: "text" };
+import usageRequestedModel0040 from "./migrations/0040_usage_requested_model.sql" with { type: "text" };
+import geminiRequestLedgerView0041 from "./migrations/0041_gemini_request_ledger_view_agent_turns.sql" with { type: "text" };
+import usageProjectsArchiveBackfill0042 from "./migrations/0042_usage_projects_archive_backfill.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -95,7 +99,9 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0037_usage_projects_session_backfill", sql: usageProjectsSessionBackfill0037 },
   { version: "0038_usage_route_kind", sql: usageRouteKind0038 },
   { version: "0039_gemini_request_ledger_view", sql: geminiRequestLedgerView0039 },
-  { version: "0040_usage_projects_archive_backfill", sql: usageProjectsArchiveBackfill0040 },
+  { version: "0040_usage_requested_model", sql: usageRequestedModel0040 },
+  { version: "0041_gemini_request_ledger_view_agent_turns", sql: geminiRequestLedgerView0041 },
+  { version: "0042_usage_projects_archive_backfill", sql: usageProjectsArchiveBackfill0042 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -494,6 +500,7 @@ export class PgGatewayStore implements GatewayStore {
       tool_names: r.toolNames && r.toolNames.length > 0 ? JSON.stringify(r.toolNames) : null,
       tool_errors: r.toolErrors ?? null,
       route_kind: r.routeKind ?? null,
+      requested_model: r.requestedModel ?? null,
     }));
     // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
     for (let i = 0; i < values.length; i += 2000) {
@@ -533,6 +540,7 @@ export class PgGatewayStore implements GatewayStore {
       FROM gateway_usage
       WHERE ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
         AND session_key IS NOT NULL AND identity <> '-'
+        AND (route_kind IS NULL OR route_kind = 'model')
         AND (${filter.provider ?? null}::text IS NULL OR provider = ${filter.provider ?? null}::text)
         AND (${filter.app ?? null}::text IS NULL OR app = ${filter.app ?? null}::text)
         AND (${keys}::text[] IS NULL OR session_key = ANY(${keys}::text[]))
@@ -973,6 +981,51 @@ export class PgGatewayStore implements GatewayStore {
 
   rollupProjectsDaily(zone: string, opts: RollupProjectsArgs = {}): Promise<RollupProjectsResult> {
     return rollupProjectsDaily(this.sql, { zone, ...opts });
+  }
+
+  /** Where the full cost pass stands: undefined until it starts, then the next window start. Null once the full pass is done. */
+  private costCursor: Date | null | undefined;
+  private costSkips = 0;
+
+  /**
+   * Prices stored rows that have tokens and no cost (cost-backfill-pg.ts). One full pass walks the whole ledger from its oldest row, a few
+   * windows per call, and also reprices the two wrongly stored groups. When it is done, a `wide` call (the hourly tick) looks back a few days
+   * for rows that old pods wrote during a rolling update. It waits for the LiteLLM price table (`ready`) and goes ahead without it after
+   * three skipped calls, so the hand tables and the vendor rows still price. Never throws: a failure returns `failed` and the next tick retries.
+   */
+  async backfillCosts(opts: { wide?: boolean; now?: Date; ready?: () => boolean } = {}): Promise<CostBackfillSummary> {
+    const none = { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
+    const ready = opts.ready ?? (() => !modelPriceSource || modelPriceSource.snapshot().fetchedAt > 0);
+    if (!ready() && this.costSkips < 3) {
+      this.costSkips += 1;
+      return { ...none, skipped: true, behind: true };
+    }
+    const now = opts.now ?? new Date();
+    try {
+      let from: Date;
+      let reprice = false;
+      if (this.costCursor === undefined || this.costCursor !== null) {
+        let start = this.costCursor;
+        if (!start) {
+          const oldest = await oldestLedgerTs(this.sql);
+          if (oldest.skipped) return { ...none, skipped: true, behind: true };
+          if (!oldest.ts) return { ...none };
+          start = oldest.ts;
+        }
+        from = start;
+        reprice = true;
+      } else if (opts.wide === true) {
+        from = new Date(now.getTime() - BACKFILL_WIDE_DAYS * 86_400_000);
+      } else {
+        return { ...none };
+      }
+      const r = await backfillNullCosts(this.sql, { from, to: now, reprice });
+      if (reprice) this.costCursor = r.behind ? r.cursor : null;
+      return { updated: r.updated, repriced: r.repriced, stillUnpriced: r.stillUnpriced, behind: r.behind, skipped: false, failed: false };
+    } catch (err) {
+      console.warn(`gateway: cost backfill failed, the next tick retries (${err instanceof Error ? err.message : String(err)})`);
+      return { ...none, failed: true };
+    }
   }
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {

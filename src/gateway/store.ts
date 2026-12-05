@@ -1,3 +1,4 @@
+import type { CostBackfillSummary } from "./cost-backfill-pg.ts";
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
@@ -91,6 +92,8 @@ export interface GatewayStore {
   usageToolsRevision(zone: string): Promise<ToolsRevision | undefined>;
   /** Rolls the ledger up into the daily project rollup (idempotent; safe on every replica; see projects-rollup-pg.ts). The memory store computes on read. */
   rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult>;
+  /** Prices stored rows that have tokens and no cost, a bounded part per call (cost-backfill-pg.ts). The memory store has nothing to do. */
+  backfillCosts(opts?: { wide?: boolean; now?: Date; ready?: () => boolean }): Promise<CostBackfillSummary>;
   /** The daily project rollup rows, or undefined when the rollup has never run. */
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
   /**
@@ -326,6 +329,8 @@ export class MemoryGatewayStore implements GatewayStore {
     for (const r of this.usage) {
       const t = Date.parse(r.ts);
       if (t < from || t >= to || !r.sessionKey || r.identity === "-") continue;
+      // Meta rows written before 5 Dec 2026 (model lists, usage reads) carry a session key but are not agent turns.
+      if (r.routeKind === "side" || r.routeKind === "account") continue;
       if ((filter.provider && r.provider !== filter.provider) || (filter.app && r.app !== filter.app) || (keys && !keys.has(r.sessionKey))) continue;
       if (filter.sessionPrefix && !r.sessionKey.startsWith(filter.sessionPrefix)) continue;
       const key = `${r.sessionKey}\u0000${r.provider}\u0000${r.app}\u0000${r.identity}`;
@@ -538,6 +543,10 @@ export class MemoryGatewayStore implements GatewayStore {
   /** Records a transcript archive file (parity with `ais_transcript_file` in Postgres) for the archive rule of `transcript-project.ts`. */
   putArchiveFile(f: { tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; firstEventAt: string; lastEventAt: string }): void {
     this.archiveFiles.push({ tool: f.tool, identity: f.identity, projectKey: f.projectKey, sessionId: f.sessionId, generation: f.generation ?? 0, firstMs: Date.parse(f.firstEventAt), lastMs: Date.parse(f.lastEventAt) });
+  }
+
+  async backfillCosts(): Promise<CostBackfillSummary> {
+    return { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
   }
 
   async rollupProjectsDaily(): Promise<RollupProjectsResult> {

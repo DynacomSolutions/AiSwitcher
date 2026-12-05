@@ -1558,17 +1558,14 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.who()).toEqual(["a", "b"]);
     expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "quota", until: T0 + 3_600_000, reason: "QUOTA_EXHAUSTED" }]);
     const rows = await r.rows();
-    expect(rows).toHaveLength(2);
-    for (const row of rows) {
-      expect(row).toMatchObject({ status: row.identity === "a" ? "upstream_error" : "ok", inputTokens: 0, outputTokens: 0, streamed: false });
-      expect(row).not.toHaveProperty("model");
-    }
+    // A method that runs no model is meta (owner rule, 5 Dec 2026): the pool behaviour is the same, but it writes no ledger row.
+    expect(rows).toHaveLength(0);
     // fetchAvailableModels carries the project of the serving member.
     const models = await r.gw.request("http://gw.test/gem/v1internal:fetchAvailableModels", { method: "POST", body: `{"project":"${CACHED}"}`, headers: { authorization: `Bearer ${r.token}`, "content-type": "application/json", "user-agent": ANTIGRAVITY_CLIENT_USER_AGENT } });
     expect(models.status).toBe(200);
     expect(await models.text()).toBe(JSON.stringify({ models: { "zz-model-a": { displayName: "A" } } }));
     expect(r.calls.at(-1)!.body).toBe(`{"project":"${projectOf("b")}"}`);
-    // One request, one request line: the refused call of a is in the gemini_refusal line and in its ledger row.
+    // One request, one request line: the refused call of a is in the gemini_refusal line.
     expect(requestLog(r).map((l) => [l.method, l.status])).toEqual([["loadCodeAssist", "ok"], ["fetchAvailableModels", "ok"]]);
     expect(r.logs.find((l) => l.event === "gemini_refusal")).toMatchObject({ method: "loadCodeAssist", kind: "quota" });
     expect(JSON.stringify(r.logs)).not.toContain("SYNTHETIC_FIXTURE-project");

@@ -51,7 +51,7 @@ const usageMetadata = { promptTokenCount: 100, candidatesTokenCount: 20, cachedC
 const LIST = { models: { [MAIN]: { displayName: "Synthetic 1" }, [LITE]: { displayName: "Synthetic Lite" } } };
 
 /** A pool app `gem` of one member. */
-async function rig(answer: (call: Call) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; list?: () => Response | Promise<Response> } = {}): Promise<Rig> {
+async function rig(answer: (call: Call) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; list?: () => Response | Promise<Response>; metrics?: GatewayDeps["metrics"] } = {}): Promise<Rig> {
   const calls: Call[] = [];
   const logs: string[] = [];
   const store = new CapturingStore();
@@ -86,7 +86,7 @@ async function rig(answer: (call: Call) => Response | Promise<Response>, over: {
       return answer(call);
     }) as unknown as typeof fetch,
     now: () => NOW,
-    metrics: noopMetrics,
+    metrics: over.metrics ?? noopMetrics,
     log: (line) => void logs.push(line),
     sleep: async () => {},
     geminiState,
@@ -269,8 +269,17 @@ describe("gemini surface: the public v1beta routes", () => {
     const sent = JSON.parse(upstreamCalls(r)[0]!.body) as unknown;
     expect(sent).toEqual({ request: { model: `models/${MAIN}`, contents: publicBody.contents } });
     expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(0);
-    const [row] = await r.rows();
-    expect(row).toMatchObject({ inputTokens: 0, outputTokens: 0 });
+    // countTokens is meta (owner rule, 5 Dec 2026): no ledger row.
+    expect(await r.rows()).toHaveLength(0);
+  });
+
+  test("countTokens is no usage tap miss", async () => {
+    const taps: string[] = [];
+    const r = await rig(() => Response.json({ totalTokens: 5 }), { metrics: { ...noopMetrics, usageTap: (e: { result: string }) => void taps.push(e.result) } as unknown as GatewayDeps["metrics"] });
+    const res = await r.request("/gem/v1beta/models/gemini-x:countTokens", post({ contents: publicBody.contents }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ totalTokens: 5 });
+    expect(taps).toEqual([]);
   });
 
   test("a chat call succeeds without fetching the live model list, even when the live list endpoint is unavailable", async () => {
