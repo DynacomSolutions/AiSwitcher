@@ -513,11 +513,23 @@ export class UsageTap {
   private applyChat(root: Obj): void {
     this.setModel(root.model);
     this.noteChatMeta(root);
-    const u = root.usage;
+    // Moonshot (Kimi) puts the streamed usage inside the last choice (`choices[0].usage`), with or without `stream_options`; the
+    // standard place is the top level. The top level wins; the choice is the fallback. A chunk with neither changes nothing.
+    let u: unknown = root.usage;
+    if (!isObj(u) && Array.isArray(root.choices)) {
+      for (const choice of root.choices) {
+        if (isObj(choice) && isObj(choice.usage)) {
+          u = choice.usage;
+          break;
+        }
+      }
+    }
     if (!isObj(u)) return;
     const prompt = num(u.prompt_tokens);
     if (prompt === undefined) return;
-    this.setOpenAi(prompt, num(u.completion_tokens), isObj(u.prompt_tokens_details) ? num(u.prompt_tokens_details.cached_tokens) : undefined);
+    // Moonshot reports the cached prompt tokens as `cached_tokens` on the usage object itself.
+    const cached = (isObj(u.prompt_tokens_details) ? num(u.prompt_tokens_details.cached_tokens) : undefined) ?? num(u.cached_tokens);
+    this.setOpenAi(prompt, num(u.completion_tokens), cached);
   }
 
   private noteStop(v: unknown): void {

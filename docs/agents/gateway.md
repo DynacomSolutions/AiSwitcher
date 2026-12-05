@@ -173,7 +173,13 @@ Rules:
 
 - Only pool apps, only requests that carry an id known to name ONE conversation (`session-key.ts`): a header id
   (`x-claude-code-session-id`, `session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
-  `metadata.user_id`, Gemini `request.sessionId`). A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
+  `metadata.user_id`, Gemini `request.sessionId`). The tail of the body (last 4 KB) is searched for all id fields, in this order: the
+  `session_id` inside `metadata.user_id` (the last one; `user_id` counts only inside an object named `metadata`, at the top level or one
+  level in), the `_session_` suffix inside `metadata.user_id` (older Claude Code), the last plain `session_id`, the last `request.sessionId`,
+  `prompt_cache_key`, any `_session_` suffix. A plain field counts only at the top level or one level in (`request.session_id`): a field
+  deeper (a tool input or function call that the model wrote) never replaces the real id. Such a field, and a quoted copy in message text,
+  are the last choice and are marked `quoted`; for Gemini a `quoted` result makes the gateway parse the whole body for `request.sessionId`.
+  The ledger uses the same choice. A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
   Grok, Kimi, Z.AI, SubQ and OpenCode it can be one value per user or project, so all new conversations of that user would take
   an old pin. An escaped `session_id` that sits in message text (not in `metadata.user_id`) is ignored too. The ledger still records
   both keys. A request with no usable id goes through the normal pick. The gateway never derives
@@ -228,9 +234,17 @@ value is the member name and the write time. The KV expires it by TTL.
   (`record(..., pinned)`): only a member that differs from the pinned one is a move. A pin taken from the KV keeps its stored write time,
   so a replica that starts late in the life of a pin still refreshes it in time. The stored pin lives at least half a TTL (3 h) after the last served request, and the memory pin a full TTL.
 - When the preferred member cannot serve, the replica reads the KV once more (within the lookup budget) before it picks, and prefers the
-  stored member if that one can serve. A replica with an old copy therefore never moves the session to a third member.
+  stored member if that one can serve. A replica with an old copy therefore does not move the session to a third member. This holds
+  within the lookup budget only: a KV that is slow or fails gives no stored pin, and the normal pick runs. The read is skipped only when the
+  lookup of the same request read the KV less than one lookup budget ago (`readAt`), so a failover request does not pay the budget twice.
+  After a wait for a short hold (up to 90 s) the lookup is older, so the KV is read again: another request of the session may have moved
+  the pin during the wait.
 - A KV that answers slower than the lookup budget still gives a clean miss: the late "missing" answer is kept for 30 s, so the next
-  request can pin the session.
+  request can pin the session. The marker does not skip the read: each lookup still reads within the budget. A pin that another replica
+  wrote in the meantime is found and adopted. Only a read that is late again gives the clean miss. A late read that ends with an error removes the marker, so the lookup after it
+  fails open (the request that waited cannot know the read ended in an error).
+- The background read of a pin that stays sets its write time from the stored write time (not the larger of the two). A failed write
+  therefore does not count as done, and the next served request writes again.
 - The KV has no compare-and-swap. Two replicas that pin one new session at the same time write twice: the last write wins, and both
   adopt it within 60 s.
 - Without KV configured, each replica keeps its own pins (six replicas, so a client that opens a new connection may land on a replica
@@ -486,6 +500,26 @@ back; meeting it is the app's job.
   ledger row with `route_kind` (`model`, `account` or `side`; migration `0038_usage_route_kind`). Account calls, model lists and served pool
   answers record `account` or `side` and never make an agent, while model-route refusals with no model name still count. Legacy rows with
   `route_kind` null fall back to the model/token rule.
+- Inference and meta requests (owner rule, 5 Dec 2026: "Enumerating model lists shouldn't be an agent session... agents are agents").
+  The gateway classifies every request in `record()` (`src/gateway/app.ts`) from its route class:
+  - `inference`: a model call (`routeKind` `model`) that produces output for an agent turn. Only inference writes a session key, a ledger
+    row (`gateway_usage`), a runaway observation and a Console session count.
+  - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
+    served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
+    list, search and speech side calls, `count_tokens` and Gemini `countTokens` (Code Assist and public form), Code Assist probes
+    without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), every unknown GET or HEAD path, and refused paths.
+    An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record). Meta requests create no session and no ledger row, even when the client sends a FIXED session header on every call
+    (the T3 OpenCode home sets `x-opencode-session: <app name>`). The `instance-token` route is an admin route: it never reaches `record()`.
+  - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
+    session key, so real spend stays complete. Embeddings are inference, not meta.
+  - Every request log line has a field `kind` (`inference` or `meta`). Each meta request also adds one count to
+    `ais_gateway_meta_requests_total{app,provider,kind}`, where `kind` is the route class: `models_list`, `account`, `serve`, `side`,
+    `plain`, `deny` or `other`. `other` covers the meta calls that sit on the model route class: `count_tokens`, Gemini `countTokens`,
+    unknown GET and HEAD paths, and the Gemini `path_not_allowed` refusal. The existing request metrics still count every request.
+  - Reads of old data: `usageBySession` (the Console sessions and groups) leaves out rows with `route_kind` `side` or `account`, which
+    older gateways wrote with the app's fixed session key. Migration `0041_gemini_request_ledger_view_agent_turns` does the same for
+    `public.gemini_request_ledger_v` (same columns as 0039). Rows with a NULL route kind stay visible. The usage breakdown by model
+    keeps old meta rows until they age out: they are no longer written. Tests: `test/gateway/meta-not-session.test.ts`.
 - **bedrock** (anthropic or openai, AWS Bedrock; `src/gateway/providers/bedrock.ts`, added 3 Dec 2026): a gateway-only provider, DB-first, with
   no host file. The credential is a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) sent as `Authorization: Bearer <key>` (a static key,
   `refreshable: false`) and the AWS region it belongs to. One provider serves both endpoints, picked by the style of the app:
@@ -1903,6 +1937,17 @@ can read it):
   half way). The counter `ais_gateway_stream_errors_total{app,provider,event,error_type}` counts each one; the Watchdog rule
   `ais-gateway-stream-errors` alerts on more than 5 in 15 minutes for one app.
   `kubectl -n <ns> logs deploy/ais-gateway | grep '"event":"stream_error"'`.
+- Served and requested model (5 Dec 2026). The gateway never maps or rewrites a model name on a Z.ai or Kimi route: the body goes upstream
+  unchanged. A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
+  The model name that the gateway read from the request is kept apart in `requested_model` (migration `0040_usage_requested_model`). For a Gemini public call this is the levelled id (the client name with the thinking level applied), not the original client name. A `claude-*` request on a Z.ai
+  or Kimi app is NOT refused: a client may pin a Claude name on the Anthropic-compatible route and the provider maps it itself
+  (`test/gateway/usage-tap-kimi-zai.test.ts`). If the upstream echoes the requested `claude-*` name in its answer, the row shows that name.
+- Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result}` counts every model-route request that
+  the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
+  with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a
+  `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
+  `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
+  `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.
 - The usage table becomes a TimescaleDB hypertable only on the first migration.
