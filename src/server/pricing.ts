@@ -50,7 +50,14 @@ export interface PricingResponse {
   /** False when no live usage data was available (the read failed or held no models): `used` is then false on every row. */
   usageAvailable: boolean;
   models: PricingModelRow[];
+  stale?: true;
+  catalogueRevision?: string;
+  usageRevision?: string;
+  snapshotAgeSeconds?: number;
 }
+
+export const PRICING_RETRY_SECONDS = 5;
+export class PricingUnavailable extends Error {}
 
 export interface ObservedModel {
   provider: string;
@@ -537,7 +544,14 @@ export function registerPricingRoutes(app: Hono, deps: PricingRouteDeps = {}): v
 
   app.get("/api/pricing", async (c) => {
     const headers = { "cache-control": "no-store" };
-    if (deps.sharedSnapshot) return c.json(await deps.sharedSnapshot(), 200, headers);
+    if (deps.sharedSnapshot) {
+      try {
+        return c.json(await deps.sharedSnapshot(), 200, headers);
+      } catch (error) {
+        if (!(error instanceof PricingUnavailable)) throw error;
+        return c.json({ error: "catalogue_unavailable" }, 503, { ...headers, "retry-after": String(PRICING_RETRY_SECONDS) });
+      }
+    }
     const source = deps.priceSource ?? modelPriceSource;
     const snapshot = source ? source.snapshot() : { fetchedAt: 0, prices: {} };
     const [usageModels, catalogueModels] = await Promise.all([

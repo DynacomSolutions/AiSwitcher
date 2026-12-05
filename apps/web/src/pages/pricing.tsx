@@ -269,9 +269,10 @@ export function PricingPage() {
 
   // The loaded blocks below the filter row leave a mark, so the next visit reserves the same chip count and note line.
   const lastShape = useMemo(readShape, []);
+  const hasNote = !usageAvailable || data?.stale === true;
   useEffect(() => {
-    if (data) writeShape({ chips: baseProviders.length, note: !usageAvailable });
-  }, [data, baseProviders.length, usageAvailable]);
+    if (data) writeShape({ chips: baseProviders.length, note: hasNote });
+  }, [data, baseProviders.length, hasNote]);
 
   const fetchedLabel = data?.fetchedAt ? `LiteLLM cache updated ${relTime(data.fetchedAt)}` : "Using built-in fallback rates";
 
@@ -420,8 +421,11 @@ export function PricingPage() {
           <p className="text-meta text-muted-foreground tabular-nums">
             Showing {rows.length} of {baseRows.length}
           </p>
-          {!usageAvailable ? (
-            <p className="text-xs text-muted-foreground">No recent usage data is available, so every model shows.</p>
+          {hasNote ? (
+            <p className="text-xs text-muted-foreground">
+              {data.stale ? "The price catalogue is stale. " : null}
+              {!usageAvailable ? "No recent usage data is available, so every model shows." : null}
+            </p>
           ) : null}
         </div>
       ) : (

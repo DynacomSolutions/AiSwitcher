@@ -21,7 +21,7 @@ const evidence = process.env.AIS_E2E_EVIDENCE;
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? join(repoRoot, "apps/web/node_modules/.cache/ais-web-e2e");
 
 const PROVIDERS = ["anthropic", "openai", "xai", "moonshot", "zai", "bedrock"];
-type Variant = { name: string; fetched: boolean; unpriced: number; usageAvailable: boolean };
+type Variant = { name: string; fetched: boolean; unpriced: number; usageAvailable: boolean; stale?: true };
 const VARIANTS: Variant[] = [
   { name: "litellm with unpriced", fetched: true, unpriced: 2, usageAvailable: true },
   { name: "fallback rates", fetched: false, unpriced: 0, usageAvailable: true },
@@ -36,7 +36,7 @@ function pricingDoc(v: Variant) {
       source: unpriced ? "unpriced" : v.fetched ? "litellm" : "fallback", used: v.usageAvailable && i % 2 === 0,
     };
   });
-  return { fetchedAt: v.fetched ? new Date(Date.now() - 5 * 60_000).toISOString() : null, litellmUrl: "x", litellmCount: v.fetched ? 22 : 0, fallbackCount: v.fetched ? 0 : 24, aliasCount: 0, unpricedCount: v.unpriced, providers: PROVIDERS, usageAvailable: v.usageAvailable, models };
+  return { fetchedAt: v.fetched ? new Date(Date.now() - 5 * 60_000).toISOString() : null, litellmUrl: "x", litellmCount: v.fetched ? 22 : 0, fallbackCount: v.fetched ? 0 : 24, aliasCount: 0, unpricedCount: v.unpriced, providers: PROVIDERS, usageAvailable: v.usageAvailable, models, stale: v.stale };
 }
 
 let pricingDelayMs = 3_000;
@@ -138,7 +138,7 @@ const LOADED = "/\\d+ models/.test(document.querySelector('main').innerText) && 
 async function seedShape(v: Variant): Promise<void> {
   await page.send("Page.navigate", { url: `${base}/api/status` });
   await sleep(200);
-  await page.eval(`sessionStorage.setItem('ais.pricing.shape', JSON.stringify({ chips: ${v.usageAvailable ? PROVIDERS.length / 2 : PROVIDERS.length}, note: ${!v.usageAvailable} }))`);
+  await page.eval(`sessionStorage.setItem('ais.pricing.shape', JSON.stringify({ chips: ${v.usageAvailable ? PROVIDERS.length / 2 : PROVIDERS.length}, note: ${!v.usageAvailable || v.stale === true} }))`);
 }
 
 describe("Pricing page holds its frame while the data is late", () => {
@@ -183,4 +183,16 @@ describe("Pricing page holds its frame while the data is late", () => {
     await sleep(300);
     expect(Math.abs(((await page.eval<number | null>(FILTER_TOP)) ?? 0) - (before ?? 0))).toBeLessThanOrEqual(1);
   }, 60_000);
+
+  test("shows the stale catalogue notice with the last published prices", async () => {
+    variant = { ...VARIANTS[0]!, stale: true };
+    pricingDelayMs = 0;
+    await setViewport(390, 844, true);
+    await seedShape(variant);
+    await page.send("Page.navigate", { url: `${base}/pricing` });
+    await waitFor("the stale catalogue notice", 15_000, () =>
+      page.eval<boolean>("document.querySelector('main')?.innerText.includes('The price catalogue is stale.')"));
+    expect(await page.eval<boolean>(LOADED)).toBe(true);
+    await shot("pricing-stale-390.png");
+  }, 30_000);
 });

@@ -1860,8 +1860,10 @@ Returns the resolved token pricing reference table for every known provider and 
 The local console uses the last catalogue it read through `/api/models` or `/api/models/:id`.
 In HA mode, all replicas use one versioned snapshot in the gateway store.
 The replica that refreshes it fetches the full admin catalogue and reads usage in the configured zone.
-A refresh can wait for the catalogue. Other replicas can serve the last published snapshot during the refresh.
-The route returns HTTP 503 if it cannot read or initialise the shared snapshot.
+A refresh can wait up to eight seconds for the catalogue. Other replicas can serve the last snapshot during the refresh.
+A failed provider entry or usage read keeps the previous snapshot.
+The response then includes `stale: true`, `catalogueRevision`, `usageRevision` and `snapshotAgeSeconds`.
+If the shared snapshot is unavailable, the route returns HTTP 503 with `{"error":"catalogue_unavailable"}` and `Retry-After: 5`.
 
 It combines:
 - the live LiteLLM price cache (`src/identities/model-price-source.ts`, `source: "litellm"`),
