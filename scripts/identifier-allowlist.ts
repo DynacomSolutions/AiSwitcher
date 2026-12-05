@@ -42,6 +42,7 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "googleapis.com", reason: "Grok CLI public build-artifact bucket (src/cli/upgrade.ts) and the pinned Antigravity CLI (agy) release tarball (src/cli/upgrade-agy.ts); Google OAuth token, userinfo and Code Assist hosts for the Google One AI (Antigravity) sign-in (src/identities/gemini-oauth.ts); Cloud Code API hosts (daily-cloudcode-pa, cloudcode-pa) of the Gemini gateway pass-through and quota read (src/gateway/gemini-wire.ts, test/gateway/gemini.test.ts); the Google hosts the CONNECT proxy blocks for the agy proxy user (www, play, oauth2) (src/gateway/usage-proxy.ts)" },
   { domain: "google.com", reason: "Google OAuth authorisation host accounts.google.com for the Google One AI (Antigravity) sign-in (src/identities/gemini-oauth.ts); synthetic VALIDATION_REQUIRED answers in test/gateway/gemini-limits.test.ts and test/gateway/gemini.test.ts" },
   { domain: "kimi.com", reason: "Kimi provider API and OAuth (src/cli/limits/kimi-limits.ts, src/identities/oauth-refresh.ts)" },
+  { domain: "platform.kimi.ai", exact: true, reason: "Moonshot API list price source for Kimi K3.1 Pro (src/identities/model-pricing.ts)" },
   { domain: "chatgpt.com", reason: "Codex/OpenAI auth and rate-limit endpoint (src/cli/limits/codex-limits.ts, http.ts)" },
   { domain: "openai.com", reason: "OpenAI OAuth token endpoint (src/identities/oauth-refresh.ts)" },
   { domain: "claude.com", reason: "Anthropic platform/OAuth endpoint (src/identities/oauth-refresh.ts)" },

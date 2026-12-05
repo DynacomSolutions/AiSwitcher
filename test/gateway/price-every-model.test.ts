@@ -24,6 +24,7 @@ const SEEN: ReadonlyArray<readonly [GatewayProvider, string]> = [
   ["grok", "grok-4.5-build"],
   ["grok", "grok-4.6-build"],
   ["kimi", "kimi-for-coding"],
+  ["kimi", "k3.1-pro"],
   ["kimi", "claude-sonnet-5-5"],
   ["gemini", "gemini-flash-worker-agy"],
   ["gemini", "gemini-3.1-flash-image"],
@@ -96,6 +97,25 @@ describe("the vendor price rules", () => {
   test("a Kimi model served by OpenCode Go uses the Moonshot price", () => {
     expect(per("opencode", "kimi-k3.1-pro", "inputTokens")).toBeCloseTo(2, 6);
     expect(per("opencode", "kimi-k3.1-pro", "outputTokens")).toBeCloseTo(10, 6);
+  });
+
+  test("the Kimi Code ID uses Moonshot's standard K3.1 Pro rates", () => {
+    expect(per("kimi", "k3.1-pro", "inputTokens")).toBe(2);
+    expect(per("kimi", "k3.1-pro", "outputTokens")).toBe(10);
+    expect(per("kimi", "k3.1-pro", "cacheReadTokens")).toBe(0.2);
+    expect(per("kimi", "k3.1-pro", "cacheWriteTokens")).toBe(2);
+  });
+
+  test("Kimi Code prices synthetic mixed usage at Moonshot's list rates", () => {
+    // The synthetic tally has 100,000 input, 20,000 output, 500,000 cache-read and 10,000 cache-write tokens.
+    // (100,000 × 2 + 20,000 × 10 + 500,000 × 0.2 + 10,000 × 2) / 1,000,000 = $0.52.
+    expect(estimateCost("kimi", {
+      model: "k3.1-pro",
+      inputTokens: 100_000,
+      outputTokens: 20_000,
+      cacheReadTokens: 500_000,
+      cacheWriteTokens: 10_000,
+    })).toBeCloseTo(0.52, 10);
   });
 
   test.each([
