@@ -57,24 +57,31 @@ export function providerError(style: ApiStyle, status: number, message: string, 
 }
 
 const RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
+const ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo";
+/** The ErrorInfo of Google's own quota 429. agy stops at once on it and reports a quota error. Without it agy retries a bare 429 for minutes. */
+const QUOTA_ERROR_INFO = { "@type": ERROR_INFO_TYPE, reason: "QUOTA_EXHAUSTED", domain: "cloudcode-pa.googleapis.com", metadata: {} };
 
 /**
  * The Gemini-shaped 429 the gateway built itself, with the `retry-after` delay also as a `google.rpc.RetryInfo` entry in
- * `error.details` (Google SDKs read the delay there, not from the header). Any other answer, an upstream answer included, is
- * returned as it is. Never throws: when the body cannot be read as the gateway's own Gemini shape the answer stays unchanged.
+ * `error.details` (Google SDKs read the delay there, not from the header). A limit answer with no known delay (the reset time
+ * is unknown) gets a `google.rpc.ErrorInfo` entry with reason `QUOTA_EXHAUSTED`, so that the client treats it as a quota limit
+ * and not as a transient overload. Any other answer, an upstream answer included, is returned as it is. Never throws: when
+ * the body cannot be read as the gateway's own Gemini shape the answer stays unchanged.
  */
 export async function withRetryInfo(res: Response): Promise<Response> {
   if (res.status !== 429 || !res.headers.has(GATEWAY_ERROR_HEADER)) return res;
   const secs = Number(res.headers.get("retry-after"));
-  if (!Number.isFinite(secs) || secs <= 0) return res;
+  const delayKnown = Number.isFinite(secs) && secs > 0;
+  if (!delayKnown && res.headers.get(GATEWAY_ERROR_HEADER) !== "provider_limit") return res;
   try {
     const text = await res.clone().text();
     const parsed = JSON.parse(text) as { error?: { code?: unknown; status?: unknown; type?: unknown; details?: unknown } };
     const err = parsed.error;
     if (!err || typeof err !== "object" || err.status !== "RESOURCE_EXHAUSTED" || err.type !== undefined) return res;
     const details = Array.isArray(err.details) ? err.details : [];
-    if (details.some((d) => (d as { "@type"?: unknown } | null)?.["@type"] === RETRY_INFO_TYPE)) return res;
-    err.details = [...details, { "@type": RETRY_INFO_TYPE, retryDelay: `${Math.ceil(secs)}s` }];
+    const typed = (type: string) => details.some((d) => (d as { "@type"?: unknown } | null)?.["@type"] === type);
+    if (delayKnown ? typed(RETRY_INFO_TYPE) : typed(ERROR_INFO_TYPE)) return res;
+    err.details = [...details, delayKnown ? { "@type": RETRY_INFO_TYPE, retryDelay: `${Math.ceil(secs)}s` } : QUOTA_ERROR_INFO];
     const headers = new Headers(res.headers);
     headers.delete("content-length");
     return new Response(JSON.stringify(parsed), { status: res.status, statusText: res.statusText, headers });

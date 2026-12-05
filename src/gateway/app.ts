@@ -1450,7 +1450,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
     const message = `AIS gateway: ${why ?? "no eligible Gemini pool member has headroom"}`;
     if (first?.at === undefined) {
-      const res = limitError(style, `${message}. The provider reset time is unknown.`, "provider_limit");
+      const res = limitError(style, `You've hit your usage limit (${message}). The provider reset time is unknown.`, "provider_limit");
       if (Number.isFinite(nextProviderRetry)) res.headers.set("retry-after", String(Math.ceil((nextProviderRetry - nowMs) / 1000)));
       return res;
     }

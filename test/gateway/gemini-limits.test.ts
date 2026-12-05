@@ -1170,7 +1170,12 @@ describe("gemini limits: usage limits act like the other providers", () => {
     const res = await r.call();
     expect(res.status).toBe(429);
     expect(res.headers.has("retry-after")).toBe(false);
-    expect(await res.text()).toContain("reset time is unknown");
+    // agy retries a bare 429 for minutes and prints no limit text. The ErrorInfo makes it stop at once and report a quota limit.
+    const body = JSON.parse(await res.text()) as { error: { message: string; status: string; details: unknown[] } };
+    expect(body.error.message).toStartWith("You've hit your usage limit (AIS gateway: ");
+    expect(body.error.message).toContain("reset time is unknown");
+    expect(body.error.status).toBe("RESOURCE_EXHAUSTED");
+    expect(body.error.details).toEqual([{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", domain: "cloudcode-pa.googleapis.com", metadata: {} }]);
     expect(r.state.holdRowsOf("a", r.clock)[0]).not.toHaveProperty("providerReset");
     r.clock += 301_000;
     refused = false;

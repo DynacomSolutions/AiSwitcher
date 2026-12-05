@@ -1454,6 +1454,9 @@ Where the text comes from (measured with the real `agy` 1.5.20 against a stub ga
 
 - The gateway makes it: `limitMessage` in `src/gateway/native-limit.ts` (`You've hit your usage limit (AIS gateway: ...; resets ...). Resets at <ISO>Z.`),
   sent as a Gemini-shaped `429 RESOURCE_EXHAUSTED` with a `RetryInfo` entry.
+  When the reset time is unknown (no `retry-after`), the answer carries a `google.rpc.ErrorInfo` entry with reason `QUOTA_EXHAUSTED` instead
+  (`withRetryInfo` in `src/gateway/errors.ts`, 5 Dec 2026). Proved with agy 1.5.20 against a fake server: a bare 429 makes agy retry 9 times over
+  about 150 s before it fails with the raw text. With the `ErrorInfo` agy stops after one request and reports the quota error at once.
 - agy turns that answer into a chat message and ends the turn normally. The ACP stream holds
   `agent_message_chunk` `"\n⚠ You've hit your usage limit (...). Resets at <ISO>Z.\n"` and then `{"stopReason":"end_turn"}`. There is no ACP error.
 - A Google-shaped `QUOTA_EXHAUSTED` answer does not help: agy then shows `You have exhausted your quota on this model.` with no reset time,
