@@ -7,6 +7,7 @@ import {
   OPENCODE_GO_MODEL_ALIASES,
   OPENCODE_GO_MODEL_PRICES,
   ZAI_MODEL_PRICES,
+  isUnknownZaiClaudeModel,
   normaliseChatModelId,
   normaliseOpencodeGoModelId,
   routeUpstreamModel,
@@ -443,7 +444,7 @@ export function buildPricingResponse(
     }
 
     const target = resolveChatModelTarget(model, snapshot.prices);
-    const resolved = lookupChatPrice(target, snapshot.prices);
+    const resolved = provider === "zai" && isUnknownZaiClaudeModel(model) ? undefined : lookupChatPrice(target, snapshot.prices);
     if (resolved) {
       const isAliased = target !== model.toLowerCase();
       setRow({

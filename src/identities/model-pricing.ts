@@ -303,12 +303,19 @@ export const ROUTE_MODEL_ALIASES: Record<string, { claude: string }> = {
   kimi: { claude: "kimi-for-coding" },
 };
 
+/** Z.ai documents Opus, Sonnet and Haiku aliases. A suffix can carry a numeric version or snapshot date. */
+export function isUnknownZaiClaudeModel(model: string): boolean {
+  const id = normaliseModelId(model).trim();
+  return id.startsWith("claude-") && !/^claude-(?:opus|sonnet|haiku)(?:-\d+)*$/.test(id);
+}
+
 /** The upstream model of a Claude-named request on a route that remaps it; every other model returns unchanged. */
 export function routeUpstreamModel(provider: string, model: string): string {
   const target = ROUTE_MODEL_ALIASES[provider]?.claude;
   if (!target) return model;
-  const id = (model.includes("/") ? model.slice(model.indexOf("/") + 1) : model).toLowerCase();
-  return id.startsWith("claude-") ? target : model;
+  if (provider === "zai" && isUnknownZaiClaudeModel(model)) return model;
+  const id = normaliseModelId(model);
+  return (provider === "zai" ? id.trim() : id).startsWith("claude-") ? target : model;
 }
 
 export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {

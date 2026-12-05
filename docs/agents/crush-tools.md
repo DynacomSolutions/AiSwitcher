@@ -567,6 +567,9 @@ or the error shape. Model listing (`GET /models`, `GET /v1/models`) of both styl
 instance `t3-zai-<x>-acp` (since 30 Nov 2026 running the ZCode CLI with `anthropic-messages`, calling `/v1/messages`)
 uses an Anthropic-style app, as do Claude Code sessions that use Z.AI in Anthropic style.
 
+The gateway forwards Claude model IDs unchanged. It estimates a GLM price for `claude-opus`, `claude-sonnet` and
+`claude-haiku` with optional hyphen-separated numbers. Other Claude IDs need a model ID from the upstream response for a price estimate.
+
 History. On 29 Nov 2026 the gateway picked the upstream from the request path instead, so the Anthropic-style pool
 app `agents-zai` served the earlier `glm-acp-agent` instance. Before that, its chat request reached
 `.../api/anthropic/chat/completions` and the turn failed with `Incomplete model stream: no supported terminal reason`.

@@ -288,7 +288,8 @@ column and never mixes with them. The rules:
   `ZAI_MODEL_PRICES`. Check a row against its source page before you change a number.
 - A Claude name sent to the Z.ai or Kimi route is what the client sent, not what ran (`ROUTE_MODEL_ALIASES`, `routeUpstreamModel`). The
   gateway forwards the body unchanged, so the route maps the name. Z.ai maps it to a GLM model (default GLM-5.3-Flash on
-  docs.z.ai/devpack/tool/claude; the same page sample uses glm-5.4 for sonnet and opus). The Kimi coding endpoint serves `kimi-for-coding`.
+  docs.z.ai/devpack/tool/claude; the same page sample uses glm-5.4 for sonnet and opus). The Z.ai estimate applies to the
+  Opus, Sonnet and Haiku aliases. The Kimi coding endpoint serves `kimi-for-coding`.
   These names never price as Anthropic. The real model of one past request is NOT in our logs and is not proven. A sonnet or opus name may map to
   `glm-5.4` (about 9 times dearer than `glm-5.3-flash`), so the cost of these requests is a LOWER BOUND.
 - Image models bill mostly image tokens and the ledger does not split tokens by modality, so `gemini-3.1-flash-image` uses the image output rate
