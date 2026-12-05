@@ -171,6 +171,7 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
 
 interface RegistryRead {
   path: string;
+  storeFiles: readonly HomeFileMeta[];
   /** Null: the store holds no row yet (the write creates it, only while it is still absent). */
   version: number | null;
   account: string | null;
@@ -180,10 +181,11 @@ interface RegistryRead {
 /** Reads the tool's registry row. A missing row is an empty registry when `create` is set, else 404. */
 async function readRegistry(store: Store, tool: GatewayEditableTool, create: boolean): Promise<RegistryRead> {
   const pattern = registryRowPattern(tool);
-  let metas: HomeFileMeta[];
+  let storeFiles: HomeFileMeta[];
   let row: Awaited<ReturnType<Store["get"]>>[number] | undefined;
   try {
-    metas = (await store.list(0)).filter((m) => m.kind === registryKind(tool) && pattern.test(m.path));
+    storeFiles = await store.list(0);
+    const metas = storeFiles.filter((m) => m.kind === registryKind(tool) && pattern.test(m.path));
     if (metas.length > 1) throw new HttpError(409, `ambiguous ${tool} registry`);
     if (metas[0]) {
       row = (await store.get([metas[0].path]))[0];
@@ -194,7 +196,7 @@ async function readRegistry(store: Store, tool: GatewayEditableTool, create: boo
   }
   if (!row) {
     if (!create) throw new HttpError(404, `the gateway store holds no ${tool} registry`);
-    return { path: registryStorePath(tool), version: null, account: null, file: { version: 1, identities: [] } };
+    return { path: registryStorePath(tool), storeFiles, version: null, account: null, file: { version: 1, identities: [] } };
   }
   let file: IdentitiesFile & Record<string, unknown>;
   try {
@@ -204,7 +206,7 @@ async function readRegistry(store: Store, tool: GatewayEditableTool, create: boo
   } catch {
     throw new HttpError(502, `the ${tool} registry in the gateway store is not valid`);
   }
-  return { path: row.path, version: row.version, account: row.account ?? null, file };
+  return { path: row.path, storeFiles, version: row.version, account: row.account ?? null, file };
 }
 
 /** A usage error of an action (bad name, unknown identity) as the HTTP status the console answers. */

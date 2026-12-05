@@ -1,3 +1,4 @@
+import type { HomeFileMeta } from "../gateway/home-store.ts";
 import { isGeminiIdentityExcluded, legacyGeminiRegistryPaths } from "../identities/gemini-eligibility.ts";
 import { isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities } from "../identities/gemini-grant.ts";
 import { memberStoreRoot } from "../identities/gateway-members.ts";
@@ -22,18 +23,17 @@ export interface GeminiMigrationDeps extends GatewayRegistryDeps {
   legacyPaths?: readonly string[];
 }
 
-/**
- * Names that hold a Gemini login in the credential store (rows of kind login, account `gemini/<name>`). The console's local member folder is
- * a mirror that can be empty or behind, so the store is the source of truth. A console with no gateway admin has no store: only then is the
- * answer empty. Any other store failure throws, so the caller never acts on a partial list.
- */
+/** Lists valid Gemini account names from the store's login metadata. */
+export function geminiStoreLoginNames(rows: readonly HomeFileMeta[]): string[] {
+  const names = rows.flatMap((row) => row.kind === "login" && row.account?.startsWith("gemini/")
+    ? [row.account.slice("gemini/".length)]
+    : []);
+  return names.filter(isGeminiIdentityName);
+}
+
 async function storeGeminiLogins(deps: GatewayRegistryDeps): Promise<string[]> {
   try {
-    return await withGatewayStore(deps, async (store) => {
-      const rows = await store.list(0);
-      const names = rows.filter((r) => r.kind === "login" && r.account?.startsWith("gemini/")).map((r) => r.account!.slice("gemini/".length));
-      return names.filter(isGeminiIdentityName);
-    });
+    return await withGatewayStore(deps, async (store) => geminiStoreLoginNames(await store.list(0)));
   } catch (e) {
     if (e instanceof HttpError && e.status === 503) return [];
     throw e;

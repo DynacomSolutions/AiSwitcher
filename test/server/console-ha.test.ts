@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createApp } from "../../src/server/app.ts";
 import { consoleHaConfig, consoleHostReceiver } from "../../src/server/console-ha.ts";
 import { startConsoleServer } from "../../src/server/serve.ts";
-import { decryptFile, encryptFile } from "../../src/gateway/home-store.ts";
+import { decryptFile, encryptFile, type HomeFileMeta } from "../../src/gateway/home-store.ts";
 import { registryStorePath } from "../../src/server/gateway-registry.ts";
 import { WidgetService, widgetsListenerFetch } from "../../src/server/widgets.ts";
 
@@ -67,12 +67,16 @@ function applyEnv(env: NodeJS.ProcessEnv): () => void {
 function fakeGateway(tool: "claude" | "gemini" = "claude") {
   const registryPath = registryStorePath(tool);
   let rowExists = true;
+  let geminiLoginExists = false;
   let beforeRead: (() => Promise<void>) | undefined;
   let responseStatus = 200;
   let badCipher = false;
   let writes = 0;
   let version = 1;
-  let content: Buffer = Buffer.from(JSON.stringify({ version: 1, identities: [] }));
+  const identities = tool === "gemini" ? [
+    { name: "legacy-member", label: "Legacy fixture", configDir: "~/.ais/gateway-members/gemini/legacy-member" },
+  ] : [];
+  let content: Buffer = Buffer.from(JSON.stringify({ version: 1, identities }));
   const gateway = Bun.serve({
     hostname: loopback,
     port: 0,
@@ -80,8 +84,15 @@ function fakeGateway(tool: "claude" | "gemini" = "claude") {
       if (req.headers.get("authorization") !== `Bearer ${adminToken}`) return new Response(null, { status: 401 });
       if (responseStatus !== 200) return new Response(null, { status: responseStatus });
       const path = new URL(req.url).pathname;
-      const meta = { path: registryPath, kind: tool === "gemini" ? "derived" : "registry", account: null, version };
-      if (path === "/store/files" && req.method === "GET") return Response.json({ files: rowExists ? [meta] : [] });
+      const meta: Omit<HomeFileMeta, "sha256"> = { path: registryPath, kind: tool === "gemini" ? "derived" : "registry", account: null, version };
+      if (path === "/store/files" && req.method === "GET") {
+        const files = rowExists ? [meta] : [];
+        if (geminiLoginExists) files.push({
+          path: ".ais/gateway-members/gemini/legacy-member/antigravity.json",
+          kind: "login", account: "gemini/legacy-member", version: 1,
+        });
+        return Response.json({ files });
+      }
       if (path === "/store/files/read") {
         const { paths } = await req.json() as { paths: string[] };
         await beforeRead?.();
@@ -102,9 +113,11 @@ function fakeGateway(tool: "claude" | "gemini" = "claude") {
   return {
     gateway,
     get writes() { return writes; },
+    get registry() { return rowExists ? JSON.parse(content.toString("utf8")) : undefined; },
     set responseStatus(status: number) { responseStatus = status; },
     set badCipher(value: boolean) { badCipher = value; },
     set rowExists(value: boolean) { rowExists = value; },
+    set geminiLoginExists(value: boolean) { geminiLoginExists = value; },
     set beforeRead(value: (() => Promise<void>) | undefined) { beforeRead = value; },
   };
 }
@@ -149,25 +162,32 @@ test("HA rejects a short token at startup without exposing it", async () => {
   }
 });
 
-test("HA Gemini add waits for the migrated registry row", async () => {
+test.each([
+  { state: "a fresh store", rowExists: false, geminiLoginExists: false, status: 201 },
+  { state: "a legacy login and no registry", rowExists: false, geminiLoginExists: true, status: 503 },
+  { state: "a legacy login and a registry", rowExists: true, geminiLoginExists: true, status: 201 },
+])("HA Gemini add with $state", async ({ rowExists, geminiLoginExists, status }) => {
   const fake = fakeGateway("gemini");
   using gateway = fake.gateway;
+  fake.rowExists = rowExists;
+  fake.geminiLoginExists = geminiLoginExists;
   const app = appWith(settings(gateway.url.href));
-  const add = () => app.request("/api/gateway/identities/gemini", {
+  const response = await app.request("/api/gateway/identities/gemini", {
     method: "POST",
     headers: mutationHeaders,
     body: JSON.stringify({ name: "fixture-member", label: "Fixture" }),
   });
-  fake.rowExists = false;
-  const pending = await add();
-  expect(pending.status).toBe(503);
-  expect(await pending.json()).toMatchObject({ code: "registry_migration_pending" });
-  expect(fake.writes).toBe(0);
-  fake.rowExists = true;
-  const added = await add();
-  expect(added.status).toBe(201);
-  expect(await added.json()).toMatchObject({ tool: "gemini", identity: { name: "fixture-member" } });
-  expect(fake.writes).toBe(1);
+  expect(response.status).toBe(status);
+  if (status === 503) {
+    expect(await response.json()).toMatchObject({ code: "registry_migration_pending" });
+    expect(fake.writes).toBe(0);
+    expect(fake.registry).toBeUndefined();
+  } else {
+    expect(await response.json()).toMatchObject({ tool: "gemini", identity: { name: "fixture-member" } });
+    expect(fake.writes).toBe(1);
+    expect(fake.registry.identities.map((entry: { name: string }) => entry.name))
+      .toEqual(rowExists ? ["legacy-member", "fixture-member"] : ["fixture-member"]);
+  }
 });
 
 test("managed HA starts no local jobs and drains accepted requests on SIGTERM", async () => {

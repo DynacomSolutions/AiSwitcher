@@ -166,7 +166,7 @@ Retirement reports warnings if it cannot locate a Pi copy or form the retirement
 | `serve.ts` → `spend-guard.ts` | Reads `~/.ais/config/spend-guard.json`, provider mappings and cached account state through `src/spend/`. Updates `~/.ais/cache/spend-guard.json`. `processes.ts` reads local procfs for the breach action. The console agent count uses a different path. |
 | `serve.ts` → `identities/pool/scheduler.ts` and adapters | Reads local pool registries, member limits and credentials. Swaps the active credential copy and writes registry active state and per-tool swap ledgers under `~/.ais/state/`. `claude-swap-auto.ts` exposes scheduler status. CLI and launch-time swaps also exist. |
 | `serve.ts` → `gateway-ensure.ts` | Runs at start, every ten minutes and after relevant writes. `defaultCandidates` reads local wrapped registries and member grants and revocation markers. Gemini reads its local registry views and member files. `cli/gateway/apps.ts` and `kube-secret.ts` handle provisioning and delivery. Delivery can write legacy secrets and Codex homes. The SubQ gateway branch reads DB rows. |
-| `serve.ts` → `gemini-registry-migrate.ts` | Checks Gemini logins and mutates the gateway registry through version-checked store writes. Run as a migration job during rollout. |
+| `serve.ts` → `gemini-registry-migrate.ts` | Checks Gemini logins and writes the gateway registry with a version check. See the startup gate for `registry_migration_pending` and the operator step. |
 | `serve.ts` → `workers.ts` → `cli/usage/` | `warmUsageCaches` queues stale breakdown markers even in external collector mode. Internal mode also schedules snapshot, breakdown and rollup workers. A separate collector polls transcript databases and creates `~/.ais/cache/usage/collector.external`. |
 | `serve.ts` → `identities/model-price-source.ts` | Hydrates and replaces `~/.ais/cache/model-prices.json` or the explicit cache path. Refreshes on an interval. Publish one validated snapshot for portable readers. |
 | `serve.ts` → `reset-expiry-push.ts`, `web-push.ts`, `push-state.ts` | Expiry ticks call the host limits scan when subscriptions exist. The pool tick uses gateway review. Local mode uses `push-vapid.json`, `push-subscriptions.json`, `reset-expiry-push.json` and `pool-threshold-push.json` under the push or web state directory. Gateway mode uses encrypted store rows. Explicit file paths force local mode. |
@@ -300,6 +300,11 @@ The existing opt-outs describe current behaviour. The HA mode gate applies even 
 | `startModelPriceRefresh` | `AIS_MODEL_PRICES=off` disables the current price source. | Publish one validated price snapshot for portable readers. |
 | `warmUsageCaches` | `AIS_USAGE_COLLECTOR_MODE=external` stops the sampler. Boot still queues stale breakdown markers. | Keep the collector under its existing supervisor. Disable sampler and marker writes on portable replicas. |
 | `gatewayEnsure.start` | No dedicated opt-out | Keep one host ensurer in PR 1. Move to a single worker with a durable delivery record after Plan M. |
+
+In HA mode, a Gemini add returns 503 `registry_migration_pending` if the store has a Gemini login but no Gemini registry row.
+The store records each Gemini pool member as a login. If there are no Gemini logins, the first add creates the registry row.
+To clear `registry_migration_pending`, start `ais web` on the registry host with `AIS_CONSOLE_HA=0` and the same gateway store settings.
+Startup runs the migration. Retry the HA add after the migration creates the row.
 
 Three ensurers each scan and attempt provisioning at boot and every ten minutes. Their queues and delivery state are process-local.
 Three current limits warm-ups each run the host limits scan and gateway merge. Replace them with bounded, portable readiness checks.

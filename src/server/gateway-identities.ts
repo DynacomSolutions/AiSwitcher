@@ -7,7 +7,7 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isBedrockIdentity } from "../identities/aws-profile.ts";
 import type { Identity } from "../identities/types.ts";
 import { defaultIdentityFolder, editGatewayRegistry, GATEWAY_EDITABLE_TOOLS, isGatewayEditableTool, storeFailure, type GatewayEditableTool, type GatewayRegistryDeps, type GatewayRegistryTool } from "./gateway-registry.ts";
-import { migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
+import { geminiStoreLoginNames, migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -182,7 +182,7 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
     "gemini",
     deps,
     (file, read) => {
-      if (deps.storeSettings && read.version === null) {
+      if (deps.storeSettings && read.version === null && geminiStoreLoginNames(read.storeFiles).length > 0) {
         throw new HttpError(503, "the Gemini registry migration must finish before adding accounts", "registry_migration_pending");
       }
       const identities = file.identities as Identity[];
