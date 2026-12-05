@@ -956,8 +956,12 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
 - Day grain by source. Gateway rows are day x provider x identity x model, and
   also x app when the admin answers a per-app day read (`gatewayAppGrain` true).
   Host rows (transcripts and imported host history) are day x provider x
-  identity only: the host has per-model totals but no per-day model split, so
-  host rows keep `model`, `app` and `consumer` null. No split is invented.
+  identity only. The host has per-model totals but no per-day model split, so
+  each host row (dated or undated) is shared across the models of the report
+  in proportion to their host totals (the report total of a model minus what the
+  ledger holds for it). The total of a model and of a provider is exact. The day
+  split of a model is an estimate. Host rows keep `app` and `consumer` null.
+  `model` is null only where the report names no model.
 - No usage counts twice. For one provider and identity, a day that has gateway
   rows takes its rows from the gateway only. Every other day of the `/api/usage`
   answer is a host row. This is the same cut as the splice that `/api/usage`

@@ -18,7 +18,9 @@ import { GATEWAY_NO_ACCOUNT_NAME, NO_ACCOUNT_LEDGER_IDENTITY, PROVIDER_BY_TOOL, 
  *  - gateway ledger: day x provider x identity x model from `/usage/models/daily`; day x app too when the admin
  *    answers a `by=app` read (an older admin sends rows with apps summed, and `app` is then null);
  *  - host transcripts and imported host history: day x provider x identity only (`dailyTotals`). The host has per-model
- *    totals but no per-day model split, so those rows keep model null. Nothing is split by guess.
+ *    totals but no per-day model split, so each host row is shared across the models of the report in proportion to
+ *    their host totals (an estimate; the totals per model and per provider stay exact). Model null stays only where
+ *    the report names no model.
  *
  * No usage counts twice. The payload of `/api/usage` is already spliced by `spliceHostRowsWithGateway`: for one
  * provider and identity, days before the first gateway day come from the host, and days from the first gateway day on
@@ -206,6 +208,73 @@ function cmpRow(a: Row, b: Row): number {
 
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 
+type ModelTotals = { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; messages: number; cost: number };
+const FIELDS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "messages", "cost"] as const;
+
+/**
+ * Shares the host rows without a model (`rows[from..]`, source host, model -1) across the models of the report entries.
+ * The weight of a model is its report total minus what the gateway ledger already holds for it, per field. Each row is
+ * split with cumulative rounding and the last model takes the rest, so a row and the sum of its parts are equal. A
+ * field with no weight stays on the row under no model. Returns null when nothing changes.
+ */
+function splitHostRows(
+  rows: Row[],
+  from: number,
+  hostId: number,
+  entries: ReportEntryLike[],
+  gwByModel: ReadonlyMap<string, Partial<ModelTotals>>,
+  modelId: (name: string) => number,
+): Row[] | null {
+  const host = new Map<string, ModelTotals>();
+  for (const e of entries) {
+    const model = reportableModelOrLabel(typeof e.model === "string" ? e.model : null);
+    const have = host.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+    have.input += num(e.input); have.output += num(e.output); have.cacheRead += num(e.cacheRead); have.cacheWrite += num(e.cacheWrite);
+    have.reasoning += num(e.reasoning); have.messages += num(e.messageCount); have.cost += num(e.cost);
+    host.set(model, have);
+  }
+  const names = [...host.keys()].sort();
+  const weights = new Map<string, ModelTotals>();
+  const sums: ModelTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+  for (const name of names) {
+    const h = host.get(name)!;
+    const g = gwByModel.get(name);
+    const w = { ...h };
+    for (const f of FIELDS) { w[f] = Math.max(0, h[f] - (g?.[f] ?? 0)); sums[f] += w[f]; }
+    weights.set(name, w);
+  }
+  if (names.length === 0 || FIELDS.every((f) => sums[f] <= RESIDUAL_EPS)) return null;
+
+  const result: Row[] = [];
+  let changed = false;
+  for (let i = from; i < rows.length; i++) {
+    const r = rows[i]!;
+    if (r.source !== hostId || r.model !== -1) { result.push(r); continue; }
+    changed = true;
+    const left: Row = { ...r };
+    const parts = new Map<string, Row>();
+    for (const f of FIELDS) {
+      if (sums[f] <= RESIDUAL_EPS) continue;
+      const value = r[f];
+      let prev = 0;
+      let cum = 0;
+      names.forEach((name, idx) => {
+        cum += weights.get(name)![f] / sums[f];
+        const upto = idx === names.length - 1 ? value : f === "cost" ? value * Math.min(1, cum) : Math.round(value * Math.min(1, cum));
+        const part = upto - prev;
+        prev = upto;
+        if (part === 0) return;
+        const row = parts.get(name) ?? { ...r, model: modelId(name), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+        row[f] = part;
+        parts.set(name, row);
+      });
+      left[f] = 0;
+    }
+    result.push(...parts.values(), left);
+  }
+  return changed ? result : null;
+}
+
 /** The Monday of the week that holds a "YYYY-MM-DD" day. */
 export function weekStart(day: string): string {
   const ms = Date.parse(`${day}T00:00:00Z`);
@@ -305,6 +374,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     let datedCost = 0;
     let hostDayCount = 0;
     const gwByModel = new Map<string, { input: number; output: number; cacheRead: number; cacheWrite: number; messages: number; cost: number }>();
+    const hostFrom = out.length;
 
     for (const [day, v] of dailyEntries) {
       const fromGateway = gatewayDays?.get(day);
@@ -404,6 +474,11 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
         }
       }
     }
+
+    // Host rows with no model (dated days and the undated rest) take the per-model split of the report. The host has
+    // per-model totals but no per-day model split, so each row is shared in proportion to the host share of each model.
+    const split = splitHostRows(out, hostFrom, hostId, reportEntries, gwByModel, (m) => models.id(m));
+    if (split) out.splice(hostFrom, out.length - hostFrom, ...split);
   }
 
   // Zero rows carry nothing: drop them (the gateway writes rows for refusals and probes with no usage).
@@ -485,7 +560,7 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     from: first,
     to: last,
     noModelLabel: NO_MODEL_LABEL,
-    modelRule: "A row with model null comes from a source with no per-day model split (host transcripts). Undated host snapshots carry per-model rows when available. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
+    modelRule: "Host transcripts have per-model totals but no per-day model split. Each host row is shared across the models of its report in proportion to their host totals, so the total of a model is exact and its day split is an estimate. A row with model null is host usage whose report names no model. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
     appRule: "A row with app null has no app: host rows, and gateway rows when the admin does not answer a per-app day read (gatewayAppGrain is false).",
     costRule: "cost is an ESTIMATE (costKind estimate). Provider-reported real spend never enters this cube; read realCost from /api/usage.",
     gatewayAppGrain: cube.gatewayAppGrain,

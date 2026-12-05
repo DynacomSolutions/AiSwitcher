@@ -499,7 +499,9 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   - **Real grain of each source.** Gateway ledger: day x provider x identity x model (admin `/usage/models/daily`), and
     x app with `by=app` (the console asks for it; an older admin ignores it and the cube then has `app` null, flagged by
     `gatewayAppGrain: false`). Host transcripts and imported host history: day x provider x identity only
-    (`dailyTotals`). The host has per-model TOTALS but no per-day model split, so host rows keep `model` null. The old
+    (`dailyTotals`). The host has per-model TOTALS but no per-day model split, so each host row (dated or undated) is shared across the report models in proportion to their host totals
+    (`splitHostRows`, 5 Dec 2026; before it the host rows kept `model` null and the Models tab showed 46 percent of tokens as
+    "(no model reported)"). Per-model and per-provider totals stay exact; only the day split of a model is an estimate. The old
     splice (`spliceHostWithGateway`) scales pre-coverage model entries by a day ratio; the cube never does that, because
     a filter must be exact, not proportional.
   - **No double count.** The cube is built from the merged `/api/usage` payload (`mergeGatewayUsageWithHistory` or the host

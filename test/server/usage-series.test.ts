@@ -107,7 +107,7 @@ test("no junk model id is in the model dictionary except the marked label, and i
   expect(res.dict.model.filter((m) => m === NO_MODEL_LABEL).length).toBe(1);
   expect(res.dict.model).toContain("sonnet-x");
   const rows = decodeUsageSeries(res).rows;
-  expect(modelOptions(rows)).toEqual(["gpt-x", "opus-x", "sonnet-x"]);
+  expect(modelOptions(rows)).toEqual(["gpt-x", "old-model", "opus-x", "sonnet-x"]);
   // `<synthetic>` (7+1) and the null model (2+2) fold into the label row of 11-19: 12 tokens in total.
   expect(totalsOf(rows.filter((r) => r.model === NO_MODEL_LABEL && r.identity === "m1")).tokens).toBe(12);
 });
@@ -119,8 +119,8 @@ test("no usage counts twice across the gateway and the host", async () => {
   expect(rows.filter((r) => r.source === "host").map((r) => r.day).sort()).toEqual(["2026-11-10", "2026-11-17"]);
   expect(totalsOf(rows.filter((r) => r.day === "2026-11-18")).input).toBe(50);
   expect(rows.filter((r) => r.source === "gateway").every((r) => r.day !== null && r.day >= "2026-11-18")).toBe(true);
-  // Host rows keep model and app null: they have no such split.
-  for (const r of rows.filter((x) => x.source === "host")) expect([r.model, r.app, r.consumer]).toEqual([null, null, null]);
+  // Host rows have no app. They take the model of the host report, never the no-model row.
+  for (const r of rows.filter((x) => x.source === "host")) expect([r.model, r.app, r.consumer]).toEqual(["old-model", null, null]);
   // No (day, identity, app, model, source) key repeats.
   const keys = rows.map((r) => [r.day, r.app, r.model, r.source].join("|"));
   expect(new Set(keys).size).toBe(keys.length);
@@ -316,4 +316,34 @@ test("GET /api/usage/series serves gzip, an ETag and 304, from the shared cache"
   const cut = (await (await app.request("/api/usage/series?from=2026-11-19", { headers })).json()) as UsageSeriesResponse;
   expect(cut.dict.day).toEqual(["2026-11-19"]);
   expect(reads).toBe(1);
+});
+
+test("host rows keep the real model of the report, with dated and undated rows, and the totals do not change", async () => {
+  const mk = (model: string | null, d: string | null, input: number, output: number, cost: number): UsageHistoryRow => ({
+    source: d === null ? "host-snapshot-models" : "host-snapshot-daily", generation: "2026-11-01T00:00:00.000Z", provider: "kimi", identity: "k1", day: d, model,
+    inputTokens: input, outputTokens: output, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 4, estCostUsd: cost, firstDay: "2026-04-24", lastDay: "2026-10-28", zone: "UTC",
+  });
+  const h: GatewayUsageHistoryView = {
+    configured: true,
+    rows: [
+      mk("kimi-a", null, 700, 300, 7), mk("kimi-b", null, 300, 100, 3),
+      mk(null, "2026-05-01", 301, 101, 4), mk(null, "2026-05-02", 99, 49, 2),
+    ],
+  };
+  const payload = (await mergeGatewayUsageWithHistory(view, h)) as { results: Array<{ provider: string; identity: { name: string }; report?: { totalInput: number; totalOutput: number; totalCost: number } }> };
+  const cube = buildUsageSeries({ payload, gateway: view, pools, zone: "UTC", now: NOW });
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.identity === "k1");
+  const rep = payload.results.find((r) => r.identity.name === "k1")!.report!;
+  // No row falls under the no-model label or null: every host row names a model.
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.filter((r) => r.model === null || r.model === NO_MODEL_LABEL)).toEqual([]);
+  expect(new Set(rows.map((r) => r.model))).toEqual(new Set(["kimi-a", "kimi-b"]));
+  // Totals per identity equal the report, and per model equal the report entries.
+  const t = totalsOf(rows);
+  expect([t.input, t.output]).toEqual([rep.totalInput, rep.totalOutput]);
+  expect(t.costEstimate).toBeCloseTo(rep.totalCost, 9);
+  expect(totalsOf(rows.filter((r) => r.model === "kimi-a")).input).toBe(700 * 1 + 0);
+  expect(totalsOf(rows.filter((r) => r.model === "kimi-b")).input).toBe(300);
+  // Dated rows stay dated and undated rows stay undated.
+  expect(rows.some((r) => r.day === "2026-05-01")).toBe(true);
 });
