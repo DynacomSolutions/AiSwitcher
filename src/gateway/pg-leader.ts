@@ -56,9 +56,12 @@ export class PgLeader {
 
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
+    const held = this.leader;
     this.leader = false;
     const c = this.conn;
     this.conn = undefined;
+    // Free the lock at once. Closing the connection frees it too, but only after the server ends the session.
+    if (c && held) await bounded(c`SELECT pg_advisory_unlock(hashtextextended(${LEADER_LOCK}, 0))`, this.callMs, "leader unlock").catch(() => undefined);
     if (c) await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
     await this.sql.close().catch(() => undefined);
   }
