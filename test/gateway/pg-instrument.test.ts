@@ -50,6 +50,81 @@ function fakeSql() {
 const stmts = (m: DatabaseMetrics): string => m.render().filter((l) => l.startsWith("ais_database_statements_total")).join("\n");
 
 describe("instrumentSql", () => {
+  test("counts each unsettled top-level operation once, including work above the configured maximum", async () => {
+    const metrics = new DatabaseMetrics();
+    const { startOperation, unregister } = metrics.registerPool("gateway-node", 1, true);
+    const { sql } = fakeSql();
+    const query = Promise.withResolvers<unknown[]>();
+    sql.unsafe = () => query.promise;
+    const txEntered = Promise.withResolvers<void>();
+    const txWork = Promise.withResolvers<void>();
+    const view = instrumentSql(sql, { workload: "w", route: "single", metrics, statements: false, startOperation });
+    const rendered = () => metrics.renderPgPools().join("\n");
+    const pending = view.unsafe("SELECT 1");
+    expect(rendered()).toContain('ais_pg_operations_inflight{app="gateway-node"} 0');
+    const first = pending.then((rows) => rows);
+    const second = pending.then((rows) => rows);
+    const tx = view.begin(async (conn) => {
+      await conn`SELECT 2`;
+      txEntered.resolve();
+      await txWork.promise;
+    });
+    await txEntered.promise;
+    expect(rendered()).toContain('ais_pg_pool_max{app="gateway-node"} 1');
+    expect(rendered()).toContain('ais_pg_operations_inflight{app="gateway-node"} 2');
+    expect(rendered()).toContain('ais_pg_operations_inflight_peak{app="gateway-node"} 2');
+    query.resolve([{ x: 1 }]);
+    expect(await first).toEqual([{ x: 1 }]);
+    expect(await second).toEqual([{ x: 1 }]);
+    expect(rendered()).toContain('ais_pg_operations_inflight{app="gateway-node"} 1');
+    txWork.reject(new Error("rollback"));
+    await expect(tx).rejects.toThrow("rollback");
+    expect(rendered()).toContain('ais_pg_operations_inflight{app="gateway-node"} 0');
+    unregister();
+    metrics.registerPool("gateway-node", 3, true);
+    expect(rendered()).toContain('ais_pg_operations_inflight_peak{app="gateway-node"} 2');
+    expect(stmts(metrics)).toBe("");
+  });
+
+  test("clears a rejected query and keeps its peak", async () => {
+    const metrics = new DatabaseMetrics();
+    const { startOperation } = metrics.registerPool("console", 2, true);
+    const { sql } = fakeSql();
+    sql.unsafe = () => Promise.reject(new Error("query failed"));
+    const view = instrumentSql(sql, { workload: "w", route: "tx", metrics, startOperation });
+    await expect(Promise.resolve(view.unsafe("SELECT 1"))).rejects.toThrow("query failed");
+    expect(metrics.renderPgPools()).toContain('ais_pg_operations_inflight{app="console"} 0');
+    expect(metrics.renderPgPools()).toContain('ais_pg_operations_inflight_peak{app="console"} 1');
+  });
+
+  test("rejects with the original error when the driver throws synchronously from begin", async () => {
+    const metrics = new DatabaseMetrics();
+    const { startOperation } = metrics.registerPool("console", 2, true);
+    const { sql } = fakeSql();
+    const error = new Error("begin failed");
+    sql.begin = () => { throw error; };
+    const view = instrumentSql(sql, { workload: "w", route: "tx", metrics, startOperation });
+    await expect(view.begin(async () => undefined)).rejects.toBe(error);
+    expect(metrics.renderPgPools()).toContain('ais_pg_operations_inflight{app="console"} 0');
+  });
+
+  test("classifies nested statements without counting more main-pool operations", async () => {
+    const metrics = new DatabaseMetrics();
+    const { startOperation } = metrics.registerPool("gateway-node", 2, true);
+    const { sql } = fakeSql();
+    const view = instrumentSql(sql, { workload: "w", route: "single", metrics, statements: true, startOperation });
+    const reserved = await view.reserve();
+    try {
+      await reserved`SELECT 2`;
+    } finally {
+      reserved.release();
+    }
+    expect(metrics.renderPgPools()).toContain('ais_pg_operations_inflight_peak{app="gateway-node"} 0');
+    await view.begin(async (tx) => await tx`SELECT 1`);
+    expect(stmts(metrics)).toContain('ais_database_statements_total{workload="w",route="single",class="other"} 2');
+    expect(metrics.renderPgPools()).toContain('ais_pg_operations_inflight_peak{app="gateway-node"} 1');
+  });
+
   test("counts template and unsafe statements per route and class, and passes results through", async () => {
     const metrics = new DatabaseMetrics();
     const { sql, seen } = fakeSql();

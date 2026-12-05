@@ -62,6 +62,10 @@ export interface InstrumentContext {
   metrics: DatabaseMetrics;
   /** Set on the transaction route only. */
   guard?: RouteGuard | undefined;
+  /** False for a pool that only reports in-flight operations. */
+  statements?: boolean;
+  /** Starts one top-level pool operation and returns its completion callback. */
+  startOperation?: (() => () => void) | undefined;
 }
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -75,25 +79,40 @@ const isThenable = (v: unknown): v is { then: AnyFn } => typeof v === "object" &
 
 /** Wraps a pending query so the time from first `then` to its end is observed. */
 function timeQuery<T extends object>(query: T, ctx: InstrumentContext): T {
+  let finishOperation: (() => void) | undefined;
+  let started = false;
   const proxy: T = new Proxy(query, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target) as unknown;
       if (prop === "then") {
         return (ok?: AnyFn, err?: AnyFn) => {
-          const start = performance.now();
-          const done = (): void => ctx.metrics.operation(ctx.workload, ctx.route, (performance.now() - start) / 1000);
-          return (value as AnyFn).call(
-            target,
-            (x: unknown) => {
-              done();
-              return ok ? ok(x) : x;
-            },
-            (e: unknown) => {
-              done();
-              if (err) return err(e);
-              throw e;
-            },
-          );
+          if (!started) {
+            started = true;
+            finishOperation = ctx.startOperation?.();
+          }
+          const start = ctx.statements !== false ? performance.now() : undefined;
+          const done = (): void => {
+            finishOperation?.();
+            finishOperation = undefined;
+            if (start !== undefined) ctx.metrics.operation(ctx.workload, ctx.route, (performance.now() - start) / 1000);
+          };
+          try {
+            return (value as AnyFn).call(
+              target,
+              (x: unknown) => {
+                done();
+                return ok ? ok(x) : x;
+              },
+              (e: unknown) => {
+                done();
+                if (err) return err(e);
+                throw e;
+              },
+            );
+          } catch (error) {
+            done();
+            throw error;
+          }
         };
       }
       // `catch` and `finally` of the real query call its own `then`: send them through the proxy so they are timed too.
@@ -127,11 +146,14 @@ function wrapCallback(args: unknown[], ctx: InstrumentContext): unknown[] {
 
 /** Returns a counting and timing view of `sql`. A call on the view reaches `sql` unchanged. */
 export function instrumentSql<T extends object>(sql: T, ctx: InstrumentContext): T {
+  const statements = ctx.statements !== false;
+  // Queries on a transaction or reserved connection do not enter the pool again.
+  const nested = { ...ctx, startOperation: undefined };
   return new Proxy(sql, {
     apply(target, _this, args: unknown[]) {
       const first = args[0] as unknown;
       // A tagged template call: `strings` is an array with a `raw` property. Anything else is a helper call, `sql(rows)`.
-      if (Array.isArray(first) && "raw" in first) note(ctx, classifyTemplate(first));
+      if (statements && Array.isArray(first) && "raw" in first) note(ctx, classifyTemplate(first));
       return wrapResult(Reflect.apply(target as unknown as AnyFn, target, args), ctx);
     },
     get(target, prop) {
@@ -141,21 +163,35 @@ export function instrumentSql<T extends object>(sql: T, ctx: InstrumentContext):
       switch (prop) {
         case "unsafe":
           return (...args: unknown[]) => {
-            note(ctx, classifyText(String(args[0])));
+            if (statements) note(ctx, classifyText(String(args[0])));
             return wrapResult(fn.apply(target, args), ctx);
           };
         case "begin":
         case "transaction":
         case "distributed":
-        case "beginDistributed":
+        case "beginDistributed": {
+          const start = ctx.startOperation;
+          const begin = (...args: unknown[]) => fn.apply(target, statements ? wrapCallback(args, nested) : args);
+          if (!start) return begin;
+          return async (...args: unknown[]) => {
+            const finish = start();
+            try {
+              return await begin(...args);
+            } finally {
+              finish();
+            }
+          };
+        }
         case "savepoint":
-          return (...args: unknown[]) => fn.apply(target, wrapCallback(args, ctx));
+          return (...args: unknown[]) => fn.apply(target, statements ? wrapCallback(args, nested) : args);
         case "reserve":
+          if (!statements) return fn.bind(target);
           return (...args: unknown[]) => {
             note(ctx, "reserve");
-            return Promise.resolve(fn.apply(target, args)).then((r) => instrumentSql(r as object, ctx));
+            return Promise.resolve(fn.apply(target, args)).then((r) => instrumentSql(r as object, nested));
           };
         case "listen":
+          if (!statements) return fn.bind(target);
           return (...args: unknown[]) => {
             note(ctx, "listen");
             return fn.apply(target, args);

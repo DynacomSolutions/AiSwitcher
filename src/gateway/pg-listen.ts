@@ -13,6 +13,8 @@ import { applicationName, type PgOptions } from "./pg-routes.ts";
 
 /** One open LISTEN connection. `onNotify` and `onClose` are given when it opens. */
 export interface ListenConn {
+  /** True after the first successful LISTEN and until the connection closes. */
+  readonly up?: boolean;
   listen(channel: string): Promise<void>;
   unlisten(channel: string): Promise<void>;
   close(): Promise<void>;
@@ -57,6 +59,10 @@ export class SharedListener implements PgListener {
   /** Number of channels with at least one subscriber (tests and metrics). */
   get channels(): number {
     return this.subs.size;
+  }
+
+  get connectionUp(): boolean {
+    return this.conn?.up === true;
   }
 
   private dispatch(channel: string, payload: string): void {
@@ -249,6 +255,10 @@ export function bunListenConn(url: string, ctx: ListenContext = {}): OpenListenC
     const listening = sql as any;
     const handles = new Map<string, { unlisten?: () => unknown }>();
     return {
+      get up() {
+        // Bun closes its dedicated connection when the last subscription is removed.
+        return handles.size > 0 && !closing;
+      },
       async listen(channel) {
         handles.set(channel, await listening.listen(channel, (payload: string) => onNotify(channel, payload)));
       },

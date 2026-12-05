@@ -31,11 +31,20 @@ function archiveFromEnv(env: Record<string, string | undefined>): TranscriptArch
   const key = `${cfg.databaseUrl}|${cfg.store.endpoint}|${cfg.store.bucket}|${cfg.store.accessKeyId}`;
   if (shared?.key === key) return shared.archive;
   // The console reads on the transaction route only (plain reads, `SET LOCAL` inside a transaction): no LISTEN, no lock.
-  // With the session URL unset it is the plain pool of before: no application_name and no statement wrapper.
+  // A session URL also enables statement metrics and the route guard.
   const workload = workloadFromEnv(env, "console");
   const features = dbFeaturesFromEnv(env, sessionUrlFromEnv(env, GATEWAY_SESSION_URL_ENV) !== undefined);
-  const raw = new SQL(cfg.databaseUrl, { max: 2, idleTimeout: 30, connectionTimeout: 10, ...(features.named ? { connection: { application_name: applicationName(workload, "tx") } } : {}) });
-  const sql = features.instrument ? instrumentSql(raw, { workload, route: "tx", metrics: databaseMetrics, guard: createRouteGuard(databaseMetrics) }) : raw;
+  const options = { max: 2, idleTimeout: 30, connectionTimeout: 10, ...(features.named ? { connection: { application_name: applicationName(workload, "tx") } } : {}) };
+  const raw = new SQL(cfg.databaseUrl, options);
+  const { startOperation } = databaseMetrics.registerPool("console", options.max, true);
+  const sql = instrumentSql(raw, {
+    workload,
+    route: "tx",
+    metrics: databaseMetrics,
+    statements: features.instrument,
+    guard: features.instrument ? createRouteGuard(databaseMetrics) : undefined,
+    startOperation,
+  });
   shared = { key, archive: new TranscriptArchive(new PgArchiveReadStore(sql), new S3ObjectStore(cfg.store), { windowBytes: cfg.windowBytes, ageIdentity: cfg.ageIdentity }) };
   return shared.archive;
 }

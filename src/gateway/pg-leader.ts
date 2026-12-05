@@ -74,6 +74,10 @@ export class PgLeader {
     return this.leader;
   }
 
+  get connectionUp(): boolean {
+    return this.conn !== undefined;
+  }
+
   /** Clear this generation before closing it. No result or close from it can affect the next session. */
   private async disconnect(unlock = false): Promise<void> {
     const held = this.leader;

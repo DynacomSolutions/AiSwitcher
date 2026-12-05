@@ -69,6 +69,7 @@ import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, t
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
 import { isGatewayOnlyConsole, loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
+import { databaseMetrics } from "../gateway/pg-db-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
 import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favourites/metrics.ts";
 import { renderReadinessMetrics } from "./limits-warm.ts";
@@ -368,7 +369,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   const gw: GatewayRegistryDeps = deps.gatewayRegistry ?? {};
   const gatewayMode = (): Promise<boolean> => gatewayModeActive(gw);
 
-  app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + renderSnapshots(readSnapshots(favouritesStateDir())), 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
+  app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + renderSnapshots(readSnapshots(favouritesStateDir())) + databaseMetrics.renderPgPools().join("\n") + "\n", 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json({ error: err.message }, err.status as 400);
