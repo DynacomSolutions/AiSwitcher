@@ -65,6 +65,15 @@ describe("session key", () => {
     expect(sessionKeyFromBodyTail(enc.encode(twice))).toBe(REAL);
   });
 
+  test("Grok conversation header and the agy request.sessionId are read; a copy quoted inside a message is not", () => {
+    const enc = new TextEncoder();
+    expect(sessionKeyFromHeaders(new Headers({ "x-grok-conv-id": CODEX_SID }))).toBe(CODEX_SID);
+    const agy = JSON.stringify({ project: "p", request: { contents: [], sessionId: CODEX_SID }, model: "m", requestType: "agent" });
+    expect(sessionKeyFromBodyTail(enc.encode(agy))).toBe(CODEX_SID);
+    const quoted = JSON.stringify({ request: { contents: [{ parts: [{ text: JSON.stringify({ sessionId: "inside-message-0002" }) }] }] } });
+    expect(sessionKeyFromBodyTail(enc.encode(quoted))).toBeUndefined();
+  });
+
   test("client family from the user agent", () => {
     expect(clientFamily("claude-cli/2.1.321 (external, sdk-cli)")).toBe("claude-cli");
     expect(clientFamily("codex_exec/0.167.0 (Linux)")).toBe("codex_exec");
