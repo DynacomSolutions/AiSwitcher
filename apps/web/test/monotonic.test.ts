@@ -53,12 +53,10 @@ describe("monotonic timestamp helpers", () => {
 
   test("keepNewerByTimestamp protects processes, gateway sessions, pricing and spend guard responses", () => {
     const procNew: ProcessesResponse = {
-      processes: [],
-      scannedAt: iso(200),
       gateway: { source: "gateway-sessions", rule: "", windowMinutes: 10, total: 1, noSessionId: 0, groups: [], truncated: false, error: null, asOf: iso(200) },
     };
-    const procOld: ProcessesResponse = { ...procNew, scannedAt: iso(150) };
-    expect(keepNewerByTimestamp(procNew, procOld, (d) => d.scannedAt)).toBe(procNew);
+    const procOld: ProcessesResponse = { gateway: { ...procNew.gateway, asOf: iso(150) } };
+    expect(keepNewerByTimestamp(procNew, procOld, (d) => d.gateway.asOf)).toBe(procNew);
 
     const sessionsNew: GatewaySessionsResponse = {
       sessions: [],

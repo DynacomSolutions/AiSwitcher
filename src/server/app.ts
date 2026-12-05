@@ -22,7 +22,7 @@ import { isRetired } from "../identities/retired.ts";
 import { HttpError } from "./types.ts";
 import { BreakdownSeriesError, breakdownSeriesRevision, normalizeBreakdownSeriesQuery, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
-import type { AgentInfoDto, AuthEntryDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
+import type { AuthEntryDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
@@ -86,7 +86,6 @@ import {
   unretireIdentityInRegistry,
   updateIdentityInRegistry,
 } from "./registries.ts";
-import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
 import { scanFailureStatus, sessionsSourceOf, storeTranscript, storeTree } from "./sessions-store.ts";
@@ -135,8 +134,6 @@ export interface ConsoleAppDeps extends GuardDeps {
   usagePools?: () => Promise<Map<string, PoolMembership[]>>;
   /** Test seam for GET /api/gateway/usage; defaults to the gateway admin API. */
   gatewayUsage?: (days: number) => Promise<GatewayUsageView>;
-  /** The agent processes of this pod, attributed to logins. Default: the /proc scan (`server/agent-identity.ts`). */
-  scanAgents?: () => Promise<{ processes: AgentInfoDto[]; scannedAt: string }>;
   /** Active and historical agent sessions from the gateway ledger. Default: the admin API (`server/gateway-sessions.ts`). */
   gatewaySessions?: (query: GatewaySessionsQuery) => Promise<GatewaySessionsDto>;
   /** The running agents from the gateway session ledger. Default: the admin API (`server/gateway-agents.ts`). */
@@ -231,8 +228,6 @@ async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): 
   return scheduler.status();
 }
 
-/** Agent scan with pool and login attribution. One scanner keeps its short gateway-ledger cache across requests. */
-const scanAgents = createAgentScanner();
 /** The running agents from the gateway session ledger: the one count behind `/api/processes` and the widget panel "agents". */
 const defaultGatewayAgents = createGatewayAgentsSource({ pods: createAgentPodsReader(), poolNames: loadPoolsByProvider });
 /** Active and historical agent sessions from the gateway ledger, all nodes. */
@@ -422,10 +417,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     });
   });
 
-  // `processes` are the console pod's own agents. Agent sessions run in other pods, so the count is `gateway.total`.
+  // The running agents: the gateway session ledger is the only count. The console reads no process table for it.
   app.get("/api/processes", async (c) => {
-    const [local, gateway] = await Promise.all([(deps.scanAgents ?? scanAgents)(), (deps.gatewayAgents ?? defaultGatewayAgents)()]);
-    return c.json({ ...local, gateway });
+    const gateway = await (deps.gatewayAgents ?? defaultGatewayAgents)();
+    return c.json({ gateway });
   });
 
   /* ----------------------------- spend guard ------------------------------- */

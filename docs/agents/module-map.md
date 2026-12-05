@@ -237,18 +237,15 @@ src/
                             handler of the optional read-only widgets listener
                             (AIS_WIDGETS_PORT) and strict port parsing
     processes.ts           /proc scan for running agent CLIs, attributed to identities via
-                            IDENTITY_SESSION_MARKER in each process's environ
+                            IDENTITY_SESSION_MARKER in each process's environ; only the spend guard
+                            reads it (the console shows no process table since 5 Dec 2026)
     gateway-agents.ts      the count of running agents: gateway sessions with a request in the last
                             10 min (AGENT_ACTIVE_WINDOW_MS); one source for /api/processes `gateway`
-                            and the widget panel "agents"; the pod's /proc rows are never counted
+                            and the widget panel "agents"; the answer of /api/processes is `{ gateway }` only
     agent-pods.ts          running agent pods of namespace `agents` read as metadata only (in-cluster);
                             merged into the count by mergeAgentPods (every running pod is an agent)
     gateway-sessions.ts    agent sessions (active and historical) from the gateway ledger for
                             GET /api/sessions/gateway, with the fixed transcript cell text per row
-    agent-identity.ts      agent records: pool, real login, session id and the per-account
-                            split of a gateway pool session (joins processes.ts, the registries
-                            and the gateway admin `/usage/sessions`)
-    agent-session.ts       session id of a running agent (tool session file, open files)
     registries.ts          registry listing + all mutations via cli/identities/actions.ts's
                             pure functions + store.ts atomic save; optional apiKey at create
                             time forwarded to writeZaiAuthFile;

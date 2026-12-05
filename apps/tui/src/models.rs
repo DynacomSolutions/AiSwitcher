@@ -62,12 +62,6 @@ pub struct ToolInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Processes {
-    /// Agent processes of the console node only. They are never the count of running agents.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub processes: Vec<ProcessRow>,
-    #[serde(default, rename = "scannedAt", alias = "scanned_at")]
-    pub scanned_at: Option<String>,
     /// The running agents of every node, from the gateway session ledger.
     #[serde(default)]
     pub gateway: Option<GatewayAgents>,
@@ -86,6 +80,9 @@ pub struct GatewayAgents {
     pub truncated: bool,
     #[serde(default)]
     pub groups: Vec<GatewayAgentGroup>,
+    /// When the ledger was read.
+    #[serde(default, rename = "asOf", alias = "as_of")]
+    pub as_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -108,23 +105,6 @@ pub struct GatewayAgentIdentity {
     pub identity: Option<String>,
     #[serde(default)]
     pub sessions: u64,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[allow(dead_code)]
-pub struct ProcessRow {
-    #[serde(default)]
-    pub pid: Option<i64>,
-    #[serde(default)]
-    pub tool: Option<String>,
-    #[serde(default)]
-    pub identity: Option<String>,
-    #[serde(default, rename = "startedAt", alias = "started_at")]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -579,7 +559,7 @@ mod gateway_agents_tests {
     #[test]
     fn gateway_count_and_error_deserialise() {
         let ok: Processes = serde_json::from_str(
-            r#"{"processes":[],"scannedAt":"2026-11-30T00:00:00.000Z","gateway":{"total":2,"rule":"gateway sessions active in the last 10 min","truncated":false,"error":null,"groups":[{"app":"a","provider":"claude","sessions":2,"identities":[{"identity":"x","sessions":2}],"lastSeen":"2026-11-30T00:00:00.000Z"}]}}"#,
+            r#"{"gateway":{"total":2,"rule":"gateway sessions active in the last 10 min","truncated":false,"error":null,"asOf":"2026-11-30T00:00:00.000Z","groups":[{"app":"a","provider":"claude","sessions":2,"identities":[{"identity":"x","sessions":2}],"lastSeen":"2026-11-30T00:00:00.000Z"}]}}"#,
         )
         .unwrap();
         let gateway = ok.gateway.unwrap();
@@ -591,7 +571,8 @@ mod gateway_agents_tests {
         let gateway = failed.gateway.unwrap();
         assert_eq!(gateway.total, None);
         assert_eq!(gateway.error.as_deref(), Some("admin unreachable"));
-        let old: Processes = serde_json::from_str(r#"{"processes":[]}"#).unwrap();
+        assert_eq!(gateway.as_of, None);
+        let old: Processes = serde_json::from_str(r#"{}"#).unwrap();
         assert!(old.gateway.is_none());
     }
 }

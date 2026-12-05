@@ -426,11 +426,12 @@ fn processes_title(app: &App) -> String {
         .processes
         .data
         .as_ref()
-        .and_then(|data| data.scanned_at.clone())
-        .map(|scanned_at| {
+        .and_then(|data| data.gateway.as_ref())
+        .and_then(|gateway| gateway.as_of.clone())
+        .map(|as_of| {
             format!(
-                " (scanned {})",
-                timefmt::rel_from_str(&scanned_at, timefmt::now_ms())
+                " (read {})",
+                timefmt::rel_from_str(&as_of, timefmt::now_ms())
             )
         })
         .unwrap_or_default();

@@ -9,7 +9,7 @@ import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
 import { loadPoolsByProvider, poolRefsWithRetired, poolsByProvider, type PoolRefWithRetired } from "../../src/server/pools-usage.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
-import type { AgentInfoDto, GatewayAgentsDto } from "../../src/server/types.ts";
+import type { GatewayAgentsDto } from "../../src/server/types.ts";
 
 const NOW = new Date("2026-11-30T02:00:00.000Z");
 const ago = (minutes: number): string => new Date(NOW.getTime() - minutes * 60_000).toISOString();
@@ -395,7 +395,7 @@ describe("agents with no session id", () => {
       gatewayAgents,
       gatewayUsage: async () => ({ configured: false, rows: [] }),
     }, () => NOW);
-    const app = createApp({ token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), widgets, scanAgents: async () => ({ processes: [], scannedAt: NOW.toISOString() }), gatewayAgents });
+    const app = createApp({ token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), widgets, gatewayAgents });
     const res = await app.request("/api/processes", { headers: { Host: "127.0.0.1:47129" } });
     const api = (await res.json()) as { gateway: GatewayAgentsDto };
     const panel = (await widgets.get("agents")).body as PanelModel;
@@ -650,18 +650,11 @@ describe("loadGatewaySessions reads the cut flag and the total", () => {
   });
 });
 
-const localAgent = (pid: number): AgentInfoDto => ({
-  pid, tool: "claude", identity: "alice", cwd: null, startedAt: null, command: "claude", pool: null, identitySource: "session-marker", sessionId: null, activeIdentity: null, identities: [], sessionIdentity: "alice",
-});
-
 describe("console API and widget give one number", () => {
   const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
   const headers = { Host: "127.0.0.1:47129" };
-  // Seven local processes in the console pod: they must never move the count.
-  const locals = Array.from({ length: 7 }, (_, i) => localAgent(100 + i));
-  const scanAgents = async () => ({ processes: locals, scannedAt: NOW.toISOString() });
 
-  async function both(ledger: GatewaySessionsView, requests: GatewayRecentUsageView = NO_REQUESTS): Promise<{ api: { processes: unknown[]; gateway: GatewayAgentsDto }; panel: PanelModel }> {
+  async function both(ledger: GatewaySessionsView, requests: GatewayRecentUsageView = NO_REQUESTS): Promise<{ api: { gateway: GatewayAgentsDto }; panel: PanelModel }> {
     const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests, apps: async () => ({ configured: true, routes: new Map() }) });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
@@ -669,41 +662,38 @@ describe("console API and widget give one number", () => {
       gatewayAgents,
       gatewayUsage: async () => ({ configured: false, rows: [] }),
     }, () => NOW);
-    const app = createApp({ ...base, widgets, scanAgents, gatewayAgents });
+    const app = createApp({ ...base, widgets, gatewayAgents });
     const res = await app.request("/api/processes", { headers });
     expect(res.status).toBe(200);
     const panel = await widgets.get("agents");
     expect(panel.status).toBe(200);
-    return { api: (await res.json()) as { processes: unknown[]; gateway: GatewayAgentsDto }, panel: panel.body as PanelModel };
+    return { api: (await res.json()) as { gateway: GatewayAgentsDto }, panel: panel.body as PanelModel };
   }
 
-  test("the API keeps the local processes and adds the gateway count; the widget summary says the same number", async () => {
+  test("the API answers with the gateway count only; the widget summary says the same number", async () => {
     const { api, panel } = await both(view(LEDGER));
-    // Old field: the local rows stay, all seven, and are not in the total.
-    expect(api.processes).toHaveLength(7);
+    // The console reads no process table: the answer holds `gateway` and nothing else.
+    expect(Object.keys(api)).toEqual(["gateway"]);
     expect(api.gateway.total).toBe(5);
-    expect(api.gateway.total).not.toBe(api.processes.length);
     expect(panel.summary).toBe(`5 agents running (${AGENT_ACTIVE_RULE})`);
     expect(panel.rows).toHaveLength(api.gateway.total as number);
     expect(panel.tables).toHaveLength(1);
     expect(JSON.stringify(panel)).not.toContain("pid");
   });
 
-  test("a gateway with no active session says none, with the local processes still not counted", async () => {
+  test("a gateway with no active session says none", async () => {
     const { api, panel } = await both(view([session("sess-old-synthetic", "agents-claude", "claude", "alice", 300)]));
     expect(api.gateway.total).toBe(0);
-    expect(api.processes).toHaveLength(7);
     expect(panel.summary).toBe(`No agents running (${AGENT_ACTIVE_RULE})`);
   });
 
-  test("an unreadable ledger is an error in both, never 0, and never the local count", async () => {
+  test("an unreadable ledger is an error in both, never 0", async () => {
     const { api, panel } = await both({ configured: true, sessions: [], error: "admin answered 503" });
     expect(api.gateway.total).toBeNull();
     expect(api.gateway.error).toBe("admin answered 503");
-    expect(api.processes).toHaveLength(7);
     expect(panel.status).toBe("crit");
     expect(panel.summary).toBe("Agent count unavailable: admin answered 503");
-    expect(panel.summary).not.toMatch(/\b(0|7)\b/);
+    expect(panel.summary).not.toMatch(/\b0\b/);
     expect(panel.rows[0]).toMatchObject({ value: "error", status: "crit" });
   });
 });
