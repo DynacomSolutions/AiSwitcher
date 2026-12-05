@@ -92,7 +92,7 @@ test("filtering by one model gives exactly that model's tokens, with the exact t
   expect(bucketCube(sonnet, "day").map((b) => [b.key, b.tokens])).toEqual([["2026-11-18", 65], ["2026-11-19", 13]]);
   // Another model of the same day is not in it.
   expect(totalsOf(filterCube(rows, { models: new Set(["opus-x"]) })).tokens).toBe(15);
-  // A model filter leaves out the host rows, which have no model split.
+  // Every row of this filter is a gateway row: the only host model, old-model, is not sonnet-x.
   expect(sonnet.every((r) => r.source === "gateway")).toBe(true);
   // App and consumer filters are exact too.
   expect(totalsOf(filterCube(rows, { apps: new Set(["t3-claude-m1"]), models: new Set(["sonnet-x"]) })).tokens).toBe(9);
@@ -107,7 +107,7 @@ test("no junk model id is in the model dictionary except the marked label, and i
   expect(res.dict.model.filter((m) => m === NO_MODEL_LABEL).length).toBe(1);
   expect(res.dict.model).toContain("sonnet-x");
   const rows = decodeUsageSeries(res).rows;
-  expect(modelOptions(rows)).toEqual(["gpt-x", "opus-x", "sonnet-x"]);
+  expect(modelOptions(rows)).toEqual(["gpt-x", "old-model", "opus-x", "sonnet-x"]);
   // `<synthetic>` (7+1) and the null model (2+2) fold into the label row of 11-19: 12 tokens in total.
   expect(totalsOf(rows.filter((r) => r.model === NO_MODEL_LABEL && r.identity === "m1")).tokens).toBe(12);
 });
@@ -119,8 +119,8 @@ test("no usage counts twice across the gateway and the host", async () => {
   expect(rows.filter((r) => r.source === "host").map((r) => r.day).sort()).toEqual(["2026-11-10", "2026-11-17"]);
   expect(totalsOf(rows.filter((r) => r.day === "2026-11-18")).input).toBe(50);
   expect(rows.filter((r) => r.source === "gateway").every((r) => r.day !== null && r.day >= "2026-11-18")).toBe(true);
-  // Host rows keep model and app null: they have no such split.
-  for (const r of rows.filter((x) => x.source === "host")) expect([r.model, r.app, r.consumer]).toEqual([null, null, null]);
+  // Host rows have no app. They take the model of the host report, never the no-model row.
+  for (const r of rows.filter((x) => x.source === "host")) expect([r.model, r.app, r.consumer]).toEqual(["old-model", null, null]);
   // No (day, identity, app, model, source) key repeats.
   const keys = rows.map((r) => [r.day, r.app, r.model, r.source].join("|"));
   expect(new Set(keys).size).toBe(keys.length);
@@ -316,4 +316,261 @@ test("GET /api/usage/series serves gzip, an ETag and 304, from the shared cache"
   const cut = (await (await app.request("/api/usage/series?from=2026-11-19", { headers })).json()) as UsageSeriesResponse;
   expect(cut.dict.day).toEqual(["2026-11-19"]);
   expect(reads).toBe(1);
+});
+
+test("host rows keep the real model of the report, with dated and undated rows, and the totals do not change", async () => {
+  const mk = (model: string | null, d: string | null, input: number, output: number, cost: number): UsageHistoryRow => ({
+    source: d === null ? "host-snapshot-models" : "host-snapshot-daily", generation: "2026-11-01T00:00:00.000Z", provider: "kimi", identity: "k1", day: d, model,
+    inputTokens: input, outputTokens: output, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 4, estCostUsd: cost, firstDay: "2026-04-24", lastDay: "2026-10-28", zone: "UTC",
+  });
+  const h: GatewayUsageHistoryView = {
+    configured: true,
+    rows: [
+      mk("kimi-a", null, 700, 300, 7), mk("kimi-b", null, 300, 100, 3),
+      mk(null, "2026-05-01", 301, 101, 4), mk(null, "2026-05-02", 99, 49, 2),
+    ],
+  };
+  const payload = (await mergeGatewayUsageWithHistory(view, h)) as { results: Array<{ provider: string; identity: { name: string }; report?: { totalInput: number; totalOutput: number; totalCost: number } }> };
+  const cube = buildUsageSeries({ payload, gateway: view, pools, zone: "UTC", now: NOW });
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.identity === "k1");
+  const rep = payload.results.find((r) => r.identity.name === "k1")!.report!;
+  // No row falls under the no-model label or null: every host row names a model.
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.filter((r) => r.model === null || r.model === NO_MODEL_LABEL)).toEqual([]);
+  expect(new Set(rows.map((r) => r.model))).toEqual(new Set(["kimi-a", "kimi-b"]));
+  // Totals per identity equal the report, and per model equal the report entries.
+  const t = totalsOf(rows);
+  expect([t.input, t.output]).toEqual([rep.totalInput, rep.totalOutput]);
+  expect(t.costEstimate).toBeCloseTo(rep.totalCost, 9);
+  expect(totalsOf(rows.filter((r) => r.model === "kimi-a")).input).toBe(700);
+  expect(totalsOf(rows.filter((r) => r.model === "kimi-b")).input).toBe(300);
+  // Dated rows stay dated and undated rows stay undated.
+  expect(rows.some((r) => r.day === "2026-05-01")).toBe(true);
+});
+
+// Direct payloads: the merged shape of /api/usage, with report entries, dated host days and optional spans.
+type Entry = { model: string; input: number; output: number; cacheRead?: number; cacheWrite?: number; messageCount?: number; cost: number; firstDay?: string; lastDay?: string };
+const emptyView: GatewayModelUsageView = { configured: true, rows: [], daily: [], dailyZone: "UTC" };
+function hostResult(provider: string, name: string, entries: Entry[], days: Record<string, number[]>) {
+  const sumOf = (f: (e: Entry) => number) => entries.reduce((a, e) => a + f(e), 0);
+  return {
+    provider, identity: { name },
+    dailyTotals: days,
+    report: {
+      entries: entries.map((e) => ({ cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 1, ...e })),
+      totalInput: sumOf((e) => e.input), totalOutput: sumOf((e) => e.output), totalCacheRead: 0, totalCacheWrite: 0, totalReasoning: 0,
+      totalMessages: sumOf((e) => e.messageCount ?? 1), totalCost: sumOf((e) => e.cost),
+    },
+  };
+}
+const cubeOf = (results: unknown[], gateway: GatewayModelUsageView = emptyView, maxRows?: number) =>
+  buildUsageSeries({ payload: { results }, gateway, zone: "UTC", now: NOW, ...(maxRows ? { maxRows } : {}) });
+const hostRowsOf = (cube: ReturnType<typeof buildUsageSeries>, identity: string) =>
+  decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.identity === identity && r.source === "host");
+
+test("a model shows only on days inside its own span, and the model totals still match the report", () => {
+  const days: Record<string, number[]> = {};
+  for (const d of ["2025-01-15", "2025-05-01", "2026-09-10", "2026-11-01"]) days[d] = [100, 50, 0, 0, 2, 1];
+  const cube = cubeOf([hostResult("anthropic", "sp", [
+    { model: "old-2025", input: 200, output: 100, cost: 2, firstDay: "2025-01-01", lastDay: "2025-06-30" },
+    { model: "new-2026", input: 200, output: 100, cost: 2, firstDay: "2026-09-01", lastDay: "2026-12-01" },
+  ], days)]);
+  const rows = hostRowsOf(cube, "sp");
+  expect(rows.filter((r) => r.model === "new-2026" && r.day !== null && r.day < "2026-09-01")).toEqual([]);
+  expect(rows.filter((r) => r.model === "old-2025" && r.day !== null && r.day > "2025-06-30")).toEqual([]);
+  expect(totalsOf(rows.filter((r) => r.model === "old-2025")).input).toBe(200);
+  expect(totalsOf(rows.filter((r) => r.model === "new-2026")).input).toBe(200);
+  expect(totalsOf(rows).tokens).toBe(4 * 150);
+});
+
+test("a gateway-only model with float cost noise makes no phantom host row", () => {
+  const g = (d: string, cost: number): ModelDailyUsageRow => day(d, "claude", "fz", "gw-only", 10, 5, { estCostUsd: cost, app: "a", consumer: "c" });
+  const daily = [g("2026-11-20", 0.7), g("2026-11-21", 0.1)];
+  const gw: GatewayModelUsageView = { configured: true, rows: total(daily), daily, dailyZone: "UTC" };
+  const days: Record<string, number[]> = { "2026-11-01": [100, 50, 0, 0, 2, 1], "2026-11-20": [10, 5, 0, 0, 1, 0.7], "2026-11-21": [10, 5, 0, 0, 1, 0.1] };
+  const cube = cubeOf([hostResult("anthropic", "fz", [
+    { model: "gw-only", input: 20, output: 10, messageCount: 2, cost: 0.8 },
+    { model: "host-only", input: 100, output: 50, cost: 1 },
+  ], days)], gw);
+  const rows = hostRowsOf(cube, "fz");
+  expect(rows.filter((r) => r.model === "gw-only")).toEqual([]);
+  expect(rows.filter((r) => totalsOf([r]).tokens === 0 && r.cost !== 0).length).toBe(0);
+  expect(totalsOf(rows.filter((r) => r.model === "host-only")).tokens).toBe(150);
+});
+
+test("non-whole values never give a negative part, and the row stays whole", () => {
+  const cube = cubeOf([hostResult("anthropic", "nw", [
+    { model: "a", input: 1000.7, output: 0, cost: 1 },
+    { model: "z", input: 0.01, output: 0, cost: 0.001 },
+  ], { "2026-11-01": [10, 0, 0, 0, 1, 1] })]);
+  const rows = hostRowsOf(cube, "nw");
+  for (const r of rows) expect(Math.min(r.input, r.output, r.cacheRead, r.cacheWrite, r.messages, r.cost)).toBeGreaterThanOrEqual(0);
+  expect(totalsOf(rows).input).toBeCloseTo(10 + (1000.7 + 0.01 - 10), 6);
+});
+
+test("cost follows each model's own cost weight when prices differ", () => {
+  const cube = cubeOf([hostResult("anthropic", "pr", [
+    { model: "cheap", input: 1000, output: 0, cost: 1 },
+    { model: "dear", input: 1000, output: 0, cost: 9 },
+  ], { "2026-11-01": [2000, 0, 0, 0, 2, 10] })]);
+  const rows = hostRowsOf(cube, "pr");
+  expect(totalsOf(rows.filter((r) => r.model === "cheap")).costEstimate).toBeCloseTo(1, 6);
+  expect(totalsOf(rows.filter((r) => r.model === "dear")).costEstimate).toBeCloseTo(9, 6);
+});
+
+test("when the host days and the model totals differ, the identity total stays exact and the shares follow the weights", () => {
+  const cube = cubeOf([hostResult("anthropic", "df", [
+    { model: "a", input: 60, output: 0, cost: 0 }, { model: "b", input: 40, output: 0, cost: 0 },
+  ], { "2026-11-01": [150, 0, 0, 0, 1, 0] })]);
+  const rows = hostRowsOf(cube, "df");
+  expect(totalsOf(rows.filter((r) => r.model === "a")).input).toBe(90);
+  expect(totalsOf(rows.filter((r) => r.model === "b")).input).toBe(60);
+});
+
+const history1871 = (n: number, entries: () => Entry[]) => {
+  const results = [];
+  const start = Date.parse("2021-10-01T00:00:00Z");
+  for (let i = 0; i < n; i++) {
+    const days: Record<string, number[]> = {};
+    for (let d = 0; d < 1871; d++) days[new Date(start + d * 86_400_000).toISOString().slice(0, 10)] = [1000, 500, 0, 0, 3, 1.5];
+    results.push(hostResult("anthropic", `big-${i}`, entries(), days));
+  }
+  return results;
+};
+
+test("a large host history keeps a bounded row count and every model, within a time budget", () => {
+  // Two big models and eighteen whose share is far below one token a day: they appear, but not on every day.
+  const results = history1871(7, () => {
+    const e: Entry[] = [{ model: "big-a", input: 1_000_000, output: 500_000, cost: 1000 }, { model: "big-b", input: 1_000_000, output: 500_000, cost: 1000 }];
+    for (let m = 0; m < 18; m++) e.push({ model: `tiny-${m}`, input: 900, output: 450, messageCount: 10, cost: 0.5 });
+    return e;
+  });
+  const t0 = performance.now();
+  const cube = cubeOf(results);
+  const ms = performance.now() - t0;
+  const res = sliceUsageSeries(cube);
+  const rows = decodeUsageSeries(res).rows;
+  expect(res.rows).toBeLessThan(200_000);
+  // The oldest weeks may fold to fit the cap, never the newest 180 days, and no model is lost.
+  expect(res.segments[res.segments.length - 1]!.grain).toBe("day");
+  for (let i = 0; i < 7; i++) {
+    const mine = rows.filter((r) => r.identity === `big-${i}`);
+    expect(new Set(mine.map((r) => r.model)).size).toBe(20);
+    expect(totalsOf(mine.filter((r) => r.model === "tiny-3")).input).toBeGreaterThanOrEqual(899);
+    expect(totalsOf(mine.filter((r) => r.model === "tiny-3")).messages).toBeGreaterThanOrEqual(9);
+  }
+  expect(ms).toBeLessThan(2000);
+});
+
+test("twenty equal models without spans over seven identities: totals exact, no model lost, the fold only as far as the cap needs", () => {
+  const results = history1871(7, () => Array.from({ length: 20 }, (_, m) => ({ model: `eq-${m}`, input: 100_000, output: 50_000, cost: 100 })));
+  const cube = cubeOf(results);
+  const res = sliceUsageSeries(cube);
+  const rows = decodeUsageSeries(res).rows;
+  expect(res.rows).toBeLessThanOrEqual(200_000);
+  for (let i = 0; i < 7; i++) {
+    const mine = rows.filter((r) => r.identity === `big-${i}`);
+    expect(new Set(mine.map((r) => r.model)).size).toBe(20);
+    // The report total (2,000,000) is the identity total: the host days hold 1,871,000 and the rest is an undated row.
+    expect(totalsOf(mine).input).toBe(2_000_000);
+    expect(totalsOf(mine.filter((r) => r.model === "eq-7")).input).toBeGreaterThan(1871 * 1000 / 20 - 20);
+  }
+  // The newest 180 days stay at day grain.
+  expect(res.segments[res.segments.length - 1]!.grain).toBe("day");
+});
+
+test("a small model carries its rounding across the rows: every model appears and each lands on its target", () => {
+  const days: Record<string, number[]> = {};
+  const start = Date.parse("2021-10-01T00:00:00Z");
+  for (let d = 0; d < 1871; d++) days[new Date(start + d * 86_400_000).toISOString().slice(0, 10)] = [10, 0, 0, 0, 3, 0];
+  const mk = (name: string, input: number, msg: number): Entry => ({ model: name, input, output: 0, messageCount: msg, cost: 0 });
+  const cube = cubeOf([hostResult("anthropic", "sm", [mk("big", 18_000, 3000), mk("tiny", 900, 10)], days)]);
+  const rows = hostRowsOf(cube, "sm");
+  const tiny = totalsOf(rows.filter((r) => r.model === "tiny"));
+  expect(tiny.messages).toBeGreaterThanOrEqual(1);
+  // The report holds 18,900 tokens (the host days 18,710, the rest is undated): tiny lands on 900.
+  expect(Math.abs(tiny.input - 900)).toBeLessThanOrEqual(0.5);
+  expect(totalsOf(rows).input).toBe(18_900);
+  // Three messages a day over five equal models: about 1122.6 each (whole units: 1122 or 1123), never 1871, 0, 1871, 0, 1871.
+  const eq = Array.from({ length: 5 }, (_, j) => mk(`e${j}`, 1000, 100));
+  const days3: Record<string, number[]> = {};
+  for (let d = 0; d < 1871; d++) days3[new Date(start + d * 86_400_000).toISOString().slice(0, 10)] = [5, 0, 0, 0, 3, 0];
+  const rows3 = hostRowsOf(cubeOf([hostResult("anthropic", "e3", eq, days3)]), "e3");
+  for (let j = 0; j < 5; j++) expect(Math.abs(totalsOf(rows3.filter((r) => r.model === `e${j}`)).messages - 1122.6)).toBeLessThan(1);
+  expect(totalsOf(rows3).messages).toBe(1871 * 3);
+});
+
+test("models with overlapping spans land exactly on their totals when an exact split exists", () => {
+  const days: Record<string, number[]> = {};
+  const list = Array.from({ length: 20 }, (_, i) => dayOf(i));
+  for (const d of list) days[d] = [100_000, 0, 0, 0, 1, 0];
+  const cube = cubeOf([hostResult("anthropic", "ov", [
+    { model: "opus", input: 1_000_000, output: 0, cost: 0, firstDay: list[0]!, lastDay: list[19]! },
+    { model: "sonnet", input: 1_000_000, output: 0, cost: 0, firstDay: list[10]!, lastDay: list[19]! },
+  ], days)]);
+  const rows = hostRowsOf(cube, "ov");
+  expect(totalsOf(rows.filter((r) => r.model === "opus")).input).toBe(1_000_000);
+  expect(totalsOf(rows.filter((r) => r.model === "sonnet")).input).toBe(1_000_000);
+  expect(rows.filter((r) => r.model === "sonnet" && r.day! < list[10]!)).toEqual([]);
+});
+function dayOf(i: number): string { return new Date(Date.parse("2026-10-01T00:00:00Z") + i * 86_400_000).toISOString().slice(0, 10); }
+
+test("the host history merge widens the span of a model that appears in several host rows", async () => {
+  const { combineHostRows } = await import("../../src/server/gateway-usage.ts");
+  const e = (first: string, last: string) => ({ provider: "anthropic", identity: { name: "sp2" }, report: { entries: [{ client: "host", model: "m", provider: "anthropic", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 1, cost: 0, firstDay: first, lastDay: last }], totalInput: 1, totalOutput: 1, totalCacheRead: 0, totalCacheWrite: 0, totalMessages: 1, totalCost: 0 } });
+  const merged = combineHostRows([e("2026-02-01", "2026-03-01"), e("2026-01-01", "2026-02-15")] as never) as { report: { entries: Array<{ firstDay?: string; lastDay?: string; input: number }> } };
+  expect(merged.report.entries[0]).toMatchObject({ firstDay: "2026-01-01", lastDay: "2026-03-01", input: 2 });
+});
+
+test("spans never invent usage: the day and identity totals stay equal to the host totals", () => {
+  const days: Record<string, number[]> = { "2026-01-01": [60, 0, 0, 0, 1, 0], "2026-01-02": [240, 0, 0, 0, 1, 0], "2026-01-03": [80, 0, 0, 0, 1, 0] };
+  const cube = cubeOf([hostResult("anthropic", "h1", [
+    { model: "m0", input: 90, output: 0, cost: 0, firstDay: "2026-01-01", lastDay: "2026-01-03" },
+    { model: "m1", input: 120, output: 0, cost: 0, firstDay: "2026-01-01", lastDay: "2026-01-02" },
+    { model: "m2", input: 170, output: 0, cost: 0, firstDay: "2026-01-02", lastDay: "2026-01-02" },
+  ], days)]);
+  const rows = hostRowsOf(cube, "h1");
+  expect(totalsOf(rows).input).toBe(380);
+  for (const [d, v] of Object.entries(days)) expect(totalsOf(rows.filter((r) => r.day === d)).input).toBe(v[0]!);
+  for (const [m, v] of [["m0", 90], ["m1", 120], ["m2", 170]] as const) expect(totalsOf(rows.filter((r) => r.model === m)).input).toBe(v);
+});
+
+test("seeded fuzz: feasible span splits keep day and identity totals exact and model totals within one unit", () => {
+  let seed = 4242;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+  let checked = 0;
+  for (let c = 0; c < 300; c++) {
+    const nd = 3 + Math.floor(rnd() * 6);
+    const nm = 2 + Math.floor(rnd() * 4);
+    const dl = Array.from({ length: nd }, (_, i) => dayOf(i));
+    // Build a feasible truth: each model gets whole units on days inside its span.
+    const spans = Array.from({ length: nm }, () => { const a = Math.floor(rnd() * nd); const b = a + Math.floor(rnd() * (nd - a)); return [a, b] as const; });
+    const dayTot = new Array<number>(nd).fill(0);
+    const modTot = new Array<number>(nm).fill(0);
+    for (let j = 0; j < nm; j++) for (let d = spans[j]![0]; d <= spans[j]![1]; d++) { const x = Math.floor(rnd() * 300); dayTot[d] += x; modTot[j] += x; }
+    if (dayTot.some((x) => x === 0) || modTot.some((x) => x === 0)) continue;
+    const days: Record<string, number[]> = {};
+    dl.forEach((d, i) => { days[d] = [dayTot[i]!, 0, 0, 0, 1, 0]; });
+    const entries: Entry[] = modTot.map((t, j) => ({ model: `f${j}`, input: t, output: 0, cost: 0, firstDay: dl[spans[j]![0]]!, lastDay: dl[spans[j]![1]]! }));
+    const rows = hostRowsOf(cubeOf([hostResult("anthropic", `fz${c}`, entries, days)]), `fz${c}`);
+    checked += 1;
+    expect(rows.every((r) => Number.isFinite(r.input) && r.input >= 0)).toBe(true);
+    expect(totalsOf(rows).input).toBe(dayTot.reduce((a, b) => a + b, 0));
+    dl.forEach((d, i) => expect(totalsOf(rows.filter((r) => r.day === d)).input).toBe(dayTot[i]!));
+    modTot.forEach((t, j) => expect(Math.abs(totalsOf(rows.filter((r) => r.model === `f${j}`)).input - t)).toBeLessThanOrEqual(1));
+  }
+  expect(checked).toBeGreaterThan(100);
+});
+
+test("the split time does not grow with the token size", () => {
+  const results = [];
+  for (let i = 0; i < 7; i++) {
+    const days: Record<string, number[]> = {};
+    for (let d = 0; d < 284; d++) days[dayOf(d)] = [3_500_000_00 + d, 100_000_000, 0, 0, 5, 3];
+    const entries: Entry[] = Array.from({ length: 11 }, (_, m) => ({ model: `p${m}`, input: 9e9 + m * 7919, output: 1e9, cost: 100 + m }));
+    results.push(hostResult("anthropic", `pf${i}`, entries, days));
+  }
+  const t0 = performance.now();
+  cubeOf(results);
+  expect(performance.now() - t0).toBeLessThan(200);
 });

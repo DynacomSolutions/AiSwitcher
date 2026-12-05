@@ -32,6 +32,7 @@ import { invalidateLimitsCache, runScanIsolated, scanTimeoutAboveTokscale } from
 import { loadGatewayModelUsage, loadGatewayUsage, loadGatewayUsageHistory, type PoolMembership, type GatewayModelUsageView, type GatewayUsageHistoryView, type GatewayUsageView } from "../gateway/usage-view.ts";
 import { loadGatewayLimits, mergeGatewayLimits, useClaudeResetViaGateway, useCodexResetViaGateway, type GatewayLimitsView } from "./gateway-limits.ts";
 import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory, usageBucketZone } from "./gateway-usage.ts";
+import { createHash } from "node:crypto";
 import { buildUsageSeries, encodeUsageSeries, etagMatches, type UsageSeriesCube } from "./usage-series.ts";
 import * as gatewayApps from "./gateway-apps.ts";
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
@@ -318,8 +319,22 @@ async function loadUsageProjects(deps: ConsoleAppDeps): Promise<unknown> {
 async function loadUsageSeriesCube(deps: ConsoleAppDeps): Promise<UsageSeriesCube> {
   const { payload, gateway } = await loadUsageSources(deps, {}, true);
   const pools = await (deps.usagePools ?? (() => loadPoolsByProvider()))().catch(() => undefined);
-  return buildUsageSeries({ payload, ...(gateway ? { gateway } : {}), ...(pools ? { pools } : {}), zone: usageBucketZone() });
+  const zone = usageBucketZone();
+  // An unchanged refresh costs nothing: the cube is reused while the digest of its inputs stays the same.
+  // The digest leaves out the clock fields (`generatedAt`), which change on every refresh.
+  const digest = createHash("sha256")
+    .update(JSON.stringify([(payload as { results?: unknown } | null | undefined)?.results ?? null, gateway ?? null, pools ? [...pools] : null, zone]))
+    .digest("hex");
+  const last = seriesCubeCache.get(deps);
+  if (last?.digest === digest) return last.cube;
+  await new Promise<void>((resolve) => setImmediate(resolve)); // The build is heavy: let pending requests run first.
+  const cube = buildUsageSeries({ payload, ...(gateway ? { gateway } : {}), ...(pools ? { pools } : {}), zone });
+  seriesCubeCache.set(deps, { digest, cube });
+  return cube;
 }
+
+/** The last day cube per console, with the digest of the inputs that built it. */
+const seriesCubeCache = new WeakMap<ConsoleAppDeps, { digest: string; cube: UsageSeriesCube }>();
 
 /** The widget panel service over the same engines the `/api/*` routes use. serve.ts creates one and shares it with the widgets listener. */
 export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): WidgetService {

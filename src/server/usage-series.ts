@@ -18,7 +18,9 @@ import { GATEWAY_NO_ACCOUNT_NAME, NO_ACCOUNT_LEDGER_IDENTITY, PROVIDER_BY_TOOL, 
  *  - gateway ledger: day x provider x identity x model from `/usage/models/daily`; day x app too when the admin
  *    answers a `by=app` read (an older admin sends rows with apps summed, and `app` is then null);
  *  - host transcripts and imported host history: day x provider x identity only (`dailyTotals`). The host has per-model
- *    totals but no per-day model split, so those rows keep model null. Nothing is split by guess.
+ *    totals but no per-day model split, so each host row is shared across the models of the report in proportion to
+ *    their host totals and span (an estimate; only the total of an identity stays exact). Model null stays only where
+ *    the report names no model.
  *
  * No usage counts twice. The payload of `/api/usage` is already spliced by `spliceHostRowsWithGateway`: for one
  * provider and identity, days before the first gateway day come from the host, and days from the first gateway day on
@@ -174,6 +176,8 @@ interface ReportEntryLike {
   reasoning?: number;
   messageCount?: number;
   cost?: number;
+  firstDay?: string;
+  lastDay?: string;
 }
 
 interface ReportLike {
@@ -205,6 +209,249 @@ function cmpRow(a: Row, b: Row): number {
 }
 
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
+type ModelTotals = { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; messages: number; cost: number };
+const FIELDS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "messages", "cost"] as const;
+const NF = FIELDS.length;
+/** A weight below this share of its report total is float noise, not usage. */
+const WEIGHT_EPS = 1e-9;
+/** Cost is allocated in millionths of a dollar, so a share below that makes no row. */
+const COST_UNIT = 1e6;
+
+/**
+ * Shares the host rows without a model (`rows[from..]`, source host, model -1) across the models of the report entries.
+ * Per field, in whole units (cost in millionths of a dollar):
+ *  - the target of a model is its weight (report total minus the ledger share) scaled to the sum of the rows, rounded
+ *    by largest remainder, so the targets add up to the rows exactly;
+ *  - a model counts on a dated row only inside the first and last day its entry names (an entry with no span counts
+ *    on every day; an undated row, or a row where no model with weight counts, uses every model with weight);
+ *  - the rows go in day order. Each row is shared by the pace each model still needs (target left over the volume it
+ *    can still receive), inside the bounds that keep an exact split reachable. The shares of a row always add up to
+ *    its value, so the day, identity and provider totals are exact and no usage is invented;
+ *  - then the model totals are repaired: units move along rows from a model over its target to a model under it, as
+ *    far as the spans allow.
+ * Every model with a target of one unit or more appears. A field that no model carries stays on the row under no
+ * model. Returns null when nothing changes.
+ */
+function splitHostRows(
+  rows: Row[],
+  from: number,
+  hostId: number,
+  entries: ReportEntryLike[],
+  gwByModel: ReadonlyMap<string, Partial<ModelTotals>>,
+  modelId: (name: string) => number,
+): Row[] | null {
+  const host = new Map<string, ModelTotals & { first?: string; last?: string }>();
+  for (const e of entries) {
+    const model = reportableModelOrLabel(typeof e.model === "string" ? e.model : null);
+    const have = host.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+    have.input += num(e.input); have.output += num(e.output); have.cacheRead += num(e.cacheRead); have.cacheWrite += num(e.cacheWrite);
+    have.reasoning += num(e.reasoning); have.messages += num(e.messageCount); have.cost += num(e.cost);
+    if (typeof e.firstDay === "string" && (have.first === undefined || e.firstDay < have.first)) have.first = e.firstDay;
+    if (typeof e.lastDay === "string" && (have.last === undefined || e.lastDay > have.last)) have.last = e.lastDay;
+    host.set(model, have);
+  }
+  const names = [...host.keys()].sort();
+  const n = names.length;
+  const target: number[] = [];
+  for (let i = from; i < rows.length; i++) if (rows[i]!.source === hostId && rows[i]!.model === -1) target.push(i);
+  if (target.length === 0 || n === 0) return null;
+  const m = target.length;
+
+  const weight = new Float64Array(NF * n);
+  const wsum = new Float64Array(NF);
+  names.forEach((name, j) => {
+    const h = host.get(name)!;
+    const g = gwByModel.get(name);
+    FIELDS.forEach((f, fi) => {
+      const diff = h[f] - (g?.[f] ?? 0);
+      const w = diff > WEIGHT_EPS * Math.max(h[f], g?.[f] ?? 0, 1) ? diff : 0;
+      weight[fi * n + j] = w;
+      wsum[fi] += w;
+    });
+  });
+  const scale = FIELDS.map((f) => (f === "cost" ? COST_UNIT : 1));
+  const spanOk = new Uint8Array(m * n); // The model counts on the row by its span alone.
+  for (let k = 0; k < m; k++) {
+    const day = rows[target[k]!]!.day;
+    for (let j = 0; j < n; j++) {
+      const h = host.get(names[j]!)!;
+      spanOk[k * n + j] = day !== null && (h.first === undefined || day >= h.first) && (h.last === undefined || day <= h.last) ? 1 : 0;
+    }
+  }
+
+  // The unit values of each row and field, and the parts: X[(fi * m + k) * n + j].
+  const X = new Float64Array(NF * m * n);
+  const done = new Uint8Array(NF);
+  const inn = new Uint8Array(m * n);
+  const room = new Float64Array(n);
+  const need = new Float64Array(n);
+  const dev = new Float64Array(n);
+  const idx: number[] = [];
+  const lo = new Float64Array(n);
+  const hi = new Float64Array(n);
+  const pace = new Float64Array(n);
+  const wgt = new Float64Array(n);
+  const share = new Float64Array(n);
+
+  for (let fi = 0; fi < NF; fi++) {
+    const sc = scale[fi]!;
+    const f = FIELDS[fi]!;
+    const val = (k: number): number => rows[target[k]!]![f] * sc;
+    let total = 0;
+    for (let k = 0; k < m; k++) total += val(k);
+    if (!(wsum[fi]! > RESIDUAL_EPS) || !(total > 0)) continue;
+    done[fi] = 1;
+    // Which models take part in each row.
+    room.fill(0);
+    for (let k = 0; k < m; k++) {
+      let any = false;
+      for (let j = 0; j < n; j++) { inn[k * n + j] = spanOk[k * n + j] && weight[fi * n + j]! > 0 ? 1 : 0; if (inn[k * n + j]) any = true; }
+      if (!any) for (let j = 0; j < n; j++) inn[k * n + j] = weight[fi * n + j]! > 0 ? 1 : 0;
+      const u = val(k);
+      for (let j = 0; j < n; j++) if (inn[k * n + j]) room[j] += u;
+    }
+    // Targets by largest remainder.
+    const want: number[] = [];
+    let floorSum = 0;
+    for (let j = 0; j < n; j++) { const v = (weight[fi * n + j]! / wsum[fi]!) * total; want.push(v); need[j] = Math.floor(v); floorSum += need[j]!; }
+    const targetTotal = new Float64Array(need);
+    let leftT = Math.floor(total + 1e-6) - floorSum;
+    const byFrac = want.map((_, j) => j).filter((j) => weight[fi * n + j]! > 0).sort((a, b) => (want[b]! - Math.floor(want[b]!)) - (want[a]! - Math.floor(want[a]!)) || a - b);
+    for (let t = 0; leftT >= 1 && byFrac.length > 0; ) {
+      const give = Math.min(byFrac.length, leftT);
+      for (let q = 0; q < give; q++) { targetTotal[byFrac[(t + q) % byFrac.length]!]! += 1; need[byFrac[(t + q) % byFrac.length]!]! += 1; }
+      leftT -= give; t += give;
+    }
+
+    // Sequential pass.
+    for (let k = 0; k < m; k++) {
+      const u = val(k);
+      if (u <= 0) continue;
+      idx.length = 0;
+      for (let j = 0; j < n; j++) if (inn[k * n + j]) idx.push(j);
+      if (idx.length === 0) continue;
+      let sumLo = 0;
+      let sumHi = 0;
+      let sumP = 0;
+      let sumW = 0;
+      for (const j of idx) {
+        const r = Math.max(0, need[j]!);
+        const v = room[j]!;
+        lo[j] = Math.max(0, r - (v - u));
+        hi[j] = Math.max(lo[j]!, Math.min(r, u));
+        pace[j] = v > 0 ? r / v : 0;
+        wgt[j] = weight[fi * n + j]!;
+        sumLo += lo[j]!; sumHi += hi[j]!; sumP += pace[j]!; sumW += wgt[j]!;
+      }
+      if (sumP <= 0) for (const j of idx) pace[j] = wgt[j]!;
+      if (sumLo >= u) {
+        for (const j of idx) share[j] = (lo[j]! * u) / sumLo;
+      } else if (sumHi <= u) {
+        // Every model is at its upper bound: the rest goes by weight, so the row keeps its value.
+        const extra = u - sumHi;
+        for (const j of idx) share[j] = hi[j]! + (extra * wgt[j]!) / sumW;
+      } else {
+        // Find the scale c with the sum of clamp(c * pace, lo, hi) equal to u.
+        let cLo = 0;
+        let cHi = 1;
+        const sumAt = (c: number): number => { let s2 = 0; for (const j of idx) s2 += Math.min(hi[j]!, Math.max(lo[j]!, c * pace[j]!)); return s2; };
+        for (let g = 0; g < 200 && sumAt(cHi) < u; g++) cHi *= 2;
+        for (let it = 0; it < 60; it++) { const mid = (cLo + cHi) / 2; if (sumAt(mid) < u) cLo = mid; else cHi = mid; }
+        let acc = 0;
+        let freeSum = 0;
+        for (const j of idx) { share[j] = Math.min(hi[j]!, Math.max(lo[j]!, cHi * pace[j]!)); acc += share[j]!; if (share[j]! > lo[j]! && share[j]! < hi[j]!) freeSum += share[j]!; }
+        const diff = u - acc;
+        if (diff !== 0) {
+          if (freeSum > 0) { for (const j of idx) if (share[j]! > lo[j]! && share[j]! < hi[j]!) share[j] = share[j]! + (diff * share[j]!) / freeSum; }
+          else share[idx[0]!] = share[idx[0]!]! + diff;
+        }
+      }
+      // Whole units. The shares add up to u, so fewer units than models are left over.
+      const base = (fi * m + k) * n;
+      let floors = 0;
+      for (const j of idx) { const fl = Math.max(0, Math.floor(share[j]! + 1e-9)); X[base + j] = fl; floors += fl; }
+      let left = u - floors;
+      if (left >= idx.length) { const each = Math.floor(left / idx.length); for (const j of idx) X[base + j]! += each; left -= each * idx.length; }
+      if (left > 1e-9) {
+        const order = idx.slice().sort((a, b) => (share[b]! - Math.floor(share[b]! + 1e-9)) - (share[a]! - Math.floor(share[a]! + 1e-9)) || a - b);
+        for (let t = 0; left >= 1 - 1e-9 && t < order.length; t++) { X[base + order[t]!]! += 1; left -= 1; }
+        if (left > 1e-9) X[base + order[0]!]! += left;
+      }
+      for (const j of idx) { need[j]! -= X[base + j]!; room[j]! -= u; }
+    }
+
+    // Repair: move units along rows from models over their target to models under it.
+    const cols = new Float64Array(n);
+    for (let k = 0; k < m; k++) for (let j = 0; j < n; j++) cols[j] += X[(fi * m + k) * n + j]!;
+    for (let j = 0; j < n; j++) dev[j] = cols[j]! - targetTotal[j]!;
+    const bestK = new Int32Array(n * n);
+    const bestAmt = new Float64Array(n * n);
+    const prev = new Int32Array(n);
+    for (let round = 0; round < 5000; round++) {
+      let anySurplus = false;
+      for (let j = 0; j < n; j++) if (dev[j]! >= 1 - 1e-9) anySurplus = true;
+      if (!anySurplus) break;
+      bestAmt.fill(0);
+      for (let k = 0; k < m; k++) {
+        const base = (fi * m + k) * n;
+        for (let a = 0; a < n; a++) {
+          const x = X[base + a]!;
+          if (x <= 1e-9 || dev[a]! < 1 - 1e-9 && false) continue;
+          for (let b = 0; b < n; b++) if (b !== a && inn[k * n + b] && x > bestAmt[a * n + b]!) { bestAmt[a * n + b] = x; bestK[a * n + b] = k; }
+        }
+      }
+      prev.fill(-2);
+      const queue: number[] = [];
+      for (let j = 0; j < n; j++) if (dev[j]! >= 1 - 1e-9) { prev[j] = -1; queue.push(j); }
+      let end = -1;
+      for (let qi = 0; qi < queue.length && end < 0; qi++) {
+        const a = queue[qi]!;
+        for (let b = 0; b < n; b++) {
+          if (prev[b] !== -2 || bestAmt[a * n + b]! <= 1e-9) continue;
+          prev[b] = a; queue.push(b);
+          if (dev[b]! <= -1 + 1e-9) { end = b; break; }
+        }
+      }
+      if (end < 0) break;
+      const path: number[] = [end];
+      while (prev[path[0]!]! >= 0) path.unshift(prev[path[0]!]!);
+      let delta = Math.min(dev[path[0]!]!, -dev[end]!);
+      for (let h = 0; h + 1 < path.length; h++) delta = Math.min(delta, bestAmt[path[h]! * n + path[h + 1]!]!);
+      if (!(delta > 1e-9)) break;
+      for (let h = 0; h + 1 < path.length; h++) {
+        const a = path[h]!;
+        const b = path[h + 1]!;
+        const base = (fi * m + bestK[a * n + b]!) * n;
+        X[base + a]! -= delta; X[base + b]! += delta;
+      }
+      dev[path[0]!]! -= delta; dev[end]! += delta;
+    }
+  }
+
+  const at = new Map<number, number>();
+  target.forEach((i, k) => at.set(i, k));
+  const result: Row[] = [];
+  for (let i = from; i < rows.length; i++) {
+    const k = at.get(i);
+    const src = rows[i]!;
+    if (k === undefined) { result.push(src); continue; }
+    const rest = { ...src };
+    for (let fi = 0; fi < NF; fi++) if (done[fi] && src[FIELDS[fi]!] > 0) (rest as unknown as Record<string, number>)[FIELDS[fi]!] = 0;
+    for (let j = 0; j < n; j++) {
+      let any = false;
+      for (let fi = 0; fi < NF; fi++) if (done[fi] && X[(fi * m + k) * n + j]! > 0) { any = true; break; }
+      if (!any) continue;
+      const row: Row = { ...src, model: modelId(names[j]!), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+      for (let fi = 0; fi < NF; fi++) if (done[fi]) (row as unknown as Record<string, number>)[FIELDS[fi]!] = X[(fi * m + k) * n + j]! / scale[fi]!;
+      result.push(row);
+    }
+    if (!isEmptyRow(rest)) result.push(rest);
+  }
+  return result;
+}
+
+const isEmptyRow = (r: Row): boolean => r.input + r.output + r.cacheRead + r.cacheWrite + r.reasoning + r.messages + r.cost === 0;
 
 /** The Monday of the week that holds a "YYYY-MM-DD" day. */
 export function weekStart(day: string): string {
@@ -305,6 +552,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     let datedCost = 0;
     let hostDayCount = 0;
     const gwByModel = new Map<string, { input: number; output: number; cacheRead: number; cacheWrite: number; messages: number; cost: number }>();
+    const hostFrom = out.length;
 
     for (const [day, v] of dailyEntries) {
       const fromGateway = gatewayDays?.get(day);
@@ -404,6 +652,14 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
         }
       }
     }
+
+    // Host rows with no model (dated days and the undated rest) take the per-model split of the report. The host has
+    // per-model totals but no per-day model split, so each row is shared in proportion to the host share of each model.
+    const split = splitHostRows(out, hostFrom, hostId, reportEntries, gwByModel, (m) => models.id(m));
+    if (split) {
+      out.length = hostFrom;
+      for (const r of split) out.push(r);
+    }
   }
 
   // Zero rows carry nothing: drop them (the gateway writes rows for refusals and probes with no usage).
@@ -416,7 +672,23 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
   let finalRows = rows;
   let segments: UsageSeriesSegment[] = first && last ? [{ from: first, to: last, grain: "day" }] : [];
   if (rows.length > maxRows && first && last) {
-    const cutoff = addDays(now.toISOString().slice(0, 10), -(input.weekAfterDays ?? WEEK_AFTER_DAYS));
+    const limit = addDays(now.toISOString().slice(0, 10), -(input.weekAfterDays ?? WEEK_AFTER_DAYS));
+    // Fold as few old days as the cap needs: the oldest week start, up to `limit`, whose row count fits. Rows are sorted by day.
+    const weekOf = new Map<string, string>();
+    const wk = (day: string): string => { let w = weekOf.get(day); if (w === undefined) { w = weekStart(day); weekOf.set(day, w); } return w; };
+    const candidates = [...new Set(rows.filter((r) => r.day !== null && r.day <= limit).map((r) => wk(r.day!)))].filter((d) => d < limit).sort().concat(limit);
+    let cutoff = limit;
+    const nUndated = rows.reduce((c, r) => c + (r.day === null ? 1 : 0), 0);
+    const keys = new Set<string>();
+    let ptr = nUndated;
+    for (const c of candidates) {
+      while (ptr < rows.length && rows[ptr]!.day! < c) {
+        const r = rows[ptr]!;
+        keys.add(`${wk(r.day!)}|${r.provider}|${r.identity}|${r.pool}|${r.app}|${r.consumer}|${r.model}|${r.source}|${r.costKind}`);
+        ptr += 1;
+      }
+      if (nUndated + (rows.length - ptr) + keys.size <= maxRows) { cutoff = c; break; }
+    }
     const undated: Row[] = [];
     const merged = new Map<string, Row>();
     const kept: Row[] = [];
@@ -485,7 +757,7 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     from: first,
     to: last,
     noModelLabel: NO_MODEL_LABEL,
-    modelRule: "A row with model null comes from a source with no per-day model split (host transcripts). Undated host snapshots carry per-model rows when available. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
+    modelRule: "Host transcripts have per-model totals but no per-day model split. Each host row is shared across the models of its report, in proportion to their host totals and only on days inside the span of the model, so the day split of a model is an estimate and only the total of an identity is exact. A row with model null is host usage whose report names no model. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
     appRule: "A row with app null has no app: host rows, and gateway rows when the admin does not answer a per-app day read (gatewayAppGrain is false).",
     costRule: "cost is an ESTIMATE (costKind estimate). Provider-reported real spend never enters this cube; read realCost from /api/usage.",
     gatewayAppGrain: cube.gatewayAppGrain,

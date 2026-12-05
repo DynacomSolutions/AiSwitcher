@@ -211,8 +211,11 @@ function sumReport(results: UsageResult[], pick: (report: NonNullable<UsageResul
 /** The text of the reserved note slot. Empty when there is nothing to say. */
 function noteText(view: UsageView, errorCount: number): string {
   const parts: string[] = [];
-  if (view.modelLeftOut !== null) {
-    parts.push(`Model filter on: host usage has no per-model split and is left out (${formatCount(view.modelLeftOut)} tokens).`);
+  if (view.modelLeftOut !== null && view.modelLeftOut > 0) {
+    parts.push(`Model filter on: usage with no model reported is left out (${formatCount(view.modelLeftOut)} tokens).`);
+  }
+  if (view.hostModelEstimate !== null) {
+    parts.push(`Model filter on: host usage is included, and its per-day model values are estimates (${formatCount(view.hostModelEstimate)} tokens).`);
   }
   if (view.appLeftOut !== null) {
     parts.push(`App filter on: host usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
@@ -330,7 +333,7 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
       <CardHeader>
         <CardTitle className="text-section">By model</CardTitle>
         <CardDescription>
-          Per-model totals for the selected filters and period. Host usage has no per-model split, so it shows on the last row.
+          Per-model totals for the selected filters and period. Host history has no per-day model data, so the per-day model values of host usage are estimates. Gateway usage is exact.
         </CardDescription>
       </CardHeader>
       <CardContent className="px-0">

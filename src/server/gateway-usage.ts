@@ -253,6 +253,7 @@ export function spliceHostWithGateway(host: UsageResult, gateway: UsageResult, z
     const have = models.get(e.model);
     if (!have) { models.set(e.model, scaled); continue; }
     have.input += scaled.input; have.output += scaled.output; have.cacheRead += scaled.cacheRead; have.cacheWrite += scaled.cacheWrite; have.messageCount += scaled.messageCount; have.cost += scaled.cost;
+    mergeSpan(have, scaled);
   }
   for (const e of gw.entries) {
     const have = models.get(e.model);
@@ -299,6 +300,7 @@ export function combineHostRows(rows: UsageResult[]): UsageResult {
       const have = models.get(e.model);
       if (!have) { models.set(e.model, { ...e }); continue; }
       for (const f of NUMERIC_ENTRY_FIELDS) have[f] += e[f];
+      mergeSpan(have, e);
     }
   }
   const entries = [...models.values()];
@@ -520,6 +522,12 @@ export async function mergeGatewayUsage(
   return { ...(payload as object), results: merged };
 }
 
+/** Widens the first and last day of `have` by those of `add`: one model seen in several host rows spans all of them. */
+export function mergeSpan(have: { firstDay?: string; lastDay?: string }, add: { firstDay?: string; lastDay?: string }): void {
+  if (add.firstDay !== undefined && (have.firstDay === undefined || add.firstDay < have.firstDay)) have.firstDay = add.firstDay;
+  if (add.lastDay !== undefined && (have.lastDay === undefined || add.lastDay > have.lastDay)) have.lastDay = add.lastDay;
+}
+
 /** The day after a "YYYY-MM-DD" day. */
 function nextDay(day: string): string {
   return new Date(Date.parse(`${day}T00:00:00Z`) + 86400_000).toISOString().slice(0, 10);
@@ -560,6 +568,8 @@ export function historyHostRows(view: GatewayUsageHistoryView, filters: { tool?:
         g.entries.set(model, e);
       }
       e.input += r.inputTokens; e.output += r.outputTokens; e.cacheRead += r.cacheReadTokens; e.cacheWrite += r.cacheWriteTokens; e.messageCount += r.messages; e.cost += r.estCostUsd;
+      if (r.firstDay && (e.firstDay === undefined || r.firstDay < e.firstDay)) e.firstDay = r.firstDay;
+      if (r.lastDay && (e.lastDay === undefined || r.lastDay > e.lastDay)) e.lastDay = r.lastDay;
       if (r.firstDay && (g.first === undefined || r.firstDay < g.first)) g.first = r.firstDay;
       if (r.lastDay && (g.last === undefined || r.lastDay > g.last)) g.last = r.lastDay;
     } else if (r.source === "host-snapshot-daily" && r.day) {
