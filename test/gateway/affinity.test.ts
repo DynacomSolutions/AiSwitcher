@@ -210,6 +210,80 @@ describe("PoolAffinity store", () => {
     expect((await one.lookup("claude", "p", sid(1))).member).toBe("alice");
   });
 
+  test("the request that starts a refresh never writes its older pin over the newer one (record with the pinned member)", async () => {
+    let t = NOW.getTime();
+    const kv = fakeKv();
+    const a = new PoolAffinity(config(["claude"]), kv.client, () => t);
+    const b = new PoolAffinity(config(["claude"]), kv.client, () => t);
+    a.record("claude", "p", sid(1), "alice");
+    await settle();
+    t += 1_000;
+    expect((await b.lookup("claude", "p", sid(1))).member).toBe("alice");
+    b.record("claude", "p", sid(1), "bob"); // alice could not serve on replica b
+    await settle();
+    t += AFFINITY_L1_TRUST_MS;
+    const seen = await a.lookup("claude", "p", sid(1)); // answers alice at once and refreshes behind
+    expect(seen.member).toBe("alice");
+    await settle(); // the refresh lands while the request to alice runs
+    expect(a.record("claude", "p", sid(1), "alice", seen.member)).toBe(true); // alice answered 2xx
+    await settle();
+    expect([...kv.entries.values()].map((e) => (JSON.parse(e.body) as { member: string }).member)).toEqual(["bob"]);
+    expect((await a.lookup("claude", "p", sid(1))).member).toBe("bob");
+    // A real move (served by another member than the lookup said) still writes.
+    a.record("claude", "p", sid(1), "carol", "bob");
+    await settle();
+    expect([...kv.entries.values()].map((e) => (JSON.parse(e.body) as { member: string }).member)).toEqual(["carol"]);
+  });
+
+  test("replicas that adopt a pin keep the stored write time, so rolling deploys under half a TTL apart still refresh the store", async () => {
+    const ttl = 360 * 60_000;
+    let t = NOW.getTime();
+    const kv = fakeKv();
+    const first = new PoolAffinity(config(["claude"]), kv.client, () => t);
+    first.record("claude", "p", sid(1), "alice");
+    await settle();
+    t += 170 * 60_000;
+    const second = new PoolAffinity(config(["claude"]), kv.client, () => t);
+    expect((await second.lookup("claude", "p", sid(1))).member).toBe("alice");
+    for (let i = 0; i < 170; i++) {
+      t += 60_000;
+      await second.lookup("claude", "p", sid(1));
+      second.record("claude", "p", sid(1), "alice", "alice");
+    }
+    await settle();
+    const third = new PoolAffinity(config(["claude"]), kv.client, () => t);
+    expect((await third.lookup("claude", "p", sid(1))).member).toBe("alice");
+    for (let i = 0; i < 21; i++) {
+      t += 60_000;
+      await third.lookup("claude", "p", sid(1));
+      third.record("claude", "p", sid(1), "alice", "alice");
+    }
+    await settle();
+    expect(t - NOW.getTime()).toBeGreaterThan(ttl); // more than one TTL since the first write
+    const fourth = new PoolAffinity(config(["claude"]), kv.client, () => t);
+    expect((await fourth.lookup("claude", "p", sid(1))).member).toBe("alice"); // the store still holds the pin
+  });
+
+  test("a store slower than the lookup budget: the first lookup fails open, the late 'missing' makes the next one a clean miss", async () => {
+    let calls = 0;
+    const slow = new HoardKvClient({
+      baseUrl: KV_BASE,
+      log: () => {},
+      fetch: (async () => {
+        calls++;
+        await settle(40);
+        return new Response("nf", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+    const a = new PoolAffinity(config(["claude"], { lookupBudgetMs: 5 }), slow, () => NOW.getTime());
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: true });
+    await settle(80);
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ failOpen: false }); // a clean miss: the caller may pin
+    expect(calls).toBe(1);
+    expect(a.record("claude", "p", sid(1), "bob")).toBe(true);
+    expect(await a.lookup("claude", "p", sid(1))).toEqual({ member: "bob", failOpen: false });
+  });
+
   test("a failing store is fail-open: the lookup says so, and a pin in memory still answers", async () => {
     const kv = fakeKv({ value: "throw" });
     const a = new PoolAffinity(config(["claude"]), kv.client, () => NOW.getTime());
@@ -347,10 +421,16 @@ describe("pickIdentity with a preferred member", () => {
     expect(await pickIdentity(pool(), d, undefined, undefined, false, "dave")).toEqual({ identity: "bob" });
   });
 
-  test("a preferred member with no usage figure stays (it may still serve); the provider's own answer decides", async () => {
+  test("a preferred member with no fresh figure stays only while no other member has a known figure below the reserve", async () => {
     const d = depsFor({ alice: live(10), bob: undefined });
     expect(await pickIdentity(pool(), d)).toEqual({ identity: "alice" });
-    expect(await pickIdentity(pool(), d, undefined, undefined, false, "bob")).toEqual({ identity: "bob" });
+    expect(await pickIdentity(pool(), d, undefined, undefined, false, "bob")).toEqual({ identity: "alice" });
+    const stale = depsFor({ alice: live(10), bob: { ...live(5), stale: true } });
+    expect(await pickIdentity(pool(), stale, undefined, undefined, false, "bob")).toEqual({ identity: "alice" });
+    const noOneKnown = depsFor({ alice: undefined, bob: { ...live(5), stale: true } });
+    expect(await pickIdentity(pool(), noOneKnown, undefined, undefined, false, "bob")).toEqual({ identity: "bob" });
+    const othersFull = depsFor({ alice: live(100), bob: undefined });
+    expect(await pickIdentity(pool(), othersFull, undefined, undefined, false, "bob")).toEqual({ identity: "bob" });
   });
 
   test("a full window of another model does not move the member; a full window of this model does", async () => {
@@ -385,7 +465,9 @@ describe("pickIdentity with a preferred member", () => {
       const d = depsFor(readings);
       const plain = await pickIdentity(app, d, exclude);
       const withPref = await pickIdentity(app, d, exclude, undefined, false, prefer);
-      const preferredOk = !exclude?.has(prefer) && (readings[prefer] === undefined || readings[prefer]!.maxUtilization! < Math.min(reserve, 99.999));
+      const below = (n: string): boolean => readings[n] !== undefined && readings[n]!.maxUtilization! < Math.min(reserve, 99.999);
+      const roomElsewhere = names.some((n) => n !== prefer && !exclude?.has(n) && below(n));
+      const preferredOk = !exclude?.has(prefer) && (readings[prefer] === undefined ? !roomElsewhere : below(prefer));
       if ("identity" in withPref && withPref.identity === prefer && preferredOk) continue;
       expect(withPref).toEqual(plain);
     }
@@ -689,6 +771,23 @@ describe("affinity rules in the gateway app", () => {
     expect(two.outcomes.map((o) => o.outcome)).toEqual(["hit"]);
   });
 
+  test("the preferred member cannot serve inside the trust window: the store is read and the stored pin of another replica is preferred, not a third member", async () => {
+    const kv = fakeKv();
+    const members = ["alice", "bob", "carol"];
+    const one = harness(claude, { flags: ["claude"], usage: { alice: 5, bob: 40, carol: 50 }, members, kv: kv.client });
+    expect(await one.send(sid(1))).toBe("alice");
+    await settle();
+    const two = harness(claude, { flags: ["claude"], usage: { alice: 5, bob: 40, carol: 50 }, members, kv: kv.client });
+    expect(await two.send(sid(1))).toBe("alice"); // replica two now holds alice in memory
+    const other = new PoolAffinity(config(["claude"]), kv.client, () => NOW.getTime());
+    other.record("claude", "pool-app", sid(1), "bob"); // a third replica moved the pin to bob
+    await settle();
+    two.setUsage({ alice: 100, bob: 40, carol: 1 }); // alice cannot serve; carol is the least used
+    expect(await two.send(sid(1))).toBe("bob"); // not carol
+    expect(two.outcomes.map((o) => o.outcome)).toEqual(["hit", "hit"]); // the stored pin (bob) is the pin of this request
+    expect((await two.affinity.lookup("claude", "pool-app", sid(1))).member).toBe("bob");
+  });
+
   test("a rejected request (no member has headroom) pins nothing", async () => {
     const h = harness(claude, { flags: ["claude"], usage: { alice: 100, bob: 100 } });
     await h.send(sid(1));
@@ -746,10 +845,29 @@ describe("a prompt_cache_key is not a conversation id (only Codex's is)", () => 
 
   test("session-key reports where a body id came from", () => {
     const enc = new TextEncoder();
-    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ prompt_cache_key: sid(1) })))).toEqual({ key: sid(1), cacheKey: true });
-    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ request: { sessionId: sid(2) } })))).toEqual({ key: sid(2), cacheKey: false });
-    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ metadata: { user_id: JSON.stringify({ session_id: sid(3) }) } })))).toEqual({ key: sid(3), cacheKey: false });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ prompt_cache_key: sid(1) })))).toEqual({ key: sid(1), cacheKey: true, quoted: false });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ request: { sessionId: sid(2) } })))).toEqual({ key: sid(2), cacheKey: false, quoted: false });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ metadata: { user_id: JSON.stringify({ session_id: sid(3) }) } })))).toEqual({ key: sid(3), cacheKey: false, quoted: false });
     expect(sessionKeyFromBodyTailWithSource(enc.encode("{}"))).toBeUndefined();
+    // An escaped session_id in message text is flagged (the ledger still reads it); one inside metadata.user_id is the client's own.
+    const quoted = JSON.stringify({ messages: [{ role: "user", content: `see {"session_id":"${sid(4)}"}` }] });
+    expect(sessionKeyFromBodyTailWithSource(enc.encode(quoted))).toEqual({ key: sid(4), cacheKey: false, quoted: true });
+  });
+
+  test("a quoted session_id in message text gets no affinity, and the ledger still records it; metadata.user_id still pins", async () => {
+    const quotedSpec: Spec = { provider: "claude", style: "anthropic", path: "/v1/messages", answer: ANTHROPIC_ANSWER, request: (id) => ({ body: { model: "m-synthetic", max_tokens: 1, messages: [{ role: "user", content: `see {"session_id":"${id}"}` }] } }) };
+    const h = harness(quotedSpec, { flags: ["claude"], usage: { alice: 30, bob: 5 } });
+    expect(await h.send(sid(1))).toBe("bob");
+    expect(h.rows.at(-1)!.sessionKey).toBe(sid(1));
+    h.setUsage({ alice: 5, bob: 30 });
+    expect(await h.send(sid(1))).toBe("alice");
+    expect(h.outcomes).toEqual([]);
+    const ownSpec: Spec = { ...quotedSpec, request: (id) => ({ body: { model: "m-synthetic", max_tokens: 1, metadata: { user_id: JSON.stringify({ device_id: "d", session_id: id }) } } }) };
+    const g = harness(ownSpec, { flags: ["claude"], usage: { alice: 30, bob: 5 } });
+    expect(await g.send(sid(1))).toBe("bob");
+    g.setUsage({ alice: 5, bob: 30 });
+    expect(await g.send(sid(1))).toBe("bob");
+    expect(g.outcomes.map((o) => o.outcome)).toEqual(["new", "hit"]);
   });
 });
 

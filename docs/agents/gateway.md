@@ -175,13 +175,15 @@ Rules:
   (`x-claude-code-session-id`, `session-id`, `x-opencode-session`, `x-grok-conv-id`, `x-session-id`), or a body id (Claude
   `metadata.user_id`, Gemini `request.sessionId`). A body `prompt_cache_key` counts for Codex only: the client chooses it, and for
   Grok, Kimi, Z.AI, SubQ and OpenCode it can be one value per user or project, so all new conversations of that user would take
-  an old pin. The ledger still records that key. A request with no usable id goes through the normal pick. The gateway never derives
+  an old pin. An escaped `session_id` that sits in message text (not in `metadata.user_id`) is ignored too. The ledger still records
+  both keys. A request with no usable id goes through the normal pick. The gateway never derives
   a key. Side calls (lists, search, speech) never use affinity.
 - "Cannot serve" is the test that `pickIdentity` applies to every member. The pin is checked by the same function: the pinned member
   stays only when it is a live pool member, not logged out, not in the held or exhausted list (quota hold, rate hold, credential hold,
   model capacity, Gemini model-scoped hold), and its figure for the request model is under the app reserve, or credits cover a full
-  Gemini window, or it has no figure. A member with no figure may still serve: the provider's own answer decides. The pre-send recheck
-  and the failover paths are unchanged.
+  Gemini window, or it has no fresh figure and no other member has a known figure below the reserve. A member with a stale or
+  missing figure (for Claude a stale reading often means a 429) yields to a member that has room. The pre-send recheck and the
+  failover paths are unchanged.
 - Failover inside one request keeps its old behaviour (same picks, same holds). The member that finally served becomes the pin.
 - The pin is written only when a member has served the request (a 2xx answer has started). A refused or failed request never moves a
   pin. The pin is the member name as the pool lists it (`servedBy`). The ledger row names `canon(servedBy)`: the same name, because
@@ -222,7 +224,13 @@ value is the member name and the write time. The KV expires it by TTL.
   a move made by another replica is adopted. For up to 60 s two replicas can disagree about one session. This is accepted.
 - A new or moved pin is written at once (the last write wins). A pin that stays is refreshed in the KV when less than half of the
   stored TTL is left, and only after a read: when the KV holds another member (another replica moved the pin), this replica adopts it and
-  writes nothing. So the stored pin lives at least half a TTL (3 h) after the last served request, and the memory pin a full TTL.
+  writes nothing. A request that went to the pinned member never writes over a newer pin that a background refresh adopted while it ran
+  (`record(..., pinned)`): only a member that differs from the pinned one is a move. A pin taken from the KV keeps its stored write time,
+  so a replica that starts late in the life of a pin still refreshes it in time. The stored pin lives at least half a TTL (3 h) after the last served request, and the memory pin a full TTL.
+- When the preferred member cannot serve, the replica reads the KV once more (within the lookup budget) before it picks, and prefers the
+  stored member if that one can serve. A replica with an old copy therefore never moves the session to a third member.
+- A KV that answers slower than the lookup budget still gives a clean miss: the late "missing" answer is kept for 30 s, so the next
+  request can pin the session.
 - The KV has no compare-and-swap. Two replicas that pin one new session at the same time write twice: the last write wins, and both
   adopt it within 60 s.
 - Without KV configured, each replica keeps its own pins (six replicas, so a client that opens a new connection may land on a replica

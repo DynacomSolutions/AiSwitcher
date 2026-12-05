@@ -97,9 +97,15 @@ export interface AffinityLookup {
 
 type Read = { kind: "found"; stored: Stored } | { kind: "missing" } | { kind: "error" };
 
+/** How long a late "missing" answer of the store counts as a clean miss in memory (a store slower than the lookup budget would never give one). */
+export const AFFINITY_MISS_MARKER_MS = 30_000;
+const MAX_MISS_MARKERS = 10_000;
+
 /** Pins of pool sessions: memory in front of the optional shared HoardDB KV. Every method is fail-open and never throws. */
 export class PoolAffinity {
   private readonly l1 = new Map<string, Entry>();
+  /** Sessions the store answered "missing" for after the lookup budget had passed, by marker end time. */
+  private readonly misses = new Map<string, number>();
   private readonly kv: HoardKvClient | undefined;
   private readonly now: () => number;
   private readonly cfg: AffinityConfig;
@@ -136,6 +142,20 @@ export class PoolAffinity {
     return { kind: "found", stored: r.value };
   }
 
+  /** A store read that waits at most the lookup budget. `late` means it ran past the budget: the read goes on, and `then` gets its answer. */
+  private async readWithinBudget(id: string, then: (r: Read) => void): Promise<Read | "late"> {
+    const read = this.readKv(id);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      read,
+      new Promise<"late">((resolve) => {
+        timer = setTimeout(() => resolve("late"), this.cfg.lookupBudgetMs);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (outcome === "late") void read.then(then).catch(() => undefined);
+    return outcome;
+  }
+
   private writeKv(id: string, member: string): void {
     if (!this.kv) return;
     try {
@@ -151,11 +171,33 @@ export class PoolAffinity {
     this.l1.set(id, entry);
   }
 
+  /** A pin read from the store enters memory. Its write time is the stored one, so a pin that is about to age out is refreshed by the next served request. */
+  private adopt(id: string, member: string, storedAt: number): void {
+    const t = this.now();
+    this.l1.set(id, { member, expiresAt: t + this.cfg.ttlMs, checkedAt: t, wroteAt: Math.min(storedAt, t) });
+    this.misses.delete(id);
+    this.trim();
+  }
+
+  private noteMiss(id: string): void {
+    if (this.misses.size >= MAX_MISS_MARKERS) {
+      const oldest = this.misses.keys().next();
+      if (!oldest.done) this.misses.delete(oldest.value);
+    }
+    this.misses.set(id, this.now() + AFFINITY_MISS_MARKER_MS);
+  }
+
   /** Reads the shared store in the background and adopts a pin that another replica moved. */
   private refresh(id: string, entry: Entry): void {
     void this.readKv(id)
       .then((r) => {
-        if (r.kind === "found" && this.l1.get(id) === entry) entry.member = r.stored.member;
+        if (r.kind !== "found" || this.l1.get(id) !== entry) return;
+        const writtenAt = Math.min(r.stored.at, this.now());
+        if (r.stored.member === entry.member) entry.wroteAt = Math.max(entry.wroteAt, writtenAt);
+        else {
+          entry.member = r.stored.member;
+          entry.wroteAt = writtenAt;
+        }
       })
       .catch(() => undefined);
   }
@@ -163,7 +205,8 @@ export class PoolAffinity {
   /**
    * The pinned member of a session, or none. Memory answers at once. On a memory miss the shared store is read for at most
    * `lookupBudgetMs`. A store that fails or does not answer in time gives `failOpen`: the request goes on with the normal pick and the
-   * caller records nothing for it, because the real pin may still stand in the store. A late answer is kept in memory.
+   * caller records nothing for it, because the real pin may still stand in the store. A late answer is kept in memory: a pin is adopted,
+   * and a "missing" answer is remembered for a short time, so that the next lookup is a clean miss and the session can be pinned.
    */
   async lookup(provider: GatewayProvider, app: string, session: string): Promise<AffinityLookup> {
     try {
@@ -180,49 +223,64 @@ export class PoolAffinity {
       }
       if (entry) this.l1.delete(id);
       if (!this.kv) return { failOpen: false };
-      const read = this.readKv(id);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const outcome = await Promise.race([
-        read,
-        new Promise<"late">((resolve) => {
-          timer = setTimeout(() => resolve("late"), this.cfg.lookupBudgetMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
-      if (outcome === "late") {
-        void read
-          .then((r) => {
-            if (r.kind === "found" && !this.l1.has(id)) this.adopt(id, r.stored.member);
-          })
-          .catch(() => undefined);
-        return { failOpen: true };
+      const marker = this.misses.get(id);
+      if (marker !== undefined) {
+        if (marker > t) return { failOpen: false };
+        this.misses.delete(id);
       }
+      const outcome = await this.readWithinBudget(id, (r) => {
+        if (r.kind === "found" && !this.l1.has(id)) this.adopt(id, r.stored.member, r.stored.at);
+        else if (r.kind === "missing" && !this.l1.has(id)) this.noteMiss(id);
+      });
+      if (outcome === "late") return { failOpen: true };
       if (outcome.kind === "error") return { failOpen: true };
       if (outcome.kind === "missing") return { failOpen: false };
-      this.adopt(id, outcome.stored.member);
+      this.adopt(id, outcome.stored.member, outcome.stored.at);
       return { member: outcome.stored.member, failOpen: false };
     } catch {
       return { failOpen: true };
     }
   }
 
-  private adopt(id: string, member: string): void {
-    const at = this.now();
-    this.l1.set(id, { member, expiresAt: at + this.cfg.ttlMs, checkedAt: at, wroteAt: at });
-    this.trim();
+  /**
+   * The pin as the shared store holds it now, read within the lookup budget, for a request whose preferred member could not serve: another
+   * replica may have moved the pin, and a replica with an old copy must not move the session to a third member. Memory takes the stored pin.
+   * Returns undefined when the store has none, fails or is too slow.
+   */
+  async reread(provider: GatewayProvider, app: string, session: string): Promise<string | undefined> {
+    try {
+      if (!this.kv) return undefined;
+      const id = this.id(provider, app, session);
+      const outcome = await this.readWithinBudget(id, () => undefined);
+      if (outcome === "late" || outcome.kind !== "found") return undefined;
+      const entry = this.l1.get(id);
+      if (entry) {
+        entry.member = outcome.stored.member;
+        entry.checkedAt = this.now();
+        entry.wroteAt = Math.min(outcome.stored.at, this.now());
+      } else this.adopt(id, outcome.stored.member, outcome.stored.at);
+      return outcome.stored.member;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
    * A member served the request: it is the pin from now on, and the pin lives one more TTL. Call it only for a request whose lookup did
-   * not fail open. A new or moved pin is written to the shared store at once (the last write wins). A pin that stays is written only
-   * when less than half of the stored TTL is left, and only after a read shows that the store still holds this member: when another
-   * replica moved the pin, this replica adopts it and writes nothing. Returns false when it could not record.
+   * not fail open. `pinned` is the member that the lookup of this request returned.
+   * - A new or moved pin (the member differs from `pinned`) is written to the shared store at once (the last write wins).
+   * - The pinned member served: nothing moves. When memory now holds another member (a background refresh adopted a newer pin while this
+   *   request ran), that newer pin is kept and nothing is written. Otherwise the pin is refreshed in the store when less than half of the
+   *   stored TTL is left, and only after a read: when the store holds another member, this replica adopts it and writes nothing.
+   * Returns false when it could not record.
    */
-  record(provider: GatewayProvider, app: string, session: string, member: string): boolean {
+  record(provider: GatewayProvider, app: string, session: string, member: string, pinned?: string): boolean {
     try {
       const id = this.id(provider, app, session);
       const t = this.now();
       const entry = this.l1.get(id);
-      if (entry && entry.expiresAt > t && entry.member === member) {
+      const live = entry !== undefined && entry.expiresAt > t;
+      if (live && entry.member === member) {
         entry.expiresAt = t + this.cfg.ttlMs;
         this.touch(id, entry);
         if (this.kv && t - entry.wroteAt >= this.cfg.ttlMs / 2) {
@@ -232,7 +290,14 @@ export class PoolAffinity {
         }
         return true;
       }
+      if (live && pinned !== undefined && member === pinned) {
+        // The request went to the pinned member, but memory holds a newer pin now. The newer pin stands.
+        entry.expiresAt = t + this.cfg.ttlMs;
+        this.touch(id, entry);
+        return true;
+      }
       this.l1.delete(id);
+      this.misses.delete(id);
       this.l1.set(id, { member, expiresAt: t + this.cfg.ttlMs, checkedAt: t, wroteAt: t });
       this.writeKv(id, member);
       this.trim();
@@ -251,7 +316,10 @@ export class PoolAffinity {
           return;
         }
         if (r.kind === "found" && r.stored.member !== member) {
-          if (this.l1.get(id) === entry && entry.member === member) entry.member = r.stored.member;
+          if (this.l1.get(id) === entry && entry.member === member) {
+            entry.member = r.stored.member;
+            entry.wroteAt = Math.min(r.stored.at, this.now());
+          }
           return;
         }
         if (this.l1.get(id) === entry && entry.member === member) this.writeKv(id, member);

@@ -635,6 +635,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
   /** True when the id came from a body `prompt_cache_key`: a client-chosen key that may be one value per user or project. Pool affinity ignores it (except for Codex). */
   let sessionKeyIsCacheKey = false;
+  /** True when the id was an escaped `session_id` inside message text (not the client's own field). Pool affinity ignores it. */
+  let sessionKeyIsQuoted = false;
   const client = clientFamily(req.headers.get("user-agent"));
   // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
   const project = validProjectLabel(req.headers.get(PROJECT_HEADER));
@@ -986,6 +988,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const fromBody = sessionKeyFromBodyTailWithSource(body.bytes);
     sessionKey = fromBody?.key ?? (app.provider === "gemini" ? sessionKeyFromGeminiBody(body.bytes) : undefined);
     sessionKeyIsCacheKey = fromBody?.cacheKey === true;
+    sessionKeyIsQuoted = fromBody?.quoted === true;
   }
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
     deps.metrics.rejection(app.name, "model");
@@ -1626,7 +1629,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const affinity = deps.affinity;
   // Only an id known to name one conversation counts: a header id, or a body id other than `prompt_cache_key`. A `prompt_cache_key` is
   // client-chosen and can be shared by every conversation of one user or project, so only Codex (whose key is the conversation id) may use it.
-  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
+  const affinitySession = affinity !== undefined && affinity.enabled(app.provider) && app.target.kind === "pool" && !side && !sessionKeyIsQuoted && (!sessionKeyIsCacheKey || app.provider === "codex") ? sessionKey : undefined;
   let pinned: string | undefined;
   let affinityFailedOpen = false;
   if (affinity && affinitySession !== undefined) {
@@ -1641,6 +1644,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned);
   while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
+  if (affinity && affinitySession !== undefined && pinned !== undefined && "identity" in picked && picked.identity !== pinned) {
+    // The preferred member could not serve. This replica may hold an old copy of the pin (another replica can have moved it within the trust
+    // time), so read the store once, within the lookup budget, and prefer the stored member when it can serve: never move the session to a third member.
+    const stored = await affinity.reread(app.provider, app.name, affinitySession);
+    if (stored !== undefined && stored !== pinned) {
+      pinned = stored;
+      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored);
+      if ("identity" in again) picked = again;
+    }
+  }
   if ("reject" in picked && picked.reject === "no-headroom" && app.target.kind === "pool") {
     // Nobody has headroom and a quota hold stands in the way. The hold only ends early on a live usage reading, and the
     // usage endpoint itself answers 429 for full accounts, so a reset spent out of band (or an early provider reset) would
@@ -2775,7 +2788,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (affinity && affinitySession !== undefined && okStatus === "ok" && !affinityFailedOpen) {
     let pinWritten = false;
     try {
-      pinWritten = affinity.record(app.provider, app.name, affinitySession, servedBy);
+      pinWritten = affinity.record(app.provider, app.name, affinitySession, servedBy, pinned);
     } catch {
       // Fail open: the response goes on.
     }
