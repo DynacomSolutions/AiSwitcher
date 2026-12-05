@@ -118,9 +118,9 @@ WITH raw_base AS (
       AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99}){1,2}$'
   ) s ON true
 ), archive_projects AS (
-  SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::jsonb) AS x(provider text, session_key text, project text)
+  SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
 ), window_projects AS (
-  SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
+  SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
 ), base AS (
   SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, ap.project, wp.project, '') AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
@@ -157,7 +157,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
       WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::jsonb))
+        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
     )
     SELECT k.provider, k.session_key, f.project_key
     FROM k JOIN LATERAL (
@@ -174,7 +174,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     WITH b AS (
       SELECT DISTINCT provider, identity, date_trunc('hour', ts) AS bucket FROM gateway_usage
       WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::jsonb))
+        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
     )
     SELECT b.provider, b.identity, b.bucket, array_agg(DISTINCT f.project_key) AS keys
     FROM b JOIN ais_transcript_file f
