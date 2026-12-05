@@ -2955,6 +2955,26 @@ cannot run before the row filter and leak other rows.
 - Tests: `test/gateway/gemini-ledger-view.test.ts` (SQL text always; a database section runs when
   `AIS_GATEWAY_TEST_DATABASE_URL` is set).
 
+## Scoped count views (migration 0043)
+
+The cluster broker grants `SELECT` on two read-only views for its `db-read` scopes.
+Both views use `security_barrier = true`. The migration grants no privileges and creates no roles.
+
+- `ais_db_connections` reads `ais_gateway/public.pg_connection_counts_v` to count sessions in the current database.
+  Its columns are `application_name` (text), `state` (text), `details_visible` (boolean), and `connections` (bigint).
+  An empty application name shows as `(empty)`. PostgreSQL shows application names to all readers.
+  The querying role can see its own session state. The cluster controls `pg_read_all_stats` for other roles' session details.
+  If PostgreSQL hides the state and backend type, the view reports `(hidden)` with `details_visible = false`.
+  That group can include workers connected to the database because PostgreSQL hides their backend type too.
+  The view excludes query text, usernames, client addresses, process IDs, and wait events.
+- `ais_ledger_counts` reads `ais_gateway/public.gateway_usage_counts_v` for request, token, and estimated cost totals.
+  Its columns are `day_ict` (date), `provider`, `status`, `route_kind` (text), `zero_tokens`, `has_session` (boolean),
+  `requests`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` (bigint), and
+  `est_cost_usd` (double precision), in that order.
+  The first six columns define each group. The view uses Bangkok dates and includes the last 35 days.
+  A missing route kind stays NULL. A missing cost contributes zero.
+  The view excludes request IDs, session keys, identities, apps, projects, models, tool names, and request content.
+
 ## Runaway session alert (`src/gateway/runaway.ts`)
 
 Board row 23.408. The gateway flags one agent session that burns requests or tokens far above normal, or whose tool
