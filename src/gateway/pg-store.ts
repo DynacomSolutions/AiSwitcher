@@ -1003,8 +1003,13 @@ export class PgGatewayStore implements GatewayStore {
       let from: Date;
       let reprice = false;
       if (this.costCursor === undefined || this.costCursor !== null) {
-        const start = this.costCursor ?? (await oldestLedgerTs(this.sql));
-        if (!start) return { ...none };
+        let start = this.costCursor;
+        if (!start) {
+          const oldest = await oldestLedgerTs(this.sql);
+          if (oldest.skipped) return { ...none, skipped: true, behind: true };
+          if (!oldest.ts) return { ...none };
+          start = oldest.ts;
+        }
         from = start;
         reprice = true;
       } else if (opts.wide === true) {

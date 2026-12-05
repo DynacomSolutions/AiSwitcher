@@ -8,7 +8,7 @@ import { estimateCost } from "./usage.ts";
  *
  * Two steps, both idempotent and both bounded in time:
  *  1. Rows with tokens and NO cost (`est_cost_usd IS NULL`) get one. A row that has a cost, zero included, is not touched here.
- *  2. A one-off repricing of two groups that were stored at a wrong price: Kimi rows with a Claude name (stored at Anthropic prices) and
+ *  2. A one-off repricing (only rows whose stored cost is above zero: a zero cost stays) of two groups that were stored at a wrong price: Kimi rows with a Claude name (stored at Anthropic prices) and
  *     Z.ai `glm-5.3-flash` rows (stored at the old Z.ai rate). It runs in the full pass only. Anthropic and Bedrock rows are never touched.
  *
  * The work is cut into windows of days. Each window is ONE transaction with `SET LOCAL statement_timeout` and `lock_timeout` (the database
@@ -125,7 +125,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
     }
     if (opts.reprice) {
       const steps: Array<{ provider: GatewayProvider; where: string; price: string }> = [
-        { provider: "kimi", where: "lower(model) LIKE 'claude-%'", price: "kimi-for-coding" },
+        { provider: "kimi", where: "(lower(model) LIKE 'claude-%' OR lower(model) LIKE '%/claude-%')", price: "kimi-for-coding" },
         { provider: "zai", where: "lower(model) = 'glm-5.3-flash'", price: "glm-5.3-flash" },
       ];
       for (const step of steps) {
@@ -134,7 +134,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
         const done = (await tx.unsafe(
           `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)}
            WHERE ts >= $1::timestamptz AND ts < $2::timestamptz AND provider = $3 AND status = 'ok' AND ${step.where}
-             AND est_cost_usd IS NOT NULL AND ${TOKENS} > 0 AND abs(est_cost_usd - ${costOf(rates)}) > 1e-9
+             AND est_cost_usd > 0 AND ${TOKENS} > 0 AND abs(est_cost_usd - ${costOf(rates)}) > 1e-9
            RETURNING ts`,
           [lo, hi, step.provider],
         )) as Array<{ ts: unknown }>;
@@ -192,10 +192,21 @@ export async function backfillNullCosts(sql: SQL, opts: CostBackfillOptions): Pr
   return result;
 }
 
-/** Oldest ledger row, or undefined for an empty ledger. */
-export async function oldestLedgerTs(sql: SQL): Promise<Date | undefined> {
-  const row = (await sql`SELECT min(ts) AS ts FROM gateway_usage`)[0] as { ts: unknown } | undefined;
-  if (!row?.ts) return undefined;
-  const d = row.ts instanceof Date ? row.ts : new Date(String(row.ts));
-  return Number.isNaN(d.getTime()) ? undefined : d;
+/**
+ * Oldest ledger row. Runs in a bounded transaction (same limits as a window). Returns `{ skipped: true }` on any database error or timeout,
+ * so the tick tries again next time and never hangs or throws. `ts` is undefined for an empty ledger.
+ */
+export async function oldestLedgerTs(sql: SQL, statementMs = BACKFILL_STATEMENT_TIMEOUT_MS, lockMs = BACKFILL_LOCK_TIMEOUT_MS): Promise<{ ts: Date | undefined; skipped: boolean }> {
+  try {
+    const row = (await sql.begin(async (tx) => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+      await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+      return (await tx`SELECT min(ts) AS ts FROM gateway_usage`)[0] as { ts: unknown } | undefined;
+    })) as { ts: unknown } | undefined;
+    if (!row?.ts) return { ts: undefined, skipped: false };
+    const d = row.ts instanceof Date ? row.ts : new Date(String(row.ts));
+    return Number.isNaN(d.getTime()) ? { ts: undefined, skipped: false } : { ts: d, skipped: false };
+  } catch {
+    return { ts: undefined, skipped: true };
+  }
 }

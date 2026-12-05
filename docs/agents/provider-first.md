@@ -296,11 +296,11 @@ column and never mixes with them. The rules:
   (`priceNullCostGroup`) and, for the project rollup, by `backfillNullCosts` (`src/gateway/cost-backfill-pg.ts`, called by `store.backfillCosts` in the rollup tick of `serve.ts`).
   It writes `est_cost_usd` for NULL rows only (a zero cost is a cost and stays). Work is cut into 7-day windows, 2 windows per tick, each one
   transaction with `SET LOCAL statement_timeout` and `lock_timeout`, every statement bounded by `ts`. One full pass runs from the oldest
-  ledger row and also runs a one-off repricing (Kimi rows with a Claude name to the `kimi-for-coding` price, Z.ai `glm-5.3-flash` rows from the
+  ledger row and also runs a one-off repricing (only rows whose stored cost is above zero, so a zero cost stays; Kimi rows with a Claude name, a `vendor/claude-` prefix included, to the `kimi-for-coding` price, Z.ai `glm-5.3-flash` rows from the
   old rate to the new one; never Anthropic or Bedrock rows). The hourly wide tick then re-runs the last 3 days, for rows that old pods write
   during a rolling update. It waits for the LiteLLM table and goes ahead after 3 skipped ticks. After a change it rewinds BOTH the project and
   the tool rollup to the day before the oldest changed row. Count what the repricing touches with:
-  `SELECT provider, count(*) FROM gateway_usage WHERE status='ok' AND ((provider='kimi' AND lower(model) LIKE 'claude-%') OR (provider='zai' AND lower(model)='glm-5.3-flash')) GROUP BY 1`.
+  `SELECT provider, count(*) FROM gateway_usage WHERE status='ok' AND est_cost_usd > 0 AND ((provider='kimi' AND (lower(model) LIKE 'claude-%' OR lower(model) LIKE '%/claude-%')) OR (provider='zai' AND lower(model)='glm-5.3-flash')) GROUP BY 1`.
 - The Pricing page and `GET /api/pricing` give every row a `vendor` and a `note`. The "have no price" note of the Usage ledger names the
   models. It shows only when a request has no price.
 - `test/gateway/price-every-model.test.ts` lists the (provider, model) pairs seen in usage. It fails when one has no price. Add a new

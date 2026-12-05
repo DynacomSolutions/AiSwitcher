@@ -1098,6 +1098,10 @@ if (!url && process.env.CI && !optOut) {
         row("kimi", "claude-sonnet-5-5", 6, 99),        // stored at Anthropic price: repriced to kimi-for-coding (2)
         row("zai", "glm-5.3-flash", 5, 0.075),          // stored at the old rate: repriced to 0.15
         row("claude", "claude-opus-5", 4, 7),           // Anthropic: never touched
+        row("claude", "claude-sonnet-5", 3, 8),         // Anthropic with the same name as a Kimi row: never touched
+        row("bedrock", "claude-sonnet-5", 3, 9),        // Bedrock: never touched
+        row("kimi", "anthropic/claude-sonnet-5", 2, 98),// prefixed Claude name on Kimi: repriced to 2
+        row("kimi", "claude-haiku-5-5", 2, 0),          // zero cost: stays zero
       ]);
       await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
       await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
@@ -1105,14 +1109,17 @@ if (!url && process.env.CI && !optOut) {
       expect(before.day >= "2026-11-20").toBe(true);
 
       const first = await s.backfillCosts({ now: NOW, ready: () => true });
-      expect(first).toMatchObject({ updated: 1, repriced: 2, failed: false, skipped: false, behind: false });
+      expect(first).toMatchObject({ updated: 1, repriced: 3, failed: false, skipped: false, behind: false });
       expect(first.stillUnpriced).toEqual([{ provider: "grok", model: "no-such-model-9", requests: 1 }]);
       const after = Object.values(await costs());
       expect(after.filter((c) => c === 1.25).length).toBe(1);
-      expect(after.filter((c) => c === 0).length).toBe(1);
+      expect(after.filter((c) => c === 0).length).toBe(2);
       expect(after.filter((c) => c === 5).length).toBe(1);
       expect(after.filter((c) => c === 99).length).toBe(0);
-      expect(after.filter((c) => c === 2).length).toBe(1);
+      expect(after.filter((c) => c === 2).length).toBe(2);
+      expect(after.filter((c) => c === 98).length).toBe(0);
+      expect(after.filter((c) => c === 8).length).toBe(1);
+      expect(after.filter((c) => c === 9).length).toBe(1);
       expect(after.filter((c) => c !== null && Math.abs(c - 0.15) < 1e-9).length).toBe(1);
       expect(after.filter((c) => c === 7).length).toBe(1);
       expect(after.filter((c) => c === null).length).toBe(1);
@@ -1128,6 +1135,25 @@ if (!url && process.env.CI && !optOut) {
       const again = await s.backfillCosts({ wide: true, now: NOW, ready: () => true });
       expect(again).toMatchObject({ updated: 0, repriced: 0, failed: false });
       expect(Object.values(await costs())).toEqual(after);
+    });
+
+    test("a second full pass of a fresh store on the same data reprices nothing and does not rewind the rollups again", async () => {
+      const s = await fresh();
+      await s.appendUsage([row("grok", "grok-4.3", 10), row("kimi", "claude-sonnet-5-5", 6, 99), row("zai", "glm-5.3-flash", 5, 0.075)]);
+      expect(await s.backfillCosts({ now: NOW, ready: () => true })).toMatchObject({ updated: 1, repriced: 2 });
+      // The rollups run again and are complete.
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const tools = await state("gateway_usage_tools_state");
+      const projects = await state("gateway_usage_projects_state");
+      expect(tools.complete).toBe(true);
+      expect(projects.complete).toBe(true);
+      // A new process (leader change or restart) starts a new full pass on the same data.
+      const second = new PgGatewayStore(url as string);
+      stores.push(second);
+      expect(await second.backfillCosts({ now: NOW, ready: () => true })).toMatchObject({ updated: 0, repriced: 0, failed: false, skipped: false });
+      expect(await state("gateway_usage_tools_state")).toEqual(tools);
+      expect(await state("gateway_usage_projects_state")).toEqual(projects);
     });
 
     test("the wide pass prices rows written later by an old pod, within the last days only", async () => {
