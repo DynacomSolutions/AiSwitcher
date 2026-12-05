@@ -99,12 +99,27 @@ describe("the vendor price rules", () => {
   });
 
   test.each([
+    "kimi-k3",
+    "kimi-k2.6",
+    "qwen3.8-max",
+    "deepseek-v4-pro",
+    "grok-4.6",
+    "gpt-5.6-luna",
+    "longcat-2.0",
+    "minimax-m3",
+  ])("the OpenCode gateway uses vendor rates for %s", (model) => {
+    expect(per("opencode", model, "inputTokens")).toBe(estimateChatModelTokenCost(model, 1_000_000, 0, 0, 0));
+    expect(per("opencode", model, "outputTokens")).toBe(estimateChatModelTokenCost(model, 0, 1_000_000, 0, 0));
+    expect(per("opencode", model, "cacheReadTokens")).toBe(estimateChatModelTokenCost(model, 0, 0, 1_000_000, 0));
+    expect(per("opencode", model, "cacheWriteTokens")).toBe(estimateChatModelTokenCost(model, 0, 0, 0, 1_000_000));
+  });
+
+  test.each([
     ["glm-5.2", 1.4, 4.4, 0.26],
     ["glm-5.3", 1.4, 4.4, 0.26],
     ["opencode-go/glm-5.2", 1.4, 4.4, 0.26],
     ["opencode-go/glm-5.3", 1.4, 4.4, 0.26],
     ["opencode-go/glm-5.3-flash", 0.15, 0.5, 0.03],
-    ["opencode-go/longcat-2.0", 0.3, 1.2, 0.006],
   ] as const)("OpenCode Go uses its published rates for %s", (model, input, output, cacheRead) => {
     expect(per("opencode", model, "inputTokens")).toBeCloseTo(input, 6);
     expect(per("opencode", model, "outputTokens")).toBeCloseTo(output, 6);

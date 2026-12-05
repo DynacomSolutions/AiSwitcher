@@ -421,7 +421,8 @@ export function estimateDetailedModelTokenCost(
 ): number | undefined {
   const prices = PROVIDER_PRICES[provider];
   const modelId = provider === "opencode-go" ? normaliseOpencodeGoModelId(model) : normaliseModelId(model);
-  let price = Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
+  const useTable = provider !== "opencode" || modelId.startsWith("glm-");
+  let price = useTable && Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
   if (!price && provider === "opencode") {
     const target = normaliseOpencodeGoModelId(model);
     if (GATEWAY_GO_VARIANT_TARGETS.has(target)) price = prices[target];
