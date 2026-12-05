@@ -21,6 +21,7 @@ const SEEN: ReadonlyArray<readonly [GatewayProvider, string]> = [
   ["grok", "grok-4.5-build"],
   ["grok", "grok-4.6-build"],
   ["kimi", "kimi-for-coding"],
+  ["kimi", "k3.1-pro"],
   ["kimi", "claude-sonnet-5-5"],
   ["gemini", "gemini-flash-worker-agy"],
   ["gemini", "gemini-3.1-flash-image"],
@@ -59,7 +60,7 @@ describe("every model that usage reports has a price", () => {
 });
 
 describe("the vendor price rules", () => {
-  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens") =>
+  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens") =>
     estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: 1_000_000 });
 
   test("glm-5.4 uses the Z.ai list price", () => {
@@ -78,6 +79,13 @@ describe("the vendor price rules", () => {
   test("a Kimi model served by OpenCode Go uses the Moonshot price", () => {
     expect(per("opencode", "kimi-k3.1-pro", "inputTokens")).toBeCloseTo(2, 6);
     expect(per("opencode", "kimi-k3.1-pro", "outputTokens")).toBeCloseTo(10, 6);
+  });
+
+  test("the Kimi Code ID uses Moonshot's standard K3.1 Pro rates", () => {
+    expect(per("kimi", "k3.1-pro", "inputTokens")).toBe(2);
+    expect(per("kimi", "k3.1-pro", "outputTokens")).toBe(10);
+    expect(per("kimi", "k3.1-pro", "cacheReadTokens")).toBe(0.2);
+    expect(per("kimi", "k3.1-pro", "cacheWriteTokens")).toBe(2);
   });
 
   test("Qwen uses the Alibaba price and Grok uses the xAI price on any route", () => {

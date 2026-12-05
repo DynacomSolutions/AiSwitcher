@@ -247,10 +247,10 @@ const XAI_PAGE = "https://docs.grok.com/docs/models";
 
 /** [input, output, cache read, cache write] USD per 1M tokens. A cache write that the vendor does not publish bills as input. */
 type RateTuple = readonly [number, number, number, number];
-const VENDOR_PRICE_ROWS: ReadonlyArray<{ model: string; vendor: string; rates: RateTuple; source: string }> = [
+const VENDOR_PRICE_ROWS: ReadonlyArray<Omit<ModelPriceSource, "checked"> & { rates: RateTuple; checked?: string }> = [
   { model: "glm-5.4", vendor: "Z.ai", rates: [1.4, 4.4, 0.26, 1.4], source: "https://docs.z.ai/guides/overview/pricing" },
   { model: "qwen4-max", vendor: "Alibaba (Qwen)", rates: [1.5, 4.5, 0.075, 1.875], source: "litellm dashscope/qwen4-max" },
-  { model: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", rates: [2, 10, 0.2, 2], source: "litellm moonshot/kimi-k3.1-pro" },
+  { model: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", rates: [2, 10, 0.2, 2], source: "https://platform.kimi.ai/docs/pricing/chat#k3-series-models", checked: "2026-12-06" },
   { model: "kimi-k3", vendor: "Moonshot (Kimi)", rates: [3, 15, 0.3, 3], source: "litellm moonshot/kimi-k3" },
   { model: "grok-4.7", vendor: "xAI", rates: [2, 6, 0.5, 2], source: XAI_PAGE },
   { model: "grok-4.6", vendor: "xAI", rates: [2, 6, 0.5, 2], source: "litellm xai/grok-4.6" },
@@ -267,6 +267,7 @@ const VENDOR_PRICE_ROWS: ReadonlyArray<{ model: string; vendor: string; rates: R
 
 /** Names that clients send but the vendor does not list. Each prices as the target; the owner confirms every one. */
 export const MODEL_PRICE_ALIASES: readonly ModelPriceAlias[] = [
+  { alias: "k3.1-pro", target: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", checked: "2026-12-06", reason: "The Kimi Code model list identifies this ID as K3.1 Pro. The estimate uses the API list price for that model." },
   { alias: "grok-4.7-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.7 build model. grok-build-latest is the xAI build price (2 / 6 / 0.3)." },
   { alias: "grok-4.7-build-fast", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the fast build model. It prices at the xAI build rate. A fast tier may cost more." },
   { alias: "grok-4.6-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.6 build model. It prices at the xAI build rate." },
@@ -277,7 +278,7 @@ export const MODEL_PRICE_ALIASES: readonly ModelPriceAlias[] = [
   { alias: "gpt-reserve", target: "gpt-5.6-sol", vendor: "OpenAI", checked: CHECKED, reason: "A hidden reserve slug of the Codex model list. OpenAI lists no price for it. It prices as gpt-5.6-sol, the Codex standard tier." },
 ];
 
-export const MODEL_PRICE_SOURCES: readonly ModelPriceSource[] = VENDOR_PRICE_ROWS.map((r) => ({ model: r.model, vendor: r.vendor, source: r.source, checked: CHECKED }));
+export const MODEL_PRICE_SOURCES: readonly ModelPriceSource[] = VENDOR_PRICE_ROWS.map(({ rates, checked = CHECKED, ...source }) => ({ ...source, checked }));
 
 const VENDOR_CHAT_PRICES: Record<string, ListModelPrice> = Object.fromEntries(
   VENDOR_PRICE_ROWS.map((r) => [r.model, listPrice(r.rates[0], r.rates[1], r.rates[2], r.rates[3])]),

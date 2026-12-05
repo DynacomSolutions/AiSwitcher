@@ -453,6 +453,11 @@ back; meeting it is the app's job.
   matches your SDK. kimi-code (`type = "kimi"`) speaks the OpenAI-style API under `/v1` whatever style the app has.
   The gateway reads Chat Completions usage on `/v1/chat/completions` and `/chat/completions` for either app style.
   The app style still selects the upstream base. The tap reads both JSON responses and SSE streams without requiring request injection.
+  [Kimi Code's model list](https://www.kimi.com/code/docs/en/kimi-code/models.html) identifies `k3.1-pro` as K3.1 Pro.
+  The estimate uses Moonshot's API list rates for `kimi-k3.1-pro` in USD per million tokens.
+  Input costs $2, output costs $10, and cache reads cost $0.20. Cache writes cost $2 for 5 minutes or $4 for 1 hour.
+  The ledger stores one cache-write count, so the estimate uses the default 5-minute rate.
+  [Moonshot model pricing](https://platform.kimi.ai/docs/pricing/chat#k3-series-models) (checked 6 December 2026 ICT).
 - **grok** (openai style): Chat Completions. The endpoint answers 426 to a caller
   with no Grok CLI version; send the header `x-grok-client-version: 1.0.70` (any
   version from 1.0.13 up). Grok 1.0.79 talks to two upstream hosts
