@@ -2116,8 +2116,18 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     let behind = false;
     const wide = toolsRollupTicks % 12 === 0;
     toolsRollupTicks += 1;
+    // Stored rows without a cost get one first (cost-backfill-pg.ts): a few windows per tick, never long enough to stall the rollups below.
     try {
-      behind = (await store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {})).behind;
+      const costs = await store.backfillCosts(wide ? { wide: true } : {});
+      behind = costs.behind;
+      if (costs.updated > 0 || costs.repriced > 0 || costs.stillUnpriced.length > 0) {
+        console.warn(JSON.stringify({ event: "cost_backfill", updated: costs.updated, repriced: costs.repriced, stillUnpriced: costs.stillUnpriced }));
+      }
+    } catch (err) {
+      console.warn(`gateway: cost backfill failed, the next tick retries (${describe(err)})`);
+    }
+    try {
+      behind = behind || (await store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {})).behind;
     } catch (err) {
       console.warn(`gateway: tool rollup failed, the next tick retries (${describe(err)})`);
     }

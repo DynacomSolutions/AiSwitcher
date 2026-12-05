@@ -6,6 +6,8 @@ import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
+import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
+import { modelPriceSource } from "../identities/model-price-source.ts";
 import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
@@ -977,6 +979,51 @@ export class PgGatewayStore implements GatewayStore {
 
   rollupProjectsDaily(zone: string, opts: RollupProjectsArgs = {}): Promise<RollupProjectsResult> {
     return rollupProjectsDaily(this.sql, { zone, ...opts });
+  }
+
+  /** Where the full cost pass stands: undefined until it starts, then the next window start. Null once the full pass is done. */
+  private costCursor: Date | null | undefined;
+  private costSkips = 0;
+
+  /**
+   * Prices stored rows that have tokens and no cost (cost-backfill-pg.ts). One full pass walks the whole ledger from its oldest row, a few
+   * windows per call, and also reprices the two wrongly stored groups. When it is done, a `wide` call (the hourly tick) looks back a few days
+   * for rows that old pods wrote during a rolling update. It waits for the LiteLLM price table (`ready`) and goes ahead without it after
+   * three skipped calls, so the hand tables and the vendor rows still price. Never throws: a failure returns `failed` and the next tick retries.
+   */
+  async backfillCosts(opts: { wide?: boolean; now?: Date; ready?: () => boolean } = {}): Promise<CostBackfillSummary> {
+    const none = { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
+    const ready = opts.ready ?? (() => !modelPriceSource || modelPriceSource.snapshot().fetchedAt > 0);
+    if (!ready() && this.costSkips < 3) {
+      this.costSkips += 1;
+      return { ...none, skipped: true, behind: true };
+    }
+    const now = opts.now ?? new Date();
+    try {
+      let from: Date;
+      let reprice = false;
+      if (this.costCursor === undefined || this.costCursor !== null) {
+        let start = this.costCursor;
+        if (!start) {
+          const oldest = await oldestLedgerTs(this.sql);
+          if (oldest.skipped) return { ...none, skipped: true, behind: true };
+          if (!oldest.ts) return { ...none };
+          start = oldest.ts;
+        }
+        from = start;
+        reprice = true;
+      } else if (opts.wide === true) {
+        from = new Date(now.getTime() - BACKFILL_WIDE_DAYS * 86_400_000);
+      } else {
+        return { ...none };
+      }
+      const r = await backfillNullCosts(this.sql, { from, to: now, reprice });
+      if (reprice) this.costCursor = r.behind ? r.cursor : null;
+      return { updated: r.updated, repriced: r.repriced, stillUnpriced: r.stillUnpriced, behind: r.behind, skipped: false, failed: false };
+    } catch (err) {
+      console.warn(`gateway: cost backfill failed, the next tick retries (${err instanceof Error ? err.message : String(err)})`);
+      return { ...none, failed: true };
+    }
   }
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {

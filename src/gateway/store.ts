@@ -1,3 +1,4 @@
+import type { CostBackfillSummary } from "./cost-backfill-pg.ts";
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
@@ -90,6 +91,8 @@ export interface GatewayStore {
   usageToolsRevision(zone: string): Promise<ToolsRevision | undefined>;
   /** Rolls the ledger up into the daily project rollup (idempotent; safe on every replica; see projects-rollup-pg.ts). The memory store computes on read. */
   rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult>;
+  /** Prices stored rows that have tokens and no cost, a bounded part per call (cost-backfill-pg.ts). The memory store has nothing to do. */
+  backfillCosts(opts?: { wide?: boolean; now?: Date; ready?: () => boolean }): Promise<CostBackfillSummary>;
   /** The daily project rollup rows, or undefined when the rollup has never run. */
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
   /**
@@ -532,6 +535,10 @@ export class MemoryGatewayStore implements GatewayStore {
     const key = `${provider}\u0000${sessionKey}`;
     if (label) this.sessionProjects.set(key, label);
     else this.sessionProjects.delete(key);
+  }
+
+  async backfillCosts(): Promise<CostBackfillSummary> {
+    return { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
   }
 
   async rollupProjectsDaily(): Promise<RollupProjectsResult> {

@@ -60,3 +60,17 @@ describe("ledger notes", () => {
     expect(all.join(" ")).toContain("3 requests have no price");
   });
 });
+
+describe("ledgerNotes unpriced models", () => {
+  test("shows no price note when nothing is unpriced", () => {
+    expect(ledgerNotes({ projectDataFrom: "2026-12-02", complete: true }, 0, []).join(" ")).not.toContain("no price");
+  });
+  test("names the models when requests have no price", () => {
+    const text = ledgerNotes({ projectDataFrom: "2026-12-02", complete: true }, 12, ["zai/glm-9", "grok/grok-9"]).join(" ");
+    expect(text).toContain("12 requests have no price");
+    expect(text).toContain("zai/glm-9, grok/grok-9");
+  });
+  test("explains the count when the price table has no unpriced model", () => {
+    expect(ledgerNotes({ projectDataFrom: "2026-12-02", complete: true }, 5, []).join(" ")).toContain("prices stored requests in the background");
+  });
+});

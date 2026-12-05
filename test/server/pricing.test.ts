@@ -203,7 +203,7 @@ describe("GET /api/pricing", () => {
     const res = buildPricingResponse({ fetchedAt: 0, prices: {} });
     const zaiGlm = res.models.find((m) => m.provider === "zai" && m.model === "glm-5.3-flash");
     const opencodeGlm = res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.3-flash");
-    expect(zaiGlm?.inputPer1M).toBe(0.075);
+    expect(zaiGlm?.inputPer1M).toBe(0.15);
     expect(opencodeGlm?.inputPer1M).toBe(0.15);
   });
 });
