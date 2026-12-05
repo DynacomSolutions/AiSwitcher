@@ -130,7 +130,7 @@ const esc = (v: string): string => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
 const labels = (l: Record<string, string>): string =>
   Object.keys(l).length === 0 ? "" : `{${Object.entries(l).map(([k, v]) => `${k}="${esc(v)}"`).join(",")}}`;
 
-class Counter {
+export class Counter {
   private readonly values = new Map<string, { l: Record<string, string>; n: number }>();
   constructor(readonly name: string, readonly help: string) {}
   inc(l: Record<string, string>, by = 1): void {
@@ -144,7 +144,7 @@ class Counter {
   }
 }
 
-class Gauge {
+export class Gauge {
   private readonly values = new Map<string, { l: Record<string, string>; n: number }>();
   constructor(readonly name: string, readonly help: string) {}
   set(l: Record<string, string>, n: number): void {
@@ -169,7 +169,7 @@ class ReplacingGauge extends Gauge {
   }
 }
 
-class Histogram {
+export class Histogram {
   private readonly counts: number[];
   private count = 0;
   private sum = 0;

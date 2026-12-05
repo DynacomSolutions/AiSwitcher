@@ -8,6 +8,7 @@ import { localGatewayTlsPort } from "../../gateway/local-tls.ts";
 import { CONNECT_RELAY_DEFAULT_PORT, parseUpstreams, startConnectRelay, type ConnectRelay } from "../../gateway/connect-relay.ts";
 import { installDrainHandlers, LOCAL_GATEWAY_DEFAULT_PORT, startLocalGateway } from "../../gateway/local.ts";
 import { parseStoreKey, STORE_KEY_ENV } from "../../gateway/home-store.ts";
+import { GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv } from "../../gateway/pg-routes.ts";
 import { DEFAULT_GATEWAY_ADMIN_PORT, DEFAULT_GATEWAY_CONNECT_PORT, DEFAULT_GATEWAY_PORT, startGateway } from "../../gateway/serve.ts";
 import { SESSIONS_DEFAULT_FLUSH_GAP_SECONDS } from "../../gateway/admin-sessions.ts";
 
@@ -127,7 +128,8 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     // part object before its row is committed (spec 4.2) is not wired. The shipper's upload-first order is the only guard.
     console.warn("gateway: session ingest does not check part objects in the object store (no read-capable client is configured; board row 20.306)");
   }
-  const gateway = await startGateway({ port, adminPort, databaseUrl, adminToken, handleSignals: true, ...(connect ? { connect } : {}), ...(credentialStore ? { credentialStore } : {}), ...(replicaUrl ? { replicaUrl } : {}), ...(sessions ? { sessions } : {}), ...(sessionsRestore ? { sessionsRestore } : {}), ...(instances ? { instances } : {}) });
+  const sessionDatabaseUrl = sessionUrlFromEnv(process.env, GATEWAY_SESSION_URL_ENV);
+  const gateway = await startGateway({ port, adminPort, databaseUrl, ...(sessionDatabaseUrl ? { sessionDatabaseUrl } : {}), adminToken, handleSignals: true, ...(connect ? { connect } : {}), ...(credentialStore ? { credentialStore } : {}), ...(replicaUrl ? { replicaUrl } : {}), ...(sessions ? { sessions } : {}), ...(sessionsRestore ? { sessionsRestore } : {}), ...(instances ? { instances } : {}) });
   console.info(`gateway: proxy on :${gateway.port}, admin on :${gateway.adminPort}; warming up`);
   // Runs until SIGTERM or SIGINT, whose handler drains and exits the process.
   await new Promise<void>(() => {});

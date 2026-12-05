@@ -17,8 +17,10 @@ import { usageDayZoneFromEnv } from "./tools-rollup.ts";
 import { TOOLS_ROLLUP_WIDE_TRAIL_DAYS } from "./tools-rollup-pg.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
 import { geminiUserAgent, warnGeminiUserAgentOverride } from "./gemini-ua.ts";
+import { databaseMetrics } from "./pg-db-metrics.ts";
+import { NotifyHeartbeat } from "./pg-heartbeat.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
-import { getGatewaySql, releaseGatewaySql } from "./pg-pool.ts";
+import { getGatewayDbRoutes, releaseGatewayDbRoutes, workloadFromEnv } from "./pg-routes.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { PgRefreshBackend } from "./pg-refresh-backend.ts";
 import { bounded, guardRefresh, JOURNAL_RETENTION_MS, MemoryRefreshBackend, RefreshGuardRetryable, RefreshRefused, type RefreshGuardBackend } from "./refresh-guard.ts";
@@ -102,7 +104,13 @@ export const MIN_ADMIN_TOKEN_LENGTH = 32;
 export interface GatewayOptions {
   port: number;
   adminPort: number;
+  /** The transaction route: a pooler URL is fine. Every ordinary statement uses it. */
   databaseUrl: string;
+  /**
+   * The session route: a direct or session-mode URL for the LISTEN connection, the leader lock and the refresh locks
+   * (AIS_GATEWAY_SESSION_DATABASE_URL). Unset: both routes use `databaseUrl` and behaviour is unchanged.
+   */
+  sessionDatabaseUrl?: string;
   adminToken: string;
   /** Install SIGTERM and SIGINT handlers that drain and exit. The CLI sets this. */
   handleSignals?: boolean;
@@ -744,9 +752,13 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const backoff = hooks.warmBackoff ?? { initialMs: 1_000, maxMs: 30_000 };
   const exit = hooks.exit ?? ((code: number) => process.exit(code));
 
-  // One pool and one LISTEN connection for the whole process. Components borrow them and never close them.
-  const sharedSql = getGatewaySql(opts.databaseUrl);
-  const sharedListener = getGatewayListener(opts.databaseUrl);
+  // One pool per route and one LISTEN connection for the whole process. Components borrow them and never close them.
+  // The transaction pool serves every ordinary statement. The session route (LISTEN, the leader lock, the refresh locks)
+  // uses `sessionDatabaseUrl`; when that is unset one pool on `databaseUrl` serves both, as before the split.
+  const dbWorkload = workloadFromEnv(process.env, "gateway-node");
+  const dbRoutes = getGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload });
+  const sharedSql = dbRoutes.tx;
+  const sharedListener = getGatewayListener(dbRoutes.sessionUrl, { workload: dbWorkload });
   const inner = (hooks.openStore ?? ((url: string) => new PgGatewayStore(url, { sql: sharedSql, listener: sharedListener })))(opts.databaseUrl);
   const store = new CachedGatewayStore(inner);
   const publicHosts = hooks.publicHosts ?? publicHostsFromEnv();
@@ -760,16 +772,19 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const runaway = new RunawayTracker(runawayFromEnv(process.env));
   metrics.sections.push(() => runaway.render(LIMITS_PROVIDERS));
   metrics.publicHostsConfigured(publicHosts.length);
+  metrics.sections.push(() => databaseMetrics.render());
   metrics.appNoticesUp = () => (store.listening ? 1 : 0);
   if (publicHosts.length === 0) console.warn("gateway: AIS_GATEWAY_PUBLIC_HOSTS is empty, so /metrics, /healthz, /readyz and /browser/pair answer on every host, including a public tunnel; set it to the public host names");
   const alerter = createAlerter(hooks.notify ?? stderrNotifier);
   const failedTokens = new Map<string, string>();
-  const refreshBackend = hooks.refreshBackend ?? new PgRefreshBackend(opts.databaseUrl, undefined, sharedSql);
+  const refreshBackend = hooks.refreshBackend ?? new PgRefreshBackend(dbRoutes.sessionUrl, undefined, dbRoutes.session, undefined, { txSql: dbRoutes.tx, workload: dbWorkload });
   // PostgreSQL credential store: this replica's HOME follows the store; refreshes pull and push under the account lock.
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), fileStore: pgCreds?.fileStore === true }) : undefined;
-  const leader = pgCreds ? new PgLeader(opts.databaseUrl, hooks.leaderTryMs ?? 10_000) : undefined;
+  const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload }) : undefined;
+  // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It starts with the leader loop and only against a real store.
+  const heartbeat = hooks.openStore ? undefined : new NotifyHeartbeat({ listener: sharedListener, notify: (channel, payload) => sharedSql`SELECT pg_notify(${channel}, ${payload})`, workload: dbWorkload, sender: process.env.HOSTNAME ?? "gateway" });
   // Session enrichment (off unless AIS_SESSIONS_ENRICH is set): runs on the leader only; without a leader election it runs here alone.
   // The modules load only when the flag is on: every `ais` process reads its imports at start.
   const sessionsEnrich = hooks.openStore || !sessionsEnrichEnabled(process.env) ? undefined : (await import("./sessions/enrich-setup.ts")).createSessionsEnrichment({ env: process.env, sql: sharedSql, isLeader: () => !leader || leader.isLeader() });
@@ -1668,6 +1683,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         await (hooks.migrate ?? migrate)(opts.databaseUrl);
         // The tables exist now. start() does nothing when the loop runs already (this block can run again after a failed warm-up).
         if (!draining) sessionsEnrich?.enricher.start();
+        if (!draining) void heartbeat?.start();
         if (mirror && homeStore && !storeSynced) {
           if (pgCreds?.importOnStart && pgCreds.fileStore) {
             stage = "credential store import";
@@ -2216,6 +2232,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       await relay?.stop().catch(() => undefined);
       await sessionsEnrich?.enricher.stop().catch(() => undefined);
       await leader?.stop().catch(() => undefined);
+      await heartbeat?.stop().catch(() => undefined);
       // The chat drain needs only the shared SQL pool, the listener and the chat store, which stay open until the end.
       await chatDrain;
       await chat?.frames.stop().catch(() => undefined);
@@ -2228,8 +2245,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       await inner.close?.();
       await refreshBackend.close?.();
       // The shared pool and listener close once, after every component that used them.
-      await releaseGatewayListener(opts.databaseUrl);
-      await releaseGatewaySql(opts.databaseUrl);
+      await releaseGatewayListener(dbRoutes.sessionUrl);
+      await releaseGatewayDbRoutes({ txUrl: opts.databaseUrl, sessionUrl: opts.sessionDatabaseUrl, workload: dbWorkload });
       drainStats.end();
     })();
     return stopping;

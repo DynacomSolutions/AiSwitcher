@@ -1,5 +1,6 @@
 import { SQL } from "bun";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
+import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOutcome, type RefreshAccount, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
 
@@ -34,9 +35,21 @@ const toEntry = (r: any): JournalEntry => ({
   ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}),
 });
 
+export interface PgRefreshBackendOptions {
+  /**
+   * Pool for the queries that need no pinned connection (`resolveFresh`, `summary`, `prune`): the TRANSACTION route.
+   * Without it they use `sql`, as before the split. The lock itself always uses `sql`: a session advisory lock needs one
+   * connection for its whole life, so `sql` must be the SESSION route.
+   */
+  txSql?: SQL;
+  /** Workload label of the busy counter. */
+  workload?: string;
+  metrics?: DatabaseMetrics;
+}
+
 /**
  * Refresh lock and journal in the gateway's PostgreSQL. The lock is a session-level advisory lock on a reserved
- * connection: it is exclusive across every replica and process, and the database drops it if the holder dies.
+ * connection (SESSION route): it is exclusive across every replica and process, and the database drops it if the holder dies.
  * The journal queries run on that same reserved connection, so a holder never needs a second pool connection (no
  * pool deadlock), and at most `maxHolders` locks are held at once. Every call is bounded in time on the client; no startup
  * parameter is sent (a connection pooler such as PgBouncer rejects unknown ones, which left every refresh unguarded), and the
@@ -44,8 +57,12 @@ const toEntry = (r: any): JournalEntry => ({
  */
 export class PgRefreshBackend implements RefreshGuardBackend {
   private readonly sql: SQL;
+  /** Pool of the statements that need no pinned connection. Equals `sql` unless the routes are split. */
+  private readonly txSql: SQL;
   private readonly ownsSql: boolean;
   private readonly maxHolders: number;
+  private readonly workload: string;
+  private readonly metrics: DatabaseMetrics;
   private holders = 0;
   private readonly waiters: Array<() => void> = [];
 
@@ -53,9 +70,12 @@ export class PgRefreshBackend implements RefreshGuardBackend {
    * `sql` is the process-wide pool. The backend then never closes it, and `poolMax` (its size, default from the
    * environment) sets how many locks can be held at once. Without `sql` the backend opens and owns its own pool.
    */
-  constructor(url: string, private readonly callMs = BACKEND_CALL_TIMEOUT_MS, sql?: SQL, poolMax: number = pgPoolOptions().max) {
+  constructor(url: string, private readonly callMs = BACKEND_CALL_TIMEOUT_MS, sql?: SQL, poolMax: number = pgPoolOptions().max, opts: PgRefreshBackendOptions = {}) {
     this.ownsSql = !sql;
     this.sql = sql ?? new SQL(url, OWN_POOL);
+    this.txSql = opts.txSql ?? this.sql;
+    this.workload = opts.workload ?? "gateway";
+    this.metrics = opts.metrics ?? databaseMetrics;
     this.maxHolders = maxHoldersFor(sql ? poolMax : OWN_POOL_MAX);
   }
 
@@ -97,6 +117,13 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     await this.takeSlot(deadline, account);
     let conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
     let contended = this.holders >= this.maxHolders && Date.now() - started > 0;
+    let busyCounted = false;
+    const countBusy = (): void => {
+      if (busyCounted) return;
+      busyCounted = true;
+      this.metrics.refreshLockBusyInc(this.workload);
+    };
+    if (contended) countBusy();
     const timedOut = (): SwapLockError => new SwapLockError(`refresh lock for ${account.provider}/${account.identity} busy for ${timeoutMs} ms`, name, true);
     /** Ends a connection that may still hold the lock (or hang): it is never returned to the pool. */
     const endConn = async (dead: typeof conn): Promise<void> => {
@@ -124,6 +151,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
             const rows = await bounded(c`SELECT pg_try_advisory_lock(hashtextextended(${name}, 0)) AS got`, this.callMs, "guard lock");
             if (rows[0]?.got === true) break;
             contended = true;
+            countBusy();
             if (Date.now() >= deadline) throw timedOut();
             await new Promise((r) => setTimeout(r, POLL_MS));
           }
@@ -192,7 +220,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       },
       // The lock's own connection may be the broken one: retries go through the pool (two connections are kept free for this).
       resolveFresh: async (id, outcome, newFp, code) => {
-        await this.sql`
+        await this.txSql`
           UPDATE gateway_refresh_journal
           SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now()
           WHERE id = ${id}`;
@@ -203,7 +231,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
   /** Newest `refreshed` row and newest `failed` or `dead` row per account (index scan per account, no lock). */
   async summary(): Promise<RefreshSummaryRow[]> {
     const refreshed = await bounded(
-      this.sql`
+      this.txSql`
         SELECT DISTINCT ON (provider, identity) provider, identity, id, ts, holder
         FROM gateway_refresh_journal WHERE outcome = 'refreshed'
         ORDER BY provider, identity, id DESC`,
@@ -211,7 +239,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       "journal summary",
     );
     const errors = await bounded(
-      this.sql`
+      this.txSql`
         SELECT DISTINCT ON (provider, identity) provider, identity, id, ts, holder, outcome, code, old_fp
         FROM gateway_refresh_journal WHERE outcome IN ('failed', 'dead')
         ORDER BY provider, identity, id DESC`,
@@ -238,7 +266,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
    */
   async prune(retentionMs: number): Promise<number> {
     const rows = await bounded(
-      this.sql`
+      this.txSql`
         DELETE FROM gateway_refresh_journal WHERE id IN (
           SELECT id FROM (
             SELECT id, ts, outcome, row_number() OVER (PARTITION BY provider, identity ORDER BY id DESC) AS rn

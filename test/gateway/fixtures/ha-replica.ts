@@ -20,6 +20,8 @@ const g = await startGateway(
     port: 0,
     adminPort: Number(process.env.HA_ADMIN_PORT),
     databaseUrl: process.env.HA_DATABASE_URL!,
+    // Set on one replica only: a mixed fleet (one replica on split routes, one not) is the canary state.
+    ...(process.env.HA_SESSION_DATABASE_URL ? { sessionDatabaseUrl: process.env.HA_SESSION_DATABASE_URL } : {}),
     adminToken: process.env.HA_ADMIN_TOKEN!,
     handleSignals: true,
     credentialStore: { key: parseStoreKey(process.env.AIS_GATEWAY_STORE_KEY) },

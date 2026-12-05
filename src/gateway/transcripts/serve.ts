@@ -1,3 +1,4 @@
+import { databaseMetrics } from "../pg-db-metrics.ts";
 import { lowerPriority } from "./io-priority.ts";
 import type { ShipperConfig } from "./config.ts";
 import type { TranscriptShipper } from "./shipper.ts";
@@ -89,7 +90,7 @@ export async function runShipper(source: TranscriptShipper | (() => Promise<Tran
         const reasons = shipper ? shipper.health(stuckMs).reasons : Date.now() - startBeat > stuckMs ? ["the start steps made no progress"] : [];
         return new Response(reasons.length === 0 ? "ok\n" : `unhealthy: ${reasons.join("; ")}\n`, { status: reasons.length === 0 ? 200 : 503 });
       }
-      if (path === "/metrics") return new Response(renderShipperMetrics(shipper, cfg.node), { headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" } });
+      if (path === "/metrics") return new Response(`${renderShipperMetrics(shipper, cfg.node).replace(/\n*$/, "\n")}${databaseMetrics.render().join("\n")}\n`, { headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" } });
       return new Response("not found\n", { status: 404 });
     },
   });

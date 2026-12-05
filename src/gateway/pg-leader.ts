@@ -1,27 +1,60 @@
 import { SQL } from "bun";
+import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
+import { instrumentSql } from "./pg-instrument.ts";
+import { applicationName } from "./pg-routes.ts";
 import { bounded } from "./refresh-guard.ts";
 
 const LEADER_LOCK = "ais-gateway-leader";
+
+/** The role label of the leader gauge. One role exists today. */
+export const GATEWAY_LEADER_ROLE = "gateway";
+
+export interface PgLeaderOptions {
+  /** Workload label of the leader gauge and the connection's application_name (`<workload>-session`). */
+  workload?: string;
+  role?: string;
+  metrics?: DatabaseMetrics;
+  /** A ready SQL object (a test fake). The leader then never closes it. Without it the leader opens its own one-connection pool on `url`. */
+  sql?: SQL;
+}
 
 /**
  * One leader among the gateway replicas: a session-level advisory lock on a reserved connection. The leader runs the idle
  * keep-alive pass and writes the ownership heartbeat; every replica serves and refreshes on demand (the refresh guard keeps
  * those safe). A leader that dies loses its session, so the database frees the lock and another replica takes it on its
  * next try. A connection error drops leadership at once.
+ *
+ * This is SESSION-route work: `url` must be a direct or session-mode URL, never a transaction pooler. The lock lives as long
+ * as the one reserved connection, which the leader keeps open for its whole life (a pinned session; it has no lifetime limit).
  */
 export class PgLeader {
   private readonly sql: SQL;
+  private readonly ownsSql: boolean;
   private conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
   private leader = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private busy = false;
+  private readonly workload: string;
+  private readonly role: string;
+  private readonly metrics: DatabaseMetrics;
 
-  constructor(url: string, private readonly tryMs = 10_000, private readonly callMs = 5_000) {
-    this.sql = new SQL(url, { max: 1 });
+  constructor(url: string, private readonly tryMs = 10_000, private readonly callMs = 5_000, opts: PgLeaderOptions = {}) {
+    this.workload = opts.workload ?? "gateway";
+    this.role = opts.role ?? GATEWAY_LEADER_ROLE;
+    this.metrics = opts.metrics ?? databaseMetrics;
+    this.ownsSql = !opts.sql;
+    // A dedicated session connection: counted on the session route, so the dashboard shows it next to the lock holders.
+    this.sql = opts.sql ?? instrumentSql(new SQL(url, { max: 1, connection: { application_name: applicationName(this.workload, "session") } }), { workload: this.workload, route: "session", metrics: this.metrics });
+    this.metrics.setLeader(this.workload, this.role, false);
   }
 
   isLeader(): boolean {
     return this.leader;
+  }
+
+  private setLeader(value: boolean): void {
+    this.leader = value;
+    this.metrics.setLeader(this.workload, this.role, value);
   }
 
   /** One attempt (also checks that a held lock's connection still answers). */
@@ -36,9 +69,9 @@ export class PgLeader {
         return true;
       }
       const rows = await bounded(c`SELECT pg_try_advisory_lock(hashtextextended(${LEADER_LOCK}, 0)) AS got`, this.callMs, "leader lock");
-      this.leader = rows[0]?.got === true;
+      this.setLeader(rows[0]?.got === true);
     } catch {
-      this.leader = false;
+      this.setLeader(false);
       const c = this.conn;
       this.conn = undefined;
       if (c) await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
@@ -56,10 +89,10 @@ export class PgLeader {
 
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
-    this.leader = false;
+    this.setLeader(false);
     const c = this.conn;
     this.conn = undefined;
     if (c) await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
-    await this.sql.close().catch(() => undefined);
+    if (this.ownsSql) await this.sql.close().catch(() => undefined);
   }
 }

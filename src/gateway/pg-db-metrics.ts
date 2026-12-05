@@ -1,0 +1,94 @@
+import { Counter, Gauge, Histogram } from "./metrics.ts";
+import type { StatementClass } from "./pg-statement-class.ts";
+
+/**
+ * Database route metrics. The names are provisional and live HERE ONLY, so a rename is one edit.
+ * Components call the methods of `DatabaseMetrics`; none of them writes a metric name.
+ */
+export const DB_METRIC_NAMES = {
+  /** Gauge per leader role: 1 when this replica leads. */
+  leader: "ais_database_leader",
+  /** Gauge: seconds since the last NOTIFY this process received. A synthetic event every 5 s keeps it low on a healthy listener. */
+  notifyAge: "ais_database_notify_age_seconds",
+  /** Counter: refresh lock attempts that found the lock held by another holder. */
+  refreshLockBusy: "ais_database_refresh_lock_busy_total",
+  /** Histogram (workload and route labels): seconds one database statement took. */
+  operationSeconds: "ais_database_operation_seconds",
+  /** Counter per workload, route and statement class. */
+  statements: "ais_database_statements_total",
+  /** Counter: session-only statements seen on the transaction route. The goal is that this stays at zero. */
+  sessionOnTx: "ais_database_session_statement_on_tx_total",
+} as const;
+
+/** Route label values. `single` is the unsplit setup (no session URL set): one pool serves both kinds of work. */
+export type DbRouteLabel = "session" | "tx" | "single";
+
+/** Seconds buckets for one statement: from a warm index read to a slow rollup chunk. */
+export const OPERATION_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30] as const;
+
+/** Interval of the synthetic NOTIFY that drives the notify age gauge. */
+export const NOTIFY_HEARTBEAT_MS = 5_000;
+
+export class DatabaseMetrics {
+  private readonly leader = new Gauge(DB_METRIC_NAMES.leader, "1 when this replica holds the leader role.");
+  private readonly refreshBusy = new Counter(DB_METRIC_NAMES.refreshLockBusy, "Refresh lock attempts that found the lock held by another holder.");
+  private readonly statements = new Counter(DB_METRIC_NAMES.statements, "Statements run, by workload, database route and statement class.");
+  private readonly sessionOnTx = new Counter(DB_METRIC_NAMES.sessionOnTx, "Session-only statements attempted on the transaction route (must stay at zero).");
+  private readonly operations = new Map<string, Histogram>();
+  private readonly notifyAges = new Map<string, () => number>();
+
+  /** 1 when this replica leads `role`, else 0. */
+  setLeader(workload: string, role: string, leads: boolean): void {
+    this.leader.set({ workload, role }, leads ? 1 : 0);
+  }
+
+  /** Current value of the leader gauge, or undefined before the first set (tests). */
+  leaderValue(workload: string, role: string): number | undefined {
+    return this.leader.get({ workload, role });
+  }
+
+  refreshLockBusyInc(workload: string): void {
+    this.refreshBusy.inc({ workload });
+  }
+
+  statement(workload: string, route: DbRouteLabel, cls: StatementClass): void {
+    this.statements.inc({ workload, route, class: cls });
+  }
+
+  sessionStatementOnTx(workload: string, cls: StatementClass): void {
+    this.sessionOnTx.inc({ workload, class: cls });
+  }
+
+  operation(workload: string, route: DbRouteLabel, seconds: number): void {
+    const key = `${workload}\u0000${route}`;
+    let h = this.operations.get(key);
+    if (!h) {
+      h = new Histogram(DB_METRIC_NAMES.operationSeconds, "Seconds one database statement took.", OPERATION_BUCKETS, { workload, route });
+      this.operations.set(key, h);
+    }
+    h.observe(seconds);
+  }
+
+  /** `read` returns the seconds since the last NOTIFY of this process. It runs at render time. */
+  setNotifyAgeSource(workload: string, read: () => number): () => void {
+    this.notifyAges.set(workload, read);
+    return () => void this.notifyAges.delete(workload);
+  }
+
+  /** Exposition lines. A section of `PrometheusMetrics` (`metrics.sections.push(() => dbMetrics.render())`). */
+  render(): string[] {
+    const age = new Gauge(DB_METRIC_NAMES.notifyAge, "Seconds since this process last received a NOTIFY.");
+    for (const [workload, read] of this.notifyAges) age.set({ workload }, read());
+    const out = [...this.leader.render(), ...age.render(), ...this.refreshBusy.render(), ...this.statements.render(), ...this.sessionOnTx.render()];
+    let first = true;
+    for (const h of this.operations.values()) {
+      out.push(...h.render(first));
+      first = false;
+    }
+    if (first) out.push(`# HELP ${DB_METRIC_NAMES.operationSeconds} Seconds one database statement took.`, `# TYPE ${DB_METRIC_NAMES.operationSeconds} histogram`);
+    return out;
+  }
+}
+
+/** The process-wide instance. The gateway registers its `render` on its metrics endpoint. */
+export const databaseMetrics = new DatabaseMetrics();
