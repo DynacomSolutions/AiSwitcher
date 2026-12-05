@@ -691,6 +691,10 @@ export function estimateCost(provider: GatewayProvider, c: UsageCounts): number 
       estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens)
     );
   }
+  if (provider === "opencode") {
+    const priced = estimateDetailedModelTokenCost("opencode", model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+    if (priced !== undefined) return priced;
+  }
   if (provider === "bedrock") {
     // Bedrock on-demand rates (the full id first, so a regional profile keeps its own rate); a model that the table lacks falls back to the chat list.
     const priced = estimateBedrockTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
