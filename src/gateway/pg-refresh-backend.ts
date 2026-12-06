@@ -151,6 +151,9 @@ export class PgRefreshBackend implements RefreshGuardBackend {
   async acquire(account: RefreshAccount, timeoutMs: number): Promise<RefreshLockHandle> {
     const key = `${account.provider}/${account.identity}`;
     const queuedAt = Date.now();
+    const behindHolder = this.accountTails.has(key);
+    // Waiting behind another holder of the same login in this process counts as a busy lock, as polling the database lock does.
+    if (behindHolder) this.metrics.refreshLockBusyInc(this.workload);
     const prev = this.accountTails.get(key) ?? Promise.resolve();
     let open!: () => void;
     const mine = new Promise<void>((r) => (open = r));
@@ -182,6 +185,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       };
       return {
         ...handle,
+        contended: handle.contended || behindHolder,
         release: async () => {
           try {
             await handle.release();
