@@ -47,9 +47,9 @@ import usageProjectsArchiveBackfill0042 from "./migrations/0042_usage_projects_a
 import scopedCountViews0043 from "./migrations/0043_scoped_count_views.sql" with { type: "text" };
 import usageReasoningTokens0044 from "./migrations/0044_usage_reasoning_tokens.sql" with { type: "text" };
 import usageRestore0045 from "./migrations/0045_usage_restore_20261206.sql" with { type: "text" };
-import usageRestore0048 from "./migrations/0048_usage_restore_20261207.sql" with { type: "text" };
 import refreshAttempts0047 from "./migrations/0047_refresh_attempts.sql" with { type: "text" };
 import refreshJournalForensics0046 from "./migrations/0046_refresh_journal_forensics.sql" with { type: "text" };
+import usageRestore0048 from "./migrations/0048_usage_restore_20261207.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
