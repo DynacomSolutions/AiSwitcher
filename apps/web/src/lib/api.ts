@@ -68,11 +68,14 @@ export function getStoredToken(): string | null {
 
 export class ApiError extends Error {
   readonly status: number;
+  /** The id of the running flow, on a 409 of `POST /api/auth/login`. */
+  readonly flowId?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, flowId?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.flowId = flowId;
   }
 }
 
@@ -105,13 +108,15 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`.trim();
+    let flowId: string | undefined;
     try {
-      const data = (await response.json()) as { error?: unknown };
+      const data = (await response.json()) as { error?: unknown; flowId?: unknown };
       if (typeof data.error === "string" && data.error.length > 0) message = data.error;
+      if (typeof data.flowId === "string" && data.flowId.length > 0) flowId = data.flowId;
     } catch {
       // Non-JSON body: keep the status-based message.
     }
-    throw new ApiError(response.status, message);
+    throw new ApiError(response.status, message, flowId);
   }
 
   return (await response.json()) as T;

@@ -526,11 +526,19 @@ back; meeting it is the app's job.
   - `inference`: a model call (`routeKind` `model`) that produces output for an agent turn. Only inference writes a session key, a ledger
     row (`gateway_usage`), a runaway observation and a Console session count.
   - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
-    served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
+    served pool answers (`/wham/usage`, `/api/oauth/usage`, profile, `/ais/app`), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
     list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form),
     Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
     An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record).
     A meta request with a session header still creates no session or ledger row. The `instance-token` admin route bypasses `record()`.
+  - App style route (`GET <app>/ais/app`, every provider and every style; `style` is the stored app style: `anthropic`, `openai` or `gemini` (Gemini apps only)). The gateway answers it itself with the app's own bearer token (the
+    same auth as every app route). Body: `{"app":"<name>","provider":"<id>","style":"<app style>"}` and nothing else. The header
+    `x-ais-app-style` repeats the style. Clients read it instead of guessing the style from the app name. Rules: `routeFor` checks the
+    path first (`APP_STYLE_PATH` in `src/gateway/routes.ts`), before every provider table, so no provider forwards it. No vendor API uses
+    an `ais/` prefix, so it shadows no vendor path. It never reads a provider login, never calls upstream and never writes a session or
+    ledger row (it is `meta`, log `kind:"meta"`). It is not a side call and not under the daily token cap, so a client can always read
+    its style. Any other method on that path answers 404. A Gemini app answers `"style":"gemini"` (its stored style). Tests:
+    `test/gateway/app-style-route.test.ts`.
   - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
     session key, so real spend stays complete. Embeddings are inference, not meta.
   - Every request log line has a field `kind` (`inference` or `meta`). Each meta request also adds one count to
@@ -3576,3 +3584,14 @@ byte; `EPROTO` and `ERR_SSL_*` count as unknown.
 Known trade-offs: during a rollout an old replica still resends an at-risk token (roll when no Claude login is near its refresh, and do
 not roll back below this version without accepting that risk). A connect-phase timeout counts as sent, because fetch does not say whether
 the socket connected.
+
+### Gemini hold wake (6 Dec 2026)
+
+A Google quota refusal still holds its model until Google's reset time, and a hold on one model never holds another model or the usage bar.
+A provider Retry-After keeps a probe back for at most 15 minutes after the refusal (`GEMINI_RETRY_RESPECT_MS`), because Google can send the whole
+quota window as the retry time. After that, one request per member, per replica and per 5 minutes probes the held member; a 200 clears the hold. The same cap applies to a family-scope soft
+hold. The held-send branch claims the same probe and sends it through the pool pick and the reserve recheck first. A credential failure of the probed
+member holds it and the client gets the no-headroom 429. While a model is held, every Gemini 429 sends `retry-after` and the RetryInfo delay capped at
+the probe interval (5 min), so a client comes back and wakes the hold; the message text and the reset header keep Google's real reset time. A probe that is
+not allowed (reserve, logged out, left the pool) gives its slot back. Log events: `gemini_hold_set` (model, member, source, reset, `fromGoogle`), `quota_probe` and `gemini_hold_cleared`.
+Fake-Google tests: `test/gateway/gemini-hold-wake.test.ts` with the shared rig in `test/gateway/helpers/gemini-rig.ts` (snapshots in `test/gateway/__snapshots__`).

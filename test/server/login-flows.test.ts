@@ -11,6 +11,7 @@ import {
   localCodexRedirect,
   type SpawnedChild,
 } from "../../src/server/login-flows.ts";
+import { createApp } from "../../src/server/app.ts";
 import { HttpError } from "../../src/server/types.ts";
 import type { ToolConfig } from "../../src/identities/types.ts";
 
@@ -282,8 +283,36 @@ describe("LoginFlowManager", () => {
       throw new Error("expected 409");
     } catch (err) {
       expect((err as HttpError).status).toBe(409);
+      expect((err as HttpError).extra).toEqual({ flowId: first.flowId });
     }
     h.manager.cancel(first.flowId);
+  });
+
+  test("the 409 of POST /api/auth/login carries the flowId of the running flow", async () => {
+    const h = harness();
+    const app = createApp({
+      token: "t",
+      port: 47129,
+      startedAt: Date.now(),
+      peerAddress: "127.0.0.1",
+      peerPort: 50000,
+      peerUid: () => process.getuid?.(),
+      loginFlows: h.manager,
+    });
+    const headers = { Host: "127.0.0.1:47129", "X-AIS-Console": "1", "content-type": "application/json" };
+    const post = () => app.request("/api/auth/login", { method: "POST", headers, body: JSON.stringify({ tool: "codex", identity: "work" }) });
+    const first = await post();
+    expect(first.status).toBe(200);
+    const { flow } = (await first.json()) as { flow: { flowId: string } };
+    const second = await post();
+    expect(second.status).toBe(409);
+    const body = (await second.json()) as { error: string; flowId: string };
+    expect(body.flowId).toBe(flow.flowId);
+    expect(body.error).toContain("already running");
+    // The listed flow is the one to resume, and it can be cancelled.
+    const list = (await (await app.request("/api/auth/flows", { headers })).json()) as { flows: { flowId: string; endedAt?: string }[] };
+    expect(list.flows.some((f) => f.flowId === flow.flowId && f.endedAt === undefined)).toBe(true);
+    h.manager.cancel(flow.flowId);
   });
 
   test("unknown tool names have no managed flow", async () => {
