@@ -125,7 +125,7 @@ function timedFetch(deps: GatewayAppsDeps): typeof fetch {
   return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => inner(input, { ...init, signal: AbortSignal.timeout(ms) })) as typeof fetch;
 }
 
-async function adminFor(deps: GatewayAppsDeps): Promise<Admin> {
+export async function adminFor(deps: GatewayAppsDeps): Promise<Admin> {
   const cfg = await gatewayAdminConfig(deps);
   if (!cfg) throw new HttpError(503, "gateway admin is not configured on this console");
   return new Admin(cfg.url, cfg.token, timedFetch(deps));

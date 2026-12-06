@@ -762,6 +762,19 @@ minted token with `deliveryError`.
 
 `POST /api/gateway/apps/:name/revoke` revokes the app at once (final).
 
+`POST /api/gateway/apps/product` creates a product pool app `<product>-<provider>` (owner order, 7 Dec 2026). Body
+`{ product, provider, rotate? }`. `product` is 2 to 24 lowercase letters or digits; `agents` and `t3` are reserved.
+`provider` is one of the gateway providers. The app copies provider, style, namespace, owner and pool target from
+`agents-<provider>` (409 when that app is missing or revoked) and has the product as its consumer. It answers
+`{ app, product, provider, style, target, consumer, state, token?, previousTokensExpireAt? }` with
+`Cache-Control: no-store`. `state` is `created` (new app, one new token in `token`), `existed` (no token) or `rotated`
+(`rotate: true` on an app this route made: one new token; the old tokens keep working for the overlap). The token is
+returned once. It is never logged, never written to a kube Secret and never written to `~/.secrets`. An existing app
+with other wiring (not a pool app of this provider with this product as consumer) answers 409 and stays unchanged.
+Bad input answers 400. The route uses the console guard (console bearer and `X-AIS-Console: 1`); an app token is not a
+console credential and answers 401. It also runs on the portable (HA) console. Each call writes one audit line
+`product=<p> provider=<p> app=<name> result=created|existed|rotated`.
+
 `POST /api/gateway/apps/ensure` creates the identity and pool apps that are missing (owner rule, 29 Nov). It uses the
 console mutation guard. Optional body `{ provider?, identity? }` limits the run. It answers `{ at, created[], existing[],
 failed[] }`. An entry is `{ name, provider, target }`; a failure is `{ provider, target, reason }`. No token appears in

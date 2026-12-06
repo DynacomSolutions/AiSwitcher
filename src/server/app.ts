@@ -35,6 +35,7 @@ import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory, usageBucketZon
 import { createHash } from "node:crypto";
 import { buildUsageSeries, encodeUsageSeries, etagMatches, type UsageSeriesCube } from "./usage-series.ts";
 import * as gatewayApps from "./gateway-apps.ts";
+import { ensureProductApp, parseProductAppRequest, type ProductAppRequest, type ProductAppResult } from "./gateway-product-apps.ts";
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
@@ -172,6 +173,8 @@ export interface ConsoleAppDeps extends GuardDeps {
     rotate: (name: string) => Promise<gatewayApps.GatewayRotateResult>;
     revoke: (name: string) => Promise<{ app: string; state: "revoked" }>;
   }>;
+  /** Test seam for POST /api/gateway/apps/product; defaults to the gateway admin API. */
+  gatewayProductApp?: (req: ProductAppRequest) => Promise<ProductAppResult>;
   /** Test seam for POST /api/gateway/identities/:tool; defaults to the gateway credential store over the admin API. */
   gatewayIdentityAdd?: (tool: string, body: unknown) => Promise<GatewayIdentityAddResult>;
   gatewayPoolMemberAdd?: typeof addGatewayPoolMember;
@@ -751,6 +754,11 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       if (e instanceof HttpError) throw e;
       throw new HttpError(502, e instanceof Error ? e.message.replace(/\s+/g, " ").slice(0, 300) : "gateway apps ensure failed");
     }
+  });
+  // Creates the pool app `<product>-<provider>` and returns its token ONCE (never logged, stored or written to a Secret).
+  app.post("/api/gateway/apps/product", async (c) => {
+    const req = parseProductAppRequest(await c.req.json().catch(() => undefined));
+    return c.json(await (deps.gatewayProductApp ?? ((r) => ensureProductApp(r)))(req), 200, { "cache-control": "no-store" });
   });
   app.put("/api/gateway/apps/:name", async (c) => {
     const patch = gatewayApps.parseGatewayAppPatch(await c.req.json().catch(() => undefined));
