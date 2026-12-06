@@ -150,5 +150,5 @@ function routeApp(f: ReturnType<typeof fakeAdmin>) {
   return createApp({ ...baseDeps, peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }) });
 }
 function untrusted(f: ReturnType<typeof fakeAdmin>) {
-  return createApp({ ...baseDeps, peerAddress: "10.0.0.9", peerPort: 50000, peerUid: () => undefined, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }) });
+  return createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }) });
 }
