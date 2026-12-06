@@ -1727,12 +1727,18 @@ Actions (all POST, JSON bodies):
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
 | `POST /api/auth/login` | `{ tool, identity, redirectToConsole? }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in. Setting `redirectToConsole: true` on a loopback Console host uses `http://<host>:<port>/auth/callback` for Gemini so the browser returns automatically |
 | `GET /auth/callback` | `?state=...&code=...` | outside `/api/*`; guarded by the `Host` check and constant-time OAuth `state` match against an active flow. Completes the matching Gemini or managed CLI flow, notifies the open Console dialog via `BroadcastChannel` and `postMessage`, strips query parameters and redirects to `/auth` |
-| `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |
+| `GET /api/auth/flows` | – | all active/recent login flows (active first). A flow with no `endedAt` is active. A client that reloads reads this list to resume a flow |
 | `GET /api/auth/flows/:id` | – | one flow's current status |
 | `POST /api/auth/flows/:id/submit` | `{ code }` | inject a pasted code/URL (claude's paste path) |
 | `POST /api/auth/flows/:id/cancel` | `{}` | kill the login process, mark `cancelled` |
 
 #### Login flows
+
+Only one flow runs for each tool and identity. A second `POST /api/auth/login` for the same pair answers 409
+`{ "error": "a login flow for <tool>/<identity> is already running", "flowId": "<id>" }`. The `flowId` field names the
+running flow (the Google One AI sign-in does the same). A client can then read `GET /api/auth/flows/:id`, show the sign-in
+link and paste box, or cancel it with `POST /api/auth/flows/:id/cancel`. The Identities page does this after a reload: it
+shows "Resume sign-in" on the card of the account.
 
 `POST /api/auth/login` runs the real CLI's own login with piped stdio so it
 works on a headless machine. Per tool:

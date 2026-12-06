@@ -358,6 +358,11 @@ export function useAuthRefreshQuery() {
   });
 }
 
+/** Every login flow the console knows. An active one (no `endedAt`) survives a page refresh and must be resumable. */
+export function useLoginFlowsQuery() {
+  return useQuery({ queryKey: qk.loginFlows, queryFn: api.getLoginFlows });
+}
+
 export function useLoginFlowQuery(flowId: string | null) {
   const client = useQueryClient();
   const queryKey = qk.loginFlow(flowId ?? "");

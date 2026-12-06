@@ -521,7 +521,7 @@ export class LoginFlowManager {
 
     for (const record of this.flows.values()) {
       if (!record.done && record.dto.toolName === toolName && record.dto.identity === canonicalName) {
-        throw new HttpError(409, `a login flow for ${toolName}/${canonicalName} is already running`);
+        throw new HttpError(409, `a login flow for ${toolName}/${canonicalName} is already running`, undefined, { flowId: record.dto.flowId });
       }
     }
 

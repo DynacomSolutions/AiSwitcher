@@ -444,6 +444,8 @@ export class HttpError extends Error {
     public readonly status: number,
     message: string,
     public readonly code?: string,
+    /** Extra JSON fields merged into the error body (for example `flowId` of a 409 login conflict). */
+    public readonly extra?: Record<string, unknown>,
   ) {
     super(message);
   }

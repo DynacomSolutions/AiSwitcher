@@ -17,18 +17,21 @@ import {
 } from "@/features/accounts/dialogs/identity-dialogs";
 import { ApiKeyDialog, BedrockKeyDialog, LoginFlowDialog } from "@/features/accounts/dialogs/login-dialogs";
 import type { Account } from "@/features/accounts/model";
-import { qk } from "@/hooks/queries";
+import { qk, useLoginFlowsQuery } from "@/hooks/queries";
 import { api, supportsFix } from "@/lib/api";
 import { showTokenRefresh } from "@/lib/auth-list";
+import { findActiveFlow, startOrResumeLogin } from "@/lib/login-resume";
 import type { IdentityDto, ToolName } from "@/types/api";
 
 /** Starts a managed or terminal login for one account and reports what happened. */
 function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) => void) {
+  const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api.startLogin(tool, identity),
+    mutationFn: () => startOrResumeLogin(api, tool, identity),
     onSuccess: (result) => {
       if (result.kind === "managed") {
         onFlow(result.flow.flowId);
+        void qc.invalidateQueries({ queryKey: qk.loginFlows });
       } else if (result.spawned) {
         toast.success("Login launched in a new terminal window", { description: result.command });
       } else {
@@ -60,6 +63,8 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
     onError: (error) => toast.error("Quota read failed", { description: error.message }),
   });
   const login = useStartLogin(account.provider, account.name, setFlowId);
+  const flowsQuery = useLoginFlowsQuery();
+  const activeFlow = findActiveFlow(flowsQuery.data?.flows, account.provider, account.name);
   const hostRenewal = useMutation({
     mutationFn: () => api.refreshCredential(account.provider, account.name),
     onSuccess: (result) => {
@@ -79,7 +84,11 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
         title="Read the quota now. This renews the token only when it has expired. It does not force a refresh."
         onClick={() => refreshToken.mutate(account.name)}>Refresh token</Button>) });
   }
-  if (entry && supportsFix(entry, "login")) {
+  if (activeFlow) {
+    actions.push({ key: "resume-login", node: (
+      <Button key="resume-login" variant="outline" size="sm" title="A sign-in for this account is already running. Open it to see the link and the code box, or to cancel it."
+        onClick={() => setFlowId(activeFlow.flowId)}>Resume sign-in</Button>) });
+  } else if (entry && supportsFix(entry, "login")) {
     actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>Log in</Button> });
   }
   // A key-based identity: Z.ai writes it into its crush.json, SubQ stores it as an encrypted row of the gateway store.
@@ -105,7 +114,7 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
       <div data-slot="login-actions" className={align === "end" ? "flex flex-wrap justify-end gap-1.5" : "flex flex-wrap justify-start gap-1.5"}>
         {actions.map((action) => action.node)}
       </div>
-      {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
+      {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => { setFlowId(null); void qc.invalidateQueries({ queryKey: qk.loginFlows }); }} /> : null}
       {bedrockDialog ? <BedrockKeyDialog identity={account.name} onClose={() => setBedrockDialog(false)} /> : null}
       {keyDialog && keyTool ? <ApiKeyDialog tool={keyTool} identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
     </>
