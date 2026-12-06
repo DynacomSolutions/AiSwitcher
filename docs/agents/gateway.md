@@ -641,6 +641,14 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   `commandArgs: ["acp"]`, and no `agentId`.
 - **Usage.** The gateway reads Responses usage counters on `/responses` and `/systemone`. It uses Chat Completions counters on `/chat/completions`.
   For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
+  A Chat Completions usage object is read by any counter name (6 Dec 2026): `prompt_tokens` or `input_tokens`, `completion_tokens` or
+  `output_tokens`, else `total_tokens` minus the prompt. Counts are cumulative, so a later chunk never lowers the output count. A usage
+  object with only an output count is read too. An answer that counts input but no output logs `usage_output_missing` (key names only,
+  one per app per window), so a new wire name shows in the gateway log. Tests: `test/gateway/subq-proxy.test.ts`.
+  History: the ledger has no byte, body or raw-usage column, and the SubQ OpenCode sessions keep tokens in an
+  SQLite store outside the transcript archive (see "Transcript archive" restore rule), and SubQ has no provider export. Rows with output 0
+  (5 Dec and earlier) therefore have no per-request source in the database. A restore needs those OpenCode SQLite stores, which are not
+  collected. The Kimi restore rebuilds from archived Kimi steps only.
   Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
   `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
   Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
