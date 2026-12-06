@@ -3531,6 +3531,18 @@ Check each point before the session URL is set on a replica:
 6. After the canary starts, check that `ais_database_session_statement_on_tx_total{workload,class}` has no series.
    Check that `ais_database_notify_age_seconds{workload}` stays below about 6 seconds for the gateway workload.
 
+### Codex reset events and guard slot errors (PR 1352)
+
+The Codex reset route writes two JSON log lines on the gateway (`POST /limits/codex/:identity/resets/use`, `src/gateway/admin.ts`, hook `resetEventLog`, default `console.info`)
+and the same two on the console route (`POST /api/limits/codex/:identity/resets/use`, `src/server/app.ts`):
+- `codex_reset_request`: `identity`, `requestId`, `pod`.
+- `codex_reset_outcome`: the same fields plus `outcome` (a provider result, or `error`), `code`, `status`, `durationMs`. An error line also has `message` (200 characters at most).
+Names, ids and counts only. No token enters a line.
+
+A busy refresh guard (no free slot, or the lock is held: `SwapLockError` with `timedOut`, or `GatewayCredentialError` `refresh-lock-timeout` from `creds.get`) answers 503 with code `refresh_lock_busy`.
+The console keeps the status and the code. The text names the slot holders and waiters and says that no credit was spent. The guard fails before any call to OpenAI, so the retry with the same request ID is safe.
+The error text comes from `poolState()` of `pg-refresh-backend.ts`. The `refresh_guard_pool` log line carries the same pool state when a wait for a slot times out.
+
 ### Refresh rollout safety, logs and attempts (6 Dec 2026)
 
 SIGTERM: `stop()` sets `draining` first and logs `refresh_shutdown` (`phase: sigterm`). The guard then starts no new

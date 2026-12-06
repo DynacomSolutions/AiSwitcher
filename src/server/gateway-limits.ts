@@ -132,7 +132,8 @@ export async function useCodexResetViaGateway(
   } | undefined;
   if (!res.ok) {
     const status = [400, 403, 404, 409, 429, 503].includes(res.status) ? res.status : 502;
-    throw new HttpError(status, typeof body?.error === "string" ? body.error.slice(0, 300) : `gateway admin answered ${res.status}`);
+    const code = typeof (body as { code?: unknown } | undefined)?.code === "string" && /^[a-z0-9_]{1,40}$/.test((body as { code: string }).code) ? (body as { code: string }).code : undefined;
+    throw new HttpError(status, typeof body?.error === "string" ? body.error.slice(0, 300) : `gateway admin answered ${res.status}`, code);
   }
   if (body?.identity !== identity) throw new HttpError(502, "gateway confirmed a reset for a different identity");
   if (body.result !== "reset" && body.result !== "nothing_to_reset" && body.result !== "no_credit" && body.result !== "already_redeemed") throw new HttpError(502, "gateway returned an unknown Codex reset outcome. Refresh limits before another attempt.");

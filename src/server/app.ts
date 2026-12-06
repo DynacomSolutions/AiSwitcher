@@ -790,7 +790,15 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const requestId = body?.redeemRequestId;
     if (typeof requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) throw new HttpError(400, "a valid reset request ID is required");
     const spend = deps.codexUseReset ?? useCodexResetViaGateway;
-    const result = await observeReset(() => spend(identity, requestId));
+    const started = Date.now();
+    const line = (extra: Record<string, unknown>) => console.info(JSON.stringify({ identity, requestId, pod: process.env.HOSTNAME ?? "console", ...extra }));
+    line({ event: "codex_reset_request" });
+    const result = await observeReset(() => spend(identity, requestId)).catch((error: unknown) => {
+      const status = error instanceof HttpError ? error.status : 500;
+      line({ event: "codex_reset_outcome", outcome: "error", code: error instanceof HttpError && error.code ? error.code : `http_${status}`, status, durationMs: Date.now() - started, message: error instanceof Error ? error.message.slice(0, 200) : "reset failed" });
+      throw error;
+    });
+    line({ event: "codex_reset_outcome", outcome: result.result, code: null, status: 200, durationMs: Date.now() - started });
     if (result.reconciliation?.status === "confirmed") void deps.resetExpiryPush?.tickPools?.();
     return c.json(result);
   });

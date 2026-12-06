@@ -114,6 +114,14 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     if (this.ownsSql) await this.sql.close();
   }
 
+  /** Names the holders and the waiters for the "no free guard connection" error (provider/identity and seconds, never a token). */
+  private slotReport(): string {
+    const st = this.poolState();
+    const held = st.holders.map((h) => `${h.account} ${Math.round(h.heldMs / 1000)}s`);
+    const shown = held.length <= 6 ? held.join(", ") : `${held.slice(0, 6).join(", ")}, +${held.length - 6} more`;
+    return `max ${st.max}; held by ${held.length ? shown : "none"}; ${st.waiting} waiting`;
+  }
+
   private async takeSlot(deadline: number, account: RefreshAccount): Promise<void> {
     if (this.holders < this.maxHolders) {
       this.holders += 1;
@@ -128,7 +136,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
         } catch {
           // a logger that throws never changes the error
         }
-        reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection`, lockName(account), true));
+        reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection (${this.slotReport()})`, lockName(account), true));
       }, Math.max(0, deadline - Date.now()));
       const grant = (): void => {
         clearTimeout(timer);
