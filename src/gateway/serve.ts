@@ -51,7 +51,7 @@ import { withGeminiUsage } from "./gemini-quota.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
-import { closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
+import { resetRealtimeDrain, closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
 import { createGatewayApp, markGatewayResponse, styleForPath, type GatewayDeps } from "./app.ts";
 import { authBrowserToken } from "./browser/auth.ts";
 import { BrowserHub, type HubOptions } from "./browser/hub.ts";
@@ -1788,6 +1788,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     }
   }
 
+  resetRealtimeDrain();
   const isRealtime = (ws: { data?: unknown }): boolean => (ws.data as { kind?: string } | undefined)?.kind === "realtime";
   const server = Bun.serve({
     hostname: hooks.host ?? "0.0.0.0",
@@ -1831,6 +1832,18 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           // A voice socket of a codex app: the member's login is used upstream, the app token never goes on.
           const rt = await prepareRealtime(req, appDeps, (line) => console.info(line), hooks.realtimeConnect ? { connect: hooks.realtimeConnect } : {});
           if (rt.kind === "refused") return markGatewayResponse(rt.res);
+          if (rt.kind === "upgrade" && draining) {
+            // The drain began while the upstream handshake ran: close it and send the client to another replica.
+            try {
+              rt.session.upstream.close(1001);
+            } catch {
+              // already closed
+            }
+            const retry = providerError("openai", 503, "this gateway replica is restarting, retry the request", "draining");
+            retry.headers.set("retry-after", "1");
+            retry.headers.set("connection", "close");
+            return markGatewayResponse(retry);
+          }
           if (rt.kind === "upgrade") {
             const protocolHeaders = rt.protocol ? { "sec-websocket-protocol": rt.protocol } : undefined;
             if (srv.upgrade(req, { data: rt.session, ...(protocolHeaders ? { headers: protocolHeaders } : {}) } as never)) {

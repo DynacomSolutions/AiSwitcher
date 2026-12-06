@@ -48,10 +48,17 @@ const defaultConnect: ConnectUpstream = (url, headers, protocols) => {
 
 /** Live relay sessions. The drain closes them (they are not pending requests, so `waitIdle` never sees them). */
 const live = new Set<RealtimeSession>();
+/** Set when a drain starts: a relay that opens after that is closed at once (it would block `server.stop`). */
+let draining = false;
+/** Test hook: a new gateway in the same process starts without the flag of an earlier one. */
+export function resetRealtimeDrain(): void {
+  draining = false;
+}
 export const liveRealtimeCount = (): number => live.size;
 
 /** Closes every relay at the start of a drain: the client with 1012 (it reconnects to another replica), the upstream with 1001. */
 export function closeAllRealtime(code = 1012): void {
+  draining = true;
   for (const s of [...live]) {
     s.closed = true;
     live.delete(s);
@@ -253,6 +260,20 @@ const closeCode = (code: number): number => (code === 1000 || code === 1001 || c
 export function relayOpen(ws: RelaySocket): void {
   const s = ws.data;
   s.client = ws;
+  if (draining) {
+    s.closed = true;
+    try {
+      ws.close(1012, "service restart");
+    } catch {
+      // already closed
+    }
+    try {
+      s.upstream.close(1001);
+    } catch {
+      // already closed
+    }
+    return;
+  }
   live.add(s);
   s.upstream.addEventListener("message", (e: MessageEvent) => {
     if (s.closed) return;

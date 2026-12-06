@@ -222,4 +222,46 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
       else process.env.AIS_GATEWAY_SIDE_DAILY_LIMIT = prior;
     }
   });
+
+  test("a voice socket whose upstream handshake ends after the drain began does not block stop()", async () => {
+    chatgpt.stop(true);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let hits = 0;
+    const codes: number[] = [];
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req, srv) { hits += 1; await held; return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 }); },
+      websocket: { message() {}, close(_ws, code) { codes.push(code); } },
+    });
+    const token = { value: "" };
+    const g = await boot(token);
+    const pending = fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } }).then((r) => r.status, () => 0);
+    const end = Date.now() + 3000;
+    while (hits === 0 && Date.now() < end) await Bun.sleep(10);
+    const stopping = g.stop();
+    await Bun.sleep(50);
+    release();
+    const t0 = Date.now();
+    await stopping;
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(await pending).not.toBe(101);
+    const closedBy = Date.now() + 2000;
+    while (codes.length === 0 && Date.now() < closedBy) await Bun.sleep(10);
+    expect(codes.length).toBe(1);
+  });
+
+  test("relayOpen during a drain closes both sockets at once", async () => {
+    const { closeAllRealtime, relayOpen, resetRealtimeDrain } = await import("../../src/gateway/realtime-proxy.ts");
+    closeAllRealtime(1012);
+    try {
+      const closed: Array<[string, number]> = [];
+      const upstream = { close: (c: number) => closed.push(["upstream", c]), addEventListener() {}, readyState: 1 } as never;
+      const ws = { data: { kind: "realtime", upstream, app: "a", identity: "i", closed: false }, send() {}, close: (c: number) => closed.push(["client", c]) } as never;
+      relayOpen(ws);
+      expect(closed).toEqual([["client", 1012], ["upstream", 1001]]);
+    } finally {
+      resetRealtimeDrain();
+    }
+  });
 });
