@@ -4,6 +4,8 @@ export interface KimiStep {
   start: number;
   end: number;
   counts?: UsageCounts;
+  /** The step ended with an error, abort, cancel or interrupt. Set only when true. */
+  failed?: true;
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -50,9 +52,9 @@ export function kimiSteps(lines: Iterable<string>): KimiStep[] | undefined {
     const start = open.get(event.uuid);
     if (start === undefined || record.time < start) return undefined;
     open.delete(event.uuid);
-    const counts = typeof event.finishReason === "string" && !["error", "aborted", "cancelled", "interrupted"].includes(event.finishReason)
-      ? stepCounts(event.usage) : undefined;
-    result.push({ start, end: record.time, ...(counts ? { counts } : {}) });
+    const failed = typeof event.finishReason === "string" && ["error", "aborted", "cancelled", "interrupted"].includes(event.finishReason);
+    const counts = typeof event.finishReason === "string" && !failed ? stepCounts(event.usage) : undefined;
+    result.push({ start, end: record.time, ...(counts ? { counts } : {}), ...(failed ? { failed: true as const } : {}) });
   }
   for (const start of open.values()) result.push({ start, end: Number.POSITIVE_INFINITY });
   return result;
@@ -71,11 +73,21 @@ function covers(step: KimiStep, request: KimiRequestWindow): boolean {
   return request.latency >= 0 && step.start <= request.end - request.latency + CLOCK_ALLOWANCE_MS && step.end >= request.end - CLOCK_ALLOWANCE_MS;
 }
 
+export type KimiStepMiss = "no_step" | "ambiguous_steps" | "step_no_usage" | "error_step";
+
+/** Same rule as `matchKimiStep`, with the reason for each miss. */
+export function explainKimiStep(request: KimiRequestWindow, steps: readonly KimiStep[], requests: readonly KimiRequestWindow[]): { counts: UsageCounts } | { miss: KimiStepMiss } {
+  const matches = steps.filter((step) => covers(step, request));
+  if (matches.length === 0) return { miss: "no_step" };
+  if (matches.length !== 1) return { miss: "ambiguous_steps" };
+  const step = matches[0]!;
+  if (step.end - step.start > MAX_KIMI_STEP_MS || requests.filter((other) => covers(step, other)).length !== 1) return { miss: "ambiguous_steps" };
+  if (step.counts) return { counts: step.counts };
+  return { miss: step.failed ? "error_step" : "step_no_usage" };
+}
+
 /** Call with all steps and ledger requests of the same session, including rows that already have usage. */
 export function matchKimiStep(request: KimiRequestWindow, steps: readonly KimiStep[], requests: readonly KimiRequestWindow[]): UsageCounts | undefined {
-  const matches = steps.filter((step) => covers(step, request));
-  if (matches.length !== 1) return undefined;
-  const step = matches[0]!;
-  if (step.end - step.start > MAX_KIMI_STEP_MS || requests.filter((other) => covers(step, other)).length !== 1) return undefined;
-  return step.counts;
+  const result = explainKimiStep(request, steps, requests);
+  return "counts" in result ? result.counts : undefined;
 }

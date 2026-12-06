@@ -1,6 +1,7 @@
 import type { SQL } from "bun";
 import { estimateCostWarn, type UsageCounts } from "./usage.ts";
-import { matchKimiStep, MAX_KIMI_STEP_MS, type KimiStep } from "./transcripts/kimi-usage.ts";
+import { explainKimiStep, MAX_KIMI_STEP_MS, type KimiStep, type KimiStepMiss } from "./transcripts/kimi-usage.ts";
+import type { ArchiveMiss, ArchiveRead } from "./transcripts/kimi-usage-pg.ts";
 import { ObjectStoreError } from "./transcripts/object-store.ts";
 import { SealError } from "./transcripts/seal.ts";
 
@@ -43,9 +44,23 @@ function add(target: Counters, counts: Counters): void {
   for (const key of Object.keys(target) as Array<keyof Counters>) target[key] += counts[key];
 }
 
-interface Summary { matched: number; unmatched: number; before: Counters; after: Counters }
+/** Kimi rows in the window that never become candidates. Each row counts once, by the first rule that excludes it. */
+const EXCLUDED = ["routeNull", "routeOther", "hasTokens"] as const;
+type Excluded = Record<(typeof EXCLUDED)[number], number>;
+/** Why a candidate stays unmatched. Each unmatched candidate counts once. */
+const REASONS = ["no_session", "wrong_client", "status", "no_model", "no_archive", "cap_exceeded", "gap", "diverged", "bad_line", "no_step", "ambiguous_steps", "step_no_usage", "error_step"] as const;
+type Reason = (typeof REASONS)[number];
+type Reasons = Record<Reason, number>;
+// Compile-time check: every archive and step miss is a reason.
+const _missesAreReasons: ArchiveMiss | KimiStepMiss extends Reason ? true : never = true;
+void _missesAreReasons;
+const zeroed = <K extends string>(keys: readonly K[]): Record<K, number> => Object.fromEntries(keys.map((key) => [key, 0])) as Record<K, number>;
+
+interface Summary { matched: number; unmatched: number; before: Counters; after: Counters; excluded: Excluded; reasons: Reasons }
 type Totals = { kimi: Summary };
-const emptySummary = (): Summary => ({ matched: 0, unmatched: 0, before: zero(), after: zero() });
+const emptySummary = (): Summary => ({ matched: 0, unmatched: 0, before: zero(), after: zero(), excluded: zeroed(EXCLUDED), reasons: zeroed(REASONS) });
+/** A checkpoint from before the counters existed lacks them. */
+const withCounters = (totals: Totals): Totals => ({ kimi: { ...emptySummary(), ...totals.kimi, excluded: { ...zeroed(EXCLUDED), ...totals.kimi?.excluded }, reasons: { ...zeroed(REASONS), ...totals.kimi?.reasons } } });
 const empty = (): Totals => ({ kimi: emptySummary() });
 interface State { cursor: number; totals: Totals }
 interface Change { ts: string; app: string; provider: "kimi"; session_key: string; counts: UsageCounts; cost: number | null }
@@ -115,24 +130,26 @@ export class UsageRestore {
   private reportedThrough = START;
   private retry?: Retry;
   private checkpointRetry?: Backoff;
-  private readonly cache = new Map<string, { steps: KimiStep[] | undefined; expiresAt: number }>();
+  private readonly cache = new Map<string, { read: ArchiveRead; expiresAt: number }>();
 
   constructor(
     private readonly sql: SQL,
-    private readonly archive: { steps(session: string): Promise<KimiStep[] | undefined> },
+    private readonly archive: { steps(session: string): Promise<KimiStep[] | undefined>; read?(session: string): Promise<ArchiveRead> },
     private readonly dryRun: boolean,
     private readonly log: (line: string) => void,
     private readonly clock = performance.now.bind(performance),
   ) {}
 
-  private async steps(session: string): Promise<KimiStep[] | undefined> {
+  private async steps(session: string): Promise<ArchiveRead> {
     const cached = this.cache.get(session);
-    if (cached && cached.expiresAt > Date.now()) return cached.steps;
-    // Cache only the counters and times. A transient object-store error leaves the cursor unchanged.
-    const steps = await this.archive.steps(session);
+    if (cached && cached.expiresAt > Date.now()) return cached.read;
+    // Cache only the counters, times and reasons. A transient object-store error leaves the cursor unchanged.
+    const read = this.archive.read
+      ? await this.archive.read(session)
+      : await this.archive.steps(session).then((steps): ArchiveRead => steps ? { steps } : { miss: "no_archive" });
     if (this.cache.size >= 32) this.cache.delete(this.cache.keys().next().value!);
-    this.cache.set(session, { steps, expiresAt: Date.now() + 60_000 });
-    return steps;
+    this.cache.set(session, { read, expiresAt: Date.now() + 60_000 });
+    return read;
   }
 
   /** Process at most one short window. The caller runs this on the gateway leader, away from the request path. */
@@ -216,11 +233,11 @@ export class UsageRestore {
   }
 
   private async restoreWindow(state: State, dayStart: number, window: Window, canWrite: () => boolean): Promise<boolean | undefined> {
-    let rows = await this.rows(window.from, window.until);
+    let { rows, excluded } = await this.rows(window.from, window.until);
     while (rows.length > ROW_LIMIT) {
       if (window.until - window.from <= 1_000) throw new RowLimitExceeded();
       window.until = window.from + Math.floor((window.until - window.from) / 2);
-      rows = await this.rows(window.from, window.until);
+      ({ rows, excluded } = await this.rows(window.from, window.until));
     }
     const { from, until } = window;
     const totals = structuredClone(state.totals);
@@ -232,18 +249,21 @@ export class UsageRestore {
       sessions.set(row.session_key, list);
     }
     const changes: Change[] = [];
+    for (const key of EXCLUDED) totals.kimi.excluded[key] += excluded[key];
     for (const row of rows) {
       if (!canWrite()) return undefined;
       if (!row.candidate) continue;
       const before = fromRow(row);
       const summary = totals.kimi;
       add(summary.before, before);
-      const counts = await this.match(row, sessions);
-      if (!counts || !row.session_key) {
+      const result = await this.match(row, sessions);
+      if (!("counts" in result) || !row.session_key) {
         summary.unmatched += 1;
+        summary.reasons["miss" in result ? result.miss : "no_session"] += 1;
         add(summary.after, before);
         continue;
       }
+      const { counts } = result;
       summary.matched += 1;
       add(summary.after, { ...counts, reasoningTokens: counts.reasoningTokens ?? 0 });
       const cost = this.dryRun ? null : estimateCostWarn("kimi", { ...counts, ...(row.model ? { model: row.model } : {}) }, this.log) ?? null;
@@ -263,28 +283,30 @@ export class UsageRestore {
     this.log(JSON.stringify({ event: "usage_restore_20261206", provider: "kimi", day, dryRun: this.dryRun, partial, ...totals.kimi }));
   }
 
-  private async match(row: Row, sessions: Map<string, Row[]>): Promise<UsageCounts | undefined> {
-    if (!row.session_key) return undefined;
+  private async match(row: Row, sessions: Map<string, Row[]>): Promise<{ counts: UsageCounts } | { miss: Reason }> {
+    if (!row.session_key) return { miss: "no_session" };
     const peers = sessions.get(row.session_key)!;
     if (peers.filter((peer) => peer.ts === row.ts && peer.app === row.app).length !== 1) throw new DuplicateLedgerKey();
     // File uploads and failed calls have no proved step.
-    if ((row.client !== "openai" && row.client !== "kimi-code-cli") || row.status !== "ok" || row.route_kind !== "model" || !row.model) return undefined;
-    const steps = await this.steps(row.session_key);
-    if (!steps) return undefined;
-    return matchKimiStep(request(row), steps, peers.filter((peer) => peer.route_kind === "model" || peer.route_kind === null).map(request));
+    if (row.client !== "openai" && row.client !== "kimi-code-cli") return { miss: "wrong_client" };
+    if (row.status !== "ok") return { miss: "status" };
+    if (row.route_kind !== "model" || !row.model) return { miss: "no_model" };
+    const read = await this.steps(row.session_key);
+    if (!("steps" in read)) return read;
+    return explainKimiStep(request(row), read.steps, peers.filter((peer) => peer.route_kind === "model" || peer.route_kind === null).map(request));
   }
 
   private async readState(): Promise<State> {
     const [row] = await this.sql<{ cursor_at: Date; totals: Totals }[]>`SELECT cursor_at, totals FROM gateway_usage_restore_state_20261206`;
-    return row ? { cursor: new Date(row.cursor_at).getTime(), totals: row.totals } : { cursor: START, totals: empty() };
+    return row ? { cursor: new Date(row.cursor_at).getTime(), totals: withCounters(row.totals) } : { cursor: START, totals: empty() };
   }
 
-  private async rows(from: number, until: number): Promise<Row[]> {
+  private async rows(from: number, until: number): Promise<{ rows: Row[]; excluded: Excluded }> {
     const margin = MAX_KIMI_STEP_MS + 1_000;
     return await this.sql.begin(async (tx) => {
       await tx`SET TRANSACTION READ ONLY`;
       await tx`SET LOCAL statement_timeout = '2s'`;
-      return tx<Row[]>`
+      const rows = await tx<Row[]>`
         WITH batch AS MATERIALIZED (
           SELECT *, true AS candidate FROM gateway_usage
           WHERE ts >= ${iso(from)}::timestamptz AND ts < ${iso(until)}::timestamptz
@@ -305,6 +327,16 @@ export class UsageRestore {
           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens
         FROM (SELECT * FROM batch UNION ALL SELECT * FROM peers) AS rows
         LIMIT ${ROW_LIMIT + 1}`;
+      if (rows.length > ROW_LIMIT) return { rows, excluded: zeroed(EXCLUDED) };
+      // One counting pass per final window, over the same provider and time range. It reads no values.
+      const [counted] = await tx<{ route_null: number; route_other: number; has_tokens: number }[]>`
+        SELECT count(*) FILTER (WHERE route_kind IS NULL)::int AS route_null,
+          count(*) FILTER (WHERE route_kind <> 'model')::int AS route_other,
+          count(*) FILTER (WHERE route_kind = 'model' AND NOT (input_tokens = 0 AND output_tokens = 0
+            AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0))::int AS has_tokens
+        FROM gateway_usage
+        WHERE ts >= ${iso(from)}::timestamptz AND ts < ${iso(until)}::timestamptz AND provider = 'kimi'`;
+      return { rows, excluded: { routeNull: counted?.route_null ?? 0, routeOther: counted?.route_other ?? 0, hasTokens: counted?.has_tokens ?? 0 } };
     });
   }
 
