@@ -376,7 +376,7 @@ export function createUsageSource(opts: {
   const freshInflight = new Map<string, Promise<void>>();
   const keyOf = (p: string, i: string): string => `${p}\u0000${i}`;
   const staleOf = (v: PoolUsage | undefined): PoolUsage | undefined => (v ? { ...v, stale: true } : undefined);
-  const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && ((v.windows?.length ?? 0) > 0 || (v.modelQuota?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
+  const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && ((v.windows?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
   const log = opts.log ?? ((line: string) => console.warn(line));
   let sharedDown = false;
   /** The last upstream read state per member (`ok` or `failed`), so a change is logged once, not every poll. */

@@ -938,14 +938,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota). It maps to
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota`
   (`remainingFraction`, `resetTime`) inside the gateway only. `withoutAisQuota` removes it before any client answer. The console reads
-  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini shows the
-  per-model quota and NOT the 5-hour and weekly web windows (owner order, 7 Dec 2026, reverses the 30 Nov rule). The usage fetcher
-  (`withGeminiUsage`) makes one extra `fetchAvailableModels` read beside the summary and puts one entry per model with a stated share in
-  `PoolUsage.modelQuota` (`GET /limits` row field `modelQuota`: `{model, utilization, resetsAt}`). `mapGatewayLimitRow` turns only
-  `modelQuota` into console windows (label and `model` = the model id, category `other`) and drops every `windows` entry and the `note`
-  of a gemini row. A gemini row with no `modelQuota` is `unavailable` with an honest reason, never the web figures. The aggregate
-  windows stay on the gateway row for selection, reserve and the T3 quota view. The web card (`GeminiWindows`) prints one bar per model
-  with its reset and a "Held until" line from the holds that name the model (or the whole login). The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
+  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini does NOT
+  carry per-model windows: it shows only the 5-hour and the weekly limit ("Windows shown" below). The usage fetcher makes no
+  `fetchAvailableModels` call, and `mapGatewayLimitRow` drops any other Gemini window label (owner defect, 30 Nov 2026: PR 1029 had
+  added per-model windows, the same defect that PRs 977 and 987 fixed). The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
   has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the same way. Its fetch allows this one POST and memoises it
   by URL, login and body.
 - **Grant.** There is one grant store and one refresh path, both owned by the console sign-in (`provider-first.md`, "Google One AI
@@ -1020,7 +1016,6 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     If one window is missing, the reading keeps the other window and gives a note.
     If the summary gives no trusted figure for either group, the reading is unavailable.
     The summary excludes monthly, Argon and per-model windows.
-    Those aggregate windows are the gateway's own figures. The console does not show them (see "Models": per-model quota).
   - *Gemini CLI quota call: not used (row 24.444).* The open-source `@google/gemini-cli` v0.67.0 reads quota with `retrieveUserQuota
     {"project"}` on the production host (`cloudcode-pa.googleapis.com`, method `v1internal:retrieveUserQuota`). It is the call behind
     `/stats`: `refreshUserQuota` in
@@ -1096,7 +1091,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Identities page shows two Gemini quota rows on each gemini card.
+    The console Identities page shows two Gemini quota rows on each gemini card. They are the account-level Antigravity windows, labelled
+    "Antigravity usage (5 hours)" and "Antigravity weekly limit" (owner order, 7 Dec 2026), read from the same `retrieveUserQuotaSummary` source that the
+    hold and the reserve check use. The account has no per-model quota: the page shows no per-model row. A failed read or a dead login is an honest
+    error row, never a zero. Tests: `test/server/gemini-antigravity-limits.test.ts`, `apps/web/test/gemini-account-windows.e2e.ts`.
     Each available row shows a whole percent and a popover with two decimal places.
     An absent Gemini window shows "Unavailable". Third-party windows stay in the API and CLI.
     The page also shows the credit balance, holds and errors that the gateway reports.

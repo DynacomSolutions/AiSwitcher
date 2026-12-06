@@ -23,8 +23,6 @@ export interface GatewayLimitRow {
   stale?: boolean;
   maxUtilization?: number;
   windows?: Array<{ label: string; utilization: number; resetsAt?: string; model?: string }>;
-  /** Gemini (Antigravity): the quota of each model, read by the gateway from `fetchAvailableModels`. The console shows these rows and no aggregate window. */
-  modelQuota?: Array<{ model: string; utilization: number; resetsAt?: string }>;
   extraUsage?: ExtraUsageInfo;
   manualReset?: ManualResetInfo;
   /** The gateway found the stored login dead (the provider refused its refresh token). */
@@ -71,6 +69,15 @@ function windowDisplay(provider: string, label: string, model?: string): { label
     const name = model ?? scoped?.[1];
     if (scoped || model) return { label: `week (${name ?? "scoped"})`, category: "week", ...(name ? { model: name } : {}) };
     return { label, category: categorizeByLabel(label) };
+  }
+  if (provider === "gemini") {
+    // The account-level Antigravity usage has two limits, the 5-hour one and the weekly one (the gateway reads them from `retrieveUserQuotaSummary`, the source of its hold and reserve check); the console labels them "Antigravity" (owner order, 7 Dec 2026). The scope
+    // (Gemini) rides in `model` for model matching. Any other label is not shown (see `mapGatewayLimitRow`).
+    // The third-party group is Google's "Claude and GPT models" group (bucket ids `3p-*`); its label names the group so two rows never
+    // look alike. Another scope (Argon) stays in the label in brackets.
+    const scope = model === undefined || model === "Gemini" ? "" : model === "Third-party" ? ", Claude and GPT models" : ` (${model})`;
+    if (label === "five-hour") return { label: `Antigravity usage (5 hours)${scope}`, category: "session", ...(model ? { model } : {}) };
+    if (label === "seven-day") return { label: `Antigravity weekly limit${scope}`, category: "week", ...(model ? { model } : {}) };
   }
   const approx = /^~(\d+)([dh])$/.exec(label);
   if (approx) return { label, category: categorizeByMinutes(Number(approx[1]) * (approx[2] === "d" ? 1440 : 60)) };
@@ -189,19 +196,6 @@ function parseHolds(raw: unknown): LimitHold[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-/** The per-model Antigravity quota of a gateway row as console windows: one per model id, sorted by id, malformed entries dropped. */
-function geminiModelWindows(raw: unknown): LimitWindow[] {
-  const best = new Map<string, LimitWindow>();
-  for (const v of Array.isArray(raw) ? raw : []) {
-    const m = v as Record<string, unknown> | null;
-    if (!m || typeof m.model !== "string" || m.model === "" || typeof m.utilization !== "number" || !Number.isFinite(m.utilization)) continue;
-    const next: LimitWindow = { label: m.model, category: "other", usedPercent: m.utilization, model: m.model, ...humanReset(typeof m.resetsAt === "string" ? m.resetsAt : undefined) };
-    const have = best.get(m.model);
-    if (!have || next.usedPercent > have.usedPercent) best.set(m.model, next);
-  }
-  return [...best.values()].sort((a, b) => a.label.localeCompare(b.label));
-}
-
 /** Options of the row mapping. `raw` keeps the redacted provider body on the row (`/api/limits?raw=1`); the default drops it. */
 export interface MapGatewayRowOptions {
   raw?: boolean;
@@ -215,12 +209,11 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
   const holds = parseHolds(r.holds);
   const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
   const windows: LimitWindow[] = [];
-  // Gemini = the Antigravity (agy) quota that the gateway serves and holds: the per-model figures. The aggregate Gemini web windows
-  // (`five-hour`, `seven-day`) are not Antigravity usage and never render as Gemini usage (owner order, 7 Dec 2026).
-  if (r.provider === "gemini") windows.push(...geminiModelWindows(r.modelQuota));
-  for (const rawWindow of r.provider === "gemini" ? [] : Array.isArray(r.windows) ? r.windows : []) {
+  for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;
     if (!w || typeof w.label !== "string" || typeof w.utilization !== "number" || !Number.isFinite(w.utilization)) continue;
+    // Gemini shows two limits only, the 5-hour and the weekly one. A per-model or other window, from a stale stored reading, is dropped.
+    if (r.provider === "gemini" && w.label !== "five-hour" && w.label !== "seven-day") continue;
     const model = typeof w.model === "string" && w.model ? w.model : undefined;
     const display = windowDisplay(r.provider, w.label, model);
     windows.push({
@@ -240,7 +233,7 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
       windows: [],
       ...(resetOnly ? { manualReset: resetOnly } : {}),
       status: "unavailable",
-      error: typeof r.error === "string" && r.error ? r.error : r.provider === "gemini" && r.status !== "unavailable" ? "the gateway sent no per-model Antigravity quota for this login" : "no usage reading from the gateway yet",
+      error: typeof r.error === "string" && r.error ? r.error : "no usage reading from the gateway yet",
       ...(capturedAt ? { capturedAt } : {}),
       ...(plan ? { plan } : {}),
     };
@@ -259,6 +252,7 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
     ...(plan ? { plan } : {}),
     ...(noSessionLimit ? { noSessionLimit: true as const } : {}),
     ...(options.raw && providerBody !== undefined ? { providerBody, ...(providerBodyAt ? { providerBodyAt } : {}) } : {}),
+    ...(r.provider === "gemini" && typeof r.note === "string" && r.note !== "" ? { note: r.note } : {}),
     // "rate-limited" with a figure is a live reading at 100% (codex/kimi/zai) or a stale claude backoff (stale: true).
     status: r.stale === true ? "cached" : "live",
     // A cached reading says why it is not fresh (the gateway's newest failed read), so the card does not hide it.

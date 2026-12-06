@@ -130,7 +130,7 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
   return (
     <div className="space-y-4" data-slot="limit-block">
       {gemini && !result.identity.swapPool ? (
-        <GeminiWindows windows={unavailable ? [] : result.windows} holds={result.holds} />
+        <GeminiWindows windows={unavailable ? [] : result.windows} />
       ) : !unavailable && result.windows.length > 0 ? (
         <div className="space-y-4">
           {result.noSessionLimit && !result.windows.some((w) => w.category === "session") ? <NoSessionLimitRow /> : null}
