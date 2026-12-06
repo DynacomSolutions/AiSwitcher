@@ -289,7 +289,7 @@ const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity!
 /** The pool app name and the pin app name patterns of src/t3/instances/plan.ts. */
 export const poolAppName = (provider: string): string => `agents-${provider}`;
 
-const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
+export const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
 export const pinAppName = (provider: string, identity: string): string => `t3-${provider}-${identity}`;
 
 const APP_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -683,7 +683,8 @@ export class GatewayAppsEnsurer {
       const put = await admin.call("PUT", `/apps/${name}`, { owner, namespace, provider, style: ENSURE_PROVIDERS[provider]!.style, target, consumer: target.kind === "pin" ? PIN_CONSUMER : POOL_CONSUMER }, [409], { "if-none-match": "*" });
       if (put.status !== 201) {
         // Another replica created the name between the read and the write (409): it also mints the token. Check what it made.
-        const now = (await find(parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER).filter((a) => a.name === name))) ?? (await find(parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER)));
+        const again = parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER);
+        const now = (await find(again.filter((a) => a.name === name))) ?? (await find(again));
         if (now) result.existing.push({ name: now.name, provider, target });
         else fail(`the standard name ${name} was taken a moment ago by another app with another target`);
         return;

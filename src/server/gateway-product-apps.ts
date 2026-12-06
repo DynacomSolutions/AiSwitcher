@@ -1,6 +1,7 @@
 import { mintedToken } from "../cli/gateway/apps.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { POOL_CONSUMER } from "../t3/instances/plan.ts";
+import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "./gateway-ensure.ts";
 import { adminError, adminFor, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { HttpError } from "./types.ts";
 
@@ -15,9 +16,10 @@ import { HttpError } from "./types.ts";
  *  - Create is create-only (`If-None-Match: *`). Only the caller whose PUT answers 201 mints the first token.
  *  - Limits (models, dailyTokens, reservePercent) are copied from `agents-<provider>`: same pool, same limits, no broader access.
  *  - Ownership: an app made here carries the owner marker `PRODUCT_APP_OWNER` (no app name can produce it) and the namespace of
- *    `agents-<provider>`. Only such an app is ever returned a token again. Any other same-named app answers 409 and stays unchanged.
+ *    `agents-<provider>` (or the pool namespace, so the ensurer's namespace move never orphans it). Only such an app is ever returned a token again. Any other same-named app answers 409 and stays unchanged.
  *  - An existing app mints nothing unless `rotate` is true. One exception: a marked app with no usable token (a mint that failed
- *    after the create) gets its first token, so a failed mint recovers on the next call.
+ *    after the create) gets its first token once it is older than EMPTY_APP_GRACE_MS (a younger one answers 409, so parallel first calls mint one token).
+ *    Two parallel recovery calls after a failed mint, or two parallel `rotate: true` calls, can still mint two tokens.
  *  - Only products named in AIS_CONSOLE_PRODUCT_APPS (comma list, deployment config) are allowed. Unset or empty refuses all (403).
  */
 
@@ -115,9 +117,15 @@ export async function ensureProductApp(req: ProductAppRequest, deps: ProductAppD
     const cur = (await admin.call("GET", `/apps/${app}`)).json;
     const ct = cur.target as { kind?: unknown } | undefined;
     if (cur.state === "revoked") throw new HttpError(409, `the app ${app} is revoked; a revoked app is final`);
-    if (cur.owner !== PRODUCT_APP_OWNER || cur.provider !== req.provider || ct?.kind !== "pool" || cur.namespace !== namespace) throw new HttpError(409, `the app ${app} exists but was not made by this route; it is left unchanged`);
-    if (req.rotate || hasNoUsableToken(cur, Date.now())) {
-      const recovering = !req.rotate;
+    if (cur.owner !== PRODUCT_APP_OWNER || cur.provider !== req.provider || ct?.kind !== "pool" || ![namespace, poolAppsNamespace()].includes(str(cur.namespace))) throw new HttpError(409, `the app ${app} exists but was not made by this route; it is left unchanged`);
+    const now = (deps.now ?? Date.now)();
+    const recovering = !req.rotate && hasNoUsableToken(cur, now);
+    if (recovering) {
+      // A young empty app is most likely a create whose mint is still running in another call: wait, never mint a second token.
+      const created = typeof cur.createdAt === "string" ? Date.parse(cur.createdAt) : NaN;
+      if (!Number.isNaN(created) && now - created < EMPTY_APP_GRACE_MS) throw new HttpError(409, `the app ${app} was created a moment ago and its token is still being made; retry in a few minutes`);
+    }
+    if (req.rotate || recovering) {
       const minted = await mint();
       audit(recovering ? "recovered" : "rotated");
       return result(recovering ? "recovered" : "rotated", minted);

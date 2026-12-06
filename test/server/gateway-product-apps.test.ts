@@ -2,6 +2,7 @@ import { describe, expect, test, spyOn } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
 import { ensureProductApp, parseProductAppRequest } from "../../src/server/gateway-product-apps.ts";
 import { GATEWAY_PROVIDERS } from "../../src/gateway/types.ts";
+import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "../../src/server/gateway-ensure.ts";
 import { consoleHaRoute } from "../../src/server/console-ha.ts";
 
 const ADMIN = { url: "http://admin.example.test", token: "admin-token-SYNTHETIC_FIXTURE" };
@@ -16,7 +17,7 @@ function fakeAdmin() {
   apps.set("t3-claude-alice", { name: "t3-claude-alice", owner: "owner1", namespace: "ns1", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "alice" }, state: "active" });
   const calls: { method: string; path: string; body?: unknown }[] = [];
   const minted: string[] = [];
-  const control = { failMint: false };
+  const control = { failMint: false, now: Date.parse("2026-12-07T00:00:00.000Z"), mintDelayMs: 0 };
   let n = 0;
   const doFetch = (async (input: unknown, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -30,10 +31,11 @@ function fakeAdmin() {
     }
     if (method === "PUT") {
       if (new Headers(init?.headers).get("if-none-match") === "*" && apps.has(name)) return Response.json({ error: "exists" }, { status: 409 });
-      apps.set(name, { name, state: "active", tokens: [], ...body });
+      apps.set(name, { name, state: "active", tokens: [], createdAt: new Date(control.now).toISOString(), ...body });
       return Response.json(apps.get(name), { status: 201 });
     }
     if (method === "POST" && url.pathname.endsWith("/tokens")) {
+      if (control.mintDelayMs) await new Promise((r) => setTimeout(r, control.mintDelayMs));
       if (control.failMint) return Response.json({ error: "mint failed" }, { status: 500 });
       const token = `gw_tok${++n}_SYNTHETIC_FIXTURE`;
       minted.push(token);
@@ -47,7 +49,7 @@ function fakeAdmin() {
 }
 
 const call = (f: ReturnType<typeof fakeAdmin>, product: string, provider: string, rotate = false, logs: string[] = []) =>
-  ensureProductApp({ product, provider, rotate }, { admin: ADMIN, fetch: f.doFetch, log: (l) => logs.push(l) });
+  ensureProductApp({ product, provider, rotate }, { admin: ADMIN, fetch: f.doFetch, log: (l) => logs.push(l), now: () => f.control.now });
 
 describe("product pool apps", () => {
   test("creates the seven ergon apps with the agents-* wiring, one token each, and no token in logs or console output", async () => {
@@ -229,6 +231,9 @@ describe("product pool apps: review fixes", () => {
     await expect(call(f, "ergon", "claude")).rejects.toBeDefined();
     expect(f.apps.has("ergon-claude")).toBe(true);
     f.control.failMint = false;
+    // Inside the grace a retry waits; after it the retry recovers.
+    await expect(call(f, "ergon", "claude")).rejects.toMatchObject({ status: 409 });
+    f.control.now += EMPTY_APP_GRACE_MS + 1;
     const r = await call(f, "ergon", "claude");
     expect(r.state).toBe("recovered");
     expect(r.token).toBeTruthy();
@@ -236,6 +241,24 @@ describe("product pool apps: review fixes", () => {
     expect(again.state).toBe("existed");
     expect(again.token).toBeUndefined();
     expect(f.minted.length).toBe(1);
+  });
+
+  test("N1: three parallel first calls mint exactly one token", async () => {
+    const f = fakeAdmin();
+    f.control.mintDelayMs = 20;
+    const results = await Promise.allSettled([call(f, "ergon", "claude"), call(f, "ergon", "claude"), call(f, "ergon", "claude")]);
+    expect(f.minted.length).toBe(1);
+    expect(results.filter((r) => r.status === "fulfilled" && r.value.state === "created").length).toBe(1);
+    expect(results.filter((r) => r.status === "rejected").every((r) => (r as PromiseRejectedResult).reason.status === 409)).toBe(true);
+  });
+
+  test("Q2: a product app survives the ensurer's namespace move to the pool namespace", async () => {
+    const f = fakeAdmin();
+    await call(f, "ergon", "codex");
+    f.apps.get("ergon-codex")!.namespace = poolAppsNamespace();
+    f.control.now += EMPTY_APP_GRACE_MS + 1;
+    const r = await call(f, "ergon", "codex", true);
+    expect(r.state).toBe("rotated");
   });
 
   test("the route response carries the new state and the token only once", async () => {

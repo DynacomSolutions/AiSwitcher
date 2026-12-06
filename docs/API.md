@@ -773,7 +773,10 @@ as consumer and the owner marker `ais-console-product`. It answers
 `Cache-Control: no-store`. `state` is `created` (new app, one new token in `token`), `existed` (no token), `rotated`
 (`rotate: true`: one new token, old tokens keep working for the overlap) or `recovered` (the app made by this route has no
 usable token because the mint failed after the create: the call mints its first one). A mint that fails after the create
-answers an error; repeat the same call to recover. Two parallel `rotate: true` calls mint two tokens. The token is
+answers an error; repeat the same call to recover. Recovery waits until the app is older than 5 minutes (a younger empty app
+answers 409 "retry"), so parallel first calls mint one token. Two parallel recovery calls after a failed mint, and two
+parallel `rotate: true` calls, can each mint a token. The namespace may be the one of `agents-<provider>` or the pool
+namespace. The token is
 returned once. It is never logged, never written to a kube Secret and never written to `~/.secrets`. An existing app
 without the owner marker, in another namespace or with another provider or target answers 409 and stays unchanged.
 Bad input answers 400. Gateway 400 and 409 answers keep their status. The route needs the console bearer in EVERY mode
