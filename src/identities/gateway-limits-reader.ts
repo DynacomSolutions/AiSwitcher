@@ -71,13 +71,13 @@ function windowDisplay(provider: string, label: string, model?: string): { label
     return { label, category: categorizeByLabel(label) };
   }
   if (provider === "gemini") {
-    // The Gemini web usage page shows two limits, "Current usage" (5 hours) and "Weekly limit"; the console uses its words. The scope
+    // The account-level Antigravity usage has two limits, the 5-hour one and the weekly one (the gateway reads them from `retrieveUserQuotaSummary`, the source of its hold and reserve check); the console labels them "Antigravity" (owner order, 7 Dec 2026). The scope
     // (Gemini) rides in `model` for model matching. Any other label is not shown (see `mapGatewayLimitRow`).
     // The third-party group is Google's "Claude and GPT models" group (bucket ids `3p-*`); its label names the group so two rows never
     // look alike. Another scope (Argon) stays in the label in brackets.
     const scope = model === undefined || model === "Gemini" ? "" : model === "Third-party" ? ", Claude and GPT models" : ` (${model})`;
-    if (label === "five-hour") return { label: `Current usage (5 hours)${scope}`, category: "session", ...(model ? { model } : {}) };
-    if (label === "seven-day") return { label: `Weekly limit${scope}`, category: "week", ...(model ? { model } : {}) };
+    if (label === "five-hour") return { label: `Antigravity usage (5 hours)${scope}`, category: "session", ...(model ? { model } : {}) };
+    if (label === "seven-day") return { label: `Antigravity weekly limit${scope}`, category: "week", ...(model ? { model } : {}) };
   }
   const approx = /^~(\d+)([dh])$/.exec(label);
   if (approx) return { label, category: categorizeByMinutes(Number(approx[1]) * (approx[2] === "d" ? 1440 : 60)) };

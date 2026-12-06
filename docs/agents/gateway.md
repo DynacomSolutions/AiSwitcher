@@ -1091,7 +1091,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Identities page shows two Gemini quota rows on each gemini card.
+    The console Identities page shows two Gemini quota rows on each gemini card. They are the account-level Antigravity windows, labelled
+    "Antigravity usage (5 hours)" and "Antigravity weekly limit" (owner order, 7 Dec 2026), read from the same `retrieveUserQuotaSummary` source that the
+    hold and the reserve check use. The account has no per-model quota: the page shows no per-model row. A failed read or a dead login is an honest
+    error row, never a zero. Tests: `test/server/gemini-antigravity-limits.test.ts`, `apps/web/test/gemini-account-windows.e2e.ts`.
     Each available row shows a whole percent and a popover with two decimal places.
     An absent Gemini window shows "Unavailable". Third-party windows stay in the API and CLI.
     The page also shows the credit balance, holds and errors that the gateway reports.

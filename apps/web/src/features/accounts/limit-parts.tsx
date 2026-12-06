@@ -113,8 +113,8 @@ export function CompactWindow({ window }: { window: LimitWindow }) {
 }
 
 const GEMINI_WINDOWS = [
-  { category: "session", label: "Current usage (5 hours)" },
-  { category: "week", label: "Weekly limit" },
+  { category: "session", label: "Antigravity usage (5 hours)" },
+  { category: "week", label: "Antigravity weekly limit" },
 ] as const;
 
 export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
