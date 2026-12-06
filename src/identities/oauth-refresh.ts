@@ -125,7 +125,7 @@ export const REFRESH_TIMEOUT_MS = 15_000;
 const NOT_SENT_CODES = new Set([
   "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ConnectionRefused", "FailedToOpenSocket", "ENETUNREACH", "EHOSTUNREACH",
   "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
-  "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_NOT_YET_VALID", "CERT_UNTRUSTED", "ERR_SSL_WRONG_VERSION_NUMBER", "ERR_SSL_PROTOCOL_ERROR",
+  "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_NOT_YET_VALID", "CERT_UNTRUSTED",
 ]);
 
 function errorCodes(err: unknown): string[] {
@@ -193,6 +193,8 @@ export async function postRefreshTokenGrant(
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: new URLSearchParams(body),
       signal: AbortSignal.timeout(deps.timeoutMs ?? REFRESH_TIMEOUT_MS),
+      // A token endpoint never redirects. Following one would send the refresh token to another place, or send it again and again.
+      redirect: "error",
     });
   } catch (err) {
     const kind = unknownKindOfRejection(err);
@@ -1175,6 +1177,11 @@ async function refreshGrantUnlocked(
         beforeFingerprint,
         err.oauthCode,
       );
+    }
+    // Anything else that fails after the request went out (a bug in the answer mapping, a raw TypeError) is an unknown outcome:
+    // the provider may have rotated the token. It must never reach the guard as a plain failure that allows a resend.
+    if (!(err instanceof OAuthRefreshError)) {
+      throw new OAuthRefreshError("token request ended with an unexpected error; the outcome of the refresh is unknown", false, undefined, undefined, true, undefined, "bad-answer");
     }
     throw err;
   }

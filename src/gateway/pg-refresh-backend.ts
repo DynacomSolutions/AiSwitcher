@@ -175,7 +175,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       throw new SwapLockError(`refresh lock for ${account.provider}/${account.identity} busy for ${timeoutMs} ms`, lockName(account), true);
     }
     try {
-      const handle = await this.acquireSlot(account, Math.max(1, timeoutMs - (Date.now() - queuedAt)), queuedAt);
+      const handle = await this.acquireSlot(account, Math.max(1, timeoutMs - (Date.now() - queuedAt)), queuedAt, behindHolder);
       this.active.set(key, Date.now());
       let freed = false;
       const free = (): void => {
@@ -201,14 +201,15 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     }
   }
 
-  private async acquireSlot(account: RefreshAccount, timeoutMs: number, queuedAt: number): Promise<RefreshLockHandle> {
+  private async acquireSlot(account: RefreshAccount, timeoutMs: number, queuedAt: number, alreadyCounted: boolean): Promise<RefreshLockHandle> {
     const name = lockName(account);
     const started = queuedAt;
     const deadline = Date.now() + timeoutMs;
     await this.takeSlot(deadline, account);
     let conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
     let contended = this.holders >= this.maxHolders && Date.now() - started > 0;
-    let busyCounted = false;
+    // The busy counter counts once per acquire: a wait behind a holder in this process was counted already.
+    let busyCounted = alreadyCounted;
     const countBusy = (): void => {
       if (busyCounted) return;
       busyCounted = true;

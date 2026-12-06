@@ -327,6 +327,8 @@ export async function refreshKimiOAuthToken(
         refresh_token: credentials.refresh_token!,
       }),
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      // A token endpoint never redirects. Following one would send the refresh token to another place, or send it again and again.
+      redirect: "error",
     });
   } catch (err) {
     // Same rule as the other providers: a rejection that may come after the request was sent is an unknown outcome.
@@ -349,7 +351,10 @@ export async function refreshKimiOAuthToken(
   }
   let body: { access_token?: string; refresh_token?: string; expires_in?: number };
   try {
-    body = (await response.json()) as typeof body;
+    const wire = (await response.json()) as unknown;
+    // `null`, an array or a bare value is no token answer: the outcome of the refresh is unknown, as for the other providers.
+    if (wire === null || typeof wire !== "object" || Array.isArray(wire)) throw new Error("not an object");
+    body = wire as typeof body;
   } catch {
     throw new OAuthRefreshError("token endpoint answered success but the body could not be read; the outcome of the refresh is unknown", false, undefined, undefined, true, undefined, "bad-answer");
   }

@@ -697,7 +697,7 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
         for (const e of rows.filter((x) => x.outcome === undefined)) {
           const recorded = e.attemptId && lock.attemptOutcome ? await bounded(lock.attemptOutcome(e.attemptId), callMs, "refresh journal").catch(() => undefined) : undefined;
           if (settledLocally.has(e.id) || (recorded !== undefined && NOT_SENT_OUTCOMES.has(recorded))) {
-            await resolveClaim(e.id, "failed", undefined, "not-sent").catch(() => undefined);
+            await resolveClaim(e.id, "failed", undefined, "no-rotation").catch(() => undefined);
             continue;
           }
           unresolved.push(e);

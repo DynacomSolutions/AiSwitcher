@@ -3567,7 +3567,12 @@ sent counts as an unknown outcome: a timeout, a reset or broken pipe, any 5xx an
 no `access_token`. The same rule holds for Kimi. Only a DNS failure, a refused connection or a TLS certificate failure before any request
 byte proves nothing was sent; those retry. The journal code is `timeout`, `reset`, `server-error` or `bad-answer`. Each claim row
 carries `attempt_id`; an open claim whose attempt row ends as `failed`, `retryable`, `aborted-by-shutdown` or `refused-*` sent nothing and is
-closed as `failed:not-sent` on any replica (a claim INSERT that commits after its client timeout, a failed result write).
+closed as `failed:no-rotation` on any replica (a claim INSERT that commits after its client timeout, a failed result write). `no-rotation` also covers
+a plain 3xx or 4xx refusal: the request went out, but the provider rotated nothing.
+Any error that is not an `OAuthRefreshError` after the send (a bug in the answer mapping) is also an unknown outcome (`bad-answer`).
+Both token requests use `redirect: "error"`: a token endpoint never redirects, and a redirect would send the refresh token to another place
+or send it again (the resulting error is an unknown outcome, `reset`). Only certificate codes count as a TLS failure before any request
+byte; `EPROTO` and `ERR_SSL_*` count as unknown.
 Known trade-offs: during a rollout an old replica still resends an at-risk token (roll when no Claude login is near its refresh, and do
 not roll back below this version without accepting that risk). A connect-phase timeout counts as sent, because fetch does not say whether
 the socket connected.

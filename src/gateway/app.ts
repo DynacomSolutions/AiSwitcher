@@ -2775,6 +2775,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       record(identity, "client_aborted", 499, undefined, false, undefined, model);
       return new Response(null, { status: 499 });
     }
+    if (err instanceof GatewayCredentialError && err.code === "refresh-lock-timeout" && (err.cause as { why?: unknown } | undefined)?.why === "shutdown") {
+      // This replica is stopping and starts no refresh: the same retryable answer as the drain, so the client retries on another replica.
+      record(identity, "rejected", 503, undefined, false, undefined, model, "refresh_draining");
+      return providerError(style, 503, "gateway is draining", "hold_drained");
+    }
     if (err instanceof GatewayCredentialError) {
       // The stable code (login-dead, refresh-failed, ...) goes in the log row, so a 502 names its cause.
       record(identity, "credential_error", 502, undefined, false, undefined, model, `credential:${err.code}`);
