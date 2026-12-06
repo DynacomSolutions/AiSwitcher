@@ -1214,7 +1214,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [
       INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" }),
     ]), { members: ["a"], usageSource: serving });
-    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("300");
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
     const admin = createAdminApp({
       store: r.store, adminToken: ADMIN, now: () => new Date(now),
       poolMembers: async (provider) => provider === "gemini" ? ["a"] : [],
@@ -1240,7 +1240,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
       res.headers.set("retry-after", "17");
       return res;
     }, { members: ["a"] });
-    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("300");
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
     const room = (at: number, model = "Gemini", utilization = 10): PoolUsage => ({
       status: "live", capturedAt: new Date(at).toISOString(), windows: [{ label: "five-hour", utilization, model }],
     });
@@ -1254,7 +1254,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     for (const reading of rejectedReadings) {
       r.clock = T0 + 10_000;
       r.readings.set("a", reading);
-      expect((await r.call("gemini-4-neon")).headers.get("retry-after")).toBe("300");
+      expect((await r.call("gemini-4-neon")).headers.get("retry-after")).toBe("3590");
     }
     expect(r.who()).toEqual(["a"]);
     r.clock = T0 + 12_000;
@@ -1342,7 +1342,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
         await timer.promise;
       },
     });
-    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("300");
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
     const generation = r.state.quotaGeneration("a", "Gemini")!;
     r.clock = T0 + 61_000;
     r.readings.set("a", {
@@ -1524,7 +1524,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     const res = await r.call();
     expect(res.status).toBe(429);
     expect(res.headers.get("x-ais-gateway-error")).toBe("provider_limit");
-    expect(res.headers.get("retry-after")).toBe("300");
+    expect(res.headers.get("retry-after")).toBe("3600");
     const body = (await res.json()) as { error: { code: number; status: string; message: string } };
     expect(body.error.code).toBe(429);
     expect(body.error.status).toBe("RESOURCE_EXHAUSTED");
@@ -1535,7 +1535,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     const again = await r.call();
     expect(again.status).toBe(429);
     expect(again.headers.get("x-ais-gateway-error")).toBe("provider_limit");
-    expect(again.headers.get("retry-after")).toBe("300");
+    expect(again.headers.get("retry-after")).toBe("3600");
     expect(r.who()).toEqual(["a", "b"]);
     const rows = await r.rows();
     expect(rows.at(-1)).toMatchObject({ status: "rejected", httpStatus: 429 });
@@ -2005,12 +2005,12 @@ describe("gemini limits: usage limits act like the other providers", () => {
     if (newerHard) {
       full = true;
       const later = await r.call("gemini-4-neon");
-      expect(later.headers.get("retry-after")).toBe("300");
+      expect(later.headers.get("retry-after")).toBe("3600");
     }
     wakeFlash.resolve();
     const result = await flash;
     expect(result.status).toBe(newerHard ? 429 : 200);
-    expect(result.headers.get("retry-after")).toBe(newerHard ? "300" : null);
+    expect(result.headers.get("retry-after")).toBe(newerHard ? "3600" : null);
     expect(r.who()).toEqual(["a", "a", "a", "a"]);
   });
 
@@ -2040,7 +2040,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     });
     const res = await r.call("gemini-4-neon");
     expect(res.status).toBe(429);
-    expect(res.headers.get("retry-after")).toBe("300");
+    expect(res.headers.get("retry-after")).toBe("3600");
     expect(r.who()).toEqual(["a"]);
   });
 
@@ -2606,7 +2606,7 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     expect(res.headers.get("x-ais-gateway-error")).toBe("provider_limit");
     const body = (await res.json()) as { error: { details?: Array<Record<string, unknown>> } };
     expect(body.error.details).toEqual([{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: `${Number(res.headers.get("retry-after"))}s` }]);
-    expect(res.headers.get("retry-after")).toBe("300");
+    expect(res.headers.get("retry-after")).toBe("3600");
     const rate = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("5s")]), { members: ["a"] });
     const own = await rate.call();
     const ownBody = (await own.json()) as { error: { details?: Array<Record<string, unknown>> } };
