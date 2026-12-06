@@ -795,7 +795,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     line({ event: "codex_reset_request" });
     const result = await observeReset(() => spend(identity, requestId)).catch((error: unknown) => {
       const status = error instanceof HttpError ? error.status : 500;
-      line({ event: "codex_reset_outcome", outcome: "error", code: `http_${status}`, status, durationMs: Date.now() - started, message: error instanceof Error ? error.message.slice(0, 200) : "reset failed" });
+      line({ event: "codex_reset_outcome", outcome: "error", code: error instanceof HttpError && error.code ? error.code : `http_${status}`, status, durationMs: Date.now() - started, message: error instanceof Error ? error.message.slice(0, 200) : "reset failed" });
       throw error;
     });
     line({ event: "codex_reset_outcome", outcome: result.result, code: null, status: 200, durationMs: Date.now() - started });

@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useRef } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 
 import {
@@ -15,6 +15,7 @@ import {
 import { qk } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { spendCreditSentence } from "@/lib/codex-reset";
+import { createResetSubmit } from "@/lib/reset-submit";
 import type { LimitFetchStatus, LimitsResponse, LimitWindow, ResetGrant, ToolLimitResult, UseCodexResetResult, UseResetResult } from "@/types/api";
 
 export const GRANT_KIND: Record<ResetGrant["kind"], string> = { full: "Full", fable: "Fable only", other: "Other" };
@@ -104,8 +105,7 @@ export function UseResetDialog({ identity, grant, onClose }: { identity: string;
 
 export function UseCodexResetDialog({ identity, availableCount, lastKnown, readAt, onClose }: { identity: string; availableCount: number; lastKnown: boolean; readAt?: string; onClose: () => void }) {
   const qc = useQueryClient();
-  const submitted = useRef(false);
-  const requestId = useRef<string | null>(null);
+  const [submit] = useState(() => createResetSubmit());
   const mutation = useMutation({
     mutationFn: (redeemRequestId: string) => api.useCodexReset(identity, redeemRequestId),
     retry: false,
@@ -146,6 +146,8 @@ export function UseCodexResetDialog({ identity, availableCount, lastKnown, readA
       onClose();
     },
     onError: () => {
+      // The error text says to press the button again: free it, and keep the request ID so the retry cannot spend a second credit.
+      submit.fail();
       void qc.invalidateQueries({ queryKey: qk.limits });
       void qc.invalidateQueries({ queryKey: qk.poolsUsage });
     },
@@ -165,13 +167,12 @@ export function UseCodexResetDialog({ identity, availableCount, lastKnown, readA
         <AlertDialogFooter>
           <AlertDialogCancel disabled={mutation.isPending}>Cancel</AlertDialogCancel>
           <AlertDialogAction
-            disabled={mutation.isPending || submitted.current}
+            disabled={mutation.isPending}
             onClick={(event) => {
               event.preventDefault();
-              if (submitted.current || mutation.isPending) return;
-              submitted.current = true;
-              requestId.current ??= crypto.randomUUID();
-              mutation.mutate(requestId.current);
+              if (mutation.isPending) return;
+              const id = submit.begin();
+              if (id) mutation.mutate(id);
             }}
           >
             {mutation.isPending ? "Using reset…" : "Confirm use reset"}

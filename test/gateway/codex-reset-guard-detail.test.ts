@@ -7,7 +7,11 @@ import { createAdminApp } from "../../src/gateway/admin.ts";
 import { consumeCodexResetForIdentity } from "../../src/gateway/account.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { PgRefreshBackend } from "../../src/gateway/pg-refresh-backend.ts";
+import { HttpError } from "../../src/server/types.ts";
 import { useCodexResetViaGateway } from "../../src/server/gateway-limits.ts";
+import { createApp } from "../../src/server/app.ts";
+import { guardBusyText } from "../../src/gateway/admin.ts";
+import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 
 const ADMIN = "SYNTHETIC_FIXTURE_admin";
 const IDENTITY = "codex-SYNTHETIC_FIXTURE-member";
@@ -132,5 +136,53 @@ describe("a Codex reset when the refresh guard has no free slot", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("the console route and the credential path", () => {
+  const headers = { Host: "127.0.0.1:47129", "X-AIS-Console": "1", "content-type": "application/json" };
+  const consoleApp = (spend: () => Promise<unknown>) => createApp({
+    token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(),
+    codexUseReset: spend as never,
+  });
+  const busy = () => Promise.reject(new HttpError(503, "refresh lock for codex/x: no free guard connection (max 1; held by claude/a 5s; 0 waiting). No credit was spent. Wait a minute and press the button again.", "refresh_lock_busy"));
+
+  test("the console route keeps status 503, the body with its code, and logs the code", async () => {
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const res = await consoleApp(busy).request(`/api/limits/codex/${IDENTITY}/resets/use`, { method: "POST", headers, body: JSON.stringify({ redeemRequestId: REQUEST_ID }) });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchInlineSnapshot(`
+        {
+          "code": "refresh_lock_busy",
+          "error": "refresh lock for codex/x: no free guard connection (max 1; held by claude/a 5s; 0 waiting). No credit was spent. Wait a minute and press the button again.",
+        }
+      `);
+      const lines = info.mock.calls.map((c) => JSON.parse(String(c[0])) as Record<string, unknown>);
+      expect(lines.map((l) => l.event)).toEqual(["codex_reset_request", "codex_reset_outcome"]);
+      expect(lines[1]).toMatchObject({ identity: IDENTITY, requestId: REQUEST_ID, outcome: "error", code: "refresh_lock_busy", status: 503 });
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  test("a guard timeout inside creds.get gets the same 503, code and hint", async () => {
+    const app = createAdminApp({
+      store: new MemoryGatewayStore(), adminToken: ADMIN, now: () => new Date(), instances: { namespaces: [], log() {} }, resetEventLog: () => {},
+      spendCodexReset: async (identity) => { throw new GatewayCredentialError("refresh-lock-timeout", "codex", identity); },
+    });
+    const res = await app.request(`/limits/codex/${IDENTITY}/resets/use`, { method: "POST", headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, body: JSON.stringify({ redeemRequestId: REQUEST_ID }) });
+    expect(res.status).toBe(503);
+    const body = await res.json() as { error: string; code: string };
+    expect(body.code).toBe("refresh_lock_busy");
+    expect(body.error).toContain("No credit was spent. Wait a minute and press the button again.");
+  });
+
+  test("a long holder list is cut at a whole name and keeps its closing bracket", () => {
+    const names = Array.from({ length: 12 }, (_, i) => `codex/long-identity-name-${i} 59s`).join(", ");
+    const out = guardBusyText(`refresh lock for codex/x: no free guard connection (max 3; held by ${names}; 0 waiting)`);
+    expect(out.length).toBeLessThanOrEqual(300);
+    expect(out).toMatch(/, \.\.\.\)\. No credit was spent\./);
+    expect(out).not.toMatch(/long-identity-name-\d+ 5\.\.\./);
   });
 });

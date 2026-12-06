@@ -27,6 +27,7 @@ import type { AutoResetStore } from "./auto-reset-store.ts";
 import type { AutoResetPool } from "./auto-reset.ts";
 import { isEntryId, ModelsCheckTimeoutError, type ModelsCheckFilter, type ModelsCheckReport } from "./models-check.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
+import { GatewayCredentialError } from "./credentials.ts";
 import { claudeManualOutcome, codexResultOutcome, failureOutcome, parseResetLogQuery, resetActor, type ResetLogger, type ResetLogStore } from "./reset-log.ts";
 import {
   AUTO_RESET_PATH, AUTO_RESET_PROVIDERS, AUTO_RESET_UNSUPPORTED, AUTO_RESET_UNSUPPORTED_REASON, isAutoResetProvider,
@@ -359,6 +360,29 @@ export async function limitsIdentitiesWithMembers(
   return { names: [...names].sort(), members: poolNames };
 }
 
+const GUARD_HINT = ". No credit was spent. Wait a minute and press the button again.";
+/** True when the refresh guard was busy (no free slot or lock held): the failure came before any call to the provider. Also the `creds.get` path. */
+export function isGuardBusy(e: unknown): boolean {
+  if (e instanceof SwapLockError) return e.timedOut;
+  return e instanceof GatewayCredentialError && e.code === "refresh-lock-timeout";
+}
+/** Guard text plus the retry hint, cut at a whole name: the closing bracket of the holder list is kept. */
+export function guardBusyText(text: string, max = 300): string {
+  const room = max - GUARD_HINT.length;
+  if (text.length <= room) return text + GUARD_HINT;
+  const open = text.indexOf(" (");
+  if (open < 0) return text.slice(0, room - 3) + "..." + GUARD_HINT;
+  const parts = text.slice(open + 2).replace(/\)$/, "").split(", ");
+  let out = text.slice(0, open + 2);
+  const kept: string[] = [];
+  for (const part of parts) {
+    const next = out + [...kept, part].join(", ") + ", ...)";
+    if (next.length > room) break;
+    kept.push(part);
+  }
+  return out + kept.join(", ") + (kept.length < parts.length ? ", ...)" : ")") + GUARD_HINT;
+}
+
 export function createAdminApp(deps: AdminDeps): Hono {
   const { store } = deps;
   const read = deps.readStore ?? store;
@@ -638,14 +662,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
       return c.json(out);
     } catch (e) {
       void attempt?.finish(failureOutcome(e));
-      const lockBusy = e instanceof SwapLockError && e.timedOut;
+      const lockBusy = isGuardBusy(e);
       const status = (e as { status?: unknown }).status;
       const known = lockBusy ? 503 : status === 400 || status === 403 || status === 404 || status === 409 || status === 429 ? status : 502;
       const code = lockBusy ? "refresh_lock_busy" : typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : `http_${known}`;
       emit(JSON.stringify({ event: "codex_reset_outcome", ...base, outcome: "error", code, status: known, durationMs: Date.now() - started, message: e instanceof Error ? e.message.slice(0, 200) : "reset failed" }));
       // A busy guard failed before any POST to OpenAI: no credit was spent, and the same request ID is safe to send again.
       const text = e instanceof Error ? e.message : "reset failed";
-      return Response.json({ error: lockBusy ? `${text.slice(0, 220)}. No credit was spent. Wait a minute and press the button again.` : text.slice(0, 300), code }, { status: known });
+      return Response.json({ error: lockBusy ? guardBusyText(text) : text.slice(0, 300), code }, { status: known });
     }
   });
 
