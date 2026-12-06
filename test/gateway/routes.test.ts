@@ -1526,13 +1526,37 @@ describe("account API of the other providers", () => {
       await addApp("c", "codex", "openai", opts as never);
       for (const path of ["/backend-api/wham/accounts/check", "/wham/accounts/check", "//BACKEND-API/wham/accounts/check", "/backend-api/accounts/check/v4-2023-04-27"]) {
         seen.length = 0;
-        const res = await call("c", path);
+        const res = await call("c", path, { headers: { "chatgpt-account-id": "ais-c" } });
         expect(res.status).toBe(200);
         expect(seen).toHaveLength(0);
         const body = (await res.json()) as { default_account_id: string; accounts: Array<{ id: string; workspace_backend_origin: string }> };
         expect(body.default_account_id).toBe("ais-c");
         expect(body.accounts[0]!.id).toBe("ais-c");
         expect(body.accounts[0]!.workspace_backend_origin).toBe("NO_CONSTRAINT");
+      }
+    });
+  }
+  for (const [label, opts] of [["pool", undefined], ["pinned", { target: { kind: "pin", identity: "a" } }]] as const) {
+    test(`codex ${label}: ChatGPT app accounts/check reaches ChatGPT with the member's login, voice entitlement unchanged`, async () => {
+      await addApp("c", "codex", "openai", opts as never);
+      const voice = { accounts: { default: { account: { account_id: "acct" }, features: ["voice_mode", "advanced_voice"], entitlement: { has_active_subscription: true } } } };
+      reply = () => Response.json(voice);
+      for (const [path, want] of [["/backend-api/accounts/check/v4-2023-04-27", "/backend-api/accounts/check/v4-2023-04-27"], ["/backend-api/wham/accounts/check", "/backend-api/wham/accounts/check"]] as const) {
+        seen.length = 0;
+        const res = await call("c", path);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual(voice);
+        expect(seen).toHaveLength(1);
+        expect(new URL(seen[0]!.url).pathname).toBe(want);
+        expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-a");
+      }
+    });
+    test(`codex ${label}: a 401 and a 403 of ChatGPT accounts/check pass through`, async () => {
+      await addApp("c", "codex", "openai", opts as never);
+      for (const status of [401, 403]) {
+        reply = () => new Response("denied", { status });
+        const res = await call("c", "/backend-api/accounts/check/v4-2023-04-27");
+        expect(res.status).toBe(status);
       }
     });
   }

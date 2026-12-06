@@ -340,6 +340,18 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
   return undefined;
 }
 
+/**
+ * A served `accounts/check` answer is for the placeholder login of a codex client (its `chatgpt-account-id` is the app's placeholder id).
+ * Any other caller under `/backend-api` (the ChatGPT app: features, entitlements, voice) gets the member's real answer.
+ */
+export function chatgptCallerRoute(route: Route | undefined, app: string, headers: Headers, rest: string): Route | undefined {
+  if (route?.kind !== "serve" || route.name !== "codex-accounts-check") return route;
+  if (headers.get("chatgpt-account-id") === codexGatewayAccountId(app)) return route;
+  const { n } = classifiedPath(rest);
+  if (n?.nsegs[1] !== "backend-api") return route;
+  return { kind: "account", op: "forward", url: `${CODEX_BACKEND}/${n.segs.slice(2).join("/")}` };
+}
+
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 export interface ResetCreditsCache {
