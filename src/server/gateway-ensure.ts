@@ -17,6 +17,7 @@ import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/sto
 import { readSubqKey, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { loadRegistryFor } from "../gateway/credentials.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
+import { PRODUCT_APP_OWNER } from "./gateway-product-apps.ts";
 import { gatewayModeActive, readGatewaySubqState, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { isInstancePrefix, parseToken } from "../gateway/tokens.ts";
 import { PIN_CONSUMER, POOL_CONSUMER, instanceIdsForApp } from "../t3/instances/plan.ts";
@@ -288,7 +289,7 @@ const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity!
 /** The pool app name and the pin app name patterns of src/t3/instances/plan.ts. */
 export const poolAppName = (provider: string): string => `agents-${provider}`;
 
-const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
+export const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
 export const pinAppName = (provider: string, identity: string): string => `t3-${provider}-${identity}`;
 
 const APP_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -627,9 +628,12 @@ export class GatewayAppsEnsurer {
     };
     try {
       // A fresh read before every create, so a replica that created the app a moment ago is seen.
-      const apps = parseApps((await admin.call("GET", "/apps")).json);
-      const found = await find(apps);
+      // Product pool apps (`<product>-<provider>`, made by POST /api/gateway/apps/product) are not part of this design: they never
+      // stand in for `agents-<provider>`, whatever their name sorts like, and never set the owner or namespace of a new app.
+      const apps = parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER);
       const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
+      // The standard name first: an active app of that exact name serving the target is the one this pass checks.
+      const found = (await find(apps.filter((a) => a.name === name))) ?? (await find(apps));
       if (found) {
         result.existing.push({ name: found.name, provider, target });
         // An automatic pool app (standard name, pool target) belongs in the pool namespace. Move the record only: tokens stay as they are.
@@ -679,7 +683,8 @@ export class GatewayAppsEnsurer {
       const put = await admin.call("PUT", `/apps/${name}`, { owner, namespace, provider, style: ENSURE_PROVIDERS[provider]!.style, target, consumer: target.kind === "pin" ? PIN_CONSUMER : POOL_CONSUMER }, [409], { "if-none-match": "*" });
       if (put.status !== 201) {
         // Another replica created the name between the read and the write (409): it also mints the token. Check what it made.
-        const now = await find(parseApps((await admin.call("GET", "/apps")).json));
+        const again = parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER);
+        const now = (await find(again.filter((a) => a.name === name))) ?? (await find(again));
         if (now) result.existing.push({ name: now.name, provider, target });
         else fail(`the standard name ${name} was taken a moment ago by another app with another target`);
         return;

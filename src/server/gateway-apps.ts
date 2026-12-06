@@ -125,7 +125,7 @@ function timedFetch(deps: GatewayAppsDeps): typeof fetch {
   return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => inner(input, { ...init, signal: AbortSignal.timeout(ms) })) as typeof fetch;
 }
 
-async function adminFor(deps: GatewayAppsDeps): Promise<Admin> {
+export async function adminFor(deps: GatewayAppsDeps): Promise<Admin> {
   const cfg = await gatewayAdminConfig(deps);
   if (!cfg) throw new HttpError(503, "gateway admin is not configured on this console");
   return new Admin(cfg.url, cfg.token, timedFetch(deps));
@@ -138,7 +138,7 @@ function checkName(name: string): string {
 }
 
 /** Admin errors carry the admin's own reason; map them to a console status without leaking anything else. */
-function adminError(e: unknown): HttpError {
+export function adminError(e: unknown): HttpError {
   if (e instanceof HttpError) return e;
   const message = e instanceof Error ? e.message : String(e);
   const status = /\((\d{3})\)/.exec(message)?.[1];

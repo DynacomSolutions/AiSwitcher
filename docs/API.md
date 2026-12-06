@@ -762,6 +762,29 @@ minted token with `deliveryError`.
 
 `POST /api/gateway/apps/:name/revoke` revokes the app at once (final).
 
+`POST /api/gateway/apps/product` creates a product pool app `<product>-<provider>` (owner order, 7 Dec 2026). Body
+`{ product, provider, rotate? }`. `product` is 2 to 24 lowercase letters or digits; `agents` and `t3` are reserved.
+`provider` is one of the gateway providers. The product must be in the deployment list `AIS_CONSOLE_PRODUCT_APPS`
+(comma list); an unset or empty list refuses every product, and an unlisted product answers 403.
+The app copies provider, style, namespace and pool target from `agents-<provider>` (409 when that app is missing or
+revoked), and also its limits (`models`, `dailyTokens`, `reservePercent`), so it has the same access. It has the product
+as consumer and the owner marker `ais-console-product`. It answers
+`{ app, product, provider, style, target, consumer, state, token?, previousTokensExpireAt? }` with
+`Cache-Control: no-store`. `state` is `created` (new app, one new token in `token`), `existed` (no token), `rotated`
+(`rotate: true`: one new token, old tokens keep working for the overlap) or `recovered` (the app made by this route has no
+usable token because the mint failed after the create: the call mints its first one). A mint that fails after the create
+answers an error; repeat the same call to recover. Recovery waits until the app is older than 5 minutes (a younger empty app
+answers 409 "retry"), so parallel first calls mint one token. Two parallel recovery calls after a failed mint, and two
+parallel `rotate: true` calls, can each mint a token. The namespace may be the one of `agents-<provider>` or the pool
+namespace. The token is
+returned once. It is never logged, never written to a kube Secret and never written to `~/.secrets`. An existing app
+without the owner marker, in another namespace or with another provider or target answers 409 and stays unchanged.
+Bad input answers 400. Gateway 400 and 409 answers keep their status. The route needs the console bearer in EVERY mode
+(host console and portable console): a loopback same-uid peer or an allowed vhost with no bearer answers 401, and so does
+an app token. The `X-AIS-Console: 1` header is required. It also runs on the portable (HA) console. Each call writes one
+audit line `product=<p> provider=<p> app=<name> result=created|existed|rotated|recovered`. A separate bearer that no pod
+mounts is the stronger control and is a follow-up in the cluster repository.
+
 `POST /api/gateway/apps/ensure` creates the identity and pool apps that are missing (owner rule, 29 Nov). It uses the
 console mutation guard. Optional body `{ provider?, identity? }` limits the run. It answers `{ at, created[], existing[],
 failed[] }`. An entry is `{ name, provider, target }`; a failure is `{ provider, target, reason }`. No token appears in

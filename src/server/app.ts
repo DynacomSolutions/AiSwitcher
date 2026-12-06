@@ -35,6 +35,7 @@ import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory, usageBucketZon
 import { createHash } from "node:crypto";
 import { buildUsageSeries, encodeUsageSeries, etagMatches, type UsageSeriesCube } from "./usage-series.ts";
 import * as gatewayApps from "./gateway-apps.ts";
+import { ensureProductApp, parseProductAppRequest, permittedProducts, type ProductAppRequest, type ProductAppResult } from "./gateway-product-apps.ts";
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
@@ -172,6 +173,10 @@ export interface ConsoleAppDeps extends GuardDeps {
     rotate: (name: string) => Promise<gatewayApps.GatewayRotateResult>;
     revoke: (name: string) => Promise<{ app: string; state: "revoked" }>;
   }>;
+  /** Test seam for POST /api/gateway/apps/product; defaults to the gateway admin API. */
+  gatewayProductApp?: (req: ProductAppRequest) => Promise<ProductAppResult>;
+  /** Test seam: the products the deployment permits (default: AIS_CONSOLE_PRODUCT_APPS). */
+  productApps?: () => ReadonlySet<string>;
   /** Test seam for POST /api/gateway/identities/:tool; defaults to the gateway credential store over the admin API. */
   gatewayIdentityAdd?: (tool: string, body: unknown) => Promise<GatewayIdentityAddResult>;
   gatewayPoolMemberAdd?: typeof addGatewayPoolMember;
@@ -751,6 +756,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       if (e instanceof HttpError) throw e;
       throw new HttpError(502, e instanceof Error ? e.message.replace(/\s+/g, " ").slice(0, 300) : "gateway apps ensure failed");
     }
+  });
+  // Creates the pool app `<product>-<provider>` and returns its token ONCE (never logged, stored or written to a Secret).
+  app.post("/api/gateway/apps/product", async (c) => {
+    // The console bearer is required in every mode: a same-uid loopback peer or an allowed vhost is not enough to mint a token.
+    if (!matchesConsoleBearer(c.req.header("authorization"), guard.token, guard.previousToken)) throw new HttpError(401, "rejected: this route needs the console bearer token");
+    const req = parseProductAppRequest(await c.req.json().catch(() => undefined));
+    if (!(deps.productApps?.() ?? permittedProducts()).has(req.product)) throw new HttpError(403, `product "${req.product}" is not permitted on this console`);
+    return c.json(await (deps.gatewayProductApp ?? ((r) => ensureProductApp(r)))(req), 200, { "cache-control": "no-store" });
   });
   app.put("/api/gateway/apps/:name", async (c) => {
     const patch = gatewayApps.parseGatewayAppPatch(await c.req.json().catch(() => undefined));

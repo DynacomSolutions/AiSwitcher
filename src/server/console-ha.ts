@@ -198,6 +198,7 @@ export function consoleHaRoute(method: string, path: string): boolean {
   if (method === "POST") {
     return /^\/api\/identities\/[^/]+(?:\/[^/]+\/(?:retire|unretire|directories|aliases))?$/.test(path) ||
       /^\/api\/gateway\/identities\/[^/]+$/.test(path) ||
+      path === "/api/gateway/apps/product" ||
       /^\/api\/auth\/(?:zai-key|bedrock-key|kimi-refresh|refresh)$/.test(path);
   }
   if (method === "PATCH") return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path);

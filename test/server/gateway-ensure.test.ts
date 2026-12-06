@@ -199,6 +199,27 @@ describe("ensureGatewayApps", () => {
     });
   });
 
+  test("a product app that sorts before agents never hides the agents-<provider> check", async () => {
+    delete process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE;
+    const tok = [{ prefix: "gwlive01", createdAt: new Date(clock).toISOString() }];
+    apps = [
+      existingApp({ name: "abc-gemini", owner: "ais-console-product", provider: "gemini", namespace: "agents", target: { kind: "pool" }, consumer: "abc", tokens: tok }),
+      existingApp({ name: "agents-gemini", provider: "gemini", namespace: "dev", target: { kind: "pool" }, tokens: tok }),
+    ];
+    const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
+    expect(r.failed).toEqual([]);
+    expect(r.existing.map((e) => e.name)).toEqual(["agents-gemini"]);
+    // The standard app was checked: it moved to the pool namespace. The product app is untouched.
+    expect(apps.find((a) => a.name === "agents-gemini")?.namespace).toBe("agents");
+    expect(puts).toEqual(["agents-gemini"]);
+  });
+
+  test("with only a product pool app, ensure still creates agents-<provider>", async () => {
+    apps = [existingApp({ name: "abc-gemini", owner: "ais-console-product", provider: "gemini", target: { kind: "pool" }, consumer: "abc" })];
+    const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
+    expect(r.created.map((e) => e.name)).toEqual(["agents-gemini"]);
+  });
+
   test("does nothing when apps with the same targets exist under other names", async () => {
     apps.push(
       existingApp({ name: "my-own-pool", provider: "gemini", target: { kind: "pool" } }),
