@@ -117,3 +117,29 @@ exports[`gemini hold wake: headroom and reserve a member under the reserve serve
   "status": 429,
 }
 `;
+
+exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-model refusal with no reset stamp and no delay still holds that model, with the gateway's default reset 1`] = `
+{
+  "body": {
+    "error": {
+      "code": 429,
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "cloudcode-pa.googleapis.com",
+          "metadata": {},
+          "reason": "QUOTA_EXHAUSTED",
+        },
+      ],
+      "message": "You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve). The provider reset time is unknown.",
+      "status": "RESOURCE_EXHAUSTED",
+    },
+  },
+  "headers": {
+    "content-type": "application/json",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-error": "provider_limit",
+  },
+  "status": 429,
+}
+`;

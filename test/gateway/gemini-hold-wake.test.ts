@@ -92,6 +92,18 @@ describe("gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only", () =
     });
   }
 
+  test("a per-model refusal with no reset stamp and no delay still holds that model, with the gateway's default reset", async () => {
+    const r = await rig((c) => (modelOf(c) === MODEL ? quotaFor(MODEL) : ok("other")), { members: ["a"] });
+    r.readings.set("a", underUse(0, 0));
+    const first = await r.call(MODEL);
+    expect(first.status).toBe(429);
+    await settle();
+    expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "quota", reason: "QUOTA_EXHAUSTED", family: MODEL }]);
+    expect(events(r, "gemini_hold_set")[0]).toMatchObject({ model: MODEL, fromGoogle: false, source: "fallback" });
+    expect(await answerBody(await r.call(OTHER))).toBe("other");
+    expect(await wire(first)).toMatchSnapshot();
+  });
+
   test("a per-minute rate limit is a short hold of at most a minute, never a quota hold", async () => {
     const r = await rig((c) => (modelOf(c) === MODEL ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("20s")]) : ok("other")), { members: ["a"] });
     const first = await r.call(MODEL);
@@ -177,6 +189,20 @@ describe("gemini hold wake: snooze then wake", () => {
     expect(events(r, "gemini_hold_cleared")).toHaveLength(1);
     expect(r.state.holdsOf("a", r.clock)).toEqual([]);
     expect(await answerBody(await r.call(MODEL))).toBe("woke");
+  });
+
+  test("stale marker: a reset days away and a Retry-After of days still get a probe within 15 minutes of the last refusal", async () => {
+    let recovered = false;
+    const r = await rig(() => (recovered ? ok("woke") : longRefusal()), { members: ["a"] });
+    r.readings.set("a", underUse(0, 0));
+    expect((await r.call(MODEL)).status).toBe(429);
+    await settle();
+    expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "quota", until: T0 + 2 * DAY }]);
+    recovered = true;
+    r.clock = T0 + 15 * 60_000 + 1000;
+    expect(await answerBody(await r.call(MODEL))).toBe("woke");
+    expect(events(r, "quota_probe")).toHaveLength(1);
+    expect(r.state.holdsOf("a", r.clock)).toEqual([]);
   });
 
   test("a hold held by a replica that imported it also wakes (the shared marker case)", async () => {
