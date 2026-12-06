@@ -23,6 +23,7 @@ import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
+import { zaiErrorEnvelope } from "./providers/zai.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
 import { fullWindowReset, geminiMemberAvailability, genericLimitResponse, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
@@ -2802,6 +2803,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
 
 
+
+  // Z.ai answers some failures with HTTP 200 and a JSON envelope `{"code":404,"msg":"...","success":false}`. On an inference request
+  // that is a failed request: it is recorded with its real code and the client gets an error, never an "ok" row with no usage.
+  // Only a small, whole JSON body is read. An event stream and a large answer pass untouched.
+  if (app.provider === "zai" && !metaCall && !side && route === undefined && up.status === 200 && !refusals.get(up) && (up.headers.get("content-type") ?? "").toLowerCase().includes("json")) {
+    const p = await peek(up, ERROR_PEEK_BYTES);
+    up = p.res;
+    const envelope = p.whole ? zaiErrorEnvelope(p.bytes) : undefined;
+    if (envelope) {
+      await discard(up);
+      req.signal.removeEventListener("abort", onAbort);
+      const status = envelope.code >= 400 && envelope.code <= 599 ? envelope.code : 502;
+      const said = redactText(envelope.message, 200);
+      const hint = style === "anthropic" && /\/chat\/completions\/?$/.test(rest) ? " A Chat Completions path needs an OpenAI-style Z.ai app. This app is Anthropic-style: use /v1/messages or ask for an OpenAI-style app." : "";
+      record(identity, "upstream_error", status, undefined, false, undefined, model, "upstream_error_envelope", { type: "zai_error_envelope", code: String(envelope.code), message: said });
+      return providerError(style, status, `Z.ai answered HTTP 200 with an error envelope (code ${envelope.code}${said ? `: ${said}` : ""}).${hint}`, "upstream_error_envelope");
+    }
+  }
 
   // Retain only the two client flags for a diagnostic after the response ends.
   const observeShape = up.status >= 200 && up.status < 300 && !plainCall && !fileUpload;

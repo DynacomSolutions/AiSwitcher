@@ -307,3 +307,65 @@ describe("an Anthropic-style zai app", () => {
     expect(body.error.type).toBeDefined();
   });
 });
+
+describe("an HTTP 200 Z.ai error envelope on an inference request", () => {
+  const ENVELOPE = JSON.stringify({ code: 404, msg: "Not found", success: false });
+  const envelopeReply = (): Response => new Response(ENVELOPE, { headers: { "content-type": "application/json" } });
+
+  test("a Chat Completions POST on an Anthropic-style app reaches the Anthropic base, the mismatch the live logs showed", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = envelopeReply;
+    await post("agents-zai", "/chat/completions", { model: "glm-5.2", stream: true, messages: [] });
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/chat/completions`]);
+  });
+
+  test("the envelope is a failed request with its real code, the session and the serving account, and the client gets an error", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = envelopeReply;
+    const sessionKey = "SYNTHETIC_FIXTURE-zai-session";
+    const res = await createGatewayApp(deps).request("http://gw.test/agents-zai/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.2", stream: true, messages: [], prompt_cache_key: sessionKey }),
+      headers: { authorization: `Bearer ${tokens["agents-zai"]}` },
+    });
+    expect(res.status).toBe(404);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("upstream_error_envelope");
+    const body = (await res.json()) as { type: string; error: { type: string; message: string } };
+    expect(body.type).toBe("error");
+    expect(body.error.message).toContain("code 404");
+    expect(body.error.message).toContain("OpenAI-style Z.ai app");
+    const r = await rows();
+    expect(r).toHaveLength(1);
+    expect(r[0]).toMatchObject({ status: "upstream_error", httpStatus: 404, identity: "a", sessionKey, model: "glm-5.2" });
+  });
+
+  test("an OpenAI-style app gets the OpenAI error shape and no Anthropic hint", async () => {
+    await addApp(app("t3-zai-pool", "openai"));
+    reply = () => new Response(JSON.stringify({ code: 1305, msg: "busy", success: false }), { headers: { "content-type": "application/json" } });
+    const res = await post("t3-zai-pool", "/chat/completions", { model: "glm-5.2", messages: [] });
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { type?: string; error: { message: string } };
+    expect(body.type).toBeUndefined();
+    expect(body.error.message).toContain("code 1305");
+    expect(body.error.message).not.toContain("OpenAI-style Z.ai app");
+    expect((await rows())[0]).toMatchObject({ status: "upstream_error", httpStatus: 502 });
+  });
+
+  test("a real JSON answer and an event stream are never taken for an envelope", async () => {
+    await addApp(app("t3-zai-pool", "openai"));
+    reply = () => new Response(OPENAI_JSON, { headers: { "content-type": "application/json" } });
+    expect((await post("t3-zai-pool", "/chat/completions", { model: "glm-5.2", messages: [] })).status).toBe(200);
+    reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
+    const res = await post("t3-zai-pool", "/chat/completions", { model: "glm-5.2", stream: true, messages: [] });
+    expect(await res.text()).toBe(OPENAI_SSE);
+    expect((await rows()).map((x) => x.status)).toEqual(["ok", "ok"]);
+  });
+
+  test("a model list answer is not touched", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = envelopeReply;
+    const res = await call("agents-zai", "GET", "/models");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(ENVELOPE);
+  });
+});
