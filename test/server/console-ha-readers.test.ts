@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { Hono } from "hono";
 import { encryptFile, type HomeFileKind } from "../../src/gateway/home-store.ts";
@@ -36,7 +36,7 @@ const pool = { name: "sample-pool", label: "Sample pool", configDir: "/synthetic
 const day = "2026-12-06";
 const stamp = `${day}T18:00:00.000Z`;
 const row = { provider: "claude", identity: accountName, app: "sample-app", model: "sample-model", inputTokens: 40, outputTokens: 10, requests: 2, estCostUsd: 1.25 };
-const revision = { zone: "Asia/Bangkok", rolledThrough: stamp, updatedAt: stamp, toolDataFrom: day, projectDataFrom: day, backfilled: false };
+const revision = { zone: "Asia/Bangkok", rolledThrough: day, updatedAt: stamp, toolDataFrom: day, projectDataFrom: day, backfilled: false };
 const fixtureSecret = "SYNTHETIC_FIXTURE-must-not-leak";
 const pricingPath = "console/pricing/snapshot-v1.json";
 const modelEntryId = ["claude", accountName].join(".");
@@ -217,6 +217,20 @@ test("HA usage carries gateway costs, uses one zone and resolves series selector
   expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/models/daily"))
     .every(({ url }) => url.searchParams.get("tz") === revision.zone)).toBe(true);
 });
+
+// The fixture must not depend on the real clock: the ledger series compares `rolledThrough` (a day) with today.
+afterEach(() => setSystemTime());
+for (const [label, offsetDays] of [["fixture date", 0], ["+3 days", 3], ["+40 days", 40]] as const) {
+  test(`HA breakdown series and usage answer 200 at a fake clock: ${label}`, async () => {
+    setSystemTime(new Date(Date.parse(stamp) + offsetDays * 86_400_000));
+    const fake = fixture();
+    const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, env: { AIS_CONSOLE_USAGE_ZONE: revision.zone } });
+    expect((await getJson(server, "/api/usage")).results[0]).toMatchObject({ report: { totalCost: row.estCostUsd } });
+    const breakdown = await getJson(server, "/api/usage/breakdown/series?identity=claude.sample-alias&pool=claude.sample-pool");
+    expect(breakdown.totals.costUsd).toBe(row.estCostUsd);
+    expect((await getJson(server, "/api/usage/breakdown/series")).source).toBe("gateway-ledger");
+  });
+}
 
 test("HA pricing returns its retryable 503 when a cold snapshot store is unreachable", async () => {
   const fake = fixture();
