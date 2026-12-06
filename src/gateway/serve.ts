@@ -81,7 +81,7 @@ import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
-import { runUsageRestoreTick, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
+import { FIRST_PASS, runUsageRestoreTick, SECOND_PASS, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
@@ -2271,7 +2271,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
   // The one-off restore reads the archive index in the gateway database, as the project rollup does.
   let usageRestoreTimer: ReturnType<typeof setInterval> | undefined;
-  const restoreMode = usageRestoreMode(process.env.AIS_GATEWAY_USAGE_RESTORE_20261206);
+  // Two passes can be set, but only one runs at a time: the second pass takes over when the first is not set.
+  const secondMode = usageRestoreMode(process.env.AIS_GATEWAY_USAGE_RESTORE_20261207);
+  const restoreMode = secondMode ?? usageRestoreMode(process.env.AIS_GATEWAY_USAGE_RESTORE_20261206);
+  const restorePass = secondMode ? SECOND_PASS : FIRST_PASS;
   if (!hooks.openStore && restoreMode) {
     const archiveEnv = { ...process.env, AIS_GATEWAY_DATABASE_URL: opts.databaseUrl };
     const archive = readerConfigFromEnv(archiveEnv);
@@ -2279,7 +2282,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       console.warn(JSON.stringify({ event: "usage_restore_20261206_unavailable", missing: missingReaderSettings(archiveEnv) }));
     } else {
       const read = new KimiUsageArchive(sharedSql, new S3ObjectStore(archive.store), archive.ageIdentity);
-      const restore = new UsageRestore(sharedSql, read, restoreMode === "dry-run", console.warn);
+      const restore = new UsageRestore(sharedSql, read, restoreMode === "dry-run", console.warn, undefined, restorePass);
       const canRestore = (): boolean => warmed && !draining && (!leader || leader.isLeader());
       usageRestoreTimer = setInterval(() => {
         if (usageRestoreRun || toolsRollupRunning || !canRestore() || ledger.depth > 100) return;

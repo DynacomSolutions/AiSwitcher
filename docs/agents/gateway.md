@@ -3156,6 +3156,12 @@ The session store uses `ais_session_*` tables. Both stores use age encryption fo
 Migration `0045` creates the backup, progress and quarantine tables.
 Set `AIS_GATEWAY_USAGE_RESTORE_20261206=apply` to write the restore on the gateway leader after readiness.
 Set `AIS_GATEWAY_USAGE_RESTORE_20261206=dry-run` to scan and report without database writes.
+
+**Second pass (7 Dec 2026).** Rows from 2 and 3 Dec have `route_kind` NULL (the column came with migration 0038), so the first pass never took them as candidates.
+Set `AIS_GATEWAY_USAGE_RESTORE_20261207=dry-run`, then `=apply`, to run the second pass. It takes rows with `route_kind = 'model'` or NULL (with a model name) and zero counters, over the same window and with the same step match.
+It has its own tables (`gateway_usage_restore_{backup,state,quarantine}_20261207`, migration 0048), lease 7_410_157 and log event `usage_restore_20261207`. It also retries rows that stayed unmatched in the first pass, for example when a transcript came late. If both variables are set, only the second pass runs.
+A row with no archive or no unique step stays at zero and shows in `reasons`. The restore never invents a count.
+
 Dry run always starts at midnight Bangkok time on 2 December, regardless of the apply checkpoint.
 An unset or unrecognised value keeps the job off.
 The gateway needs the transcript bucket's read settings and age identity listed under the console reader below.

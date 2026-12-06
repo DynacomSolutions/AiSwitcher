@@ -10,11 +10,19 @@ const END = Date.parse("2026-12-07T00:00:00+07:00");
 const DAY = 86_400_000;
 const SLICE = 900_000;
 const ROW_LIMIT = 4_096;
-const LEASE = 7_410_156;
 const MAX_FAILURES = 5;
 const FIRST_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 300_000;
 const UNKNOWN_FAILURE_SPAN_MS = 600_000;
+
+/**
+ * One restore pass. `20261206` is the first pass (route kind `model` only). `20261207` is the second pass: it also takes rows whose
+ * route kind is NULL (written before migration 0038) and retries every row that is still zero, for example when a transcript arrived late.
+ * Each pass has its own lease, checkpoint, backup and quarantine tables and log events.
+ */
+export interface RestorePass { suffix: "20261206" | "20261207"; lease: number; nullRoute: boolean }
+export const FIRST_PASS: RestorePass = { suffix: "20261206", lease: 7_410_156, nullRoute: false };
+export const SECOND_PASS: RestorePass = { suffix: "20261207", lease: 7_410_157, nullRoute: true };
 
 export function usageRestoreMode(value: string | undefined): "apply" | "dry-run" | undefined {
   return value === "apply" || value === "dry-run" ? value : undefined;
@@ -138,7 +146,12 @@ export class UsageRestore {
     private readonly dryRun: boolean,
     private readonly log: (line: string) => void,
     private readonly clock = performance.now.bind(performance),
+    private readonly pass: RestorePass = FIRST_PASS,
   ) {}
+
+  private table(kind: "backup" | "state" | "quarantine") {
+    return this.sql(`gateway_usage_restore_${kind}_${this.pass.suffix}`);
+  }
 
   private async steps(session: string): Promise<ArchiveRead> {
     const cached = this.cache.get(session);
@@ -205,7 +218,7 @@ export class UsageRestore {
     const failures = (previous?.failures ?? 0) + 1;
     const delay = Math.min(MAX_RETRY_MS, FIRST_RETRY_MS * 2 ** (failures - 1));
     const { errorClass, message } = failure;
-    this.log(JSON.stringify({ event: "usage_restore_20261206_retry", ...this.logWindow(window), failures, retryInMs: delay, errorClass, message }));
+    this.log(JSON.stringify({ event: `usage_restore_${this.pass.suffix}_retry`, ...this.logWindow(window), failures, retryInMs: delay, errorClass, message }));
     return { failures, at: this.clock() + delay };
   }
 
@@ -226,7 +239,7 @@ export class UsageRestore {
       retry.backoff = this.recordFailure(retry.backoff, describeFailure(error, "quarantine write"), window);
       return true;
     }
-    this.log(JSON.stringify({ event: "usage_restore_20261206_quarantined", dryRun: this.dryRun, ...this.logWindow(window), ...failure }));
+    this.log(JSON.stringify({ event: `usage_restore_${this.pass.suffix}_quarantined`, dryRun: this.dryRun, ...this.logWindow(window), ...failure }));
     this.retry = undefined;
     if (dayEnds) this.logDay(dayStart, state.totals, false);
     return until < END;
@@ -280,7 +293,7 @@ export class UsageRestore {
 
   private logDay(start: number, totals: Totals, partial: boolean): void {
     const day = iso(start + 25_200_000).slice(0, 10);
-    this.log(JSON.stringify({ event: "usage_restore_20261206", provider: "kimi", day, dryRun: this.dryRun, partial, ...totals.kimi }));
+    this.log(JSON.stringify({ event: `usage_restore_${this.pass.suffix}`, provider: "kimi", day, dryRun: this.dryRun, partial, ...totals.kimi }));
   }
 
   private async match(row: Row, sessions: Map<string, Row[]>): Promise<{ counts: UsageCounts } | { miss: Reason }> {
@@ -290,19 +303,20 @@ export class UsageRestore {
     // File uploads and failed calls have no proved step.
     if (row.client !== "openai" && row.client !== "kimi-code-cli") return { miss: "wrong_client" };
     if (row.status !== "ok") return { miss: "status" };
-    if (row.route_kind !== "model" || !row.model) return { miss: "no_model" };
+    if (!(row.route_kind === "model" || (this.pass.nullRoute && row.route_kind === null)) || !row.model) return { miss: "no_model" };
     const read = await this.steps(row.session_key);
     if (!("steps" in read)) return read;
     return explainKimiStep(request(row), read.steps, peers.filter((peer) => peer.route_kind === "model" || peer.route_kind === null).map(request));
   }
 
   private async readState(): Promise<State> {
-    const [row] = await this.sql<{ cursor_at: Date; totals: Totals }[]>`SELECT cursor_at, totals FROM gateway_usage_restore_state_20261206`;
+    const [row] = await this.sql<{ cursor_at: Date; totals: Totals }[]>`SELECT cursor_at, totals FROM ${this.table("state")}`;
     return row ? { cursor: new Date(row.cursor_at).getTime(), totals: withCounters(row.totals) } : { cursor: START, totals: empty() };
   }
 
   private async rows(from: number, until: number): Promise<{ rows: Row[]; excluded: Excluded }> {
     const margin = MAX_KIMI_STEP_MS + 1_000;
+    const nullRoute = this.pass.nullRoute;
     return await this.sql.begin(async (tx) => {
       await tx`SET TRANSACTION READ ONLY`;
       await tx`SET LOCAL statement_timeout = '2s'`;
@@ -310,14 +324,14 @@ export class UsageRestore {
         WITH batch AS MATERIALIZED (
           SELECT *, true AS candidate FROM gateway_usage
           WHERE ts >= ${iso(from)}::timestamptz AND ts < ${iso(until)}::timestamptz
-            AND provider = 'kimi' AND route_kind = 'model' AND input_tokens = 0
+            AND provider = 'kimi' AND (route_kind = 'model' OR (${nullRoute}::boolean AND route_kind IS NULL AND model IS NOT NULL)) AND input_tokens = 0
             AND output_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0
           LIMIT ${ROW_LIMIT + 1}
         ), peers AS (
           SELECT g.*, false AS candidate FROM gateway_usage g
           WHERE g.ts >= ${iso(from - margin)}::timestamptz AND g.ts < ${iso(until + margin)}::timestamptz
             AND g.provider = 'kimi'
-            AND (g.ts >= ${iso(from)}::timestamptz AND g.ts < ${iso(until)}::timestamptz AND g.route_kind = 'model'
+            AND (g.ts >= ${iso(from)}::timestamptz AND g.ts < ${iso(until)}::timestamptz AND (g.route_kind = 'model' OR (${nullRoute}::boolean AND g.route_kind IS NULL AND g.model IS NOT NULL))
                  AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
                  AND coalesce(g.reasoning_tokens, 0) = 0) IS NOT TRUE
             AND g.session_key IN (SELECT session_key FROM batch)
@@ -330,9 +344,9 @@ export class UsageRestore {
       if (rows.length > ROW_LIMIT) return { rows, excluded: zeroed(EXCLUDED) };
       // One counting pass per final window, over the same provider and time range. It reads no values.
       const [counted] = await tx<{ route_null: number; route_other: number; has_tokens: number }[]>`
-        SELECT count(*) FILTER (WHERE route_kind IS NULL)::int AS route_null,
+        SELECT count(*) FILTER (WHERE route_kind IS NULL AND NOT ${nullRoute}::boolean)::int AS route_null,
           count(*) FILTER (WHERE route_kind <> 'model')::int AS route_other,
-          count(*) FILTER (WHERE route_kind = 'model' AND NOT (input_tokens = 0 AND output_tokens = 0
+          count(*) FILTER (WHERE (route_kind = 'model' OR (${nullRoute}::boolean AND route_kind IS NULL)) AND NOT (input_tokens = 0 AND output_tokens = 0
             AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0))::int AS has_tokens
         FROM gateway_usage
         WHERE ts >= ${iso(from)}::timestamptz AND ts < ${iso(until)}::timestamptz AND provider = 'kimi'`;
@@ -344,15 +358,16 @@ export class UsageRestore {
     return await this.sql.begin(async (tx) => {
       await tx`SET LOCAL statement_timeout = '2s'`;
       await tx`SET LOCAL lock_timeout = '250ms'`;
-      const [lease] = await tx`SELECT pg_try_advisory_xact_lock(${LEASE}::bigint) AS got`;
+      const [lease] = await tx`SELECT pg_try_advisory_xact_lock(${this.pass.lease}::bigint) AS got`;
       if (!lease?.got) return false;
-      const [state] = await tx`SELECT cursor_at FROM gateway_usage_restore_state_20261206`;
+      const [state] = await tx`SELECT cursor_at FROM ${this.table("state")}`;
       if ((state ? new Date(state.cursor_at).getTime() : START) !== expected) return false;
       if (quarantine) {
-        await tx`INSERT INTO gateway_usage_restore_quarantine_20261206 (from_at, until_at, error_class)
+        await tx`INSERT INTO ${this.table("quarantine")} (from_at, until_at, error_class)
           VALUES (${iso(expected)}::timestamptz, ${iso(next.cursor)}::timestamptz, ${quarantine.errorClass})`;
       }
       if (changes.length > 0) {
+        const nullRoute = this.pass.nullRoute;
         const values = changes.map(({ counts, ...change }) => ({ ...change, ...counts }));
         const changed = await tx`
           WITH plan AS (
@@ -360,12 +375,12 @@ export class UsageRestore {
               ts timestamptz, app text, provider text, session_key text, cost double precision,
               "inputTokens" bigint, "outputTokens" bigint, "cacheReadTokens" bigint, "cacheWriteTokens" bigint, "reasoningTokens" bigint)
           ), backup AS (
-            INSERT INTO gateway_usage_restore_backup_20261206
+            INSERT INTO ${this.table("backup")}
             SELECT g.ts, g.provider, g.app, g.session_key, g.input_tokens, g.output_tokens,
               g.cache_read_tokens, g.cache_write_tokens, g.reasoning_tokens, g.est_cost_usd
             FROM gateway_usage g JOIN plan p USING (ts, provider, app, session_key)
             WHERE g.ts >= ${iso(expected)}::timestamptz AND g.ts < ${iso(next.cursor)}::timestamptz
-              AND g.route_kind = 'model'
+              AND (g.route_kind = 'model' OR (${nullRoute}::boolean AND g.route_kind IS NULL AND g.model IS NOT NULL))
               AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
               AND coalesce(g.reasoning_tokens, 0) = 0
             RETURNING ts, provider, app, session_key
@@ -376,7 +391,7 @@ export class UsageRestore {
           FROM plan p JOIN backup b USING (ts, provider, app, session_key)
           WHERE g.ts = p.ts AND g.provider = p.provider AND g.app = p.app AND g.session_key = p.session_key
             AND g.ts >= ${iso(expected)}::timestamptz AND g.ts < ${iso(next.cursor)}::timestamptz
-            AND g.route_kind = 'model'
+            AND (g.route_kind = 'model' OR (${nullRoute}::boolean AND g.route_kind IS NULL AND g.model IS NOT NULL))
             AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
             AND coalesce(g.reasoning_tokens, 0) = 0
           RETURNING 1`;
@@ -385,7 +400,7 @@ export class UsageRestore {
         await tx`UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, (${oldest}::timestamptz AT TIME ZONE zone)::date - 1), complete = false`;
         await tx`UPDATE gateway_usage_tools_state SET rolled_through = LEAST(rolled_through, (${oldest}::timestamptz AT TIME ZONE zone)::date - 1), complete = false`;
       }
-      await tx`INSERT INTO gateway_usage_restore_state_20261206 (cursor_at, totals) VALUES (${iso(next.cursor)}::timestamptz, ${JSON.stringify(next.totals)}::text::jsonb)
+      await tx`INSERT INTO ${this.table("state")} (cursor_at, totals) VALUES (${iso(next.cursor)}::timestamptz, ${JSON.stringify(next.totals)}::text::jsonb)
         ON CONFLICT (singleton) DO UPDATE SET cursor_at = EXCLUDED.cursor_at, totals = EXCLUDED.totals`;
       return true;
     });
