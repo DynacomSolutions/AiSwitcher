@@ -12,6 +12,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { chatNameResolver, type ChatTool } from "./chat-name.ts";
 import { agentSessionId, sessionName } from "./session-label.ts";
 import { stableChatId } from "./chat-id.ts";
+import { resolveRootThread } from "./t3-root-thread.ts";
 import { BROWSER_TOOLS, SESSION_END_TOOL, type CallResult } from "./protocol.ts";
 import { mcpTools } from "./tool-schemas.ts";
 import { BROWSER_INSTRUCTIONS, LATEST_VERSION, STOPPED_BY_USER_NOTE, SUPPORTED_VERSIONS, errorResult, mapCallResult, type McpContent } from "./mcp-core.ts";
@@ -37,7 +38,9 @@ export interface ShimContext {
   gatewayUrl(): Promise<string | undefined>;
   /** Agent token, resolved on each call. */
   token(): Promise<string | undefined>;
-  session: { id: string; identity: string; label: string; /** Stable chat id (T3 thread id). Absent: the label alone keys the chat. */ chatId?: string };
+  session: { id: string; identity: string; label: string; /** Stable chat id (T3 thread id). Absent: the label alone keys the chat. */ chatId?: string; /** Chat id of the root T3 thread. */ rootChatId?: string };
+  /** The root T3 thread (id and title), looked up on each call (the pod route and the database answers are cached for 30 s). Absent: no root id is sent. */
+  resolveRoot?(): Promise<{ chatId: string; title?: string } | undefined>;
   /** The session's current chat name, looked up on each call (cached briefly). Absent: `session.label` is used as is. */
   chatName?(): Promise<string>;
   /**
@@ -66,6 +69,8 @@ async function callTool(ctx: ShimContext, name: string, rawArgs: unknown, signal
     delete args.paths;
   }
   let session = ctx.session;
+  const root = !internal && ctx.resolveRoot ? await ctx.resolveRoot().catch(() => undefined) : undefined;
+  if (root) session = { ...session, rootChatId: root.chatId, ...(root.title ? { label: root.title } : {}) };
   // The end notice never waits for a chat-name lookup (it can rescan large transcripts): it reuses the last label.
   if (internal) {
     const last = lastLabels.get(ctx);
@@ -73,7 +78,8 @@ async function callTool(ctx: ShimContext, name: string, rawArgs: unknown, signal
   } else if (ctx.chatName) {
     const slow = new Promise<string>((resolve) => setTimeout(() => resolve(lastLabels.get(ctx) ?? ""), CHAT_NAME_WAIT_MS).unref?.());
     const label = await Promise.race([ctx.chatName().catch(() => ""), slow]);
-    if (label) {
+    // The root title names the group; the own chat name only fills in when no root title is known.
+    if (label && !root?.title) {
       lastLabels.set(ctx, label);
       session = { ...session, label };
     }
@@ -84,7 +90,7 @@ async function callTool(ctx: ShimContext, name: string, rawArgs: unknown, signal
     const auth = await ctx.resolveAuth();
     if (auth.error !== undefined || !auth.identity) return errorResult(auth.error ?? "internal: cannot resolve the active pool member");
     token = auth.token;
-    session = { id: ctx.session.id, identity: auth.identity, label: session.label, ...(ctx.session.chatId ? { chatId: ctx.session.chatId } : {}) };
+    session = { id: ctx.session.id, identity: auth.identity, label: session.label, ...(ctx.session.chatId ? { chatId: ctx.session.chatId } : {}), ...(session.rootChatId ? { rootChatId: session.rootChatId } : {}) };
     url = await ctx.gatewayUrl();
   } else {
     [url, token] = await Promise.all([ctx.gatewayUrl(), ctx.token()]);
@@ -246,12 +252,14 @@ export interface ContextSpec {
 
 export function contextFromSpec(spec: ContextSpec): ShimContext {
   const { env, tool } = spec;
+  const chatId = stableChatId(env);
   return {
+    ...(chatId ? { resolveRoot: () => resolveRootThread(env) } : {}),
     chatName: chatNameResolver({ ...(tool && spec.lookup ? { tool, id: spec.lookup } : { tool }), configDirs: spec.configDirs, ...(spec.cwd ? { cwd: spec.cwd } : {}) }, env),
     gatewayUrl: async () => spec.gateway || env.AIS_GATEWAY_PROXY_URL || (await readSecretsKey("AIS_GATEWAY_PROXY_URL")),
     token: () => readToken(env, spec.configDir),
     ...(spec.pool ? { resolveAuth: () => resolvePoolAuth(spec.pool!, spec.poolTool ?? tool ?? "claude", spec.registryPath) } : {}),
-    session: { id: spec.id, identity: spec.identity, label: sessionName(env, tool, spec.cwd), ...(stableChatId(env) ? { chatId: stableChatId(env)! } : {}) },
+    session: { id: spec.id, identity: spec.identity, label: sessionName(env, tool, spec.cwd), ...(chatId ? { chatId } : {}) },
     fetch: spec.fetch ?? fetch,
     inflight: new Map(),
   };

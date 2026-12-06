@@ -54,8 +54,8 @@ async function providerBindingsOf(agent: BrowserAgent, connected: BrowserBinding
  * identity is `pool:<P>` and the tab group title is the session name alone; the caller was already checked
  * to be a live member of P.
  */
-export function forwardedSession(b: BrowserBinding, identity: string, id: string, label: string, chatId?: string): { id: string; identity: string; label: string; chatId?: string } {
-  const chat = chatId ? { chatId } : {};
+export function forwardedSession(b: BrowserBinding, identity: string, id: string, label: string, chatId?: string, rootChatId?: string): { id: string; identity: string; label: string; chatId?: string; rootChatId?: string } {
+  const chat = { ...(chatId ? { chatId } : {}), ...(rootChatId ? { rootChatId } : {}) };
   if (b.target.kind !== "pool") return { id, identity, label, ...chat };
   return { id, identity: `pool:${b.target.pool}`, label: (label || shortSessionId(id)).slice(0, 80), ...chat };
 }
@@ -128,6 +128,8 @@ export function createBrowserCaller(deps: CallDeps): (agent: CallerRef, body: un
     // The chat id is optional: an older shim sends none. A malformed one is dropped, never an error.
     const chatId = typeof body.session.chatId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(body.session.chatId) ? body.session.chatId : undefined;
 
+    const rootChatId = typeof body.session.rootChatId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(body.session.rootChatId) ? body.session.rootChatId : undefined;
+
     const connected = deps.hub.connected();
     // A chat scope replaces the identity rules: the one binding that made the chat, and only if it is connected.
     const allowed = scope ? connected.filter((b) => b.name === scope.binding) : await allowedBindings(agent, connected, poolMembers);
@@ -140,7 +142,7 @@ export function createBrowserCaller(deps: CallDeps): (agent: CallerRef, body: un
         if (typeof t !== "number" || !scope.linked.has(t)) return fail(id, tool, "forbidden_tab", `Tab ${typeof t === "number" || typeof t === "string" ? String(t).slice(0, 40) : "(none)"} is not linked to this chat.`);
       }
     }
-    const session = (b: BrowserBinding, sid: string): CallRequest["session"] => ({ ...forwardedSession(b, identity, sid, label, scope ? undefined : chatId), ...(scope ? { color: scope.color, chat: true as const } : {}) });
+    const session = (b: BrowserBinding, sid: string): CallRequest["session"] => ({ ...forwardedSession(b, identity, sid, label, scope ? undefined : chatId, scope ? undefined : rootChatId), ...(scope ? { color: scope.color, chat: true as const } : {}) });
     if (tool === "list_browsers") {
       deps.metrics?.browserCall(tool, "ok", 0);
       return { status: 200, body: { id, ok: true, content: [{ type: "text", text: JSON.stringify(allowed.map(summary)) }] } satisfies CallResult };

@@ -293,7 +293,7 @@ export class Executor {
     switch (tool) {
       case "tabs_context": {
         if (session.chat === true) return this.chatContext(session.id);
-        const listed = await this.tabs.list(session.id);
+        const listed = await this.tabs.list(session.id, session.identity);
         // Browser and extension pages are left out: no agent tool may use them.
         const usable = (t: TabInfo) => !isInternalUrl(t.url);
         const own = listed.own.filter(usable), granted = listed.granted.filter(usable), other = listed.other.filter(usable);
@@ -506,6 +506,7 @@ export class Executor {
         if (savedName !== undefined) throw new ToolError("forbidden_tab", `Tab ${tabId} is in the saved group "${savedName}". Use open_group to use it.`);
         // The last abort point: the release and the take below have no await between them, so an abort never leaves the tab without an owner.
         this.throwIfAborted(sig);
+        if (this.tabs.siblingOwns(session.id, tabId)) return text(`Tab ${tabId} belongs to a session of the same T3 thread tree and is already usable.`);
         const owner = this.tabs.ownerOf(tabId);
         // A tab of a session that is not live (same identity, no call for 10 minutes, none running) can be taken. A live session keeps its tabs.
         if (owner !== undefined && !this.tabs.owns(session.id, tabId, session.identity) && !this.tabs.releaseDeadHolder(session, tabId)) throw new ToolError("forbidden_tab", `Tab ${tabId} belongs to another session that is still active. Try again when that session has made no call for 10 minutes.`);

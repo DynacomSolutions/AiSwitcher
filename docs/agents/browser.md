@@ -98,6 +98,20 @@ Open points for the live pod proof (a pod of each provider lists tabs through it
 5. Grok: no `X-AIS-Chat-Id` header is sent yet (an empty `${T3CODE_THREAD_ID:-}` value is not proved to be dropped).
 6. Token rotation: Grok and the relay agents read the token again; all other clients read it at start or load, so a new token needs a new session.
 
+## One tab group per root T3 thread
+
+Owner report (6 Dec 2026): every `delegate_task` child opened its own tab group titled `Claude in <folder> (<hash>)`.
+Cause: the group key was the session label and chat id. A child has its own T3 thread id and no T3 title the shim could find, so it sent its own id and the folder label.
+
+- The shim resolves the ROOT thread (`src/browser/t3-root-thread.ts`): `T3CODE_ROOT_THREAD_ID` and `T3CODE_ROOT_THREAD_TITLE` when set, else (pod) `GET $AGENT_RESOURCE_URL/thread` with the bearer from `AGENT_RESOURCE_TOKEN_FILE` (300 ms limit; 404, timeout or a wrong shape mean "not available"; the answer, a miss too, is cached 30 s; the route is a .cluster change that follows), else a read-only lookup in the T3 database, following `$.delegatedFrom.threadId` first (T3 0.1.7 makes a `delegate_task` child its own lineage root), then `$.lineage.parentThreadId`, then `json_extract(payload_json, '$.lineage.rootThreadId')`, else `$.lineage.parentThreadId` hops (16 hops, cycle safe), else the thread itself. T3 has no parent column. No T3 change is needed: a pod without the route is its own root until the route exists. It sends `X-AIS-Root-Chat-Id` next to `X-AIS-Chat-Id`.
+- The label is the ROOT title. Only when no root title can be read (a pod with no database and no env title) does the old label stay. Such a session still joins the group of its root by the root chat id, but the group title is then the fallback label.
+- The gateway forwards `rootChatId` in the session. The extension keeps it per session (`TabManager.siblingIds`): sessions of one identity and one root share one group. `placeInGroup` joins a live sibling group first. `owns`, grants, `open_group`, `forget_group`, `request_group` and `tabs_context` treat siblings as one holder. A session of another root, or of another identity, still gets `forbidden_tab`.
+- Only the root thread renames the shared group. A child never does.
+- A session whose stored identity differs from the caller never changes or lists the stored session (`session()`, `touch()`, `list()`).
+- A child can use the tabs of its parent today: `tabs_context` lists them in `sessionTabs`, and `adopt_tab` on a sibling tab answers "already usable". Before this change no method existed for a live parent.
+- Old stray groups are not merged or closed by this change. The user closes them by hand, or runs `close_group` from the session that owns each group once it is not live.
+
+
 ## Shared MCP service (the gateway)
 
 Reason (owner decisions, 19 and 20 Nov 2026): one stdio `ais browser mcp` process per session cost about 110 MB each, and a failed wiring left a session with no tools. The owner asked for one shared, stateless server that starts when needed. AIS is being removed from the hosts, so the server must not be a host daemon or a systemd unit. Everything is meant to run in the agent pods later. The one shared server is therefore the AIS gateway, which runs in k3s and is always on. An earlier design (PR 635) ran a loopback daemon `ais browser mcp-serve` with a systemd unit. It was never installed on a host and is removed.
