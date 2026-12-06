@@ -791,6 +791,29 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const alerter = createAlerter(hooks.notify ?? stderrNotifier);
   const failedTokens = new Map<string, string>();
   const refreshBackend = hooks.refreshBackend ?? new PgRefreshBackend(dbRoutes.sessionUrl, undefined, dbRoutes.session, undefined, { txSql: dbRoutes.tx, workload: dbWorkload, ...(dbRoutes.split ? { holders: sessionPgPoolMax(process.env) } : {}) });
+  if (refreshBackend instanceof PgRefreshBackend) {
+    const pool = refreshBackend;
+    const replicaName = process.env.HOSTNAME ?? "gateway";
+    // When a refresh finds no free guard connection: who holds them (accounts and how long), never a token.
+    pool.onPoolExhausted = (state) => console.warn(JSON.stringify({ event: "refresh_guard_pool", replica: replicaName, podStartedAt: PROCESS_STARTED_AT, ...state }));
+    metrics.sections.push(() => {
+      const st = pool.poolState();
+      return [
+        "# HELP ais_gateway_refresh_guard_pool_in_use Refresh guard connections held now (one per account being refreshed).",
+        "# TYPE ais_gateway_refresh_guard_pool_in_use gauge",
+        `ais_gateway_refresh_guard_pool_in_use ${st.inUse}`,
+        "# HELP ais_gateway_refresh_guard_pool_max Refresh guard connections this replica may hold at once.",
+        "# TYPE ais_gateway_refresh_guard_pool_max gauge",
+        `ais_gateway_refresh_guard_pool_max ${st.max}`,
+        "# HELP ais_gateway_refresh_guard_pool_waiting Refreshes of other accounts waiting for a free guard connection.",
+        "# TYPE ais_gateway_refresh_guard_pool_waiting gauge",
+        `ais_gateway_refresh_guard_pool_waiting ${st.waiting}`,
+        "# HELP ais_gateway_refresh_guard_pool_oldest_hold_seconds Longest time one guard connection has been held now.",
+        "# TYPE ais_gateway_refresh_guard_pool_oldest_hold_seconds gauge",
+        `ais_gateway_refresh_guard_pool_oldest_hold_seconds ${Math.max(0, ...st.holders.map((h) => h.heldMs)) / 1000}`,
+      ];
+    });
+  }
   // PostgreSQL credential store: this replica's HOME follows the store; refreshes pull and push under the account lock.
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;

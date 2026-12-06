@@ -3553,3 +3553,10 @@ Metrics:
 - `ais_gateway_login_at_risk{provider,identity}` (gauge): 1 while the login has an unknown outcome and no new login. Alert on `ais_gateway_login_at_risk == 1 or ais_gateway_login_revoked == 1`.
 - `ais_gateway_refresh_attempt_write_failures_total`: failed attempt-row writes.
 - Existing: `ais_gateway_login_revoked`, `ais_gateway_refresh_dead_grant_total`, `ais_gateway_refresh_total{outcome}` (gains `refused-ambiguous`).
+
+Guard connections (`PgRefreshBackend`): the lock connection is held for the whole refresh, including the provider call, by design (a
+session advisory lock needs one connection for its life). It is released in `finally` on every path. One account is worked on by one
+holder at a time in a process: a second refresh of the same login queues in memory and holds no slot and no connection, so one busy login
+never uses up the slots of the other logins. When no slot is free the lock fails with `no free guard connection` and logs
+`refresh_guard_pool` (replica, podStartedAt, inUse, max, waiting, holders with account and heldMs). Gauges:
+`ais_gateway_refresh_guard_pool_in_use`, `_max`, `_waiting` and `_oldest_hold_seconds`.

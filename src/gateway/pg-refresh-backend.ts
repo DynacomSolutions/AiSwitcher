@@ -40,6 +40,13 @@ const toEntry = (r: any): JournalEntry => ({
   ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}),
 });
 
+export interface PoolState {
+  inUse: number;
+  max: number;
+  waiting: number;
+  holders: Array<{ account: string; heldMs: number }>;
+}
+
 export interface PgRefreshBackendOptions {
   /**
    * Pool for the queries that need no pinned connection (`resolveFresh`, `summary`, `prune`): the TRANSACTION route.
@@ -75,6 +82,18 @@ export class PgRefreshBackend implements RefreshGuardBackend {
   private readonly metrics: DatabaseMetrics;
   private holders = 0;
   private readonly waiters: Array<() => void> = [];
+  /** Accounts whose lock a holder of THIS process works on now (account key to the holder's start time): one slot per account, never one per waiter. */
+  private readonly active = new Map<string, number>();
+  /** Per-account queues of this process: a second refresh of one login waits here, without a slot or a connection. */
+  private readonly accountTails = new Map<string, Promise<void>>();
+  /** Test and log seam: the pool state when a slot could not be had. */
+  onPoolExhausted?: (state: PoolState) => void;
+
+  /** Slots in use, waiters and the account of each holder (names only, no token). Exposed as gauges and in the `refresh_guard_pool` log line. */
+  poolState(): PoolState {
+    const now = Date.now();
+    return { inUse: this.holders, max: this.maxHolders, waiting: this.waiters.length, holders: [...this.active.entries()].map(([account, since]) => ({ account, heldMs: now - since })) };
+  }
 
   /**
    * `sql` is the process-wide pool. The backend then never closes it, and `poolMax` (its size, default from the
@@ -103,6 +122,11 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       const timer = setTimeout(() => {
         const i = this.waiters.indexOf(grant);
         if (i >= 0) this.waiters.splice(i, 1);
+        try {
+          this.onPoolExhausted?.(this.poolState());
+        } catch {
+          // a logger that throws never changes the error
+        }
         reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection`, lockName(account), true));
       }, Math.max(0, deadline - Date.now()));
       const grant = (): void => {
@@ -120,10 +144,62 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     else this.holders -= 1;
   }
 
+  /**
+   * One account is worked on by one holder at a time in this process: later callers queue here, holding neither a slot nor a
+   * connection, so a login that is busy never uses up the guard connections that the other logins need.
+   */
   async acquire(account: RefreshAccount, timeoutMs: number): Promise<RefreshLockHandle> {
+    const key = `${account.provider}/${account.identity}`;
+    const queuedAt = Date.now();
+    const prev = this.accountTails.get(key) ?? Promise.resolve();
+    let open!: () => void;
+    const mine = new Promise<void>((r) => (open = r));
+    const tail = prev.then(() => mine);
+    this.accountTails.set(key, tail);
+    void tail.then(() => {
+      if (this.accountTails.get(key) === tail) this.accountTails.delete(key);
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const turn = await Promise.race([
+      prev.then(() => "turn" as const),
+      new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs))),
+    ]);
+    clearTimeout(timer);
+    if (turn === "timeout") {
+      // Our place in the queue is passed on once the holders before us are done; we never held anything.
+      void prev.then(open);
+      throw new SwapLockError(`refresh lock for ${account.provider}/${account.identity} busy for ${timeoutMs} ms`, lockName(account), true);
+    }
+    try {
+      const handle = await this.acquireSlot(account, Math.max(1, timeoutMs - (Date.now() - queuedAt)), queuedAt);
+      this.active.set(key, Date.now());
+      let freed = false;
+      const free = (): void => {
+        if (freed) return;
+        freed = true;
+        this.active.delete(key);
+        open();
+      };
+      return {
+        ...handle,
+        release: async () => {
+          try {
+            await handle.release();
+          } finally {
+            free();
+          }
+        },
+      };
+    } catch (err) {
+      open();
+      throw err;
+    }
+  }
+
+  private async acquireSlot(account: RefreshAccount, timeoutMs: number, queuedAt: number): Promise<RefreshLockHandle> {
     const name = lockName(account);
-    const started = Date.now();
-    const deadline = started + timeoutMs;
+    const started = queuedAt;
+    const deadline = Date.now() + timeoutMs;
     await this.takeSlot(deadline, account);
     let conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
     let contended = this.holders >= this.maxHolders && Date.now() - started > 0;
