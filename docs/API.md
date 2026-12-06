@@ -782,9 +782,11 @@ without the owner marker, in another namespace or with another provider or targe
 Bad input answers 400. Gateway 400 and 409 answers keep their status. The route needs a credential in EVERY mode
 (host console and portable console): a loopback same-uid peer or an allowed vhost with no bearer answers 401, and so does
 an app token. Accepted credentials: the console bearer, or the route-scoped credential. That is
-`AIS_CONSOLE_PRODUCT_APPS_TOKEN` (at least 32 characters; a shorter value is ignored) or, when it is unset, the gateway
-admin token of the console (`AIS_GATEWAY_ADMIN_TOKEN`). With the dedicated token set, the admin token is refused here.
-The route-scoped credential works for this route only; every other route answers 401 to it. The `X-AIS-Console: 1` header is required. It also runs on the portable (HA) console. Each call writes one
+`AIS_CONSOLE_PRODUCT_APPS_TOKEN` (at least 32 characters) or the gateway admin token of the console
+(`AIS_GATEWAY_ADMIN_TOKEN`). The admin token is used only when AIS_CONSOLE_PRODUCT_APPS_TOKEN is unset. When that
+variable is set but empty or shorter than 32 characters, there is no route credential and only the console bearer works.
+The route-scoped credential grants nothing on any other route: those routes keep their own checks, including the loopback
+and vhost shortcuts that need no bearer in non-HA mode. The `X-AIS-Console: 1` header is required. It also runs on the portable (HA) console. Each call writes one
 audit line `product=<p> provider=<p> app=<name> result=created|existed|rotated|recovered`.
 
 `POST /api/gateway/apps/ensure` creates the identity and pool apps that are missing (owner rule, 29 Nov). It uses the
