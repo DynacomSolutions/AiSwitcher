@@ -27,8 +27,8 @@ const acct = (five: number, week: number, fiveReset: number, weekReset: number) 
   { label: "seven-day", utilization: week, resetsAt: stamp(weekReset), model: "Gemini" },
 ];
 /** Per-model figures that some accounts show: present, but never a reason to refuse (this account has no per-model quota). */
-const perModel = (utilization: number) => [{ model: NEON, utilization, resetsAt: stamp(T0 + 3 * DAY) }];
-const reading = (windows: ReturnType<typeof acct>, at = T0, extra: Partial<PoolUsage> = {}): PoolUsage => ({ status: "live", capturedAt: stamp(at), windows, ...extra });
+const perModel = (utilization: number) => [{ label: "per-model", model: NEON, utilization, resetsAt: stamp(T0 + 3 * DAY) }];
+const reading = (windows: NonNullable<PoolUsage["windows"]>, at = T0, extra: Partial<PoolUsage> = {}): PoolUsage => ({ status: "live", capturedAt: stamp(at), windows, ...extra });
 const low = (at = T0) => reading(acct(10, 20, at + 5 * HOUR, at + 7 * DAY), at);
 const fullAccount = (fiveReset: number, at = T0) => reading(acct(100, 40, fiveReset, T0 + 5 * DAY), at);
 const quotaBody = (model: string, resetAt: number) => errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model, quotaResetTimeStamp: stamp(resetAt) }), RETRY("259200s")], "You have exhausted your capacity on this model.");
@@ -174,7 +174,7 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
 
 describe("gemini: the reserve reads the account-level window only", () => {
   test("per-model data at 100% but the account has headroom: the request is served (Thomas's case)", async () => {
-    const r = await rig(() => ok("served"), { readingFor: () => reading(acct(10, 20, T0 + 5 * HOUR, T0 + 7 * DAY), T0, { modelQuota: perModel(100) } as Partial<PoolUsage>) });
+    const r = await rig(() => ok("served"), { readingFor: () => reading([...acct(10, 20, T0 + 5 * HOUR, T0 + 7 * DAY), ...perModel(100)]) });
     expect(await answerBody(await r.call(NEON))).toBe("served");
     expect(r.calls).toHaveLength(1);
   });
@@ -183,11 +183,19 @@ describe("gemini: the reserve reads the account-level window only", () => {
     expect(await answerBody(await r.call(NEON))).toBe("served");
   });
   test("the account window fresh at 100%: refused natively with that window's real reset, per-model data is not read", async () => {
-    const r = await rig(() => ok("must not be sent"), { readingFor: () => reading(acct(100, 40, T0 + 4 * HOUR, T0 + 5 * DAY), T0, { modelQuota: perModel(0) } as Partial<PoolUsage>) });
+    const r = await rig(() => ok("must not be sent"), { readingFor: () => reading([...acct(100, 40, T0 + 4 * HOUR, T0 + 5 * DAY), ...perModel(0)]) });
     const res = await r.call(NEON);
     expect(r.calls).toHaveLength(0);
     expect(await clientReads(res)).toMatchObject({ http: 429, status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", model: NEON, resetStamp: noMillis(T0 + 4 * HOUR), headerSec: 4 * 3600 });
   });
+  test("a refresh that hangs is not rescued by a cached full reading: the request goes to Google and the degraded state is logged", async () => {
+    const r = await rig(() => ok("served"), { readingFor: () => new Promise<never>(() => {}) });
+    r.readings.set("a", fullAccount(T0 + 4 * HOUR, T0 - 10_000));
+    r.readings.set("b", fullAccount(T0 + 4 * HOUR, T0 - 10_000));
+    expect(await answerBody(await r.call(NEON))).toBe("served");
+    expect(r.calls).toHaveLength(1);
+    expect(events(r, "gemini_usage_degraded").some((e) => e.reason === "timeout")).toBe(true);
+  }, 15_000);
   test("the usage source is unavailable: the request is served", async () => {
     const r = await rig(() => ok("served"), { readingFor: () => ({ status: "unavailable", windows: [], error: "down", capturedAt: stamp(T0) }) });
     expect(await answerBody(await r.call(NEON))).toBe("served");

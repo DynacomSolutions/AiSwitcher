@@ -1,5 +1,6 @@
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
+import { GEMINI_SCOPES } from "./gemini-wire.ts";
 
 /**
  * The usage reading a Gemini request decides on (owner rule, 7 Dec 2026): read when the request arrives, never an old figure.
@@ -48,9 +49,12 @@ export function geminiFreshUsage(base: Pick<GatewayDeps, "usageFor" | "refreshUs
         reading = await base.usageFor("gemini", identity);
       } catch (err) {
         why = err instanceof Error && err.message === "timeout" ? "timeout" : "read_failed";
-        try { reading = await base.usageFor("gemini", identity); } catch { reading = undefined; }
+        reading = undefined; // a failed or late refresh never falls back to the cache: the request goes to Google
       }
-      if (reading && isFreshReading(reading, base.now().getTime())) return reading;
+      if (reading && isFreshReading(reading, base.now().getTime())) {
+        // Only the account windows gate a request. A window that names one model never vetoes (the model's own limit is Google's to state).
+        return { ...reading, windows: (reading.windows ?? []).filter((w) => w.model === undefined || GEMINI_SCOPES.includes(w.model)) };
+      }
       log(JSON.stringify({ event: "gemini_usage_degraded", app: appName, member: identity, reason: why ?? (reading ? (reading.stale ? "stale" : reading.error ? "error" : "old") : "missing") }));
       return undefined;
     })();

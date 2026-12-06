@@ -53,7 +53,6 @@ export interface GatewayMetrics {
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void;
   /** A Gemini 429 from the provider. `kind` is `quota` or `rate`; `model` is a model of the pool list, else "other". */
   geminiRefusal?(app: string, model: string, kind: "quota" | "rate"): void;
-  /** A call to the shared hold table failed and the replica kept its own holds. `op` is `put`, `remove` or `list`. */
   /** Codex model list cache event: `hit`, `stale` (a stale list served), `upstream` (an upstream read) or `upstream_error`. */
   codexModelsCache?(event: "hit" | "stale" | "upstream" | "upstream_error"): void;
   /** One browser tool call: `outcome` is "ok" or a browser error code. Tool is from a fixed set. */

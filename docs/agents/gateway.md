@@ -1117,7 +1117,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   - *The reserve (kept).* Before the first send, `pickIdentity` applies the app reserve to a reading taken now: `geminiFreshUsage`
     (`src/gateway/gemini-fresh.ts`) refreshes the member (single flight, a 5 s memo, 3 s read limit). The figure is the ACCOUNT-LEVEL window: the
     Gemini web 5-hour and weekly windows of `retrieveUserQuotaSummary` (`gemini-quota.ts`, windows with `model` "Gemini"; "Third-party" for a third-party
-    model; chosen by `usageForModel` + `utilisationOf`). This account has no per-model quota: per-model data never gates a request. A missing, stale, old or
+    model; chosen by `usageForModel` + `utilisationOf`). Only account-level windows (and the `Third-party`/`Argon` scope windows) gate a request: windows that name one model are dropped in `geminiFreshUsage`. A missing, stale, old or
     failed reading never refuses: the request goes to Google and `gemini_usage_degraded` is logged.
     When every member is at or over the reserve, the gateway answers in the NATIVE Google shape (`geminiReserveRefusal`, `gemini-reserve-limit.ts`):
     429, `RESOURCE_EXHAUSTED`, ErrorInfo `QUOTA_EXHAUSTED` with `metadata.model`, `quotaResetDelay` and `quotaResetTimeStamp`, a RetryInfo `retryDelay`, the
@@ -2250,7 +2250,7 @@ replicas hold fewer.
 | Leader lock `pg_try_advisory_lock` on `sql.reserve()` | `pg-leader.ts` | session | A session advisory lock lasts as long as its connection. The connection stays open for the life of the process. |
 | Refresh lock: `reserve()`, `SET statement_timeout`, `pg_try_advisory_lock`, unlock, `RESET`, and the journal calls made while the lock is held | `pg-refresh-backend.ts` (`acquire`) | session | Same reason. The journal calls stay on the lock's connection so a holder never needs a second connection. |
 | `resolveFresh`, journal `summary`, journal `prune` | `pg-refresh-backend.ts` | transaction | Single statements that hold no state. `resolveFresh` runs on a pool on purpose, because the lock connection may be the broken one. |
-| Store reads and writes (apps, tokens, caps, usage, ledger, holds, reset log, credit cache) | `pg-store.ts`, `usage-readings.ts`, `reset-log.ts`, `reset-credit-cache.ts`, `hold-share.ts`, `ledger-buffer.ts` | transaction | Plain statements. The driver may use prepared statements (see `AIS_GATEWAY_PG_PREPARE`). |
+| Store reads and writes (apps, tokens, caps, usage, ledger, reset log, credit cache) | `pg-store.ts`, `usage-readings.ts`, `reset-log.ts`, `reset-credit-cache.ts`, `ledger-buffer.ts` | transaction | Plain statements. The driver may use prepared statements (see `AIS_GATEWAY_PG_PREPARE`). |
 | `pg_notify` (apps, home files, browser, chat, heartbeat) | `pg-store.ts`, `home-store.ts`, `chat/bus.ts`, `browser/cluster.ts`, `pg-heartbeat.ts` | transaction | NOTIFY is one statement. It needs no session. |
 | Explicit transactions with `SET LOCAL` and `pg_try_advisory_xact_lock` (usage rollups) | `tools-rollup-pg.ts`, `projects-rollup-pg.ts` | transaction | The setting and the lock end with the transaction. |
 | Claim lock `pg_advisory_xact_lock` inside a transaction | `auto-reset-store.ts`, `chat/pg-chat-store.ts`, `chat/pg-favourites-store.ts`, `sessions/session-store.ts` | transaction | The lock only guards that one transaction. |

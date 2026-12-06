@@ -2771,9 +2771,9 @@ export function provesSubscriptionExhaustion(headers: Headers): boolean {
   return false;
 }
 
-/** Separates a member from the model its hold is scoped to, inside an `exhausted` key. */
 /** A Gemini member that refused for real is skipped for the rest of the request (the maps are per request, so this never outlives it). */
 const GEMINI_REQUEST_SKIP_MS = 3_600_000;
+/** Separates a member from the model its hold is scoped to, inside an `exhausted` key. */
 const MODEL_HOLD_SEP = "\u0000model\u0000";
 
 const ACCOUNT_WINDOW_STATUS = /^anthropic-ratelimit-unified-(5h|7d)-status$/;
