@@ -394,6 +394,14 @@ The existing lock elects one active owner and releases ownership when its sessio
 `src/gateway/projects-rollup-pg.ts` uses `pg_try_advisory_xact_lock` for work that fits in one transaction.
 Use `AIS_GATEWAY_SESSION_DATABASE_URL` for worker election and the transaction route for short state updates.
 
+Decision (7 Dec 2026, PR 1372): the console job slice uses a TTL lease row (`gateway_console_jobs`) instead of the session advisory lock. Reasons:
+- A console replica with no database session (HTTP admin only) can hold a lease. An advisory lock needs a session on the session route.
+- The lease is visible in a table: holder, fencing generation, expiry, mode and last run. An operator can read it with `GET /console-jobs`.
+- The fencing generation lets the gateway refuse a late write of a stale holder. An advisory lock has no such token.
+- The gateway and the old console pod share one lease per job while a job moves.
+The cost: a crashed holder keeps its lease until the TTL ends, where an advisory lock ends with the session. The TTL is 60 s with a heartbeat every 15 s. This bounds the gap at 60 s and survives one missed heartbeat. A run aborts itself at 45 s without a confirmed renewal. The old maximum of 10 minutes is gone (maximum 120 s).
+Jobs that fork a token or act twice fail CLOSED when the lease cannot be confirmed. Idempotent jobs fail open.
+
 On connection loss, stop new work and cancel work that can still stop.
 Use version checks on durable changes so a stale worker cannot commit them.
 Claim each notification by subscription, grant and stage before sending. Record the outcome after sending.
