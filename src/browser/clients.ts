@@ -214,10 +214,12 @@ export interface RelayEntryInput {
   label?: string | undefined;
   /** T3 thread id. */
   chatId?: string | undefined;
+  /** Chat id of the root T3 thread. */
+  rootChatId?: string | undefined;
 }
 
 /** The `mcpServers` item the relay adds to a session setup request (ACP HTTP server shape). */
 export function relayBrowserEntry(i: RelayEntryInput): Record<string, unknown> {
-  const headers = { Authorization: `Bearer ${i.token}`, ...launchHeaders({ label: i.label, chatId: i.chatId }) };
+  const headers = { Authorization: `Bearer ${i.token}`, ...launchHeaders({ label: i.label, chatId: i.chatId, rootChatId: i.rootChatId }) };
   return { type: "http", name: SERVER_NAME, url: gatewayUrl(i.gateway), headers: Object.entries(headers).map(([name, value]) => ({ name, value })) };
 }

@@ -40,6 +40,7 @@ describe("relay injection for the three ACP browser agents", () => {
             { name: "Authorization", value: `Bearer ${TOKEN}` },
             { name: "X-AIS-Session-Label", value: "Fix%20the%20login" },
             { name: "X-AIS-Chat-Id", value: "thread-1" },
+            { name: "X-AIS-Root-Chat-Id", value: "thread-1" },
           ],
         });
       }

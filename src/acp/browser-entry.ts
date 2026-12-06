@@ -7,6 +7,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
+import { t3RootThread } from "../browser/t3-root-thread.ts";
 import { BROWSER_TOKEN_FILE_ENV, IDENTITY_TOKEN_FILE, RELAY_BROWSER_AGENTS, relayBrowserEntry } from "../browser/clients.ts";
 import { fallbackLabel } from "../browser/session-label.ts";
 import { t3ThreadTitle } from "../browser/t3-thread-title.ts";
@@ -51,7 +52,8 @@ export async function browserEntryFor(agentId: string, env: NodeJS.ProcessEnv, d
   return ({ cwd }) => {
     const token = readToken(files);
     if (!token) return undefined;
-    const label = (deps.title ?? t3ThreadTitle)(env) || fallbackLabel(tool, cwd, env.T3CODE_THREAD_ID, env);
-    return relayBrowserEntry({ gateway, token, label, chatId: env.T3CODE_THREAD_ID });
+    const root = env.T3CODE_THREAD_ID ? t3RootThread(env) : undefined;
+    const label = root?.title || (deps.title ?? t3ThreadTitle)(env) || fallbackLabel(tool, cwd, env.T3CODE_THREAD_ID, env);
+    return relayBrowserEntry({ gateway, token, label, chatId: env.T3CODE_THREAD_ID, rootChatId: root?.chatId });
   };
 }

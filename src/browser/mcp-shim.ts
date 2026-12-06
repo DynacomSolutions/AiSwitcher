@@ -12,6 +12,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { chatNameResolver, type ChatTool } from "./chat-name.ts";
 import { agentSessionId, sessionName } from "./session-label.ts";
 import { stableChatId } from "./chat-id.ts";
+import { t3RootThread } from "./t3-root-thread.ts";
 import { BROWSER_TOOLS, SESSION_END_TOOL, type CallResult } from "./protocol.ts";
 import { mcpTools } from "./tool-schemas.ts";
 import { BROWSER_INSTRUCTIONS, LATEST_VERSION, STOPPED_BY_USER_NOTE, SUPPORTED_VERSIONS, errorResult, mapCallResult, type McpContent } from "./mcp-core.ts";
@@ -251,7 +252,7 @@ export function contextFromSpec(spec: ContextSpec): ShimContext {
     gatewayUrl: async () => spec.gateway || env.AIS_GATEWAY_PROXY_URL || (await readSecretsKey("AIS_GATEWAY_PROXY_URL")),
     token: () => readToken(env, spec.configDir),
     ...(spec.pool ? { resolveAuth: () => resolvePoolAuth(spec.pool!, spec.poolTool ?? tool ?? "claude", spec.registryPath) } : {}),
-    session: { id: spec.id, identity: spec.identity, label: sessionName(env, tool, spec.cwd), ...(stableChatId(env) ? { chatId: stableChatId(env)! } : {}) },
+    session: { id: spec.id, identity: spec.identity, label: sessionName(env, tool, spec.cwd), ...(stableChatId(env) ? { chatId: stableChatId(env)! } : {}), ...(t3RootThread(env) ? { rootChatId: t3RootThread(env)!.chatId } : {}) },
     fetch: spec.fetch ?? fetch,
     inflight: new Map(),
   };
