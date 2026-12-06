@@ -526,11 +526,19 @@ back; meeting it is the app's job.
   - `inference`: a model call (`routeKind` `model`) that produces output for an agent turn. Only inference writes a session key, a ledger
     row (`gateway_usage`), a runaway observation and a Console session count.
   - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
-    served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
+    served pool answers (`/wham/usage`, `/api/oauth/usage`, profile, `/ais/app`), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
     list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form),
     Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
     An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record).
     A meta request with a session header still creates no session or ledger row. The `instance-token` admin route bypasses `record()`.
+  - App style route (`GET <app>/ais/app`, every provider and every style; `style` is the stored app style: `anthropic`, `openai` or `gemini` (Gemini apps only)). The gateway answers it itself with the app's own bearer token (the
+    same auth as every app route). Body: `{"app":"<name>","provider":"<id>","style":"<app style>"}` and nothing else. The header
+    `x-ais-app-style` repeats the style. Clients read it instead of guessing the style from the app name. Rules: `routeFor` checks the
+    path first (`APP_STYLE_PATH` in `src/gateway/routes.ts`), before every provider table, so no provider forwards it. No vendor API uses
+    an `ais/` prefix, so it shadows no vendor path. It never reads a provider login, never calls upstream and never writes a session or
+    ledger row (it is `meta`, log `kind:"meta"`). It is not a side call and not under the daily token cap, so a client can always read
+    its style. Any other method on that path answers 404. A Gemini app answers `"style":"gemini"` (its stored style). Tests:
+    `test/gateway/app-style-route.test.ts`.
   - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
     session key, so real spend stays complete. Embeddings are inference, not meta.
   - Every request log line has a field `kind` (`inference` or `meta`). Each meta request also adds one count to
