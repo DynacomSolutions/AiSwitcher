@@ -148,7 +148,7 @@ describe("5. pi's copy of a host-owned login", () => {
   const PI = (n: string): string => `.pi/identities/${n}/auth.json`;
   const piRegistry = (home: string, names: string[]): string => JSON.stringify({ version: 1, identities: names.map((n) => ({ name: n, label: n, configDir: join(home, ".pi/identities", n) })) });
 
-  test("host sync never pushes pi's copy of an unmanaged claude login, and still pushes one for a managed login", async () => {
+  test("host sync never pushes pi's copy of any login (DB-first): every row stays the store's", async () => {
     const home = await tmp();
     await put(home, ".claude/identities.json", idFile(home, [{ name: "hostwise", retired: true }, { name: "held" }]));
     await put(home, ".pi/identities.json", piRegistry(home, ["hostwise", "held", "pi-only"]));
@@ -158,10 +158,10 @@ describe("5. pi's copy of a host-owned login", () => {
     await put(home, PI("pi-only"), piFile("only"));
     const store = new FakeStore();
     for (const n of ["hostwise", "held", "pi-only"]) store.seed(PI(n), piFile("stale", 1_900_000_000_000), `pi/${n}`, "login");
-    await hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend(), importEntries: async () => [] });
+    await hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend() });
     expect(store.rows.get(PI("hostwise"))?.content.toString()).toContain("rt-stale");
-    expect(store.rows.get(PI("held"))?.content.toString()).toContain("rt-held");
-    expect(store.rows.get(PI("pi-only"))?.content.toString()).toContain("rt-only"); // no claude or codex identity of that name: the host copy goes as before
+    expect(store.rows.get(PI("held"))?.content.toString()).toContain("rt-stale");
+    expect(store.rows.get(PI("pi-only"))?.content.toString()).toContain("rt-stale");
   });
 
   test("prune removes pi's stale copy of an unmanaged login, with the same checks", async () => {

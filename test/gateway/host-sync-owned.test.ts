@@ -55,7 +55,7 @@ const HEARTBEAT = ".ais/gateway-heartbeat.json";
 const FOLDER = ".claude/identities/acme/.credentials.json";
 const OTHER = ".claude/identities/plain/.credentials.json";
 
-const sync = (home: string, store: FakeStore) => hostSyncOnce(undefined, { home, store: store as unknown as PgHomeStore, lock: new MemoryRefreshBackend(), importEntries: async () => [] });
+const sync = (home: string, store: FakeStore) => hostSyncOnce(undefined, { home, store: store as unknown as PgHomeStore, lock: new MemoryRefreshBackend() });
 
 describe("host sync and sticky ownership", () => {
   test("the heartbeat the sync pulls is recorded, even when it is stale, and a later empty heartbeat removes nothing", async () => {

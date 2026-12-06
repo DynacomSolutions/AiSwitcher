@@ -34,6 +34,12 @@ export interface MirrorOptions {
   home?: string;
   /** True when HOME holds the host's real files (hostPath): write-back and import. */
   fileStore?: boolean;
+  /**
+   * Owner rule (DB-first): the store is the only source of a login. With this on, a host file of kind login, marker or hostfile
+   * is never pushed to the store and never wins a conflict: a moved row overwrites the file, and a file that changed alone is
+   * ignored (outcome "kept"). Only the explicit `ais gateway store import` uploads host files.
+   */
+  dbAuthoritative?: boolean;
   warn?: (message: string) => void;
   /** Called with each row's outcome (host sync counts what it wrote and pushed). */
   onOutcome?: (path: string, outcome: ReconcileOutcome) => void;
@@ -262,11 +268,15 @@ async function registryNamesAt(abs: string, sha: string): Promise<string[] | und
   }
 }
 
+/** Row kinds that hold a credential or its state: under dbAuthoritative the store row is the only truth. */
+const DB_ONLY_KINDS: ReadonlySet<HomeFileKind> = new Set<HomeFileKind>(["login", "marker", "hostfile"]);
+
 const readLocal = async (abs: string): Promise<Buffer | undefined> => readFile(abs).catch(() => undefined);
 
 export class HomeMirror {
   readonly home: string;
   readonly fileStore: boolean;
+  readonly dbAuthoritative: boolean;
   private readonly bases = new Map<string, Base>();
   private readonly kinds = new Map<string, { kind: HomeFileKind; account: string | null }>();
   private readonly locks = new Map<string, Promise<void>>();
@@ -287,6 +297,7 @@ export class HomeMirror {
   ) {
     this.home = opts.home ?? homedir();
     this.fileStore = opts.fileStore === true;
+    this.dbAuthoritative = opts.dbAuthoritative === true;
     this.warn = opts.warn ?? ((m) => console.warn(`gateway store: ${m}`));
     this.onOutcome = opts.onOutcome;
     this.keepHostLogin = opts.keepHostLogin;
@@ -348,6 +359,8 @@ export class HomeMirror {
       await this.setBase(row.path, row.version, row.sha256);
       return "same";
     }
+    // DB-first: a host copy of a credential never reaches the store. A row that moved replaces it; a copy that changed alone is left.
+    if (this.dbAuthoritative && DB_ONLY_KINDS.has(row.kind)) return base && base.version === row.version ? "kept" : write();
     if (this.fileStore && row.kind === "registry") return this.reconcileRegistry(row, abs, local, localSha, write);
     if (base && localSha === base.sha) return write();
     // The owner replaced this login with another account's: a copy still holding the replaced token never wins.
@@ -576,6 +589,7 @@ export class HomeMirror {
       const missing = !local && this.fileStore && (k?.kind === "login" || k?.kind === "meta");
       if (!missing && (!local || sha256Hex(local) === base.sha)) continue;
       if (!k || (!this.fileStore && (k.kind === "registry" || k.kind === "hostfile"))) continue;
+      if (this.dbAuthoritative && DB_ONLY_KINDS.has(k.kind) && local) continue;
       const run = async (): Promise<void> => {
         const [row] = await this.store.get([rel]);
         if (row) await this.reconcile(row);

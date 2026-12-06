@@ -2487,7 +2487,7 @@ OpenCode's own `POST <server>/auth/device/token` request) and writes it back to 
 the next import carries the new token to the gateway. `ais auth refresh <identity> --tool=opencode` renews it now.
 
 Encryption: AES-256-GCM, key in `AIS_GATEWAY_STORE_KEY` (32 random bytes, base64 or hex; `openssl rand -base64 32`), the
-path as associated data. Losing the key loses the logins (re-run the import from the host files); rotating it means a
+path as associated data. Losing the key loses the logins (re-run the explicit import from the host files); rotating it means a
 fresh import into an emptied table.
 
 Refresh: under the account's advisory lock the guard first pulls the account's rows into HOME (adopt-first and the
@@ -2503,7 +2503,10 @@ pull never lands between a refresh's write and its push.
 Sync rule per file (base = the version and hash this replica last synced): local unchanged and row moved, the row is
 written; local changed and row unchanged, the file is pushed; both changed (or no base yet), a login goes to the fresher
 grant (later expiry, ties to the store), registries and host files keep the host's copy under a file store and take the
-row otherwise. The shared pi `auth.json` (account `pi/<name>`, one entry per provider) is merged per top-level key instead:
+row otherwise. **DB-first override (owner rule, 7 Dec 2026, `dbAuthoritative`):** the gateway and the host sync never push a
+`login`, `marker` or `hostfile` row from a file. A moved row overwrites the file; a file that changed alone is left and
+ignored (outcome `kept`). So a stale or fresher host copy never overrides a DB grant and a dead refresh token never goes
+back to the store. Only registries still merge both ways, and the explicit `ais gateway store import` still uploads. The shared pi `auth.json` (account `pi/<name>`, one entry per provider) is merged per top-level key instead:
 the fresher subtree wins per key, so two replicas rotating different providers both keep their entry; a push that cannot
 settle throws. Every pass lists all row metadata (versions can commit out of order). Deleted files are not propagated.
 
@@ -2511,11 +2514,9 @@ Environment (`ais gateway serve`):
 
 - `AIS_GATEWAY_CREDENTIAL_STORE=pg` turns it on; default `files` is the old behaviour.
 - `AIS_GATEWAY_STORE_KEY` (required with `pg`).
-- `AIS_GATEWAY_FILE_STORE=1` only on a replica whose HOME is the host's real files (hostPath): refreshed grants are written
-  back to the files and host changes (a new login) are imported (every 5 s for tracked files, every 5 minutes for new
-  ones). Without it HOME must be a writable pod-local directory (emptyDir) and is overwritten from the store. No replica
-  needs it any more: the host runs the same mirror itself (Host files, below).
-- `AIS_GATEWAY_STORE_IMPORT=1` with a file store: run the import at startup.
+- `AIS_GATEWAY_FILE_STORE=1` and `AIS_GATEWAY_STORE_IMPORT=1` are IGNORED (removed 7 Dec 2026, owner rule: the gateway never
+  reads or writes host login files). The gateway logs a warning that names each one that is set. HOME is a writable
+  pod-local directory and is overwritten from the store. Imports run only through `ais gateway store import`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
 
 Import: `ais gateway store import [--dry-run]` on the host that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and
@@ -2524,11 +2525,12 @@ login is replaced only by a strictly fresher grant, under the account's refresh 
 journal shows rotated out; the heartbeat is only seeded. The host sync below re-runs it every 5 minutes.
 
 Host files (`src/gateway/host-sync.ts`, `ais gateway store sync`): the replicas have no hostPath, so the host that holds the
-real login files keeps them in step itself. It runs the file-store mirror (HomeMirror with `fileStore`, the rule above)
-against the host HOME, plus the import every 5 minutes for new files: a gateway refresh is written into the host file (so
-grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and
-a host file that changed (a new login, a host tool's own refresh) is pushed when its grant is fresher. Newest token wins
-both ways; a login never replaces a fresher one, and the import never uploads a token the journal shows rotated out.
+real login files keeps them in step itself. It runs the file-store mirror (HomeMirror with `fileStore` and `dbAuthoritative`,
+the rule above) against the host HOME. A gateway refresh is written into the host file (so grok, kimi, pi, zai, opencode and
+anything else reading its own files never holds a refresh token the gateway rotated). The sync is ONE WAY for logins: a host
+file that changed (a new login, a host tool's own refresh, a fresher copy) is never pushed, and the sync runs no periodic import
+(removed 7 Dec 2026). A new host login reaches the DB only through the explicit `ais gateway store import` or an owner sign-in
+push (`owner-store-push.ts`, compare-and-swap, journal-checked).
 Freshness is the grant's expiry (`grantFreshness`); a refresh token's own expiry (`refreshTokenExpiresAt`,
 `refresh_token_expires_*`) is ignored, because Claude Code keeps it when it blanks a login after a failed refresh, and
 counting it made a blanked file look fresher than the live grant.

@@ -7,7 +7,7 @@ import { ownedPath, recordOwned } from "../identities/gateway-owned.ts";
 import { aisStateDir } from "../shared/ais-home.ts";
 import { STORE_ADMIN_TOKEN_KEY, STORE_ADMIN_URL_KEY, STORE_DATABASE_URL_KEY, STORE_DIRECT_KEY } from "../sync/store-sync-supervisor.ts";
 import { loadGatewayGuard, memberHere } from "../sync/gateway-guard.ts";
-import { importHome, type ImportEntry, type ImportReport } from "./home-import.ts";
+import type { ImportReport } from "./home-import.ts";
 import { HomeMirror } from "./home-mirror.ts";
 import { hostOwnsFolderLogin } from "./host-login-gate.ts";
 import { HttpHomeStore, HttpRefreshBackend } from "./home-store-http.ts";
@@ -15,13 +15,12 @@ import { parseStoreKey, STORE_KEY_ENV, type HomeStoreClient } from "./home-store
 import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 /**
- * Host side of the PostgreSQL credential store: keeps a host's real login files (~/.claude, ~/.codex, ~/.ais, ...) in step
- * with the store now that no gateway replica mounts them (hostPath). It is the file-store mirror the hostPath replica ran
- * (HomeMirror with `fileStore`), plus the periodic import of new host logins:
- * - a gateway refresh (a row that moved) is written into the host file, so host tools that read their own files (grok,
- *   kimi, pi, zai, opencode, ...) never hold a refresh token the gateway already rotated;
- * - a host file that changed (a new login, a host tool's own refresh) is pushed when its grant is fresher; a login never
- *   replaces a fresher one either way (newest token wins), and the import never uploads a token the journal shows rotated out.
+ * Host side of the PostgreSQL credential store (owner rule, DB-first): the store is the only source of a login. The host mirror
+ * (HomeMirror with `fileStore` and `dbAuthoritative`) writes a row that moved into the host file, so host tools that read their
+ * own files (grok, kimi, pi, zai, opencode, ...) never hold a refresh token the gateway already rotated. It never pushes a login,
+ * marker or host credential file to the store, and it never runs the import: a host file that changed (a new login, a host
+ * tool's own refresh, a fresher copy) is ignored. Host files reach the store only through `ais gateway store import` or an
+ * explicit owner sign-in (owner-store-push.ts). Registries still merge both ways (registry-sync.ts).
  *
  * Runs as `ais gateway store sync`, supervised by the host profile-sync daemon (profile-sync-daemon.ts) whenever the store
  * is configured: AIS_GATEWAY_STORE_KEY (or AIS_GATEWAY_STORE_KEY_FILE) plus the gateway admin address and token
@@ -36,7 +35,6 @@ import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 export { STORE_DATABASE_URL_KEY };
 export const STORE_KEY_FILE_KEY = "AIS_GATEWAY_STORE_KEY_FILE";
-export const HOST_SYNC_IMPORT_MS = 5 * 60_000;
 export const HOST_SYNC_POLL_MS = 5_000;
 
 export interface HostStoreConfig {
@@ -89,8 +87,6 @@ export interface HostSyncOptions {
   /** Tests: injected store and lock instead of the ones made from the config. */
   store?: HomeStoreClient;
   lock?: RefreshGuardBackend;
-  /** Tests: the files to import instead of the ones the host registries name. */
-  importEntries?: () => Promise<ImportEntry[]>;
 }
 
 /** A file-store mirror on the host HOME that counts what each pass wrote and pushed. */
@@ -123,6 +119,8 @@ function mirrorFor(store: HomeStoreClient, home: string, warn?: (m: string) => v
   const m = new CountingMirror(store, {
     home,
     fileStore: true,
+    // Owner rule: the database is the only source of a login. The host never pushes a login file, nor imports one on a timer.
+    dbAuthoritative: true,
     ...(warn ? { warn } : {}),
     // A row for a login the gateway owns (member copy here, or sticky ownership) never lands in its identity folder.
     keepHostLogin: async (rel) => {
@@ -154,16 +152,10 @@ export interface HostSync {
   stop(): Promise<void>;
 }
 
-/** One import + full pull + push of changed host files. Connections are the caller's. */
-const runImport = async (store: HomeStoreClient, lock: RefreshGuardBackend, home: string, opts: HostSyncOptions): Promise<ImportReport> =>
-  importHome(store, { home, lock, ...(opts.importEntries ? { entries: await opts.importEntries() } : {}) });
-
-async function pass(mirror: CountingMirror, store: HomeStoreClient, lock: RefreshGuardBackend, home: string, opts: HostSyncOptions, warn?: (m: string) => void): Promise<HostSyncResult> {
-  // A failed import never stops the pull and push, nor the mirror that follows the store afterwards.
-  const imported = await runImport(store, lock, home, opts).catch((err: unknown): ImportReport => {
-    (warn ?? opts.warn ?? ((m: string) => console.warn(`ais gateway store sync: ${m}`)))(`import failed (${(err as Error).name})`);
-    return { added: [], updated: [], unchanged: [], skipped: [] };
-  });
+/** One full pull + push of registry changes (never a login). Connections are the caller's. */
+async function pass(mirror: CountingMirror): Promise<HostSyncResult> {
+  // No import here (owner rule, DB-first): host login files never reach the store except through the explicit `ais gateway store import`.
+  const imported: ImportReport = { added: [], updated: [], unchanged: [], skipped: [] };
   mirror.wrote = 0;
   mirror.pushed = 0;
   await mirror.pullAll();
@@ -190,7 +182,7 @@ export async function hostSyncOnce(cfg: HostStoreConfig | undefined, opts: HostS
   const { store, lock, own } = await open(cfg, opts, opts.warn);
   const mirror = mirrorFor(store, home, opts.warn);
   try {
-    return await pass(mirror, store, lock, home, opts);
+    return await pass(mirror);
   } finally {
     if (own) {
       await store.close().catch(() => undefined);
@@ -203,36 +195,23 @@ export async function hostSyncOnce(cfg: HostStoreConfig | undefined, opts: HostS
  * `ais gateway store sync`: a first pass, then follows the store (a long poll on the gateway, or NOTIFY on the direct path, plus a 5 s poll; host edits are pushed on the same
  * pass) and re-runs the import every 5 minutes for new host files.
  */
-export function startHostSync(cfg: HostStoreConfig | undefined, opts: HostSyncOptions & { pollMs?: number; importMs?: number } = {}): HostSync {
+export function startHostSync(cfg: HostStoreConfig | undefined, opts: HostSyncOptions & { pollMs?: number } = {}): HostSync {
   const home = opts.home ?? homedir();
   const warn = opts.warn ?? ((m: string) => console.warn(`ais gateway store sync: ${m}`));
   const opened = open(cfg, opts, warn).then((o) => ({ ...o, mirror: mirrorFor(o.store, home, warn) }));
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let importing: Promise<unknown> | undefined;
   let stopped = false;
   const ready = (async () => {
-    const { store, lock, mirror } = await opened;
-    const r = await pass(mirror, store, lock, home, opts, warn);
+    const { mirror } = await opened;
+    const r = await pass(mirror);
     if (stopped) return r;
     await mirror.start(opts.pollMs ?? HOST_SYNC_POLL_MS);
-    timer = setInterval(() => {
-      if (stopped || importing) return;
-      importing = runImport(store, lock, home, opts)
-        .catch((err: unknown) => warn(`import failed (${(err as Error).name})`))
-        .finally(() => {
-          importing = undefined;
-        });
-    }, opts.importMs ?? HOST_SYNC_IMPORT_MS);
-    timer.unref?.();
     return r;
   })();
   return {
     ready,
     async stop() {
       stopped = true;
-      if (timer) clearInterval(timer);
       await ready.catch(() => undefined);
-      await importing;
       const o = await opened.catch(() => undefined);
       if (!o) return;
       await o.mirror.stop();

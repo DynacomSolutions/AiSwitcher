@@ -314,7 +314,7 @@ describe("importHome with a mixed login file", () => {
 });
 
 describe("host sync pass", () => {
-  test("a failing first import never stops the sync: the mirror still starts and follows the store", async () => {
+  test("the mirror starts and follows the store, and no import runs", async () => {
     const home = await tmp();
     const store = new FakeStore();
     store.seed(LOGIN, real("s1", 1_795_000_000_000));
@@ -323,11 +323,7 @@ describe("host sync pass", () => {
       home,
       store: asStore(store),
       lock: new MemoryRefreshBackend(),
-      importEntries: async () => {
-        throw new Error("import broke");
-      },
       pollMs: 20,
-      importMs: 60_000,
       warn: (m: string) => warnings.push(m),
     });
     await sync.ready;
@@ -335,7 +331,7 @@ describe("host sync pass", () => {
     store.seed(LOGIN, real("s2", 1_796_000_000_000));
     for (let i = 0; i < 60 && !(await readFile(join(home, LOGIN), "utf8")).includes("s2"); i++) await Bun.sleep(25);
     expect(await readFile(join(home, LOGIN), "utf8")).toContain("s2");
-    expect(warnings.some((w) => w.includes("import failed"))).toBe(true);
+    expect(warnings.some((w) => w.includes("import"))).toBe(false);
     await sync.stop();
   });
 });

@@ -46,8 +46,7 @@ describe("env", () => {
     expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "pg" })).toThrow("AIS_GATEWAY_STORE_KEY");
     expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "nfs" })).toThrow('"pg" or "files"');
     const s = credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "pg", AIS_GATEWAY_STORE_KEY: KEY.toString("base64"), AIS_GATEWAY_FILE_STORE: "1" });
-    expect(s?.fileStore).toBe(true);
-    expect(s?.importOnStart).toBe(false);
+    expect(s?.ignoredHostFileEnv).toEqual(["AIS_GATEWAY_FILE_STORE"]);
     expect(replicaUrlFromEnv({}, 47131)).toBeUndefined();
     expect(replicaUrlFromEnv({ POD_IP: "192.0.2.4" }, 47131)).toBe("http://192.0.2.4:47131");
     expect(replicaUrlFromEnv({ POD_IP: "2001:db8::1" }, 47131)).toBe("http://[2001:db8::1]:47131");

@@ -59,7 +59,7 @@ const login = (tag: string, expiresAt = 2_000_000_000_000): string => JSON.strin
 const registry = (home: string, names: string[], retired: string[] = []): string => JSON.stringify({ version: 1, identities: names.map((n) => ({ name: n, label: n, configDir: join(home, ".claude/identities", n), ...(retired.includes(n) ? { retired: true } : {}) })) });
 const FOLDER = (n: string): string => `.claude/identities/${n}/.credentials.json`;
 const asStore = (s: FakeStore) => s as unknown as PgHomeStore;
-const sync = (home: string, store: FakeStore) => hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend(), importEntries: async () => [] });
+const sync = (home: string, store: FakeStore) => hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend() });
 
 describe("host store sync keeps a host-owned login out of the store", () => {
   test("a login file that is new or that a real CLI keeps rotating is never pushed, and a stale row never lands on it", async () => {
@@ -82,17 +82,18 @@ describe("host store sync keeps a host-owned login out of the store", () => {
     expect(store.puts).toEqual([]);
   });
 
-  test("a live identity whose login is only in its host folder is managed: it travels to the store like any other", async () => {
+  test("a live identity whose login is only in its host folder: the row overwrites it, the file never travels to the store", async () => {
     const home = await tmp();
     await put(home, ".claude/identities.json", registry(home, ["folderonly"]));
     await put(home, FOLDER("folderonly"), login("folder-only", 2_100_000_000_000));
     const store = new FakeStore();
     store.seed(FOLDER("folderonly"), login("old-row", 1_900_000_000_000), "claude/folderonly", "login");
     await sync(home, store);
-    expect(store.rows.get(FOLDER("folderonly"))?.content.toString()).toContain("rt-folder-only");
+    expect(store.rows.get(FOLDER("folderonly"))?.content.toString()).toContain("rt-old-row");
+    expect(store.puts).toEqual([]);
   });
 
-  test("a login the gateway owns on this host still travels to the store", async () => {
+  test("a login the gateway owns on this host never travels from a host file to the store", async () => {
     const home = await tmp();
     await put(home, ".claude/identities.json", registry(home, ["held"]));
     await recordOwned(["claude/held"], "2026-01-01T00:00:00.000Z", join(home, ".ais", "gateway-owned.json"));
@@ -100,7 +101,8 @@ describe("host store sync keeps a host-owned login out of the store", () => {
     const store = new FakeStore();
     store.seed(FOLDER("held"), login("old-row", 1_900_000_000_000), "claude/held", "login");
     await sync(home, store);
-    expect(store.rows.get(FOLDER("held"))?.content.toString()).toContain("rt-host-newer");
+    expect(store.rows.get(FOLDER("held"))?.content.toString()).toContain("rt-old-row");
+    expect(store.puts).toEqual([]);
   });
 });
 

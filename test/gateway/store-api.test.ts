@@ -403,15 +403,15 @@ describe("host sync over the API", () => {
     await mkdir(dirname(join(home, MEMBER)), { recursive: true });
     const store = new HttpHomeStore({ ...opts, warn: () => undefined });
     const lock = new HttpRefreshBackend(opts);
-    const r = await hostSyncOnce(undefined, { home, store, lock, importEntries: async () => [] });
+    const r = await hostSyncOnce(undefined, { home, store, lock });
     expect(r.wrote).toBe(1);
     expect(await readFile(join(home, MEMBER), "utf8")).toBe(grant("r2", 2_100_000_000_000));
-    // The host tool refreshes its own file: the next pass pushes it (newer grant), as a compare-and-swap.
+    // The host tool refreshes its own file: DB-first, the next pass never pushes it, and the row stays the gateway's grant.
     await writeFile(join(home, MEMBER), grant("r3", 2_200_000_000_000));
-    const again = await hostSyncOnce(undefined, { home, store, lock, importEntries: async () => [] });
-    expect(again.pushed).toBe(1);
+    const again = await hostSyncOnce(undefined, { home, store, lock });
+    expect(again.pushed).toBe(0);
     const row = server.rows.get(MEMBER)!;
-    expect(decryptFile(KEY, MEMBER, row.cipher).toString("utf8")).toBe(grant("r3", 2_200_000_000_000));
+    expect(decryptFile(KEY, MEMBER, row.cipher).toString("utf8")).toBe(grant("r2", 2_100_000_000_000));
   });
 
   test("the config path builds the API client: no database URL is needed, and the API is what is called", async () => {
@@ -421,7 +421,7 @@ describe("host sync over the API", () => {
     const realFetch = globalThis.fetch;
     globalThis.fetch = fetchFn;
     try {
-      const r = await hostSyncOnce({ key: KEY, admin: { url: "http://admin.test", token: ADMIN } }, { home, importEntries: async () => [] });
+      const r = await hostSyncOnce({ key: KEY, admin: { url: "http://admin.test", token: ADMIN } }, { home });
       expect(r.wrote).toBe(1);
     } finally {
       globalThis.fetch = realFetch;
@@ -435,7 +435,7 @@ describe("host sync over the API", () => {
     const { server, opts } = setup();
     await server.gatewayWrite(MEMBER, grant("r2", 2_100_000_000_000), "claude/alpha");
     const store = new HttpHomeStore({ ...opts, warn: () => undefined });
-    const sync = startHostSync(undefined, { home, store, lock: new HttpRefreshBackend(opts), importEntries: async () => [], pollMs: 60_000, importMs: 60_000, warn: () => undefined });
+    const sync = startHostSync(undefined, { home, store, lock: new HttpRefreshBackend(opts), pollMs: 60_000, warn: () => undefined });
     try {
       await sync.ready;
       await server.gatewayWrite(MEMBER, grant("r4", 2_300_000_000_000), "claude/alpha");
