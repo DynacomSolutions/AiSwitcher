@@ -35,8 +35,8 @@ const isList = (v: unknown): v is CachedList => typeof v === "object" && v !== n
 
 function hasModels(body: string): boolean {
   try {
-    const j = JSON.parse(body) as { models?: unknown; data?: unknown };
-    return Array.isArray(j?.models) || Array.isArray(j?.data);
+    const j = JSON.parse(body) as { models?: unknown; data?: unknown; items?: unknown };
+    return Array.isArray(j?.models) || Array.isArray(j?.data) || Array.isArray(j?.items);
   } catch {
     return false;
   }
@@ -52,8 +52,10 @@ export class CodexModelsCache {
     private readonly note: (event: CodexModelsEvent) => void,
     private readonly log: (line: string) => void,
     private readonly now: () => number,
+    prefix = "codex-models:",
+    private readonly staleEventName = "codex_models_stale_served",
   ) {
-    this.swr = new SwrCache<CachedList>({ prefix: "codex-models:", freshTtlMs: CODEX_MODELS_FRESH_MS, staleTtlMs: CODEX_MODELS_STALE_MS, kv, now, validate: isList });
+    this.swr = new SwrCache<CachedList>({ prefix, freshTtlMs: CODEX_MODELS_FRESH_MS, staleTtlMs: CODEX_MODELS_STALE_MS, kv, now, validate: isList });
   }
 
   /**
@@ -98,7 +100,7 @@ export class CodexModelsCache {
       // `loaded` is only exact when nothing was cached: a stale value starts its revalidation in the background.
       if (before === "stale") {
         this.note("stale");
-        this.log(JSON.stringify({ event: "codex_models_stale_served", identity, failed: this.failures.get(key)?.status ?? null }));
+        this.log(JSON.stringify({ event: this.staleEventName, identity, failed: this.failures.get(key)?.status ?? null }));
       } else if (before === "fresh" || !loaded) this.note("hit");
       return new Response(value.body, { status: 200, headers: { "content-type": value.contentType } });
     }

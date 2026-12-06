@@ -39,7 +39,7 @@ const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits",
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
-const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", subq: "openai", bedrock: "openai" };
+const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", subq: "openai", bedrock: "openai", grokbuild: "cursor" };
 
 interface Allowed {
   provider: string;
@@ -70,6 +70,20 @@ export const ALLOWLIST: Allowed[] = [
       "page-limits": "Bedrock quotas are AWS service quotas: no per-key usage window to read",
       "agent-pool": "no pool adapter yet: a pool app uses every Bedrock account that holds a key",
       browser: "no browser MCP client of its own: Bedrock serves models, and the coding agents carry the browser endpoint",
+    }[cap],
+  })),
+  // Grok Build (7 Dec 2026): DB-first gateway provider for T3's cursor driver (@cursor/sdk). Follow-up slices wire automatic apps, T3 sync, and limits.
+  ...(["apps-ensure", "t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
+    provider: "grokbuild",
+    cap,
+    date: "2026-12-07",
+    reason: {
+      "apps-ensure": "no automatic apps yet: a Grok Build app is registered via ais gateway app",
+      t3: "T3 0.1.14 manages cursor driver instances in .cluster with CURSOR_BACKEND_URL",
+      limits: "Grok Build usage is read by the T3 cursor driver or Cursor dashboard, not an AIS limits poller yet",
+      "page-limits": "Grok Build usage is read by the T3 cursor driver or Cursor dashboard, not an AIS limits poller yet",
+      "agent-pool": "no pool adapter yet: a pool app uses every Grok Build account that holds a key",
+      browser: "Grok Build runs inside T3's bundled Cursor SDK driver with no standalone browser MCP client file",
     }[cap],
   })),
 ];
@@ -133,6 +147,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       if (p === "gemini") return has("src/server/gemini-login.ts", "class") && has("src/server/app.ts", 'toolName === "gemini"') ? yes("console sign-in (gemini-login)") : no("no console sign-in");
       if (p === "subq") return has("src/identities/subq-key.ts", "writeSubqKey") && has("src/server/app.ts", "/api/auth/subq-key") ? yes("key setup (subq-key)") : no("no key setup");
       if (p === "bedrock") return has("src/server/gateway-registry.ts", "gatewayWriteBedrockKey") && has("src/server/app.ts", "/api/auth/bedrock-key") ? yes("key and region setup (bedrock-key)") : no("no key setup");
+      if (p === "grokbuild") return has("src/server/gateway-registry.ts", "gatewayWriteGrokbuildKey") && has("src/server/app.ts", "/api/auth/grokbuild-key") ? yes("key setup (grokbuild-key)") : no("no key setup");
       if (p === "zai") return has("src/identities/zai-auth.ts", "writeZaiAuthFile") ? yes("key setup (zai-auth)") : no("no key setup");
       if (p === "opencode") return has("src/server/auth.ts", 'credentialPathsForTool("opencode"') && has("src/server/login-specs.ts", "opencode's login prompts") ? yes("terminal handoff, documented") : no("no documented setup");
       return no("no login spec and no key setup");
@@ -143,6 +158,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       const hint = /const REFRESH_HINTS[^{]*\{([^}]*)\}/.exec(read("src/identities/oauth-refresh.ts"))?.[1] ?? "";
       if (new RegExp(`\\b${p}:`).test(hint)) return yes("oauth refresh");
       if (p === "gemini" && typeof geminiKeepAliveOnce === "function") return yes("gemini keep-alive");
+      if (p === "grokbuild" && has("src/identities/grokbuild-key.ts", "exchangeGrokbuildApiKey") && has("src/gateway/credentials.ts", "refreshGrokbuild")) return yes("cursor api-key exchange refresh");
       return no("refreshable but no renewer");
     }
     case "apps-ensure": {
@@ -208,7 +224,10 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
     case "page-auth": {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
       // SubQ and Bedrock have no login flow: their Auth page rows offer a key dialog ("Set API key", "Set Bedrock API key").
-      const keyRow = (p === "subq" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "subq-key")') && has("src/server/subq-auth.ts", "subqAuthEntries")) || (p === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog") && has("src/server/gateway-registry.ts", "gatewayBedrockAuthEntries"));
+      const keyRow =
+        (p === "subq" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "subq-key")') && has("src/server/subq-auth.ts", "subqAuthEntries")) ||
+        (p === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog") && has("src/server/gateway-registry.ts", "gatewayBedrockAuthEntries")) ||
+        (p === "grokbuild" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "grokbuild-key")') && has("src/server/gateway-registry.ts", "gatewayGrokbuildAuthEntries"));
       const geminiRow = p === "gemini" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "login")') && has("src/server/gemini-login.ts", 'toolName: "gemini"');
       return wrapped || keyRow || geminiRow ? yes("Auth page row") : no("no Auth page row");
     }

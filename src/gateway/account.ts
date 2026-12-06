@@ -320,7 +320,7 @@ async function callAs(
   let cred = await r.deps.creds.get(provider, name);
   const send = async (credential: ProviderCredential, retryAfter401 = false): Promise<Response> => {
     ensureLive(r.signal);
-    const req: RequestInit = { method: init.method, headers: upstreamHeaders(adapter, credential, r.headers), signal: r.signal, redirect: "manual" };
+    const req: RequestInit = { method: init.method, headers: upstreamHeaders(adapter, credential, r.headers, init.url), signal: r.signal, redirect: "manual" };
     if (init.body && init.body.length > 0 && init.method !== "GET" && init.method !== "HEAD") req.body = init.body;
     if (beforePost) await beforePost(credential, retryAfter401);
     ensureLive(r.signal);

@@ -54,8 +54,10 @@ import {
   gatewayUnretireIdentity,
   gatewayUpdateIdentity,
   gatewayBedrockAuthEntries,
+  gatewayGrokbuildAuthEntries,
   gatewaySubqAuthEntries,
   gatewayWriteBedrockKey,
+  gatewayWriteGrokbuildKey,
   gatewayWriteSubqKey,
   gatewayWriteZaiKey,
   listGatewayRegistries,
@@ -137,6 +139,7 @@ export interface ConsoleAppDeps extends GuardDeps {
   subqAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for the Bedrock rows of GET /api/auth. */
   bedrockAuthEntries?: () => Promise<AuthEntryDto[]>;
+  grokbuildAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for GET /api/local-models; defaults to the real discovery and probe. */
   localModels?: () => Promise<LocalModelsDto>;
   /** Test seam for the pool names on GET /api/usage/series; defaults to the live pools of the registries. */
@@ -1066,7 +1069,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const subq = await (deps.subqAuthEntries?.() ?? ((await gatewayMode()) ? gatewaySubqAuthEntries(gw) : subqAuthEntries())).catch(() => []);
     // Bedrock keys live in the gateway store (gateway mode): write-only, so a row shows the region and a fingerprint only.
     const bedrock = await (deps.bedrockAuthEntries?.() ?? ((await gatewayMode()) ? gatewayBedrockAuthEntries(gw) : Promise.resolve([]))).catch(() => []);
-    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq, ...bedrock] });
+    // Grok Build keys live in the gateway store (gateway mode): write-only, so a row shows a fingerprint only.
+    const grokbuild = await (deps.grokbuildAuthEntries?.() ?? ((await gatewayMode()) ? gatewayGrokbuildAuthEntries(gw) : Promise.resolve([]))).catch(() => []);
+    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq, ...bedrock, ...grokbuild] });
   });
 
   // SubQ (API key, no CLI): write-only. The key becomes an encrypted row of the gateway store and is never echoed. SubQ exists in gateway
@@ -1101,6 +1106,15 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const identity = requireString(body.identity, "identity");
     if (!(await gatewayMode())) throw new HttpError(503, "Bedrock keys are stored in the gateway store only, and this console has none configured");
     return c.json(await gatewayWriteBedrockKey(identity, body.apiKey, body.region, gw));
+  });
+
+  // Grok Build (T3 cursor driver) API key, write-only. Gateway mode only: a key never lands on this console's disk.
+  app.post("/api/auth/grokbuild-key", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "body must be a JSON object");
+    const identity = requireString(body.identity, "identity");
+    if (!(await gatewayMode())) throw new HttpError(503, "Grok Build keys are stored in the gateway store only, and this console has none configured");
+    return c.json(await gatewayWriteGrokbuildKey(identity, body.apiKey, { email: body.email, apiKeyExpiresAtMs: body.apiKeyExpiresAtMs }, gw));
   });
 
   app.post("/api/auth/kimi-refresh", async (c) => {

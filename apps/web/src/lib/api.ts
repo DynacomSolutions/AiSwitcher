@@ -330,6 +330,9 @@ export const api = {
   /** Write-only: the server stores the key encrypted in the gateway store and never returns it. */
   setSubqKey: (identity: string, apiKey: string) =>
     request<unknown>("/api/auth/subq-key", { method: "POST", body: { identity, apiKey } }),
+  /** Write-only: stores a Grok Build (Cursor SDK) User API key in the gateway store and never returns it. */
+  setGrokbuildKey: (identity: string, apiKey: string) =>
+    request<{ ok: true; fingerprint: string }>("/api/auth/grokbuild-key", { method: "POST", body: { identity, apiKey } }),
 
   getFileRoots: () => request<{ roots: FileRoot[] }>("/api/files/roots"),
   getFileTree: (root: string, path?: string) =>

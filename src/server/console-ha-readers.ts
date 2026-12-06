@@ -10,6 +10,7 @@ import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { accountKey, markSharedAccounts, accountInfoFromClaude, accountInfoFromCodex, type AccountWithShared } from "../identities/account-info.ts";
 import { tombstoneCovers } from "../identities/tombstones.ts";
 import { bedrockFingerprint, parseBedrockKey } from "../identities/bedrock-key.ts";
+import { grokbuildFingerprint, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
 import { parseSubqKey, subqKeyFingerprint } from "../identities/subq-key.ts";
 import type { Identity } from "../identities/types.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
@@ -144,7 +145,7 @@ function parseObject(content: Buffer): Record<string, unknown> | undefined {
 
 async function staticKeyStatus(deps: GatewayRegistryDeps, snapshot: RegistrySnapshot) {
   const metas = accountRows(snapshot, (row) => (
-    row.kind === "login" && /^(bedrock|subq)\//.test(row.account!) && basename(row.path) === "api-key.json" ||
+    row.kind === "login" && /^(bedrock|subq|grokbuild)\//.test(row.account!) && basename(row.path) === "api-key.json" ||
     row.kind === "hostfile" && row.account?.startsWith("zai/") && basename(row.path) === "crush.json"
   ));
   const keys = new Map<string, string>();
@@ -152,6 +153,9 @@ async function staticKeyStatus(deps: GatewayRegistryDeps, snapshot: RegistrySnap
     if (row.account?.startsWith("bedrock/")) {
       const key = parseBedrockKey(row.content.toString("utf8"));
       if (key) keys.set(row.account, `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}`);
+    } else if (row.account?.startsWith("grokbuild/")) {
+      const key = parseGrokbuildKey(row.content.toString("utf8"));
+      if (key) keys.set(row.account, `Grok Build API key ${grokbuildFingerprint(key.apiKey)}`);
     } else if (row.account?.startsWith("subq/")) {
       const key = parseSubqKey(row.content.toString("utf8"));
       if (key) keys.set(row.account, `SubQ API key stored (${subqKeyFingerprint(key)})`);
@@ -253,7 +257,7 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
             dto.identities.push({ ...registryDtoOf(tool, "", { version: 1, identities: [pool] }).identities[0]!, swapPool: pool.swapPool });
           }
         }
-        if (tool === "bedrock" || tool === "subq") dto.readOnly = true;
+        if (tool === "bedrock" || tool === "subq" || tool === "grokbuild") dto.readOnly = true;
         return dto;
       }) };
     },
@@ -339,7 +343,7 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
         const key = accountKey(tool, identity.name);
         const account = accounts.get(key);
         const hasLogin = [...names].some((name) => stored.has(accountKey(tool, name)));
-        if (tool === "zai" || tool === "bedrock" || tool === "subq") {
+        if (tool === "zai" || tool === "bedrock" || tool === "subq" || tool === "grokbuild") {
           const detail = keys.get(key);
           return { ...base, kind: "apikey", state: detail ? "ok" : "missing", detail: detail ?? "No gateway key stored", fixable: [`${tool}-key`], ...(account ? { account } : {}) };
         }

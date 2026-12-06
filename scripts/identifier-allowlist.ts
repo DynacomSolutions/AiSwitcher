@@ -50,6 +50,8 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "anthropic.com", reason: "Anthropic API: GET /api/oauth/usage for claude swap pool limits (src/identities/claude-usage-api.ts), plus OAuth context in src/identities/oauth-refresh.ts" },
   { domain: "x.ai", reason: "xAI (Grok) OAuth and installer domains (src/cli/upgrade.ts, oauth-refresh.ts)" },
   { domain: "grok.com", reason: "Grok CLI chat proxy upstream (src/gateway/providers/grok.ts)" },
+  { domain: "api.cursor.com", exact: true, reason: "Grok Build (T3 cursor driver) REST catalog upstream for /v1/models and /v1/me (src/gateway/providers/grokbuild.ts)" },
+  { domain: "api2.cursor.sh", exact: true, reason: "Grok Build (T3 cursor driver) ConnectRPC and API key exchange upstream (src/gateway/providers/grokbuild.ts, src/identities/grokbuild-key.ts)" },
   { domain: "z.ai", reason: "Zai provider API and docs (src/identities/zai-auth.ts, src/cli/limits/zai-limits.ts); the pinned ZCode release deb on the vendor CDN cdn-zcode.z.ai (src/cli/upgrade-zcode.ts)" },
   { domain: "api.subq.ai", reason: "SubQ provider API base (OpenAI-compatible /v1) the gateway forwards to (src/gateway/providers/subq.ts)" },
   { domain: "amazonaws.com", exact: true, reason: "the bare apex that is left when a source line names the Bedrock host as a template (bedrock-runtime.<region>.amazonaws.com in src/gateway/providers/bedrock.ts and docs/agents/gateway.md); it allows no other amazonaws.com host, only the hosts named below" },

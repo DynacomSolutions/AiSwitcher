@@ -97,6 +97,17 @@ function codexCacheOf(deps: GatewayDeps): CodexModelsCache {
   return c;
 }
 
+/** One Grok Build list cache for each gateway (its deps), shared by every app on it (SWR + single-flight). */
+const grokbuildCaches = new WeakMap<object, CodexModelsCache>();
+function grokbuildCacheOf(deps: GatewayDeps): CodexModelsCache {
+  let c = grokbuildCaches.get(deps);
+  if (!c) {
+    c = new CodexModelsCache(deps.kvCache, () => undefined, deps.log ?? ((l) => console.info(l)), () => deps.now().getTime(), "grokbuild-models:", "grokbuild_models_stale_served");
+    grokbuildCaches.set(deps, c);
+  }
+  return c;
+}
+
 export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const { app, deps, style, url, signal } = input;
   let names: string[];
@@ -119,10 +130,12 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const ask = async (name: string): Promise<MemberAnswer> => {
     try {
       const cred = await deps.creds.get(app.provider, name);
-      // Codex: one read per account for every app and replica (models-cache.ts). The shared read is not tied to this request's signal.
+      // Codex and Grok Build: one SWR read per account for every app and replica (models-cache.ts). The shared read is not tied to this request's signal.
       const res = app.provider === "codex"
         ? await codexCacheOf(deps).read(name, url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s))
-        : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
+        : app.provider === "grokbuild"
+          ? await grokbuildCacheOf(deps).read(name, url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s))
+          : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
       if (!res) return { name };
       if (!res.ok) return { name, res };
       const text = await res.text();
@@ -198,7 +211,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
  */
 export async function fetchMemberList(deps: Pick<GatewayDeps, "fetch">, adapter: ProviderAdapter, cred: ProviderCredential, url: string, incoming: Headers, signal: AbortSignal): Promise<Response> {
   const special = adapter.listRequest?.(cred, url);
-  const headers = upstreamHeaders(adapter, cred, incoming);
+  const headers = upstreamHeaders(adapter, cred, incoming, special?.url ?? url);
   if (!special) return deps.fetch(url, { method: "GET", headers, signal, redirect: "manual" });
   // The list call may carry its own headers (Gemini: the User-Agent of the model list).
   for (const [k, v] of new Headers(special.init.headers)) headers.set(k, v);
@@ -216,7 +229,7 @@ export async function fetchMemberList(deps: Pick<GatewayDeps, "fetch">, adapter:
 }
 
 /** Headers a provider needs on a model list when no client request supplies them. */
-export const LIST_HEADERS: Record<ApiStyle, Record<string, string>> = { anthropic: { "anthropic-version": "2023-06-01" }, openai: {}, gemini: {} };
+export const LIST_HEADERS: Record<ApiStyle, Record<string, string>> = { anthropic: { "anthropic-version": "2023-06-01" }, openai: {}, gemini: {}, cursor: {} };
 /** Model name fields, most specific first. */
 const NAME_FIELDS = ["display_name", "displayName", "name"] as const;
 
@@ -258,11 +271,12 @@ function passThrough(res: Response, provider: string): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-/** The model array of a list body and the field that names an entry: Codex `{ models: [{ slug }] }`, otherwise `{ data: [{ id }] }`. */
-export function listOf(body: unknown): { key: "models" | "data"; entries: unknown[] } | undefined {
+/** The model array of a list body and the field that names an entry: Codex `{ models: [{ slug }] }`, Grok Build `{ items: [{ id }] }`, otherwise `{ data: [{ id }] }`. */
+export function listOf(body: unknown): { key: "models" | "data" | "items"; entries: unknown[] } | undefined {
   if (!isObj(body)) return undefined;
   if (Array.isArray(body.models)) return { key: "models", entries: body.models };
   if (Array.isArray(body.data)) return { key: "data", entries: body.data };
+  if (Array.isArray(body.items)) return { key: "items", entries: body.items };
   return undefined;
 }
 

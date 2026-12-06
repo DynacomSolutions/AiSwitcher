@@ -4,6 +4,7 @@ import { adapterFor } from "./providers/index.ts";
 import { upstreamHeaders } from "./app.ts";
 import { CODEX_UPSTREAM_BASE } from "./providers/codex.ts";
 import { GROK_CHAT_PROXY_BASE, GROK_XAI_BASE } from "./providers/grok.ts";
+import { GROKBUILD_BACKEND_BASE, GROKBUILD_CATALOG_BASE } from "./providers/grokbuild.ts";
 import { KIMI_ANTHROPIC_BASE } from "./providers/kimi.ts";
 import { allowedMembers, memberUsages, utilisationOf } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
@@ -69,7 +70,7 @@ export type Route =
  */
 export type AccountOp = "forward" | "claude-usage" | "claude-org" | "codex-consume";
 
-export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile" | "app-style";
+export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile" | "app-style" | "grokbuild-exchange";
 
 /** The reserved meta path every app answers itself: `GET /<app>/ais/app`. No vendor API uses an `ais/` prefix, so it never shadows a vendor path. */
 export const APP_STYLE_PATH = "/ais/app";
@@ -200,6 +201,9 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
       // One list for both styles, like Z.ai: the Mantle list. The URL is a shape only: the adapter's `listRequest` asks the host of each
       // member's own region (the host never comes from the client or from the app).
       return { kind: "upstream", url: `${adapterFor("bedrock").upstreamBase("openai")}/models${id}`, side: true, models };
+    case "grokbuild":
+      // Cursor SDK catalog (`CursorSdkCatalog.ts`) lists models at `GET https://api.cursor.com/v1/models` (`{ items: [...] }`).
+      return { kind: "upstream", url: `${GROKBUILD_CATALOG_BASE}/v1/models${id}`, side: true, models };
     case "grok":
     case "opencode": {
       const base = adapterFor(provider).upstreamBase(style);
@@ -255,6 +259,42 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
       return { kind: "deny", status: 404, refusal: { status: 404, family: "unknown", slug: "unknown_path", reason: "This path is not part of the Gemini surface that the gateway serves." } };
     }
     return undefined;
+  }
+  if (provider === "grokbuild") {
+    // T3 `cursor` driver ("Grok Build") routes:
+    // - Client `POST /auth/exchange_user_api_key` is answered by the gateway with the client's own gateway token so no real upstream token leaks.
+    // - Credential-minting endpoints (`CreateUserApiKey`, `/auth/poll`) are denied with 403.
+    // - REST catalog (`GET /v1/models`, `GET /v1/me`, `GET /v1/*`, `GET /v0/*`) goes to `api.cursor.com` with the member's API key.
+    // - ConnectRPC agent calls (`Run`, `RunSSE`, `RunPoll`, `NameAgent`, `CreateTranscriptOverview`, `BidiAppend`) pass through to `api2.cursor.sh` on the model path.
+    // - Non-inference ConnectRPC helpers (`ServerConfigService`, `DashboardService`, `AnalyticsService`, metadata `AgentService` calls) are side/account meta routes.
+    if (m === "GET") {
+      const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
+      if (models) return modelsRoute(provider, style, models[1] ?? "");
+    }
+    if (!n) return { kind: "deny", status: 404 };
+    if (m === "POST" && classified === "/auth/exchange_user_api_key") return { kind: "serve", name: "grokbuild-exchange" };
+    if (classified === "/auth/poll" || classified === "/aiserver.v1.dashboardservice/createuserapikey" || CREDENTIAL_MINTING.test(classified)) {
+      return { kind: "deny", status: 403 };
+    }
+    if (m === "GET" && /^\/(?:v0|v1)(?:\/|$)/.test(classified)) {
+      return { kind: "account", op: "forward", url: `${GROKBUILD_CATALOG_BASE}${orig}` };
+    }
+    if (/^\/aiserver\.v1\.analyticsservice(?:\/|$)/.test(classified)) {
+      return { kind: "account", op: "forward", url: `${GROKBUILD_BACKEND_BASE}${orig}`, count: false };
+    }
+    if (/^\/aiserver\.v1\.dashboardservice(?:\/|$)/.test(classified)) {
+      return { kind: "account", op: "forward", url: `${GROKBUILD_BACKEND_BASE}${orig}` };
+    }
+    if (/^\/aiserver\.v1\.serverconfigservice(?:\/|$)/.test(classified)) {
+      return { kind: "upstream", url: `${GROKBUILD_BACKEND_BASE}${orig}`, side: true };
+    }
+    if (/^\/agent\.v1\.agentservice\/(?:getusablemodels|getdefaultmodelforcli|getallowedmodelintents|warmup|getpromptcontextusage|getnewchatnudge\w*|listlocalsubscriptiontools|notifyconversationclone|updateconversationmetadata|uploadconversationblobs|uploadlocalagentruntopromptquality|getsignedurlforattachedmedia|streamlocalagentmailbox)$/.test(classified)) {
+      return { kind: "upstream", url: `${GROKBUILD_BACKEND_BASE}${orig}`, side: true };
+    }
+    if (/^\/(?:agent\.v1\.agentservice\/|aiserver\.v1\.bidiservice\/bidiappend$)/.test(classified)) {
+      return undefined;
+    }
+    return { kind: "deny", status: 404 };
   }
   // A model list is a side route of its own (the id may carry an encoded slash, which pathAllowed has already vetted).
   if (m === "GET") {
@@ -394,6 +434,8 @@ export interface ServeContext {
   style: ApiStyle;
   deps: GatewayDeps;
   signal: AbortSignal;
+  /** The verified gateway token presented by the client on this request (used by `grokbuild-exchange`). */
+  presentedToken?: string;
 }
 
 /** Answers a `serve` route. The result never contains a token, a login identity or an upstream error body. */
@@ -401,6 +443,8 @@ export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<R
   switch (name) {
     case "app-style":
       return appStyle(ctx);
+    case "grokbuild-exchange":
+      return grokbuildExchange(ctx);
     case "claude-style-usage":
       return claudeStyleUsage(ctx);
     case "claude-style-profile":
@@ -412,6 +456,19 @@ export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<R
     case "codex-accounts-check":
       return codexAccountsCheck(ctx.app);
   }
+}
+
+/**
+ * `POST /<app>/auth/exchange_user_api_key` for `grokbuild`: returns the client's own verified gateway token as
+ * `accessToken`, so `@cursor/sdk` sends that gateway token back on ConnectRPC calls and no real upstream credential
+ * ever leaves the gateway.
+ */
+function grokbuildExchange(ctx: ServeContext): Response {
+  if (!ctx.presentedToken) return providerError(ctx.style, 401, "invalid or missing gateway token", "bad_token");
+  return new Response(JSON.stringify({ accessToken: ctx.presentedToken }), {
+    status: 200,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
 }
 
 /** `GET /<app>/ais/app`: the app name, provider and API style only. Built from the app record, never from a login or the upstream. */

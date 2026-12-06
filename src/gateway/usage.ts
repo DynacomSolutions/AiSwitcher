@@ -162,18 +162,22 @@ export class UsageTap {
   // Bedrock native streams are AWS binary event frames, not SSE: ConverseStream frames carry plain JSON, and InvokeModelWithResponseStream
   // frames carry `{"bytes":"<base64>"}` that wraps one Anthropic Messages stream event. Frames are read one by one as they complete.
   private readonly framed: boolean;
+  /** Binary protobuf ConnectRPC streams (Grok Build): bytes pass through untouched without JSON/SSE parsing. */
+  private readonly opaque: boolean;
   private frameBuf: Buffer = Buffer.alloc(0);
   private frameDead = false;
 
   constructor(private readonly style: UsageStyle, contentType: string, private readonly observeShape?: "miss" | "shape") {
     const ct = contentType.toLowerCase();
     this.framed = style === "bedrock" && ct.includes("eventstream");
-    this.sse = ct.includes("text/event-stream");
-    this.sniffing = !this.framed && !this.sse && !ct.includes("json");
+    this.opaque = style === "cursor" && !ct.includes("json") && !ct.includes("text/event-stream");
+    this.sse = !this.opaque && ct.includes("text/event-stream");
+    this.sniffing = !this.framed && !this.opaque && !this.sse && !ct.includes("json");
   }
 
   write(chunk: Uint8Array): void {
     try {
+      if (this.opaque) return;
       if (this.framed) {
         this.writeFrames(chunk);
         return;
@@ -469,7 +473,26 @@ export class UsageTap {
     else if (this.style === "openai-responses") this.applyResponses(root);
     else if (this.style === "gemini") this.applyGemini(root);
     else if (this.style === "bedrock") this.applyBedrock(root);
+    else if (this.style === "cursor") this.applyCursor(root);
     else this.applyChat(root);
+  }
+
+  /** Cursor Connect JSON responses may carry a `tokenUsage` object (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`). */
+  private applyCursor(root: Obj): void {
+    const u = isObj(root.tokenUsage) ? root.tokenUsage : isObj(root.usage) ? root.usage : undefined;
+    if (!u) return;
+    const c = this.counts;
+    const inp = num(u.inputTokens);
+    const out = num(u.outputTokens);
+    const cr = num(u.cacheReadTokens);
+    const cw = num(u.cacheWriteTokens);
+    if (inp === undefined && out === undefined && cr === undefined && cw === undefined) return;
+    if (inp !== undefined) c.inputTokens = Math.max(c.inputTokens, inp);
+    if (out !== undefined) c.outputTokens = Math.max(c.outputTokens, out);
+    if (cr !== undefined) c.cacheReadTokens = Math.max(c.cacheReadTokens, cr);
+    if (cw !== undefined) c.cacheWriteTokens = Math.max(c.cacheWriteTokens, cw);
+    if (typeof root.model === "string" && root.model) c.model = root.model;
+    this.found = true;
   }
 
   /**

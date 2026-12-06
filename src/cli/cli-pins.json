@@ -156,6 +156,21 @@
         }
       }
     ],
+    "grokbuild": [
+      {
+        "binary": "grok",
+        "roles": [
+          "wrapper"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "xai-stable-channel"
+        },
+        "podArgs": {
+          "version": "GROK_VERSION"
+        }
+      }
+    ],
     "gemini": [
       {
         "binary": "agy",

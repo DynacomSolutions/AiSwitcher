@@ -5,7 +5,7 @@ import type { AddGatewayIdentityBody } from "../types/api";
  * accounts live in a small registry of their own, and the new account joins the derived `agent-pool` when it signs in. SubQ is the same
  * (a registry of its own); its account holds an API key that the owner sets from its card. Bedrock is the same: its API key and AWS region are set after the add (POST /api/auth/bedrock-key).
  */
-export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex", "gemini", "subq", "bedrock"] as const;
+export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex", "gemini", "subq", "bedrock", "grokbuild"] as const;
 
 /** The name of the derived Gemini pool. An account cannot use it (same rule as the server). */
 export const GEMINI_POOL_NAME = "agent-pool";

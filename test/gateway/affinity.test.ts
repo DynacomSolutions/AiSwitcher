@@ -591,6 +591,7 @@ const SPECS: Spec[] = [
   { provider: "subq", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-session-id")(id), body: { model: "m-synthetic", messages: [] } }) },
   { provider: "bedrock", style: "anthropic", path: "/model/m-synthetic/invoke", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { anthropic_version: "bedrock-2023-05-31", max_tokens: 1 } }) },
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", answer: GEMINI_ANSWER, request: (id) => ({ body: geminiEnvelope(id ? { sessionId: id } : {}) }) },
+  { provider: "grokbuild", style: "cursor", path: "/agent.v1.AgentService/RunSSE", answer: '{"tokenUsage":{"inputTokens":2,"outputTokens":1}}', request: (id) => ({ ...(id ? { headers: { "x-request-id": id } } : {}), body: { requestId: id ?? "req" } }) },
 ];
 
 const CLAUDE_QUOTA = (): Response => new Response('{"type":"error","error":{"type":"rate_limit_error","message":"synthetic"}}', { status: 429, headers: { "content-type": "application/json", "retry-after": "3600", "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": "1796461200" } });

@@ -40,8 +40,17 @@ import {
 import type { Identity, IdentitiesFile, ToolConfig } from "../identities/types.ts";
 import { readZaiApiKey } from "../identities/zai-auth.ts";
 import { readSubqKey, SUBQ_KEY_FILE, SUBQ_PROVIDER, subqDir } from "../identities/subq-key.ts";
-import { aisBedrockRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
+import { aisBedrockRegistryPath, aisGrokbuildRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { BEDROCK_KEY_FILE, BEDROCK_PROVIDER, parseBedrockKey } from "../identities/bedrock-key.ts";
+import {
+  exchangeGrokbuildApiKey,
+  GROKBUILD_KEY_FILE,
+  GROKBUILD_PROVIDER,
+  GrokbuildExchangeError,
+  isGrokbuildKeyExpired,
+  parseGrokbuildKey,
+  type GrokbuildExchangeOptions,
+} from "../identities/grokbuild-key.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
@@ -66,6 +75,8 @@ export interface CredentialCacheDeps {
   refresh?: RefreshFn;
   /** Gemini refreshes through ensureFreshGeminiGrant (its own lock). Tests pass a fake token endpoint and client here. */
   gemini?: Pick<EnsureOptions, "client" | "fetchImpl" | "renewBeforeMs">;
+  /** Grok Build exchanges its stored API key for a short-lived ConnectRPC JWT. Tests pass a fake backend base and fetch here. */
+  grokbuild?: Pick<GrokbuildExchangeOptions, "backendBase" | "fetchImpl">;
   /** Test hook: registry files that decide whether a Gemini name is retired (default: the registry of every tool). */
   geminiRegistryPaths?: readonly string[];
   /** Counts a request-time Gemini refresh (outcome: refreshed, shared, dead, failed). */
@@ -118,6 +129,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `set the SubQ API key of "${identity}" again on the console Identities page (Set API key)`;
     case "bedrock":
       return `set the Bedrock API key and region of "${identity}" again on the console Auth page`;
+    case "grokbuild":
+      return `set the Grok Build API key of "${identity}" again on the console Auth page`;
   }
 }
 
@@ -142,7 +155,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock">, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock" | "grokbuild">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -163,6 +176,8 @@ export async function loadRegistryFor(provider: GatewayProvider, root: string = 
   if (provider === SUBQ_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisSubqRegistryPath(), subqDir);
   // Bedrock is registry-governed like SubQ: the members are the entries of `.ais/bedrock/identities.json` (retired ones stay listed as retired).
   if (provider === BEDROCK_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisBedrockRegistryPath(), (name, r) => memberDir(BEDROCK_PROVIDER, name, r));
+  // Grok Build is registry-governed like Bedrock: the members are the entries of `.ais/grokbuild/identities.json` (retired ones stay listed as retired).
+  if (provider === GROKBUILD_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisGrokbuildRegistryPath(), (name, r) => memberDir(GROKBUILD_PROVIDER, name, r));
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const names = await listGeminiIdentities(root);
   const identities = await Promise.all(
@@ -260,6 +275,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
   }
   if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE), join(dir, GEMINI_BLOCKED_FILE)];
   if (provider === "bedrock") return [join(dir, BEDROCK_KEY_FILE)];
+  if (provider === GROKBUILD_PROVIDER) return [join(dir, GROKBUILD_KEY_FILE)];
   return [primaryFile(provider, dir)];
 }
 
@@ -297,6 +313,8 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
       return join(dir, SUBQ_KEY_FILE);
     case "bedrock":
       return join(dir, BEDROCK_KEY_FILE);
+    case "grokbuild":
+      return join(dir, GROKBUILD_KEY_FILE);
   }
 }
 
@@ -311,7 +329,7 @@ async function readJsonObject(path: string): Promise<Record<string, unknown> | u
 
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 
-async function readCredential(provider: GatewayProvider, id: Identity, registry?: string): Promise<ProviderCredential | undefined> {
+async function readCredential(provider: GatewayProvider, id: Identity, registry?: string, nowMs: number = Date.now()): Promise<ProviderCredential | undefined> {
   const identity = id.name;
   const dir = id.configDir;
   switch (provider) {
@@ -351,6 +369,18 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
       const key = parseBedrockKey(await readFile(join(dir, BEDROCK_KEY_FILE), "utf8").catch(() => ""));
       return key ? { identity, accessToken: key.apiKey, region: key.region } : undefined;
     }
+    case "grokbuild": {
+      const key = parseGrokbuildKey(await readFile(join(dir, GROKBUILD_KEY_FILE), "utf8").catch(() => ""));
+      if (!key || isGrokbuildKeyExpired(key, nowMs)) return undefined;
+      return {
+        identity,
+        apiKey: key.apiKey,
+        accessToken: key.accessToken ?? "",
+        ...(key.accessToken !== undefined
+          ? (key.accessTokenExpiresAtMs !== undefined ? { expiresAtMs: key.accessTokenExpiresAtMs } : {})
+          : { expiresAtMs: 0 }),
+      };
+    }
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;
       if (nonEmpty(v2)) return { identity, accessToken: v2 };
@@ -387,6 +417,8 @@ export class CredentialCache {
   private readonly deadSignature = new Map<string, string | undefined>();
   /** Confirmed no-credential liveness per member, keyed by the store signature it was read at (a rewrite invalidates it). */
   private readonly liveness = new Map<string, { signature: string | undefined; dead: boolean }>();
+  /** In-memory exchanged ConnectRPC JWTs for Grok Build, keyed by canonical identity and bound to the source API key. */
+  private readonly grokbuildTokens = new Map<string, { apiKey: string; accessToken: string; expiresAtMs: number }>();
   private readonly refresh: RefreshFn;
 
   constructor(private readonly deps: CredentialCacheDeps = {}) {
@@ -422,10 +454,11 @@ export class CredentialCache {
     // A plain identity with no credential is logged out. A second read confirms it (a store mid-rewrite is not dead).
     const hit = this.liveness.get(key);
     if (hit && hit.signature === signature) return hit.dead;
-    let cred = await readCredential(provider, id, this.deps.claudeRegistryPath);
+    const nowMs = (this.deps.now ?? Date.now)();
+    let cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     if (!cred) {
       await new Promise((r) => setTimeout(r, 50));
-      cred = await readCredential(provider, id, this.deps.claudeRegistryPath);
+      cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     }
     const dead = !cred && !isSwapPool(id);
     this.liveness.set(key, { signature, dead });
@@ -450,13 +483,14 @@ export class CredentialCache {
    * is still returned (a 401 refresh follows); a gateway token that cannot be refreshed is an error.
    */
   private async ensureUsable(provider: GatewayProvider, id: Identity, cred: ProviderCredential): Promise<ProviderCredential> {
-    const leaked = isGatewayAccessToken(cred.accessToken);
+    const empty = cred.accessToken === "";
+    const leaked = !empty && isGatewayAccessToken(cred.accessToken);
     const expired = cred.expiresAtMs !== undefined && cred.expiresAtMs <= (this.deps.now ?? Date.now)() + 30_000;
-    if ((!leaked && !expired) || !adapterFor(provider).refreshable) return cred;
+    if ((!empty && !leaked && !expired) || !adapterFor(provider).refreshable) return cred;
     try {
       return await this.refreshAfter401(provider, id.name, cred.accessToken);
     } catch (err) {
-      if (leaked) throw err;
+      if (leaked || empty) throw err;
       return cred;
     }
   }
@@ -545,8 +579,53 @@ export class CredentialCache {
     return cred;
   }
 
+  private async refreshGrokbuild(id: Identity, staleToken: string): Promise<ProviderCredential> {
+    const identity = id.name;
+    const key = `${GROKBUILD_PROVIDER}\u0000${identity}`;
+    const now = (this.deps.now ?? Date.now)();
+    const current = await this.reload(GROKBUILD_PROVIDER, id);
+    const apiKey = current.apiKey;
+    if (!apiKey) throw new GatewayCredentialError("login-dead", GROKBUILD_PROVIDER, identity);
+    // Another caller may already have exchanged a fresh token for this key.
+    const cached = this.grokbuildTokens.get(identity);
+    if (cached && cached.apiKey === apiKey && cached.accessToken !== staleToken && cached.expiresAtMs > now + 30_000) {
+      const next: ProviderCredential = { identity, apiKey, accessToken: cached.accessToken, expiresAtMs: cached.expiresAtMs };
+      const sig = await mtimeSignature(GROKBUILD_PROVIDER, id, this.deps.claudeRegistryPath);
+      if (sig !== undefined) this.entries.set(key, { signature: sig, cred: next });
+      return next;
+    }
+    const apiKeyDigest = createHash("sha256").update(apiKey).digest("hex");
+    if (this.deadFor.get(key) === apiKeyDigest) throw new GatewayCredentialError("login-dead", GROKBUILD_PROVIDER, identity);
+    this.deadFor.delete(key);
+    this.deadSignature.delete(key);
+    // Cooldown applies to 401-triggered re-exchanges; an initial cold exchange (empty staleToken) is never cooled down.
+    const last = this.lastRefreshAt.get(key);
+    if (staleToken !== "" && last !== undefined && now - last < REFRESH_COOLDOWN_MS) throw new RefreshCooldownError(GROKBUILD_PROVIDER, identity);
+    let exchanged: { accessToken: string; expiresAtMs: number };
+    try {
+      exchanged = await exchangeGrokbuildApiKey(apiKey, { ...this.deps.grokbuild, now: () => now });
+    } catch (err) {
+      const dead = err instanceof GrokbuildExchangeError && err.code === "login-dead";
+      if (dead) {
+        this.deadFor.set(key, apiKeyDigest);
+        this.deadSignature.set(key, await mtimeSignature(GROKBUILD_PROVIDER, id, this.deps.claudeRegistryPath));
+        this.liveness.delete(key);
+        this.grokbuildTokens.delete(identity);
+      }
+      throw new GatewayCredentialError(dead ? "login-dead" : "refresh-failed", GROKBUILD_PROVIDER, identity, err);
+    }
+    this.grokbuildTokens.set(identity, { apiKey, accessToken: exchanged.accessToken, expiresAtMs: exchanged.expiresAtMs });
+    if (staleToken !== "") this.lastRefreshAt.set(key, now);
+    const next: ProviderCredential = { identity, apiKey, accessToken: exchanged.accessToken, expiresAtMs: exchanged.expiresAtMs };
+    const sig = await mtimeSignature(GROKBUILD_PROVIDER, id, this.deps.claudeRegistryPath);
+    if (sig !== undefined) this.entries.set(key, { signature: sig, cred: next });
+    if (staleToken !== "" && next.accessToken === staleToken) throw new GatewayCredentialError("token-unchanged", GROKBUILD_PROVIDER, identity);
+    return next;
+  }
+
   private async doRefresh(provider: GatewayProvider, id: Identity, staleToken: string): Promise<ProviderCredential> {
     if (provider === GEMINI_PROVIDER) return this.refreshGemini(id, staleToken);
+    if (provider === GROKBUILD_PROVIDER) return this.refreshGrokbuild(id, staleToken);
     const identity = id.name;
     const current = await this.reload(provider, id);
     // A gateway app token is never a result: when the store holds one, the refresh below spends its refresh token instead.
@@ -598,13 +677,20 @@ export class CredentialCache {
   }
 
   private async load(provider: GatewayProvider, id: Identity, signature: string | undefined): Promise<ProviderCredential> {
-    let cred = await readCredential(provider, id, this.deps.claudeRegistryPath);
+    const nowMs = (this.deps.now ?? Date.now)();
+    let cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     // Absent once could be a store mid-rewrite: only a second clean read that is also empty confirms a logged-out identity.
     if (!cred) {
       await new Promise((r) => setTimeout(r, 50));
-      cred = await readCredential(provider, id, this.deps.claudeRegistryPath);
+      cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     }
     if (!cred) throw new GatewayCredentialError(isSwapPool(id) ? "no-credential" : "login-dead", provider, id.name);
+    if (provider === GROKBUILD_PROVIDER && cred.accessToken === "" && cred.apiKey !== undefined) {
+      const cached = this.grokbuildTokens.get(id.name);
+      if (cached && cached.apiKey === cred.apiKey && cached.expiresAtMs > nowMs + 30_000) {
+        cred = { ...cred, accessToken: cached.accessToken, expiresAtMs: cached.expiresAtMs };
+      }
+    }
     if (signature !== undefined) this.entries.set(`${provider}\u0000${id.name}`, { signature, cred });
     return cred;
   }

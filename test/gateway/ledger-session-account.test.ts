@@ -62,6 +62,7 @@ const CASES: Case[] = [
   { provider: "bedrock", style: "anthropic", path: "/model/m-synthetic/invoke", headers: { "x-claude-code-session-id": SID }, body: { anthropic_version: "bedrock-2023-05-31", max_tokens: 1 }, answer: ANTHROPIC_ANSWER },
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", body: geminiEnvelope({ sessionId: SID }), answer: GEMINI_ANSWER },
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", body: geminiEnvelope({ session_id: SID }), answer: GEMINI_ANSWER },
+  { provider: "grokbuild", style: "cursor", path: "/agent.v1.AgentService/RunSSE", headers: { "x-request-id": SID }, body: { requestId: SID }, answer: '{"tokenUsage":{"inputTokens":2,"outputTokens":1}}' },
 ];
 
 async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ rows: UsageRow[]; logs: Array<Record<string, unknown>> }> {

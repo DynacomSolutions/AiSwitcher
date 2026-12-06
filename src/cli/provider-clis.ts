@@ -78,6 +78,8 @@ export const PROVIDER_CLIS: Record<GatewayProvider, readonly ProviderCli[]> = {
   // Bedrock is served to Claude Code (`CLAUDE_CODE_USE_BEDROCK=1`, native runtime endpoint) and to any OpenAI-compatible client (Mantle).
   // The CLI that ships with it is Claude Code, the same real binary and installer as the claude provider. No T3 instance kind runs it yet.
   bedrock: [{ binary: "claude", upgradeTool: "claude", roles: ["wrapper"], pin: { kind: "latest", source: "npm:@anthropic-ai/claude-code" }, podArgs: { version: "CLAUDE_CODE_VERSION" } }],
+  // Grok Build (`cursor` driver in T3 0.1.14) runs through the @cursor/sdk bundled in T3; the companion CLI binary is grok.
+  grokbuild: [{ binary: "grok", upgradeTool: "grok", roles: ["wrapper"], pin: { kind: "latest", source: "xai-stable-channel" }, podArgs: { version: "GROK_VERSION" } }],
   // The Gemini CLI is deprecated: the Antigravity CLI (`agy`) is the Gemini client (docs/agents/gateway.md, "Gemini").
   gemini: [
     {
