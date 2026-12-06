@@ -85,7 +85,6 @@ import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
 import type { GatewayStore } from "./store.ts";
-import { MemoryHoldShare, PgHoldShare, type HoldShare } from "./hold-share.ts";
 import { MemoryUsageReadings, PgUsageReadings, type UsageReadings } from "./usage-readings.ts";
 import { createResetLogger, MemoryResetLog, PgResetLog, type ResetLogStore } from "./reset-log.ts";
 import { createCodexResetSource, createUsageSource, fetchCodexResetCredits, fetchGatewayCodexUsage, fetchPoolUsage, withOpencodeUsage, USAGE_READER_PROVIDERS, type FetchUsage } from "./usage-source.ts";
@@ -233,8 +232,6 @@ export interface GatewayHooks {
   usageReadings?: UsageReadings;
   /** The reset log (reset-log.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
   resetLogStore?: ResetLogStore;
-  /** Provider holds shared by the replicas (hold-share.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
-  holdShare?: HoldShare;
   /** Shared HoardDB KV client for L2 SWR caches (kv-cache.ts). Default: built from `AIS_GATEWAY_KV_*` env vars when set. */
   kvCache?: HoardKvClient;
   pingMs?: number;
@@ -1448,7 +1445,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     ...(kvCache ? { kvCache } : {}),
     // Pool session affinity: every provider flag is off unless AIS_GATEWAY_AFFINITY_<PROVIDER> is set (affinity.ts).
     affinity: new PoolAffinity(affinityConfigFromEnv(process.env), kvCache, () => now().getTime()),
-    holdShare: hooks.holdShare ?? (readingsSql ? new PgHoldShare(readingsSql) : new MemoryHoldShare()),
   };
   const proxy = createGatewayApp(appDeps);
   /** The active app of one of the given providers that a gateway token belongs to, for the CONNECT proxy. */
@@ -1522,7 +1518,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity))),
     refreshUsageFor: async (provider, identity) => usage.refreshManual(provider, await canonical(provider, identity)),
     usageFailureFor: async (provider, identity) => usage.lastFailure(provider, await canonical(provider, identity)),
-    holdsFor: async (provider, identity) => (provider === "gemini" ? geminiState.holdRowsOf(await canonical(provider, identity), now().getTime()) : []),
     loginRevokedFor: async (provider, identity) => provider === "gemini" ? (await readGeminiRevoked(await canonical(provider, identity))) !== undefined : (memberStoreEnabled() && isMemberStoreTool(provider) ? readLoginRevoked(provider, await canonical(provider, identity)) !== undefined : false),
     refreshResetCreditsFor: async (identity) => resetCredits.expire(await canonical("codex", identity)),
     resetCreditsFor: resetCredits,

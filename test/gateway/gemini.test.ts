@@ -22,7 +22,6 @@ import { levelModelId,
   type MemberProjectResult,
 } from "../../src/gateway/gemini-wire.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
-import { MemoryHoldShare, type HoldShare } from "../../src/gateway/hold-share.ts";
 import { isModelCall } from "../../src/gateway/overload.ts";
 import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
 import { CredentialCache, GatewayCredentialError, NotRefreshableError, RefreshCooldownError, geminiExcluded, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
@@ -492,7 +491,6 @@ interface RigOptions {
   creds?: GatewayDeps["creds"];
   log?: (line: string) => void;
   /** Provider holds shared by replicas (hold-share.ts). Two rigs given the same share and `replicaOf` behave as two gateway replicas. */
-  holdShare?: HoldShare;
   /** Another rig whose store, app and token this rig reuses: a second replica of the same gateway. */
   replicaOf?: Rig;
   metrics?: GatewayDeps["metrics"];
@@ -542,7 +540,6 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
     }) as unknown as typeof fetch,
     now: () => NOW,
     metrics: over.metrics ?? noopMetrics,
-    ...(over.holdShare ? { holdShare: over.holdShare } : {}),
     log: (line) => {
       over.log?.(line);
       try {
@@ -870,17 +867,16 @@ describe("gateway: Gemini pass-through", () => {
     expect(r.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE", "Bearer tok-b-SYNTHETIC_FIXTURE"]);
     expect(r.refreshed).toEqual(["a"]);
     expect(r.logs.find((l) => l.event === "failover")).toMatchObject({ reason: "credential", from: "a", to: "b" });
-    // a is held back as a credential failure: the next call goes to b only.
+    // Nothing is held back for the next request: a is asked again (owner rule, 7 Dec 2026).
     expect((await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS })).status).toBe(200);
-    expect(r.calls.slice(3).map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-b-SYNTHETIC_FIXTURE"]);
-    expect((await r.rows()).map((x) => [x.identity, x.status])).toEqual([["b", "ok"], ["b", "ok"]]);
+    expect(r.calls[3]!.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
     // The same on a method that runs no model.
     const load = await rig((c) => (c.headers.get("authorization")?.includes("tok-a-") ? json(expired, 401) : json('{"currentTier":{"id":"free-tier"}}')), { members: ["a", "b"] });
     expect((await load.call("/gem/v1internal:loadCodeAssist", { method: "POST", body: '{"metadata":{"ideType":"ANTIGRAVITY"}}' })).status).toBe(200);
     expect(load.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE", "Bearer tok-b-SYNTHETIC_FIXTURE"]);
   });
 
-  test("a 401 whose refresh cannot run (a cooldown, or a login that is not refreshable) never reaches a Code Assist client: the client gets the gateway's 502", async () => {
+  test("a 401 whose refresh cannot run (a cooldown, or a login that is not refreshable) never reaches a Code Assist client: the client gets the native 401 UNAUTHENTICATED of the gateway", async () => {
     const expired = '{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}';
     for (const failure of [new RefreshCooldownError("gemini", "a"), new NotRefreshableError("gemini", "a")]) {
       const creds = {
@@ -891,41 +887,40 @@ describe("gateway: Gemini pass-through", () => {
       } as unknown as GatewayDeps["creds"];
       const r = await rig(() => json(expired, 401), { creds });
       const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(res.status).toBe(502);
+      expect(res.status).toBe(401);
       expect(res.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
       // Google's 401 is neither retried nor the client's answer.
       expect(r.calls).toHaveLength(1);
-      expect(requestLog(r).at(-1)).toMatchObject({ status: "credential_error", http: 502 });
-      // A pin answers the same 502.
+      expect(requestLog(r).at(-1)).toMatchObject({ status: "credential_error", http: 401 });
+      // A pin answers the same 401.
       const pin = await rig(() => json(expired, 401), { creds, app: { target: { kind: "pin", identity: "a" } } });
       const pinned = await pin.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(pinned.status).toBe(502);
+      expect(pinned.status).toBe(401);
       expect(pinned.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
     }
   });
 
-  test("a member alone that answers 401 twice: the client gets the gateway's 502, never a 401, and the member is held", async () => {
+  test("a member alone that answers 401 twice: the client gets the gateway's native 401 UNAUTHENTICATED credential error and nothing is held", async () => {
     const expired = '{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}';
     const r = await rig(() => json(expired, 401), { members: ["a"] });
     const first = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-    expect(first.status).toBe(502);
+    expect(first.status).toBe(401);
     expect(first.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
     const body = (await first.json()) as { error: { code: number; status: string; message: string } };
-    expect(body.error).toMatchObject({ code: 502, status: "UNAVAILABLE" });
+    expect(body.error).toMatchObject({ code: 401, status: "UNAUTHENTICATED" });
     expect(body.error.message).toContain("AIS gateway");
     expect(r.calls).toHaveLength(2);
     expect(r.refreshed).toEqual(["a"]);
-    expect((await r.rows())[0]).toMatchObject({ status: "credential_error", httpStatus: 502 });
-    expect(requestLog(r).at(-1)).toMatchObject({ status: "credential_error", http: 502, reason: "credential:refresh-failed" });
-    // Held: the next call makes no upstream call and gets the same 502.
+    expect((await r.rows())[0]).toMatchObject({ status: "credential_error", httpStatus: 401 });
+    expect(requestLog(r).at(-1)).toMatchObject({ status: "credential_error", http: 401, reason: "credential:refresh-failed" });
+    // Nothing is held: the next call asks Google again.
     const again = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-    expect(again.status).toBe(502);
-    expect(again.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
-    expect(r.calls).toHaveLength(2);
-    // A pin answers the same 502.
+    expect(again.status).toBe(401);
+    expect(r.calls.length).toBeGreaterThan(2);
+    // A pin answers the same 401.
     const pin = await rig(() => json(expired, 401), { app: { target: { kind: "pin", identity: "a" } } });
     const pinned = await pin.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-    expect(pinned.status).toBe(502);
+    expect(pinned.status).toBe(401);
     expect(pinned.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
     expect(pin.calls).toHaveLength(2);
   });
@@ -951,8 +946,6 @@ describe("gateway: Gemini pass-through", () => {
     ]);
     expect(r.calls[0]!.body).toBe(envelope({ project: projectOf("a") }));
     expect(r.calls[1]!.body).toBe(envelope({ project: projectOf("b") }));
-    expect(r.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
-    expect(r.state.holdsOf("b", NOW.getTime())).toEqual([]);
     const rows = await r.rows();
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ identity: "a", model: "gemini-synthetic-1", status: "upstream_error", httpStatus: 429, inputTokens: 0, outputTokens: 0 });
@@ -963,75 +956,6 @@ describe("gateway: Gemini pass-through", () => {
     expect(JSON.stringify(r.logs)).not.toContain("tok-");
   });
 
-  describe("holds shared by the replicas", () => {
-    const refusals: Array<[string, string, string]> = [];
-    const metrics = { ...noopMetrics, geminiRefusal: (app: string, model: string, kind: string) => void refusals.push([app, model, kind]), holdShareError: (op: string) => void refusals.push(["share-error", op, ""]) };
-
-    test("a member that Google refused on one replica is not asked by another replica, and the metric counts the refusal by app and model", async () => {
-      refusals.length = 0;
-      const share = new MemoryHoldShare(() => NOW.getTime());
-      const one = await rig(() => json(QUOTA, 429), { holdShare: share, metrics });
-      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one, metrics });
-      const first = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(first.status).toBe(429);
-      expect(one.calls).toHaveLength(1);
-      const second = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(second.status).toBe(429);
-      expect(two.calls).toHaveLength(0); // Google hears nothing from the second replica
-      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
-      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"]]);
-    });
-
-    test("a hold for one model (its key carries the model id) is shared too, and holds that model only on the other replica", async () => {
-      const perModel = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { model: MODEL_ID, quotaResetDelay: "3600s" })], "Quota exhausted");
-      const share = new MemoryHoldShare(() => NOW.getTime());
-      const one = await rig(() => json(perModel, 429), { holdShare: share });
-      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one });
-      expect((await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS })).status).toBe(429);
-      const held = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(held.status).toBe(429);
-      expect(two.calls).toHaveLength(0); // the hold of that model reached the second replica
-      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: MODEL_ID }]);
-      const other = await two.call(GEN, { method: "POST", body: envelope({ model: "models/gemini-synthetic-2" }), headers: CLIENT_HEADERS });
-      expect(other.status).toBe(200); // another model of the same member is still served
-      expect(two.calls).toHaveLength(1);
-    });
-
-    test("the refusal metric names a model of the pool list only; a model the client invented counts as other", async () => {
-      refusals.length = 0;
-      class ListedState extends GeminiState {
-        override async liveModels(): Promise<Set<string> | undefined> { return new Set(["gemini-synthetic-1"]); }
-      }
-      const r = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
-      await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      const other = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
-      await other.call(GEN, { method: "POST", body: envelope({ model: "models/SYNTHETIC_FIXTURE-invented-by-client" }), headers: CLIENT_HEADERS });
-      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"], ["gem", "other", "quota"]]);
-    });
-
-    test("without sharing the second replica asks Google again (the control of the test above)", async () => {
-      const one = await rig(() => json(QUOTA, 429));
-      const two = await rig(() => sse(STREAM_B), { replicaOf: one });
-      await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      const second = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(second.status).toBe(200);
-      expect(two.calls).toHaveLength(1);
-    });
-
-    test("a table that fails changes nothing: the call is served, the failure is counted, and the replica keeps its own hold", async () => {
-      refusals.length = 0;
-      const broken: HoldShare = { put: async () => { throw new Error("down"); }, remove: async () => { throw new Error("down"); }, list: async () => { throw new Error("down"); } };
-      const one = await rig(() => json(QUOTA, 429), { holdShare: broken, metrics, members: ["a", "b"] });
-      const res = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(res.status).toBe(429);
-      expect(one.calls).toHaveLength(2); // a, then b: both refused locally
-      const again = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-      expect(again.status).toBe(429);
-      expect(one.calls).toHaveLength(2); // the local hold still stands
-      expect(refusals.some(([a, op]) => a === "share-error" && op === "list")).toBe(true);
-      expect(refusals.some(([a, op]) => a === "share-error" && op === "put")).toBe(true);
-    });
-  });
 
   test("a suspension blocks the member at once: the next member serves, and the blocked member is never asked again", async () => {
     const r = await rig((c) => (c.headers.get("authorization")?.includes("tok-a-") ? json(TOS, 403) : sse(STREAM_B)), { members: ["a", "b"] });
@@ -1045,8 +969,6 @@ describe("gateway: Gemini pass-through", () => {
     expect(r.calls.filter((c) => c.headers.get("authorization")?.includes("tok-b-"))).toHaveLength(4);
     const rows = await r.rows();
     expect(rows[0]).toMatchObject({ identity: "a", status: "upstream_error", httpStatus: 403 });
-    expect(r.state.holdsOf("a", NOW.getTime())).toEqual([]);
-    expect(r.state.holdsOf("b", NOW.getTime())).toEqual([]);
   });
 
   test("a suspension by every member: the client gets Google's own answer, unchanged, and each member is blocked", async () => {
@@ -1081,7 +1003,6 @@ describe("gateway: Gemini pass-through", () => {
     expect(await res.text()).toBe(verify);
     expect(r.calls).toHaveLength(1);
     expect([...r.blocked]).toEqual([]);
-    expect(r.state.holdsOf("a", NOW.getTime())).toEqual([]);
     expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
     expect(requestLog(r).at(-1)!.google).toEqual({ status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED" });
     expect(JSON.stringify(requestLog(r))).not.toContain("accounts.google.com");
@@ -1304,12 +1225,12 @@ describe("Gemini grant: the login store of the console sign-in is the one source
     expect((await cache.get("gemini", "work")).accessToken).toBe("access-old-SYNTHETIC_FIXTURE");
   });
 
-  test("through the gateway, a dead login answers the client a plain 502 with the sign-in instruction", async () => {
+  test("through the gateway, a dead login answers the client a native 401 with the sign-in instruction", async () => {
     await writeGeminiGrant("work", grant({ expiresAt: Date.now() - 1000 }), root);
     tokenAnswer = () => json(400, { error: "invalid_grant" });
     const r = await rig(() => sse(wrapped(chunk("never sent"))), { members: ["work"], creds: cache as unknown as GatewayDeps["creds"] });
     const res = await r.call(GEN, { method: "POST", body: envelope() });
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(401);
     expect(await res.text()).toContain("console Auth page");
     expect(r.calls.filter((c) => c.url.includes(":streamGenerateContent"))).toHaveLength(0);
   });
@@ -1508,7 +1429,6 @@ describe("gateway: Gemini 429 details", () => {
     // Google sent no retry-after header, so the answer has none: the gateway writes none.
     expect(res.headers.get("retry-after")).toBeNull();
     expect(res.headers.get("x-ais-gateway-error")).toBeNull();
-    expect(r.state.modelBackoffs(NOW.getTime())).toMatchObject([{ model: MODEL }]);
   });
 
   test("the model check shows each model's quota; the list that a client gets never carries it", async () => {
