@@ -14,7 +14,7 @@ import { claudeSessionTitle } from "../cli/sessions/claude.ts";
 import { codexSessionTitle } from "../cli/sessions/codex.ts";
 import { agentSessionId, launchSessionLabel, cleanLabel } from "./session-label.ts";
 import { t3ThreadTitle } from "./t3-thread-title.ts";
-import { t3RootThread, type T3Root } from "./t3-root-thread.ts";
+import { resolveRootThread, type T3Root } from "./t3-root-thread.ts";
 
 export type { BrowserTool };
 export { BROWSER_TOKEN_FILE_ENV };
@@ -41,8 +41,8 @@ export interface HeadersInput {
   readToken?: (dir: string) => Promise<string | undefined>;
   poolAuth?: typeof resolvePoolAuth;
   label?: typeof launchSessionLabel;
-  /** Resolves the root T3 thread. Default: `t3RootThread`. Tests only. */
-  root?: (env: NodeJS.ProcessEnv) => T3Root | undefined;
+  /** Resolves the root T3 thread. Default: `resolveRootThread` (env, pod route, host database). Tests only. */
+  root?: (env: NodeJS.ProcessEnv) => T3Root | undefined | Promise<T3Root | undefined>;
   t3Gateway?: string;
   real?: (p: string) => string;
   /** Reads the file named by `AIS_BROWSER_AGENT_TOKEN_FILE`. Default: the file, trimmed. */
@@ -111,7 +111,7 @@ export async function browserHeaders(i: HeadersInput): Promise<Record<string, st
     }
     if (!token) return {};
     const chatId = stableChatId(i.env);
-    const root = chatId === undefined ? undefined : (i.root ?? t3RootThread)(i.env);
+    const root = chatId === undefined ? undefined : await (i.root ?? resolveRootThread)(i.env);
     // A thread of a T3 tree names its group after the ROOT thread's title, never the `<Tool> in <folder>` label. With no root title the own label stays (fallback).
     const label = root?.title ?? (await (i.label ?? launchSessionLabel)(i.env, tool, i.cwd, headerTitle(tool, configDir)).catch(() => ""));
     return { Authorization: `Bearer ${token}`, ...launchHeaders({ label, pool, chatId, rootChatId: root?.chatId }) };

@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
-import { t3RootThread } from "../browser/t3-root-thread.ts";
+import { resolveRootThread } from "../browser/t3-root-thread.ts";
 import { BROWSER_TOKEN_FILE_ENV, IDENTITY_TOKEN_FILE, RELAY_BROWSER_AGENTS, relayBrowserEntry } from "../browser/clients.ts";
 import { fallbackLabel } from "../browser/session-label.ts";
 import { t3ThreadTitle } from "../browser/t3-thread-title.ts";
@@ -49,10 +49,12 @@ export async function browserEntryFor(agentId: string, env: NodeJS.ProcessEnv, d
   const gateway = env.AIS_GATEWAY_PROXY_URL || (await (deps.gateway ?? (() => readSecretsKey("AIS_GATEWAY_PROXY_URL")))().catch(() => undefined));
   if (!gateway) return undefined;
   const tool = TOOL_OF_AGENT[agentId];
+  // Resolved once at setup (the pod route is a network call); the entry builder itself stays sync.
+  const resolved = env.T3CODE_THREAD_ID ? await resolveRootThread(env).catch(() => undefined) : undefined;
   return ({ cwd }) => {
     const token = readToken(files);
     if (!token) return undefined;
-    const root = env.T3CODE_THREAD_ID ? t3RootThread(env) : undefined;
+    const root = resolved;
     const label = root?.title || (deps.title ?? t3ThreadTitle)(env) || fallbackLabel(tool, cwd, env.T3CODE_THREAD_ID, env);
     return relayBrowserEntry({ gateway, token, label, chatId: env.T3CODE_THREAD_ID, rootChatId: root?.chatId });
   };

@@ -272,3 +272,11 @@ test("session_end is not exposed as an MCP tool and cannot be called through too
   const r: any = await handleRpc({ id: 2, method: "tools/call", params: { name: "session_end" } }, ctx());
   expect(r.result.isError).toBe(true);
 });
+
+test("a context with a resolved root sends the root chat id and the root title as label", async () => {
+  reply = { id: "x", ok: true, content: [{ type: "text", text: "hi" }] };
+  seen.length = 0;
+  const c = { ...ctx(), resolveRoot: async () => ({ chatId: "thread:root", title: "Root title" }) };
+  await handleRpc({ id: 9, method: "tools/call", params: { name: "screenshot", arguments: { tabId: 3, browser: "b1" } } }, c);
+  expect(seen[0]!.body.session).toEqual({ id: "abcdef123", identity: "work", label: "Root title", rootChatId: "thread:root" });
+});
