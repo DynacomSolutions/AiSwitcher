@@ -42,7 +42,7 @@ import type { PoolAffinity } from "./affinity.ts";
 import { geminiFreshUsage } from "./gemini-fresh.ts";
 import { earliestReserveReset, geminiReserveRefusal } from "./gemini-reserve-limit.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
-import { collapseSlashes, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
+import { collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
@@ -844,6 +844,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return reject(400, "encoded slashes and dot segments are not allowed in the path", identityForRow, undefined, undefined, "path_not_allowed");
   }
   let route = routeFor(app.provider, style, req.method, rest);
+  if (app.provider === "codex") route = chatgptCallerRoute(route, app.name, req.headers, rest);
   // ChatGPT account paths a codex client asks for under /backend-api (plugins and the like): never forwarded with a login.
   if (route?.kind === "deny" && route.refusal) {
     otelRouteKind = "deny";
