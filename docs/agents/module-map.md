@@ -654,4 +654,4 @@ architectures, payloads, final hashes and extracted native launch.
 `sign-macos.py` owns the temporary signing keychain and notarisation sequence.
 `validate-tag.ts` ties a release to the checked commit on `main`.
 `apps/host/packaging` documents entitlements and package limitations.
-
+- `src/gateway/console-jobs.ts`, `src/gateway/admin-console-jobs.ts`: console job leases and run reports (table `gateway_console_jobs`); `src/server/console-jobs-client.ts`: fail-open console client. See console-web.md, "Console jobs in the gateway".

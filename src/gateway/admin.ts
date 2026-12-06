@@ -6,6 +6,8 @@ import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { T3_QUOTA_PATH, registerT3QuotaAdmin } from "./admin-t3-quota.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
+import { registerConsoleJobsAdmin } from "./admin-console-jobs.ts";
+import type { ConsoleJobStore } from "./console-jobs.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
 import { registerSessionsRestore, type SessionsRestoreDeps } from "./admin-sessions-restore.ts";
 import { favouritesToken } from "./favourites-token.ts";
@@ -136,6 +138,8 @@ export interface AdminDeps {
   /** Reads the reset log (GET /reset-log). Absent: the route answers 404. */
   resetLogStore?: ResetLogStore;
   autoReset?: { store: AutoResetStore; pools: (provider: AutoResetProvider) => Promise<AutoResetPool[]> };
+  /** Console job leases and run reports (/console-jobs). Absent: the routes answer 404. */
+  consoleJobs?: ConsoleJobStore;
   /** The model list check (GET /models-check, models-check.ts). Absent: the route answers 404. */
   modelsCheck?(filter: ModelsCheckFilter, signal: AbortSignal): Promise<ModelsCheckReport>;
 }
@@ -433,6 +437,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
+  registerConsoleJobsAdmin(hono, () => deps.consoleJobs);
   registerSessionsRestore(hono, deps.sessionsRestore);
   registerSessionsAdmin(hono, deps.sessions, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
 

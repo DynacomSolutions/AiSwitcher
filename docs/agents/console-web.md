@@ -408,3 +408,12 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   A settled card is as tall as its own content: 78 px (360 px, text on two lines) and 62 or 78 px (390 px) in the unsupported and denied states, 122 px in the off state (the
   button is on its own row, as before PR 1249); the version with the invisible full set was 122 px in every state. A first visit that answers "unsupported" late still moves from the "off" shape.
   (5) The pool summary skeleton and its usage grid clip (`overflow-hidden`), so a stored value cannot make them paint over the next block.
+
+## Console jobs in the gateway (PR 1: lease plane)
+
+Owner rule: everything runs through the gateway and its database, never host files. The five console jobs (auth refresh, spend guard, pool swap, reset-expiry push, gateway apps) will move into the gateway. PR 1 only adds the lease and run-report plane. It moves no job, and the old console pod keeps running them.
+
+- Table `gateway_console_jobs` (migration `0048_console_jobs.sql`, additive; rollback is `DROP TABLE`). One row per job: holder, fencing generation, lease expiry on the database clock, last run status and a short error.
+- Gateway admin routes (`src/gateway/admin-console-jobs.ts`, admin bearer token, 404 without a store): `GET /console-jobs`, `POST /console-jobs/:job/lease|release|report`. The generation grows on each change of holder, so a late write of a stale holder gets 409.
+- Console client `src/server/console-jobs-client.ts` FAILS OPEN: no admin, unreachable, slow (3 s), 5xx, 404, bad body or a stale holder all mean allow, with a `degraded` log line. Only a live lease of another holder means deny. No caller exists yet.
+- Tests: `test/gateway/console-jobs.test.ts` (fake gateway, body snapshots) and `test/gateway/pg-console-jobs.test.ts` (database).
