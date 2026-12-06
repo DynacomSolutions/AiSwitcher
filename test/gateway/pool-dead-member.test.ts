@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
+import { RefreshGuardRetryable } from "../../src/gateway/refresh-guard.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
@@ -215,5 +216,23 @@ describe("a streamed pool request never lands on a dead login", () => {
       http: 502,
       reason: "credential:login-dead",
     });
+  });
+
+  test("a replica that is stopping answers a pinned app with the retryable 503, never a 502 credential_unavailable", async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    deps.log = (line) => void logs.push(JSON.parse(line) as Record<string, unknown>);
+    (deps.creds as { get: unknown }).get = async (_p: string, id: string) => {
+      throw new GatewayCredentialError("refresh-lock-timeout", "opencode", id, new RefreshGuardRetryable("this replica is stopping", "shutdown"));
+    };
+    const t = await addPool({ target: { kind: "pin", identity: "b" } });
+    const res = await send(t, JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }));
+    expect(res.status).toBe(503);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("hold_drained");
+    expect(logs.find((l) => l.event === "request")).toMatchObject({ http: 503, reason: "refresh_draining" });
+    // A plain lock timeout (not a shutdown) keeps the 502.
+    (deps.creds as { get: unknown }).get = async (_p: string, id: string) => {
+      throw new GatewayCredentialError("refresh-lock-timeout", "opencode", id);
+    };
+    expect((await send(t, JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }))).status).toBe(502);
   });
 });

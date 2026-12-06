@@ -124,15 +124,45 @@ describe("refresh guard", () => {
     expect(w.posts).toBe(1);
   });
 
-  test("crash mid-refresh: the open claim is closed as interrupted and exactly one retry is journalled", async () => {
+  test("crash mid-refresh: the open claim is closed as interrupted, the token is NOT sent again and the login is flagged at-risk", async () => {
+    const w = world();
+    const backend = new MemoryRefreshBackend();
+    await seedOpenClaim(backend, grantFingerprint(w.grant));
+    const risks: string[] = [];
+    const lines: string[] = [];
+    const metrics = metricsOf();
+    const guard = guardRefresh(w.refresh, { backend, metrics, readGrant: w.read, inFlightMs: 0, onAtRisk: (_a, i) => void risks.push(`${i.reason}:${i.fresh}`), forensics: (l) => void lines.push(l), log: (l) => void lines.push(l), replica: "pod-b", podStartedAt: "2026-12-06T00:00:00.000Z" });
+    const err = await guard("claude", ID, { force: true }).catch((e) => e);
+    expect(err).toBeInstanceOf(RefreshRefused);
+    expect((err as RefreshRefused).kind).toBe("at-risk");
+    expect(w.posts).toBe(0);
+    expect(backend.entries.map((e) => `${e.outcome}:${e.code}`)).toEqual(["interrupted:unresolved"]);
+    expect(risks).toEqual(["unresolved-claim:true"]);
+    // The next attempt, on any replica, is refused again without a new forensics line.
+    const again = await guard("claude", ID, { force: true }).catch((e) => e);
+    expect((again as RefreshRefused).kind).toBe("at-risk");
+    expect(risks.at(-1)).toBe("interrupted:false");
+    expect(w.posts).toBe(0);
+    const forensics = lines.map((l) => JSON.parse(l)).filter((l) => l.event === "refresh_forensics");
+    expect(forensics).toHaveLength(1);
+    expect(forensics[0]).toMatchObject({ state: "at-risk", reason: "unresolved-claim", thisReplica: "pod-b" });
+    const text = metrics.render();
+    expect(text).toContain('ais_gateway_refresh_retry_refused_total{provider="claude",reason="ambiguous"} 2');
+    expect(text).toContain('ais_gateway_refresh_attempt_outcome_total{provider="claude",outcome="refused-ambiguous"} 2');
+    expect(lines.join("\n")).not.toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("a new login (a different refresh token) clears the ambiguity: the new token is sent", async () => {
     const w = world();
     const backend = new MemoryRefreshBackend();
     await seedOpenClaim(backend, grantFingerprint(w.grant));
     const guard = guardRefresh(w.refresh, { backend, metrics: metricsOf(), readGrant: w.read, inFlightMs: 0 });
+    await expect(guard("claude", ID, { force: true })).rejects.toBeInstanceOf(RefreshRefused);
+    w.grant = { access_token: "SYNTHETIC_FIXTURE-access-30", refresh_token: "SYNTHETIC_FIXTURE-refresh-30", expires_at: 1030 };
     const res = await guard("claude", ID, { force: true });
     expect(res.outcome).toBe("refreshed");
     expect(w.posts).toBe(1);
-    expect(backend.entries.map((e) => e.outcome)).toEqual(["interrupted", "refreshed"]);
+    expect(w.reusedTokenPosts).toBe(0);
   });
 
   test("a young unresolved claim of another holder is a refresh in flight: nothing is sent and the claim is left alone", async () => {
@@ -144,15 +174,15 @@ describe("refresh guard", () => {
     await expect(guard("claude", ID, { force: true })).rejects.toBeInstanceOf(RefreshGuardRetryable);
     expect(w.posts).toBe(0);
     expect(backend.entries.map((e) => e.outcome)).toEqual([undefined]);
-    // Once the claim is older than the in-flight bound it counts as interrupted and is retried once.
+    // Once the claim is older than the in-flight bound it is ambiguous: refused, never sent again.
     backend.entries[0]!.ts = new Date(Date.now() - 5 * 60_000).toISOString();
-    const res = await guard("claude", ID, { force: true });
-    expect(res.outcome).toBe("refreshed");
-    expect(backend.entries.map((e) => e.outcome)).toEqual(["interrupted", "refreshed"]);
-    expect(w.posts).toBe(1);
+    const err = await guard("claude", ID, { force: true }).catch((e) => e);
+    expect((err as RefreshRefused).kind).toBe("at-risk");
+    expect(backend.entries.map((e) => e.outcome)).toEqual(["interrupted"]);
+    expect(w.posts).toBe(0);
   });
 
-  test("a token request that timed out after it was sent is interrupted, retried once, then refused", async () => {
+  test("a token request that timed out after it was sent is interrupted and the token is never sent again", async () => {
     const w = world();
     const backend = new MemoryRefreshBackend();
     let posts = 0;
@@ -161,17 +191,17 @@ describe("refresh guard", () => {
       posts += 1;
       throw new OAuthRefreshError("token endpoint unreachable: The operation timed out.", false, undefined, undefined, true);
     }) as never;
-    const guard = guardRefresh(refresh, { backend, metrics: metricsOf(), readGrant: w.read, holder: "pod-a:1" });
+    const risks: string[] = [];
+    const guard = guardRefresh(refresh, { backend, metrics: metricsOf(), readGrant: w.read, holder: "pod-a:1", onAtRisk: (_a, i) => void risks.push(`${i.reason}:${i.fresh}`), forensics: () => {}, log: () => {} });
     await expect(guard("claude", ID, { force: true })).rejects.toThrow(/timed out/);
-    await expect(guard("claude", ID, { force: true })).rejects.toThrow(/timed out/);
-    expect(posts).toBe(2);
-    expect(backend.entries.map((e) => `${e.outcome}:${e.code}`)).toEqual(["interrupted:timeout", "interrupted:timeout"]);
-    // The third attempt, on any replica, sends nothing.
-    const other = guardRefresh(refresh, { backend, metrics: metricsOf(), readGrant: w.read, holder: "pod-b:1" });
+    expect(risks).toEqual(["timeout:true"]);
+    expect(backend.entries.map((e) => `${e.outcome}:${e.code}`)).toEqual(["interrupted:timeout"]);
+    // The second attempt, on any replica, sends nothing.
+    const other = guardRefresh(refresh, { backend, metrics: metricsOf(), readGrant: w.read, holder: "pod-b:1", log: () => {} });
     const err = await other("claude", ID, { force: true }).catch((e) => e);
     expect(err).toBeInstanceOf(RefreshRefused);
-    expect((err as RefreshRefused).kind).toBe("timeout");
-    expect(posts).toBe(2);
+    expect((err as RefreshRefused).kind).toBe("at-risk");
+    expect(posts).toBe(1);
   });
 
   test("a plain transport failure stays failed and is retried without limit", async () => {
@@ -187,21 +217,6 @@ describe("refresh guard", () => {
     for (let i = 0; i < 4; i += 1) await expect(guard("claude", ID, { force: true })).rejects.toThrow(/unreachable/);
     expect(posts).toBe(4);
     expect(backend.entries.map((e) => e.outcome)).toEqual(["failed", "failed", "failed", "failed"]);
-  });
-
-  test("A2: repeated unknown outcomes keep retrying and alert from the second; the token is never refused for it", async () => {
-    const w = world();
-    const backend = new MemoryRefreshBackend();
-    const fp = grantFingerprint(w.grant);
-    await seedOpenClaim(backend, fp);
-    await seedOpenClaim(backend, fp);
-    const counts: number[] = [];
-    const guard = guardRefresh(w.refresh, { backend, metrics: metricsOf(), readGrant: w.read, inFlightMs: 0, onInterrupted: (_a, n) => void counts.push(n) });
-    const res = await guard("claude", ID, { force: true });
-    expect(res.outcome).toBe("refreshed");
-    expect(w.posts).toBe(1);
-    expect(counts[0]).toBe(2); // alert level reached, request still sent
-    expect(counts.at(-1)).toBe(0); // cleared on success
   });
 
   test("A2 (network blips): two blips between claim and resolve do not strand a token the provider never received", async () => {
