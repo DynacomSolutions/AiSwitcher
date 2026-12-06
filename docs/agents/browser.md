@@ -103,10 +103,11 @@ Open points for the live pod proof (a pod of each provider lists tabs through it
 Owner report (6 Dec 2026): every `delegate_task` child opened its own tab group titled `Claude in <folder> (<hash>)`.
 Cause: the group key was the session label and chat id. A child has its own T3 thread id and no T3 title the shim could find, so it sent its own id and the folder label.
 
-- The shim resolves the ROOT thread (`src/browser/t3-root-thread.ts`): `T3CODE_ROOT_THREAD_ID` and `T3CODE_ROOT_THREAD_TITLE` when set, else a read-only walk up the parent column of `orchestration_v2_projection_threads` (16 hops, cycle safe), else the thread itself. It sends `X-AIS-Root-Chat-Id` next to `X-AIS-Chat-Id`.
+- The shim resolves the ROOT thread (`src/browser/t3-root-thread.ts`): `T3CODE_ROOT_THREAD_ID` and `T3CODE_ROOT_THREAD_TITLE` when set, else a read-only lookup in the T3 database: `json_extract(payload_json, '$.lineage.rootThreadId')`, else `$.lineage.parentThreadId` hops (16 hops, cycle safe), else the thread itself. T3 has no parent column. A pod has no T3 database, so a pod needs T3 to set `T3CODE_ROOT_THREAD_ID` and `T3CODE_ROOT_THREAD_TITLE` (T3-side change, next to `PortScanner.AGENT_THREAD_ENV` in the Claude, Codex, Pi, ACP adapters and the terminal manager). It sends `X-AIS-Root-Chat-Id` next to `X-AIS-Chat-Id`.
 - The label is the ROOT title. Only when no root title can be read (a pod with no database and no env title) does the old label stay. Such a session still joins the group of its root by the root chat id, but the group title is then the fallback label.
 - The gateway forwards `rootChatId` in the session. The extension keeps it per session (`TabManager.siblingIds`): sessions of one identity and one root share one group. `placeInGroup` joins a live sibling group first. `owns`, grants, `open_group`, `forget_group`, `request_group` and `tabs_context` treat siblings as one holder. A session of another root, or of another identity, still gets `forbidden_tab`.
 - Only the root thread renames the shared group. A child never does.
+- A session whose stored identity differs from the caller never changes or lists the stored session (`session()`, `touch()`, `list()`).
 - A child can use the tabs of its parent today: `tabs_context` lists them in `sessionTabs`, and `adopt_tab` on a sibling tab answers "already usable". Before this change no method existed for a live parent.
 - Old stray groups are not merged or closed by this change. The user closes them by hand, or runs `close_group` from the session that owns each group once it is not live.
 

@@ -12,14 +12,13 @@ export interface T3Root {
 }
 
 const MAX_HOPS = 16;
-const PARENT_COLUMNS = ["parent_thread_id", "delegated_from_thread_id", "delegated_from_id"];
 
 /**
  * The root thread of the T3 thread this process runs in. A child thread (a `delegate_task` worker, a grandchild) belongs to the
  * tab group of its root, so the group key and title must come from the root.
  * Sources, first match wins:
  * 1. `T3CODE_ROOT_THREAD_ID` (and `T3CODE_ROOT_THREAD_TITLE`) when the T3 server or the pod sets them.
- * 2. A walk up the parent column of `orchestration_v2_projection_threads` in the T3 database, read-only, at most 16 hops.
+ * 2. The T3 database, read-only: `$.lineage.rootThreadId` (else `$.lineage.parentThreadId`) in `payload_json`, at most 16 hops. A pod has no database: T3 (or the pod launcher) must set the env variables of 1.
  * 3. The thread itself (a top-level thread is its own root).
  * Never throws. Undefined when the process runs in no T3 thread.
  */
@@ -38,21 +37,22 @@ export function t3RootThread(env: NodeJS.ProcessEnv = process.env, dbPath: strin
   try {
     db = new Database(dbPath, { readonly: true });
     db.exec("PRAGMA busy_timeout = 150");
-    const cols = (db.query("PRAGMA table_info(orchestration_v2_projection_threads)").all() as Array<{ name?: unknown }>).map((c) => String(c.name));
-    const parentCol = PARENT_COLUMNS.find((c) => cols.includes(c));
+    // T3 keeps the lineage in `payload_json` ($.lineage.rootThreadId, $.lineage.parentThreadId); there is no parent column.
+    const row = (id: string) => db!.query("SELECT title, json_extract(payload_json, '$.lineage.rootThreadId') AS root, json_extract(payload_json, '$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id = ?").get(id) as { title?: unknown; root?: unknown; parent?: unknown } | null;
     const seen = new Set<string>();
     for (let i = 0; i < MAX_HOPS && !seen.has(rootId); i++) {
       seen.add(rootId);
-      const q = parentCol ? `SELECT title, ${parentCol} AS parent FROM orchestration_v2_projection_threads WHERE thread_id = ?` : "SELECT title, NULL AS parent FROM orchestration_v2_projection_threads WHERE thread_id = ?";
-      const row = db.query(q).get(rootId) as { title?: unknown; parent?: unknown } | null;
-      if (!row) break;
-      title = typeof row.title === "string" ? cleanLabel(row.title) || undefined : undefined;
-      if (typeof row.parent !== "string" || row.parent === "") break;
-      rootId = row.parent;
-      title = undefined; // the title of the parent is read on the next hop
+      const r = row(rootId);
+      if (!r) break;
+      title = typeof r.title === "string" ? cleanLabel(r.title) || undefined : undefined;
+      // The recorded root wins (one hop). Else follow the parent.
+      const next = typeof r.root === "string" && r.root !== "" && r.root !== rootId ? r.root : typeof r.parent === "string" && r.parent !== "" ? r.parent : undefined;
+      if (next === undefined) break;
+      rootId = next;
+      title = undefined; // the title of the next thread is read on the next hop
     }
   } catch {
-    // No database (a pod) or a changed schema: the process is its own root, with the title from `T3CODE_THREAD_TITLE` when set.
+    // No database (a pod) or a changed schema: the process is its own root, with no title.
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }

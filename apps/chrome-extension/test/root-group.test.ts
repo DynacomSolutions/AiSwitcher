@@ -11,6 +11,7 @@ const mk = (id: string, chatId: string, root: string, label = TITLE, identity = 
 const rootS = mk("s-root", ROOT, ROOT);
 const kids = [1, 2, 3].map(i => mk(`s-kid${i}`, `t3h:kid${i}`, ROOT));
 const grand = mk("s-grand", "t3h:grand", ROOT);
+const bobSameRoot = mk("s-bob", "t3h:bobkid", ROOT, TITLE, "bob");
 const foreign = mk("s-foreign", "thread:other", "thread:other", "Other thread");
 let n = 0;
 let clock = 9_000_000;
@@ -91,5 +92,33 @@ describe("one tab group per root T3 thread", () => {
     const a = await t.create(x as typeof rootS);
     const b = await t.create(y as typeof rootS);
     expect(t.api.tabList.get(a)!.groupId).not.toBe(t.api.tabList.get(b)!.groupId);
+  });
+
+  test("same root, other identity: own group, every sibling path refused", async () => {
+    const t = setup();
+    const a = await t.create(rootS);
+    const b = await t.create(bobSameRoot);
+    expect(t.api.tabList.get(b)!.groupId).not.toBe(t.api.tabList.get(a)!.groupId);
+    expect(await t.call("adopt_tab", { tabId: a }, bobSameRoot)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(await t.call("read_page", { tabId: a }, bobSameRoot)).toMatchObject({ ok: false });
+    expect(await t.call("close_tab", { tabId: a }, bobSameRoot)).toMatchObject({ ok: false });
+    expect(await t.call("close_group", { groupId: t.api.tabList.get(a)!.groupId }, bobSameRoot)).toMatchObject({ ok: false });
+    const ctx = t.json(await t.call("tabs_context", {}, bobSameRoot));
+    expect(ctx.sessionTabs.map((x: { tabId: number }) => x.tabId)).not.toContain(a);
+    expect(t.tabs.owns(bobSameRoot.id, a, "bob")).toBe(false);
+    expect((await t.call("save_group", { name: "work" }, rootS)).ok).toBe(true);
+    expect(await t.call("open_group", { name: "work" }, bobSameRoot)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(await t.call("forget_group", { name: "work" }, bobSameRoot)).toMatchObject({ ok: false, error: "forbidden_tab" });
+  });
+
+  test("a caller of another identity with a known session id changes nothing and sees nothing", async () => {
+    const t = setup();
+    const a = await t.create(rootS);
+    await t.create(kids[0]!);
+    const evil = { id: rootS.id, identity: "bob", label: "x", chatId: "t3h:evil", rootChatId: "thread:evil" };
+    const ctx = t.json(await t.call("tabs_context", {}, evil));
+    expect(ctx.sessionTabs).toEqual([]);
+    expect(t.tabs.sessions.get(rootS.id)!.rootChatId).toBe(ROOT);
+    expect(t.tabs.owns(rootS.id, a, "alice")).toBe(true);
   });
 });

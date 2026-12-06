@@ -1119,7 +1119,9 @@ export class TabManager {
   /** Records a call from the session. Returns true when the session's name changed (e.g. after /rename). */
   touch(ref: SessionRef): boolean {
     this.markCall(ref.id);
-    const before = this.sessions.get(ref.id)?.label;
+    const stored = this.sessions.get(ref.id);
+    if (stored && stored.identity !== ref.identity) return false;
+    const before = stored?.label;
     this.session(ref);
     // An empty label (a caller that does not know the name) never renames the group.
     const renamed = before !== undefined && ref.label !== "" && before !== ref.label;
@@ -1423,6 +1425,8 @@ export class TabManager {
 
   private session(ref: SessionRef): SessionTabs {
     let s = this.sessions.get(ref.id);
+    // A caller of another identity never changes a stored session (same session id, other token): it gets a detached empty one.
+    if (s && s.identity !== ref.identity) return { groupId: -1, tabIds: new Set(), adopted: new Set(), identity: ref.identity, label: ref.label };
     if (!s) {
       s = { groupId: -1, tabIds: new Set(), adopted: new Set(), identity: ref.identity, label: ref.label };
       this.sessions.set(ref.id, s);
@@ -1569,14 +1573,15 @@ export class TabManager {
   }
 
   /** Session tabs that still exist (own, plus those in granted groups); prunes the ones the user closed. */
-  async list(sessionId: string): Promise<{ own: TabInfo[]; granted: TabInfo[]; other: TabInfo[] }> {
+  async list(sessionId: string, identity?: string): Promise<{ own: TabInfo[]; granted: TabInfo[]; other: TabInfo[] }> {
     await this.pruneGrants();
     const all = await this.queryTabs();
     const live = new Set(all.map(t => t.id));
-    const s = this.sessions.get(sessionId);
+    const s0 = this.sessions.get(sessionId);
+    const s = s0 && (identity === undefined || s0.identity === identity) ? s0 : undefined;
     if (s) for (const id of [...s.tabIds]) if (!live.has(id)) { s.tabIds.delete(id); s.adopted.delete(id); }
     const mine = new Set(this.grantedGroups(sessionId));
-    const sib = this.siblingTabIds(sessionId);
+    const sib = s ? this.siblingTabIds(sessionId) : new Set<number>();
     const own = all.filter(t => s?.tabIds.has(t.id) || sib.has(t.id));
     const granted = all.filter(t => mine.has(t.groupId) && !s?.tabIds.has(t.id));
     const other = all.filter(t => this.ownerOf(t.id) === undefined && !mine.has(t.groupId) && !sib.has(t.id));

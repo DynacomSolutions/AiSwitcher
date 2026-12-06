@@ -293,7 +293,7 @@ export class Executor {
     switch (tool) {
       case "tabs_context": {
         if (session.chat === true) return this.chatContext(session.id);
-        const listed = await this.tabs.list(session.id);
+        const listed = await this.tabs.list(session.id, session.identity);
         // Browser and extension pages are left out: no agent tool may use them.
         const usable = (t: TabInfo) => !isInternalUrl(t.url);
         const own = listed.own.filter(usable), granted = listed.granted.filter(usable), other = listed.other.filter(usable);

@@ -247,12 +247,14 @@ export interface ContextSpec {
 
 export function contextFromSpec(spec: ContextSpec): ShimContext {
   const { env, tool } = spec;
+  const chatId = stableChatId(env);
+  const root = chatId ? t3RootThread(env) : undefined;
   return {
     chatName: chatNameResolver({ ...(tool && spec.lookup ? { tool, id: spec.lookup } : { tool }), configDirs: spec.configDirs, ...(spec.cwd ? { cwd: spec.cwd } : {}) }, env),
     gatewayUrl: async () => spec.gateway || env.AIS_GATEWAY_PROXY_URL || (await readSecretsKey("AIS_GATEWAY_PROXY_URL")),
     token: () => readToken(env, spec.configDir),
     ...(spec.pool ? { resolveAuth: () => resolvePoolAuth(spec.pool!, spec.poolTool ?? tool ?? "claude", spec.registryPath) } : {}),
-    session: { id: spec.id, identity: spec.identity, label: sessionName(env, tool, spec.cwd), ...(stableChatId(env) ? { chatId: stableChatId(env)! } : {}), ...(t3RootThread(env) ? { rootChatId: t3RootThread(env)!.chatId } : {}) },
+    session: { id: spec.id, identity: spec.identity, label: root?.title ?? sessionName(env, tool, spec.cwd), ...(chatId ? { chatId } : {}), ...(root ? { rootChatId: root.chatId } : {}) },
     fetch: spec.fetch ?? fetch,
     inflight: new Map(),
   };
