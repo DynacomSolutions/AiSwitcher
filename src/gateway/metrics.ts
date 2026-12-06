@@ -240,6 +240,11 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly lastSuccess = new Gauge("ais_gateway_refresh_last_success_timestamp_seconds", "Unix time of the newest successful refresh of the login, seeded from the shared journal at start.");
   private readonly loginExpiry = new Gauge("ais_gateway_login_expiry_timestamp_seconds", "Unix time the stored login's access token expires.");
   private readonly loginLifetime = new Gauge("ais_gateway_login_lifetime_seconds", "Access-token lifetime of the stored login (expiry minus mint time, or the provider default when the mint time is unknown).");
+  private readonly attemptOutcomes = new Counter("ais_gateway_refresh_attempt_outcome_total", "Refresh attempts that reached the journal claim, by provider and outcome (refreshed, dead, interrupted, failed, lost, refused-dead, refused-ambiguous, refused-rotated-out, aborted-by-shutdown, retryable).");
+  private readonly refusedRetries = new Counter("ais_gateway_refresh_retry_refused_total", "Refresh tokens the gateway did not send again, by provider and reason (dead, rotated-out, ambiguous, shutdown).");
+  private readonly attemptWriteFailures = new Counter("ais_gateway_refresh_attempt_write_failures_total", "Writes of a gateway_refresh_attempts row that failed (the refresh itself was not held up).");
+  private readonly refreshDurations = new Map<string, Histogram>();
+  private readonly loginAtRiskGauge = new Gauge("ais_gateway_login_at_risk", "1 while an earlier refresh of the stored login has an unknown outcome (the token is never sent again, a new login is needed), else 0.");
   private readonly loginRevokedGauge = new Gauge("ais_gateway_login_revoked", "1 while the stored login is diagnosed dead (only a new login helps), else 0.");
   /** App hierarchy for dashboard joins. Labels app (the key), consumer (the app group), provider and target (`pool` or `pin`; never the pinned identity). */
   private readonly appInfo = new ReplacingGauge("ais_gateway_app_info", "Active gateway apps (keys) with their consumer, provider and target kind (pool or pin). Always 1. Every replica exports every app: join with * on(app) group_left(consumer) group by (app, consumer) (ais_gateway_app_info).");
@@ -570,6 +575,30 @@ export class PrometheusMetrics implements GatewayMetrics {
     if (have === undefined || epochSeconds > have) this.lastSuccess.set(l, epochSeconds);
   }
 
+  /** One finished refresh attempt: its outcome counts in `ais_gateway_refresh_attempt_outcome_total` and its claim-to-outcome time in the histogram. */
+  refreshAttempt(provider: string, outcome: string, seconds: number): void {
+    this.attemptOutcomes.inc({ provider, outcome });
+    let h = this.refreshDurations.get(provider);
+    if (!h) {
+      h = new Histogram("ais_gateway_refresh_duration_seconds", "Seconds from the journal claim to the outcome of one refresh attempt, per provider.", [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60], { provider });
+      this.refreshDurations.set(provider, h);
+    }
+    h.observe(seconds);
+  }
+
+  refreshRefused(provider: string, reason: string): void {
+    this.refusedRetries.inc({ provider, reason });
+  }
+
+  attemptWriteFailed(): void {
+    this.attemptWriteFailures.inc({});
+  }
+
+  /** Marks a login at risk (an earlier refresh of its token has an unknown outcome) or clears it. */
+  loginAtRisk(provider: string, identity: string, atRisk: boolean): void {
+    this.loginAtRiskGauge.set({ provider, identity }, atRisk ? 1 : 0);
+  }
+
   loginState(provider: string, identity: string, state: { expiresAtSeconds?: number; lifetimeSeconds?: number; revoked?: boolean }): void {
     const l = { provider, identity };
     if (state.expiresAtSeconds !== undefined) this.loginExpiry.set(l, state.expiresAtSeconds);
@@ -606,10 +635,11 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.holdShareErrors, this.codexModels, this.streamErrors, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.holdShareErrors, this.codexModels, this.streamErrors, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
+    [...this.refreshDurations.values()].forEach((h, i) => out.push(...h.render(i === 0)));
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
-    for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());
+    for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.loginAtRiskGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());
     out.push("# HELP ais_gateway_upstream_seconds Time from request to completion of the response.", "# TYPE ais_gateway_upstream_seconds histogram");
     BUCKETS.forEach((b, i) => out.push(`ais_gateway_upstream_seconds_bucket{le="${b}"} ${this.bucketCounts[i]}`));
     out.push(`ais_gateway_upstream_seconds_bucket{le="+Inf"} ${this.durationCount}`, `ais_gateway_upstream_seconds_sum ${this.durationSum}`, `ais_gateway_upstream_seconds_count ${this.durationCount}`);

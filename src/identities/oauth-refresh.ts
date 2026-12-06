@@ -86,10 +86,13 @@ export class OAuthRefreshError extends Error {
   readonly refreshFingerprint?: string;
   /** The OAuth `error` code from the token endpoint's JSON body, when it sent one (for example "invalid_grant"). */
   readonly oauthCode?: string;
-  /** True when the request was sent and no answer came in time: the provider may have processed it (a rotating token may be spent). */
+  /** True when the request was sent and no usable answer came (timeout, or a success answer with an unreadable body): the provider may have processed it (a rotating token may be spent). */
   readonly timedOut: boolean;
-  constructor(message: string, revoked: boolean, refreshFingerprint?: string, oauthCode?: string, timedOut = false) {
+  /** The HTTP status of the token endpoint's answer, when it sent one. */
+  readonly httpStatus?: number;
+  constructor(message: string, revoked: boolean, refreshFingerprint?: string, oauthCode?: string, timedOut = false, httpStatus?: number) {
     super(message);
+    if (httpStatus !== undefined) this.httpStatus = httpStatus;
     this.oauthCode = oauthCode;
     this.timedOut = timedOut;
     this.name = "OAuthRefreshError";
@@ -168,10 +171,17 @@ export async function postRefreshTokenGrant(
     );
   }
   let parsed: TokenResponseWire = {};
+  let bodyUnreadable = false;
   try {
     parsed = (await response.json()) as TokenResponseWire;
   } catch {
     // A non-JSON error body is fine; the status check below reports it.
+    bodyUnreadable = true;
+  }
+  if (response.ok && bodyUnreadable) {
+    // The provider accepted the request (HTTP 2xx) but its answer never arrived whole (the timeout also covers the body, or the
+    // connection broke): it may have rotated the refresh token and the new one is lost. Same as a timeout: outcome unknown.
+    throw new OAuthRefreshError("token endpoint answered success but the body could not be read; the outcome of the refresh is unknown", false, undefined, undefined, true);
   }
   if (!response.ok) {
     const code = oauthErrorCode(parsed);
@@ -183,6 +193,8 @@ export async function postRefreshTokenGrant(
       revoked,
       undefined,
       code,
+      false,
+      response.status,
     );
   }
   return parsed;
@@ -838,6 +850,16 @@ export interface OAuthRefreshOptions {
    * about to be spent. Throwing aborts the refresh with nothing sent. The gateway's refresh guard journals its claim here.
    */
   beforePost?: (info: { fingerprint: string }) => Promise<void>;
+  /** Called around the token request (never carries a token): the gateway logs and journals each step from it. */
+  observer?: RefreshObserver;
+}
+
+/** What the token request looked like, for the refresh lifecycle log. No token, no URL, no fingerprint. */
+export interface RefreshObserver {
+  /** Right before the request is sent. */
+  onSend?(info: { timeoutMs: number }): void;
+  /** When the request ended: an answer (`status`), a timeout, or a failure. `rotated` is true when a new refresh token came back. */
+  onResponse?(info: { durationMs: number; ok: boolean; status?: number; code?: string; timedOut: boolean; rotated: boolean }): void;
 }
 
 /** Refreshes one identity's OAuth grant for one tool: picks the freshest
@@ -1049,6 +1071,8 @@ async function refreshGrantUnlocked(
   }
   await options.beforePost?.({ fingerprint: beforeFingerprint });
   let grant: OAuthGrant;
+  const sentAt = Date.now();
+  options.observer?.onSend?.({ timeoutMs: REFRESH_TIMEOUT_MS });
   try {
     if (tool === "kimi") {
       const next = await refreshKimiOAuthToken(freshest.grant, { fetchImpl: options.fetchImpl });
@@ -1088,7 +1112,16 @@ async function refreshGrantUnlocked(
       );
       grant = grantFromTokenResponse(freshest.grant, response, nowSeconds());
     }
+    options.observer?.onResponse?.({ durationMs: Date.now() - sentAt, ok: true, timedOut: false, rotated: grant.refresh_token !== undefined && grant.refresh_token !== freshest.grant.refresh_token });
   } catch (err) {
+    options.observer?.onResponse?.({
+      durationMs: Date.now() - sentAt,
+      ok: false,
+      timedOut: err instanceof OAuthRefreshError && err.timedOut,
+      rotated: false,
+      ...(err instanceof OAuthRefreshError && err.httpStatus !== undefined ? { status: err.httpStatus } : {}),
+      ...(err instanceof OAuthRefreshError && err.oauthCode !== undefined ? { code: err.oauthCode.slice(0, 64) } : {}),
+    });
     if (err instanceof OAuthRefreshError && err.revoked) {
       // Keep the provider's own answer in the message: "is it really
       // revoked, or a bug in our request?" is the first question anyone

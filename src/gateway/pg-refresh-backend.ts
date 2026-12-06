@@ -2,7 +2,7 @@ import { SQL } from "bun";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
-import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOutcome, type RefreshAccount, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
+import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOrigin, type JournalOutcome, type AttemptRecord, type RefreshAccount, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
 
 const POLL_MS = 100;
 /** Pause before the next attempt on a fresh connection after a slow or failed lock call. */
@@ -30,6 +30,11 @@ const toEntry = (r: any): JournalEntry => ({
   identity: r.identity,
   holder: r.holder,
   oldFp: r.old_fp,
+  ...(r.replica ? { replica: r.replica as string } : {}),
+  ...(r.pod_started_at ? { podStartedAt: iso(r.pod_started_at) } : {}),
+  ...(r.seq !== null && r.seq !== undefined ? { seq: Number(r.seq) } : {}),
+  ...(r.resolved_replica ? { resolvedReplica: r.resolved_replica as string } : {}),
+  ...(r.resolved_seq !== null && r.resolved_seq !== undefined ? { resolvedSeq: Number(r.resolved_seq) } : {}),
   ...(r.new_fp !== null ? { newFp: r.new_fp } : {}),
   ...(r.outcome !== null ? { outcome: r.outcome as JournalOutcome } : {}),
   ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}),
@@ -196,10 +201,18 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       },
       findByOldFp: async (fp) => {
         const rows = await c`
-          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code
+          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq
           FROM gateway_refresh_journal
           WHERE provider = ${account.provider} AND identity = ${account.identity} AND old_fp = ${fp}
           ORDER BY id DESC`;
+        return rows.map(toEntry);
+      },
+      recentByFp: async (fp, limit) => {
+        const rows = await c`
+          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq
+          FROM gateway_refresh_journal
+          WHERE provider = ${account.provider} AND identity = ${account.identity} AND (old_fp = ${fp} OR new_fp = ${fp})
+          ORDER BY id DESC LIMIT ${limit}`;
         return rows.map(toEntry);
       },
       closeStale: async (currentFp) => {
@@ -210,27 +223,48 @@ export class PgRefreshBackend implements RefreshGuardBackend {
           RETURNING id`;
         return rows.length;
       },
-      claim: async (oldFp, holder) => {
+      claim: async (oldFp, holder, origin?: JournalOrigin) => {
         const rows = await c`
-          INSERT INTO gateway_refresh_journal (provider, identity, holder, old_fp)
-          VALUES (${account.provider}, ${account.identity}, ${holder}, ${oldFp})
+          INSERT INTO gateway_refresh_journal (provider, identity, holder, old_fp, replica, pod_started_at, seq)
+          VALUES (${account.provider}, ${account.identity}, ${holder}, ${oldFp}, ${origin?.replica ?? null}, ${origin?.podStartedAt ?? null}, ${origin?.seq ?? null})
           RETURNING id`;
         return Number(rows[0].id);
       },
-      resolve: async (id, outcome, newFp, code) => {
+      resolve: async (id, outcome, newFp, code, origin) => {
         await c`
           UPDATE gateway_refresh_journal
-          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now()
+          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now(),
+              resolved_replica = ${origin?.replica ?? null}, resolved_seq = ${origin?.seq ?? null}
           WHERE id = ${id}`;
       },
       // The lock's own connection may be the broken one: retries go through the pool (two connections are kept free for this).
-      resolveFresh: async (id, outcome, newFp, code) => {
+      resolveFresh: async (id, outcome, newFp, code, origin) => {
         await this.txSql`
           UPDATE gateway_refresh_journal
-          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now()
+          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now(),
+              resolved_replica = ${origin?.replica ?? null}, resolved_seq = ${origin?.seq ?? null}
           WHERE id = ${id}`;
       },
     };
+  }
+
+  /** Upserts one attempt row on the transaction route (never on a lock connection). Later calls fill in more columns. */
+  async recordAttempt(r: AttemptRecord): Promise<void> {
+    await this.txSql`
+      INSERT INTO gateway_refresh_attempts (attempt_id, provider, identity, replica, pod_started_at, claim_ts, send_ts, response_ts, status, code, outcome, reason, old_fp, new_fp, duration_ms)
+      VALUES (${r.attemptId}, ${r.provider}, ${r.identity}, ${r.replica}, ${r.podStartedAt}, ${r.claimTs ?? null}, ${r.sendTs ?? null}, ${r.responseTs ?? null}, ${r.status ?? null}, ${r.code ?? null}, ${r.outcome ?? null}, ${r.reason?.slice(0, 200) ?? null}, ${r.oldFp ?? null}, ${r.newFp ?? null}, ${r.durationMs ?? null})
+      ON CONFLICT (attempt_id) DO UPDATE SET
+        claim_ts = COALESCE(EXCLUDED.claim_ts, gateway_refresh_attempts.claim_ts),
+        send_ts = COALESCE(EXCLUDED.send_ts, gateway_refresh_attempts.send_ts),
+        response_ts = COALESCE(EXCLUDED.response_ts, gateway_refresh_attempts.response_ts),
+        status = COALESCE(EXCLUDED.status, gateway_refresh_attempts.status),
+        code = COALESCE(EXCLUDED.code, gateway_refresh_attempts.code),
+        outcome = COALESCE(EXCLUDED.outcome, gateway_refresh_attempts.outcome),
+        reason = COALESCE(EXCLUDED.reason, gateway_refresh_attempts.reason),
+        old_fp = COALESCE(EXCLUDED.old_fp, gateway_refresh_attempts.old_fp),
+        new_fp = COALESCE(EXCLUDED.new_fp, gateway_refresh_attempts.new_fp),
+        duration_ms = COALESCE(EXCLUDED.duration_ms, gateway_refresh_attempts.duration_ms),
+        updated_at = now()`;
   }
 
   /** Newest `refreshed` row and newest `failed` or `dead` row per account (index scan per account, no lock). */
@@ -251,6 +285,14 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       10_000,
       "journal summary",
     );
+    const interrupted = await bounded(
+      this.txSql`
+        SELECT DISTINCT ON (provider, identity) provider, identity, id, ts, holder, old_fp
+        FROM gateway_refresh_journal WHERE outcome = 'interrupted'
+        ORDER BY provider, identity, id DESC`,
+      10_000,
+      "journal summary",
+    );
     const rows = new Map<string, RefreshSummaryRow>();
     const row = (provider: string, identity: string): RefreshSummaryRow => {
       const key = `${provider}\u0000${identity}`;
@@ -262,6 +304,12 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     for (const r of refreshed as any[]) row(r.provider, r.identity).refreshed = { id: Number(r.id), ts: iso(r.ts), holder: r.holder };
     // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
     for (const r of errors as any[]) row(r.provider, r.identity).error = { id: Number(r.id), ts: iso(r.ts), holder: r.holder, outcome: r.outcome as "failed" | "dead", oldFp: r.old_fp, ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}) };
+    // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
+    for (const r of interrupted as any[]) {
+      const found = row(r.provider, r.identity);
+      // Only while no later refresh succeeded: a `refreshed` row after it means the login moved on.
+      if (!found.refreshed || Number(r.id) > found.refreshed.id) found.atRisk = { id: Number(r.id), ts: iso(r.ts), holder: r.holder, oldFp: r.old_fp };
+    }
     return [...rows.values()];
   }
 
@@ -284,6 +332,8 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       30_000,
       "journal retention",
     );
+    // Attempt rows follow the evidence retention of the journal (a year by default).
+    await bounded(this.txSql`DELETE FROM gateway_refresh_attempts WHERE updated_at < now() - make_interval(secs => ${(retentionMs * EVIDENCE_RETENTION_FACTOR) / 1000})`, 30_000, "journal retention").catch(() => undefined);
     return rows.length;
   }
 }

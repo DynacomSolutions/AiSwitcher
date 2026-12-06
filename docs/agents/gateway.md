@@ -2383,14 +2383,19 @@ CLIProxyAPI's refresh journal):
   `refreshed` or `lost` (the provider rotated it) to a different token is refused (a restored backup or lagging
   store), and this process also remembers such tokens in memory for the times
   the journal cannot be read. An unresolved claim for the stored token (a
-  crash, a network blip between claim and resolve) is closed as `interrupted`
-  and the token is sent again: the provider's own dead-grant answer decides, so
-  a token that never reached the provider is never stranded. From the second
-  interruption in a row an owner alert (`refresh-interrupted`) is raised. An open claim
+  crash, a SIGTERM or kill, a lost answer) is AMBIGUOUS: the provider may have
+  rotated the token. It is closed as `interrupted`, the login is flagged `at-risk`
+  and the token is NEVER sent again, on any replica (owner decision, 6 Dec 2026:
+  the old rule that sent it once more met a spent token, and a provider with
+  reuse detection can revoke the whole token family). Only a new login (a
+  different refresh token) clears it. An open claim
   younger than 2 minutes that another holder made is a refresh in flight (its lock can be lost
   to a database failover while the request is out): nothing is sent and the call is retryable.
-  A token request that timed out after it was sent is journalled `interrupted` with code
-  `timeout`; it is sent once more, then refused. Resolve
+  A token request that timed out after it was sent, or that got a success status
+  with an unreadable body, is journalled `interrupted` with code `timeout` and
+  flags the login at-risk at once. A store write that fails after the provider
+  answered with a new token is journalled `interrupted` with code `persist-failed`
+  (at-risk as well). The `login-at-risk` alert is raised once, with the login command. Resolve
   retries run on a fresh pool connection, not the lock's. A claim whose token
   the stores have moved past is closed as `recovered`.
 - Retention: every 6 hours resolved rows older than 30 days are deleted,
@@ -3509,3 +3514,42 @@ Check each point before the session URL is set on a replica:
    Include one LISTEN connection and, if the credential store is enabled, one leader connection per gateway replica.
 6. After the canary starts, check that `ais_database_session_statement_on_tx_total{workload,class}` has no series.
    Check that `ais_database_notify_age_seconds{workload}` stays below about 6 seconds for the gateway workload.
+
+### Refresh rollout safety, logs and attempts (6 Dec 2026)
+
+SIGTERM: `stop()` sets `draining` first and logs `refresh_shutdown` (`phase: sigterm`). The guard then starts no new
+refresh (`isStopping`): it throws a retryable error before the claim, so the next replica refreshes. A refresh already past its
+claim finishes and persists. `stop()` waits for in-flight refreshes (up to `refreshDrainMs`, default 120 s, inside the 900 s
+grace), then logs `refresh_shutdown` (`phase: drained`, `waitedMs`, `abandoned`).
+Order of writes: the new grant goes to the credential store, then the journal row is marked `refreshed`.
+
+Journal columns (migration 0046): `replica`, `pod_started_at`, `seq` (claim write), `resolved_replica`, `resolved_seq`.
+`seq` rises by one per journal write in a process.
+
+Table `gateway_refresh_attempts` (migration 0047, one row per attempt, written best effort) and view
+`gateway_refresh_attempts_v` (no secrets, for the db-read broker): `attempt_id`, `provider`, `identity`, `replica`,
+`pod_started_at`, `claim_ts`, `send_ts`, `response_ts`, `status`, `code`, `outcome`, `reason`, `old_fp`, `new_fp`, `duration_ms`.
+A dead login is provable from it: `SELECT * FROM gateway_refresh_attempts_v WHERE identity = '<name>' ORDER BY updated_at DESC LIMIT 20`.
+Retention follows the journal evidence rule (a year).
+
+Log events (JSON, one line each, ids, codes, outcomes and 8-character fingerprint prefixes only, never a token):
+
+- `refresh_claim`: attemptId, provider, identity, replica, podStartedAt, fingerprint, journalId, seq, leaseExpiresAt (claim time plus the 2 minute in-flight bound).
+- `refresh_send`: attemptId, endpoint (a class such as `claude-token-endpoint`, never a URL), timeoutMs.
+- `refresh_response`: attemptId, ok, status, code, timedOut, durationMs, newRefreshToken.
+- `refresh_persist`: attemptId, storeWrite (`ok`, `failed`, `n/a`), journalWrite, ms.
+- `refresh_outcome`: attemptId, outcome (`refreshed`, `dead`, `interrupted`, `failed`, `lost`, `refused-dead`, `refused-ambiguous`, `refused-rotated-out`, `aborted-by-shutdown`, `retryable`), reason, fingerprint, durationMs.
+- `refresh_retry_refused`: attemptId, why (`dead`, `rotated-out`, `ambiguous`, `shutdown`), detail.
+- `refresh_forensics`: on every death and every at-risk finding: provider, identity, state, reason, fingerprint, thisReplica, thisPodStartedAt, rows (the last 5 journal rows for the token: id, ts, replica, podStartedAt, seq, outcome, code, resolvedReplica, resolvedSeq, oldFp, newFp).
+- `refresh_shutdown`: phase (`sigterm`, `drained`), replica, inFlightRefreshes, waitedMs, abandoned.
+- `refresh_leader`: leader (true or false), replica, podStartedAt, at (the replica gained or lost the leader lock).
+- The older `refresh` line (outcome per call) stays; it gains outcome `refused-ambiguous`.
+
+Metrics:
+
+- `ais_gateway_refresh_attempt_outcome_total{provider,outcome}`: finished attempts that reached the claim.
+- `ais_gateway_refresh_duration_seconds{provider}` (histogram): claim to outcome.
+- `ais_gateway_refresh_retry_refused_total{provider,reason}`: tokens not sent again.
+- `ais_gateway_login_at_risk{provider,identity}` (gauge): 1 while the login has an unknown outcome and no new login. Alert on `ais_gateway_login_at_risk == 1 or ais_gateway_login_revoked == 1`.
+- `ais_gateway_refresh_attempt_write_failures_total`: failed attempt-row writes.
+- Existing: `ais_gateway_login_revoked`, `ais_gateway_refresh_dead_grant_total`, `ais_gateway_refresh_total{outcome}` (gains `refused-ambiguous`).

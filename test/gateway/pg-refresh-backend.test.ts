@@ -320,5 +320,29 @@ if (!url && process.env.CI && !optOut) {
       await lock.release();
       expect(rows.map((r) => r.outcome)).toEqual(["refreshed"]);
     });
+
+    test("claim and result rows keep replica, pod start and sequence; an attempt row fills in step by step and the view hides nothing secret", async () => {
+      await prepare();
+      const backend = open();
+      const lock = await backend.acquire(account, 1000);
+      const id = await lock.claim("aaaa1111", "pod-a:1", { replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z", seq: 7 });
+      await lock.resolve(id, "interrupted", undefined, "timeout", { replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z", seq: 8 });
+      const rows = await lock.recentByFp!("aaaa1111", 5);
+      await lock.release();
+      expect(rows[0]).toMatchObject({ replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z", seq: 7, resolvedReplica: "pod-a", resolvedSeq: 8, outcome: "interrupted", code: "timeout" });
+      expect((await backend.summary())[0]?.atRisk?.oldFp).toBe("aaaa1111");
+      const attempt = { attemptId: crypto.randomUUID(), provider: account.provider, identity: account.identity, replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z" };
+      await backend.recordAttempt!({ ...attempt, claimTs: new Date().toISOString(), oldFp: "aaaa1111" });
+      await backend.recordAttempt!({ ...attempt, outcome: "interrupted", reason: "timeout", status: 504 });
+      const admin = new SQL(url as string);
+      try {
+        const [row] = await admin`SELECT * FROM gateway_refresh_attempts_v WHERE attempt_id = ${attempt.attemptId}`;
+        expect(row).toMatchObject({ outcome: "interrupted", old_fp: "aaaa1111", status: 504, replica: "pod-a" });
+        expect(row.claim_ts).toBeTruthy();
+        await admin`DELETE FROM gateway_refresh_attempts WHERE attempt_id = ${attempt.attemptId}`;
+      } finally {
+        await admin.close();
+      }
+    });
   });
 }
