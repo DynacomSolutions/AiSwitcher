@@ -480,6 +480,15 @@ back; meeting it is the app's job.
   (`effectiveStyle`, `zaiPathFamily`) is removed: a chat completions POST on an Anthropic-style app now goes to the
   Anthropic base, and Z.AI answers what it answers. Kimi has no such rule: its apps keep one style. Tests:
   `test/gateway/zai-by-app.test.ts`.
+  Error envelope in a 200 answer (6 Dec 2026): Z.AI answers some failures with HTTP 200 and a JSON body such as
+  `{"code":404,"msg":"Not found","success":false}`. A Chat Completions POST on an Anthropic-style app reaches the Anthropic
+  base and gets this answer. The gateway reads a whole JSON answer of up to 64 KiB on a Z.AI inference request. If the body is
+  an envelope (`success` is false and `code` is a number), the request is a failure. The ledger row has status
+  `upstream_error`, the real code as `httpStatus` (502 if the code is not 400 to 599), the session id and the serving account.
+  The client gets an error in the app's own style, with the header `x-ais-gateway-error: upstream_error_envelope`. On an
+  Anthropic-style app with a Chat Completions path, the message says that this path needs an OpenAI-style app. Event streams,
+  larger JSON bodies and meta calls pass unchanged. The gateway still does not rewrite the path (owner rule above). The
+  ZCode client must use an Anthropic-style app, such as `agents-zai`, with `/v1/messages`.
 - Session id (ledger `session_key`) and account (`identity`) on every row, for every provider (owner rule, 5 Dec 2026: "track all the
   data we can, including session and account per message, for all providers"). The id is read-only, from these headers: `x-claude-code-session-id`,
   `x-opencode-session-id`, `session-id`, `session_id`, `x-session-id`, `x-opencode-session` and `x-grok-conv-id`; else from the end of a buffered body (`session_id`
