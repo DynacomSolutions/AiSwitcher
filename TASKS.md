@@ -352,6 +352,7 @@ ETA: 2026-11-12 03:00 ICT
 |---|---|---|---|---|---|---|---|
 | 180 | CI apt installs fall back to another Ubuntu mirror when runners cannot resolve the Ubuntu archive | done | claude | ci-pin-ubuntu-2404 | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/493 (e66915d); fallback seen in CI log.<br>Since 11 Nov ~13:47Z GitHub runners (24.04 and 26.04) cannot resolve the Ubuntu archive hosts; other hosts resolve. main CI red.<br>scripts/ci/apt-install.sh: default mirrors first, kernel.org mirror on failed fetch. |
 | 181 | Release test: shared browser lock test accepts either renewal winning the lock first | done | claude | fix-ali-lock-test-order | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/496 (130d6c5).<br>v0.5.47 release failed on macOS: "two renewals take turns" asserted a before b; b won the lock, turns were still exclusive.<br>Test now checks no overlap in either order. |
+| 546 | Risk: the ARC ad-hoc Mac VM pod may run a third macOS VM on the host | blocked_on_owner | the AiSwitcher coordinator | | | | Pod `arc-runners/adhoc-mac-appswitcher-chrome-N` may run a third macOS VM on one host. Apple allows two. Runwarden counts only its own pods (2 of 2 used). A third VM can fail VM starts.<br>Argo app `mac-adhoc-vms`, label `owner=appswitcher`. Evidence: reports of 6 Dec 2026. Do not change the app.<br>Thomas: do ad-hoc VMs take a Runwarden slot, yes or no? |
 
 ## 13. Codex clients through the gateway
 ETA: 2026-12-12 18:00 ICT
