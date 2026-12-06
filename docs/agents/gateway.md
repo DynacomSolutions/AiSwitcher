@@ -3151,6 +3151,33 @@ Kimi's normalised step usage has no separate reasoning count. Unknown reasoning 
 The match requires the exact native session ID and one gateway request within one archive step window, with a 500 ms clock allowance.
 Incomplete steps, competing requests, missing sessions and incomplete archive reads leave candidates unmatched.
 A duplicate candidate ledger key fails the window and follows the quarantine flow.
+
+The day log line `usage_restore_20261206` also explains each count. It holds numbers only, never a value, key or token.
+The old fields keep their meaning. The new fields add no matching rule and no write rule.
+`excluded` counts Kimi rows in the window that never become candidates. Each row counts once, by the first rule that applies:
+`routeNull` (NULL `route_kind`), `routeOther` (`route_kind` is not `model`) and `hasTokens` (a `model` row with non-zero tokens).
+Rows from 2 and 3 December have a NULL `route_kind`, because migration `0038` came on 4 December. They show in `routeNull`.
+The candidate query does not test status or session key. A candidate with status not `ok` or no session key stays a candidate and shows under `reasons`.
+`reasons` counts each unmatched candidate once. The sum of `reasons` equals `unmatched`. The reasons are:
+
+- `no_session`: the ledger row has no session key.
+- `wrong_client`: the client is not `openai` or `kimi-code-cli`.
+- `status`: the status is not `ok`.
+- `no_model`: the row has no model.
+- `no_archive`: the archive has no file for the session, or a file with no shipped bytes. An archive reader without reasons also reports this.
+- `cap_exceeded`: the session has more than 12 files, 16 MiB or 48 parts, or a part is too large to read.
+- `gap`: a part is missing, has a hole or the wrong size, fails its integrity check, or the last line is cut.
+- `diverged`: the archive marks a file of the session as diverged.
+- `bad_line`: a step record cannot be read.
+- `no_step`: no archive step covers the request.
+- `ambiguous_steps`: more than one step covers the request, another ledger request shares the step, or the step is open or longer than five minutes.
+- `step_no_usage`: one step covers the request, but its end record has no usable counters.
+- `error_step`: the one step ended with an error, abort, cancel or interrupt.
+
+A checkpoint written before these fields existed counts them from zero. A day that spans the upgrade reports them only for the part after the upgrade.
+The `excluded` counts come from one aggregate read per final window, in the same read-only transaction as the candidate read.
+The reason counts come from the existing match, with no second pass over a row.
+
 The job skips SubQ because its OpenCode sessions use SQLite outside the transcript archive and no source can provide per-request usage.
 
 The backup and ledger changes commit together. The ledger has no row ID. The job uses the unique combination of timestamp, provider, app and session.
