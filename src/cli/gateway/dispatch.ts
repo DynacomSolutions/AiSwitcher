@@ -123,7 +123,8 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     : undefined;
   const credentialStore = credentialStoreFromEnv(process.env);
   const replicaUrl = replicaUrlFromEnv(process.env, adminPort);
-  if (credentialStore) console.info(`gateway: logins from the PostgreSQL credential store${credentialStore.fileStore ? " (this replica's HOME is the host file store: write-back on)" : ""}`);
+  if (credentialStore) console.info("gateway: logins from the PostgreSQL credential store (the only source; host login files are never read or written)");
+  for (const n of credentialStore?.ignoredHostFileEnv ?? []) console.warn(`gateway: ${n} is ignored: the gateway never reads or writes host login files (remove it)`);
   const sessions = sessionsFromEnv(process.env);
   const instances = instancesFromEnv(process.env);
   const sessionsRestore = sessionsRestoreFromEnv(process.env);
@@ -205,11 +206,12 @@ export const REPLICA_URL_ENV = "AIS_GATEWAY_REPLICA_URL";
 const truthy = (v: string | undefined): boolean => v === "1" || v === "true";
 
 /** `AIS_GATEWAY_CREDENTIAL_STORE=pg` turns the store on (default `files`: logins from the host files, as before). */
-export function credentialStoreFromEnv(env: Record<string, string | undefined>): { key: Buffer; fileStore: boolean; importOnStart: boolean } | undefined {
+export function credentialStoreFromEnv(env: Record<string, string | undefined>): { key: Buffer; ignoredHostFileEnv: string[] } | undefined {
   const mode = env[CREDENTIAL_STORE_ENV]?.trim() || "files";
   if (mode === "files") return undefined;
   if (mode !== "pg") throw new CliUsageError(`${CREDENTIAL_STORE_ENV} must be "pg" or "files", got "${mode}"`);
-  return { key: parseStoreKey(env[STORE_KEY_ENV]), fileStore: truthy(env[FILE_STORE_ENV]), importOnStart: truthy(env[STORE_IMPORT_ENV]) };
+  // Owner rule (DB-first): the gateway never reads or writes host login files. The old host-file switches are ignored, and named so the operator removes them.
+  return { key: parseStoreKey(env[STORE_KEY_ENV]), ignoredHostFileEnv: [FILE_STORE_ENV, STORE_IMPORT_ENV].filter((n) => truthy(env[n])) };
 }
 
 /** Env names of the session ingest routes (docs/API.md, "Session ingest"). */

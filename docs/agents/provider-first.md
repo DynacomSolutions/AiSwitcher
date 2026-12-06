@@ -77,7 +77,7 @@ What the rule means in practice, now enforced in both pipelines:
   accounts diverged, pi's copies 10-24 days staler). The stores are views
   of ONE logical token, enforced at the two boundaries AIS owns:
   - READ/WRITE-THROUGH (kimi's own API path, `limits/kimi-store.ts`): reads
-    take the FRESHEST copy (freshest-wins self-heals), and every refresh is
+    take the FRESHEST copy (freshest-wins self-heals; NOT between a host file and the gateway DB row: DB-first, the row always wins, `gateway.md` "Credential store and replicas"), and every refresh is
     written through to ALL of the account's stores in each store's own
     shape (pi's `expires` is milliseconds, kimi's `expires_at` seconds).
     pi's kimi-coding entry is a live projection, not a fork.
