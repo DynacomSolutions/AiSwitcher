@@ -228,7 +228,7 @@ jobs:
           - shard: usage-and-auth
             tests: ./apps/web/test/usage-layout.e2e.ts ./apps/web/test/auth-page.e2e.ts
           - shard: skeleton-and-views
-            tests: ./apps/web/test/skeleton-shift.e2e.ts ./apps/web/test/live-faults.e2e.ts ./apps/web/test/reset-log.e2e.ts ./apps/web/test/breakdown.e2e.ts ./apps/web/test/models.e2e.ts
+            tests: ./apps/web/test/skeleton-shift.e2e.ts ./apps/web/test/live-faults.e2e.ts ./apps/web/test/reset-log.e2e.ts ./apps/web/test/breakdown.e2e.ts ./apps/web/test/models.e2e.ts ./apps/web/test/gemini-models.e2e.ts
     steps:
       - uses: actions/checkout@v4
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { mapGatewayLimits } from "../../../src/identities/gateway-limits-reader.ts";
-import { ALL_EXPIRED, FIXTURE_NOW_MS, HEADROOM, MIXED, RATE_LIMITED, WEB_FIVE_HOUR_PERCENT, WEB_WEEKLY_PERCENT } from "../../../test/fixtures/gemini-antigravity-limits.ts";
+import { ALL_EXPIRED, FIXTURE_NOW_MS, HEADROOM, MIXED, RATE_LIMITED, WEB_FIVE_HOUR_PERCENT, WEB_WEEKLY_PERCENT } from "../../../test/server/gemini-antigravity-fixture.ts";
 import { GeminiWindows, geminiModelRows } from "../src/features/accounts/limit-parts.tsx";
 import type { ToolLimitResult } from "../src/types/api.ts";
 

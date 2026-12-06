@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { loadGatewayLimits } from "../../src/identities/gateway-limits-reader.ts";
 import { mergeGatewayLimits } from "../../src/server/gateway-limits.ts";
 import { formatLimitsReport } from "../../src/cli/limits/report.ts";
-import { ALL_EXPIRED, FIXTURE_NOW_MS, HEADROOM, MIXED, RATE_LIMITED, WEB_FIVE_HOUR_PERCENT, WEB_WEEKLY_PERCENT } from "../fixtures/gemini-antigravity-limits.ts";
+import { ALL_EXPIRED, FIXTURE_NOW_MS, HEADROOM, MIXED, RATE_LIMITED, WEB_FIVE_HOUR_PERCENT, WEB_WEEKLY_PERCENT } from "./gemini-antigravity-fixture.ts";
 
 /**
  * Owner order (7 Dec 2026): the console Limits page shows the Antigravity (agy) per-model quota that the gateway serves and holds for
