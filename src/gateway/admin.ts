@@ -26,6 +26,7 @@ import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.
 import type { AutoResetStore } from "./auto-reset-store.ts";
 import type { AutoResetPool } from "./auto-reset.ts";
 import { isEntryId, ModelsCheckTimeoutError, type ModelsCheckFilter, type ModelsCheckReport } from "./models-check.ts";
+import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { claudeManualOutcome, codexResultOutcome, failureOutcome, parseResetLogQuery, resetActor, type ResetLogger, type ResetLogStore } from "./reset-log.ts";
 import {
   AUTO_RESET_PATH, AUTO_RESET_PROVIDERS, AUTO_RESET_UNSUPPORTED, AUTO_RESET_UNSUPPORTED_REASON, isAutoResetProvider,
@@ -86,6 +87,8 @@ export interface AdminDeps {
    * derived app token per active app. `namespaces` limits which apps get a token. Absent: the scope is off. `log` gets one JSON line per token read.
    */
   instances?: { namespaces: readonly string[]; log(line: string): void };
+  /** One JSON line per Codex reset request and outcome (codex_reset_request, codex_reset_outcome). Absent: console.info. */
+  resetEventLog?(line: string): void;
   /**
    * The session ingest routes (admin-sessions.ts, `/sessions/v1/*`). Absent: the feature is off and the routes answer 404.
    * `token` is the ingest token (AIS_GATEWAY_SESSIONS_TOKEN). It opens these routes and no other.
@@ -620,6 +623,10 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const body = await c.req.json().catch(() => undefined) as { redeemRequestId?: unknown } | undefined;
     if (typeof body?.redeemRequestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.redeemRequestId)) return err(400, "a valid reset request ID is required");
     const attempt = await deps.resetLog?.begin({ provider: "codex", trigger: "manual", actor: resetActor(c.req.raw, "user"), identity });
+    const emit = deps.resetEventLog ?? ((line: string) => console.info(line));
+    const base = { identity, requestId: body.redeemRequestId, pod: process.env.HOSTNAME ?? "gateway" };
+    const started = Date.now();
+    emit(JSON.stringify({ event: "codex_reset_request", ...base }));
     try {
       const out = await deps.spendCodexReset(identity, body.redeemRequestId, c.req.raw.signal);
       const result = (typeof out === "object" && out !== null ? out : {}) as { result?: unknown; creditId?: unknown };
@@ -627,12 +634,18 @@ export function createAdminApp(deps: AdminDeps): Hono {
         ...codexResultOutcome(typeof result.result === "string" ? result.result : ""),
         ...(typeof result.creditId === "string" ? { grantId: result.creditId } : {}),
       });
+      emit(JSON.stringify({ event: "codex_reset_outcome", ...base, outcome: typeof result.result === "string" ? result.result : "unknown", code: null, status: 200, durationMs: Date.now() - started }));
       return c.json(out);
     } catch (e) {
       void attempt?.finish(failureOutcome(e));
+      const lockBusy = e instanceof SwapLockError && e.timedOut;
       const status = (e as { status?: unknown }).status;
-      const known = status === 400 || status === 403 || status === 404 || status === 409 || status === 429 ? status : 502;
-      return Response.json({ error: e instanceof Error ? e.message.slice(0, 300) : "reset failed" }, { status: known });
+      const known = lockBusy ? 503 : status === 400 || status === 403 || status === 404 || status === 409 || status === 429 ? status : 502;
+      const code = lockBusy ? "refresh_lock_busy" : typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : `http_${known}`;
+      emit(JSON.stringify({ event: "codex_reset_outcome", ...base, outcome: "error", code, status: known, durationMs: Date.now() - started, message: e instanceof Error ? e.message.slice(0, 200) : "reset failed" }));
+      // A busy guard failed before any POST to OpenAI: no credit was spent, and the same request ID is safe to send again.
+      const text = e instanceof Error ? e.message : "reset failed";
+      return Response.json({ error: lockBusy ? `${text.slice(0, 220)}. No credit was spent. Wait a minute and press the button again.` : text.slice(0, 300), code }, { status: known });
     }
   });
 

@@ -69,7 +69,9 @@ export class PgRefreshBackend implements RefreshGuardBackend {
   private readonly workload: string;
   private readonly metrics: DatabaseMetrics;
   private holders = 0;
-  private readonly waiters: Array<() => void> = [];
+  private readonly waiters: Array<{ grant: () => void; account: RefreshAccount }> = [];
+  /** Who holds a slot now and since when. Names only: it feeds the "no free guard connection" error and log line. */
+  private readonly held = new Set<{ account: RefreshAccount; since: number }>();
 
   /**
    * `sql` is the process-wide pool. The backend then never closes it, and `poolMax` (its size, default from the
@@ -89,29 +91,47 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     if (this.ownsSql) await this.sql.close();
   }
 
-  private async takeSlot(deadline: number, account: RefreshAccount): Promise<void> {
+  /** One line that names the holders and the waiters (provider/identity, never a token), for the "no free guard connection" error. */
+  private slotReport(): string {
+    const now = Date.now();
+    const names = (list: string[]): string => (list.length <= 6 ? list.join(", ") : `${list.slice(0, 6).join(", ")}, +${list.length - 6} more`);
+    const heldBy = [...this.held].map((h) => `${h.account.provider}/${h.account.identity} ${Math.round((now - h.since) / 1000)}s`);
+    const waiting = this.waiters.map((w) => `${w.account.provider}/${w.account.identity}`);
+    return `max ${this.maxHolders}; held by ${heldBy.length ? names(heldBy) : "none"}; ${waiting.length} waiting${waiting.length ? `: ${names(waiting)}` : ""}`;
+  }
+
+  private async takeSlot(deadline: number, account: RefreshAccount): Promise<{ account: RefreshAccount; since: number }> {
+    const own = (): { account: RefreshAccount; since: number } => {
+      const rec = { account, since: Date.now() };
+      this.held.add(rec);
+      return rec;
+    };
     if (this.holders < this.maxHolders) {
       this.holders += 1;
-      return;
+      return own();
     }
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const i = this.waiters.indexOf(grant);
+        const report = this.slotReport();
+        const i = this.waiters.findIndex((w) => w.grant === grant);
         if (i >= 0) this.waiters.splice(i, 1);
-        reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection`, lockName(account), true));
+        console.warn(JSON.stringify({ event: "refresh_lock_no_slot", provider: account.provider, identity: account.identity, replica: process.env.HOSTNAME ?? "gateway", code: "guard_slots_full", maxHolders: this.maxHolders, report }));
+        reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection (${report})`, lockName(account), true));
       }, Math.max(0, deadline - Date.now()));
       const grant = (): void => {
         clearTimeout(timer);
         resolve();
       };
-      this.waiters.push(grant);
+      this.waiters.push({ grant, account });
     });
     // The releasing holder handed its slot over: holders is unchanged.
+    return own();
   }
 
-  private freeSlot(): void {
+  private freeSlot(rec: { account: RefreshAccount; since: number }): void {
+    this.held.delete(rec);
     const next = this.waiters.shift();
-    if (next) next();
+    if (next) next.grant();
     else this.holders -= 1;
   }
 
@@ -119,7 +139,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     const name = lockName(account);
     const started = Date.now();
     const deadline = started + timeoutMs;
-    await this.takeSlot(deadline, account);
+    const slot = await this.takeSlot(deadline, account);
     let conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
     let contended = this.holders >= this.maxHolders && Date.now() - started > 0;
     let busyCounted = false;
@@ -169,7 +189,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
         }
       }
     } catch (err) {
-      this.freeSlot();
+      this.freeSlot(slot);
       throw err;
     }
     const c = conn;
@@ -191,7 +211,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
           await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
           throw err;
         } finally {
-          this.freeSlot();
+          this.freeSlot(slot);
         }
       },
       findByOldFp: async (fp) => {
