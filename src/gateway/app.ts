@@ -1257,7 +1257,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (generation === undefined) return false;
     const soft: FalseGeminiRefusal = { refusedAt, confirmedAt: reading.capturedAt, generation };
     const retry = timing.retry;
-    const shortUntil = Math.max((fromRefusalCheck ? now : refusedAt) + GEMINI_FALSE_429_HOLD_MS, retry?.at ?? 0);
+    const shortUntil = Math.max((fromRefusalCheck ? now : refusedAt) + GEMINI_FALSE_429_HOLD_MS, Math.min(retry?.at ?? 0, refusedAt + GEMINI_RETRY_RESPECT_MS));
     provenQuota.delete(key);
     probes.delete(key);
     geminiQuotaChecks.delete(key);
@@ -2455,15 +2455,28 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (err === geminiSendHeld && !ctrl.signal.aborted) {
         if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
         // A held send must not leave a quota hold standing: when a member's probe slot is free, one request wakes it.
-        const probe = app.provider === "gemini" ? claimProbe(await exhaustedNames()) : undefined;
+        const heldNames = app.provider === "gemini" ? await exhaustedNames() : new Set<string>();
+        const probe = app.provider === "gemini" ? claimProbe(heldNames) : undefined;
         if (probe !== undefined) {
-          log(JSON.stringify({ event: "quota_probe", app: app.name, provider: app.provider, identity: probe, path: "send_held", ...(model !== undefined ? { model } : {}) }));
-          try {
-            first = await attempt(probe, ctrl.signal, probe);
-            servedBy = probe;
-            identity = await canon(probe);
-          } catch (probeErr) {
-            if (probeErr !== geminiSendHeld || ctrl.signal.aborted) throw probeErr;
+          // The probe passes the same checks as a pick-time probe: pool members, logged-out filter and the reserve recheck.
+          const eligible = await pickIdentity(app, deps, new Set([...heldNames].filter((n) => n !== probe)), model);
+          let allowed = "identity" in eligible && eligible.identity === probe;
+          if (allowed) {
+            const current = usageForModel(await deps.usageFor(app.provider, probe).catch(() => undefined), model);
+            const util = reserveUtilisationOf(current);
+            if (util !== undefined && util >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current)) allowed = false;
+          }
+          if (allowed) {
+            log(JSON.stringify({ event: "quota_probe", app: app.name, provider: app.provider, identity: probe, path: "send_held", ...(model !== undefined ? { model } : {}) }));
+            try {
+              first = await attempt(probe, ctrl.signal, probe);
+              servedBy = probe;
+              identity = await canon(probe);
+            } catch (probeErr) {
+              if (ctrl.signal.aborted) throw probeErr;
+              if (isCredentialFailure(probeErr)) await holdCredentialFailure(probe, probeErr);
+              else if (probeErr !== geminiSendHeld) throw probeErr;
+            }
           }
         }
         if (first === undefined) {

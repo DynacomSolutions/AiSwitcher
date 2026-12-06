@@ -68,6 +68,32 @@ exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-m
 }
 `;
 
+exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-model refusal with no reset stamp and no delay still holds that model, with the gateway's default reset 1`] = `
+{
+  "body": {
+    "error": {
+      "code": 429,
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "domain": "cloudcode-pa.googleapis.com",
+          "metadata": {},
+          "reason": "QUOTA_EXHAUSTED",
+        },
+      ],
+      "message": "You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve). The provider reset time is unknown.",
+      "status": "RESOURCE_EXHAUSTED",
+    },
+  },
+  "headers": {
+    "content-type": "application/json",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-error": "provider_limit",
+  },
+  "status": 429,
+}
+`;
+
 exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-minute rate limit is a short hold of at most a minute, never a quota hold 1`] = `
 {
   "body": {
@@ -86,6 +112,31 @@ exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-m
   "headers": {
     "content-type": "application/json",
     "retry-after": "20",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-error": "provider_limit",
+  },
+  "status": 429,
+}
+`;
+
+exports[`gemini hold wake: snooze then wake a quota refusal that names no model, with a Retry-After of days and a 0% bar, probes from +16 minutes on: family scope while snoozed 1`] = `
+{
+  "body": {
+    "error": {
+      "code": 429,
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+          "retryDelay": "900s",
+        },
+      ],
+      "message": "You've hit your rate limit (AIS gateway: no pool member has headroom below the reserve; resets 15:15 ICT Sun 29 Nov, 08:15 GMT Sun 29 Nov). Resets at 2026-11-29T08:15:00.000Z.",
+      "status": "RESOURCE_EXHAUSTED",
+    },
+  },
+  "headers": {
+    "content-type": "application/json",
+    "retry-after": "900",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },
@@ -118,25 +169,74 @@ exports[`gemini hold wake: headroom and reserve a member under the reserve serve
 }
 `;
 
-exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-model refusal with no reset stamp and no delay still holds that model, with the gateway's default reset 1`] = `
+exports[`gemini hold wake: the held-send probe a credential failure of the probed member holds it and answers no-headroom, never a 502: one member held, the probed member has a dead credential 1`] = `
 {
   "body": {
     "error": {
       "code": 429,
       "details": [
         {
-          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-          "domain": "cloudcode-pa.googleapis.com",
-          "metadata": {},
-          "reason": "QUOTA_EXHAUSTED",
+          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+          "retryDelay": "30s",
         },
       ],
-      "message": "You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve). The provider reset time is unknown.",
+      "message": "You've hit your rate limit (AIS gateway: no eligible Gemini pool member has headroom; resets 15:13 ICT Sun 29 Nov, 08:13 GMT Sun 29 Nov). Resets at 2026-11-29T08:12:30.000Z.",
       "status": "RESOURCE_EXHAUSTED",
     },
   },
   "headers": {
     "content-type": "application/json",
+    "retry-after": "30",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-error": "provider_limit",
+  },
+  "status": 429,
+}
+`;
+
+exports[`gemini hold wake: what a client sees the 429 a client gets while its model is snoozed (the no-headroom symptom) 1`] = `
+{
+  "body": {
+    "error": {
+      "code": 429,
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+          "retryDelay": "176571s",
+        },
+      ],
+      "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 16:04 ICT Tue 1 Dec, 09:04 GMT Tue 1 Dec). Resets at 2026-12-01T09:03:51.000Z.",
+      "status": "RESOURCE_EXHAUSTED",
+    },
+  },
+  "headers": {
+    "content-type": "application/json",
+    "retry-after": "176571",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-error": "provider_limit",
+  },
+  "status": 429,
+}
+`;
+
+exports[`gemini hold wake: what a client sees a pool with one dead and one held member answers a quota 429 with the held member's reset 1`] = `
+{
+  "body": {
+    "error": {
+      "code": 429,
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+          "retryDelay": "172800s",
+        },
+      ],
+      "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 15:00 ICT Tue 1 Dec, 08:00 GMT Tue 1 Dec). Resets at 2026-12-01T08:00:00.000Z.",
+      "status": "RESOURCE_EXHAUSTED",
+    },
+  },
+  "headers": {
+    "content-type": "application/json",
+    "retry-after": "172800",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },

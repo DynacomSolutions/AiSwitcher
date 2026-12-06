@@ -9,7 +9,7 @@ import { ADMIN, INFO, RETRY, T0, answerBody, limitBody, ok, rig, type Call, type
 
 /**
  * Fake-Google integration tests: the real gateway app runs against a fake Gemini backend, a memory store, a memory shared-hold table and
- * a fake clock. No live call. Gemini hold behaviour (12 Dec 2026 owner order): a real Google quota refusal snoozes one model until
+ * a fake clock. No live call. Gemini hold behaviour (owner order, 6 Dec 2026): a real Google quota refusal snoozes one model until
  * Google's reset, and a free probe slot wakes it by one real request. A hold on one model never changes another model or the usage bar.
  */
 
@@ -205,24 +205,55 @@ describe("gemini hold wake: snooze then wake", () => {
     expect(r.state.holdsOf("a", r.clock)).toEqual([]);
   });
 
-  test("a hold held by a replica that imported it also wakes (the shared marker case)", async () => {
+  test("the replica that set the hold wakes it, and a replica that imported it then serves (shared table)", async () => {
     let clock = T0;
     let recovered = false;
     const share = new MemoryHoldShare(() => clock);
-    const a = await rig(() => longRefusal(), { members: ["a"], holdShare: share });
-    const b = await rig(() => (recovered ? ok("woke on b") : longRefusal()), { members: ["a"], holdShare: share });
-    expect((await a.call(MODEL)).status).toBe(429);
+    const setter = await rig(() => (recovered ? ok("woke on setter") : longRefusal()), { members: ["a"], holdShare: share });
+    const importer = await rig(() => ok("served by importer"), { members: ["a"], holdShare: share });
+    expect((await setter.call(MODEL)).status).toBe(429);
     await settle();
-    expect((await b.call(MODEL)).status).toBe(429);
-    expect(b.calls).toHaveLength(0);
+    expect((await importer.call(MODEL)).status).toBe(429);
+    expect(importer.calls).toHaveLength(0);
     recovered = true;
-    clock = T0 + 30 * 60_000;
-    a.clock = clock;
-    b.clock = clock;
-    expect(await answerBody(await b.call(MODEL))).toBe("woke on b");
-    expect(events(b, "quota_probe")).toHaveLength(1);
+    clock = T0 + 20 * 60_000;
+    setter.clock = clock;
+    importer.clock = T0 + 60_000; // inside the importer's own probe interval: only the shared table can free it
+    expect(await answerBody(await setter.call(MODEL))).toBe("woke on setter");
+    expect(events(setter, "quota_probe")).toHaveLength(1);
     await settle();
     expect(await share.list("gemini")).toHaveLength(0);
+    await importer.call(MODEL); // starts the table read, answered from the old hold
+    await settle();
+    expect(await answerBody(await importer.call(MODEL))).toBe("served by importer");
+  });
+
+  test("a quota refusal that names no model, with a Retry-After of days and a 0% bar, probes from +16 minutes on", async () => {
+    let recovered = false;
+    const familyRefusal = () => {
+      const res = limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetTimeStamp: stamp })]);
+      res.headers.set("retry-after", String(2 * 86_400));
+      return res;
+    };
+    const r = await rig(() => (recovered ? ok("woke") : familyRefusal()), { members: ["a"] });
+    r.readings.set("a", underUse(0, 0));
+    const first = await r.call(MODEL);
+    expect(first.status).toBe(429);
+    await settle();
+    r.readings.set("a", underUse(0, 0, r.clock + 1000));
+    expect(await wire(await r.call(MODEL))).toMatchSnapshot("family scope while snoozed");
+    // Google still refuses at +16 min: the probe goes out and renews the hold, one probe for the interval.
+    r.clock = T0 + 16 * 60_000;
+    r.readings.set("a", underUse(0, 0, r.clock));
+    expect((await r.call(MODEL)).status).toBe(429);
+    await settle();
+    expect(r.calls).toHaveLength(2); // the first refusal and one probe
+    // Google recovers: every later wake-up point serves within 16 minutes of the last refusal.
+    recovered = true;
+    r.clock += 16 * 60_000;
+    r.readings.set("a", underUse(0, 0, r.clock));
+    expect(await answerBody(await r.call(MODEL))).toBe("woke");
+    expect(r.state.holdsOf("a", r.clock)).toEqual([]);
   });
 
   test("a hold on one model never holds another model, and a probe never goes out for a model with no hold", async () => {
@@ -281,5 +312,119 @@ describe("gemini hold wake: the usage bar is not touched by a hold", () => {
       expect(mapped.windows.map((w) => w.usedPercent)).toEqual([five, week]);
       if (five < 80) expect(JSON.stringify(rows[0])).toContain(MODEL); // at or above the reserve nothing goes upstream, so no hold exists
     }
+  });
+});
+
+describe("gemini hold wake: the held-send probe", () => {
+  const HELD_KEY = `gemini\u0000b\u0000model\u0000${MODEL}`;
+  /**
+   * Member b holds a quota hold for the model (shared table). Request 1 picks a and waits for a's credential. Request 2 meets a 429 with a
+   * Retry-After from a. Request 1 then finds its member held at send and probes b, if b may be probed. Returns both answers.
+   */
+  const heldSend = async (opts: { bAnswer?: () => Response; bReading?: PoolUsage; bCredential?: () => never; reserve?: number } = {}) => {
+    let clock = T0;
+    const share = new MemoryHoldShare(() => clock);
+    await share.put("gemini", { key: HELD_KEY, kind: "quota", reason: "QUOTA_EXHAUSTED", family: MODEL }, 2 * DAY);
+    const gate = Promise.withResolvers<void>();
+    let aFirst = false;
+    const creds = {
+      get: async (_p: string, identity: string) => {
+        if (identity === "b" && opts.bCredential) opts.bCredential();
+        if (identity === "a" && aFirst) { aFirst = false; await gate.promise; }
+        return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: `SYNTHETIC_FIXTURE-project-${identity}` };
+      },
+      refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
+      markBlocked: async () => undefined,
+      loggedOut: async () => false,
+    } as unknown as GatewayDeps["creds"];
+    const r = await rig((_c, who) => (who === "a" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("30s")]) : (opts.bAnswer ?? (() => ok("woke b")))()), {
+      members: ["a", "b"], holdShare: share, creds, app: opts.reserve !== undefined ? { reservePercent: opts.reserve } : {},
+    });
+    if (opts.bReading) r.readings.set("b", opts.bReading);
+    clock = T0 + 6 * 60_000; // past the probe interval that the imported hold set
+    r.clock = clock;
+    aFirst = true;
+    const first = r.call(MODEL);
+    await settle();
+    clock += 6 * 60_000; // request 1 has imported the shared hold: its probe slot opens 5 minutes later
+    r.clock = clock;
+    const second = await r.call(MODEL); // a refuses with a Retry-After: a is held now
+    gate.resolve();
+    return { r, first: await first, second, share };
+  };
+
+  test("a free probe slot wakes a held member from the held-send branch, and a 200 clears its hold", async () => {
+    const { r, first, share } = await heldSend();
+    expect(first.status).toBe(200);
+    expect(await answerBody(first)).toBe("woke b");
+    expect(events(r, "quota_probe").some((e) => e.path === "send_held" && e.identity === "b")).toBe(true);
+    expect(events(r, "gemini_hold_cleared")).toHaveLength(1);
+    await settle();
+    expect((await share.list("gemini")).filter((h) => h.key === HELD_KEY)).toHaveLength(0);
+  });
+
+  test("a probe that Google refuses again renews the hold and the client gets the quota answer", async () => {
+    const { r, first } = await heldSend({ bAnswer: () => quotaFor(MODEL, { quotaResetTimeStamp: resetStamp(T0 + 2 * DAY) }) });
+    expect(first.status).toBe(429);
+    expect(events(r, "quota_probe").some((e) => e.path === "send_held")).toBe(true);
+    expect(events(r, "gemini_hold_cleared")).toHaveLength(0);
+  });
+
+  test("a held member over the reserve is never probed by the held-send branch", async () => {
+    const { r, first } = await heldSend({ bReading: underUse(95, 10, T0 + 6 * 60_000), reserve: 80 });
+    expect(first.status).toBe(429);
+    expect(r.who()).not.toContain("b");
+    expect(events(r, "quota_probe").some((e) => e.path === "send_held")).toBe(false);
+  });
+
+  test("a credential failure of the probed member holds it and answers no-headroom, never a 502", async () => {
+    const { r, first } = await heldSend({ bCredential: () => { throw new GatewayCredentialError("refresh-failed", "gemini", "b"); } });
+    expect(first.status).toBe(429);
+    expect(first.headers.get("x-ais-gateway-error")).not.toBe("credential_unavailable");
+    expect(r.who()).not.toContain("b");
+    expect(await wire(first)).toMatchSnapshot("one member held, the probed member has a dead credential");
+  });
+});
+
+describe("gemini hold wake: what a client sees", () => {
+  test("a per-minute rate limit with a Retry-After of an hour holds at most a minute", async () => {
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("3600s")]), { members: ["a"] });
+    const first = await r.call(MODEL);
+    expect(first.headers.get("retry-after")).toBe("60");
+    expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "rate", until: T0 + 60_000 }]);
+    r.clock = T0 + 61_000;
+    const ok2 = await rig(() => ok("served"), { members: ["a"] });
+    expect(await answerBody(await ok2.call(MODEL))).toBe("served");
+  });
+
+  test("the 429 a client gets while its model is snoozed (the no-headroom symptom)", async () => {
+    const r = await rig((c) => (modelOf(c) === MODEL ? quotaFor(MODEL, { quotaResetTimeStamp: resetStamp(T0 + 2 * DAY + 3_831_000) }) : ok("x")), { members: ["a", "b"] });
+    r.readings.set("a", underUse(0, 0));
+    r.readings.set("b", underUse(0, 0));
+    await r.call(MODEL);
+    await r.call(MODEL);
+    await settle();
+    r.clock = T0 + 60_000;
+    const snoozed = await r.call(MODEL);
+    expect(snoozed.status).toBe(429);
+    expect(await wire(snoozed)).toMatchSnapshot();
+  });
+
+  test("a pool with one dead and one held member answers a quota 429 with the held member's reset", async () => {
+    const creds = {
+      get: async (_p: string, identity: string) => {
+        if (identity === "a") throw new GatewayCredentialError("login-dead", "gemini", "a");
+        return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: `SYNTHETIC_FIXTURE-project-${identity}` };
+      },
+      refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
+      markBlocked: async () => undefined,
+      loggedOut: async (_p: string, identity: string) => identity === "a",
+    } as unknown as GatewayDeps["creds"];
+    const r = await rig(() => quotaFor(MODEL, { quotaResetTimeStamp: resetStamp(T0 + 2 * DAY) }), { members: ["a", "b"], creds });
+    expect((await r.call(MODEL)).status).toBe(429);
+    await settle();
+    const second = await r.call(MODEL);
+    expect(second.status).toBe(429);
+    expect(await wire(second)).toMatchSnapshot();
   });
 });
