@@ -412,7 +412,7 @@ describe("served model and requested model", () => {
     expect(rows[0]).toMatchObject({ model: "kimi-for-coding", requestedModel: "kimi-for-coding" });
   });
 
-  test("a mappable Claude model name on a Z.ai or Kimi app is forwarded, not refused (a client may pin it)", async () => {
+  test("a Claude model name on a Z.ai or Kimi app is forwarded, not refused (a client may pin it)", async () => {
     for (const provider of ["zai", "kimi"] as const) {
       const { status } = await run(provider, "anthropic", "/v1/messages", anthropicAnswer("glm-5.4"), "text/event-stream", 200, "claude-sonnet-5-5");
       expect(status).toBe(200);
@@ -426,24 +426,16 @@ describe("served model and requested model", () => {
 
   test("the upstream names no model: Z.ai row holds the GLM model, requested_model the Claude name", async () => {
     const none = `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 3, output_tokens: 1 } } })}\n\n`;
-    const { rows } = await run("zai", "anthropic", "/v1/messages", none, "text/event-stream", 200, "claude-haiku-4-5");
-    expect(rows[0]).toMatchObject({ model: "glm-5.3-flash", requestedModel: "claude-haiku-4-5" });
+    const { rows } = await run("zai", "anthropic", "/v1/messages", none, "text/event-stream", 200, "claude-3-5-haiku-20241022");
+    expect(rows[0]).toMatchObject({ model: "glm-5.3-flash", requestedModel: "claude-3-5-haiku-20241022" });
   });
 
-  test("Kimi maps every Claude name to kimi-for-coding: the row is relabelled, nothing is refused", async () => {
+  test("Kimi relabels every Claude name to kimi-for-coding and refuses nothing", async () => {
     for (const echoed of ["claude-sonnet-5-5", undefined]) {
       const answer = sse({ ...(echoed ? { model: echoed } : {}), choices: [], usage: { prompt_tokens: 3, completion_tokens: 1 } });
       const { rows, status } = await run("kimi", "openai", "/chat/completions", answer, "text/event-stream", 200, "claude-sonnet-5-5");
       expect(status).toBe(200);
       expect(rows[0]).toMatchObject({ model: "kimi-for-coding", requestedModel: "claude-sonnet-5-5" });
     }
-  });
-
-  test("an unmappable Claude name on a Z.ai app is refused with a 400 that names the model", async () => {
-    const { status, responseBody, forwardedBody, rows } = await run("zai", "anthropic", "/v1/messages", anthropicAnswer("glm-5.4"), "text/event-stream", 200, "claude-fable-5");
-    expect(status).toBe(400);
-    expect(forwardedBody).toBeUndefined();
-    expect(responseBody).toMatchInlineSnapshot(`"{"type":"error","error":{"type":"invalid_request_error","message":"AIS gateway: model \\"claude-fable-5\\" is not accepted on a Z.ai route: no Claude model runs here. Send a glm-* model, or the Claude alias claude-opus, claude-sonnet or claude-haiku (a numeric version or snapshot date may follow)."}}"`);
-    expect(rows[0]).toMatchObject({ status: "rejected", httpStatus: 400, requestedModel: "claude-fable-5" });
   });
 });

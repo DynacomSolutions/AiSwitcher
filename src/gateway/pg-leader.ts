@@ -10,6 +10,8 @@ const LEADER_LOCK = "ais-gateway-leader";
 export const GATEWAY_LEADER_ROLE = "gateway";
 
 export interface PgLeaderOptions {
+  /** Called when this replica gains or loses the leader lock. */
+  onChange?: (leader: boolean) => void;
   /** Workload label of the leader gauge and the connection's application_name (`<workload>-session`). */
   workload?: string;
   role?: string;
@@ -51,8 +53,10 @@ export class PgLeader {
   private readonly workload: string;
   private readonly role: string;
   private readonly metrics: DatabaseMetrics;
+  private readonly onChange: ((leader: boolean) => void) | undefined;
 
   constructor(url: string, private readonly tryMs = 10_000, private readonly callMs = 5_000, opts: PgLeaderOptions = {}) {
+    this.onChange = opts.onChange;
     this.workload = opts.workload ?? "gateway";
     this.role = opts.role ?? GATEWAY_LEADER_ROLE;
     this.metrics = opts.metrics ?? databaseMetrics;
@@ -93,7 +97,15 @@ export class PgLeader {
   }
 
   private setLeader(value: boolean): void {
+    const changed = this.leader !== value;
     this.leader = value;
+    if (changed) {
+      try {
+        this.onChange?.(value);
+      } catch {
+        // a logger that throws never changes leadership
+      }
+    }
     this.metrics.setLeader(this.workload, this.role, value);
   }
 

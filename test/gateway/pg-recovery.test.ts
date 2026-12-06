@@ -228,6 +228,20 @@ describe("refresh lock busy counter (fake driver)", () => {
     await expect(backend.acquire(account, 350)).rejects.toThrow();
     expect(metrics.render().join("\n")).toContain('ais_database_refresh_lock_busy_total{workload="w"} 1');
   });
+
+  test("a wait behind a holder in this process and then a lock held by another replica counts once for that acquire", async () => {
+    const db = new FakeLockDb();
+    const other = new PgRefreshBackend("postgres://unused", 200, db.sql, 6, { workload: "other", metrics: new DatabaseMetrics() });
+    const metrics = new DatabaseMetrics();
+    const backend = new PgRefreshBackend("postgres://unused", 200, db.sql, 6, { workload: "w", metrics });
+    const account = { provider: "claude", identity: "busy-acct-2" };
+    await other.acquire(account, 500); // another replica holds the lock for the whole test
+    const first = backend.acquire(account, 300).catch(() => "timeout"); // polls the foreign lock: counts once
+    const second = backend.acquire(account, 1200).catch(() => "timeout"); // queues behind the first (counts once), then polls the foreign lock
+    expect(await Promise.all([first, second])).toEqual(["timeout", "timeout"]);
+    // One count per acquire: two acquires, two counts (before the fix the second acquire counted twice).
+    expect(metrics.render().join("\n")).toContain('ais_database_refresh_lock_busy_total{workload="w"} 2');
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -209,33 +209,31 @@ describe("an Anthropic-style zai app", () => {
     "claude-sonnet-4-5[1m]",
     "claude-fable-5",
     "claude-sonnet-unknown",
-  ])("refuses %s with a 400 and sends nothing to Z.ai", async (model) => {
-    await addApp(app("agents-zai", "anthropic"));
-    reply = () => Response.json({ type: "message", usage: { input_tokens: 12, output_tokens: 34 } });
-    const res = await post("agents-zai", "/v1/messages", { model, messages: [] });
-    expect(res.status).toBe(400);
-    expect(res.headers.get("x-ais-gateway-error")).toBe("invalid_request");
-    const body = (await res.json()) as { error: { type: string; message: string } };
-    expect(body.error.type).toBe("invalid_request_error");
-    expect(body.error.message).toContain(`"${model}"`);
-    expect(urls).toEqual([]);
-    expect((await rows())[0]).toMatchObject({ status: "rejected", httpStatus: 400, requestedModel: model });
-  });
-
-  test("a supported alias is recorded as the model the route serves, the client name stays apart", async () => {
+  ])("forwards %s unchanged, records the session without a guessed price and labels the row with the served model", async (model) => {
     await addApp(app("agents-zai", "anthropic"));
     const sessionKey = "SYNTHETIC_FIXTURE-zai-session";
-    const body = { model: "claude-sonnet-5-5", messages: [], metadata: { user_id: JSON.stringify({ session_id: sessionKey }) } };
+    const body = { model, messages: [], metadata: { user_id: JSON.stringify({ session_id: sessionKey }) } };
     reply = async (sent) => {
       expect(await new Response(sent).text()).toBe(JSON.stringify(body));
-      return Response.json({ type: "message", model: "claude-sonnet-5-5", usage: { input_tokens: 12, output_tokens: 34 } });
+      return Response.json({ type: "message", usage: { input_tokens: 12, output_tokens: 34 } });
     };
     const res = await post("agents-zai", "/v1/messages", body);
     expect(res.status).toBe(200);
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
     const recorded = await rows();
     expect(recorded).toHaveLength(1);
-    expect(recorded[0]).toMatchObject({ identity: "a", sessionKey, model: "glm-5.3-flash", requestedModel: "claude-sonnet-5-5", status: "ok", inputTokens: 12, outputTokens: 34 });
-    expect(recorded[0]?.estCostUsd).toBeGreaterThan(0);
+    expect(recorded[0]).toMatchObject({ identity: "a", sessionKey, model: "glm-5.3-flash", requestedModel: model, status: "ok", inputTokens: 12, outputTokens: 34 });
+    expect(recorded[0]?.estCostUsd).toBeUndefined();
+  });
+
+  test("a bare alias and an error row also carry the served model", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = () => Response.json({ type: "message", model: "sonnet", usage: { input_tokens: 1, output_tokens: 1 } });
+    expect((await post("agents-zai", "/v1/messages", { model: "sonnet", messages: [] })).status).toBe(200);
+    reply = () => new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "x" } }), { status: 500, headers: { "content-type": "application/json" } });
+    expect((await post("agents-zai", "/v1/messages", { model: "claude-haiku-4-5", messages: [] })).status).toBe(500);
+    const recorded = await rows();
+    expect(recorded.map((r) => [r.model, r.requestedModel, r.status])).toEqual([["glm-5.3-flash", "sonnet", "ok"], ["glm-5.3-flash", "claude-haiku-4-5", expect.any(String)]]);
   });
 
   test("the console usage view (admin /usage/models) shows the GLM model, never the Claude name", async () => {
@@ -253,7 +251,7 @@ describe("an Anthropic-style zai app", () => {
   test("streams a body larger than the replay limit to Z.ai", async () => {
     await addApp(app("agents-zai", "anthropic"));
     const encoder = new TextEncoder();
-    const start = encoder.encode('{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"');
+    const start = encoder.encode('{"model":"claude-sonnet-4-5-latest","messages":[{"role":"user","content":"');
     const chunk = new Uint8Array(1024 * 1024).fill(0x61);
     const end = encoder.encode('"}]}');
     const chunkCount = Math.ceil(REPLAY_LIMIT_BYTES / chunk.length);

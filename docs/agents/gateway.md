@@ -641,6 +641,14 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   `commandArgs: ["acp"]`, and no `agentId`.
 - **Usage.** The gateway reads Responses usage counters on `/responses` and `/systemone`. It uses Chat Completions counters on `/chat/completions`.
   For streamed Chat Completions, see "Usage recording" for the client option and gateway flag.
+  A Chat Completions usage object is read by any counter name (6 Dec 2026): `prompt_tokens` or `input_tokens`, `completion_tokens` or
+  `output_tokens`, else `total_tokens` minus the prompt. Counts are cumulative, so a later chunk never lowers the output count. A usage
+  object with only an output count is read too. An answer that counts input but no output logs `usage_output_missing` (key names only,
+  one per app per window), so a new wire name shows in the gateway log. Tests: `test/gateway/subq-proxy.test.ts`.
+  History: the ledger has no byte, body or raw-usage column, and the SubQ OpenCode sessions keep tokens in an
+  SQLite store outside the transcript archive (see "Transcript archive" restore rule), and SubQ has no provider export. Rows with output 0
+  (5 Dec and earlier) therefore have no per-request source in the database. A restore needs those OpenCode SQLite stores, which are not
+  collected. The Kimi restore rebuilds from archived Kimi steps only.
   Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
   `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
   Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
@@ -1986,13 +1994,11 @@ can read it):
 - Served and requested model (5 Dec 2026). The gateway forwards the client's model name on Z.ai and Kimi routes.
   A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
   The model name that the gateway read from the request is kept apart in `requested_model` (migration `0040_usage_requested_model`). For a Gemini public call this is the levelled id (the client name with the thinking level applied), not the original client name. A `claude-*` request on a Z.ai
-  or Kimi app never shows a `claude-*` label (owner order, 6 Dec 2026: "Sonnet/Haiku under Z.ai should not be possible"). When the
-  upstream answer names no model, or echoes the client's `claude-*` name, the row's `model` is the model the route serves
-  (`routeUpstreamModel`: `glm-5.3-flash` on Z.ai, `kimi-for-coding` on Kimi) and `requested_model` keeps the client name. Pricing uses the same model.
-  A `claude-*` name that Z.ai cannot map (`isUnknownZaiClaudeModel`: anything but `claude-opus|sonnet|haiku` with numeric version or date
-  suffixes) is REFUSED with a 400 (`invalid_request_error`, header `x-ais-gateway-error: invalid_request`, ledger reason `model_unmapped`)
-  and nothing goes upstream. Names that map (`claude-sonnet-5-5`, `claude-haiku-4-5-20260101`) still pass unchanged. Kimi maps every
-  name to `kimi-for-coding`, so Kimi relabels the row and refuses nothing (`test/gateway/usage-tap-kimi-zai.test.ts`).
+  or Kimi app is accepted and forwarded unchanged (old Claude Code sends `claude-3-5-haiku-*` and `claude-sonnet-4-5[1m]` for background calls). The ledger
+  never shows a Claude label there (owner order, 6 Dec 2026: "Sonnet/Haiku under Z.ai should not be possible"). When the upstream answer names no
+  model, or echoes a `claude-*` name or a bare `sonnet`, `opus` or `haiku` alias, the row's `model` is the model the route serves (`glm-5.3-flash` on
+  Z.ai, `kimi-for-coding` on Kimi), also on error and refused rows. `requested_model` keeps the client name. Pricing is unchanged. The real GLM model
+  of a sonnet or opus alias may be dearer (`glm-5.4`), so the label is a lower bound (`test/gateway/usage-tap-kimi-zai.test.ts`, `test/gateway/zai-by-app.test.ts`).
 - Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result,format}` counts every model-route request that
   the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
   with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a
@@ -2396,14 +2402,19 @@ CLIProxyAPI's refresh journal):
   `refreshed` or `lost` (the provider rotated it) to a different token is refused (a restored backup or lagging
   store), and this process also remembers such tokens in memory for the times
   the journal cannot be read. An unresolved claim for the stored token (a
-  crash, a network blip between claim and resolve) is closed as `interrupted`
-  and the token is sent again: the provider's own dead-grant answer decides, so
-  a token that never reached the provider is never stranded. From the second
-  interruption in a row an owner alert (`refresh-interrupted`) is raised. An open claim
+  crash, a SIGTERM or kill, a lost answer) is AMBIGUOUS: the provider may have
+  rotated the token. It is closed as `interrupted`, the login is flagged `at-risk`
+  and the token is NEVER sent again, on any replica (owner decision, 6 Dec 2026:
+  the old rule that sent it once more met a spent token, and a provider with
+  reuse detection can revoke the whole token family). Only a new login (a
+  different refresh token) clears it. An open claim
   younger than 2 minutes that another holder made is a refresh in flight (its lock can be lost
   to a database failover while the request is out): nothing is sent and the call is retryable.
-  A token request that timed out after it was sent is journalled `interrupted` with code
-  `timeout`; it is sent once more, then refused. Resolve
+  A token request that timed out after it was sent, or that got a success status
+  with an unreadable body, is journalled `interrupted` with code `timeout` and
+  flags the login at-risk at once. A store write that fails after the provider
+  answered with a new token is journalled `interrupted` with code `persist-failed`
+  (at-risk as well). The `login-at-risk` alert is raised once, with the login command. Resolve
   retries run on a fresh pool connection, not the lock's. A claim whose token
   the stores have moved past is closed as `recovered`.
 - Retention: every 6 hours resolved rows older than 30 days are deleted,
@@ -3522,3 +3533,76 @@ Check each point before the session URL is set on a replica:
    Include one LISTEN connection and, if the credential store is enabled, one leader connection per gateway replica.
 6. After the canary starts, check that `ais_database_session_statement_on_tx_total{workload,class}` has no series.
    Check that `ais_database_notify_age_seconds{workload}` stays below about 6 seconds for the gateway workload.
+
+### Refresh rollout safety, logs and attempts (6 Dec 2026)
+
+SIGTERM: `stop()` sets `draining` first and logs `refresh_shutdown` (`phase: sigterm`). The guard then starts no new
+refresh (`isStopping`): it throws a retryable error before the claim, so the next replica refreshes. A refresh already past its
+claim finishes and persists. `stop()` waits for in-flight refreshes (up to `refreshDrainMs`, default 120 s, inside the 900 s
+grace), then logs `refresh_shutdown` (`phase: drained`, `waitedMs`, `abandoned`).
+Order of writes: the new grant goes to the credential store, then the journal row is marked `refreshed`.
+
+Journal columns (migration 0046): `replica`, `pod_started_at`, `seq` (claim write), `resolved_replica`, `resolved_seq`.
+`seq` rises by one per journal write in a process.
+
+Table `gateway_refresh_attempts` (migration 0047, one row per attempt, written best effort) and view
+`gateway_refresh_attempts_v` (no secrets, for the db-read broker): `attempt_id`, `provider`, `identity`, `replica`,
+`pod_started_at`, `claim_ts`, `send_ts`, `response_ts`, `status`, `code`, `outcome`, `reason`, `old_fp`, `new_fp`, `duration_ms`.
+A dead login is provable from it: `SELECT * FROM gateway_refresh_attempts_v WHERE identity = '<name>' ORDER BY updated_at DESC LIMIT 20`.
+Retention follows the journal evidence rule (a year).
+
+Log events (JSON, one line each, ids, codes, outcomes and 8-character fingerprint prefixes only, never a token):
+
+- `refresh_claim`: attemptId, provider, identity, replica, podStartedAt, fingerprint, journalId, seq, leaseExpiresAt (claim time plus the 2 minute in-flight bound).
+- `refresh_send`: attemptId, endpoint (a class such as `claude-token-endpoint`, never a URL), timeoutMs.
+- `refresh_response`: attemptId, ok, status, code, timedOut, durationMs, newRefreshToken.
+- `refresh_persist`: attemptId, storeWrite (`ok`, `failed`, `n/a`), journalWrite, ms.
+- `refresh_outcome`: attemptId, outcome (`refreshed`, `dead`, `interrupted`, `failed`, `lost`, `refused-dead`, `refused-ambiguous`, `refused-rotated-out`, `aborted-by-shutdown`, `retryable`), reason, fingerprint, durationMs.
+- `refresh_retry_refused`: attemptId, why (`dead`, `rotated-out`, `ambiguous`, `shutdown`), detail.
+- `refresh_forensics`: on every death and every at-risk finding: provider, identity, state, reason, fingerprint, thisReplica, thisPodStartedAt, rows (the last 5 journal rows for the token: id, ts, replica, podStartedAt, seq, outcome, code, resolvedReplica, resolvedSeq, oldFp, newFp).
+- `refresh_shutdown`: phase (`sigterm`, `drained`), replica, inFlightRefreshes, waitedMs, abandoned.
+- `refresh_leader`: leader (true or false), replica, podStartedAt, at (the replica gained or lost the leader lock).
+- The older `refresh` line (outcome per call) stays; it gains outcome `refused-ambiguous`.
+
+Metrics:
+
+- `ais_gateway_refresh_attempt_outcome_total{provider,outcome}`: finished attempts that reached the claim.
+- `ais_gateway_refresh_duration_seconds{provider}` (histogram): claim to outcome.
+- `ais_gateway_refresh_retry_refused_total{provider,reason}`: tokens not sent again.
+- `ais_gateway_login_at_risk{provider,identity}` (gauge): 1 while the login has an unknown outcome and no new login. Alert on `ais_gateway_login_at_risk == 1 or ais_gateway_login_revoked == 1`.
+- `ais_gateway_refresh_attempt_write_failures_total`: failed attempt-row writes.
+- Existing: `ais_gateway_login_revoked`, `ais_gateway_refresh_dead_grant_total`, `ais_gateway_refresh_total{outcome}` (gains `refused-ambiguous`).
+
+Guard connections (`PgRefreshBackend`): the lock connection is held for the whole refresh, including the provider call, by design (a
+session advisory lock needs one connection for its life). It is released in `finally` on every path. One account is worked on by one
+holder at a time in a process: a second refresh of the same login queues in memory and holds no slot and no connection, so one busy login
+never uses up the slots of the other logins. When no slot is free the lock fails with `no free guard connection` and logs
+`refresh_guard_pool` (replica, podStartedAt, inUse, max, waiting, holders with account and heldMs). Gauges:
+`ais_gateway_refresh_guard_pool_in_use`, `_max`, `_waiting` and `_oldest_hold_seconds`.
+
+Unknown outcome rule (6 Dec 2026, review of PR 1350): after a token request went out, every failure that does not prove that nothing was
+sent counts as an unknown outcome: a timeout, a reset or broken pipe, any 5xx answer (also edge answers such as 502, 504 and 520-524, and
+500 and 503, by owner choice: a provider outage puts due logins at risk, a re-login fixes it), a 200 whose body is unreadable, `null` or has
+no `access_token`. The same rule holds for Kimi. Only a DNS failure, a refused connection or a TLS certificate failure before any request
+byte proves nothing was sent; those retry. The journal code is `timeout`, `reset`, `server-error` or `bad-answer`. Each claim row
+carries `attempt_id`; an open claim whose attempt row ends as `failed`, `retryable`, `aborted-by-shutdown` or `refused-*` sent nothing and is
+closed as `failed:no-rotation` on any replica (a claim INSERT that commits after its client timeout, a failed result write). `no-rotation` also covers
+a plain 3xx or 4xx refusal: the request went out, but the provider rotated nothing.
+Any error that is not an `OAuthRefreshError` after the send (a bug in the answer mapping) is also an unknown outcome (`bad-answer`).
+Both token requests use `redirect: "error"`: a token endpoint never redirects, and a redirect would send the refresh token to another place
+or send it again (the resulting error is an unknown outcome, `reset`). Only certificate codes count as a TLS failure before any request
+byte; `EPROTO` and `ERR_SSL_*` count as unknown.
+Known trade-offs: during a rollout an old replica still resends an at-risk token (roll when no Claude login is near its refresh, and do
+not roll back below this version without accepting that risk). A connect-phase timeout counts as sent, because fetch does not say whether
+the socket connected.
+
+### Gemini hold wake (6 Dec 2026)
+
+A Google quota refusal still holds its model until Google's reset time, and a hold on one model never holds another model or the usage bar.
+A provider Retry-After keeps a probe back for at most 15 minutes after the refusal (`GEMINI_RETRY_RESPECT_MS`), because Google can send the whole
+quota window as the retry time. After that, one request per member, per replica and per 5 minutes probes the held member; a 200 clears the hold. The same cap applies to a family-scope soft
+hold. The held-send branch claims the same probe and sends it through the pool pick and the reserve recheck first. A credential failure of the probed
+member holds it and the client gets the no-headroom 429. While a model is held, every Gemini 429 sends `retry-after` and the RetryInfo delay capped at
+the probe interval (5 min), so a client comes back and wakes the hold; the message text and the reset header keep Google's real reset time. A probe that is
+not allowed (reserve, logged out, left the pool) gives its slot back. Log events: `gemini_hold_set` (model, member, source, reset, `fromGoogle`), `quota_probe` and `gemini_hold_cleared`.
+Fake-Google tests: `test/gateway/gemini-hold-wake.test.ts` with the shared rig in `test/gateway/helpers/gemini-rig.ts` (snapshots in `test/gateway/__snapshots__`).
