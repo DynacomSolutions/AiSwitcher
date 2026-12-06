@@ -73,18 +73,26 @@ const MAX_EVENT_BYTES = 1024 * 1024;
 export type UsageStatus = "ok" | "none" | "unparseable" | "overflow";
 
 type Obj = Record<string, unknown>;
-type ChatUsage = Obj & { prompt_tokens: number };
+type ChatUsage = Obj;
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const anthropicUsage = (root: Obj, msg: Obj): Obj | undefined => isObj(msg.usage) ? msg.usage : isObj(root.usage) ? root.usage : undefined;
 const hasChatPromptCount = (usage: unknown): usage is ChatUsage => isObj(usage) && num(usage.prompt_tokens) !== undefined;
+/** A Chat Completions usage object may name its counters like Chat Completions or like Responses (SubQ answers both on one route). */
+const CHAT_COUNT_KEYS = ["prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens"] as const;
+const hasChatCount = (usage: unknown): usage is ChatUsage => isObj(usage) && CHAT_COUNT_KEYS.some((k) => num(usage[k]) !== undefined);
 
 /** Use the top-level count first. A placeholder usage object does not hide a count in a choice. */
 function chatUsage(root: Obj): ChatUsage | undefined {
   if (hasChatPromptCount(root.usage)) return root.usage;
-  if (!Array.isArray(root.choices)) return undefined;
-  for (const choice of root.choices) {
+  const choices = Array.isArray(root.choices) ? root.choices : [];
+  for (const choice of choices) {
     if (isObj(choice) && hasChatPromptCount(choice.usage)) return choice.usage;
+  }
+  // No prompt count anywhere: a usage object that carries only the output (or total) count still holds data.
+  if (hasChatCount(root.usage)) return root.usage;
+  for (const choice of choices) {
+    if (isObj(choice) && hasChatCount(choice.usage)) return choice.usage;
   }
   return undefined;
 }
@@ -143,6 +151,7 @@ export class UsageTap {
   private eventsTruncated = false;
   private lastData: string | undefined;
   private lastDataHasUsage = false;
+  private chatUsageKeys: string[] | undefined;
   private jsonShape: UsageShape | undefined;
   // Response metadata (never content)
   private stopReason: string | undefined;
@@ -583,12 +592,31 @@ export class UsageTap {
     this.noteChatMeta(root);
     const u = chatUsage(root);
     if (!u) return;
+    this.chatUsageKeys = Object.keys(u).filter((k) => /^[a-z_]{1,40}$/.test(k)).sort().slice(0, 12);
+    const details = (v: unknown): Obj | undefined => (isObj(v) ? v : undefined);
+    const promptRaw = num(u.prompt_tokens) ?? num(u.input_tokens);
+    const total = num(u.total_tokens);
+    // The output count: `completion_tokens` (Chat Completions), `output_tokens` (Responses names), else the total minus the prompt.
+    const completion = num(u.completion_tokens) ?? num(u.output_tokens) ?? (total !== undefined && promptRaw !== undefined && total > promptRaw ? total - promptRaw : undefined);
     // Moonshot reports the cached prompt tokens as `cached_tokens` on the usage object itself.
-    const cached = (isObj(u.prompt_tokens_details) ? num(u.prompt_tokens_details.cached_tokens) : undefined) ?? num(u.cached_tokens);
-    this.setOpenAi(Math.floor(u.prompt_tokens), num(u.completion_tokens), cached);
-    const reasoning = isObj(u.completion_tokens_details) ? num(u.completion_tokens_details.reasoning_tokens) : undefined;
+    const cached = num(details(u.prompt_tokens_details)?.cached_tokens) ?? num(details(u.input_tokens_details)?.cached_tokens) ?? num(u.cached_tokens);
+    if (promptRaw === undefined) {
+      // A chunk with only the output count must not zero the prompt count of an earlier chunk.
+      if (completion === undefined) return;
+      this.found = true;
+      this.counts.outputTokens = Math.max(this.counts.outputTokens, completion);
+      return;
+    }
+    // Counts are cumulative: a later chunk that omits or zeroes the output count must not erase an earlier one.
+    this.setOpenAi(Math.floor(promptRaw), Math.max(this.counts.outputTokens, completion ?? 0), cached);
+    const reasoning = num(details(u.completion_tokens_details)?.reasoning_tokens) ?? num(details(u.output_tokens_details)?.reasoning_tokens);
     if (reasoning === undefined) delete this.counts.reasoningTokens;
     else this.counts.reasoningTokens = Math.min(reasoning, this.counts.outputTokens, Number.MAX_SAFE_INTEGER);
+  }
+
+  /** Names (never values) of the last Chat Completions usage object: the diagnostic for an answer that counted input but no output. */
+  usageKeys(): string[] | undefined {
+    return this.chatUsageKeys;
   }
 
   private noteStop(v: unknown): void {

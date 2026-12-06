@@ -3006,6 +3006,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       rawShapeTap?.status();
       tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
     }
+    // Input counted but no output: log the key names of the usage object (never values) so a missing output counter shows its wire name.
+    if (!metaCall && tapStatus === "ok" && counts !== undefined && counts.outputTokens === 0 && counts.inputTokens + counts.cacheReadTokens > 0 && status === "ok" && !inBody && allowZeroUsageDiagnostic(app)) {
+      try {
+        log(JSON.stringify({ event: "usage_output_missing", app: app.name, provider: app.provider, style: usageStyle, streamed: tap.isSse(), usageKeys: tap.usageKeys() ?? [] }));
+      } catch {
+        // Observation must never affect the response.
+      }
+    }
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = !plainCall && httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
     record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta);
