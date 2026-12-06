@@ -321,6 +321,9 @@ src/
                              also used by browser/pair.ts), tables in migration 0031_device_pairing, metric
                              `ais_gateway_device_pair_total`, CLI `ais gateway pair` in src/cli/gateway/pair.ts and qr-terminal.ts.
                              See gateway.md, "Device pairing"
+                           Console jobs: src/gateway/console-jobs.ts and admin-console-jobs.ts (job table, leases, run reports; table
+                             `gateway_console_jobs`, migration 0049), src/gateway/jobs/runner.ts (`LeaderJobRunner`), src/server/console-jobs-client.ts
+                             (console client: per-job failure policy, injected admin). See console-web.md, "Console jobs in the gateway"
                            Model list check: src/gateway/models-check.ts (per identity and pool: the
                              provider list against the list of each app, with the result of each
                              stage; reuses models-union.ts and routes.ts), admin route
@@ -654,4 +657,3 @@ architectures, payloads, final hashes and extracted native launch.
 `sign-macos.py` owns the temporary signing keychain and notarisation sequence.
 `validate-tag.ts` ties a release to the checked commit on `main`.
 `apps/host/packaging` documents entitlements and package limitations.
-
