@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import { gzipSync } from "node:zlib";
 import { readFileSync } from "node:fs";
-import { kimiSteps, matchKimiStep } from "../../src/gateway/transcripts/kimi-usage.ts";
-import { KimiUsageArchive } from "../../src/gateway/transcripts/kimi-usage-pg.ts";
+import { explainKimiStep, kimiSteps, matchKimiStep } from "../../src/gateway/transcripts/kimi-usage.ts";
+import { KimiUsageArchive, type ArchiveRead } from "../../src/gateway/transcripts/kimi-usage-pg.ts";
 import { sha256Hex } from "../../src/gateway/transcripts/seal.ts";
 import { runUsageRestoreTick, UsageRestore, usageRestoreMode } from "../../src/gateway/usage-restore-pg.ts";
 import { ObjectStoreError } from "../../src/gateway/transcripts/object-store.ts";
@@ -67,6 +67,21 @@ describe("Kimi usage restore matching", () => {
     expect(matchKimiStep(request, steps, [request, { ...request, end: request.end + 10_000 }])).toEqual(recovered);
   });
 
+  test("names the reason for each step miss", () => {
+    const [begin, end] = lines();
+    const miss = (steps: ReturnType<typeof kimiSteps>) => explainKimiStep(request, steps!, [request]);
+    expect(miss([])).toEqual({ miss: "no_step" });
+    expect(miss([{ start: request.end + 60_000, end: request.end + 61_000 }])).toEqual({ miss: "no_step" });
+    expect(miss([...kimiSteps(lines())!, ...kimiSteps(lines())!])).toEqual({ miss: "ambiguous_steps" });
+    expect(explainKimiStep(request, kimiSteps(lines())!, [request, { ...request, end: request.end + 10 }])).toEqual({ miss: "ambiguous_steps" });
+    expect(miss(kimiSteps(lines({ inputOther: 0, output: 0, inputCacheCreation: 0 })))).toEqual({ miss: "step_no_usage" });
+    // An unfinished step is longer than the step cap, so it counts as ambiguous.
+    expect(miss(kimiSteps([begin!]))).toEqual({ miss: "ambiguous_steps" });
+    expect(miss(kimiSteps([begin!, end!.replace("end_turn", "error")]))).toEqual({ miss: "error_step" });
+    expect(miss(kimiSteps([begin!, end!.replace("end_turn", "aborted")]))).toEqual({ miss: "error_step" });
+    expect(miss(kimiSteps(lines()))).toEqual({ counts: recovered });
+  });
+
   test("does not treat a raw SubQ response as a Kimi archive step", () => {
     const subq = { input_tokens: 40, output_tokens: 0 };
     expect(matchKimiStep(request, kimiSteps(lines(subq))!, [request])).toBeUndefined();
@@ -103,7 +118,7 @@ async function withDatabase(name: string, run: (sql: SQL) => Promise<void>): Pro
 async function insertUsage(
   sql: SQL,
   { app, key = session, provider = "kimi", input = 0, route = "model", end = request.end }: {
-    app: string; key?: string; provider?: string; input?: number; route?: string; end?: number;
+    app: string; key?: string; provider?: string; input?: number; route?: string | null; end?: number;
   },
 ): Promise<void> {
   await sql`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens,
@@ -412,4 +427,133 @@ test.skipIf(!database)("4,097 rows trigger a bisect and a window with exactly 4,
   await restore.tick(now);
   const backup = await sql`SELECT app FROM gateway_usage_restore_backup_20261206`;
   expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_overflow" }]);
+}));
+
+// A fake that records no values: it answers the restore statements by position and the archive statements by shape.
+type Rows = Array<Record<string, unknown>>;
+function fakeSql(script: (statement: string) => Rows): SQL {
+  const tag = (strings: TemplateStringsArray): Promise<Rows> => Promise.resolve(script(strings.join("?")));
+  return { begin: async (run: (tx: typeof tag) => Promise<unknown>) => await run(tag) } as unknown as SQL;
+}
+
+describe("archive reasons", () => {
+  const file = (over: Record<string, unknown> = {}) => ({ id: "1", shipped_bytes: 10, diverged: false, ...over });
+  const part = (over: Record<string, unknown> = {}) => ({
+    file_id: "1", start_offset: 0, end_offset: 10, plain_bytes: 10, object_bytes: 10, sha256: "", stored_sha256: null,
+    encrypted: false, object_key: "SYNTHETIC_FIXTURE_object", ...over,
+  });
+  const read = (files: Rows, parts: Rows, object?: Uint8Array) => new KimiUsageArchive(
+    fakeSql((statement) => statement.includes("ais_transcript_file") ? files : statement.includes("ais_transcript_part") ? parts : []),
+    { get: async () => object },
+    "",
+  ).read(session);
+
+  test("a session with no file or no shipped bytes is no_archive", async () => {
+    expect(await read([], [])).toEqual({ miss: "no_archive" });
+    expect(await read([file({ shipped_bytes: 0 })], [])).toEqual({ miss: "no_archive" });
+  });
+  test("the file, byte and part caps are cap_exceeded", async () => {
+    expect(await read(Array.from({ length: 13 }, () => file()), [])).toEqual({ miss: "cap_exceeded" });
+    expect(await read([file({ shipped_bytes: 16 * 1024 * 1024 + 1 })], [])).toEqual({ miss: "cap_exceeded" });
+    expect(await read([file()], Array.from({ length: 49 }, () => part()))).toEqual({ miss: "cap_exceeded" });
+  });
+  test("a diverged file is diverged", async () => {
+    expect(await read([file({ diverged: true })], [])).toEqual({ miss: "diverged" });
+  });
+  test("a hole, a missing object, a short object or a short file is gap", async () => {
+    expect(await read([file()], [part({ start_offset: 4 })], new Uint8Array(10))).toEqual({ miss: "gap" });
+    expect(await read([file()], [part()], undefined)).toEqual({ miss: "gap" });
+    expect(await read([file()], [part()], new Uint8Array(3))).toEqual({ miss: "gap" });
+    expect(await read([file({ shipped_bytes: 12 })], [part()], new Uint8Array(10))).toEqual({ miss: "gap" });
+  });
+  test("a line that is not a valid step record is bad_line", async () => {
+    const bytes = Buffer.from(`${JSON.stringify({ type: "context.append_loop_event", time: 1, event: { type: "step.begin", uuid: "SYNTHETIC_FIXTURE_step" } })}\n`);
+    const stored = gzipSync(bytes);
+    const archive = new KimiUsageArchive(
+      fakeSql((statement) => statement.includes("ais_transcript_file") ? [file({ shipped_bytes: bytes.length })]
+        : statement.includes("ais_transcript_part") ? [part({ end_offset: bytes.length, plain_bytes: bytes.length, object_bytes: stored.length, sha256: sha256Hex(bytes) })] : []),
+      { get: async () => stored }, "");
+    expect(await archive.read(session)).toEqual({ miss: "bad_line" });
+  });
+  test("steps keeps its old answer", async () => {
+    const archive = new KimiUsageArchive(fakeSql(() => []), { get: async () => undefined }, "");
+    expect(await archive.steps(session)).toBeUndefined();
+  });
+});
+
+describe("restore log counters", () => {
+  const row = (app: string, over: Record<string, unknown> = {}) => ({
+    candidate: true, ts: timestamp(request.end), app, session_key: app, client: "openai", model: "SYNTHETIC_FIXTURE_model",
+    status: "ok", route_kind: "model", latency_ms: request.latency,
+    input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, ...over,
+  });
+  const steps = (kind: string) => {
+    const [begin, end] = lines();
+    if (kind === "nostep") return [];
+    if (kind === "double") return [...kimiSteps(lines())!, ...kimiSteps(lines())!];
+    if (kind === "empty") return kimiSteps(lines({ inputOther: 0, output: 0, inputCacheCreation: 0 }))!;
+    if (kind === "error") return kimiSteps([begin!, end!.replace("end_turn", "error")])!;
+    return kimiSteps(lines())!;
+  };
+  const rows: Rows = [
+    row("ok"), row("none", { session_key: null }), row("client", { client: "anthropic" }), row("status", { status: "error" }),
+    row("nomodel", { model: null }), row("noarchive"), row("cap"), row("gap"), row("diverged"), row("badline"),
+    row("nostep"), row("double"), row("empty"), row("error"),
+  ];
+  const archive = {
+    steps: async () => undefined,
+    read: async (key: string): Promise<ArchiveRead> => {
+      const miss = { noarchive: "no_archive", cap: "cap_exceeded", gap: "gap", diverged: "diverged", badline: "bad_line" } as const;
+      return key in miss ? { miss: miss[key as keyof typeof miss] } : { steps: steps(key) };
+    },
+  };
+  const sql = (excluded: Rows) => {
+    let batches = 0;
+    let counts = 0;
+    return fakeSql((statement) => {
+      if (statement.includes("count(*)")) return counts++ === 0 ? excluded : [];
+      if (!statement.includes("WITH batch")) return [];
+      return batches++ === 0 ? rows : [];
+    });
+  };
+
+  test("a dry run logs each exclusion and each reason once, beside the old fields", async () => {
+    const log: Array<Record<string, unknown>> = [];
+    const restore = new UsageRestore(sql([{ route_null: 5, route_other: 2, has_tokens: 3 }]), archive, true, (line) => log.push(JSON.parse(line)));
+    for (let i = 0; i < 3; i++) await restore.tick(now);
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({
+      event: "usage_restore_20261206", provider: "kimi", day: "2026-12-02", dryRun: true, partial: true, matched: 1, unmatched: 13,
+      excluded: { routeNull: 5, routeOther: 2, hasTokens: 3 },
+      reasons: {
+        no_session: 1, wrong_client: 1, status: 1, no_model: 1, no_archive: 1, cap_exceeded: 1, gap: 1, diverged: 1, bad_line: 1,
+        no_step: 1, ambiguous_steps: 1, step_no_usage: 1, error_step: 1,
+      },
+    });
+    const reasons = log[0]!.reasons as Record<string, number>;
+    expect(Object.values(reasons).reduce((a, b) => a + b, 0)).toBe(log[0]!.unmatched as number);
+    expect(JSON.stringify(log[0])).not.toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("an archive without the reason method counts as no_archive", async () => {
+    const log: Array<Record<string, unknown>> = [];
+    const restore = new UsageRestore(sql([{ route_null: 0, route_other: 0, has_tokens: 0 }]), { steps: async () => undefined }, true, (line) => log.push(JSON.parse(line)));
+    for (let i = 0; i < 3; i++) await restore.tick(now);
+    expect((log[0]!.reasons as Record<string, number>).no_archive).toBe(10);
+  });
+});
+
+test.skipIf(!database)("the dry run counts rows without a route, other routes and rows that already have usage", () => withDatabase("excluded", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_old_null", route: null });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_old_null_b", route: null, end: request.end + 20_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_side", route: "side", end: request.end + 40_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_filled", input: 9, end: request.end + 60_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_candidate", end: request.end + 80_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_other_provider", provider: "subq", route: null, end: request.end + 100_000 });
+  const log: Array<Record<string, unknown>> = [];
+  const dry = new UsageRestore(sql, { steps: async () => undefined }, true, (line) => log.push(JSON.parse(line)));
+  for (let i = 0; i < 3; i++) await dry.tick(now);
+  expect(log[0]).toMatchObject({
+    matched: 0, unmatched: 1, excluded: { routeNull: 2, routeOther: 1, hasTokens: 1 }, reasons: { no_archive: 1 },
+  });
 }));
