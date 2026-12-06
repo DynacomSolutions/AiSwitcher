@@ -1,9 +1,9 @@
 import { describe, expect, test, spyOn } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
-import { ensureProductApp, parseProductAppRequest } from "../../src/server/gateway-product-apps.ts";
+import { ensureProductApp, parseProductAppRequest, productRouteToken, productRouteTokenWarning } from "../../src/server/gateway-product-apps.ts";
 import { GATEWAY_PROVIDERS } from "../../src/gateway/types.ts";
 import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "../../src/server/gateway-ensure.ts";
-import { consoleHaRoute } from "../../src/server/console-ha.ts";
+import { consoleHaConfig, consoleHaRoute } from "../../src/server/console-ha.ts";
 
 const ADMIN = { url: "http://admin.example.test", token: "admin-token-SYNTHETIC_FIXTURE" };
 const STYLES: Record<string, string> = { claude: "anthropic", codex: "openai", gemini: "gemini", grok: "openai", opencode: "openai", subq: "openai", zai: "anthropic" };
@@ -282,3 +282,169 @@ function routeApp(f: ReturnType<typeof fakeAdmin>) {
 function untrusted(f: ReturnType<typeof fakeAdmin>) {
   return createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });
 }
+
+describe("product pool apps: route-scoped credential", () => {
+  const ADMIN_TOKEN = "admin-route-token-SYNTHETIC_FIXTURE-0123456789";
+  const DEDICATED = "dedicated-route-token-SYNTHETIC_FIXTURE-0123456789";
+  const hdr = (auth?: string) => ({ Host: "127.0.0.1:47129", "X-AIS-Console": "1", "content-type": "application/json", ...(auth ? { authorization: `Bearer ${auth}` } : {}) });
+  const body = JSON.stringify({ product: "ergon", provider: "claude" });
+  // A remote peer: no loopback shortcut can help, only a bearer.
+  const appWith = (f: ReturnType<typeof fakeAdmin>, token: string | undefined) =>
+    createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, productRouteToken: async () => token, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });
+  const post = (app: ReturnType<typeof appWith>, auth?: string, extra: Record<string, string> = {}) => app.request("/api/gateway/apps/product", { method: "POST", headers: { ...hdr(auth), ...extra }, body });
+
+  test("401 without a token and with a wrong token", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, ADMIN_TOKEN);
+    expect((await post(app)).status).toBe(401);
+    expect((await post(app, "wrong-token")).status).toBe(401);
+    expect(f.calls.length).toBe(0);
+  });
+
+  test("200 with the route credential, and the console bearer still works", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, ADMIN_TOKEN);
+    const res = await post(app, ADMIN_TOKEN);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(((await res.json()) as { state: string }).state).toBe("created");
+    expect((await post(app, "t")).status).toBe(200);
+  });
+
+  test("the route credential still needs X-AIS-Console and answers 403 for an unlisted product", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, ADMIN_TOKEN);
+    const noHeader = await app.request("/api/gateway/apps/product", { method: "POST", headers: { Host: "127.0.0.1:47129", "content-type": "application/json", authorization: `Bearer ${ADMIN_TOKEN}` }, body });
+    expect(noHeader.status).toBe(403);
+    const other = await app.request("/api/gateway/apps/product", { method: "POST", headers: hdr(ADMIN_TOKEN), body: JSON.stringify({ product: "other", provider: "claude" }) });
+    expect(other.status).toBe(403);
+    expect(f.calls.length).toBe(0);
+  });
+
+  test("the route credential grants no other route", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, ADMIN_TOKEN);
+    for (const [method, path] of [["GET", "/api/status"], ["POST", "/api/gateway/apps/ensure"], ["POST", "/api/gateway/apps/agents-claude/rotate"], ["GET", "/api/gateway/apps"]] as const) {
+      const res = await app.request(path, { method, headers: hdr(ADMIN_TOKEN) });
+      expect(res.status).toBe(401);
+      const text = await res.text();
+      expect(text).not.toContain(ADMIN_TOKEN);
+    }
+    expect(f.calls.length).toBe(0);
+  });
+
+  test("the route credential is read once per request, so two reads cannot disagree", async () => {
+    const f = fakeAdmin();
+    let reads = 0;
+    // A source that changes on every read: a second read would return a value that no longer matches.
+    const app = createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, productRouteToken: async () => `${ADMIN_TOKEN}-${++reads === 1 ? "a" : "b"}`, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });
+    expect((await post(app, `${ADMIN_TOKEN}-a`)).status).toBe(200);
+    expect(reads).toBe(1);
+    expect((await post(app, "wrong-SYNTHETIC_FIXTURE")).status).toBe(401);
+    expect(reads).toBe(2);
+    // No credential read for a request that fails the cheap checks.
+    await app.request("/api/gateway/apps/product", { method: "POST", headers: hdr(), body });
+    await app.request("/api/status", { headers: hdr(`${ADMIN_TOKEN}-b`) });
+    expect(reads).toBe(2);
+  });
+
+  test("an error body never holds a token", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, ADMIN_TOKEN);
+    const text = await (await post(app, "wrong-token-SYNTHETIC_FIXTURE")).text();
+    expect(text).not.toContain("wrong-token-SYNTHETIC_FIXTURE");
+    expect(text).not.toContain(ADMIN_TOKEN);
+  });
+
+  test("a dedicated env token wins, the admin token is then refused here, and a short or empty one gives no route credential", async () => {
+    const admin = async () => ADMIN_TOKEN;
+    expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: DEDICATED }, admin)).toBe(DEDICATED);
+    expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" }, admin)).toBeUndefined();
+    expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" }, admin)).toBeUndefined();
+    expect(await productRouteToken({}, admin)).toBe(ADMIN_TOKEN);
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" })).toContain("only the console bearer");
+    const sentinel = "SYNTHETIC_FIXTURE_uniq7f3a";
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: sentinel })).toContain("only the console bearer");
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: sentinel })).not.toContain(sentinel);
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" })).toContain("empty");
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: DEDICATED })).toBeUndefined();
+    expect(productRouteTokenWarning({})).toBeUndefined();
+    const f = fakeAdmin();
+    const app = appWith(f, await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: DEDICATED }, admin));
+    expect((await post(app, ADMIN_TOKEN)).status).toBe(401);
+    expect((await post(app, DEDICATED)).status).toBe(200);
+    expect((await app.request("/api/status", { headers: hdr(DEDICATED) })).status).toBe(401);
+  });
+
+
+  test("path variants and non-POST methods stay 401 or 405 with the route token, and never mint with the bearer", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, ADMIN_TOKEN);
+    for (const token of [ADMIN_TOKEN, "t"]) {
+      for (const path of ["/api/gateway/apps/product/", "/api/gateway//apps/product", "/api/gateway/apps/PRODUCT", "/api/gateway/apps/product/rotate", "/api/gateway/apps/ensure"]) {
+        const res = await app.request(path, { method: "POST", headers: hdr(token), body });
+        // The console bearer may legitimately run a real route (for example ensure); it must never mint here.
+        if (token === ADMIN_TOKEN) expect(res.status).toBe(401);
+        else expect(res.status).not.toBe(200);
+      }
+    }
+    for (const method of ["GET", "PUT", "DELETE", "PATCH"]) {
+      const res = await app.request("/api/gateway/apps/product", { method, headers: hdr(ADMIN_TOKEN), ...(method === "GET" ? {} : { body }) });
+      expect([401, 405]).toContain(res.status);
+    }
+    expect(f.calls.length).toBe(0);
+  });
+
+  test("an empty or unset product list gives 403 with the route credential", async () => {
+    for (const list of [new Set<string>(), new Set([""])]) {
+      const f = fakeAdmin();
+      const app = createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, productRouteToken: async () => ADMIN_TOKEN, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => list });
+      expect((await post(app, ADMIN_TOKEN)).status).toBe(403);
+      expect(f.calls.length).toBe(0);
+    }
+  });
+
+  test("no token value reaches a log on the route credential path", async () => {
+    const f = fakeAdmin();
+    const err = spyOn(console, "error").mockImplementation(() => {});
+    const out = spyOn(console, "log").mockImplementation(() => {});
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const app = appWith(f, ADMIN_TOKEN);
+      const ok = await post(app, ADMIN_TOKEN);
+      expect(ok.status).toBe(200);
+      const minted = ((await ok.json()) as { token: string }).token;
+      await post(app, "wrong-token-SYNTHETIC_FIXTURE");
+      const seen = JSON.stringify([err.mock.calls, out.mock.calls, warn.mock.calls]);
+      for (const t of [ADMIN_TOKEN, minted, "wrong-token-SYNTHETIC_FIXTURE"]) expect(seen).not.toContain(t);
+    } finally {
+      err.mockRestore();
+      out.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  test("an empty dedicated token leaves only the console bearer", async () => {
+    const f = fakeAdmin();
+    const app = appWith(f, await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" }, async () => ADMIN_TOKEN));
+    expect((await post(app, ADMIN_TOKEN)).status).toBe(401);
+    expect((await post(app, "")).status).toBe(401);
+    expect((await post(app, "t")).status).toBe(200);
+  });
+
+  test("HA mode through createApp: the route credential reaches only the product route", async () => {
+    const haToken = "SYNTHETIC_FIXTURE-ha-console-token".padEnd(40, "_");
+    const ha = consoleHaConfig({ AIS_CONSOLE_HA: "1", AIS_CONSOLE_TOKEN: haToken, AIS_GATEWAY_ADMIN_URL: "https://gateway.example.test/", AIS_GATEWAY_ADMIN_TOKEN: "SYNTHETIC_FIXTURE-ha-admin-token".padEnd(40, "_"), AIS_GATEWAY_STORE_KEY: Buffer.from("SYNTHETIC_FIXTURE".padEnd(32, "_")).toString("base64") })!;
+    const f = fakeAdmin();
+    const app = createApp({ ...baseDeps, ha, allowedHosts: new Set(["127.0.0.1:47129", "127.0.0.1"]), peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, productRouteToken: async () => DEDICATED, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });
+    expect((await post(app, DEDICATED)).status).toBe(200);
+    expect((await post(app, ADMIN_TOKEN)).status).toBe(401);
+    for (const [method, path] of [["POST", "/api/gateway/apps/product/"], ["POST", "/api/identities/claude"], ["POST", "/api/gateway/identities/claude"], ["GET", "/api/status"]] as const) {
+      expect((await app.request(path, { method, headers: hdr(DEDICATED), ...(method === "POST" ? { body } : {}) })).status).toBe(401);
+    }
+  });
+
+  test("the portable (HA) console path stays open for the route", () => {
+    expect(consoleHaRoute("POST", "/api/gateway/apps/product")).toBe(true);
+  });
+});

@@ -133,6 +133,13 @@ test("HA is off by default and requires explicit store settings before boot", as
   expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_ADMIN_URL: "SYNTHETIC_FIXTURE-invalid-url" })).toThrow("HTTP base URL");
   expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_TOKEN: adminToken })).toThrow("must be distinct");
   expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_HOST_DISPATCH: "1" })).toThrow("AIS_CONSOLE_HOST_URL");
+  const routeToken = "SYNTHETIC_FIXTURE-product-route-token".padEnd(40, "_");
+  expect(consoleHaConfig({ ...settings(), AIS_CONSOLE_PRODUCT_APPS_TOKEN: routeToken })).toBeDefined();
+  for (const reused of [consoleToken, previousToken, adminToken]) {
+    expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_PRODUCT_APPS_TOKEN: reused })).toThrow("must be distinct");
+  }
+  // An invalid (too short or empty) dedicated token is no credential, so it takes no part in the check.
+  expect(consoleHaConfig({ ...settings(), AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" })).toBeDefined();
 
   const saved = process.env.AIS_CONSOLE_HA;
   try {

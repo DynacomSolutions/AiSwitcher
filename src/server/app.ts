@@ -35,7 +35,7 @@ import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory, usageBucketZon
 import { createHash } from "node:crypto";
 import { buildUsageSeries, encodeUsageSeries, etagMatches, type UsageSeriesCube } from "./usage-series.ts";
 import * as gatewayApps from "./gateway-apps.ts";
-import { ensureProductApp, parseProductAppRequest, permittedProducts, type ProductAppRequest, type ProductAppResult } from "./gateway-product-apps.ts";
+import { ensureProductApp, matchesRouteToken, parseProductAppRequest, permittedProducts, PRODUCT_APP_ROUTE, productRouteToken, productRouteTokenWarning, type ProductAppRequest, type ProductAppResult } from "./gateway-product-apps.ts";
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
@@ -177,6 +177,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayProductApp?: (req: ProductAppRequest) => Promise<ProductAppResult>;
   /** Test seam: the products the deployment permits (default: AIS_CONSOLE_PRODUCT_APPS). */
   productApps?: () => ReadonlySet<string>;
+  /** Test seam: the route-scoped credential of POST /api/gateway/apps/product (default: dedicated env token, else the gateway admin token). */
+  productRouteToken?: () => Promise<string | undefined>;
   /** Test seam for POST /api/gateway/identities/:tool; defaults to the gateway credential store over the admin API. */
   gatewayIdentityAdd?: (tool: string, body: unknown) => Promise<GatewayIdentityAddResult>;
   gatewayPoolMemberAdd?: typeof addGatewayPoolMember;
@@ -421,6 +423,16 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
 export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
   const ha = deps.ha;
+  const readRouteToken = deps.productRouteToken ?? (() => productRouteToken());
+  // One read per request: the middleware and the handler share the result, so they cannot disagree.
+  const routeTokenReads = new WeakMap<Request, Promise<string | undefined>>();
+  const routeToken = (c: { req: { raw: Request } }): Promise<string | undefined> => {
+    let read = routeTokenReads.get(c.req.raw);
+    if (!read) routeTokenReads.set(c.req.raw, read = readRouteToken());
+    return read;
+  };
+  const routeTokenWarning = productRouteTokenWarning();
+  if (routeTokenWarning) console.error(`console: ${routeTokenWarning}`);
   const portable = portableReaders(deps);
   const checkHaStore = ha && consoleHaStoreProbe(ha, deps.gatewayRegistry?.fetch);
   const guard = ha ? { ...deps, token: ha.token, previousToken: ha.previousToken, requireBearerToken: true } : deps;
@@ -474,7 +486,15 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         throw new HttpError(403, "host dispatch requires the private service address");
       }
     }
-    return consoleGuard(guard, c, async () => {
+    // Route-scoped credential: only POST on the product route may carry it. Every other route sees the normal guard, so the
+    // credential gets a 401 there. The guard still checks Host and X-AIS-Console, and never uses the loopback or vhost shortcut.
+    let routeGuard = guard;
+    const presented = c.req.header("authorization");
+    if (method === "POST" && path === PRODUCT_APP_ROUTE && presented?.startsWith("Bearer ") && !matchesConsoleBearer(presented, guard.token, guard.previousToken)) {
+      const scoped = await routeToken(c);
+      if (scoped && matchesRouteToken(presented, scoped)) routeGuard = { ...guard, token: scoped, previousToken: undefined, requireBearerToken: true };
+    }
+    return consoleGuard(routeGuard, c, async () => {
       if (!ha) return next();
       if (mutationMethod(method)) ha.storeSettings();
       if (hostRoute) {
@@ -759,8 +779,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
   // Creates the pool app `<product>-<provider>` and returns its token ONCE (never logged, stored or written to a Secret).
   app.post("/api/gateway/apps/product", async (c) => {
-    // The console bearer is required in every mode: a same-uid loopback peer or an allowed vhost is not enough to mint a token.
-    if (!matchesConsoleBearer(c.req.header("authorization"), guard.token, guard.previousToken)) throw new HttpError(401, "rejected: this route needs the console bearer token");
+    // A credential is required in every mode: a same-uid loopback peer or an allowed vhost is not enough to mint a token.
+    // Accepted: the console bearer, or the route-scoped credential (dedicated env token, else the gateway admin token).
+    const auth = c.req.header("authorization");
+    if (!matchesConsoleBearer(auth, guard.token, guard.previousToken) && !matchesRouteToken(auth, await routeToken(c))) throw new HttpError(401, "rejected: this route needs a console or product-app credential");
     const req = parseProductAppRequest(await c.req.json().catch(() => undefined));
     if (!(deps.productApps?.() ?? permittedProducts()).has(req.product)) throw new HttpError(403, `product "${req.product}" is not permitted on this console`);
     return c.json(await (deps.gatewayProductApp ?? ((r) => ensureProductApp(r)))(req), 200, { "cache-control": "no-store" });

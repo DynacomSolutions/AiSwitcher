@@ -1,8 +1,9 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { mintedToken } from "../cli/gateway/apps.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { POOL_CONSUMER } from "../t3/instances/plan.ts";
 import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "./gateway-ensure.ts";
-import { adminError, adminFor, type GatewayAppsDeps } from "./gateway-apps.ts";
+import { adminError, adminFor, gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -29,6 +30,37 @@ export const PRODUCT_APP_OWNER = "ais-console-product";
 /** The permitted products from the deployment. Unset or empty: none. */
 export function permittedProducts(env: Record<string, string | undefined> = process.env): Set<string> {
   return new Set((env.AIS_CONSOLE_PRODUCT_APPS ?? "").split(",").map((v) => v.trim()).filter((v) => PRODUCT_PATTERN.test(v)));
+}
+
+export const PRODUCT_APP_ROUTE = "/api/gateway/apps/product";
+const MIN_ROUTE_TOKEN = 32;
+
+/**
+ * The credential that only this route accepts besides the console bearer: `AIS_CONSOLE_PRODUCT_APPS_TOKEN` when it is set and
+ * long enough. The gateway admin token the console already holds is the credential only when the variable is truly unset.
+ * A variable that is set but empty or too short gives NO route credential (fail closed): only the console bearer works
+ * (see `productRouteTokenWarning`).
+ */
+export async function productRouteToken(env: Record<string, string | undefined> = process.env, admin?: () => Promise<string | undefined>): Promise<string | undefined> {
+  const dedicated = env.AIS_CONSOLE_PRODUCT_APPS_TOKEN;
+  if (dedicated !== undefined) return dedicated.length >= MIN_ROUTE_TOKEN ? dedicated : undefined;
+  return admin ? admin() : (await gatewayAdminConfig({}).catch(() => undefined))?.token;
+}
+
+/** A startup warning (no value) when the dedicated token is set but empty or too short to use. */
+export function productRouteTokenWarning(env: Record<string, string | undefined> = process.env): string | undefined {
+  const v = env.AIS_CONSOLE_PRODUCT_APPS_TOKEN;
+  if (v === undefined || v.length >= MIN_ROUTE_TOKEN) return undefined;
+  return v === ""
+    ? "AIS_CONSOLE_PRODUCT_APPS_TOKEN is empty: the product route accepts only the console bearer"
+    : `AIS_CONSOLE_PRODUCT_APPS_TOKEN is shorter than ${MIN_ROUTE_TOKEN} characters: the product route accepts only the console bearer`;
+}
+
+/** Constant-time check of an Authorization header against one route credential. */
+export function matchesRouteToken(auth: string | undefined, token: string | undefined): boolean {
+  if (auth === undefined || !token) return false;
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  return timingSafeEqual(digest(auth), digest(`Bearer ${token}`));
 }
 
 export const PRODUCT_PATTERN = /^[a-z0-9]{2,24}$/;
