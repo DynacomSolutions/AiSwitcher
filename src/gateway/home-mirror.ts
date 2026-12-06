@@ -351,9 +351,6 @@ export class HomeMirror {
     }
     if (this.fileStore && row.kind === "registry") return this.reconcileRegistry(row, abs, local, localSha, write);
     if (base && localSha === base.sha) return write();
-    // The gateway side (no file store): a file this mirror never synced is no login source. The row wins and the file is replaced,
-    // so a login file left in HOME is never read into the database (owner rule: the database is the only source).
-    if (!this.fileStore && !base) return write();
     // The owner replaced this login with another account's: a copy still holding the replaced token never wins.
     if (row.kind === "login" && (await isReplacedLogin(this.store, row.path, local.toString("utf8")))) return write();
     const push = async (expected: number): Promise<"pushed" | "conflict"> => {

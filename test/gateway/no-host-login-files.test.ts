@@ -14,7 +14,8 @@ import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 
 const grant = (refresh: string, expiresAtMs: number): string => JSON.stringify({ claudeAiOauth: { accessToken: `SYNTHETIC_FIXTURE-a-${refresh}`, refreshToken: `SYNTHETIC_FIXTURE-${refresh}`, expiresAt: expiresAtMs } });
 const DB_GRANT = grant("db-token", 2_000_000_000_000);
-const HOST_GRANT = grant("host-token", 2_100_000_000_000); // fresher than the database copy: main would push it
+const HOST_GRANT = grant("host-token", 2_100_000_000_000); // fresher than the database copy
+const STALE_GRANT = grant("stale-token", 1_900_000_000_000); // older than the database copy: the row wins
 const LOGIN = ".ais/gateway-members/claude/alpha/.credentials.json";
 
 class FakeStore {
@@ -64,8 +65,9 @@ afterAll(async () => {
 });
 
 describe("the gateway never reads host login files", () => {
-  test("a gateway mirror over a fake host dir keeps the database row and replaces the differing file", async () => {
+  test("a gateway mirror replaces an older differing file with the database row", async () => {
     const home = await fakeHost();
+    await writeFile(join(home, LOGIN), STALE_GRANT);
     const store = new FakeStore();
     store.seed(LOGIN, DB_GRANT);
     const logs: string[] = [];
@@ -82,7 +84,21 @@ describe("the gateway never reads host login files", () => {
     expect(store.text(LOGIN)).toBe(DB_GRANT);
     expect(await readFile(join(home, LOGIN), "utf8")).toBe(DB_GRANT);
     const all = logs.join("\n");
-    for (const secret of ["SYNTHETIC_FIXTURE-host-token", "SYNTHETIC_FIXTURE-db-token", "SYNTHETIC_FIXTURE-a-"]) expect(all).not.toContain(secret);
+    for (const secret of ["SYNTHETIC_FIXTURE-stale-token", "SYNTHETIC_FIXTURE-db-token", "SYNTHETIC_FIXTURE-a-"]) expect(all).not.toContain(secret);
+  });
+
+  test("a fresher local grant is pushed again after a container restart (the emptyDir HOME survives, the bases do not)", async () => {
+    const home = await fakeHost();
+    await writeFile(join(home, LOGIN), HOST_GRANT);
+    const store = new FakeStore();
+    store.seed(LOGIN, DB_GRANT);
+    // A new mirror has no in-memory base: the rotated token is the only copy and must reach the database.
+    const mirror = new HomeMirror(asStore(store), { home });
+    await mirror.pullAll();
+    await mirror.stop();
+    expect(store.puts).toEqual([LOGIN]);
+    expect(store.text(LOGIN)).toBe(HOST_GRANT);
+    expect(await readFile(join(home, LOGIN), "utf8")).toBe(HOST_GRANT);
   });
 
   test("a login file with no database row is never uploaded by the gateway mirror", async () => {
