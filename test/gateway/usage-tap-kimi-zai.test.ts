@@ -418,4 +418,24 @@ describe("served model and requested model", () => {
       expect(status).toBe(200);
     }
   });
+
+  test("the upstream echoes the Claude name: Z.ai row holds the GLM model, requested_model the Claude name", async () => {
+    const { rows } = await run("zai", "anthropic", "/v1/messages", anthropicAnswer("claude-sonnet-5-5"), "text/event-stream", 200, "claude-sonnet-5-5");
+    expect(rows[0]).toMatchObject({ model: "glm-5.3-flash", requestedModel: "claude-sonnet-5-5" });
+  });
+
+  test("the upstream names no model: Z.ai row holds the GLM model, requested_model the Claude name", async () => {
+    const none = `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 3, output_tokens: 1 } } })}\n\n`;
+    const { rows } = await run("zai", "anthropic", "/v1/messages", none, "text/event-stream", 200, "claude-3-5-haiku-20241022");
+    expect(rows[0]).toMatchObject({ model: "glm-5.3-flash", requestedModel: "claude-3-5-haiku-20241022" });
+  });
+
+  test("Kimi relabels every Claude name to kimi-for-coding and refuses nothing", async () => {
+    for (const echoed of ["claude-sonnet-5-5", undefined]) {
+      const answer = sse({ ...(echoed ? { model: echoed } : {}), choices: [], usage: { prompt_tokens: 3, completion_tokens: 1 } });
+      const { rows, status } = await run("kimi", "openai", "/chat/completions", answer, "text/event-stream", 200, "claude-sonnet-5-5");
+      expect(status).toBe(200);
+      expect(rows[0]).toMatchObject({ model: "kimi-for-coding", requestedModel: "claude-sonnet-5-5" });
+    }
+  });
 });

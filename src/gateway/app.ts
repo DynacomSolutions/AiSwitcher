@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
+import { ROUTE_MODEL_ALIASES } from "../identities/model-pricing.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
 import { isAutoResetProvider, type AutoResetProvider } from "./auto-reset-view.ts";
@@ -676,6 +677,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let tapDiagnostic: (StreamFlags & { upstreamContentType: string; responseShape: UsageShape }) | undefined;
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
+  // Owner rule (6 Dec 2026): a Z.ai or Kimi ledger row never shows a Claude label (`claude-*`, or a bare sonnet, opus or haiku alias). No Claude
+  // model runs on these routes. When the answer names no model, or echoes a Claude name, `model` is the model the route serves; this holds for
+  // error and refused rows too. The client's own name stays in `requested_model`. Every name is still accepted and forwarded unchanged.
+  const servedModel = (answered: string | undefined, requested: string | undefined): string | undefined => {
+    const name = answered ?? requested;
+    const target = app.provider === "zai" || app.provider === "kimi" ? ROUTE_MODEL_ALIASES[app.provider]?.claude : undefined;
+    if (name === undefined || target === undefined) return name;
+    const claudeLabel = (m: string): boolean => /^(?:claude-|(?:opus|sonnet|haiku)(?:-|$))/.test(m.trim().toLowerCase());
+    if (answered !== undefined && !claudeLabel(answered)) return answered;
+    return claudeLabel(name) ? target : name;
+  };
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     recorded = true;
@@ -691,7 +703,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       app: app.name,
       provider: app.provider,
       identity,
-      ...(c.model ?? model ? { model: c.model ?? model } : {}),
+      ...(servedModel(c.model, model) ? { model: servedModel(c.model, model) } : {}),
       inputTokens: c.inputTokens,
       outputTokens: c.outputTokens,
       ...(counts?.reasoningTokens !== undefined ? { reasoningTokens: counts.reasoningTokens } : {}),

@@ -1994,8 +1994,11 @@ can read it):
 - Served and requested model (5 Dec 2026). The gateway forwards the client's model name on Z.ai and Kimi routes.
   A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
   The model name that the gateway read from the request is kept apart in `requested_model` (migration `0040_usage_requested_model`). For a Gemini public call this is the levelled id (the client name with the thinking level applied), not the original client name. A `claude-*` request on a Z.ai
-  or Kimi app is NOT refused: a client may pin a Claude name on the Anthropic-compatible route and the provider maps it itself
-  (`test/gateway/usage-tap-kimi-zai.test.ts`). If the upstream echoes the requested `claude-*` name in its answer, the row shows that name.
+  or Kimi app is accepted and forwarded unchanged (old Claude Code sends `claude-3-5-haiku-*` and `claude-sonnet-4-5[1m]` for background calls). The ledger
+  never shows a Claude label there (owner order, 6 Dec 2026: "Sonnet/Haiku under Z.ai should not be possible"). When the upstream answer names no
+  model, or echoes a `claude-*` name or a bare `sonnet`, `opus` or `haiku` alias, the row's `model` is the model the route serves (`glm-5.3-flash` on
+  Z.ai, `kimi-for-coding` on Kimi), also on error and refused rows. `requested_model` keeps the client name. Pricing is unchanged. The real GLM model
+  of a sonnet or opus alias may be dearer (`glm-5.4`), so the label is a lower bound (`test/gateway/usage-tap-kimi-zai.test.ts`, `test/gateway/zai-by-app.test.ts`).
 - Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result,format}` counts every model-route request that
   the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
   with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a
