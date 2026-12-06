@@ -3517,3 +3517,14 @@ Check each point before the session URL is set on a replica:
    Include one LISTEN connection and, if the credential store is enabled, one leader connection per gateway replica.
 6. After the canary starts, check that `ais_database_session_statement_on_tx_total{workload,class}` has no series.
    Check that `ais_database_notify_age_seconds{workload}` stays below about 6 seconds for the gateway workload.
+
+### Gemini hold wake (6 Dec 2026)
+
+A Google quota refusal still holds its model until Google's reset time, and a hold on one model never holds another model or the usage bar.
+A provider Retry-After keeps a probe back for at most 15 minutes after the refusal (`GEMINI_RETRY_RESPECT_MS`), because Google can send the whole
+quota window as the retry time. After that, one request per member, per replica and per 5 minutes probes the held member; a 200 clears the hold. The same cap applies to a family-scope soft
+hold. The held-send branch claims the same probe and sends it through the pool pick and the reserve recheck first. A credential failure of the probed
+member holds it and the client gets the no-headroom 429. While a model is held, every Gemini 429 sends `retry-after` and the RetryInfo delay capped at
+the probe interval (5 min), so a client comes back and wakes the hold; the message text and the reset header keep Google's real reset time. A probe that is
+not allowed (reserve, logged out, left the pool) gives its slot back. Log events: `gemini_hold_set` (model, member, source, reset, `fromGoogle`), `quota_probe` and `gemini_hold_cleared`.
+Fake-Google tests: `test/gateway/gemini-hold-wake.test.ts` with the shared rig in `test/gateway/helpers/gemini-rig.ts` (snapshots in `test/gateway/__snapshots__`).
