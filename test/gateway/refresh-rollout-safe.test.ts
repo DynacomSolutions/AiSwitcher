@@ -212,3 +212,42 @@ describe("token endpoint answers", () => {
     expect((err as OAuthRefreshError).timedOut).toBe(false);
   });
 });
+
+describe("unknown outcome classes", () => {
+  const body = { client_id: "x", grant_type: "refresh_token", refresh_token: "SYNTHETIC_FIXTURE-refresh-1" };
+  const rejects = (err: unknown) => (async () => { throw err; }) as unknown as typeof fetch;
+  test("a reset or a broken pipe after the send is unknown; a refused connection or a DNS failure is not", async () => {
+    const reset = await postRefreshTokenGrant("https://oauth.invalid/token", body, { fetchImpl: rejects(Object.assign(new TypeError("closed"), { code: "ECONNRESET" })) }).catch((e) => e);
+    expect(reset.timedOut).toBe(true);
+    expect(reset.unknownKind).toBe("reset");
+    for (const code of ["ECONNREFUSED", "ENOTFOUND", "ConnectionRefused", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"]) {
+      const err = await postRefreshTokenGrant("https://oauth.invalid/token", body, { fetchImpl: rejects(Object.assign(new TypeError("x"), { code })) }).catch((e) => e);
+      expect(err.timedOut).toBe(false);
+    }
+  });
+  test("5xx answers and a null or empty body are unknown, a 4xx rejection is not", async () => {
+    for (const status of [500, 502, 503, 504, 522]) {
+      const err = await postRefreshTokenGrant("https://oauth.invalid/token", body, { fetchImpl: (async () => new Response("", { status })) as unknown as typeof fetch }).catch((e) => e);
+      expect(err).toBeInstanceOf(OAuthRefreshError);
+      expect(err.timedOut).toBe(true);
+    }
+    const nul = await postRefreshTokenGrant("https://oauth.invalid/token", body, { fetchImpl: (async () => new Response("null", { status: 200 })) as unknown as typeof fetch }).catch((e) => e);
+    expect(nul.timedOut).toBe(true);
+    const four = await postRefreshTokenGrant("https://oauth.invalid/token", body, { fetchImpl: (async () => new Response("{}", { status: 429 })) as unknown as typeof fetch }).catch((e) => e);
+    expect(four.timedOut).toBe(false);
+  });
+  test("the Kimi token request follows the same rule", async () => {
+    const { refreshKimiOAuthToken } = await import("../../src/cli/limits/kimi-limits.ts");
+    const cred = { access_token: "SYNTHETIC_FIXTURE-a", refresh_token: "SYNTHETIC_FIXTURE-r" };
+    const timeout = await refreshKimiOAuthToken(cred, { fetchImpl: rejects(new DOMException("timed out", "TimeoutError")) }).catch((e) => e);
+    expect(timeout).toBeInstanceOf(OAuthRefreshError);
+    expect(timeout.timedOut).toBe(true);
+    const cut = await refreshKimiOAuthToken(cred, { fetchImpl: (async () => new Response("{\"acc", { status: 200 })) as unknown as typeof fetch }).catch((e) => e);
+    expect(cut).toBeInstanceOf(OAuthRefreshError);
+    expect(cut.timedOut).toBe(true);
+    const noToken = await refreshKimiOAuthToken(cred, { fetchImpl: (async () => new Response("{\"refresh_token\":\"SYNTHETIC_FIXTURE-n\"}", { status: 200 })) as unknown as typeof fetch }).catch((e) => e);
+    expect(noToken.timedOut).toBe(true);
+    const bad = await refreshKimiOAuthToken(cred, { fetchImpl: (async () => new Response("", { status: 502 })) as unknown as typeof fetch }).catch((e) => e);
+    expect(bad.timedOut).toBe(true);
+  });
+});
