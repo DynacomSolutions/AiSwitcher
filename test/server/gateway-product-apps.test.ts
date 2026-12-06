@@ -363,7 +363,9 @@ describe("product pool apps: route-scoped credential", () => {
     expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" }, admin)).toBeUndefined();
     expect(await productRouteToken({}, admin)).toBe(ADMIN_TOKEN);
     expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" })).toContain("only the console bearer");
-    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" })).not.toContain("short\"");
+    const sentinel = "SYNTHETIC_FIXTURE_uniq7f3a";
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: sentinel })).toContain("only the console bearer");
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: sentinel })).not.toContain(sentinel);
     expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" })).toContain("empty");
     expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: DEDICATED })).toBeUndefined();
     expect(productRouteTokenWarning({})).toBeUndefined();
