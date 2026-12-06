@@ -32,7 +32,7 @@ export interface StoreAdminDeps {
 /** Request header of a host client that understands the 422 refusals of `PUT /store/files`. */
 export const STORE_REFUSALS_HEADER = "x-ais-store-refusals";
 export const STORE_WAIT_MAX_MS = 30_000;
-const KINDS: readonly HomeFileKind[] = ["registry", "login", "hostfile", "heartbeat", "marker", "meta", "derived"];
+const KINDS: readonly HomeFileKind[] = ["registry", "login", "hostfile", "heartbeat", "marker", "meta", "derived", "backup"];
 /** Rows one read may name. The host mirror asks for the changed paths of one account at a time. */
 const MAX_READ_PATHS = 500;
 const MAX_CIPHER_BYTES = 8 * 1024 * 1024;

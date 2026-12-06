@@ -2509,17 +2509,19 @@ settle throws. Every pass lists all row metadata (versions can commit out of ord
 
 Environment (`ais gateway serve`):
 
-- `AIS_GATEWAY_CREDENTIAL_STORE=pg` turns it on; default `files` is the old behaviour.
-- `AIS_GATEWAY_STORE_KEY` (required with `pg`).
-- `AIS_GATEWAY_FILE_STORE=1` only on a replica whose HOME is the host's real files (hostPath): refreshed grants are written
-  back to the files and host changes (a new login) are imported (every 5 s for tracked files, every 5 minutes for new
-  ones). Without it HOME must be a writable pod-local directory (emptyDir) and is overwritten from the store. No replica
-  needs it any more: the host runs the same mirror itself (Host files, below).
-- `AIS_GATEWAY_STORE_IMPORT=1` with a file store: run the import at startup.
+- `AIS_GATEWAY_CREDENTIAL_STORE=pg` is the only mode (owner rule, 7 Dec 2026: the accounts are only logged into the gateway, everything
+  goes through the database, never host files). `files` or unset fails closed at start.
+- `AIS_GATEWAY_STORE_KEY` (required).
+- `AIS_GATEWAY_FILE_STORE` and `AIS_GATEWAY_STORE_IMPORT` are removed. The gateway has no startup import, no timed import and no file
+  store mode: HOME is a writable pod-local directory (emptyDir) and is overwritten from the store. A deployment that still sets
+  either variable fails to start (`credentialStoreFromEnv`). A login file found in a replica HOME is never uploaded: the mirror
+  replaces a file it never synced with the row. Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
 
-Import: `ais gateway store import [--dry-run]` on the host that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and
-`AIS_GATEWAY_STORE_KEY`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
+Import (the only operator-triggered read of host login files by the gateway side): `ais gateway store import [--dry-run]` on the host
+that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and `AIS_GATEWAY_STORE_KEY`; nothing in the gateway or console server calls
+it). Every row it replaces is first copied to a `backup` row (`.ais/import-backups/<run>/<path>`, kind `backup`, never written into a
+HOME), and the answer lists paths only, never content (`runStoreImport`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
 login is replaced only by a strictly fresher grant, under the account's refresh lock, and never by a refresh token the
 journal shows rotated out; the heartbeat is only seeded. The host sync below re-runs it every 5 minutes.
 

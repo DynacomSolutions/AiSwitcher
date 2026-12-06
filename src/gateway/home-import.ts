@@ -36,6 +36,8 @@ import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 /** File that records the host home the registries were written on, so a replica on another node can translate their paths. */
 export const STORE_META_PATH = ".ais/gateway-store-meta.json";
+/** Where an explicit import keeps the content it replaced: `<prefix>/<run id>/<row path>`, kind `backup`. */
+export const BACKUP_PREFIX = ".ais/import-backups";
 /** Opencode's credential when only its SQLite database holds it: a small file the gateway reads on scratch replicas. */
 export const OPENCODE_GATEWAY_KEY_FILE = join("data", "opencode", "ais-gateway-key.json");
 
@@ -58,6 +60,8 @@ export interface ImportReport {
   unchanged: string[];
   /** Kept the store's copy, with why ("store is fresher", "rotated out", "outside HOME"...). */
   skipped: Array<{ path: string; why: string }>;
+  /** Backup rows written before a row was replaced (`backup` option only). */
+  backedUp?: string[];
 }
 
 const exists = async (p: string): Promise<boolean> => stat(p).then((s) => s.isFile(), () => false);
@@ -156,10 +160,11 @@ const relOf = (home: string, abs: string): string | undefined => {
 
 export async function importHome(
   store: Pick<HomeStoreClient, "get" | "put">,
-  opts: { home?: string; dryRun?: boolean; lock?: RefreshGuardBackend; entries?: ImportEntry[]; lockTimeoutMs?: number } = {},
+  opts: { home?: string; dryRun?: boolean; backup?: boolean; runId?: string; lock?: RefreshGuardBackend; entries?: ImportEntry[]; lockTimeoutMs?: number } = {},
 ): Promise<ImportReport> {
   const home = opts.home ?? homedir();
-  const report: ImportReport = { added: [], updated: [], unchanged: [], skipped: [] };
+  const report: ImportReport = { added: [], updated: [], unchanged: [], skipped: [], ...(opts.backup ? { backedUp: [] } : {}) };
+  const runId = (opts.runId ?? new Date().toISOString().replace(/[:.]/g, "-")).replace(/[^A-Za-z0-9_-]/g, "-");
   const handle = async (e: ImportEntry): Promise<void> => {
     const rel = relOf(home, e.abs);
     if (!rel) {
@@ -255,6 +260,12 @@ export async function importHome(
       if (!opts.dryRun) {
         const r = await store.put(rel, body, { account: e.account, kind: e.kind, expectedVersion: row.version });
         if (!r.ok) return once();
+        if (opts.backup) {
+          // Written after the replace, from the row read under the same compare-and-swap: the old content is never lost.
+          const backupPath = `${BACKUP_PREFIX}/${runId}/${rel}`;
+          await store.put(backupPath, row.content, { account: null, kind: "backup", expectedVersion: null });
+          (report.backedUp ??= []).push(backupPath);
+        }
       }
       report.updated.push(rel);
     };

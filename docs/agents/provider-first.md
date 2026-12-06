@@ -307,3 +307,11 @@ column and never mixes with them. The rules:
   models. It shows only when a request has no price.
 - `test/gateway/price-every-model.test.ts` lists the (provider, model) pairs seen in usage. It fails when one has no price. Add a new
   pair to its list when a gateway or host reports a new model.
+
+## Gateway login source (owner rule, 7 Dec 2026)
+
+The gateway and console servers read logins from the gateway database only. They never read or sync `~/.claude`, `~/.codex`,
+`~/.gemini` or any other host login file on their own: no startup import, no timed import, no file store mode
+(`gateway.md`, "Credential store and replicas"). The only reader of host files is the operator command
+`ais gateway store import`, which keeps a `backup` row for each row it replaces. Host-side `ais` wrappers and the host profile-sync
+daemon (`ais gateway store sync`) keep using local identities: that is a separate path.

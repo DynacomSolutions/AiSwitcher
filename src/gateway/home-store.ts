@@ -23,8 +23,9 @@ export const HOME_FILES_CHANNEL = "ais_gateway_files";
  * account file the host owns that the gateway only reads (never written back over a host file); heartbeat: the
  * ownership heartbeat; marker: a login-revoked.json; meta: store metadata (the host home the registries were written on);
  * derived: a file the import made for scratch replicas only (never written into a file store).
+ * backup: the previous content of a row an explicit import replaced; never written into any HOME.
  */
-export type HomeFileKind = "registry" | "login" | "hostfile" | "heartbeat" | "marker" | "meta" | "derived";
+export type HomeFileKind = "registry" | "login" | "hostfile" | "heartbeat" | "marker" | "meta" | "derived" | "backup";
 
 export interface HomeFileMeta {
   path: string;

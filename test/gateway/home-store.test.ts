@@ -41,13 +41,15 @@ describe("grant freshness", () => {
 });
 
 describe("env", () => {
-  test("files is the default; pg needs the key; the replica URL comes from POD_IP", () => {
-    expect(credentialStoreFromEnv({})).toBeUndefined();
+  test("pg is the only mode and the host-file switches fail closed; the replica URL comes from POD_IP", () => {
+    expect(() => credentialStoreFromEnv({})).toThrow("CREDENTIAL_STORE=pg is required");
+    expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "files" })).toThrow("CREDENTIAL_STORE=pg is required");
     expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "pg" })).toThrow("AIS_GATEWAY_STORE_KEY");
-    expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "nfs" })).toThrow('"pg" or "files"');
-    const s = credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "pg", AIS_GATEWAY_STORE_KEY: KEY.toString("base64"), AIS_GATEWAY_FILE_STORE: "1" });
-    expect(s?.fileStore).toBe(true);
-    expect(s?.importOnStart).toBe(false);
+    expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "nfs" })).toThrow("CREDENTIAL_STORE=pg is required");
+    const env = { AIS_GATEWAY_CREDENTIAL_STORE: "pg", AIS_GATEWAY_STORE_KEY: KEY.toString("base64") };
+    expect(credentialStoreFromEnv(env).key.equals(KEY)).toBe(true);
+    expect(() => credentialStoreFromEnv({ ...env, AIS_GATEWAY_FILE_STORE: "1" })).toThrow("was removed");
+    expect(() => credentialStoreFromEnv({ ...env, AIS_GATEWAY_STORE_IMPORT: "1" })).toThrow("was removed");
     expect(replicaUrlFromEnv({}, 47131)).toBeUndefined();
     expect(replicaUrlFromEnv({ POD_IP: "192.0.2.4" }, 47131)).toBe("http://192.0.2.4:47131");
     expect(replicaUrlFromEnv({ POD_IP: "2001:db8::1" }, 47131)).toBe("http://[2001:db8::1]:47131");
