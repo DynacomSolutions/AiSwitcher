@@ -25,7 +25,7 @@ const APPS: GatewayApp[] = [app("t3-grok-pool", "grok", pool), app("t3-grok-org"
 /** Every native instance with the app its URL names. */
 const NATIVE: Array<[string, string]> = [["t3-grok-pool", "t3-grok-pool"], ["t3-grok-org", "t3-grok-org"]];
 type Env = { name: string; value: string; sensitive: boolean };
-type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[]; config?: { binaryPath?: string; agentId?: string } }> };
+type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[]; config?: { binaryPath?: string; agentId?: string; source?: string; commandPath?: string } }> };
 
 const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => syncT3Instances({ apps: APPS, home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => 1_700_000_000_000, ...extra });
 const settings = async (): Promise<Settings> => JSON.parse(await readFile(settingsPath, "utf8"));
