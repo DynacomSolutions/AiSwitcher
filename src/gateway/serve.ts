@@ -51,6 +51,7 @@ import { withGeminiUsage } from "./gemini-quota.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
+import { resetRealtimeDrain, closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
 import { createGatewayApp, markGatewayResponse, styleForPath, type GatewayDeps } from "./app.ts";
 import { authBrowserToken } from "./browser/auth.ts";
 import { BrowserHub, type HubOptions } from "./browser/hub.ts";
@@ -148,6 +149,8 @@ export interface GatewayOptions {
 
 /** Everything a test (or another host) may replace. Production uses the defaults. */
 export interface GatewayHooks {
+  /** Test hook: opens the upstream socket of a ChatGPT realtime (voice) relay (default: a real websocket to ChatGPT). */
+  realtimeConnect?: ConnectUpstream;
   /** Interface to listen on. Default all interfaces (the container needs that). */
   host?: string;
   migrate?(url: string): Promise<void>;
@@ -1785,6 +1788,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     }
   }
 
+  resetRealtimeDrain();
+  const isRealtime = (ws: { data?: unknown }): boolean => (ws.data as { kind?: string } | undefined)?.kind === "realtime";
   const server = Bun.serve({
     hostname: hooks.host ?? "0.0.0.0",
     port: opts.port,
@@ -1795,11 +1800,13 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       maxPayloadLength: 32 * 1024 * 1024,
       // A call with an upload (up to 10 MiB of files, as base64) waits in the send queue while the browser reads it.
       backpressureLimit: 64 * 1024 * 1024,
-      open: (ws) => hub.open(ws),
+      // A ChatGPT realtime (voice) socket carries its session in `ws.data`; the browser relay socket has none.
+      open: (ws) => (isRealtime(ws) ? relayOpen(ws as never) : hub.open(ws)),
       message: (ws, data) => {
-        void hub.message(ws, typeof data === "string" ? data : data.toString("utf8"));
+        if (isRealtime(ws)) relayMessage(ws as never, data);
+        else void hub.message(ws, typeof data === "string" ? data : data.toString("utf8"));
       },
-      close: (ws) => hub.detach(ws),
+      close: (ws, code) => (isRealtime(ws) ? relayClose(ws as never, code) : hub.detach(ws)),
     },
     async fetch(req, srv) {
       const path = new URL(req.url).pathname;
@@ -1820,6 +1827,37 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           // Authentication is the first `hello` message; the token is never in the URL.
           if (srv.upgrade(req)) return undefined as unknown as Response;
           return markGatewayResponse(new Response("AIS gateway: websocket upgrade required\n", { status: 426, headers: { [GATEWAY_ERROR_HEADER]: "upgrade_required" } }));
+        }
+        if (!draining && warmed && isWebSocketUpgrade(req)) {
+          // A voice socket of a codex app: the member's login is used upstream, the app token never goes on.
+          const rt = await prepareRealtime(req, appDeps, (line) => console.info(line), hooks.realtimeConnect ? { connect: hooks.realtimeConnect } : {});
+          if (rt.kind === "refused") return markGatewayResponse(rt.res);
+          if (rt.kind === "upgrade" && draining) {
+            // The drain began while the upstream handshake ran: close it and send the client to another replica.
+            try {
+              rt.session.upstream.close(1001);
+            } catch {
+              // already closed
+            }
+            const retry = providerError("openai", 503, "this gateway replica is restarting, retry the request", "draining");
+            retry.headers.set("retry-after", "1");
+            retry.headers.set("connection", "close");
+            return markGatewayResponse(retry);
+          }
+          if (rt.kind === "upgrade") {
+            const protocolHeaders = rt.protocol ? { "sec-websocket-protocol": rt.protocol } : undefined;
+            if (srv.upgrade(req, { data: rt.session, ...(protocolHeaders ? { headers: protocolHeaders } : {}) } as never)) {
+              logRealtimeUpgrade((line) => console.info(line), rt.session, true);
+              return undefined as unknown as Response;
+            }
+            logRealtimeUpgrade((line) => console.info(line), rt.session, false);
+            try {
+              rt.session.upstream.close();
+            } catch {
+              // already closed
+            }
+            return markGatewayResponse(new Response("AIS gateway: websocket upgrade failed\n", { status: 426, headers: { [GATEWAY_ERROR_HEADER]: "upgrade_required" } }));
+          }
         }
         const res = markGatewayResponse(await route(req, srv));
         if (draining) {
@@ -2287,6 +2325,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       const chatDrain = chat?.broker.drain().catch(() => undefined);
       usageGate.drain();
       hub.closeAll(1012);
+      closeAllRealtime(1012);
       wake?.();
       clearInterval(alertTimer);
       clearInterval(keepAliveTimer);

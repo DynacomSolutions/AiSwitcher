@@ -364,6 +364,11 @@ async function ranked(r: AccountRequest, names: string[]): Promise<string[]> {
 
 type OwnerFinder = (names: string[]) => Promise<string | undefined>;
 
+/** The member whose login serves this app now (the pin, else the least-used allowed member). Throws on a failed lookup. */
+export async function chooseAccountMember(r: AccountRequest): Promise<string | undefined> {
+  return chooseMember(r);
+}
+
 async function chooseMember(r: AccountRequest, owner?: OwnerFinder): Promise<string | undefined> {
   if (r.app.target.kind === "pin") return canon(r, r.app.target.identity);
   // A failed lookup (unreadable registry, failed login check) is a server-side failure: it throws, and the caller answers 502.

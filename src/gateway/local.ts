@@ -489,6 +489,7 @@ export async function startLocalGateway(opts: StartLocalOptions = {}): Promise<{
     ...(opts.idleMs !== undefined ? { idleMs: opts.idleMs } : {}),
     ...(opts.breakerMs !== undefined ? { breakerMs: opts.breakerMs } : {}),
   });
+  let lastUpgradeWarnAt = 0;
   const serve = (port: number, tls?: { cert: string; key: string }): ReturnType<typeof Bun.serve> =>
     Bun.serve({
       hostname: "127.0.0.1",
@@ -497,7 +498,14 @@ export async function startLocalGateway(opts: StartLocalOptions = {}): Promise<{
       reusePort: true,
       idleTimeout: 0,
       ...(tls ? { tls } : {}),
-      fetch: (req) => gateway.handle(req).catch(() => providerError("openai", 500, "internal error in the local gateway", "internal_error")),
+      fetch: (req) => {
+        // The local route strips `upgrade`: no websocket can pass it (a voice client included). One line a minute, no path or token.
+        if (req.method === "GET" && (req.headers.get("upgrade") ?? "").toLowerCase() === "websocket" && Date.now() - lastUpgradeWarnAt >= 60_000) {
+          lastUpgradeWarnAt = Date.now();
+          console.warn("local gateway: a websocket upgrade arrived on the local route and is not relayed; a client that needs one (voice) must connect to the gateway directly");
+        }
+        return gateway.handle(req).catch(() => providerError("openai", 500, "internal error in the local gateway", "internal_error"));
+      },
     });
   const deadline = Date.now() + (opts.bindRetryMs ?? 0);
   const bind = async (port: number, tls?: { cert: string; key: string }): Promise<ReturnType<typeof Bun.serve>> => {

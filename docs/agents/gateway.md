@@ -1342,6 +1342,17 @@ speech call is not a model call); the daily token cap does.
     of the least-used member) and the summed `rate-limit-reset-credits`; pinned apps get the provider's real bodies.
     Codex 0.166 reads `account/rateLimits/read` from `<chatgpt_base_url>/wham/usage` when its config sets `chatgpt_base_url`
     and `auth.json` holds a placeholder ChatGPT login whose `access_token` is the app token (how T3 Code shows limits).
+  - **codex, ChatGPT app callers (no placeholder id)**: a request whose `chatgpt-account-id` is not the app's placeholder `ais-<app>`
+    is the ChatGPT app, not the codex client. Under `/backend-api` it gets the member's real answer from ChatGPT for
+    `accounts/check` and for the bare `GET /backend-api/models` (its own model and capability list, voice included). A codex client
+    (placeholder id) keeps the served one-workspace answer and the codex model union. `/backend-api/codex/models` is always the union.
+  - **Realtime websocket (voice), codex apps**: a `GET` with `Upgrade: websocket` on `/v1/realtime`, `/codex/v1/realtime`
+    (to `wss://chatgpt.com/backend-api/codex/...`) or `/backend-api/[codex/]realtime...` (to `wss://chatgpt.com/backend-api/...`) is
+    relayed by `src/gateway/realtime-proxy.ts`. The gateway checks the app token, picks the member as an account call does, opens the
+    upstream socket with the member's own login and `chatgpt-account-id` (client credential headers and `Sec-WebSocket-*` are
+    replaced), then accepts the client socket and relays frames unchanged. No frame is read or logged; one `request` line
+    (`reason: codex:realtime`, status 101, or the refusal) is written. Other apps and paths never upgrade. UNPROVEN live: the upstream
+    path is the one codex builds from its provider base (`<base>/v1/realtime`). The drain closes every open relay with 1012 (`closeAllRealtime`). A session counts once against the side daily limit and obeys the daily token cap (429). The local route (`127.0.0.1:47140`) strips `upgrade`, so voice works only when the client connects to the gateway directly; the local route logs one warning line when an upgrade arrives. No ledger row per voice session yet (follow-up). Read the line `"reason":"codex:realtime"` in the gateway log.
   - **kimi** `GET /usages` (`api.kimi.com/coding/v1/usages`), **zai** `GET /api/monitor/*` (`api.z.ai`), **opencode**
     `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`, or the xAI
     host under the `/xai/` prefix): forwarded with the member's login.

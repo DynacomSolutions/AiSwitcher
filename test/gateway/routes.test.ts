@@ -302,11 +302,11 @@ describe("model lists never hit the reserve", () => {
     await addApp("cx", "codex", "openai", { target: { kind: "pin", identity: "a" }, reservePercent: 100 });
     usage.a = full;
     reply = () => jsonRes(codexList);
-    // The live client asks /backend-api/models. /models and /v1/models must answer the same.
+    // The live codex client asks /backend-api/models and sends its placeholder login id. /models and /v1/models must answer the same.
     // A codex client with chatgpt_base_url asks /backend-api/codex/models?client_version=...
     for (const path of ["/models", "/v1/models", "/backend-api/models", "/backend-api/codex/models", "/backend-api/codex/models?client_version=1"]) {
       seen = [];
-      const res = await call("cx", path, { method: "GET" });
+      const res = await call("cx", path, { method: "GET", headers: { "chatgpt-account-id": "ais-cx" } });
       expect(res.status).toBe(200);
       expect(((await res.json()) as { models: Array<{ slug: string }> }).models.map((m) => m.slug)).toEqual(["gpt-6.2-astra"]);
       // One upstream read in all; the other paths use the account's cached list.
@@ -1557,6 +1557,35 @@ describe("account API of the other providers", () => {
         reply = () => new Response("denied", { status });
         const res = await call("c", "/backend-api/accounts/check/v4-2023-04-27");
         expect(res.status).toBe(status);
+      }
+    });
+  }
+  for (const [label, opts] of [["pool", undefined], ["pinned", { target: { kind: "pin", identity: "a" } }]] as const) {
+    test(`codex ${label}: ChatGPT app GET /backend-api/models reaches ChatGPT with the member's login and keeps its own list`, async () => {
+      await addApp("c", "codex", "openai", opts as never);
+      const chatgptList = { models: [{ slug: "gpt-5", tags: ["voice_mode"] }], categories: [] };
+      reply = () => Response.json(chatgptList);
+      const res = await call("c", "/backend-api/models?history_and_training_disabled=false", { method: "GET" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(chatgptList);
+      expect(seen).toHaveLength(1);
+      expect(new URL(seen[0]!.url).pathname).toBe("/backend-api/models");
+      expect(new URL(seen[0]!.url).search).toBe("?history_and_training_disabled=false");
+      expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-a");
+    });
+    test(`codex ${label}: the codex client keeps the model union (placeholder caller, and /backend-api/codex/models)`, async () => {
+      await addApp("c", "codex", "openai", opts as never);
+      reply = () => Response.json({ models: [] });
+      for (const [path, headers] of [
+        ["/backend-api/models", { "chatgpt-account-id": "ais-c" }],
+        ["/backend-api/codex/models?client_version=0.174.0", {}],
+        ["/backend-api/codex/models?client_version=0.174.0", { "chatgpt-account-id": "ais-c" }],
+      ] as const) {
+        seen.length = 0;
+        const res = await call("c", path, { headers: headers as Record<string, string> });
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as { models: unknown[] }).models).toEqual([]);
+        expect(seen.some((s) => new URL(s.url).pathname === "/backend-api/models")).toBe(false);
       }
     });
   }
