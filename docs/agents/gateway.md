@@ -3156,9 +3156,9 @@ The day log line `usage_restore_20261206` also explains each count. It holds num
 The old fields keep their meaning. The new fields add no matching rule and no write rule.
 `excluded` counts Kimi rows in the window that never become candidates. Each row counts once, by the first rule that applies:
 `routeNull` (NULL `route_kind`), `routeOther` (`route_kind` is not `model`) and `hasTokens` (a `model` row with non-zero tokens).
-Rows from 2 and 3 December have a NULL `route_kind`, because migration `0038` came on 4 December. They show in `routeNull`.
+Rows from 2 December until migration `0038` was deployed on 4 December have a NULL `route_kind`. They show in `routeNull`.
 The candidate query does not test status or session key. A candidate with status not `ok` or no session key stays a candidate and shows under `reasons`.
-`reasons` counts each unmatched candidate once. The sum of `reasons` equals `unmatched`. The reasons are:
+`reasons` counts each unmatched candidate once. The sum of `reasons` equals `unmatched` for a day processed fully after the upgrade. The reasons are:
 
 - `no_session`: the ledger row has no session key.
 - `wrong_client`: the client is not `openai` or `kimi-code-cli`.
