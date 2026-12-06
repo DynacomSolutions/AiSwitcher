@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { explainKimiStep, kimiSteps, matchKimiStep } from "../../src/gateway/transcripts/kimi-usage.ts";
 import { KimiUsageArchive, type ArchiveRead } from "../../src/gateway/transcripts/kimi-usage-pg.ts";
 import { sha256Hex } from "../../src/gateway/transcripts/seal.ts";
-import { runUsageRestoreTick, UsageRestore, usageRestoreMode } from "../../src/gateway/usage-restore-pg.ts";
+import { FIRST_PASS, runUsageRestoreTick, SECOND_PASS, UsageRestore, usageRestoreMode } from "../../src/gateway/usage-restore-pg.ts";
 import { ObjectStoreError } from "../../src/gateway/transcripts/object-store.ts";
 import init from "../../src/gateway/migrations/0001_init.sql" with { type: "text" };
 import usageSession from "../../src/gateway/migrations/0011_usage_session.sql" with { type: "text" };
@@ -14,6 +14,7 @@ import encryption from "../../src/gateway/migrations/0026_transcript_encryption.
 import usageRoute from "../../src/gateway/migrations/0038_usage_route_kind.sql" with { type: "text" };
 import usageReasoning from "../../src/gateway/migrations/0044_usage_reasoning_tokens.sql" with { type: "text" };
 import restoreSchema from "../../src/gateway/migrations/0045_usage_restore_20261206.sql" with { type: "text" };
+import secondSchema from "../../src/gateway/migrations/0048_usage_restore_20261207.sql" with { type: "text" };
 
 const START = Date.parse("2026-12-02T00:00:00+07:00");
 const SLICE = 15 * 60_000;
@@ -36,6 +37,12 @@ describe("Kimi usage restore matching", () => {
     expect(usageRestoreMode("apply")).toBe("apply");
     expect(usageRestoreMode("dry-run")).toBe("dry-run");
     for (const value of [undefined, "", "0", "1", "APPLY"]) expect(usageRestoreMode(value)).toBeUndefined();
+  });
+
+  test("the failed event carries the second-pass suffix", async () => {
+    const log: string[] = [];
+    await runUsageRestoreTick(async () => { throw new TypeError("SYNTHETIC_FIXTURE_private_error"); }, (line) => log.push(line), SECOND_PASS.suffix);
+    expect(JSON.parse(log[0]!)).toMatchObject({ event: "usage_restore_20261207_failed" });
   });
 
   test("an unexpected tick error logs a safe class and keeps the scheduler running", async () => {
@@ -99,7 +106,7 @@ async function withDatabase(name: string, run: (sql: SQL) => Promise<void>): Pro
   try {
     await sql`CREATE SCHEMA ${sql(schema)}`;
     try {
-      for (const migration of [init, usageSession, transcripts, encryption, usageRoute, usageReasoning, restoreSchema]) {
+      for (const migration of [init, usageSession, transcripts, encryption, usageRoute, usageReasoning, restoreSchema, secondSchema]) {
         await sql.unsafe(migration).simple();
       }
       await sql`CREATE TABLE gateway_usage_projects_state (zone text, rolled_through date, complete boolean)`;
@@ -117,14 +124,14 @@ async function withDatabase(name: string, run: (sql: SQL) => Promise<void>): Pro
 
 async function insertUsage(
   sql: SQL,
-  { app, key = session, provider = "kimi", input = 0, route = "model", end = request.end }: {
-    app: string; key?: string; provider?: string; input?: number; route?: string | null; end?: number;
+  { app, key = session, provider = "kimi", input = 0, route = "model", end = request.end, model = "SYNTHETIC_FIXTURE_unpriced" }: {
+    app: string; key?: string; provider?: string; input?: number; route?: string | null; end?: number; model?: string | null;
   },
 ): Promise<void> {
   await sql`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens,
     cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, session_key, client, route_kind)
     VALUES (${timestamp(end)}::timestamptz, ${app}, ${provider}, 'SYNTHETIC_FIXTURE_identity',
-    'SYNTHETIC_FIXTURE_unpriced', ${input}, 0, 0, 0, 0, 'ok', 200, ${request.latency}, true, ${key}, 'openai', ${route})`;
+    ${model}, ${input}, 0, 0, 0, 0, 'ok', 200, ${request.latency}, true, ${key}, 'openai', ${route})`;
 }
 
 interface LedgerRow {
@@ -556,4 +563,61 @@ test.skipIf(!database)("the dry run counts rows without a route, other routes an
   expect(log[0]).toMatchObject({
     matched: 0, unmatched: 1, excluded: { routeNull: 2, routeOther: 1, hasTokens: 1 }, reasons: { no_archive: 1 },
   });
+}));
+
+test.skipIf(!database)("the second pass counts a NULL-route row with no model and no tokens as routeNull, once", () => withDatabase("second_excluded", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_nomodel", route: null, model: null });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_old_null", route: null, end: request.end + 20_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_side", route: "side", end: request.end + 40_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_filled", input: 9, end: request.end + 60_000 });
+  const log: Array<Record<string, unknown>> = [];
+  const dry = new UsageRestore(sql, { steps: async () => undefined }, true, (line) => log.push(JSON.parse(line)), undefined, SECOND_PASS);
+  for (let i = 0; i < 3; i++) await dry.tick(now);
+  expect(log[0]).toMatchObject({ unmatched: 1, excluded: { routeNull: 1, routeOther: 1, hasTokens: 1 } });
+}));
+
+test.skipIf(!database)("the second pass restores rows with a NULL route kind, backs them up, and a second run changes nothing", () => withDatabase("second_pass", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_old_null", route: null });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_side", route: "side", end: request.end + SLICE });
+  const original = await readLedger(sql);
+  const nothing = { steps: async () => kimiSteps(lines()) };
+  // The first pass skips a NULL route row.
+  await new UsageRestore(sql, nothing, false, () => {}, undefined, FIRST_PASS).tick(now);
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  // Dry run: counts the match and writes nothing.
+  const log: Array<Record<string, unknown>> = [];
+  const dry = new UsageRestore(sql, nothing, true, (line) => log.push(JSON.parse(line)), undefined, SECOND_PASS);
+  for (let i = 0; i < 3; i++) await dry.tick(now);
+  expect(log[0]).toMatchObject({ event: "usage_restore_20261207", dryRun: true, matched: 1 });
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261207`).toHaveLength(0);
+  // Apply, twice.
+  for (let i = 0; i < 2; i++) await new UsageRestore(sql, nothing, false, () => {}, undefined, SECOND_PASS).tick(now);
+  const once = await readLedger(sql);
+  expect(once.find((row) => row.app === "SYNTHETIC_FIXTURE_old_null")).toMatchObject({ input_tokens: 40, output_tokens: 6, cache_read_tokens: 15, cache_write_tokens: 4 });
+  expect(once.find((row) => row.app === "SYNTHETIC_FIXTURE_side")?.input_tokens).toBe(0);
+  const backup = await sql`SELECT app, input_tokens::int, output_tokens::int FROM gateway_usage_restore_backup_20261207`;
+  expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_old_null", input_tokens: 0, output_tokens: 0 }]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+  await sql`DELETE FROM gateway_usage_restore_state_20261207`;
+  await new UsageRestore(sql, nothing, false, () => {}, undefined, SECOND_PASS).tick(now);
+  expect([...await readLedger(sql)]).toEqual([...once]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261207`).toHaveLength(1);
+}));
+
+test.skipIf(!database)("the second pass rolls back the whole window when a row changes during the match", () => withDatabase("second_rollback", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_old_null", route: null });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_unchanged", key: anotherSession, route: null });
+  const archive = { steps: async () => {
+    await sql`UPDATE gateway_usage SET input_tokens = 99 WHERE app = 'SYNTHETIC_FIXTURE_old_null'`;
+    return kimiSteps(lines());
+  } };
+  const logs: Array<Record<string, unknown>> = [];
+  await new UsageRestore(sql, archive, false, (line) => logs.push(JSON.parse(line)), undefined, SECOND_PASS).tick(now);
+  const after = await readLedger(sql);
+  expect(after.find((row) => row.app === "SYNTHETIC_FIXTURE_old_null")).toMatchObject({ input_tokens: 99, output_tokens: 0 });
+  expect(after.find((row) => row.app === "SYNTHETIC_FIXTURE_unchanged")).toMatchObject({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 });
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261207`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_state_20261207`).toHaveLength(0);
+  expect(logs[0]).toMatchObject({ event: "usage_restore_20261207_retry", errorClass: "LedgerRowsChanged" });
 }));

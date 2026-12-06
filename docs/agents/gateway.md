@@ -3156,6 +3156,12 @@ The session store uses `ais_session_*` tables. Both stores use age encryption fo
 Migration `0045` creates the backup, progress and quarantine tables.
 Set `AIS_GATEWAY_USAGE_RESTORE_20261206=apply` to write the restore on the gateway leader after readiness.
 Set `AIS_GATEWAY_USAGE_RESTORE_20261206=dry-run` to scan and report without database writes.
+
+**Second pass (7 Dec 2026).** Rows from 2 and 3 Dec have `route_kind` NULL (the column came with migration 0038), so the first pass never took them as candidates.
+Set `AIS_GATEWAY_USAGE_RESTORE_20261207=dry-run`, then `=apply`, to run the second pass. It takes rows with `route_kind = 'model'` or NULL (with a model name) and zero counters, over the same window and with the same step match.
+It has its own tables (`gateway_usage_restore_{backup,state,quarantine}_20261207`, migration 0048), lease 7_410_157 and log event `usage_restore_20261207`. The revert, retention and quarantine-rewind steps below name the first-pass tables. For the second pass, use the three `_20261207` tables and the event `usage_restore_20261207_quarantined`. It also retries rows that stayed unmatched in the first pass, for example when a transcript came late. If both variables are set, only the second pass runs.
+A row with no archive or no unique step stays at zero and shows in `reasons`. The restore never invents a count.
+
 Dry run always starts at midnight Bangkok time on 2 December, regardless of the apply checkpoint.
 An unset or unrecognised value keeps the job off.
 The gateway needs the transcript bucket's read settings and age identity listed under the console reader below.
@@ -3168,9 +3174,9 @@ Failures retry the same window with exponential backoff from two seconds, capped
 Object store, database, lock and timeout failures keep retrying at the cap until they recover.
 Five consecutive failures of the same deterministic class quarantine the window. Other classes require at least five consecutive failures spanning ten minutes.
 Apply mode records the window and error class in `gateway_usage_restore_quarantine_20261206` and advances the checkpoint in one transaction.
-Dry run skips the failed window in memory. Both modes log `usage_restore_20261206_quarantined`.
+Dry run skips the failed window in memory. Both modes log `usage_restore_20261206_quarantined` (second pass: `usage_restore_20261207_quarantined`).
 Retry counts are local to the running leader. Committed quarantine records survive leader changes.
-The scan selects only ledger rows marked as model calls. It excludes metadata calls such as model lists.
+The first-pass scan selects only ledger rows marked as model calls. It excludes metadata calls such as model lists. The second pass also takes NULL-route rows that have a model name.
 It reports matched and unmatched candidate counts and before and after token sums for each day. A partial report covers the processed part of that day.
 Kimi's journal holds dated step starts and ends. The step end can hold uncached input, output, cache reads and cache writes.
 Kimi's normalised step usage has no separate reasoning count. Unknown reasoning stays NULL.
@@ -3182,7 +3188,7 @@ The day log line `usage_restore_20261206` also explains each count. It holds num
 The old fields keep their meaning. The new fields add no matching rule and no write rule.
 `excluded` counts Kimi rows in the window that never become candidates. Each row counts once, by the first rule that applies:
 `routeNull` (NULL `route_kind`), `routeOther` (`route_kind` is not `model`) and `hasTokens` (a `model` row with non-zero tokens).
-Rows from 2 December until migration `0038` was deployed on 4 December have a NULL `route_kind`. They show in `routeNull`.
+Rows from 2 December until migration `0038` was deployed on 4 December have a NULL `route_kind`. In the first pass they show in `routeNull`. In the second pass only NULL-route rows with no model name show in `routeNull`.
 The candidate query does not test status or session key. A candidate with status not `ok` or no session key stays a candidate and shows under `reasons`.
 `reasons` counts each unmatched candidate once. The sum of `reasons` equals `unmatched` for a day processed fully after the upgrade. The reasons are:
 
@@ -3209,7 +3215,7 @@ The job skips SubQ because its OpenCode sessions use SQLite outside the transcri
 The backup and ledger changes commit together. The ledger has no row ID. The job uses the unique combination of timestamp, provider, app and session.
 Deploy the Kimi k3.1-pro price before you enable apply mode. [PR #1327](https://github.com/DynacomSolutions/AiSwitcher/pull/1327)
 Without that price, restored k3.1-pro rows retain a NULL cost until the regular cost backfill runs.
-Keep `gateway_usage_restore_backup_20261206` until the owner approves its drop. The job never deletes the backup.
+Keep `gateway_usage_restore_backup_20261206` and `gateway_usage_restore_backup_20261207` until the owner approves their drop. The job never deletes a backup.
 TimescaleDB invalidates changed buckets in the usage cube. Its 5-minute policy refreshes those buckets. The real-time tail and counts view read the ledger directly.
 The same transaction rewinds the Tools and Projects rollups. The next rollup scans replace the changed days.
 
@@ -3222,7 +3228,7 @@ SET LOCAL lock_timeout = '250ms';
 SET LOCAL statement_timeout = '5s';
 
 WITH saved AS (
-  SELECT * FROM gateway_usage_restore_backup_20261206
+  SELECT * FROM gateway_usage_restore_backup_20261206 -- second pass: gateway_usage_restore_backup_20261207
   WHERE ts >= :'from'::timestamptz AND ts < :'until'::timestamptz
 ), unique_keys AS (
   SELECT g.ts, g.provider, g.app, g.session_key
@@ -3246,7 +3252,8 @@ COMMIT;
 ```
 
 To rerun a quarantined window, correct the cause and disable the job on all replicas. Wait for any active restore transaction to finish.
-Take a database backup of the restore state, quarantine and backup tables before you rewind.
+Take a database backup of the restore state, quarantine and backup tables before you rewind. For the second pass, use the `_20261207` tables.
+After a revert and a rewind, delete the reverted backup rows first. If you do not, the next apply hits a duplicate key and retries for ever.
 Use the exact `from_at` and `until_at` from the target quarantine row as the psql variables `from` and `until`.
 The transaction clears that quarantine and all later quarantines, rewinds the cursor to `from`, and resets the current day's totals.
 Later windows are scanned again. The zero-token guard leaves previously restored rows in place. Daily totals after the rewind cover the replay only.
