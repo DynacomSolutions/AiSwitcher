@@ -344,7 +344,8 @@ export class UsageRestore {
       if (rows.length > ROW_LIMIT) return { rows, excluded: zeroed(EXCLUDED) };
       // One counting pass per final window, over the same provider and time range. It reads no values.
       const [counted] = await tx<{ route_null: number; route_other: number; has_tokens: number }[]>`
-        SELECT count(*) FILTER (WHERE route_kind IS NULL AND NOT ${nullRoute}::boolean)::int AS route_null,
+        SELECT count(*) FILTER (WHERE route_kind IS NULL AND (NOT ${nullRoute}::boolean OR (model IS NULL AND input_tokens = 0 AND output_tokens = 0
+            AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0)))::int AS route_null,
           count(*) FILTER (WHERE route_kind <> 'model')::int AS route_other,
           count(*) FILTER (WHERE (route_kind = 'model' OR (${nullRoute}::boolean AND route_kind IS NULL)) AND NOT (input_tokens = 0 AND output_tokens = 0
             AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0))::int AS has_tokens
