@@ -54,6 +54,8 @@ describe("a Codex reset when the refresh guard has no free slot", () => {
     const backend = new PgRefreshBackend("postgres://unused", 50, fakeSql(), 3, { holders: 1 });
     const openai = fakeOpenAI();
     const events: string[] = [];
+    const exhausted: unknown[] = [];
+    backend.onPoolExhausted = (state) => exhausted.push(state);
     const creds = {
       // What the refresh guard does around each Codex credential read: take the lock, read, release.
       get: async (_provider: string, identity: string) => {
@@ -76,11 +78,11 @@ describe("a Codex reset when the refresh guard has no free slot", () => {
       return app.request(path, { ...init, headers: { ...(init?.headers as Record<string, string>), authorization: `Bearer ${ADMIN}` } });
     }) as typeof fetch;
     const consoleReset = () => useCodexResetViaGateway(IDENTITY, REQUEST_ID, { fetch: toAdmin, secretsPath });
-    return { backend, openai, events, consoleReset, app };
+    return { backend, openai, events, exhausted, consoleReset, app };
   }
 
   test("the console gets a clear 503 with the cause and a retry hint, the gateway logs the code, and a retry spends one credit", async () => {
-    const { backend, openai, events, consoleReset } = build();
+    const { backend, openai, events, exhausted, consoleReset } = build();
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const slow = await backend.acquire({ provider: "claude", identity: "slow-holder" }, 1_000);
@@ -88,7 +90,7 @@ describe("a Codex reset when the refresh guard has no free slot", () => {
       const failed = await consoleReset().then(() => undefined, (e: unknown) => e as { status: number; message: string });
       expect(failed?.status).toBe(503);
       expect(failed?.message).toMatchInlineSnapshot(
-        `"refresh lock for codex/codex-SYNTHETIC_FIXTURE-member: no free guard connection (max 1; held by claude/slow-holder 0s; 1 waiting: codex/codex-SYNTHETIC_FIXTURE-member). No credit was spent. Wait a minute and press the button again."`,
+        `"refresh lock for codex/codex-SYNTHETIC_FIXTURE-member: no free guard connection (max 1; held by claude/slow-holder 0s; 0 waiting). No credit was spent. Wait a minute and press the button again."`,
       );
       expect(openai.state.posts).toBe(0);
 
@@ -98,8 +100,8 @@ describe("a Codex reset when the refresh guard has no free slot", () => {
       expect(parsed[1]).toMatchObject({ identity: IDENTITY, requestId: REQUEST_ID, outcome: "error", code: "refresh_lock_busy", status: 503 });
       expect(typeof parsed[1]?.durationMs).toBe("number");
       expect(typeof parsed[1]?.pod).toBe("string");
-      const gatewayLog = JSON.parse(String(warn.mock.calls[0]?.[0])) as Record<string, unknown>;
-      expect(gatewayLog).toMatchObject({ event: "refresh_lock_no_slot", provider: "codex", identity: IDENTITY, code: "guard_slots_full", maxHolders: 1 });
+      expect(exhausted).toHaveLength(1);
+      expect(exhausted[0]).toMatchObject({ inUse: 1, max: 1, waiting: 0, holders: [{ account: "claude/slow-holder" }] });
       expect(JSON.stringify([events, warn.mock.calls])).not.toContain("SYNTHETIC_FIXTURE_token");
 
       await slow.release();
@@ -129,7 +131,7 @@ describe("a Codex reset when the refresh guard has no free slot", () => {
       expect(await res.json()).toMatchInlineSnapshot(`
         {
           "code": "refresh_lock_busy",
-          "error": "refresh lock for codex/codex-SYNTHETIC_FIXTURE-member: no free guard connection (max 1; held by claude/slow-holder 0s; 1 waiting: codex/codex-SYNTHETIC_FIXTURE-member). No credit was spent. Wait a minute and press the button again.",
+          "error": "refresh lock for codex/codex-SYNTHETIC_FIXTURE-member: no free guard connection (max 1; held by claude/slow-holder 0s; 0 waiting). No credit was spent. Wait a minute and press the button again.",
         }
       `);
       await slow.release();

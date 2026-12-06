@@ -2,7 +2,7 @@ import { SQL } from "bun";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
-import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOutcome, type RefreshAccount, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
+import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOrigin, type JournalOutcome, type AttemptRecord, type RefreshAccount, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
 
 const POLL_MS = 100;
 /** Pause before the next attempt on a fresh connection after a slow or failed lock call. */
@@ -30,10 +30,23 @@ const toEntry = (r: any): JournalEntry => ({
   identity: r.identity,
   holder: r.holder,
   oldFp: r.old_fp,
+  ...(r.attempt_id ? { attemptId: r.attempt_id as string } : {}),
+  ...(r.replica ? { replica: r.replica as string } : {}),
+  ...(r.pod_started_at ? { podStartedAt: iso(r.pod_started_at) } : {}),
+  ...(r.seq !== null && r.seq !== undefined ? { seq: Number(r.seq) } : {}),
+  ...(r.resolved_replica ? { resolvedReplica: r.resolved_replica as string } : {}),
+  ...(r.resolved_seq !== null && r.resolved_seq !== undefined ? { resolvedSeq: Number(r.resolved_seq) } : {}),
   ...(r.new_fp !== null ? { newFp: r.new_fp } : {}),
   ...(r.outcome !== null ? { outcome: r.outcome as JournalOutcome } : {}),
   ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}),
 });
+
+export interface PoolState {
+  inUse: number;
+  max: number;
+  waiting: number;
+  holders: Array<{ account: string; heldMs: number }>;
+}
 
 export interface PgRefreshBackendOptions {
   /**
@@ -69,9 +82,19 @@ export class PgRefreshBackend implements RefreshGuardBackend {
   private readonly workload: string;
   private readonly metrics: DatabaseMetrics;
   private holders = 0;
-  private readonly waiters: Array<{ grant: () => void; account: RefreshAccount }> = [];
-  /** Who holds a slot now and since when. Names only: it feeds the "no free guard connection" error and log line. */
-  private readonly held = new Set<{ account: RefreshAccount; since: number }>();
+  private readonly waiters: Array<() => void> = [];
+  /** Accounts whose lock a holder of THIS process works on now (account key to the holder's start time): one slot per account, never one per waiter. */
+  private readonly active = new Map<string, number>();
+  /** Per-account queues of this process: a second refresh of one login waits here, without a slot or a connection. */
+  private readonly accountTails = new Map<string, Promise<void>>();
+  /** Test and log seam: the pool state when a slot could not be had. */
+  onPoolExhausted?: (state: PoolState) => void;
+
+  /** Slots in use, waiters and the account of each holder (names only, no token). Exposed as gauges and in the `refresh_guard_pool` log line. */
+  poolState(): PoolState {
+    const now = Date.now();
+    return { inUse: this.holders, max: this.maxHolders, waiting: this.waiters.length, holders: [...this.active.entries()].map(([account, since]) => ({ account, heldMs: now - since })) };
+  }
 
   /**
    * `sql` is the process-wide pool. The backend then never closes it, and `poolMax` (its size, default from the
@@ -91,58 +114,110 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     if (this.ownsSql) await this.sql.close();
   }
 
-  /** One line that names the holders and the waiters (provider/identity, never a token), for the "no free guard connection" error. */
+  /** Names the holders and the waiters for the "no free guard connection" error (provider/identity and seconds, never a token). */
   private slotReport(): string {
-    const now = Date.now();
-    const names = (list: string[]): string => (list.length <= 6 ? list.join(", ") : `${list.slice(0, 6).join(", ")}, +${list.length - 6} more`);
-    const heldBy = [...this.held].map((h) => `${h.account.provider}/${h.account.identity} ${Math.round((now - h.since) / 1000)}s`);
-    const waiting = this.waiters.map((w) => `${w.account.provider}/${w.account.identity}`);
-    return `max ${this.maxHolders}; held by ${heldBy.length ? names(heldBy) : "none"}; ${waiting.length} waiting${waiting.length ? `: ${names(waiting)}` : ""}`;
+    const st = this.poolState();
+    const held = st.holders.map((h) => `${h.account} ${Math.round(h.heldMs / 1000)}s`);
+    const shown = held.length <= 6 ? held.join(", ") : `${held.slice(0, 6).join(", ")}, +${held.length - 6} more`;
+    return `max ${st.max}; held by ${held.length ? shown : "none"}; ${st.waiting} waiting`;
   }
 
-  private async takeSlot(deadline: number, account: RefreshAccount): Promise<{ account: RefreshAccount; since: number }> {
-    const own = (): { account: RefreshAccount; since: number } => {
-      const rec = { account, since: Date.now() };
-      this.held.add(rec);
-      return rec;
-    };
+  private async takeSlot(deadline: number, account: RefreshAccount): Promise<void> {
     if (this.holders < this.maxHolders) {
       this.holders += 1;
-      return own();
+      return;
     }
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const report = this.slotReport();
-        const i = this.waiters.findIndex((w) => w.grant === grant);
+        const i = this.waiters.indexOf(grant);
         if (i >= 0) this.waiters.splice(i, 1);
-        console.warn(JSON.stringify({ event: "refresh_lock_no_slot", provider: account.provider, identity: account.identity, replica: process.env.HOSTNAME ?? "gateway", code: "guard_slots_full", maxHolders: this.maxHolders, report }));
-        reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection (${report})`, lockName(account), true));
+        try {
+          this.onPoolExhausted?.(this.poolState());
+        } catch {
+          // a logger that throws never changes the error
+        }
+        reject(new SwapLockError(`refresh lock for ${account.provider}/${account.identity}: no free guard connection (${this.slotReport()})`, lockName(account), true));
       }, Math.max(0, deadline - Date.now()));
       const grant = (): void => {
         clearTimeout(timer);
         resolve();
       };
-      this.waiters.push({ grant, account });
+      this.waiters.push(grant);
     });
     // The releasing holder handed its slot over: holders is unchanged.
-    return own();
   }
 
-  private freeSlot(rec: { account: RefreshAccount; since: number }): void {
-    this.held.delete(rec);
+  private freeSlot(): void {
     const next = this.waiters.shift();
-    if (next) next.grant();
+    if (next) next();
     else this.holders -= 1;
   }
 
+  /**
+   * One account is worked on by one holder at a time in this process: later callers queue here, holding neither a slot nor a
+   * connection, so a login that is busy never uses up the guard connections that the other logins need.
+   */
   async acquire(account: RefreshAccount, timeoutMs: number): Promise<RefreshLockHandle> {
+    const key = `${account.provider}/${account.identity}`;
+    const queuedAt = Date.now();
+    const behindHolder = this.accountTails.has(key);
+    // Waiting behind another holder of the same login in this process counts as a busy lock, as polling the database lock does.
+    if (behindHolder) this.metrics.refreshLockBusyInc(this.workload);
+    const prev = this.accountTails.get(key) ?? Promise.resolve();
+    let open!: () => void;
+    const mine = new Promise<void>((r) => (open = r));
+    const tail = prev.then(() => mine);
+    this.accountTails.set(key, tail);
+    void tail.then(() => {
+      if (this.accountTails.get(key) === tail) this.accountTails.delete(key);
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const turn = await Promise.race([
+      prev.then(() => "turn" as const),
+      new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs))),
+    ]);
+    clearTimeout(timer);
+    if (turn === "timeout") {
+      // Our place in the queue is passed on once the holders before us are done; we never held anything.
+      void prev.then(open);
+      throw new SwapLockError(`refresh lock for ${account.provider}/${account.identity} busy for ${timeoutMs} ms`, lockName(account), true);
+    }
+    try {
+      const handle = await this.acquireSlot(account, Math.max(1, timeoutMs - (Date.now() - queuedAt)), queuedAt, behindHolder);
+      this.active.set(key, Date.now());
+      let freed = false;
+      const free = (): void => {
+        if (freed) return;
+        freed = true;
+        this.active.delete(key);
+        open();
+      };
+      return {
+        ...handle,
+        contended: handle.contended || behindHolder,
+        release: async () => {
+          try {
+            await handle.release();
+          } finally {
+            free();
+          }
+        },
+      };
+    } catch (err) {
+      open();
+      throw err;
+    }
+  }
+
+  private async acquireSlot(account: RefreshAccount, timeoutMs: number, queuedAt: number, alreadyCounted: boolean): Promise<RefreshLockHandle> {
     const name = lockName(account);
-    const started = Date.now();
-    const deadline = started + timeoutMs;
-    const slot = await this.takeSlot(deadline, account);
+    const started = queuedAt;
+    const deadline = Date.now() + timeoutMs;
+    await this.takeSlot(deadline, account);
     let conn: Awaited<ReturnType<SQL["reserve"]>> | undefined;
     let contended = this.holders >= this.maxHolders && Date.now() - started > 0;
-    let busyCounted = false;
+    // The busy counter counts once per acquire: a wait behind a holder in this process was counted already.
+    let busyCounted = alreadyCounted;
     const countBusy = (): void => {
       if (busyCounted) return;
       busyCounted = true;
@@ -189,7 +264,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
         }
       }
     } catch (err) {
-      this.freeSlot(slot);
+      this.freeSlot();
       throw err;
     }
     const c = conn;
@@ -211,15 +286,27 @@ export class PgRefreshBackend implements RefreshGuardBackend {
           await Promise.race([c.close().catch(() => undefined), new Promise((r) => setTimeout(r, this.callMs))]);
           throw err;
         } finally {
-          this.freeSlot(slot);
+          this.freeSlot();
         }
       },
       findByOldFp: async (fp) => {
         const rows = await c`
-          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code
+          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq, attempt_id
           FROM gateway_refresh_journal
           WHERE provider = ${account.provider} AND identity = ${account.identity} AND old_fp = ${fp}
           ORDER BY id DESC`;
+        return rows.map(toEntry);
+      },
+      attemptOutcome: async (attemptId) => {
+        const rows = await this.txSql`SELECT outcome FROM gateway_refresh_attempts WHERE attempt_id = ${attemptId}::uuid`;
+        return rows[0]?.outcome ?? undefined;
+      },
+      recentByFp: async (fp, limit) => {
+        const rows = await c`
+          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq, attempt_id
+          FROM gateway_refresh_journal
+          WHERE provider = ${account.provider} AND identity = ${account.identity} AND (old_fp = ${fp} OR new_fp = ${fp})
+          ORDER BY id DESC LIMIT ${limit}`;
         return rows.map(toEntry);
       },
       closeStale: async (currentFp) => {
@@ -230,27 +317,48 @@ export class PgRefreshBackend implements RefreshGuardBackend {
           RETURNING id`;
         return rows.length;
       },
-      claim: async (oldFp, holder) => {
+      claim: async (oldFp, holder, origin?: JournalOrigin, attemptId?: string) => {
         const rows = await c`
-          INSERT INTO gateway_refresh_journal (provider, identity, holder, old_fp)
-          VALUES (${account.provider}, ${account.identity}, ${holder}, ${oldFp})
+          INSERT INTO gateway_refresh_journal (provider, identity, holder, old_fp, replica, pod_started_at, seq, attempt_id)
+          VALUES (${account.provider}, ${account.identity}, ${holder}, ${oldFp}, ${origin?.replica ?? null}, ${origin?.podStartedAt ?? null}, ${origin?.seq ?? null}, ${attemptId ?? null})
           RETURNING id`;
         return Number(rows[0].id);
       },
-      resolve: async (id, outcome, newFp, code) => {
+      resolve: async (id, outcome, newFp, code, origin) => {
         await c`
           UPDATE gateway_refresh_journal
-          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now()
+          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now(),
+              resolved_replica = ${origin?.replica ?? null}, resolved_seq = ${origin?.seq ?? null}
           WHERE id = ${id}`;
       },
       // The lock's own connection may be the broken one: retries go through the pool (two connections are kept free for this).
-      resolveFresh: async (id, outcome, newFp, code) => {
+      resolveFresh: async (id, outcome, newFp, code, origin) => {
         await this.txSql`
           UPDATE gateway_refresh_journal
-          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now()
+          SET outcome = ${outcome}, new_fp = COALESCE(${newFp ?? null}, new_fp), code = COALESCE(${code ?? null}, code), resolved_at = now(),
+              resolved_replica = ${origin?.replica ?? null}, resolved_seq = ${origin?.seq ?? null}
           WHERE id = ${id}`;
       },
     };
+  }
+
+  /** Upserts one attempt row on the transaction route (never on a lock connection). Later calls fill in more columns. */
+  async recordAttempt(r: AttemptRecord): Promise<void> {
+    await this.txSql`
+      INSERT INTO gateway_refresh_attempts (attempt_id, provider, identity, replica, pod_started_at, claim_ts, send_ts, response_ts, status, code, outcome, reason, old_fp, new_fp, duration_ms)
+      VALUES (${r.attemptId}, ${r.provider}, ${r.identity}, ${r.replica}, ${r.podStartedAt}, ${r.claimTs ?? null}, ${r.sendTs ?? null}, ${r.responseTs ?? null}, ${r.status ?? null}, ${r.code ?? null}, ${r.outcome ?? null}, ${r.reason?.slice(0, 200) ?? null}, ${r.oldFp ?? null}, ${r.newFp ?? null}, ${r.durationMs ?? null})
+      ON CONFLICT (attempt_id) DO UPDATE SET
+        claim_ts = COALESCE(EXCLUDED.claim_ts, gateway_refresh_attempts.claim_ts),
+        send_ts = COALESCE(EXCLUDED.send_ts, gateway_refresh_attempts.send_ts),
+        response_ts = COALESCE(EXCLUDED.response_ts, gateway_refresh_attempts.response_ts),
+        status = COALESCE(EXCLUDED.status, gateway_refresh_attempts.status),
+        code = COALESCE(EXCLUDED.code, gateway_refresh_attempts.code),
+        outcome = COALESCE(EXCLUDED.outcome, gateway_refresh_attempts.outcome),
+        reason = COALESCE(EXCLUDED.reason, gateway_refresh_attempts.reason),
+        old_fp = COALESCE(EXCLUDED.old_fp, gateway_refresh_attempts.old_fp),
+        new_fp = COALESCE(EXCLUDED.new_fp, gateway_refresh_attempts.new_fp),
+        duration_ms = COALESCE(EXCLUDED.duration_ms, gateway_refresh_attempts.duration_ms),
+        updated_at = now()`;
   }
 
   /** Newest `refreshed` row and newest `failed` or `dead` row per account (index scan per account, no lock). */
@@ -271,6 +379,14 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       10_000,
       "journal summary",
     );
+    const interrupted = await bounded(
+      this.txSql`
+        SELECT DISTINCT ON (provider, identity) provider, identity, id, ts, holder, old_fp
+        FROM gateway_refresh_journal WHERE outcome = 'interrupted'
+        ORDER BY provider, identity, id DESC`,
+      10_000,
+      "journal summary",
+    );
     const rows = new Map<string, RefreshSummaryRow>();
     const row = (provider: string, identity: string): RefreshSummaryRow => {
       const key = `${provider}\u0000${identity}`;
@@ -282,6 +398,12 @@ export class PgRefreshBackend implements RefreshGuardBackend {
     for (const r of refreshed as any[]) row(r.provider, r.identity).refreshed = { id: Number(r.id), ts: iso(r.ts), holder: r.holder };
     // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
     for (const r of errors as any[]) row(r.provider, r.identity).error = { id: Number(r.id), ts: iso(r.ts), holder: r.holder, outcome: r.outcome as "failed" | "dead", oldFp: r.old_fp, ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}) };
+    // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
+    for (const r of interrupted as any[]) {
+      const found = row(r.provider, r.identity);
+      // Only while no later refresh succeeded: a `refreshed` row after it means the login moved on.
+      if (!found.refreshed || Number(r.id) > found.refreshed.id) found.atRisk = { id: Number(r.id), ts: iso(r.ts), holder: r.holder, oldFp: r.old_fp };
+    }
     return [...rows.values()];
   }
 
@@ -304,6 +426,8 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       30_000,
       "journal retention",
     );
+    // Attempt rows follow the evidence retention of the journal (a year by default).
+    await bounded(this.txSql`DELETE FROM gateway_refresh_attempts WHERE updated_at < now() - make_interval(secs => ${(retentionMs * EVIDENCE_RETENTION_FACTOR) / 1000})`, 30_000, "journal retention").catch(() => undefined);
     return rows.length;
   }
 }

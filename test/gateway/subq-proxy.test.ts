@@ -137,10 +137,64 @@ describe("subq through the gateway", () => {
     expect(store.written[0]).toMatchObject({ provider: "subq", model: "subq-snap-1.2", inputTokens: 17, outputTokens: 8, streamed: stream });
   });
 
+  // The usage counters of a SubQ Chat Completions answer, as they can arrive: a full usage object, the Responses names on the chat route,
+  // or an input count in the first chunk and the output count alone in a later chunk. Every value is synthetic.
+  const chatShapes: Array<{ name: string; stream: boolean; payload: string }> = (() => {
+    const chunk = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
+    const model = "subq-savant-1.4";
+    return [
+      { name: "non-stream, completion_tokens", stream: false, payload: JSON.stringify({ model, choices: [], usage: { prompt_tokens: 110, completion_tokens: 253, total_tokens: 363, completion_tokens_details: { reasoning_tokens: 65 } } }) },
+      { name: "non-stream, Responses names on the chat route", stream: false, payload: JSON.stringify({ model, usage: { input_tokens: 110, output_tokens: 253 } }) },
+      { name: "non-stream, total only", stream: false, payload: JSON.stringify({ model, usage: { prompt_tokens: 110, total_tokens: 363 } }) },
+      { name: "stream, final usage chunk", stream: true, payload: chunk({ model, choices: [{ delta: { content: "a" } }] }) + chunk({ model, choices: [], usage: { prompt_tokens: 110, completion_tokens: 253, total_tokens: 363 } }) + "data: [DONE]\n\n" },
+      { name: "stream, input in the first chunk, output alone later", stream: true, payload: chunk({ model, choices: [{ delta: { content: "a" } }], usage: { prompt_tokens: 110 } }) + chunk({ model, choices: [], usage: { completion_tokens: 253 } }) + "data: [DONE]\n\n" },
+      { name: "stream, Responses names on the chat route", stream: true, payload: chunk({ model, choices: [], usage: { input_tokens: 110, output_tokens: 253 } }) + "data: [DONE]\n\n" },
+      { name: "stream, input chunk then total-only chunk", stream: true, payload: chunk({ model, choices: [{ delta: { content: "a" } }], usage: { prompt_tokens: 110, completion_tokens: 0 } }) + chunk({ model, choices: [], usage: { prompt_tokens: 110, total_tokens: 363 } }) + "data: [DONE]\n\n" },
+    ];
+  })();
+
+  test.each(chatShapes)("Chat Completions records input and output tokens: $name", async ({ stream, payload }) => {
+    answer = () => new Response(payload, { headers: { "content-type": stream ? "text/event-stream" : "application/json" } });
+    const res = await call("/sq/chat/completions", { method: "POST", body: JSON.stringify({ model: "subq-savant-1.4", stream }), headers: { "content-type": "application/json" } });
+    expect(await res.text()).toBe(payload);
+    await ledger.flush();
+    expect(store.written).toHaveLength(1);
+    expect(store.written[0]).toMatchObject({ provider: "subq", model: "subq-savant-1.4", inputTokens: 110, outputTokens: 253, streamed: stream });
+  });
+
+  test("a stream with input but no output counter logs the usage key names once", async () => {
+    const lines: string[] = [];
+    deps.log = (l: string) => lines.push(l);
+    const payload = `data: ${JSON.stringify({ model: "subq-savant-1.4", choices: [], usage: { prompt_tokens: 7, mystery_out: 3 } })}\n\ndata: [DONE]\n\n`;
+    answer = () => new Response(payload, { headers: { "content-type": "text/event-stream" } });
+    await (await call("/sq/chat/completions", { method: "POST", body: JSON.stringify({ stream: true }), headers: { "content-type": "application/json" } })).text();
+    const diag = lines.map((l) => { try { return JSON.parse(l) as Record<string, unknown>; } catch { return {}; } }).find((l) => l.event === "usage_output_missing");
+    expect(diag).toMatchObject({ provider: "subq", streamed: true, usageKeys: ["mystery_out", "prompt_tokens"] });
+  });
+
   test("a 401 from SubQ goes back to the client: a static key is never refreshed", async () => {
     answer = () => new Response(JSON.stringify({ error: { message: "invalid key" } }), { status: 401, headers: { "content-type": "application/json" } });
     const res = await call("/sq/chat/completions", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
     expect(res.status).toBe(401);
     expect(seen).toHaveLength(1);
+  });
+});
+
+describe("SubQ parsed usage snapshot", () => {
+  test("the tap reads a streamed Chat Completions usage chunk into one counts object", async () => {
+    const { UsageTap } = await import("../../src/gateway/usage.ts");
+    const tap = new UsageTap("openai-chat", "text/event-stream");
+    const chunk = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
+    tap.write(new TextEncoder().encode(chunk({ model: "subq-savant-1.4", choices: [{ delta: { content: "a" } }], usage: { prompt_tokens: 110 } }) + chunk({ model: "subq-savant-1.4", choices: [], usage: { completion_tokens: 253, total_tokens: 363, completion_tokens_details: { reasoning_tokens: 65 } } }) + "data: [DONE]\n\n"));
+    tap.status();
+    expect(tap.result()).toMatchInlineSnapshot(`
+      {
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "inputTokens": 110,
+        "model": "subq-savant-1.4",
+        "outputTokens": 253,
+      }
+    `);
   });
 });

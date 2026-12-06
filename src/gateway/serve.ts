@@ -24,7 +24,7 @@ import { sessionPgPoolMax } from "./pg-pool.ts";
 import { getGatewayDbRoutes, releaseGatewayDbRoutes, workloadFromEnv } from "./pg-routes.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { PgRefreshBackend } from "./pg-refresh-backend.ts";
-import { bounded, guardRefresh, JOURNAL_RETENTION_MS, MemoryRefreshBackend, RefreshGuardRetryable, RefreshRefused, type RefreshGuardBackend } from "./refresh-guard.ts";
+import { bounded, guardRefresh, JOURNAL_RETENTION_MS, MemoryRefreshBackend, PROCESS_STARTED_AT, RefreshGuardRetryable, RefreshRefused, type RefreshGuardBackend } from "./refresh-guard.ts";
 import { isRetired } from "../identities/retired.ts";
 import { allowedAccounts, appPoolMemberNames, findPool, isSwapPool, poolsOf } from "../identities/pool/swap-pool.ts";
 import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
@@ -217,6 +217,10 @@ export interface GatewayHooks {
   drain?: Partial<DrainTiming>;
   /** Longest stop() waits for the keep-alive pass. Default 10 s, well inside the 30 s grace. */
   stopCeilingMs?: number;
+  /** Longest stop() waits for refreshes that are in flight. Default 120 s, well inside the 900 s grace. Past it they are counted as abandoned and logged. */
+  refreshDrainMs?: number;
+  /** Shortest wait for in-flight refreshes after the HTTP drain. Default 10 s. */
+  refreshDrainFloorMs?: number;
   /** Tests: do not read or write the shared gateway heartbeat file. */
   noHeartbeat?: boolean;
   /** Replica HOME for the credential store mirror (default the process home). */
@@ -375,6 +379,12 @@ export function instrumentRefresh(
       if (err instanceof RefreshRefused && err.kind === "dead") {
         deps.metrics.refresh(tool, "refused-dead");
         logResult(tool, identity.name, "refused-dead", undefined, err.oauthCode);
+        throw err;
+      }
+      // An earlier request for this token has an unknown outcome: it is not sent again. The at-risk alert was raised once, when the ambiguity was found.
+      if (err instanceof RefreshRefused && err.kind === "at-risk") {
+        deps.metrics.refresh(tool, "refused-ambiguous");
+        logResult(tool, identity.name, "refused-ambiguous", undefined, undefined);
         throw err;
       }
       deps.metrics.refresh(tool, err instanceof RefreshRefused ? "refused" : "failed");
@@ -693,7 +703,7 @@ export async function keepAliveOnce(deps: {
         if (err instanceof RefreshGuardRetryable) retryTools.add(tool);
         // Only a dead-grant OAuth code proves the login is gone; any other 400/401 is not enough (as in credentials.ts).
         if (err instanceof OAuthRefreshError && err.revoked && err.refreshFingerprint && err.oauthCode !== undefined && DEAD_REFRESH_CODES.has(err.oauthCode)) revoked.set(key, err.refreshFingerprint);
-        deps.metrics.keepAlive(tool, err instanceof RefreshRefused && err.kind === "dead" ? "refused-dead" : "failed");
+        deps.metrics.keepAlive(tool, err instanceof RefreshRefused && err.kind === "dead" ? "refused-dead" : err instanceof RefreshRefused && err.kind === "at-risk" ? "refused-ambiguous" : "failed");
       }
       const last = lastSuccess.get(key);
       if (last) held[key] = { lastSuccessAt: last };
@@ -783,11 +793,36 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const alerter = createAlerter(hooks.notify ?? stderrNotifier);
   const failedTokens = new Map<string, string>();
   const refreshBackend = hooks.refreshBackend ?? new PgRefreshBackend(dbRoutes.sessionUrl, undefined, dbRoutes.session, undefined, { txSql: dbRoutes.tx, workload: dbWorkload, ...(dbRoutes.split ? { holders: sessionPgPoolMax(process.env) } : {}) });
+  if (refreshBackend instanceof PgRefreshBackend) {
+    const pool = refreshBackend;
+    const replicaName = process.env.HOSTNAME ?? "gateway";
+    // When a refresh finds no free guard connection: who holds them (accounts and how long), never a token.
+    pool.onPoolExhausted = (state) => console.warn(JSON.stringify({ event: "refresh_guard_pool", replica: replicaName, podStartedAt: PROCESS_STARTED_AT, ...state }));
+    metrics.sections.push(() => {
+      const st = pool.poolState();
+      return [
+        "# HELP ais_gateway_refresh_guard_pool_in_use Refresh guard connections held now (one per account being refreshed).",
+        "# TYPE ais_gateway_refresh_guard_pool_in_use gauge",
+        `ais_gateway_refresh_guard_pool_in_use ${st.inUse}`,
+        "# HELP ais_gateway_refresh_guard_pool_max Refresh guard connections this replica may hold at once.",
+        "# TYPE ais_gateway_refresh_guard_pool_max gauge",
+        `ais_gateway_refresh_guard_pool_max ${st.max}`,
+        "# HELP ais_gateway_refresh_guard_pool_waiting Refreshes of other accounts waiting for a free guard connection.",
+        "# TYPE ais_gateway_refresh_guard_pool_waiting gauge",
+        `ais_gateway_refresh_guard_pool_waiting ${st.waiting}`,
+        "# HELP ais_gateway_refresh_guard_pool_oldest_hold_seconds Longest time one guard connection has been held now.",
+        "# TYPE ais_gateway_refresh_guard_pool_oldest_hold_seconds gauge",
+        `ais_gateway_refresh_guard_pool_oldest_hold_seconds ${Math.max(0, ...st.holders.map((h) => h.heldMs)) / 1000}`,
+      ];
+    });
+  }
   // PostgreSQL credential store: this replica's HOME follows the store; refreshes pull and push under the account lock.
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), fileStore: pgCreds?.fileStore === true }) : undefined;
-  const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named }) : undefined;
+  // The keep-alive pass and the heartbeat follow the leader: a change is part of the refresh story (which replica ran the pass).
+  const logLeader = (isLeader: boolean): void => console.info(JSON.stringify({ event: "refresh_leader", leader: isLeader, replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, at: new Date().toISOString() }));
+  const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named, onChange: logLeader }) : undefined;
   metrics.sections.push(() => databaseMetrics.render({ listen: sharedListener.connectionUp, ...(leader ? { leader: leader.connectionUp } : {}) }));
   // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It runs only against a real store, and only when the
   // routes are split (or AIS_DATABASE_HEARTBEAT=1). With the session URL unset no timer and no extra statement exists.
@@ -814,6 +849,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const inflightRefreshes = new Set<Promise<unknown>>();
   /** Logins diagnosed dead, by "tool/name": the refresh-token fingerprint the provider rejected and its OAuth code. Cleared when a new login lands. */
   const deadLogins = new Map<string, { fingerprint: string; code: string }>();
+  /** Logins whose last refresh has an unknown outcome, by "tool/name": the refresh-token fingerprint that is never sent again. Cleared when a new login lands. */
+  const atRiskLogins = new Map<string, { fingerprint: string; reason: string }>();
   /** The newest refresh-token fingerprint seen per login. A change is a new sign-in: the quiet period after a failed usage read ends. */
   const seenGrant = new Map<string, string>();
   const noteGrant = (provider: string, identity: string, fingerprint: string | undefined): void => {
@@ -832,6 +869,13 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     ...(hooks.readGrant ? { readGrant: hooks.readGrant } : {}),
     // The gateway always has a database: a guard failure never refreshes (the file-lock fallback is for a gateway with no database).
     onDegraded: (account, why) => alerter.raise("refresh-guard-degraded", `${account.provider}/${account.identity}`, `the refresh guard is unavailable (${why}); the ${account.provider} login "${account.identity}" is not refreshed until the guard works again, and its current access token is served until it expires`),
+    isStopping: () => draining,
+    onAtRisk: (account, { fingerprint, reason, fresh }) => {
+      const key = `${account.provider}/${account.identity}`;
+      atRiskLogins.set(key, { fingerprint, reason });
+      metrics.loginAtRisk(account.provider, account.identity, true);
+      if (fresh) alerter.raise("login-at-risk", `${key}:${fingerprint}`, `an earlier refresh of the ${account.provider} login "${account.identity}" has an unknown outcome (${reason}); the provider may have rotated its token. The gateway sends no more refresh requests for it. Log back in with: ${loginCommand(account.provider as GatewayProvider, account.identity)}`);
+    },
     onDead: (account, { fingerprint, code, fresh }) => {
       const key = `${account.provider}/${account.identity}`;
       deadLogins.set(key, { fingerprint, code });
@@ -846,6 +890,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     onGrantSeen: (account, fingerprint) => {
       noteGrant(account.provider, account.identity, fingerprint);
       const key = `${account.provider}/${account.identity}`;
+      const risk = atRiskLogins.get(key);
+      if (risk && risk.fingerprint !== fingerprint) {
+        atRiskLogins.delete(key);
+        alerter.recover("login-at-risk", `${key}:${risk.fingerprint}`);
+        metrics.loginAtRisk(account.provider, account.identity, false);
+      }
       const dead = deadLogins.get(key);
       if (!dead || dead.fingerprint === fingerprint) return;
       // A new login (a different refresh token) landed: the marker, the alert and the gauge clear.
@@ -1843,6 +1893,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   if (!mirror) await seedFromHeartbeat();
   /** Dead refresh-token fingerprints the shared journal shows (newer than the account's last success), per "tool/name". Replaced on each seed. */
   let journalDead = new Map<string, string>();
+  /** Fingerprints the journal shows with an unknown outcome and no later refresh, per "tool/name". Replaced on each seed. */
+  let journalAtRisk = new Map<string, string>();
   /**
    * Seeds the last-success gauges, the last-success times and the journal's dead logins from the shared journal, so a restarted
    * replica reports the cluster-wide truth. Runs at start and on every gauge tick; a failure only skips the seed.
@@ -1850,6 +1902,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   async function seedFromJournal(): Promise<void> {
     try {
       const dead = new Map<string, string>();
+      const risk = new Map<string, string>();
       for (const row of (await refreshBackend.summary?.()) ?? []) {
         const key = `${row.provider}/${row.identity}`;
         if (row.refreshed) {
@@ -1860,8 +1913,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           if (!have || have < iso) lastSuccessAt.set(key, iso);
         }
         if (row.error?.outcome === "dead" && (!row.refreshed || row.error.id > row.refreshed.id)) dead.set(key, row.error.oldFp);
+        if (row.atRisk && (!row.refreshed || row.atRisk.id > row.refreshed.id)) risk.set(key, row.atRisk.oldFp);
       }
       journalDead = dead;
+      journalAtRisk = risk;
     } catch {
       // the journal is unreadable now: the gauges fill from this replica's own refreshes until the next tick
     }
@@ -1874,6 +1929,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     const key = `${tool}/${account.name}`;
     const fingerprint = grant.refresh_token !== undefined ? grantFingerprint(grant) : undefined;
     noteGrant(tool, account.name, fingerprint);
+    const risk = atRiskLogins.get(key);
+    if (risk && fingerprint !== undefined && risk.fingerprint !== fingerprint) {
+      // A new login landed (here or on another replica): the at-risk entry and its alert clear on every replica, also on one that never refreshes.
+      atRiskLogins.delete(key);
+      alerter.recover("login-at-risk", `${key}:${risk.fingerprint}`);
+    }
     const dead = deadLogins.get(key);
     if (dead && fingerprint !== undefined && dead.fingerprint !== fingerprint) {
       // A new login landed (here or on another replica): the alert and the marker clear.
@@ -1882,6 +1943,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       if (memberStoreEnabled()) void clearLoginRevoked(tool, account.name).catch(() => undefined);
     }
     const nowDead = deadLogins.get(key)?.fingerprint ?? journalDead.get(key);
+    const nowAtRisk = atRiskLogins.get(key)?.fingerprint ?? journalAtRisk.get(key);
+    metrics.loginAtRisk(tool, account.name, nowAtRisk !== undefined && fingerprint !== undefined && nowAtRisk === fingerprint);
     const lifetime = grantLifetimeSeconds(tool, grant, lastSuccessAt.get(key));
     metrics.loginState(tool, account.name, {
       ...(grant.expires_at !== undefined ? { expiresAtSeconds: grant.expires_at } : {}),
@@ -2221,6 +2284,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
       draining = true;
+      const shutdownStart = Date.now();
+      console.info(JSON.stringify({ event: "refresh_shutdown", phase: "sigterm", replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, inFlightRefreshes: inflightRefreshes.size, newRefreshesStart: false }));
       drainStats.begin();
       drainCtrl.abort();
       // The chat drain starts at once: new prompts are refused and asks end as cancelled. Turns in flight finish. It is awaited below, after the servers stop.
@@ -2263,10 +2328,18 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       }
       // Refreshes and the keep-alive in flight finish (or fail) before the backend that guards them goes away.
       // The pass is given a short ceiling, so the ledger below is always flushed inside the grace period.
-      await Promise.allSettled([...inflightRefreshes]);
+      const waitRefreshes = async (): Promise<void> => {
+        // One deadline counted from SIGTERM (not from the end of the HTTP drain), with a short floor: the refreshes had the whole HTTP drain to finish.
+        const limit = Math.max(hooks.refreshDrainFloorMs ?? 10_000, shutdownStart + (hooks.refreshDrainMs ?? 120_000) - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([Promise.allSettled([...inflightRefreshes]), new Promise<void>((r) => (timer = setTimeout(r, limit)))]);
+        clearTimeout(timer);
+      };
+      await waitRefreshes();
       await Promise.race([Promise.allSettled([keepAliveRun, geminiKeepAliveRun]), new Promise<void>((r) => setTimeout(r, hooks.stopCeilingMs ?? 10_000).unref?.())]);
       // A keep-alive account that was already past its stop check may have started a refresh meanwhile: wait for it too.
-      await Promise.allSettled([...inflightRefreshes]);
+      await waitRefreshes();
+      console.info(JSON.stringify({ event: "refresh_shutdown", phase: "drained", replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, waitedMs: Date.now() - shutdownStart, abandoned: inflightRefreshes.size }));
       // The ledger flush, the relay and the leader lock do not wait for chat turns: a long turn must not hold them until the kill ceiling.
       await ledger.close();
       await otel?.close().catch(() => undefined);

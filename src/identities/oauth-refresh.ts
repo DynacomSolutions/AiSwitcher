@@ -86,10 +86,16 @@ export class OAuthRefreshError extends Error {
   readonly refreshFingerprint?: string;
   /** The OAuth `error` code from the token endpoint's JSON body, when it sent one (for example "invalid_grant"). */
   readonly oauthCode?: string;
-  /** True when the request was sent and no answer came in time: the provider may have processed it (a rotating token may be spent). */
+  /** True when the request was sent and no usable answer came (timeout, or a success answer with an unreadable body): the provider may have processed it (a rotating token may be spent). */
   readonly timedOut: boolean;
-  constructor(message: string, revoked: boolean, refreshFingerprint?: string, oauthCode?: string, timedOut = false) {
+  /** The HTTP status of the token endpoint's answer, when it sent one. */
+  readonly httpStatus?: number;
+  /** Why the outcome is unknown when `timedOut` is true: `timeout`, `reset`, `server-error` or `bad-answer` (a short public name). */
+  readonly unknownKind?: string;
+  constructor(message: string, revoked: boolean, refreshFingerprint?: string, oauthCode?: string, timedOut = false, httpStatus?: number, unknownKind?: string) {
     super(message);
+    if (httpStatus !== undefined) this.httpStatus = httpStatus;
+    if (timedOut) this.unknownKind = unknownKind ?? "timeout";
     this.oauthCode = oauthCode;
     this.timedOut = timedOut;
     this.name = "OAuthRefreshError";
@@ -110,6 +116,37 @@ export const ANTHROPIC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // gi
 export const ANTHROPIC_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 
 export const REFRESH_TIMEOUT_MS = 15_000;
+
+/**
+ * Error codes of a fetch rejection that prove the request never reached the provider: the name did not resolve, the connection was
+ * refused, or the TLS handshake failed before any request byte. Every other rejection after the request may have been sent (a reset,
+ * a broken pipe, a timeout) is an UNKNOWN outcome: the provider may have rotated the token.
+ */
+const NOT_SENT_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ConnectionRefused", "FailedToOpenSocket", "ENETUNREACH", "EHOSTUNREACH",
+  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_NOT_YET_VALID", "CERT_UNTRUSTED",
+]);
+
+function errorCodes(err: unknown): string[] {
+  const out: string[] = [];
+  for (let e: unknown = err, depth = 0; e && typeof e === "object" && depth < 4; e = (e as { cause?: unknown }).cause, depth += 1) {
+    const c = (e as { code?: unknown }).code;
+    if (typeof c === "string") out.push(c);
+  }
+  return out;
+}
+
+/** True when the rejection proves nothing was sent. Anything else after a request went out is an unknown outcome. */
+export function fetchRejectionSentNothing(err: unknown): boolean {
+  return errorCodes(err).some((c) => NOT_SENT_CODES.has(c));
+}
+
+/** The outcome kind of a fetch rejection that may have been sent, or undefined when it provably was not. */
+export function unknownKindOfRejection(err: unknown): string | undefined {
+  if (fetchRejectionSentNothing(err)) return undefined;
+  return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError") ? "timeout" : "reset";
+}
 
 export type FetchImpl = typeof fetch;
 
@@ -156,33 +193,52 @@ export async function postRefreshTokenGrant(
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: new URLSearchParams(body),
       signal: AbortSignal.timeout(deps.timeoutMs ?? REFRESH_TIMEOUT_MS),
+      // A token endpoint never redirects. Following one would send the refresh token to another place, or send it again and again.
+      redirect: "error",
     });
   } catch (err) {
-    const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+    const kind = unknownKindOfRejection(err);
     throw new OAuthRefreshError(
       `token endpoint unreachable: ${err instanceof Error ? err.message : String(err)}`,
       false,
       undefined,
       undefined,
-      timedOut,
+      kind !== undefined,
+      undefined,
+      kind,
     );
   }
   let parsed: TokenResponseWire = {};
+  let bodyUnreadable = false;
   try {
-    parsed = (await response.json()) as TokenResponseWire;
+    const wire = (await response.json()) as unknown;
+    // An empty body, `null` or a bare value is no token answer; it is treated as unreadable (never as an object to read fields from).
+    if (wire !== null && typeof wire === "object" && !Array.isArray(wire)) parsed = wire as TokenResponseWire;
+    else bodyUnreadable = true;
   } catch {
     // A non-JSON error body is fine; the status check below reports it.
+    bodyUnreadable = true;
+  }
+  if (response.ok && bodyUnreadable) {
+    // The provider accepted the request (HTTP 2xx) but its answer never arrived whole (the timeout also covers the body, or the
+    // connection broke): it may have rotated the refresh token and the new one is lost. Same as a timeout: outcome unknown.
+    throw new OAuthRefreshError("token endpoint answered success but the body could not be read; the outcome of the refresh is unknown", false, undefined, undefined, true, undefined, "bad-answer");
   }
   if (!response.ok) {
     const code = oauthErrorCode(parsed);
     // Unchanged for the RFC string shape. The object shape ({ error: { code } }) marks revoked only for the dead codes, so AIS's own refresher keeps its old behaviour for invalid_client.
     const legacyCode = typeof parsed.error === "string" ? parsed.error : undefined;
     const revoked = response.status === 400 || response.status === 401 || legacyCode === "invalid_grant" || legacyCode === "invalid_client" || (code !== undefined && DEAD_REFRESH_CODES.has(code));
+    // A 5xx (an origin error, or an edge in front of it such as 502, 504 or 520-524) may come after the origin rotated the token.
+    const serverSide = response.status >= 500;
     throw new OAuthRefreshError(
       `token refresh rejected (HTTP ${response.status}${code ? ` ${code}` : ""})`,
       revoked,
       undefined,
       code,
+      serverSide,
+      response.status,
+      serverSide ? "server-error" : undefined,
     );
   }
   return parsed;
@@ -235,7 +291,8 @@ export function grantFromTokenResponse(
   response: TokenResponseWire,
   nowSeconds: number,
 ): OAuthGrant {
-  if (!response.access_token) throw new OAuthRefreshError("token refresh returned no access_token", false);
+  // A success answer without an access token may still carry a rotated refresh token that is lost: unknown outcome.
+  if (!response.access_token) throw new OAuthRefreshError("token refresh returned no access_token", false, undefined, undefined, true, undefined, "bad-answer");
   return {
     access_token: response.access_token,
     refresh_token: response.refresh_token ?? previous.refresh_token,
@@ -838,6 +895,16 @@ export interface OAuthRefreshOptions {
    * about to be spent. Throwing aborts the refresh with nothing sent. The gateway's refresh guard journals its claim here.
    */
   beforePost?: (info: { fingerprint: string }) => Promise<void>;
+  /** Called around the token request (never carries a token): the gateway logs and journals each step from it. */
+  observer?: RefreshObserver;
+}
+
+/** What the token request looked like, for the refresh lifecycle log. No token, no URL, no fingerprint. */
+export interface RefreshObserver {
+  /** Right before the request is sent. */
+  onSend?(info: { timeoutMs: number }): void;
+  /** When the request ended: an answer (`status`), a timeout, or a failure. `rotated` is true when a new refresh token came back. */
+  onResponse?(info: { durationMs: number; ok: boolean; status?: number; code?: string; timedOut: boolean; rotated: boolean }): void;
 }
 
 /** Refreshes one identity's OAuth grant for one tool: picks the freshest
@@ -1049,6 +1116,8 @@ async function refreshGrantUnlocked(
   }
   await options.beforePost?.({ fingerprint: beforeFingerprint });
   let grant: OAuthGrant;
+  const sentAt = Date.now();
+  options.observer?.onSend?.({ timeoutMs: REFRESH_TIMEOUT_MS });
   try {
     if (tool === "kimi") {
       const next = await refreshKimiOAuthToken(freshest.grant, { fetchImpl: options.fetchImpl });
@@ -1088,7 +1157,16 @@ async function refreshGrantUnlocked(
       );
       grant = grantFromTokenResponse(freshest.grant, response, nowSeconds());
     }
+    options.observer?.onResponse?.({ durationMs: Date.now() - sentAt, ok: true, timedOut: false, rotated: grant.refresh_token !== undefined && grant.refresh_token !== freshest.grant.refresh_token });
   } catch (err) {
+    options.observer?.onResponse?.({
+      durationMs: Date.now() - sentAt,
+      ok: false,
+      timedOut: err instanceof OAuthRefreshError && err.timedOut,
+      rotated: false,
+      ...(err instanceof OAuthRefreshError && err.httpStatus !== undefined ? { status: err.httpStatus } : {}),
+      ...(err instanceof OAuthRefreshError && err.oauthCode !== undefined ? { code: err.oauthCode.slice(0, 64) } : {}),
+    });
     if (err instanceof OAuthRefreshError && err.revoked) {
       // Keep the provider's own answer in the message: "is it really
       // revoked, or a bug in our request?" is the first question anyone
@@ -1099,6 +1177,11 @@ async function refreshGrantUnlocked(
         beforeFingerprint,
         err.oauthCode,
       );
+    }
+    // Anything else that fails after the request went out (a bug in the answer mapping, a raw TypeError) is an unknown outcome:
+    // the provider may have rotated the token. It must never reach the guard as a plain failure that allows a resend.
+    if (!(err instanceof OAuthRefreshError)) {
+      throw new OAuthRefreshError("token request ended with an unexpected error; the outcome of the refresh is unknown", false, undefined, undefined, true, undefined, "bad-answer");
     }
     throw err;
   }

@@ -320,5 +320,51 @@ if (!url && process.env.CI && !optOut) {
       await lock.release();
       expect(rows.map((r) => r.outcome)).toEqual(["refreshed"]);
     });
+
+    test("claim and result rows keep replica, pod start and sequence; an attempt row fills in step by step and the view hides nothing secret", async () => {
+      await prepare();
+      const backend = open();
+      const lock = await backend.acquire(account, 1000);
+      const id = await lock.claim("aaaa1111", "pod-a:1", { replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z", seq: 7 });
+      await lock.resolve(id, "interrupted", undefined, "timeout", { replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z", seq: 8 });
+      const rows = await lock.recentByFp!("aaaa1111", 5);
+      await lock.release();
+      expect(rows[0]).toMatchObject({ replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z", seq: 7, resolvedReplica: "pod-a", resolvedSeq: 8, outcome: "interrupted", code: "timeout" });
+      expect((await backend.summary())[0]?.atRisk?.oldFp).toBe("aaaa1111");
+      const attempt = { attemptId: crypto.randomUUID(), provider: account.provider, identity: account.identity, replica: "pod-a", podStartedAt: "2026-12-06T00:00:00.000Z" };
+      await backend.recordAttempt!({ ...attempt, claimTs: new Date().toISOString(), oldFp: "aaaa1111" });
+      await backend.recordAttempt!({ ...attempt, outcome: "interrupted", reason: "timeout", status: 504 });
+      const admin = new SQL(url as string);
+      try {
+        const [row] = await admin`SELECT * FROM gateway_refresh_attempts_v WHERE attempt_id = ${attempt.attemptId}`;
+        expect(row).toMatchObject({ outcome: "interrupted", old_fp: "aaaa1111", status: 504, replica: "pod-a" });
+        expect(row.claim_ts).toBeTruthy();
+        await admin`DELETE FROM gateway_refresh_attempts WHERE attempt_id = ${attempt.attemptId}`;
+      } finally {
+        await admin.close();
+      }
+    });
+
+    test("waiters of one busy login take no guard connection, so other logins still refresh; exhaustion logs the pool", async () => {
+      await prepare();
+      const small = new PgRefreshBackend(url as string, undefined, undefined, 3, { holders: 1 });
+      opened.push(small);
+      const states: unknown[] = [];
+      small.onPoolExhausted = (st) => void states.push(st);
+      const held = await small.acquire(account, 1000);
+      // Five more callers for the SAME login queue in process: none takes the single slot.
+      const same = Array.from({ length: 5 }, () => small.acquire(account, 300).then(() => "got", () => "timeout"));
+      expect(small.poolState()).toMatchObject({ inUse: 1, max: 1, waiting: 0 });
+      expect(await Promise.all(same)).toEqual(Array(5).fill("timeout"));
+      expect(states).toHaveLength(0);
+      // A different login finds the pool full and logs who holds it.
+      await expect(small.acquire({ provider: "codex", identity: "other" }, 200)).rejects.toMatchObject({ timedOut: true });
+      expect(states).toHaveLength(1);
+      expect((states[0] as { holders: Array<{ account: string }> }).holders[0]?.account).toBe("claude/pg-acct");
+      await held.release();
+      const next = await small.acquire({ provider: "codex", identity: "other" }, 1000);
+      await next.release();
+      expect(small.poolState().inUse).toBe(0);
+    });
   });
 }
