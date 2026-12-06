@@ -2279,14 +2279,14 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     const archiveEnv = { ...process.env, AIS_GATEWAY_DATABASE_URL: opts.databaseUrl };
     const archive = readerConfigFromEnv(archiveEnv);
     if (!archive) {
-      console.warn(JSON.stringify({ event: "usage_restore_20261206_unavailable", missing: missingReaderSettings(archiveEnv) }));
+      console.warn(JSON.stringify({ event: `usage_restore_${restorePass.suffix}_unavailable`, missing: missingReaderSettings(archiveEnv) }));
     } else {
       const read = new KimiUsageArchive(sharedSql, new S3ObjectStore(archive.store), archive.ageIdentity);
       const restore = new UsageRestore(sharedSql, read, restoreMode === "dry-run", console.warn, undefined, restorePass);
       const canRestore = (): boolean => warmed && !draining && (!leader || leader.isLeader());
       usageRestoreTimer = setInterval(() => {
         if (usageRestoreRun || toolsRollupRunning || !canRestore() || ledger.depth > 100) return;
-        usageRestoreRun = runUsageRestoreTick(() => restore.tick(now(), canRestore), console.warn).then((pending) => {
+        usageRestoreRun = runUsageRestoreTick(() => restore.tick(now(), canRestore), console.warn, restorePass.suffix).then((pending) => {
           if (!pending) clearInterval(usageRestoreTimer);
         }).finally(() => { usageRestoreRun = undefined; });
       }, 2_000);

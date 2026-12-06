@@ -39,6 +39,12 @@ describe("Kimi usage restore matching", () => {
     for (const value of [undefined, "", "0", "1", "APPLY"]) expect(usageRestoreMode(value)).toBeUndefined();
   });
 
+  test("the failed event carries the second-pass suffix", async () => {
+    const log: string[] = [];
+    await runUsageRestoreTick(async () => { throw new TypeError("SYNTHETIC_FIXTURE_private_error"); }, (line) => log.push(line), SECOND_PASS.suffix);
+    expect(JSON.parse(log[0]!)).toMatchObject({ event: "usage_restore_20261207_failed" });
+  });
+
   test("an unexpected tick error logs a safe class and keeps the scheduler running", async () => {
     let runs = 0;
     const log: string[] = [];

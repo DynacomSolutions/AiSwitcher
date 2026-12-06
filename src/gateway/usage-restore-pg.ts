@@ -119,12 +119,12 @@ function describeFailure(error: unknown, stage: string): ClassifiedFailure {
 }
 
 /** Keep the gateway interval alive if a tick throws outside its window and checkpoint handlers. */
-export async function runUsageRestoreTick(tick: () => Promise<boolean>, log: (line: string) => void): Promise<boolean> {
+export async function runUsageRestoreTick(tick: () => Promise<boolean>, log: (line: string) => void, suffix: RestorePass["suffix"] = FIRST_PASS.suffix): Promise<boolean> {
   try {
     return await tick();
   } catch (error) {
     const { errorClass, message } = describeFailure(error, "tick");
-    log(JSON.stringify({ event: "usage_restore_20261206_failed", errorClass, message }));
+    log(JSON.stringify({ event: `usage_restore_${suffix}_failed`, errorClass, message }));
     return true;
   }
 }
