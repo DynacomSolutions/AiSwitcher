@@ -51,7 +51,7 @@ import { withGeminiUsage } from "./gemini-quota.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
-import { isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
+import { closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
 import { createGatewayApp, markGatewayResponse, styleForPath, type GatewayDeps } from "./app.ts";
 import { authBrowserToken } from "./browser/auth.ts";
 import { BrowserHub, type HubOptions } from "./browser/hub.ts";
@@ -1833,7 +1833,11 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           if (rt.kind === "refused") return markGatewayResponse(rt.res);
           if (rt.kind === "upgrade") {
             const protocolHeaders = rt.protocol ? { "sec-websocket-protocol": rt.protocol } : undefined;
-            if (srv.upgrade(req, { data: rt.session, ...(protocolHeaders ? { headers: protocolHeaders } : {}) } as never)) return undefined as unknown as Response;
+            if (srv.upgrade(req, { data: rt.session, ...(protocolHeaders ? { headers: protocolHeaders } : {}) } as never)) {
+              logRealtimeUpgrade((line) => console.info(line), rt.session, true);
+              return undefined as unknown as Response;
+            }
+            logRealtimeUpgrade((line) => console.info(line), rt.session, false);
             try {
               rt.session.upstream.close();
             } catch {
@@ -2308,6 +2312,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       const chatDrain = chat?.broker.drain().catch(() => undefined);
       usageGate.drain();
       hub.closeAll(1012);
+      closeAllRealtime(1012);
       wake?.();
       clearInterval(alertTimer);
       clearInterval(keepAliveTimer);

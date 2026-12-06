@@ -1352,7 +1352,7 @@ speech call is not a model call); the daily token cap does.
     upstream socket with the member's own login and `chatgpt-account-id` (client credential headers and `Sec-WebSocket-*` are
     replaced), then accepts the client socket and relays frames unchanged. No frame is read or logged; one `request` line
     (`reason: codex:realtime`, status 101, or the refusal) is written. Other apps and paths never upgrade. UNPROVEN live: the upstream
-    path is the one codex builds from its provider base (`<base>/v1/realtime`). Read the line `"reason":"codex:realtime"` in the gateway log.
+    path is the one codex builds from its provider base (`<base>/v1/realtime`). The drain closes every open relay with 1012 (`closeAllRealtime`). A session counts once against the side daily limit and obeys the daily token cap (429). The local route (`127.0.0.1:47140`) strips `upgrade`, so voice works only when the client connects to the gateway directly; the local route logs one warning line when an upgrade arrives. No ledger row per voice session yet (follow-up). Read the line `"reason":"codex:realtime"` in the gateway log.
   - **kimi** `GET /usages` (`api.kimi.com/coding/v1/usages`), **zai** `GET /api/monitor/*` (`api.z.ai`), **opencode**
     `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`, or the xAI
     host under the `/xai/` prefix): forwarded with the member's login.

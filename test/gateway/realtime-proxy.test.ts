@@ -54,8 +54,8 @@ afterEach(async () => {
   for (const g of gateways) await g.stop().catch(() => undefined);
 });
 
-async function boot(token: { value: string }) {
-  await store.putApp(codexApp);
+async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, over: Partial<GatewayHooks> = {}) {
+  await store.putApp({ ...codexApp, ...extra });
   const t = generateToken();
   token.value = t.token;
   await store.addToken({ app: codexApp.name, prefix: t.prefix, hash: t.hash, createdAt: codexApp.createdAt });
@@ -76,6 +76,7 @@ async function boot(token: { value: string }) {
     refreshIntervalMs: 3_600_000,
     exit: () => undefined,
     drain: { settleQuietMs: 30, settleMaxMs: 300 },
+    ...over,
     realtimeConnect: (url, headers, protocols) => {
       // Fake ChatGPT: the wss URL of ChatGPT is mapped to the local server, the path and query kept.
       const u = new URL(url);
@@ -154,5 +155,71 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
     const res = await fetch(`http://127.0.0.1:${g.port}/voice/ais/app`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } });
     expect(upgrades).toHaveLength(0);
     expect(res.status).toBe(200);
+  });
+
+  test("drain: stop() closes an open voice relay (client 1012, upstream gone) and returns", async () => {
+    const token = { value: "" };
+    const g = await boot(token);
+    const ws = await open(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, { authorization: `Bearer ${token.value}` });
+    const code = new Promise<number>((r) => (ws.onclose = (e) => r(e.code)));
+    ws.send("x");
+    const t0 = Date.now();
+    await g.stop();
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(await code).toBe(1012);
+  });
+
+  test("a client close of 1001 reaches ChatGPT as 1001, not 1011", async () => {
+    chatgpt.stop(true);
+    let serverSideCode: number | undefined;
+    chatgpt = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req, srv) => (srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 })), websocket: { message() {}, close(_ws, code) { serverSideCode = code; } } });
+    const token = { value: "" };
+    const g = await boot(token);
+    const ws = await open(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, { authorization: `Bearer ${token.value}` });
+    ws.close(1001);
+    const end = Date.now() + 3000;
+    while (serverSideCode === undefined && Date.now() < end) await Bun.sleep(10);
+    expect(serverSideCode).toBe(1001);
+  });
+
+  test("a malformed % escape in the app name does not throw", async () => {
+    const token = { value: "" };
+    const g = await boot(token);
+    const res = await fetch(`http://127.0.0.1:${g.port}/%E0%A4%A/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY } });
+    expect([401, 404]).toContain(res.status);
+  });
+
+  test("over the daily token cap: refused with 429, nothing reaches ChatGPT; under the cap it opens", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { dailyTokens: 100 });
+    await store.appendUsage([{ ts: new Date().toISOString(), app: "voice", provider: "codex", identity: "id1", inputTokens: 80, outputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false, routeKind: "model" } as never]);
+    const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } });
+    expect(res.status).toBe(429);
+    expect(upgrades).toHaveLength(0);
+  });
+
+  test("under the daily token cap a voice session opens", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { dailyTokens: 1_000_000 });
+    const ws = await open(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, { authorization: `Bearer ${token.value}` });
+    ws.close();
+    expect(upgrades).toHaveLength(1);
+  });
+
+  test("the side daily limit counts each voice session once and refuses over it", async () => {
+    const prior = process.env.AIS_GATEWAY_SIDE_DAILY_LIMIT;
+    process.env.AIS_GATEWAY_SIDE_DAILY_LIMIT = "1";
+    try {
+      const token = { value: "" };
+      const g = await boot(token);
+      const ws = await open(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, { authorization: `Bearer ${token.value}` });
+      ws.close();
+      const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } });
+      expect(res.status).toBe(429);
+      expect(upgrades).toHaveLength(1);
+    } finally {
+      if (prior === undefined) delete process.env.AIS_GATEWAY_SIDE_DAILY_LIMIT;
+      else process.env.AIS_GATEWAY_SIDE_DAILY_LIMIT = prior;
+    }
   });
 });

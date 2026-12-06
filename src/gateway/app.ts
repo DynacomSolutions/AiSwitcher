@@ -2868,7 +2868,7 @@ function pathAllowed(rest: string, style: ApiStyle): boolean {
   return !/%2f|%5c|%2e/i.test(rest);
 }
 
-function decodeSegment(s: string): string {
+export function decodeSegment(s: string): string {
   try {
     return decodeURIComponent(s);
   } catch {

@@ -11,10 +11,12 @@
  */
 import { chooseAccountMember, newAccountState, type AccountState } from "./account.ts";
 import { adapterFor } from "./providers/index.ts";
-import { upstreamHeaders, queryCarriesToken, type GatewayDeps } from "./app.ts";
+import { decodeSegment, upstreamHeaders, queryCarriesToken, type GatewayDeps } from "./app.ts";
+import { dayStartIct } from "./caps.ts";
+import { fallbackCount } from "./side-count.ts";
 import { extractToken } from "./auth.ts";
 import { providerError } from "./errors.ts";
-import { collapseSlashes, realtimeSocketUrl } from "./routes.ts";
+import { collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./routes.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 
@@ -24,8 +26,10 @@ export interface RealtimeSession {
   upstream: WebSocket;
   app: string;
   identity: string;
-  /** Frames that arrive from the client before the upstream socket is open are never lost: the upstream is open before the upgrade. */
+  /** True once either side has closed: no further frame is relayed. */
   closed: boolean;
+  /** The client socket, set when it opens. The drain closes it with 1012. */
+  client?: RelaySocket;
 }
 
 export type RealtimePrep =
@@ -41,6 +45,77 @@ const defaultConnect: ConnectUpstream = (url, headers, protocols) => {
   const init = { headers, ...(protocols.length > 0 ? { protocols } : {}) } as unknown as string[];
   return new WebSocket(url, init as never);
 };
+
+/** Live relay sessions. The drain closes them (they are not pending requests, so `waitIdle` never sees them). */
+const live = new Set<RealtimeSession>();
+export const liveRealtimeCount = (): number => live.size;
+
+/** Closes every relay at the start of a drain: the client with 1012 (it reconnects to another replica), the upstream with 1001. */
+export function closeAllRealtime(code = 1012): void {
+  for (const s of [...live]) {
+    s.closed = true;
+    live.delete(s);
+    try {
+      s.client?.close(code, "service restart");
+    } catch {
+      // already closed
+    }
+    try {
+      s.upstream.close(1001);
+    } catch {
+      // already closed
+    }
+  }
+}
+
+/** Side-count fallback while the store cannot answer. */
+const sideFallback = new Map<string, number>();
+
+/** The same two daily checks as the account and model routes. Returns a 429 answer, or undefined when the session may open. */
+async function dailyRefusal(deps: GatewayDeps, app: { name: string; dailyTokens?: number; style: import("./types.ts").ApiStyle }): Promise<Response | undefined> {
+  if (app.dailyTokens !== undefined) {
+    let used = 0;
+    try {
+      used = await deps.store.usageSince(app.name, dayStartIct(deps.now()));
+    } catch {
+      deps.metrics.failOpen(app.name, "cap_check_failed");
+    }
+    if (used >= app.dailyTokens) {
+      deps.metrics.rejection(app.name, "daily_cap");
+      return providerError(app.style, 429, "daily token cap reached", "daily_cap");
+    }
+  }
+  const limit = deps.sideDailyLimit ?? sideDailyLimitFromEnv();
+  if (limit !== undefined) {
+    const day = new Date(dayStartIct(deps.now()).getTime() + 7 * 3_600_000).toISOString().slice(0, 10);
+    let n: number | undefined;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 5_000);
+    try {
+      n = await deps.store.bumpSideCount(app.name, day, ctl.signal);
+      deps.sideCountHealth?.(true);
+    } catch {
+      n = undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (n === undefined) {
+      deps.metrics.failOpen(app.name, "side_count_failed");
+      deps.sideCountHealth?.(false);
+      n = fallbackCount(sideFallback, app.name, day);
+    }
+    if (n > limit) {
+      deps.metrics.rejection(app.name, "daily_cap");
+      return providerError(app.style, 429, "daily limit for list, search and speech calls reached", "side_daily_cap");
+    }
+  }
+  return undefined;
+}
+
+/** Logs the end of a successful handshake: the server calls it after the client upgrade works. */
+export function logRealtimeUpgrade(log: (line: string) => void, s: RealtimeSession, ok: boolean): void {
+  log(JSON.stringify({ event: "request", app: s.app, provider: "codex", identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason: "codex:realtime" }));
+}
 
 export const REALTIME_CONNECT_TIMEOUT_MS = 15_000;
 
@@ -102,7 +177,8 @@ export async function prepareRealtime(
   const url = new URL(req.url);
   const slash = url.pathname.indexOf("/", 1);
   if (slash === -1) return { kind: "none" };
-  const appName = decodeURIComponent(url.pathname.slice(1, slash));
+  const appName = decodeSegment(url.pathname.slice(1, slash));
+  if (appName === "") return { kind: "none" };
   const rest = collapseSlashes(url.pathname.slice(slash));
   let app;
   try {
@@ -127,9 +203,14 @@ export async function prepareRealtime(
     deps.metrics.authFailure("bad-token", app.name);
     return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
   }
+  const capped = await dailyRefusal(deps, app);
   const done = (status: number, identity: string, reason: string): void => {
     log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: "meta", status: status < 400 ? "ok" : "rejected", http: status, reason, ...(status >= 400 ? { method: "GET", path: url.pathname } : {}) }));
   };
+  if (capped) {
+    done(429, "-", "codex:realtime");
+    return { kind: "refused", res: capped };
+  }
   const state = opts.state ?? newAccountState();
   const ctrl = new AbortController();
   const areq = { app, deps, state, op: "forward" as const, method: "GET", url: target, search: "", headers: req.headers, body: undefined, style, signal: ctrl.signal };
@@ -151,7 +232,6 @@ export async function prepareRealtime(
     for (const name of [...headers.keys()]) if (name.startsWith("sec-websocket-")) headers.delete(name);
     headers.delete("accept-encoding");
     const upstream = await connectOnce(opts.connect ?? defaultConnect, target + url.search, Object.fromEntries(headers.entries()), protocols, opts.timeoutMs ?? REALTIME_CONNECT_TIMEOUT_MS);
-    done(101, member, "codex:realtime");
     return { kind: "upgrade", session: { kind: "realtime", upstream, app: app.name, identity: member, closed: false }, protocol: upstream.protocol || undefined };
   } catch (err) {
     const code = err instanceof GatewayCredentialError ? 409 : 502;
@@ -167,11 +247,13 @@ export interface RelaySocket {
   close(code?: number, reason?: string): void;
 }
 
-const closeCode = (code: number): number => (code === 1000 || (code >= 3000 && code <= 4999) ? code : 1011);
+const closeCode = (code: number): number => (code === 1000 || code === 1001 || code === 1012 || code === 1013 || (code >= 3000 && code <= 4999) ? code : 1011);
 
 /** Wires the upstream socket to the client socket once the client socket is open. */
 export function relayOpen(ws: RelaySocket): void {
   const s = ws.data;
+  s.client = ws;
+  live.add(s);
   s.upstream.addEventListener("message", (e: MessageEvent) => {
     if (s.closed) return;
     try {
@@ -183,6 +265,7 @@ export function relayOpen(ws: RelaySocket): void {
   s.upstream.addEventListener("close", (e: CloseEvent) => {
     if (s.closed) return;
     s.closed = true;
+    live.delete(s);
     try {
       ws.close(closeCode(e.code), "");
     } catch {
@@ -192,6 +275,7 @@ export function relayOpen(ws: RelaySocket): void {
   s.upstream.addEventListener("error", () => {
     if (s.closed) return;
     s.closed = true;
+    live.delete(s);
     try {
       ws.close(1011, "");
     } catch {
@@ -212,6 +296,7 @@ export function relayMessage(ws: RelaySocket, data: string | Buffer | ArrayBuffe
 
 export function relayClose(ws: RelaySocket, code?: number): void {
   const s = ws.data;
+  live.delete(s);
   if (s.closed) return;
   s.closed = true;
   try {
