@@ -432,7 +432,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   hono.onError((e, c) => {
     // Never silent: a missing table or a lost database must show in the log and, for console job routes, in a counter.
     const name = e instanceof Error ? e.name : "Error";
-    console.error(JSON.stringify({ event: "admin_error", method: c.req.method, path: c.req.path.replace(/[^/]+(?=\/(lease|release|report|mode)$)/, ":job"), error: name }));
+    console.error(JSON.stringify({ event: "admin_error", method: c.req.method, path: c.req.routePath, error: name }));
     if (c.req.path.startsWith("/console-jobs")) deps.metrics?.consoleJobError?.();
     return err(503, "store unavailable");
   });

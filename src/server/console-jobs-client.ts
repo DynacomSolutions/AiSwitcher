@@ -1,4 +1,4 @@
-import { CONSOLE_JOBS, failsClosed, LEASE_DEFAULT_MS, type ConsoleJob, type ConsoleJobMode, type ConsoleJobReport } from "../gateway/console-jobs.ts";
+import { CONSOLE_JOBS, failsClosed, LEASE_DEFAULT_MS, type ConsoleJob, type ConsoleJobReport } from "../gateway/console-jobs.ts";
 
 /**
  * Console side of the job leases (docs/agents/console-web.md, "Console jobs in the gateway"). It reads NO host file: the gateway admin
@@ -11,9 +11,12 @@ import { CONSOLE_JOBS, failsClosed, LEASE_DEFAULT_MS, type ConsoleJob, type Cons
  */
 
 export type JobGate =
-  | { allow: true; generation: number; mode: ConsoleJobMode }
+  /** `remainingMs` is the database-clock time left at answer time; `deadline` is `performance.now()` at send plus that, a monotonic local deadline. */
+  | { allow: true; generation: number; mode: "on"; remainingMs: number; deadline: number }
   | { allow: true; degraded: string; mode: "on" }
   | { allow: false; holder: string }
+  /** A renewal came back refused or with another generation: this holder no longer owns the lease. The run must stop. */
+  | { allow: false; lost: true }
   | { allow: false; degraded: string };
 
 export interface ConsoleJobsClientDeps {
@@ -79,15 +82,23 @@ export class ConsoleJobsClient {
   /** Takes or renews the lease. A holder renews with the generation it holds. */
   async acquire(job: ConsoleJob, ttlMs: number = LEASE_DEFAULT_MS): Promise<JobGate> {
     const held = this.generations.get(job);
+    const sent = performance.now();
     const r = await this.call(`/console-jobs/${job}/lease`, { holder: this.holder, ttlMs, ...(held === undefined ? {} : { generation: held }) });
     if ("degraded" in r) return this.unconfirmed(job, r.degraded);
     const { status, json } = r;
-    if (status === 200 && json.granted === true && typeof json.generation === "number") {
+    if (status === 200 && json.granted === true && typeof json.generation === "number" && typeof json.remainingMs === "number") {
+      if (held !== undefined && json.generation !== held) {
+        // A renewal must keep its generation. Another one means a new lease took over: never run on it.
+        this.generations.delete(job);
+        return { allow: false, lost: true };
+      }
       this.generations.set(job, json.generation);
-      return { allow: true, generation: json.generation, mode: json.mode === "observe" ? "observe" : "on" };
+      // `observe` is a shadow mode of the gateway runner only. A console job always runs for real: the mode is never passed on.
+      return { allow: true, generation: json.generation, mode: "on", remainingMs: json.remainingMs, deadline: sent + json.remainingMs };
     }
     if (status === 200 && json.granted === false) {
       this.generations.delete(job);
+      if (held !== undefined) return { allow: false, lost: true };
       // The database says whether the lease is live. A live lease of another holder is a deny. A dead one is a stale answer.
       if (json.active === true && typeof json.remainingMs === "number" && json.remainingMs > 0 && typeof json.holder === "string" && json.holder) return { allow: false, holder: json.holder };
       return this.unconfirmed(job, "stale lease answer");
@@ -120,5 +131,5 @@ export class ConsoleJobsClient {
   }
 }
 
-/** The jobs this client knows; a test checks that it matches what `startLocalConsoleJobs` starts. */
+/** The jobs this client knows (the whole job table). */
 export const CLIENT_JOBS: readonly ConsoleJob[] = CONSOLE_JOBS;

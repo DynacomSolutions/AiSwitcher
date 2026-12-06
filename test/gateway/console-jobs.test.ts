@@ -121,6 +121,22 @@ describe("console job lease routes: duplicate holders, tokens, modes, errors", (
     expect(lines.join("\n")).toContain("admin_error");
   });
 
+  test("every starter in startLocalConsoleJobs maps to one job of the table", async () => {
+    const src = await Bun.file(new URL("../../src/server/serve.ts", import.meta.url)).text();
+    const body = src.slice(src.indexOf("async function startLocalConsoleJobs("));
+    const markers: Record<string, string> = {
+      "auth-refresh": "scheduler.start()", "spend-guard": "spendGuard.start()", "pool-swap": "claudeSwap.start()", "reset-expiry-push": "resetExpiryPush.start()",
+      "gateway-apps": "gatewayEnsure.start()", "model-price-refresh": "startModelPriceRefresh()", "usage-caches": "startManaged",
+    };
+    for (const [job, marker] of Object.entries(markers)) {
+      expect(CONSOLE_JOBS as readonly string[]).toContain(job);
+      expect(body).toContain(marker);
+    }
+    // A job added to the table without a starter marker here (or the reverse) fails this count: add the marker above.
+    expect(CONSOLE_JOBS.length).toBe(Object.keys(markers).length + 1); // + gemini-registry (a one-shot join, no start call)
+    expect(body).toContain("Gemini account registry");
+  });
+
   test("the job table lists every console starter with an explicit policy", () => {
     expect([...CONSOLE_JOBS].sort()).toEqual(["auth-refresh", "gateway-apps", "gemini-registry", "model-price-refresh", "pool-swap", "reset-expiry-push", "spend-guard", "usage-caches"]);
     expect(CONSOLE_JOBS.filter(failsClosed).sort()).toEqual(["auth-refresh", "pool-swap", "reset-expiry-push"]);
@@ -231,12 +247,56 @@ describe("console jobs client: host files, failure policy, database clock, holde
     const viaApp = ((u: string, init?: RequestInit) => app.request(u, init)) as unknown as typeof fetch;
     const a = client(viaApp);
     const b = client(viaApp);
-    expect(await a.acquire("gateway-apps")).toEqual({ allow: true, generation: 1, mode: "on" });
-    expect(await a.acquire("gateway-apps")).toEqual({ allow: true, generation: 1, mode: "on" });
+    expect(await a.acquire("gateway-apps")).toMatchObject({ allow: true, generation: 1, mode: "on" });
+    expect(await a.acquire("gateway-apps")).toMatchObject({ allow: true, generation: 1, mode: "on" });
     expect(await b.acquire("gateway-apps")).toEqual({ allow: false, holder: a.holder });
     expect(await a.report("gateway-apps", 1, { status: "ok" })).toBe(true);
     expect(await a.release("gateway-apps", 1)).toBe(true);
-    expect(await b.acquire("gateway-apps")).toEqual({ allow: true, generation: 2, mode: "on" });
+    expect(await b.acquire("gateway-apps")).toMatchObject({ allow: true, generation: 2, mode: "on" });
+  });
+
+  test("observe is a gateway-runner shadow mode: the console client always receives on, with the database remainingMs and a local deadline", async () => {
+    const jobs = new MemoryConsoleJobStore();
+    await jobs.setMode("auth-refresh", "observe");
+    const app = createAdminApp({ store: new CachedGatewayStore(new MemoryGatewayStore()), adminToken: ADMIN, now: () => new Date(), consoleJobs: jobs });
+    const viaApp = ((u: string, init?: RequestInit) => app.request(u, init)) as unknown as typeof fetch;
+    const before = performance.now();
+    const g = await client(viaApp).acquire("auth-refresh", 30_000);
+    expect(g).toMatchObject({ allow: true, mode: "on", remainingMs: 30_000 });
+    if (!("generation" in g)) throw new Error("expected a lease");
+    expect(g.deadline).toBeGreaterThanOrEqual(before + 30_000);
+    expect(g.deadline).toBeLessThan(performance.now() + 30_000 + 1);
+  });
+
+  test("a renewal that comes back with another generation, or refused, is a lost lease", async () => {
+    let answer: Record<string, unknown> = { granted: true, job: "pool-swap", holder: "h", generation: 3, leaseExpiresAt: "2026-12-07T00:00:00.000Z", active: true, remainingMs: 60_000, mode: "on" };
+    const c = client((async () => Response.json(answer)) as unknown as typeof fetch);
+    expect(await c.acquire("pool-swap")).toMatchObject({ allow: true, generation: 3 });
+    answer = { ...answer, generation: 4 };
+    expect(await c.acquire("pool-swap")).toEqual({ allow: false, lost: true });
+    // The held generation is dropped: the next call is a fresh acquire, not a renewal.
+    expect(await c.acquire("pool-swap")).toMatchObject({ allow: true, generation: 4 });
+    answer = { ...answer, granted: false, active: false, remainingMs: 0 };
+    expect(await c.acquire("pool-swap")).toEqual({ allow: false, lost: true });
+  });
+
+  test("a renewal never takes a lease: not after expiry, not after release, not after a rival ran", async () => {
+    let clock = T0;
+    const jobs = new MemoryConsoleJobStore(() => clock);
+    // Stale generation after a rival held and released the lease.
+    const a = await jobs.lease("auth-refresh", "pod-a", LEASE_DEFAULT_MS);
+    clock += LEASE_DEFAULT_MS + 1_000;
+    const b = await jobs.lease("auth-refresh", "pod-b", LEASE_DEFAULT_MS);
+    expect(b).toMatchObject({ granted: true, generation: 2 });
+    await jobs.release("auth-refresh", "pod-b", b.generation);
+    expect(await jobs.lease("auth-refresh", "pod-a", LEASE_DEFAULT_MS, a.generation)).toMatchObject({ granted: false, active: false });
+    // A heartbeat after the release leaves no orphan lease: a rival takes the job at once.
+    const c = await jobs.lease("pool-swap", "pod-a", LEASE_DEFAULT_MS);
+    await jobs.release("pool-swap", "pod-a", c.generation);
+    expect(await jobs.lease("pool-swap", "pod-a", LEASE_DEFAULT_MS, c.generation)).toMatchObject({ granted: false });
+    expect(await jobs.lease("pool-swap", "pod-b", LEASE_DEFAULT_MS)).toMatchObject({ granted: true, generation: c.generation + 1 });
+    // A renewal with no row at all is refused too.
+    expect(await new MemoryConsoleJobStore(() => clock).lease("spend-guard", "pod-a", LEASE_DEFAULT_MS, 1)).toMatchObject({ granted: false });
   });
 
   test("a crashed holder: the next pod waits for the TTL, then takes over and fences the old one", async () => {

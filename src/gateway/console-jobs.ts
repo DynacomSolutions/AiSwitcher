@@ -34,14 +34,19 @@ export const isConsoleJobStatus = (v: unknown): v is ConsoleJobStatus => typeof 
 
 export const LEASE_MIN_MS = 5_000;
 /**
- * Default lease TTL: 60 s, renewed every third of it (20 s). A crashed holder blocks its job for at most 60 s, and one holder
- * survives two missed heartbeats (a short database or network blip). The maximum is 120 s, far below the old 10 minutes.
+ * Default lease TTL: 60 s, renewed every quarter of it (15 s). A crashed holder blocks its job for at most 60 s. A holder survives ONE
+ * missed heartbeat (a short database or network blip): the run aborts itself at TTL minus one heartbeat (45 s) when two in a row fail,
+ * before the lease can pass to another holder. The maximum is 120 s, far below the old 10 minutes.
  */
 export const LEASE_DEFAULT_MS = 60_000;
 export const LEASE_MAX_MS = 120_000;
-export const LEASE_HEARTBEAT_MS = 20_000;
+export const LEASE_HEARTBEAT_MS = 15_000;
 
-/** `observe`: the job computes and logs and writes no effect. `on`: it runs fully. There is no `off`: a console job is never turned off. */
+/**
+ * `observe` is a shadow mode for the GATEWAY runner only: the gateway copy of a job computes and logs and writes no effect, while the
+ * console copy keeps running. The console client always receives `on`, so no console job ever loses its effect. `on`: it runs fully.
+ * There is no `off`: a console job is never turned off.
+ */
 export const CONSOLE_JOB_MODES = ["on", "observe"] as const;
 export type ConsoleJobMode = (typeof CONSOLE_JOB_MODES)[number];
 export const isConsoleJobMode = (v: unknown): v is ConsoleJobMode => typeof v === "string" && (CONSOLE_JOB_MODES as readonly string[]).includes(v);
@@ -84,9 +89,10 @@ export interface ConsoleJobReport {
 export interface ConsoleJobStore {
   list(): Promise<ConsoleJobRow[]>;
   /**
-   * Takes or renews the lease. A renewal names the generation the caller holds (`renewGeneration`) and keeps it. A takeover of a free
-   * or expired lease raises the generation. A live lease is never granted without the matching generation, not even to the same
-   * holder name: that is how a second process with a duplicate holder name is refused.
+   * Takes or renews the lease. A renewal names the generation the caller holds (`renewGeneration`) and keeps it. A renewal is granted
+   * ONLY when the row is live and holder and generation both match: it never takes a free or expired lease (no takeover, no orphan lease
+   * after a release). A takeover (no `renewGeneration`) of a free or expired lease raises the generation. A live lease is never granted
+   * without the matching generation, not even to the same holder name: that is how a second process with a duplicate holder name is refused.
    */
   lease(job: ConsoleJob, holder: string, ttlMs: number, renewGeneration?: number): Promise<LeaseResult>;
   /** Sets the mode of a job (creates an expired row when the job has none). */
@@ -132,6 +138,9 @@ export class MemoryConsoleJobStore implements ConsoleJobStore {
     const r = this.rows.get(job);
     const live = r !== undefined && r.expires > t;
     const renewal = live && r.holder === holder && r.generation === renewGeneration;
+    if (renewGeneration !== undefined && !renewal) {
+      return r ? this.answer(job, false, r, t) : { granted: false, job, holder: "", generation: 0, leaseExpiresAt: new Date(0).toISOString(), active: false, remainingMs: 0, mode: "on" };
+    }
     if (r && live && !renewal) return this.answer(job, false, r, t);
     const next = { holder, generation: renewal ? r.generation : (r?.generation ?? 0) + 1, acquiredAt: renewal ? r.acquiredAt : t, heartbeatAt: t, expires: t + ttlMs, mode: r?.mode ?? "on", status: r?.status, runAt: r?.runAt, error: r?.error };
     this.rows.set(job, next);
@@ -183,7 +192,7 @@ export class PgConsoleJobStore implements ConsoleJobStore {
 
   /**
    * One statement. A live lease is granted again only to the same holder that names the generation it holds (a heartbeat); a free or
-   * expired lease goes to the first caller, and the row lock makes two racing pods get one grant. `active` and `remainingMs` are database time.
+   * expired lease goes to the first caller WITHOUT a generation (a renewal never takes a dead lease), and the row lock makes two racing pods get one grant. `active` and `remainingMs` are database time.
    */
   async lease(job: ConsoleJob, holder: string, ttlMs: number, renewGeneration?: number): Promise<LeaseResult> {
     const renew = renewGeneration ?? null;
@@ -193,7 +202,8 @@ export class PgConsoleJobStore implements ConsoleJobStore {
         generation = CASE WHEN j.holder = EXCLUDED.holder AND j.lease_expires_at > now() THEN j.generation ELSE j.generation + 1 END,
         acquired_at = CASE WHEN j.holder = EXCLUDED.holder AND j.lease_expires_at > now() THEN j.acquired_at ELSE now() END,
         holder = EXCLUDED.holder, heartbeat_at = now(), lease_expires_at = EXCLUDED.lease_expires_at, updated_at = now()
-      WHERE j.lease_expires_at <= now() OR (j.holder = EXCLUDED.holder AND j.generation = ${renew}::bigint)
+      WHERE (${renew}::bigint IS NULL AND j.lease_expires_at <= now())
+         OR (${renew}::bigint IS NOT NULL AND j.lease_expires_at > now() AND j.holder = EXCLUDED.holder AND j.generation = ${renew}::bigint)
       RETURNING holder, generation, lease_expires_at, mode, true AS active, ${ttlMs}::bigint AS remaining_ms`;
     if (won[0]) return this.result(job, true, won[0]);
     const cur = await this.sql`SELECT holder, generation, lease_expires_at, mode, (lease_expires_at > now()) AS active,

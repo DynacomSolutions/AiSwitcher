@@ -84,6 +84,21 @@ if (!url && process.env.CI && !optOut) {
       expect(await store.lease("gateway-apps", "pod-a", 30_000, 1)).toMatchObject({ granted: true, generation: 1 });
     });
 
+    test("a renewal never takes a lease: stale generation after a rival, and a heartbeat after release", async () => {
+      await migrate(url);
+      await sql`DELETE FROM gateway_console_jobs`;
+      const store = new PgConsoleJobStore(sql);
+      const a = await store.lease("auth-refresh", "pod-a", 30_000);
+      await sql`UPDATE gateway_console_jobs SET lease_expires_at = now() - interval '1 millisecond' WHERE job = 'auth-refresh'`;
+      expect(await store.lease("auth-refresh", "pod-a", 30_000, a.generation)).toMatchObject({ granted: false, active: false });
+      const b = await store.lease("auth-refresh", "pod-b", 30_000);
+      expect(b).toMatchObject({ granted: true, generation: 2 });
+      await store.release("auth-refresh", "pod-b", b.generation);
+      expect(await store.lease("auth-refresh", "pod-a", 30_000, a.generation)).toMatchObject({ granted: false });
+      expect(await store.lease("auth-refresh", "pod-b", 30_000, b.generation)).toMatchObject({ granted: false });
+      expect(await store.lease("auth-refresh", "pod-c", 30_000)).toMatchObject({ granted: true, generation: 3 });
+    });
+
     test("the answer carries database time: remainingMs is computed in SQL; mode survives a takeover; setMode never turns a job off", async () => {
       await migrate(url);
       await sql`DELETE FROM gateway_console_jobs`;
