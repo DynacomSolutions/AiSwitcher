@@ -912,7 +912,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * counted and raised as an owner alert, and the request goes on.
    */
   const sideLimit = deps.sideDailyLimit ?? sideDailyLimitFromEnv();
-  if (sideLimit !== undefined && (side || route?.kind === "serve" || (route?.kind === "account" && route.count !== false))) {
+  // The app-style read is not a side call and is never capped: a client must always be able to learn its own style.
+  const appStyleRead = route?.kind === "serve" && route.name === "app-style";
+  if (sideLimit !== undefined && !appStyleRead && (side || route?.kind === "serve" || (route?.kind === "account" && route.count !== false))) {
     const day = new Date(dayStartIct(deps.now()).getTime() + 7 * 3_600_000).toISOString().slice(0, 10);
     let n: number | undefined;
     // At most SIDE_COUNT_MAX_INFLIGHT store calls run at once. The others queue for a slot inside the same time limit as the call itself:
@@ -952,7 +954,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const modelsList = route?.kind === "upstream" && route.models !== undefined ? route : undefined;
   if (route?.kind === "serve" || route?.kind === "account" || modelsList) {
     // Answered from the gateway's own pool state, or forwarded to the provider's account API with the member's login (no token rows). The daily cap still applies.
-    if (app.dailyTokens !== undefined) {
+    if (app.dailyTokens !== undefined && !appStyleRead) {
       let usedNow = 0;
       try {
         usedNow = await deps.store.usageSince(app.name, dayStartIct(deps.now()));

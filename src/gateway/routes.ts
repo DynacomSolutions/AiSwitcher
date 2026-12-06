@@ -68,7 +68,12 @@ export type Route =
  */
 export type AccountOp = "forward" | "claude-usage" | "claude-org" | "codex-consume";
 
-export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile";
+export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile" | "app-style";
+
+/** The reserved meta path every app answers itself: `GET /<app>/ais/app`. No vendor API uses an `ais/` prefix, so it never shadows a vendor path. */
+export const APP_STYLE_PATH = "/ais/app";
+/** Response header that repeats the style of the app. */
+export const APP_STYLE_HEADER = "x-ais-app-style";
 
 /** Served names a pinned app gets forwarded to the provider instead (the real body of its one identity). */
 export const PIN_FORWARD: Partial<Record<ServedName, string>> = {
@@ -235,6 +240,8 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const strip = stripTrailingSlash;
   const { orig, n, path: classified } = classifiedPath(rest);
   const strict = provider === "claude" || provider === "codex";
+  // The gateway's own meta path, for every provider and both styles, before any provider table: never forwarded upstream.
+  if (classified === APP_STYLE_PATH) return m === "GET" ? { kind: "serve", name: "app-style" } : { kind: "deny", status: 404 };
   if (provider === "gemini") {
     // One table decides the whole Gemini surface (gemini-surface.ts): a path the table does not pass is refused with a Google-shaped
     // answer that names the family. A passed route goes on the model path (member pick, live model bound, quota, usage) or, for the
@@ -351,6 +358,8 @@ export interface ServeContext {
 /** Answers a `serve` route. The result never contains a token, a login identity or an upstream error body. */
 export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<Response> {
   switch (name) {
+    case "app-style":
+      return appStyle(ctx);
     case "claude-style-usage":
       return claudeStyleUsage(ctx);
     case "claude-style-profile":
@@ -362,6 +371,13 @@ export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<R
     case "codex-accounts-check":
       return codexAccountsCheck(ctx.app);
   }
+}
+
+/** `GET /<app>/ais/app`: the app name, provider and API style only. Built from the app record, never from a login or the upstream. */
+function appStyle(ctx: ServeContext): Response {
+  const res = json({ app: ctx.app.name, provider: ctx.app.provider, style: ctx.style });
+  res.headers.set(APP_STYLE_HEADER, ctx.style);
+  return res;
 }
 
 /** codex 0.167 workspace routing discovery: one workspace, the placeholder login's id. Built from the app name only. */
