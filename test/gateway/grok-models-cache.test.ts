@@ -130,3 +130,30 @@ describe("Grok model list cache", () => {
     expect(events).not.toContain("stale");
   });
 });
+
+describe("Grok model list cache: routes and auth", () => {
+  test("a single-model read is not cached and counts no list error", async () => {
+    await addApp("one", "a");
+    for (let i = 0; i < 3; i++) await call("one", `/models/grok-${i}`);
+    await call("one", "/models/grok-0");
+    expect(calls.filter((c) => c.path.includes("/models/"))).toHaveLength(4);
+    expect(events).not.toContain("upstream_error");
+  });
+
+  test("a missing or wrong token reaches no upstream and fills no cache", async () => {
+    await addApp("one", "a");
+    const app = createGatewayApp(deps);
+    expect((await app.request("http://gw.test/one/models")).status).toBeGreaterThanOrEqual(401);
+    expect((await app.request("http://gw.test/one/models", { headers: { authorization: "Bearer wrong" } })).status).toBeGreaterThanOrEqual(401);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a 426 for a call without the client version is not replayed to the CLI", async () => {
+    await addApp("one", "a");
+    listReply = () => new Response("upgrade", { status: 426 });
+    const bare = await createGatewayApp(deps).request("http://gw.test/one/models", { headers: { authorization: `Bearer ${tokens.one}` } });
+    expect(bare.status).toBe(426);
+    listReply = () => models("grok-4.7");
+    expect(await ids(await list("one"))).toEqual(["grok-4.7"]);
+  });
+});

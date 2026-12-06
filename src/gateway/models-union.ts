@@ -5,7 +5,7 @@ import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
 import { codexListClientVersion } from "./providers/codex.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
-import { MODELS_CACHE_EXEMPT, ModelsListCache } from "./models-cache.ts";
+import { MODELS_CACHE_EXEMPT, ModelsListCache, listKeyHeaders } from "./models-cache.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
@@ -124,8 +124,9 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
       const cred = await deps.creds.get(app.provider, name);
       // Every provider but Gemini: one read per account for every app and replica, stale list kept on an upstream error (models-cache.ts).
       // The shared read is not tied to this request's signal.
-      const res = !MODELS_CACHE_EXEMPT.includes(app.provider)
-        ? await listCacheOf(deps, app.provider).read(name, url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s))
+      // Only the collection is cached: a single-model read (`/models/<id>`) goes live as before.
+      const res = !input.single && !MODELS_CACHE_EXEMPT.includes(app.provider)
+        ? await listCacheOf(deps, app.provider).read(name, url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s), { headerKey: listKeyHeaders(incoming), signal })
         : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
       if (!res) return { name };
       if (!res.ok) return { name, res };
