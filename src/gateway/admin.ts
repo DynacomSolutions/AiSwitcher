@@ -82,7 +82,7 @@ export interface AdminDeps {
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
   favourites?(): FavouritesService | undefined;
-  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair">;
+  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair" | "jobRun" | "jobSuccess" | "consoleJobError">;
   /** Device pairing (src/gateway/device/admin.ts): the proxy URL that goes into a grant, the LAN policy and test hooks. Absent fields use the environment. */
   devicePair?: Pick<DeviceAdminDeps, "proxyUrl" | "lanPolicy" | "fetch">;
   /**
@@ -429,7 +429,13 @@ export function createAdminApp(deps: AdminDeps): Hono {
     else if (c.req.path.startsWith("/sessions/v1/")) deps.metrics?.sessionsError?.("auth");
     return err(401, "admin token required");
   });
-  hono.onError(() => err(503, "store unavailable"));
+  hono.onError((e, c) => {
+    // Never silent: a missing table or a lost database must show in the log and, for console job routes, in a counter.
+    const name = e instanceof Error ? e.name : "Error";
+    console.error(JSON.stringify({ event: "admin_error", method: c.req.method, path: c.req.path.replace(/[^/]+(?=\/(lease|release|report|mode)$)/, ":job"), error: name }));
+    if (c.req.path.startsWith("/console-jobs")) deps.metrics?.consoleJobError?.();
+    return err(503, "store unavailable");
+  });
   registerBrowserAdmin(hono, { store, now: deps.now, ...(deps.browserHub ? { hub: deps.browserHub } : {}), ...(deps.onBindingRevoked ? { onBindingRevoked: deps.onBindingRevoked } : {}), ...(deps.browserPoolMembers ? { browserPoolMembers: deps.browserPoolMembers } : {}), ...(deps.browserIdentityExists ? { browserIdentityExists: deps.browserIdentityExists } : {}) });
 
   registerDeviceAdmin(hono, { store, now: deps.now, ...(deps.metrics ? { metrics: deps.metrics } : {}), ...deps.devicePair });
@@ -437,7 +443,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
-  registerConsoleJobsAdmin(hono, () => deps.consoleJobs);
+  registerConsoleJobsAdmin(hono, () => deps.consoleJobs, { ...(deps.metrics ? { metrics: deps.metrics } : {}), now: () => deps.now().getTime() });
   registerSessionsRestore(hono, deps.sessionsRestore);
   registerSessionsAdmin(hono, deps.sessions, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
 

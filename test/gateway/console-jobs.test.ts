@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
-import { MemoryConsoleJobStore } from "../../src/gateway/console-jobs.ts";
+import { CONSOLE_JOBS, MemoryConsoleJobStore } from "../../src/gateway/console-jobs.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { ConsoleJobsClient } from "../../src/server/console-jobs-client.ts";
+import { ConsoleJobsClient, type ConsoleJobsClientDeps } from "../../src/server/console-jobs-client.ts";
+import { failsClosed, LEASE_DEFAULT_MS } from "../../src/gateway/console-jobs.ts";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const ADMIN = "adm-test-value-0001-0123456789abcdef";
 const T0 = Date.parse("2026-12-07T00:00:00.000Z");
@@ -29,12 +33,12 @@ describe("console job lease routes", () => {
   test("lease, renewal, rival refusal, expiry takeover and fencing (API body snapshot)", async () => {
     const { call, tick } = setup();
     const a = await (await call("POST", "/console-jobs/spend-guard/lease", { holder: "pod-a", ttlMs: 30_000 })).json();
-    expect(a).toEqual({ granted: true, job: "spend-guard", holder: "pod-a", generation: 1, leaseExpiresAt: "2026-12-07T00:00:30.000Z" });
+    expect(a).toEqual({ granted: true, job: "spend-guard", holder: "pod-a", generation: 1, leaseExpiresAt: "2026-12-07T00:00:30.000Z", active: true, remainingMs: 30_000, mode: "on" });
     tick(10_000);
-    const renew = await (await call("POST", "/console-jobs/spend-guard/lease", { holder: "pod-a", ttlMs: 30_000 })).json();
+    const renew = await (await call("POST", "/console-jobs/spend-guard/lease", { holder: "pod-a", ttlMs: 30_000, generation: 1 })).json();
     expect(renew).toMatchObject({ granted: true, generation: 1, leaseExpiresAt: "2026-12-07T00:00:40.000Z" });
     const rival = await (await call("POST", "/console-jobs/spend-guard/lease", { holder: "pod-b", ttlMs: 30_000 })).json();
-    expect(rival).toEqual({ granted: false, job: "spend-guard", holder: "pod-a", generation: 1, leaseExpiresAt: "2026-12-07T00:00:40.000Z" });
+    expect(rival).toEqual({ granted: false, job: "spend-guard", holder: "pod-a", generation: 1, leaseExpiresAt: "2026-12-07T00:00:40.000Z", active: true, remainingMs: 30_000, mode: "on" });
     tick(31_000);
     const taken = await (await call("POST", "/console-jobs/spend-guard/lease", { holder: "pod-b", ttlMs: 30_000 })).json();
     expect(taken).toMatchObject({ granted: true, holder: "pod-b", generation: 2 });
@@ -47,14 +51,14 @@ describe("console job lease routes", () => {
     const { call, tick } = setup();
     await call("POST", "/console-jobs/auth-refresh/lease", { holder: "pod-a", ttlMs: 60_000 });
     tick(1000);
-    const rep = await call("POST", "/console-jobs/auth-refresh/report", { holder: "pod-a", generation: 1, status: "error", error: "x".repeat(500) });
+    const rep = await call("POST", "/console-jobs/auth-refresh/report", { holder: "pod-a", generation: 1, status: "error", error: "word ".repeat(100) });
     expect(await rep.json()).toEqual({ recorded: true });
     const list = await (await call("GET", "/console-jobs")).json() as { jobs: Array<Record<string, unknown>>; known: string[] };
     expect(list.jobs[0]?.lastError).toHaveLength(200);
     list.jobs[0]!.lastError = "<cut>";
     expect(list).toEqual({
-      jobs: [{ job: "auth-refresh", holder: "pod-a", generation: 1, acquiredAt: "2026-12-07T00:00:00.000Z", heartbeatAt: "2026-12-07T00:00:00.000Z", leaseExpiresAt: "2026-12-07T00:01:00.000Z", active: true, lastStatus: "error", lastRunAt: "2026-12-07T00:00:01.000Z", lastError: "<cut>" }],
-      known: ["auth-refresh", "spend-guard", "pool-swap", "reset-expiry-push", "gateway-apps"],
+      jobs: [{ job: "auth-refresh", holder: "pod-a", generation: 1, acquiredAt: "2026-12-07T00:00:00.000Z", heartbeatAt: "2026-12-07T00:00:00.000Z", leaseExpiresAt: "2026-12-07T00:01:00.000Z", active: true, mode: "on", lastStatus: "error", lastRunAt: "2026-12-07T00:00:01.000Z", lastError: "<cut>" }],
+      known: ["auth-refresh", "spend-guard", "pool-swap", "reset-expiry-push", "gateway-apps", "model-price-refresh", "usage-caches", "gemini-registry"],
     });
     const rel = await call("POST", "/console-jobs/auth-refresh/release", { holder: "pod-a", generation: 1 });
     expect(await rel.json()).toEqual({ released: true });
@@ -67,50 +71,183 @@ describe("console job lease routes", () => {
     expect((await call("POST", "/console-jobs/nope/lease", { holder: "a", ttlMs: 30_000 })).status).toBe(400);
     expect((await call("POST", "/console-jobs/spend-guard/lease", { holder: "bad holder!", ttlMs: 30_000 })).status).toBe(400);
     expect((await call("POST", "/console-jobs/spend-guard/lease", { holder: "a", ttlMs: 10 })).status).toBe(400);
-    expect((await call("POST", "/console-jobs/spend-guard/lease", { holder: "a", ttlMs: 9_999_999 })).status).toBe(400);
+    expect((await call("POST", "/console-jobs/spend-guard/lease", { holder: "a", ttlMs: 600_000 })).status).toBe(400);
     expect((await call("POST", "/console-jobs/spend-guard/report", { holder: "a", generation: 0, status: "ok" })).status).toBe(400);
     expect((await call("POST", "/console-jobs/spend-guard/report", { holder: "a", generation: 1, status: "weird" })).status).toBe(400);
   });
 });
 
-describe("console jobs client fails open", () => {
-  const cfg = async () => ({ url: "http://gw.test", token: ADMIN });
-  const client = (fetchFn: typeof fetch, log: string[] = []) => new ConsoleJobsClient("pod-a", { adminConfig: cfg, fetch: fetchFn, timeoutMs: 100, log: (l) => log.push(l) });
+
+describe("console job lease routes: duplicate holders, tokens, modes, errors", () => {
+  test("a live lease is refused to a second process that reuses the holder name", async () => {
+    const { call } = setup();
+    expect(await (await call("POST", "/console-jobs/pool-swap/lease", { holder: "pod-a", ttlMs: 30_000 })).json()).toMatchObject({ granted: true, generation: 1 });
+    expect(await (await call("POST", "/console-jobs/pool-swap/lease", { holder: "pod-a", ttlMs: 30_000 })).json()).toMatchObject({ granted: false, holder: "pod-a", active: true });
+    expect(await (await call("POST", "/console-jobs/pool-swap/lease", { holder: "pod-a", ttlMs: 30_000, generation: 1 })).json()).toMatchObject({ granted: true, generation: 1 });
+  });
+
+  test("lastError is redacted before it is stored", async () => {
+    const { call } = setup();
+    await call("POST", "/console-jobs/spend-guard/lease", { holder: "pod-a", ttlMs: 30_000 });
+    const leaked = "upstream said Bearer SYNTHETIC_FIXTUREabcdef0123456789 and key sk-SYNTHETIC_FIXTUREabcdefghij and ghp_SYNTHETIC_FIXTUREabcdefghij0123";
+    await call("POST", "/console-jobs/spend-guard/report", { holder: "pod-a", generation: 1, status: "error", error: leaked });
+    const list = await (await call("GET", "/console-jobs")).json() as { jobs: Array<{ lastError?: string }> };
+    expect(list.jobs[0]?.lastError).toContain("[redacted]");
+    expect(list.jobs[0]?.lastError).not.toMatch(/abcdef0123|abcdefghij/);
+  });
+
+  test("mode: observe and on only, never off; the mode comes back in the lease answer", async () => {
+    const { call } = setup();
+    expect(await (await call("PUT", "/console-jobs/gateway-apps/mode", { mode: "observe" })).json()).toEqual({ job: "gateway-apps", mode: "observe" });
+    expect((await call("PUT", "/console-jobs/gateway-apps/mode", { mode: "off" })).status).toBe(400);
+    expect((await call("PUT", "/console-jobs/gateway-apps/mode", { mode: "on", enabled: false })).status).toBe(400);
+    expect(await (await call("POST", "/console-jobs/gateway-apps/lease", { holder: "pod-a", ttlMs: 30_000 })).json()).toMatchObject({ granted: true, mode: "observe" });
+  });
+
+  test("a store failure answers 503, is logged and counted", async () => {
+    const lines: string[] = [];
+    const orig = console.error;
+    console.error = (l: unknown) => { lines.push(String(l)); };
+    let errors = 0;
+    try {
+      const broken = { list: async () => { throw new Error("relation missing"); } } as unknown as MemoryConsoleJobStore;
+      const app = createAdminApp({ store: new CachedGatewayStore(new MemoryGatewayStore()), adminToken: ADMIN, now: () => new Date(), consoleJobs: broken, metrics: { consoleJobError: () => { errors++; } } });
+      const res = await app.request("http://admin.test/console-jobs", { headers: { authorization: `Bearer ${ADMIN}` } });
+      expect(res.status).toBe(503);
+    } finally {
+      console.error = orig;
+    }
+    expect(errors).toBe(1);
+    expect(lines.join("\n")).toContain("admin_error");
+  });
+
+  test("the job table lists every console starter with an explicit policy", () => {
+    expect([...CONSOLE_JOBS].sort()).toEqual(["auth-refresh", "gateway-apps", "gemini-registry", "model-price-refresh", "pool-swap", "reset-expiry-push", "spend-guard", "usage-caches"]);
+    expect(CONSOLE_JOBS.filter(failsClosed).sort()).toEqual(["auth-refresh", "pool-swap", "reset-expiry-push"]);
+  });
+});
+
+describe("console jobs client: host files, failure policy, database clock, holder", () => {
+  const admin = { url: "http://gw.test", token: ADMIN };
+  const client = (fetchFn: typeof fetch, log: string[] = [], over: Partial<ConsoleJobsClientDeps> = {}) => new ConsoleJobsClient({ admin, fetch: fetchFn, timeoutMs: 100, log: (l) => log.push(l), ...over });
   const json = (status: number, body: unknown) => (async () => Response.json(body, { status })) as unknown as typeof fetch;
+  const failures = (): Array<typeof fetch> => [
+    (async () => { throw new Error("down"); }) as unknown as typeof fetch,
+    ((_u: unknown, init?: RequestInit) => new Promise((_r, rej) => init?.signal?.addEventListener("abort", () => rej(new Error("slow"))))) as unknown as typeof fetch,
+    json(503, { error: "x" }), json(500, {}), json(404, { error: "x" }),
+    (async () => new Response("not json", { status: 200 })) as unknown as typeof fetch,
+  ];
 
-  test("allows on unreachable, slow, 5xx, 404, bad body and no admin; logs degraded", async () => {
+  test("ignores a planted AIS_SECRETS_FILE and reads no host path", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ais-console-jobs-"));
+    const planted = join(dir, "secrets");
+    writeFileSync(planted, "AIS_GATEWAY_ADMIN_URL=http://planted.test\nAIS_GATEWAY_ADMIN_TOKEN=planted-SYNTHETIC_FIXTURE-value\n");
+    const before = process.env.AIS_SECRETS_FILE;
+    process.env.AIS_SECRETS_FILE = planted;
+    const seen: string[] = [];
+    try {
+      const c = client((async (u: string | URL | Request, init?: RequestInit) => {
+        seen.push(`${String(u)} ${(init?.headers as Record<string, string>).authorization}`);
+        return Response.json({ granted: true, generation: 1, active: true, remainingMs: 1, mode: "on" });
+      }) as unknown as typeof fetch);
+      await c.acquire("spend-guard");
+      const none = client(failures()[0]!, [], { admin: undefined });
+      expect(await none.acquire("spend-guard")).toMatchObject({ allow: true, degraded: "no gateway admin" });
+    } finally {
+      if (before === undefined) delete process.env.AIS_SECRETS_FILE;
+      else process.env.AIS_SECRETS_FILE = before;
+      rmSync(dir, { recursive: true });
+    }
+    expect(seen).toEqual([`http://gw.test/console-jobs/spend-guard/lease Bearer ${ADMIN}`]);
+    // The client module imports no file reader and no secrets helper.
+    const src = readFileSync(join(import.meta.dir, "../../src/server/console-jobs-client.ts"), "utf8");
+    expect(src).not.toMatch(/gateway-apps|secrets-file|readFile|homedir|node:fs|Bun\.file/);
+  });
+
+  test("an unconfirmed lease: idempotent jobs run (degraded, logged), token-forking jobs do not run", async () => {
+    for (const f of failures()) {
+      const log: string[] = [];
+      const c = client(f, log);
+      for (const job of CONSOLE_JOBS) {
+        const gate = await c.acquire(job);
+        if (failsClosed(job)) expect(gate).toMatchObject({ allow: false }), expect("degraded" in gate).toBe(true);
+        else expect(gate).toMatchObject({ allow: true, mode: "on" }), expect("degraded" in gate).toBe(true);
+      }
+      expect(log).toHaveLength(CONSOLE_JOBS.length);
+      expect(log.filter((l) => l.includes("NOT running"))).toHaveLength(3);
+    }
+    const none = client(failures()[0]!, [], { admin: undefined });
+    expect(await none.acquire("auth-refresh")).toEqual({ allow: false, degraded: "no gateway admin" });
+    expect(await none.acquire("spend-guard")).toEqual({ allow: true, degraded: "no gateway admin", mode: "on" });
+  });
+
+  test("a failed report, a refused report and a failed release are logged", async () => {
     const log: string[] = [];
-    const cases: Array<typeof fetch> = [
-      (async () => { throw new Error("down"); }) as unknown as typeof fetch,
-      ((_u: unknown, init?: RequestInit) => new Promise((_r, rej) => init?.signal?.addEventListener("abort", () => rej(new Error("slow"))))) as unknown as typeof fetch,
-      json(503, { error: "x" }), json(500, {}), json(404, { error: "x" }),
-      (async () => new Response("not json", { status: 200 })) as unknown as typeof fetch,
-    ];
-    for (const f of cases) expect((await client(f, log).acquire("spend-guard", 30_000)).allow).toBe(true);
-    const none = new ConsoleJobsClient("pod-a", { adminConfig: async () => undefined, log: (l) => log.push(l) });
-    expect(await none.acquire("spend-guard", 30_000)).toEqual({ allow: true, degraded: "no gateway admin" });
-    expect(log.length).toBe(7);
-    expect(await client(cases[0]!).report("spend-guard", 1, { status: "ok" })).toBe(false);
+    expect(await client(failures()[0]!, log).report("spend-guard", 1, { status: "ok" })).toBe(false);
+    expect(await client(json(409, { recorded: false }), log).report("spend-guard", 1, { status: "ok" })).toBe(false);
+    expect(await client(failures()[0]!, log).release("spend-guard", 1)).toBe(false);
+    expect(await client(json(409, { released: false }), log).release("spend-guard", 1)).toBe(false);
+    expect(log).toHaveLength(4);
   });
 
-  test("denies only when another holder has a live lease; stale holder answer allows", async () => {
-    const live = new Date(Date.now() + 60_000).toISOString();
-    expect(await client(json(200, { granted: false, holder: "pod-b", generation: 4, leaseExpiresAt: live })).acquire("pool-swap", 30_000)).toEqual({ allow: false, holder: "pod-b" });
-    const old = new Date(Date.now() - 60_000).toISOString();
-    expect((await client(json(200, { granted: false, holder: "pod-b", generation: 4, leaseExpiresAt: old })).acquire("pool-swap", 30_000)).allow).toBe(true);
-    expect(await client(json(200, { granted: true, generation: 7 })).acquire("pool-swap", 30_000)).toEqual({ allow: true, generation: 7 });
+  test("the log is mandatory: the default is the console", async () => {
+    const lines: string[] = [];
+    const orig = console.warn;
+    console.warn = (l: unknown) => { lines.push(String(l)); };
+    try {
+      await new ConsoleJobsClient({ admin: undefined }).acquire("pool-swap");
+    } finally {
+      console.warn = orig;
+    }
+    expect(lines.join("")).toContain("NOT running");
   });
 
-  test("round trip against the admin app: the second pod is denied while the first holds the lease", async () => {
+  test("the decision follows the database clock: a skewed client clock changes nothing", async () => {
+    const realNow = Date.now;
+    try {
+      for (const skew of [-3_600_000, 3_600_000]) {
+        Date.now = () => realNow() + skew;
+        const live = json(200, { granted: false, holder: "pod-b", generation: 4, leaseExpiresAt: new Date(realNow() - 1000).toISOString(), active: true, remainingMs: 25_000, mode: "on" });
+        expect(await client(live).acquire("pool-swap")).toEqual({ allow: false, holder: "pod-b" });
+        const dead = json(200, { granted: false, holder: "pod-b", generation: 4, leaseExpiresAt: new Date(realNow() + 3_600_000).toISOString(), active: false, remainingMs: 0, mode: "on" });
+        expect(await client(dead).acquire("spend-guard")).toMatchObject({ allow: true, degraded: "stale lease answer" });
+        expect(await client(dead).acquire("pool-swap")).toMatchObject({ allow: false, degraded: "stale lease answer" });
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test("the holder is hostname:pid:random and differs per client", () => {
+    const a = new ConsoleJobsClient({ admin, hostname: "console-0", pid: 42 });
+    const b = new ConsoleJobsClient({ admin, hostname: "console-0", pid: 42 });
+    expect(a.holder).toMatch(/^console-0:42:[A-Za-z0-9-]{8}$/);
+    expect(a.holder).not.toBe(b.holder);
+  });
+
+  test("round trip against the admin app: deny while held, renew with generation, takeover after release", async () => {
     const jobs = new MemoryConsoleJobStore();
     const app = createAdminApp({ store: new CachedGatewayStore(new MemoryGatewayStore()), adminToken: ADMIN, now: () => new Date(), consoleJobs: jobs });
     const viaApp = ((u: string, init?: RequestInit) => app.request(u, init)) as unknown as typeof fetch;
-    const a = new ConsoleJobsClient("pod-a", { adminConfig: cfg, fetch: viaApp });
-    const b = new ConsoleJobsClient("pod-b", { adminConfig: cfg, fetch: viaApp });
-    expect(await a.acquire("gateway-apps", 30_000)).toEqual({ allow: true, generation: 1 });
-    expect(await b.acquire("gateway-apps", 30_000)).toEqual({ allow: false, holder: "pod-a" });
+    const a = client(viaApp);
+    const b = client(viaApp);
+    expect(await a.acquire("gateway-apps")).toEqual({ allow: true, generation: 1, mode: "on" });
+    expect(await a.acquire("gateway-apps")).toEqual({ allow: true, generation: 1, mode: "on" });
+    expect(await b.acquire("gateway-apps")).toEqual({ allow: false, holder: a.holder });
     expect(await a.report("gateway-apps", 1, { status: "ok" })).toBe(true);
     expect(await a.release("gateway-apps", 1)).toBe(true);
-    expect(await b.acquire("gateway-apps", 30_000)).toEqual({ allow: true, generation: 2 });
+    expect(await b.acquire("gateway-apps")).toEqual({ allow: true, generation: 2, mode: "on" });
+  });
+
+  test("a crashed holder: the next pod waits for the TTL, then takes over and fences the old one", async () => {
+    let clock = T0;
+    const jobs = new MemoryConsoleJobStore(() => clock);
+    const dead = await jobs.lease("pool-swap", "pod-a", LEASE_DEFAULT_MS);
+    expect(await jobs.lease("pool-swap", "pod-b", LEASE_DEFAULT_MS)).toMatchObject({ granted: false, remainingMs: LEASE_DEFAULT_MS });
+    clock += LEASE_DEFAULT_MS - 1;
+    expect(await jobs.lease("pool-swap", "pod-b", LEASE_DEFAULT_MS)).toMatchObject({ granted: false });
+    clock += 1;
+    expect(await jobs.lease("pool-swap", "pod-b", LEASE_DEFAULT_MS)).toMatchObject({ granted: true, generation: dead.generation + 1 });
+    expect(await jobs.report("pool-swap", "pod-a", dead.generation, { status: "ok" })).toBe(false);
   });
 });

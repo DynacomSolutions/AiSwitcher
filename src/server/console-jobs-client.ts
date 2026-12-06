@@ -1,32 +1,57 @@
-import type { ConsoleJob, ConsoleJobReport } from "../gateway/console-jobs.ts";
-import { gatewayAdminConfig } from "./gateway-apps.ts";
+import { CONSOLE_JOBS, failsClosed, LEASE_DEFAULT_MS, type ConsoleJob, type ConsoleJobMode, type ConsoleJobReport } from "../gateway/console-jobs.ts";
 
 /**
- * Console side of the job leases (docs/agents/console-web.md, "Console jobs in the gateway"). It FAILS OPEN: a missing admin,
- * an unreachable or slow gateway, a 5xx, a bad body or a stale answer all say "allow", with a `degraded` reason for the log.
- * Only a clear grant of the lease to ANOTHER holder says "deny". Nothing here starts a job; PR 1 wires no caller.
+ * Console side of the job leases (docs/agents/console-web.md, "Console jobs in the gateway"). It reads NO host file: the gateway admin
+ * URL and token are constructor input (the caller takes them from its environment or the HA store settings), never `~/.secrets`.
+ *
+ * Failure policy is per job (CONSOLE_JOB_TABLE): when the lease cannot be confirmed (no admin, unreachable, slow, 5xx, 404, bad body),
+ * a job that forks a token or acts twice (auth-refresh, pool-swap, reset-expiry-push) FAILS CLOSED and does not run. An idempotent job
+ * FAILS OPEN and runs, with a `degraded` reason. Only a lease that the database says is live and held by ANOTHER holder is a clear deny.
+ * The client never compares a lease expiry with its own clock: it reads `active` and `remainingMs`, computed on the database clock.
  */
 
 export type JobGate =
-  | { allow: true; degraded?: string; generation?: number }
-  | { allow: false; holder: string };
+  | { allow: true; generation: number; mode: ConsoleJobMode }
+  | { allow: true; degraded: string; mode: "on" }
+  | { allow: false; holder: string }
+  | { allow: false; degraded: string };
 
 export interface ConsoleJobsClientDeps {
-  adminConfig?: typeof gatewayAdminConfig;
+  /** Gateway admin URL and bearer token. Required: this client never looks for them on disk. */
+  admin: { url: string; token: string } | undefined;
   fetch?: typeof fetch;
   /** Longest one call waits. Default 3 s: a slow gateway must never hold a job back. */
   timeoutMs?: number;
+  /** Every degraded answer, refused report and failed release goes here. Default: the console log. */
   log?: (line: string) => void;
+  /** Process id and random suffix of the holder name (tests). */
+  hostname?: string;
+  pid?: number;
+  random?: () => string;
+}
+
+/** A holder name no two processes share: `<hostname>:<pid>:<random>`, as the gateway replica id. The gateway store also refuses a live lease without its generation. */
+export function newHolder(deps: Pick<ConsoleJobsClientDeps, "hostname" | "pid" | "random"> = {}): string {
+  const host = (deps.hostname ?? process.env.HOSTNAME ?? "console").replace(/[^A-Za-z0-9.-]/g, "-").slice(0, 30) || "console";
+  const raw = `${host}:${deps.pid ?? process.pid}:${deps.random?.() ?? crypto.randomUUID().slice(0, 8)}`;
+  return raw.replace(/[^A-Za-z0-9._:@+-]/g, "-").slice(0, 64);
 }
 
 export class ConsoleJobsClient {
-  constructor(private readonly holder: string, private readonly deps: ConsoleJobsClientDeps = {}) {}
+  readonly holder: string;
+  private readonly generations = new Map<ConsoleJob, number>();
+  private readonly log: (line: string) => void;
+
+  constructor(private readonly deps: ConsoleJobsClientDeps) {
+    this.holder = newHolder(deps);
+    this.log = deps.log ?? ((line) => console.warn(line));
+  }
 
   private async call(path: string, body: unknown): Promise<{ status: number; json: Record<string, unknown> } | { degraded: string }> {
-    const admin = await (this.deps.adminConfig ?? gatewayAdminConfig)({}).catch(() => undefined);
-    if (!admin) return { degraded: "no gateway admin" };
+    const admin = this.deps.admin;
+    if (!admin?.url || !admin.token) return { degraded: "no gateway admin" };
     try {
-      const res = await (this.deps.fetch ?? fetch)(`${admin.url}${path}`, {
+      const res = await (this.deps.fetch ?? fetch)(`${admin.url.replace(/\/+$/, "")}${path}`, {
         method: "POST",
         headers: { authorization: `Bearer ${admin.token}`, "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -42,36 +67,58 @@ export class ConsoleJobsClient {
     }
   }
 
-  private degrade(job: ConsoleJob, reason: string): JobGate {
-    this.deps.log?.(`console job ${job}: degraded (${reason}); running anyway`);
-    return { allow: true, degraded: reason };
-  }
-
-  /** Takes or renews the lease. Allow on grant and on any failure; deny only when another holder has a live lease. */
-  async acquire(job: ConsoleJob, ttlMs: number): Promise<JobGate> {
-    const r = await this.call(`/console-jobs/${job}/lease`, { holder: this.holder, ttlMs });
-    if ("degraded" in r) return this.degrade(job, r.degraded);
-    const { status, json } = r;
-    if (status === 200 && json.granted === true && typeof json.generation === "number") return { allow: true, generation: json.generation };
-    if (status === 200 && json.granted === false && typeof json.holder === "string" && json.holder && json.holder !== this.holder && Date.parse(String(json.leaseExpiresAt)) > Date.now()) {
-      return { allow: false, holder: json.holder };
+  private unconfirmed(job: ConsoleJob, reason: string): JobGate {
+    if (failsClosed(job)) {
+      this.log(`console job ${job}: lease not confirmed (${reason}); NOT running (this job acts twice if run twice)`);
+      return { allow: false, degraded: reason };
     }
-    // 404 (no store), 4xx, an expired holder in the answer: all stale or unusable.
-    return this.degrade(job, status === 200 ? "stale lease answer" : `gateway answered ${status}`);
+    this.log(`console job ${job}: lease not confirmed (${reason}); running anyway (idempotent job)`);
+    return { allow: true, degraded: reason, mode: "on" };
   }
 
-  /** Best-effort run report. Never throws; false when not recorded. */
+  /** Takes or renews the lease. A holder renews with the generation it holds. */
+  async acquire(job: ConsoleJob, ttlMs: number = LEASE_DEFAULT_MS): Promise<JobGate> {
+    const held = this.generations.get(job);
+    const r = await this.call(`/console-jobs/${job}/lease`, { holder: this.holder, ttlMs, ...(held === undefined ? {} : { generation: held }) });
+    if ("degraded" in r) return this.unconfirmed(job, r.degraded);
+    const { status, json } = r;
+    if (status === 200 && json.granted === true && typeof json.generation === "number") {
+      this.generations.set(job, json.generation);
+      return { allow: true, generation: json.generation, mode: json.mode === "observe" ? "observe" : "on" };
+    }
+    if (status === 200 && json.granted === false) {
+      this.generations.delete(job);
+      // The database says whether the lease is live. A live lease of another holder is a deny. A dead one is a stale answer.
+      if (json.active === true && typeof json.remainingMs === "number" && json.remainingMs > 0 && typeof json.holder === "string" && json.holder) return { allow: false, holder: json.holder };
+      return this.unconfirmed(job, "stale lease answer");
+    }
+    return this.unconfirmed(job, status === 200 ? "unusable lease answer" : `gateway answered ${status}`);
+  }
+
+  /** Run report. Never throws; false when not recorded. */
   async report(job: ConsoleJob, generation: number, report: ConsoleJobReport): Promise<boolean> {
     const r = await this.call(`/console-jobs/${job}/report`, { holder: this.holder, generation, ...report });
     if ("degraded" in r) {
-      this.deps.log?.(`console job ${job}: report not recorded (${r.degraded})`);
+      this.log(`console job ${job}: report not recorded (${r.degraded})`);
       return false;
     }
-    return r.status === 200 && r.json.recorded === true;
+    if (r.status === 200 && r.json.recorded === true) return true;
+    this.log(`console job ${job}: report refused (gateway answered ${r.status}; the lease is no longer ours)`);
+    return false;
   }
 
   async release(job: ConsoleJob, generation: number): Promise<boolean> {
+    this.generations.delete(job);
     const r = await this.call(`/console-jobs/${job}/release`, { holder: this.holder, generation });
-    return !("degraded" in r) && r.status === 200 && r.json.released === true;
+    if ("degraded" in r) {
+      this.log(`console job ${job}: release failed (${r.degraded}); the lease ends at its expiry`);
+      return false;
+    }
+    if (r.status === 200 && r.json.released === true) return true;
+    this.log(`console job ${job}: release refused (gateway answered ${r.status})`);
+    return false;
   }
 }
+
+/** The jobs this client knows; a test checks that it matches what `startLocalConsoleJobs` starts. */
+export const CLIENT_JOBS: readonly ConsoleJob[] = CONSOLE_JOBS;
