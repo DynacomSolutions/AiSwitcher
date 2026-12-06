@@ -469,12 +469,16 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     const launcher = grokLauncherPath(opts.id, { home, ...(opts.env ? { env: opts.env } : {}) });
     const pod = opts.agentPod === true;
     if (pod && !opts.binary) throw new Error("agentPod needs the agent-run shim as the binary");
-    const config: Json = { ...obj(existing?.config), binaryPath: pod ? opts.binary! : launcher };
+    // T3 0.1.14 retired the native `grok` driver (the name "Grok Build" now belongs to the Cursor driver, which needs a Cursor
+    // account). Grok runs as the ACP registry agent `grok-build` with this launcher (or the pod shim) as the executable override.
+    // T3 0.1.13 knows the same agent, so one shape serves both. `binaryPath` was the native key and goes.
+    const { binaryPath: _native, ...rest } = obj(existing?.config) ?? {};
+    const config: Json = { ...rest, source: "registry", agentId: "grok-build", commandPath: pod ? opts.binary! : launcher };
     if (models.length > 0) config.customModels = models;
     else delete config.customModels;
     entry = {
       ...existing,
-      driver: "grok",
+      driver: "acpRegistry",
       displayName,
       enabled,
       environment: [

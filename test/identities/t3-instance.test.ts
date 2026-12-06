@@ -94,8 +94,9 @@ test("grok create: env without secrets, launcher, token, auth.json", async () =>
   const folder = join(home, ".t3", "gateway", "g1");
   const entry = (await settings()).providerInstances.g1;
   const launcher = join(home, ".ais", "t3", "grok", "g1");
-  expect(entry.driver).toBe("grok");
-  expect(entry.config.binaryPath).toBe(launcher);
+  expect(entry.driver).toBe("acpRegistry");
+  expect(entry.config).toMatchObject({ source: "registry", agentId: "grok-build", commandPath: launcher });
+  expect(entry.config.binaryPath).toBeUndefined();
   expect(entry.environment).toEqual([
     { name: "GROK_HOME", value: folder, sensitive: false },
     { name: "GROK_AUTH_PATH", value: join(folder, "cli-auth.json"), sensitive: false },
