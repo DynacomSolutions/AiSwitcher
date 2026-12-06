@@ -244,8 +244,10 @@ describe("gemini limits: reading the quota from Google", () => {
     const usage = await fetchGeminiUsage(cred, route(() => json(monthly)), () => T0);
     expect(usage.windows).toEqual([FIVE, WEEK]);
     expect(usage.note).toBeUndefined();
+    // The aggregate Gemini web windows are the gateway's own figures: the console never shows them as Gemini usage (7 Dec 2026).
     const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
-    expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
+    expect(row.windows).toEqual([]);
+    expect(row.status).toBe("unavailable");
   });
 
   test("the gateway and console preserve Gemini usage below one percent", async () => {
@@ -255,9 +257,8 @@ describe("gemini limits: reading the quota from Google", () => {
       { bucketId: "3p-5h", remainingFraction: 0 },
     ] };
     const usage = await fetchGeminiUsage(cred, route(() => json(summary)), () => T0);
-    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
-    expect(row.windows[0]?.usedPercent).toBeCloseTo(0.987, 9);
-    expect(row.windows[1]?.usedPercent).toBeCloseTo(0.237, 9);
+    expect(usage.windows?.[0]?.utilization).toBeCloseTo(0.987, 9);
+    expect(usage.windows?.[1]?.utilization).toBeCloseTo(0.237, 9);
     expect(utilisationOf(usageForModel(usage, "gemini-example"))).toBeCloseTo(0.987, 9);
     expect(utilisationOf(usageForModel(usage, "gpt-example"))).toBe(100);
   });
@@ -345,11 +346,7 @@ describe("gemini limits: reading the quota from Google", () => {
       { label: "seven-day", utilization: 10, resetsAt: "2026-12-02T00:00:00.000Z", model: "Third-party" },
     ]);
     expect(usage.note).toBeUndefined();
-    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
-    expect(row.windows.map((w) => [w.label, w.category, w.usedPercent])).toEqual([
-      ["Current usage (5 hours), Claude and GPT models", "session", 40],
-      ["Weekly limit, Claude and GPT models", "week", 10],
-    ]);
+    expect(mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!.windows).toEqual([]);
   });
 
   test("when Google sends a Gemini group and a third-party group, both show their 5-hour and weekly windows; Argon stays out", async () => {
@@ -362,8 +359,7 @@ describe("gemini limits: reading the quota from Google", () => {
     ]);
     // A full third-party window does not turn the whole login into a rate-limited one: the status follows the Gemini windows.
     expect(usage.status).toBe("live");
-    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
-    expect(row.windows.map((w) => w.label)).toEqual(["Current usage (5 hours)", "Weekly limit", "Current usage (5 hours), Claude and GPT models", "Weekly limit, Claude and GPT models"]);
+    expect(mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!.windows).toEqual([]);
   });
 
   test("a third-party weekly bucket keeps its scope when the 5-hour bucket is missing", async () => {
@@ -475,9 +471,9 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(JSON.parse(lines[0]!)).toMatchObject({ action: "sign-in-again" });
   });
 
-  test("the usage fetcher gives only the 5-hour and weekly windows and never calls fetchAvailableModels, also when the model list has a quotaInfo", async () => {
+  test("the usage fetcher keeps the aggregate windows and adds the per-model quota of fetchAvailableModels (a model with no stated share is left out)", async () => {
     const summaryOk = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.5, "2026-11-29T10:00:00Z"), bucket("gemini-weekly", "weekly", 0.25, "2026-12-03T00:00:00Z")] }] };
-    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } } } };
+    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } }, "model-none": { displayName: "None" } } };
     const urls: string[] = [];
     const fake = (async (input: string | URL | Request) => {
       urls.push(String(input));
@@ -487,11 +483,17 @@ describe("gemini limits: reading the quota from Google", () => {
     const usage = (await fetcher("gemini", "a"))!;
     expect(usage.status).toBe("live");
     expect(usage.windows?.map((w) => w.label)).toEqual(["five-hour", "seven-day"]);
-    expect(urls.some((u) => u.endsWith(":fetchAvailableModels"))).toBe(false);
-    expect(urls).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
+    expect(usage.modelQuota).toEqual([
+      { model: "model-zero", utilization: 100, resetsAt: "2026-11-30T03:00:00.000Z" },
+      { model: "model-half", utilization: 50 },
+    ]);
+    expect(urls.sort()).toEqual([
+      "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+      "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    ]);
   });
 
-  test("the limits reader shows only the 5-hour and weekly rows for gemini, also when a stored reading carries per-model windows", () => {
+  test("the limits reader shows the per-model Antigravity quota for gemini and drops every aggregate window", () => {
     const row = mapGatewayLimitRow({
       provider: "gemini",
       identity: "a",
@@ -499,12 +501,15 @@ describe("gemini limits: reading the quota from Google", () => {
       windows: [
         { label: "five-hour", utilization: 50, resetsAt: "2026-11-29T10:00:00Z", model: "Gemini" },
         { label: "seven-day", utilization: 25, resetsAt: "2026-12-03T00:00:00Z", model: "Gemini" },
-        { label: "Model Zero", utilization: 100, resetsAt: "2026-11-30T03:00:00Z", model: "model-zero" },
-        { label: "Model Half", utilization: 50, model: "model-half" },
         { label: "monthly", utilization: 10 },
       ],
+      modelQuota: [
+        { model: "model-zero", utilization: 100, resetsAt: "2026-11-30T03:00:00Z" },
+        { model: "model-half", utilization: 50 },
+      ],
     })!;
-    expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
+    expect(row.windows.map((w) => [w.label, w.model, w.usedPercent])).toEqual([["model-half", "model-half", 50], ["model-zero", "model-zero", 100]]);
+    expect(row.status).toBe("live");
   });
 
   test("the usage fetcher logs a repeated refusal once for each identity, however many polls", async () => {
@@ -580,19 +585,16 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(parseQuotaSummary({ buckets: [{ bucketId: "gemini-monthly", remainingFraction: 0.5 }, { bucketId: "gemini-x", window: "MONTHLY", remainingFraction: 0.5 }, { bucketId: "gemini-x30d", window: "30d", remainingFraction: 0.5 }] }, T0)!.map((b) => b.window)).toEqual(["monthly", "monthly", "monthly"]);
   });
 
-  test("the reading shows as the two web page windows on the console row, and a missing weekly limit gets a note", async () => {
+  test("a reading with only aggregate windows is an honest unavailable row on the console, never the web page windows", async () => {
     const usage = await fetchGeminiUsage(cred, route(() => json(SUMMARY_GEMINI)), () => T0);
     const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
-    expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
-    expect(row.windows.every((w) => w.resetsAtMs !== undefined)).toBe(true);
-    expect(row.note).toBeUndefined();
+    expect(row.windows).toEqual([]);
+    expect(row.status).toBe("unavailable");
+    expect(row.error).toContain("per-model Antigravity quota");
     const fiveOnly = await fetchGeminiUsage(cred, route(() => json({ groups: [{ buckets: [bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z")] }] })), () => T0);
-    const partial = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...fiveOnly })!;
-    expect(partial.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"]]);
-    expect(partial.note).toContain("Google gave no weekly limit");
-    const text = formatLimitsReport([partial], new Date(T0)).replace(/\x1b\[[0-9;]*m/g, "");
-    expect(text).toContain("Google gave no weekly limit");
-    expect(text).toContain("Current usage (5 hours)");
+    expect(fiveOnly.note).toContain("Google gave no weekly limit");
+    const text = formatLimitsReport([mapGatewayLimitRow({ provider: "gemini", identity: "a", ...fiveOnly })!], new Date(T0)).replace(/\x1b\[[0-9;]*m/g, "");
+    expect(text).not.toContain("Current usage (5 hours)");
   });
 
   test("a failed read is an honest error reading: no windows, no zero, no token in the text", async () => {
@@ -637,6 +639,10 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
     windows: [
       { label: "five-hour", utilization: 25, resetsAt: "2026-11-29T12:00:00.000Z", model: "Gemini" },
       { label: "seven-day", utilization: 100, resetsAt: "2026-12-02T00:00:00.000Z", model: "Third-party" },
+    ],
+    modelQuota: [
+      { model: "gemini-4-neon", utilization: 25, resetsAt: "2026-11-29T12:00:00.000Z" },
+      { model: "gemini-4-sonar", utilization: 100, resetsAt: "2026-12-02T00:00:00.000Z" },
     ],
     extraUsage: { enabled: true, available: true, label: "Google One AI credits: 12 left" },
     capturedAt: "2026-11-29T08:00:00.000Z",
@@ -705,6 +711,7 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
       const reading = (utilization: number, stale: boolean): PoolUsage => ({
         status: "live", capturedAt: usageRow.capturedAt, stale,
         windows: [{ label: "five-hour", utilization, model: "Gemini" }],
+        modelQuota: [{ model: "gemini-example", utilization }],
       });
       const usages = { a: reading(5, true), b: reading(utilization, false) };
       const rows = Object.entries(usages).map(([identity, usage]) =>
@@ -729,8 +736,8 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
     expect(mapped.toolName).toBe("gemini");
     expect(mapped.provider).toBe("google");
     expect(mapped.windows.map((w) => [w.label, w.category, w.usedPercent, w.model])).toEqual([
-      ["Current usage (5 hours)", "session", 25, "Gemini"],
-      ["Weekly limit, Claude and GPT models", "week", 100, "Third-party"],
+      ["gemini-4-neon", "other", 25, "gemini-4-neon"],
+      ["gemini-4-sonar", "other", 100, "gemini-4-sonar"],
     ]);
     expect(mapped.windows[0]!.resetsAtMs).toBe(Date.parse("2026-11-29T12:00:00.000Z"));
     expect(mapped.holds).toEqual([{ kind: "quota", until: "2026-11-29T09:00:00.000Z", reason: "QUOTA_EXHAUSTED" }]);
@@ -757,8 +764,10 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
       expect(rows.map((r) => [r.identity.name, r.status])).toEqual([["a", "live"], ["b", "unavailable"], ["agent-pool", "unavailable"]]);
       const text = formatLimitsReport(rows, new Date(T0)).replace(/\x1b\[[0-9;]*m/g, "");
       expect(text).toContain("Google One AI");
-      expect(text).toContain("Current usage (5 hours)");
-      expect(text).toContain("Weekly limit, Claude and GPT models");
+      expect(text).toContain("gemini-4-neon");
+      expect(text).toContain("gemini-4-sonar");
+      expect(text).not.toContain("Current usage (5 hours)");
+      expect(text).not.toContain("Weekly limit");
       expect(text).toContain("resets");
       expect(text).toContain("held: Google rate limit (RESOURCE_EXHAUSTED), serves again");
       expect(text).toContain("Google One AI credits: 12 left");

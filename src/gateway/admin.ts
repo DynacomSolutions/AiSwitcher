@@ -475,7 +475,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
         }
         const manualReset = fetchedReset ?? usage?.manualReset;
         const holds = deps.holdsFor ? await deps.holdsFor(provider, identity).catch(() => []) : [];
-        const hasFigure = (usage?.windows?.length ?? 0) > 0 || typeof usage?.maxUtilization === "number";
+        const hasFigure = (usage?.windows?.length ?? 0) > 0 || (usage?.modelQuota?.length ?? 0) > 0 || typeof usage?.maxUtilization === "number";
         const shouldShowNoFigure = USAGE_READER_PROVIDERS.has(provider) && usage?.noPlan !== true;
         if (!hasFigure && !manualReset && !shouldShowNoFigure) continue;
         // A reading that is not fresh says why: the newest failed read of this identity (a rejected login, a rate limit).

@@ -1,7 +1,10 @@
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import {
   GEMINI_DAILY_BASE,
+  GEMINI_LIST_METHOD,
   GEMINI_QUOTA_METHOD,
+  mapAvailableModels,
+  modelQuotaRows,
   googleErrorDetail,
   jsonShape,
   parseQuotaSummary,
@@ -129,6 +132,36 @@ async function postQuotaSummary(cred: ProviderCredential, body: string, doFetch:
   }
 }
 
+/**
+ * The quota of each model of one login: `fetchAvailableModels {project}` on the daily host, the call that the Antigravity client itself makes.
+ * Each model with a `quotaInfo` and a stated share is one entry. A model with no stated share is left out: an unknown share is never zero.
+ * A failed read gives undefined, never a figure; the caller keeps the rest of the reading.
+ */
+async function readModelQuota(cred: ProviderCredential, projectBody: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<NonNullable<PoolUsage["modelQuota"]> | undefined> {
+  try {
+    const res = await doFetch(`${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, {
+      method: "POST",
+      headers: geminiQuotaHeaders(cred.accessToken),
+      body: projectBody,
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) : AbortSignal.timeout(READ_TIMEOUT_MS),
+      redirect: "manual",
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const rows = modelQuotaRows(mapAvailableModels(await res.json()));
+    const out: NonNullable<PoolUsage["modelQuota"]> = [];
+    for (const r of rows) {
+      if (r.remainingFraction === undefined) continue;
+      out.push({ model: r.model, utilization: 100 - r.remainingFraction * 100, ...(r.resetTime ? { resetsAt: r.resetTime } : {}) });
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
 type Window = NonNullable<PoolUsage["windows"]>[number];
 /**
  * The two windows the reading shows, as the Gemini web usage page shows them (owner fact, 29 Nov 2026): "Current usage" (the 5-hour
@@ -175,8 +208,9 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
  * Google did name. `log` gets one line with the key paths (never values) of an
  * answer that held no usable bucket, one line with Google's status and reason when the summary call is refused, and one
  * `gemini-quota-refused-details` line with the reviewed codes and durations of each refused call.
+ * `withModelQuota` adds one `fetchAvailableModels` read for the per-model quota (`modelQuota`); the usage fetcher turns it on, a direct caller gets the summary alone.
  */
-export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
+export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string, withModelQuota = false): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
@@ -185,7 +219,9 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   let windows: Window[] = [];
   const unknown: string[] = [];
   let why = "";
-  const summary = await postQuotaSummary(cred, projectBody, doFetch, signal);
+  // The two reads are independent: the model list gives the per-model quota that the console shows, the summary gives the aggregate windows.
+  const [summary, modelQuota] = await Promise.all([postQuotaSummary(cred, projectBody, doFetch, signal), withModelQuota ? readModelQuota(cred, projectBody, doFetch, signal) : Promise.resolve(undefined)]);
+  const perModel = modelQuota && modelQuota.length > 0 ? { modelQuota } : {};
   if (summary.ok) {
     const parsed = parseQuotaSummary(summary.json, now());
     for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party") offered.add(b.window);
@@ -203,7 +239,11 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
     }
     logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
   }
-  if (windows.length === 0) return failed(why);
+  if (windows.length === 0) {
+    // The model quota alone is a live reading: the aggregate windows are missing, the per-model figures are not.
+    if (modelQuota && modelQuota.length > 0) return { status: modelQuota.some((m) => m.utilization >= 100) && modelQuota.every((m) => m.utilization >= 100) ? "rate-limited" : "live", windows: [], ...perModel, ...(why ? { note: `${why}; only the per-model quota is shown` } : {}), capturedAt };
+    return failed(why);
+  }
   const notes: string[] = [];
   if (!hasLabel(windows, FIVE_HOUR)) notes.push("Google gave no 5-hour limit figure");
   if (!hasLabel(windows, SEVEN_DAY)) {
@@ -217,7 +257,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   // The status follows the Gemini windows when Google sent them, so a full third-party window does not block Gemini models.
   const gemini = windows.filter((w) => w.model === undefined || w.model === "Gemini");
   const max = Math.max(...(gemini.length > 0 ? gemini : windows).map((w) => w.utilization));
-  return { status: max >= 100 ? "rate-limited" : "live", windows, ...(note ? { note } : {}), capturedAt };
+  return { status: max >= 100 ? "rate-limited" : "live", windows, ...perModel, ...(note ? { note } : {}), capturedAt };
 }
 
 /** The usage fetcher with the Gemini branch: the member's own credential reads its own quota; credits seen in answers join the reading. */
@@ -258,7 +298,7 @@ export function withGeminiUsage(
       const code = (err as { code?: unknown } | null)?.code;
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
-    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce(identity), identity);
+    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce(identity), identity, true);
     // A read where the one quota call was answered ends the trouble of this login: if it breaks again, the line is logged again. A
     // refused call keeps the once-only log. The summary call is the only call, so a reading that is not `unavailable` has no refusal.
     if (usage.status !== "unavailable") logged.delete(identity);

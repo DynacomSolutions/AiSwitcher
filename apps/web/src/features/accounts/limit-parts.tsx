@@ -112,26 +112,47 @@ export function CompactWindow({ window }: { window: LimitWindow }) {
   );
 }
 
-const GEMINI_WINDOWS = [
-  { category: "session", label: "Current usage (5 hours)" },
-  { category: "week", label: "Weekly limit" },
-] as const;
+/** One Gemini (Antigravity) model row: the model, its used percent and reset, and the hold that stands on it now (snoozed or held until). */
+export interface GeminiModelRow {
+  model: string;
+  window: LimitWindow;
+  /** The hold on this model alone, or the member-wide hold, whichever lasts longer. Absent when none stands at `nowMs`. */
+  hold?: { until: number; kind: LimitHold["kind"]; scope: "model" | "member" };
+}
 
-export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
+/**
+ * The rows of a Gemini login: the Antigravity per-model quota that the gateway serves and holds. Only windows that name a model are rows
+ * (the aggregate Gemini web windows never reach this list). A hold counts for its model, or for every model when it names none and no family.
+ */
+export function geminiModelRows(windows: readonly LimitWindow[], holds: readonly LimitHold[] | undefined, nowMs: number): GeminiModelRow[] {
+  const standing = (holds ?? []).filter((h) => Date.parse(h.until) > nowMs);
+  return windows
+    .filter((w) => w.model !== undefined && Number.isFinite(w.usedPercent))
+    .map((w) => {
+      const own = standing.filter((h) => h.model === w.model).map((h) => ({ until: Date.parse(h.until), kind: h.kind, scope: "model" as const }));
+      const member = standing.filter((h) => h.model === undefined && h.family === undefined).map((h) => ({ until: Date.parse(h.until), kind: h.kind, scope: "member" as const }));
+      const hold = [...own, ...member].sort((x, y) => y.until - x.until)[0];
+      return { model: w.model!, window: { ...w, label: w.model! }, ...(hold ? { hold } : {}) };
+    });
+}
+
+export function GeminiWindows({ windows, holds, nowMs = Date.now() }: { windows: LimitWindow[]; holds?: LimitHold[]; nowMs?: number }) {
+  const rows = geminiModelRows(windows, holds, nowMs);
+  if (rows.length === 0) {
+    return <p data-slot="gemini-no-models" className="text-sm text-muted-foreground">No per-model Antigravity quota reported for this login.</p>;
+  }
   return (
-    <div className="space-y-4">
-      {GEMINI_WINDOWS.map(({ category, label }) => {
-        const candidates = windows.filter((w) => w.category === category && w.usedPercent >= 0 && w.usedPercent <= 100);
-        const window = candidates.find((w) => w.model === "Gemini") ?? candidates.find((w) => w.model === undefined);
-        return window ? (
-          <WindowRow key={category} window={{ ...window, label }} showPrecision />
-        ) : (
-          <div key={category} className="flex items-baseline justify-between gap-3 text-sm">
-            <span>{label}</span>
-            <span className="text-xs text-muted-foreground">Unavailable</span>
-          </div>
-        );
-      })}
+    <div className="space-y-4" data-slot="gemini-models">
+      {rows.map(({ model, window, hold }) => (
+        <div key={model} data-slot="gemini-model" data-model={model} className="space-y-1">
+          <WindowRow window={window} showPrecision />
+          {hold ? (
+            <p data-slot="model-hold" className="text-xs text-amber-600 dark:text-amber-400">
+              {hold.scope === "model" ? "Held" : "Login held"} until {formatResetTimes(hold.until)}
+            </p>
+          ) : null}
+        </div>
+      ))}
     </div>
   );
 }

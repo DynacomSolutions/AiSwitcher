@@ -308,8 +308,10 @@ describe("gemini hold wake: the usage bar is not touched by a hold", () => {
       const rows = ((await res.json()) as { limits: Array<Record<string, unknown>> }).limits;
       expect(bars(rows)).toEqual([["five-hour", five], ["seven-day", week]]);
       // The console maps the same row: the percentage is the reading's, and the hold is a separate list.
-      const mapped = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...rows[0]! })!;
-      expect(mapped.windows.map((w) => w.usedPercent)).toEqual([five, week]);
+      // The gateway row's aggregate windows are never console bars; the console shows the per-model quota of the row.
+      expect(mapGatewayLimitRow({ provider: "gemini", identity: "a", ...rows[0]! })!.windows).toEqual([]);
+      const mapped = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...rows[0]!, modelQuota: [{ model: MODEL, utilization: five }] })!;
+      expect(mapped.windows.map((w) => w.usedPercent)).toEqual([five]);
       if (five < 80) expect(JSON.stringify(rows[0])).toContain(MODEL); // at or above the reserve nothing goes upstream, so no hold exists
     }
   });

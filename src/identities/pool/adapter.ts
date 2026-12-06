@@ -60,6 +60,11 @@ export interface PoolUsage {
     /** Set on a window that counts for one model only (e.g. "Fable"): it limits requests for that model, never the account. */
     model?: string;
   }>;
+  /**
+   * Gemini (Antigravity): the quota of each model, as the gateway reads it from `fetchAvailableModels` (`quotaInfo`). One entry per model with a
+   * stated share. A model with no stated share is left out (an unknown share is never zero). This is what the console shows for Gemini.
+   */
+  modelQuota?: Array<{ model: string; utilization: number; resetsAt?: string }>;
   /** Paid capacity the member can fall back on once its windows are full. */
   extraUsage?: ExtraUsageInfo;
   /** Claude reset grants (cedar_ember) of the member, for display and the console's spend buttons. */

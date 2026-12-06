@@ -27,6 +27,7 @@ const row = (identity: string, used?: number, over: Record<string, unknown> = {}
   identity,
   status: used === undefined ? "unavailable" : "live",
   windows: used === undefined ? [] : [{ label: "five-hour", utilization: used, resetsAt: "2026-11-29T13:00:00.000Z", model: "Gemini" }],
+  ...(used === undefined ? {} : { modelQuota: [{ model: "gemini-4-neon", utilization: used, resetsAt: "2026-11-29T13:00:00.000Z" }] }),
   capturedAt: "2026-11-29T08:00:00.000Z",
   poolMember: true,
   ...(used === undefined ? { error: "no usage reading from the gateway yet" } : {}),
