@@ -1896,6 +1896,23 @@ unmodified official SDK, configured with `AIS_GATEWAY_URL` and `AIS_GATEWAY_TOKE
 only) and `test/gateway-e2e/run-in-cluster.sh <script>`, which runs one from a
 throwaway pod outside the `dev` namespace.
 
+## Leader jobs (`src/gateway/jobs/`, `src/gateway/admin-jobs.ts`, migration 0048)
+
+Owner rule (Thomas, 6 Dec 2026): everything runs through the gateway and its database, never host files. The console jobs
+(spend guard, pool swap, reset-expiry push, apps ensurer, Gemini registry migration, OpenCode renewal) move into the gateway
+leader one at a time. Design and PR list: the console-jobs-gateway DESIGN (version 2). This section is PR 1: the runner only.
+No job is registered yet, so a pod with this change does exactly what it did before.
+
+- `LeaderJobRunner` (`jobs/runner.ts`): one timer (10 s). It runs a job only while `leader.isLeader()` is true, the replica is warm and it is not draining. It reuses the existing leader lock, so the connection budget does not change. A job has `name` (slug), `intervalMs`, `jitterMs`, `timeoutMs` and `run(ctx)`. `ctx.signal` aborts at the timeout, at drain and when the lead is lost.
+- Fence: leadership can overlap for one tick after a network split. So every run starts with a claim in the job row (`JobStore.claim`, store clock, `INSERT ... ON CONFLICT DO UPDATE ... WHERE claim expired`). Only the holder can `finish` the run. A run that lost its claim writes nothing and counts `lost`. A claim that is never finished expires after `timeoutMs` plus 15 s. Every job must be idempotent.
+- Table `gateway_job_state` (migration 0048, additive; reverse with `DROP VIEW gateway_job_state_v; DROP TABLE gateway_job_state`): `job`, `enabled`, `mode` (`off`, `observe`, `on`), `last_start_at`, `last_ok_at`, `last_error` (cut to 200 characters), `state jsonb`, `claim_holder`, `claim_until`. No secret in any column. Transaction route only (`PgJobStore` takes the shared transaction SQL). The leader lock stays the only session-route use.
+- The switch is a row, never an env var or a file. `enabled=false` or `mode=off` runs nothing. `observe` runs the job with `ctx.mode = "observe"`: it must compute and log, and write no effect. A job with no row runs as enabled and `on`.
+- Admin routes (admin token only; 404 until the runner exists): `GET /jobs` lists every registered job with its row (defaults when it has none) and any row of a job that is no longer registered; `PUT /jobs/:name` takes `{enabled?, mode?}` for a registered job. Unknown keys, a bad mode and an unknown job are refused.
+- Fail open (owner rule "never block on missing data, flag degraded"): a store that is unreachable, slow, answers 5xx or has no row never stops the gateway and never runs a job twice. The tick is skipped, `ais_gateway_job_runs_total{outcome="degraded"}` counts it, one JSON line `gateway_job` is logged, and the job is tried again within 30 s.
+- Metrics: `ais_gateway_job_runs_total{job,outcome}` (`ok`, `error`, `timeout`, `skipped`, `degraded`, `lost`) and `ais_gateway_job_last_success_timestamp_seconds{job}` (set by the leader). The alert rule for a job lands with the PR that registers that job.
+- Read view for the db-read broker: `gateway_job_state_v` (no claim holder, error cut to 120 characters).
+- Tests: `test/gateway/jobs/` (store contract on memory and Postgres, runner with fake leaders, admin snapshots, a full gateway with a registered job). The Postgres part runs in CI with `AIS_GATEWAY_TEST_DATABASE_URL`.
+
 ## Device pairing (`src/pair/`, `src/gateway/device/`, `ais gateway pair`)
 
 A machine joins a gateway by scanning or pasting a QR code. No tunnel, no kubectl and no manual token copy. The machine ends up with

@@ -6,6 +6,7 @@ import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { T3_QUOTA_PATH, registerT3QuotaAdmin } from "./admin-t3-quota.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
+import { registerJobsAdmin, type JobsAdminDeps } from "./admin-jobs.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
 import { registerSessionsRestore, type SessionsRestoreDeps } from "./admin-sessions-restore.ts";
 import { favouritesToken } from "./favourites-token.ts";
@@ -80,6 +81,8 @@ export interface AdminDeps {
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
   favourites?(): FavouritesService | undefined;
+  /** The leader jobs behind GET /jobs and PUT /jobs/:name (admin-jobs.ts). Read at each call. Absent: those routes answer 404. */
+  jobs?(): JobsAdminDeps | undefined;
   metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair">;
   /** Device pairing (src/gateway/device/admin.ts): the proxy URL that goes into a grant, the LAN policy and test hooks. Absent fields use the environment. */
   devicePair?: Pick<DeviceAdminDeps, "proxyUrl" | "lanPolicy" | "fetch">;
@@ -433,6 +436,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
+  registerJobsAdmin(hono, deps.jobs, err);
   registerSessionsRestore(hono, deps.sessionsRestore);
   registerSessionsAdmin(hono, deps.sessions, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
 

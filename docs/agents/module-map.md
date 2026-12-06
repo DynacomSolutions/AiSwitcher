@@ -303,6 +303,7 @@ src/
                              the gateway: src/gateway/browser/mcp.ts (`POST|DELETE /browser/mcp`),
                              call path in gateway/browser/routing.ts; shared parts in
                              src/browser/mcp-core.ts, header builder in src/browser/mcp-launch.ts. Client registry in src/browser/clients.ts (one list per provider, renderers per client config file, `BROWSER_REGISTRIES`), file edits in src/browser/entry-file.ts. No launcher wiring: the Claude entry comes from the .ais plugin, the others from `mcp-config` or the relay (src/acp/browser-entry.ts).
+                             Leader jobs: src/gateway/jobs/ (runner.ts LeaderJobRunner, store.ts rows and claims), src/gateway/admin-jobs.ts (GET /jobs, PUT /jobs/:name), migration 0048_gateway_job_state. See gateway.md, "Leader jobs"
                              Side-panel chat: src/gateway/chat/ (broker.ts turns and leases, store.ts and
                              pg-chat-store.ts, bus.ts, pod-transport.ts and kube-http.ts for the AgentSession
                              pods, acp.ts, frames.ts extension frames, catalog.ts picker list, token.ts per-chat

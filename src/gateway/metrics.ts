@@ -74,6 +74,10 @@ export interface GatewayMetrics {
   /** A starred-model event: a socket or HTTP call, a change that flipped a star, a frame pushed to a panel, or an error. Unknown values are counted as "other". */
   /** `reason` is set for `refused`: `stale` or `cap`. */
   favourite?(event: string, reason?: string): void;
+  /** One run attempt of a leader job (JOB_OUTCOMES). The job name comes from the registered jobs. */
+  jobRun?(job: string, outcome: string): void;
+  /** A leader job finished well at this Unix time. */
+  jobSuccess?(job: string, unixSeconds: number): void;
   /** One request to a session ingest route. `route` and `outcome` come from fixed sets (SESSIONS_ROUTES, SESSIONS_REQUEST_OUTCOMES). */
   sessionsRequest?(route: string, outcome: string, seconds: number): void;
   /** The result of one file record of an ingest request (SESSIONS_RECORD_OUTCOMES). */
@@ -266,6 +270,8 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly chatSessions = new Counter("ais_gateway_chat_sessions_total", "Chat session events by event.");
   private readonly chatTurns = new Counter("ais_gateway_chat_turns_total", "Chat turns by outcome.");
   private readonly chatErrors = new Counter("ais_gateway_chat_errors_total", "Chat errors by kind.");
+  private readonly jobRuns = new Counter("ais_gateway_job_runs_total", "Leader job run attempts by job and outcome (ok, error, timeout, skipped, degraded, lost).");
+  private readonly jobLastSuccess = new Gauge("ais_gateway_job_last_success_timestamp_seconds", "Unix time this replica last finished the leader job well. Only the leader sets it.");
   private readonly favourites = new Counter("ais_gateway_favourites_total", "Starred-model events by event.");
   private readonly sessionsRequests = new Counter("ais_sessions_ingest_requests_total", "Session ingest requests by route and outcome.");
   private readonly sessionsRecords = new Counter("ais_sessions_ingest_total", "Session file records by outcome (committed, duplicate, conflict, invalid, object_missing).");
@@ -438,6 +444,14 @@ export class PrometheusMetrics implements GatewayMetrics {
   favourite(event: string, reason?: string): void {
     const e = (FAVOURITE_EVENTS as readonly string[]).includes(event) ? event : "other";
     this.favourites.inc(e === "refused" ? { event: e, reason: reason === "stale" || reason === "cap" ? reason : "other" } : { event: e });
+  }
+
+  jobRun(job: string, outcome: string): void {
+    this.jobRuns.inc({ job, outcome: ["ok", "error", "timeout", "skipped", "degraded", "lost"].includes(outcome) ? outcome : "other" });
+  }
+
+  jobSuccess(job: string, unixSeconds: number): void {
+    this.jobLastSuccess.set({ job }, unixSeconds);
   }
 
   sessionsRequest(route: string, outcome: string, seconds: number): void {
@@ -629,11 +643,11 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.streamErrors, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.streamErrors, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     [...this.refreshDurations.values()].forEach((h, i) => out.push(...h.render(i === 0)));
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
-    for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.loginAtRiskGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());
+    for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.loginAtRiskGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.jobLastSuccess, this.appInfo]) out.push(...g.render());
     out.push("# HELP ais_gateway_upstream_seconds Time from request to completion of the response.", "# TYPE ais_gateway_upstream_seconds histogram");
     BUCKETS.forEach((b, i) => out.push(`ais_gateway_upstream_seconds_bucket{le="${b}"} ${this.bucketCounts[i]}`));
     out.push(`ais_gateway_upstream_seconds_bucket{le="+Inf"} ${this.durationCount}`, `ais_gateway_upstream_seconds_sum ${this.durationSum}`, `ais_gateway_upstream_seconds_count ${this.durationCount}`);

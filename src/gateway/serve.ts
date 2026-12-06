@@ -13,6 +13,9 @@ import { HomeMirror } from "./home-mirror.ts";
 import { importHome, STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
+import { LeaderJobRunner, type JobDef } from "./jobs/runner.ts";
+import { MemoryJobStore, PgJobStore, type JobStore } from "./jobs/store.ts";
+import type { JobsAdminDeps } from "./admin-jobs.ts";
 import { usageDayZoneFromEnv } from "./tools-rollup.ts";
 import { TOOLS_ROLLUP_WIDE_TRAIL_DAYS } from "./tools-rollup-pg.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
@@ -262,6 +265,12 @@ export interface GatewayHooks {
   chatBus?: ChatBus;
   /** Tests: the chat store (in-memory store mode only). A second gateway given the same store sees the chats of the first. */
   chatStore?: ChatStore;
+  /** The leader jobs (src/gateway/jobs). None are registered yet; later changes add them. Tests give their own. */
+  jobs?: readonly JobDef[];
+  /** Tests: the job rows (default: the gateway database; in memory when openStore is replaced). */
+  jobStore?: JobStore;
+  /** Interval of the job runner tick (default 10 s). */
+  jobsTickMs?: number;
   /** Tests: the starred-model store (in-memory store mode only). */
   favouriteStore?: FavouriteStore;
   /** Tests: the session store behind the ingest routes (default: the gateway database). */
@@ -1402,6 +1411,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   let chatBroker: ChatBroker | undefined;
   // Starred models. Built with the chat stack, so the admin routes read it late.
   let favourites: FavouritesService | undefined;
+  // The leader jobs. Set once the runner exists (below); GET /jobs answers 404 until then.
+  let jobsAdmin: JobsAdminDeps | undefined;
   // The hub reads `onChat` and `onAttach` from this same object when a frame arrives. The chat stack sets them after it is built (below),
   // so a gateway with chat off or failed answers every chat frame with `chat.reject` unavailable.
   const hubOpts: HubOptions = { authToken: async (t) => {
@@ -1567,6 +1578,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     browserIdentityExists,
     browserHub: browser,
     favourites: () => favourites,
+    jobs: () => jobsAdmin,
     ...(opts.sessions
       ? {
           sessions: {
@@ -2080,6 +2092,18 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       });
   }, hooks.keepAliveMs ?? KEEP_ALIVE_TICK_MS);
   keepAliveTimer.unref?.();
+  // Leader jobs (src/gateway/jobs): one runner, leader only, a claim row per run. No job is registered yet, so it runs nothing.
+  const jobStore: JobStore = hooks.jobStore ?? (hooks.openStore ? new MemoryJobStore() : new PgJobStore(sharedSql));
+  const jobRunner = new LeaderJobRunner({
+    store: jobStore,
+    jobs: hooks.jobs ?? [],
+    isLeader: () => warmed && (!leader || leader.isLeader()),
+    isDraining: () => draining,
+    holder: `${process.env.HOSTNAME ?? "gateway"}:${PROCESS_STARTED_AT}`,
+    metrics,
+  });
+  jobsAdmin = { store: jobStore, registered: () => jobRunner.names, isRunning: (name) => jobRunner.isRunning(name) };
+  jobRunner.start(hooks.jobsTickMs ?? 10_000);
   // Google One AI (Antigravity) logins: renewed on the leader only, apart from the claude/codex pass (its own lock rules, gemini-renewal.ts).
   let geminiKeepAliveRunning = false;
   let geminiKeepAliveRun: Promise<void> | undefined;
@@ -2382,6 +2406,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       await relay?.stop().catch(() => undefined);
       await sessionsEnrich?.enricher.stop().catch(() => undefined);
       await usageRestoreRun;
+      await jobRunner.stop().catch(() => undefined);
       await leader?.stop().catch(() => undefined);
       await heartbeat?.stop().catch(() => undefined);
       // The chat drain needs only the shared SQL pool, the listener and the chat store, which stay open until the end.
