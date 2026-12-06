@@ -341,13 +341,15 @@ describe("product pool apps: route-scoped credential", () => {
     expect(text).not.toContain(ADMIN_TOKEN);
   });
 
-  test("a dedicated env token wins, the admin token is then refused here, and a short one is ignored", async () => {
+  test("a dedicated env token wins, the admin token is then refused here, and a short or empty one gives no route credential", async () => {
     const admin = async () => ADMIN_TOKEN;
     expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: DEDICATED }, admin)).toBe(DEDICATED);
-    expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" }, admin)).toBe(ADMIN_TOKEN);
+    expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" }, admin)).toBeUndefined();
+    expect(await productRouteToken({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" }, admin)).toBeUndefined();
     expect(await productRouteToken({}, admin)).toBe(ADMIN_TOKEN);
-    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" })).toContain("ignored");
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" })).toContain("only the console bearer");
     expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "short" })).not.toContain("short\"");
+    expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: "" })).toContain("empty");
     expect(productRouteTokenWarning({ AIS_CONSOLE_PRODUCT_APPS_TOKEN: DEDICATED })).toBeUndefined();
     expect(productRouteTokenWarning({})).toBeUndefined();
     const f = fakeAdmin();
