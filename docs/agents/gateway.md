@@ -1842,6 +1842,8 @@ The gateway now keeps one Codex model list for each upstream account (identity).
 - The only gateway-made `/models` reads are the model list check (admin `GET /models-check`) and the Gemini live list (`listAppModels`). Both use the same cache for Codex. They do not cause the storm: the client fan-out does.
 - Metric `ais_gateway_codex_models_cache_total{event}`: `hit`, `stale`, `upstream`, `upstream_error`.
 
+Every provider but Gemini now uses the same cache (`ModelsListCache`, key prefix `<provider>-models:`, owner rule 7 Dec 2026: never an empty list while a last-good list exists). Grok, Claude, Kimi, Z.ai, OpenCode, SubQ and Bedrock keep one shared list per account and URL, fresh 5 minutes, stale one day, one read at a time, KV shared across replicas. An error, a non-list body or an EMPTY list is never stored and never replaces a good list. With no list ever cached the upstream error passes through unchanged. Gemini is exempt: its list carries live quota and GeminiState keeps its own cache of model ids. Metric `ais_gateway_models_list_cache_total{provider,event}`. Cause that led to it: after a T3 and gateway roll a Grok list probe that failed left the T3 picker with no Grok models and nothing to serve.
+
 ### Codex reset outcomes that need reconciliation
 
 Before a pool or automatic reset POST, the gateway commits an account guard in PostgreSQL under the shared redemption lock.
