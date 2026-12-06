@@ -1986,8 +1986,13 @@ can read it):
 - Served and requested model (5 Dec 2026). The gateway forwards the client's model name on Z.ai and Kimi routes.
   A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
   The model name that the gateway read from the request is kept apart in `requested_model` (migration `0040_usage_requested_model`). For a Gemini public call this is the levelled id (the client name with the thinking level applied), not the original client name. A `claude-*` request on a Z.ai
-  or Kimi app is NOT refused: a client may pin a Claude name on the Anthropic-compatible route and the provider maps it itself
-  (`test/gateway/usage-tap-kimi-zai.test.ts`). If the upstream echoes the requested `claude-*` name in its answer, the row shows that name.
+  or Kimi app never shows a `claude-*` label (owner order, 6 Dec 2026: "Sonnet/Haiku under Z.ai should not be possible"). When the
+  upstream answer names no model, or echoes the client's `claude-*` name, the row's `model` is the model the route serves
+  (`routeUpstreamModel`: `glm-5.3-flash` on Z.ai, `kimi-for-coding` on Kimi) and `requested_model` keeps the client name. Pricing uses the same model.
+  A `claude-*` name that Z.ai cannot map (`isUnknownZaiClaudeModel`: anything but `claude-opus|sonnet|haiku` with numeric version or date
+  suffixes) is REFUSED with a 400 (`invalid_request_error`, header `x-ais-gateway-error: invalid_request`, ledger reason `model_unmapped`)
+  and nothing goes upstream. Names that map (`claude-sonnet-5-5`, `claude-haiku-4-5-20260101`) still pass unchanged. Kimi maps every
+  name to `kimi-for-coding`, so Kimi relabels the row and refuses nothing (`test/gateway/usage-tap-kimi-zai.test.ts`).
 - Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result,format}` counts every model-route request that
   the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
   with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a

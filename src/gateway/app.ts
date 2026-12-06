@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
+import { isUnknownZaiClaudeModel, routeUpstreamModel } from "../identities/model-pricing.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
 import { isAutoResetProvider, type AutoResetProvider } from "./auto-reset-view.ts";
@@ -676,6 +677,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let tapDiagnostic: (StreamFlags & { upstreamContentType: string; responseShape: UsageShape }) | undefined;
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
+  // Owner rule (6 Dec 2026): a Z.ai or Kimi ledger row never shows a `claude-*` label. When the upstream answer names no model or echoes the
+  // client's Claude name, the row holds the model the route serves (`routeUpstreamModel`). The client's own name stays in `requested_model`.
+  const servedModel = (answered: string | undefined, requested: string | undefined): string | undefined => {
+    const name = answered ?? requested;
+    if (name === undefined || (app.provider !== "zai" && app.provider !== "kimi")) return name;
+    if (answered !== undefined && !/^\s*claude-/i.test(answered)) return answered;
+    return routeUpstreamModel(app.provider, name);
+  };
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     recorded = true;
@@ -691,7 +700,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       app: app.name,
       provider: app.provider,
       identity,
-      ...(c.model ?? model ? { model: c.model ?? model } : {}),
+      ...(servedModel(c.model, model) ? { model: servedModel(c.model, model) } : {}),
       inputTokens: c.inputTokens,
       outputTokens: c.outputTokens,
       ...(counts?.reasoningTokens !== undefined ? { reasoningTokens: counts.reasoningTokens } : {}),
@@ -1032,6 +1041,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
+  // Owner rule (6 Dec 2026): a Claude name that Z.ai cannot map to a GLM model is refused, so no Claude model name can look like it ran.
+  // Kimi maps every Claude name to `kimi-for-coding`, so Kimi relabels the ledger row only (`servedModel`).
+  if (app.provider === "zai" && model !== undefined && isUnknownZaiClaudeModel(model)) {
+    return reject(400, `model "${model.slice(0, 80)}" is not accepted on a Z.ai route: no Claude model runs here. Send a glm-* model, or the Claude alias claude-opus, claude-sonnet or claude-haiku (a numeric version or snapshot date may follow).`, identityForRow, model, "model_unmapped", "invalid_request");
+  }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   // Use the cached live model list for thinking-level mapping; on a cold or invalidated cache,
