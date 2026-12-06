@@ -40,6 +40,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   this machine (2026-09-10): the user's browser is on a DIFFERENT device
   (SSH-hosted daemon), so the daemon surfaces the flow's auth URL/device
   code through the API instead of opening anything locally.
+  A reload must not strand a running flow: the 409 of a second start carries `flowId`, and the Identities card shows "Resume sign-in" for any flow with no `endedAt` (`apps/web/src/lib/login-resume.ts`). The one-flow-per-identity rule stays.
   claude's `auth login` renders an Ink UI that prints NOTHING under plain
   pipes, so the daemon allocates a pseudo-terminal with util-linux `script`
   (`-qfec`); claude's redirect URI is a remote page that displays a code, so

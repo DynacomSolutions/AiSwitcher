@@ -126,7 +126,7 @@ export class GeminiLoginManager {
   async start(identityName: string, opts?: { redirectUri?: string }): Promise<LoginFlowDto> {
     const identity = await (this.deps.resolveIdentity ?? resolveGeminiIdentity)(identityName);
     for (const r of this.flows.values()) {
-      if (r.dto.endedAt === undefined && r.dto.identity === identity) throw new HttpError(409, `a Google One AI sign-in for "${identity}" is already running`);
+      if (r.dto.endedAt === undefined && r.dto.identity === identity) throw new HttpError(409, `a Google One AI sign-in for "${identity}" is already running`, undefined, { flowId: r.dto.flowId });
     }
     let client: GeminiClient;
     try {

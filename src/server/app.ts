@@ -434,7 +434,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       }
       return c.json({ error: "the console shared source is unavailable" }, 503, { "cache-control": "no-store" });
     }
-    if (err instanceof HttpError) return c.json({ error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status as 400);
+    if (err instanceof HttpError) return c.json({ ...(err.extra ?? {}), error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status as 400);
     console.error("console: unhandled error:", err);
     return c.json({ error: err instanceof Error ? err.message : "internal error" }, 500);
   });
