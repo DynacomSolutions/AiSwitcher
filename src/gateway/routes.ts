@@ -42,7 +42,8 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  * - Codex accounts check: `/wham/accounts/check` (also `/accounts/check[/<version>]`), which codex 0.167 calls on `account/read`
  *   ("workspace routing discovery") and requires to list the selected workspace, i.e. the placeholder login's `ais-<app>` id.
  *   Forwarded with the member's login it would list real workspaces, so the gateway serves a one-workspace answer built from
- *   the app alone, for pool and pinned apps alike (no upstream call, no member data).
+ *   the app alone, for pool and pinned apps alike (no upstream call, no member data). That holds for the placeholder caller
+ *   only: any other caller under `/backend-api` (the ChatGPT app) is forwarded, see `chatgptCallerRoute`.
  * - Codex usage: `/wham/usage` (and `/api/codex/usage`), what codex 0.166 calls for `account/rateLimits/read` when its
  *   config sets `chatgpt_base_url` (T3 Code reads usage this way). Pinned apps forward this route to upstream
  *   (`PIN_FORWARD`). Pool apps serve the least-used member's polled windows because a pool has no single upstream
@@ -341,15 +342,43 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
 }
 
 /**
- * A served `accounts/check` answer is for the placeholder login of a codex client (its `chatgpt-account-id` is the app's placeholder id).
- * Any other caller under `/backend-api` (the ChatGPT app: features, entitlements, voice) gets the member's real answer.
+ * A served `accounts/check` answer and the codex model union are for the placeholder login of a codex client (its
+ * `chatgpt-account-id` is the app's placeholder id). Any other caller under `/backend-api` (the ChatGPT app: features,
+ * entitlements, voice, its own model list) gets the member's real answer from ChatGPT. The codex client's own list
+ * (`/backend-api/codex/models`) is never changed.
  */
 export function chatgptCallerRoute(route: Route | undefined, app: string, headers: Headers, rest: string): Route | undefined {
-  if (route?.kind !== "serve" || route.name !== "codex-accounts-check") return route;
+  const servedCheck = route?.kind === "serve" && route.name === "codex-accounts-check";
+  const modelUnion = route?.kind === "upstream" && route.models === "list";
+  if (!servedCheck && !modelUnion) return route;
   if (headers.get("chatgpt-account-id") === codexGatewayAccountId(app)) return route;
   const { n } = classifiedPath(rest);
   if (n?.nsegs[1] !== "backend-api") return route;
+  // The union answers the bare `/backend-api/models` only: any other list path keeps its own rule.
+  if (modelUnion && (n.nsegs.length !== 3 || n.nsegs[2] !== "models")) return route;
   return { kind: "account", op: "forward", url: `${CODEX_BACKEND}/${n.segs.slice(2).join("/")}` };
+}
+
+/**
+ * A websocket upgrade of a codex app that names a realtime route (voice): `realtime` under the ChatGPT backend (`/backend-api/...`)
+ * or under the codex base (`/v1/realtime`, `/codex/v1/realtime`, the URL codex builds from the provider base). Returns the
+ * `wss://` URL on ChatGPT, or undefined when the path is no realtime route. The path is matched in its normal form and sent as
+ * the client spelled it; the query is added by the caller. Not proven against the live ChatGPT host (see docs/agents/gateway.md).
+ */
+export function realtimeSocketUrl(provider: GatewayProvider, rest: string): string | undefined {
+  if (provider !== "codex") return undefined;
+  const { n } = classifiedPath(rest);
+  if (!n) return undefined;
+  const backend = n.nsegs[1] === "backend-api";
+  const from = backend ? 2 : 1;
+  const tail = n.nsegs.slice(from);
+  const codexPrefix = tail[0] === "codex" ? 1 : 0;
+  const rt = tail.slice(codexPrefix);
+  const i = rt[0] === "v1" ? 1 : 0;
+  if (rt[i] !== "realtime") return undefined;
+  const sent = n.segs.slice(from + (tail[0] === "codex" && !backend ? 1 : 0));
+  const base = backend ? CODEX_BACKEND : CODEX_UPSTREAM_BASE;
+  return `${base.replace(/^https:/, "wss:")}/${sent.join("/")}`;
 }
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
