@@ -26,7 +26,7 @@ exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-m
       "details": [
         {
           "@type": "type.googleapis.com/google.rpc.RetryInfo",
-          "retryDelay": "176631s",
+          "retryDelay": "300s",
         },
       ],
       "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 16:04 ICT Tue 1 Dec, 09:04 GMT Tue 1 Dec). Resets at 2026-12-01T09:03:51.000Z.",
@@ -35,7 +35,7 @@ exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-m
   },
   "headers": {
     "content-type": "application/json",
-    "retry-after": "176631",
+    "retry-after": "300",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },
@@ -51,7 +51,7 @@ exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-m
       "details": [
         {
           "@type": "type.googleapis.com/google.rpc.RetryInfo",
-          "retryDelay": "7200s",
+          "retryDelay": "300s",
         },
       ],
       "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 17:00 ICT Sun 29 Nov, 10:00 GMT Sun 29 Nov). Resets at 2026-11-29T10:00:00.000Z.",
@@ -60,7 +60,7 @@ exports[`gemini hold wake: Google QUOTA_EXHAUSTED snoozes one model only a per-m
   },
   "headers": {
     "content-type": "application/json",
-    "retry-after": "7200",
+    "retry-after": "300",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },
@@ -127,7 +127,7 @@ exports[`gemini hold wake: snooze then wake a quota refusal that names no model,
       "details": [
         {
           "@type": "type.googleapis.com/google.rpc.RetryInfo",
-          "retryDelay": "900s",
+          "retryDelay": "300s",
         },
       ],
       "message": "You've hit your rate limit (AIS gateway: no pool member has headroom below the reserve; resets 15:15 ICT Sun 29 Nov, 08:15 GMT Sun 29 Nov). Resets at 2026-11-29T08:15:00.000Z.",
@@ -136,7 +136,7 @@ exports[`gemini hold wake: snooze then wake a quota refusal that names no model,
   },
   "headers": {
     "content-type": "application/json",
-    "retry-after": "900",
+    "retry-after": "300",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },
@@ -177,20 +177,73 @@ exports[`gemini hold wake: the held-send probe a credential failure of the probe
       "details": [
         {
           "@type": "type.googleapis.com/google.rpc.RetryInfo",
-          "retryDelay": "30s",
+          "retryDelay": "300s",
         },
       ],
-      "message": "You've hit your rate limit (AIS gateway: no eligible Gemini pool member has headroom; resets 15:13 ICT Sun 29 Nov, 08:13 GMT Sun 29 Nov). Resets at 2026-11-29T08:12:30.000Z.",
+      "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 15:00 ICT Tue 1 Dec, 08:00 GMT Tue 1 Dec). Resets at 2026-12-01T08:00:00.000Z.",
       "status": "RESOURCE_EXHAUSTED",
     },
   },
   "headers": {
     "content-type": "application/json",
-    "retry-after": "30",
+    "retry-after": "300",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },
   "status": 429,
+}
+`;
+
+exports[`gemini hold wake: what a client sees a per-minute rate limit with a Retry-After of an hour holds at most a minute: rate limit clamped from 3600 s to 60 s 1`] = `
+{
+  "body": {
+    "error": {
+      "code": 429,
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+          "retryDelay": "60s",
+        },
+      ],
+      "message": "You've hit your rate limit (AIS gateway: no pool member has headroom below the reserve; resets 15:01 ICT Sun 29 Nov, 08:01 GMT Sun 29 Nov). Resets at 2026-11-29T08:01:00.000Z.",
+      "status": "RESOURCE_EXHAUSTED",
+    },
+  },
+  "headers": {
+    "content-type": "application/json",
+    "retry-after": "60",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-error": "provider_limit",
+  },
+  "status": 429,
+}
+`;
+
+exports[`gemini hold wake: what a client sees a per-minute rate limit with a Retry-After of an hour holds at most a minute: 200 served after the hold ends 1`] = `
+{
+  "body": {
+    "response": {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "text": "served",
+              },
+            ],
+            "role": "model",
+          },
+        },
+      ],
+      "modelVersion": "gemini-synthetic-1",
+    },
+  },
+  "headers": {
+    "content-type": "application/json;charset=utf-8",
+    "x-ais-gateway": "1",
+    "x-ais-gateway-upstream": "gemini",
+  },
+  "status": 200,
 }
 `;
 
@@ -202,7 +255,7 @@ exports[`gemini hold wake: what a client sees the 429 a client gets while its mo
       "details": [
         {
           "@type": "type.googleapis.com/google.rpc.RetryInfo",
-          "retryDelay": "176571s",
+          "retryDelay": "300s",
         },
       ],
       "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 16:04 ICT Tue 1 Dec, 09:04 GMT Tue 1 Dec). Resets at 2026-12-01T09:03:51.000Z.",
@@ -211,7 +264,7 @@ exports[`gemini hold wake: what a client sees the 429 a client gets while its mo
   },
   "headers": {
     "content-type": "application/json",
-    "retry-after": "176571",
+    "retry-after": "300",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },
@@ -227,7 +280,7 @@ exports[`gemini hold wake: what a client sees a pool with one dead and one held 
       "details": [
         {
           "@type": "type.googleapis.com/google.rpc.RetryInfo",
-          "retryDelay": "172800s",
+          "retryDelay": "300s",
         },
       ],
       "message": "You've hit your rate limit (AIS gateway: Google limits model gemini-4-neon-medium on every pool member for now; resets 15:00 ICT Tue 1 Dec, 08:00 GMT Tue 1 Dec). Resets at 2026-12-01T08:00:00.000Z.",
@@ -236,7 +289,7 @@ exports[`gemini hold wake: what a client sees a pool with one dead and one held 
   },
   "headers": {
     "content-type": "application/json",
-    "retry-after": "172800",
+    "retry-after": "300",
     "x-ais-gateway": "1",
     "x-ais-gateway-error": "provider_limit",
   },

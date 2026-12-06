@@ -34,7 +34,7 @@ import { listAppModels, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
@@ -1338,6 +1338,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return undefined;
   };
+  /** Gives a claimed probe slot back when the probe was not sent. */
+  const releaseProbeClaim = (name: string): void => {
+    for (const k of holdKeysFor(name)) probes.delete(k);
+  };
   /** A member answered the request without a quota error: its account-wide hold and its hold for this model are over. */
   const releaseHolds = (name: string): void => {
     if (ownGeminiTrial?.member === name) {
@@ -1493,6 +1497,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * the provider's own 429 after an upstream call.
    */
   const geminiPoolLimit = async (reason: string, why: string | undefined, refusedBy: string = identityForRow): Promise<Response> => {
+    const res = await geminiPoolLimitUncapped(reason, why, refusedBy);
+    const wait = Number(res.headers.get("retry-after"));
+    if (res.status === 429 && wait > GEMINI_CLIENT_RETRY_CAP_S && (await exhaustedNames()).size > 0) res.headers.set("retry-after", String(GEMINI_CLIENT_RETRY_CAP_S)); // withRetryInfo derives the body delay from it
+    return res;
+  };
+  const geminiPoolLimitUncapped = async (reason: string, why: string | undefined, refusedBy: string = identityForRow): Promise<Response> => {
     await exhaustedNames();
     const readings = await Promise.all((await eligibleMembers(app, deps)).map(async (name) => ({
       name, reading: await deps.usageFor(app.provider, name).catch(() => undefined),
@@ -1758,7 +1768,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if ("identity" in p) {
         log(JSON.stringify({ event: "quota_probe", app: app.name, provider: app.provider, identity: p.identity, ...(model !== undefined ? { model } : {}) }));
         picked = p;
-      }
+      } else releaseProbeClaim(probe);
     }
   }
   if (app.target.kind === "pool" && "identity" in picked) {
@@ -2090,7 +2100,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       headers.set("retry-after", String(Math.min(60, Math.max(1, Math.ceil(wait)))));
       headers.set(GEMINI_LIMIT_HEADER, "rate");
     }
-    const answer = new Response(p.res.body, { status: p.res.status, statusText: p.res.statusText, headers });
+    // The client must come back by the probe interval, or it never sends the request that wakes the hold: the headers and the RetryInfo of
+    // the answer are capped. The reset time in the message, the ErrorInfo and the reset header stay Google's real time.
+    let answerBody: ReadableStream<Uint8Array> | Uint8Array | null = p.res.body;
+    if (Number(headers.get("retry-after")) > GEMINI_CLIENT_RETRY_CAP_S) {
+      headers.set("retry-after", String(GEMINI_CLIENT_RETRY_CAP_S));
+      const capped = cappedRetryInfo(p.bytes);
+      if (capped) { answerBody = capped; headers.delete("content-length"); }
+    }
+    const answer = new Response(answerBody, { status: p.res.status, statusText: p.res.statusText, headers });
     geminiRefusalTimes.set(answer, timing);
     return { quota: true, res: answer };
   };
@@ -2466,6 +2484,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             const util = reserveUtilisationOf(current);
             if (util !== undefined && util >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current)) allowed = false;
           }
+          if (!allowed) releaseProbeClaim(probe); // no request went out: the slot stays free for the next request
           if (allowed) {
             log(JSON.stringify({ event: "quota_probe", app: app.name, provider: app.provider, identity: probe, path: "send_held", ...(model !== undefined ? { model } : {}) }));
             try {
@@ -3085,6 +3104,24 @@ const MODEL_CAPACITY_WAIT_MAX_MS = 30_000;
 const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
 /** A provider Retry-After holds a quota probe back for at most this long after the refusal. */
 const GEMINI_RETRY_RESPECT_MS = 15 * 60_000;
+/** The longest `retry-after` that the gateway sends for a held Gemini model: the probe interval. A client that waits longer never wakes the hold. */
+const GEMINI_CLIENT_RETRY_CAP_S = QUOTA_PROBE_INTERVAL_MS / 1000;
+/** The body of a Google error with every RetryInfo delay above the cap set to the cap, or undefined when nothing changes. */
+function cappedRetryInfo(bytes: Uint8Array): Uint8Array | undefined {
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { error?: { details?: unknown } };
+    const details = parsed.error?.details;
+    if (!Array.isArray(details)) return undefined;
+    let changed = false;
+    for (const d of details as Array<Record<string, unknown> | null>) {
+      const secs = d && typeof d === "object" ? parseGoogleDuration(d.retryDelay) : undefined;
+      if (d && secs !== undefined && secs > GEMINI_CLIENT_RETRY_CAP_S) { d.retryDelay = `${GEMINI_CLIENT_RETRY_CAP_S}s`; changed = true; }
+    }
+    return changed ? new TextEncoder().encode(JSON.stringify(parsed)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 const FULL_POOL_PROBE_PREFIX = "full-pool:";
 /** A claimed full-pool probe is in flight at most this long: the probe wait (5 s) plus one recovery, with a margin. */
 export const FULL_POOL_PROBE_IN_FLIGHT_MS = RECOVERY_MS + 10_000;

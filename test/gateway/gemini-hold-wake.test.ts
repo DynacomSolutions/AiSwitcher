@@ -321,7 +321,8 @@ describe("gemini hold wake: the held-send probe", () => {
    * Member b holds a quota hold for the model (shared table). Request 1 picks a and waits for a's credential. Request 2 meets a 429 with a
    * Retry-After from a. Request 1 then finds its member held at send and probes b, if b may be probed. Returns both answers.
    */
-  const heldSend = async (opts: { bAnswer?: () => Response; bReading?: PoolUsage; bCredential?: () => never; reserve?: number } = {}) => {
+  const heldSend = async (opts: { bAnswer?: () => Response; bReading?: PoolUsage; bCredential?: () => never; reserve?: number; bLoggedOut?: boolean; members?: string[]; aAnswer?: () => Response } = {}) => {
+    let bReads = 0;
     let clock = T0;
     const share = new MemoryHoldShare(() => clock);
     await share.put("gemini", { key: HELD_KEY, kind: "quota", reason: "QUOTA_EXHAUSTED", family: MODEL }, 2 * DAY);
@@ -329,16 +330,16 @@ describe("gemini hold wake: the held-send probe", () => {
     let aFirst = false;
     const creds = {
       get: async (_p: string, identity: string) => {
-        if (identity === "b" && opts.bCredential) opts.bCredential();
+        if (identity === "b") { bReads++; opts.bCredential?.(); }
         if (identity === "a" && aFirst) { aFirst = false; await gate.promise; }
         return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: `SYNTHETIC_FIXTURE-project-${identity}` };
       },
       refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
       markBlocked: async () => undefined,
-      loggedOut: async () => false,
+      loggedOut: async (_p: string, identity: string) => identity === "b" && opts.bLoggedOut === true,
     } as unknown as GatewayDeps["creds"];
-    const r = await rig((_c, who) => (who === "a" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("30s")]) : (opts.bAnswer ?? (() => ok("woke b")))()), {
-      members: ["a", "b"], holdShare: share, creds, app: opts.reserve !== undefined ? { reservePercent: opts.reserve } : {},
+    const r = await rig((_c, who) => (who === "a" ? (opts.aAnswer ?? (() => limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("30s")])))() : (opts.bAnswer ?? (() => ok("woke b")))()), {
+      members: opts.members ?? ["a", "b"], holdShare: share, creds, app: opts.reserve !== undefined ? { reservePercent: opts.reserve } : {},
     });
     if (opts.bReading) r.readings.set("b", opts.bReading);
     clock = T0 + 6 * 60_000; // past the probe interval that the imported hold set
@@ -350,7 +351,8 @@ describe("gemini hold wake: the held-send probe", () => {
     r.clock = clock;
     const second = await r.call(MODEL); // a refuses with a Retry-After: a is held now
     gate.resolve();
-    return { r, first: await first, second, share };
+    const advance = (ms: number) => { clock += ms; r.clock = clock; };
+    return { r, first: await first, second, share, advance, bReads: () => bReads };
   };
 
   test("a free probe slot wakes a held member from the held-send branch, and a 200 clears its hold", async () => {
@@ -378,23 +380,85 @@ describe("gemini hold wake: the held-send probe", () => {
   });
 
   test("a credential failure of the probed member holds it and answers no-headroom, never a 502", async () => {
-    const { r, first } = await heldSend({ bCredential: () => { throw new GatewayCredentialError("refresh-failed", "gemini", "b"); } });
+    // a is held by a quota refusal with a Retry-After, so only b can be probed at the later request.
+    const aAnswer = () => {
+      const res = quotaFor(MODEL, { quotaResetTimeStamp: resetStamp(T0 + 2 * DAY) });
+      res.headers.set("retry-after", "900");
+      return res;
+    };
+    const { r, first, advance, bReads } = await heldSend({ aAnswer, bCredential: () => { throw new GatewayCredentialError("login-dead", "gemini", "b"); } });
     expect(first.status).toBe(429);
     expect(first.headers.get("x-ais-gateway-error")).not.toBe("credential_unavailable");
     expect(r.who()).not.toContain("b");
+    expect(bReads()).toBe(1);
     expect(await wire(first)).toMatchSnapshot("one member held, the probed member has a dead credential");
+    // The member is held for its dead login: past the probe interval its credential is not read again.
+    advance(6 * 60_000);
+    expect((await r.call(MODEL)).status).toBe(429);
+    await settle();
+    expect(bReads()).toBe(1);
+  });
+
+  test("a logged-out held member is never probed by the held-send branch", async () => {
+    const { r, first, bReads } = await heldSend({ bLoggedOut: true });
+    expect(first.status).toBe(429);
+    expect(bReads()).toBe(0);
+    expect(r.who()).not.toContain("b");
+    expect(events(r, "quota_probe").some((e) => e.path === "send_held")).toBe(false);
+  });
+
+  test("a held member that left the pool is never probed by the held-send branch", async () => {
+    const { r, first, bReads } = await heldSend({ members: ["a"] });
+    expect(first.status).toBe(429);
+    expect(bReads()).toBe(0);
+    expect(r.who()).not.toContain("b");
+    expect(events(r, "quota_probe").some((e) => e.path === "send_held")).toBe(false);
+  });
+
+  test("a probe that is not allowed gives its slot back, so the next request can probe", async () => {
+    const { r, first, advance } = await heldSend({ bReading: underUse(95, 10, T0 + 12 * 60_000), reserve: 80 });
+    expect(first.status).toBe(429);
+    expect(events(r, "quota_probe")).toHaveLength(0);
+    // The reserve drops: the very next request probes without waiting for a new interval.
+    advance(1000);
+    r.readings.set("b", underUse(10, 10, T0 + 12 * 60_000 + 1000));
+    expect(await answerBody(await r.call(MODEL))).toBe("woke b");
   });
 });
 
 describe("gemini hold wake: what a client sees", () => {
   test("a per-minute rate limit with a Retry-After of an hour holds at most a minute", async () => {
-    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("3600s")]), { members: ["a"] });
+    let recovered = false;
+    const r = await rig(() => (recovered ? ok("served") : limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("3600s")])), { members: ["a"] });
     const first = await r.call(MODEL);
     expect(first.headers.get("retry-after")).toBe("60");
+    expect(await wire(first)).toMatchSnapshot("rate limit clamped from 3600 s to 60 s");
     expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "rate", until: T0 + 60_000 }]);
+    recovered = true;
+    r.clock = T0 + 30_000;
+    expect((await r.call(MODEL)).status).toBe(429);
+    expect(r.calls).toHaveLength(1);
     r.clock = T0 + 61_000;
-    const ok2 = await rig(() => ok("served"), { members: ["a"] });
-    expect(await answerBody(await ok2.call(MODEL))).toBe("served");
+    const woke = await r.call(MODEL);
+    expect(woke.status).toBe(200);
+    expect(await wire(woke)).toMatchSnapshot("200 served after the hold ends");
+  });
+
+  test("a snoozed model tells the client to come back within the probe interval, and the real reset stays in the text", async () => {
+    const stampAt = T0 + 2 * DAY + 3_831_000;
+    const r = await rig((c) => (modelOf(c) === MODEL ? quotaFor(MODEL, { quotaResetTimeStamp: resetStamp(stampAt) }, [RETRY("172800s")]) : ok("x")), { members: ["a"] });
+    const refusals = [await r.call(MODEL)];
+    await settle();
+    r.clock = T0 + 60_000;
+    refusals.push(await r.call(MODEL)); // the gateway's own answer while the model is held
+    for (const res of refusals) {
+      expect(res.status).toBe(429);
+      expect(res.headers.get("retry-after")).toBe("300");
+      const text = JSON.stringify(await res.json());
+      expect(text).toContain(resetStamp(stampAt));
+      expect(text).not.toContain("172800");
+    }
+    expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "quota", until: stampAt }]);
   });
 
   test("the 429 a client gets while its model is snoozed (the no-headroom symptom)", async () => {
