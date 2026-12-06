@@ -83,9 +83,12 @@ export function consoleHaConfig(env: NodeJS.ProcessEnv = process.env): ConsoleHa
     url: httpBase(required(env, "AIS_CONSOLE_HOST_URL"), "AIS_CONSOLE_HOST_URL"),
     token: bearer(required(env, "AIS_CONSOLE_HOST_TOKEN"), "AIS_CONSOLE_HOST_TOKEN"),
   } : undefined;
-  if (new Set([admin.token, token, ...(previousToken ? [previousToken] : []), ...(host ? [host.token] : [])]).size
-      !== 2 + Number(!!previousToken) + Number(!!host)) {
-    throw new HttpError(503, "console, previous console, gateway admin and host bearer tokens must be distinct");
+  // The dedicated product route token counts only when it is a usable credential (set and at least 32 characters).
+  const routeToken = env.AIS_CONSOLE_PRODUCT_APPS_TOKEN;
+  const route = routeToken !== undefined && routeToken.length >= 32 ? routeToken : undefined;
+  if (new Set([admin.token, token, ...(previousToken ? [previousToken] : []), ...(host ? [host.token] : []), ...(route ? [route] : [])]).size
+      !== 2 + Number(!!previousToken) + Number(!!host) + Number(!!route)) {
+    throw new HttpError(503, "console, previous console, gateway admin, host and product route bearer tokens must be distinct");
   }
   return { storeSettings, token, ...(previousToken ? { previousToken } : {}), ...(host ? { host } : {}) };
 }
