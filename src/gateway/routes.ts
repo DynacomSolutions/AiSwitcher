@@ -240,7 +240,7 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const strip = stripTrailingSlash;
   const { orig, n, path: classified } = classifiedPath(rest);
   const strict = provider === "claude" || provider === "codex";
-  // The gateway's own meta path, for every provider and both styles, before any provider table: never forwarded upstream.
+  // The gateway's own meta path, for every provider and every style (`anthropic`, `openai`, `gemini`), before any provider table: never forwarded upstream.
   if (classified === APP_STYLE_PATH) return m === "GET" ? { kind: "serve", name: "app-style" } : { kind: "deny", status: 404 };
   if (provider === "gemini") {
     // One table decides the whole Gemini surface (gemini-surface.ts): a path the table does not pass is refused with a Google-shaped

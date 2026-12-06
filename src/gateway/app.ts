@@ -681,7 +681,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     recorded = true;
     const latencyMs = Math.round(performance.now() - started);
     // Owner rule (5 Dec 2026): only a model call that serves an agent turn is `inference`. A model list, a usage or limit read, a token or
-    // profile read, a catalogue read and a refused path are `meta`: no session key, no ledger row, no runaway count. A meta call that the
+    // profile read, a catalogue read and a refused path are `meta`: no session key, no ledger row, no session or Console session count. A meta call that the
     // provider billed in tokens (an embedding, for example) still writes its row, without a session key, so real spend stays complete.
     const inference = !metaCall;
     const c = counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };

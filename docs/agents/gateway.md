@@ -531,7 +531,7 @@ back; meeting it is the app's job.
     Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
     An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record).
     A meta request with a session header still creates no session or ledger row. The `instance-token` admin route bypasses `record()`.
-  - App style route (`GET <app>/ais/app`, every provider and both styles). The gateway answers it itself with the app's own bearer token (the
+  - App style route (`GET <app>/ais/app`, every provider and every style; `style` is the stored app style: `anthropic`, `openai` or `gemini` (Gemini apps only)). The gateway answers it itself with the app's own bearer token (the
     same auth as every app route). Body: `{"app":"<name>","provider":"<id>","style":"<app style>"}` and nothing else. The header
     `x-ais-app-style` repeats the style. Clients read it instead of guessing the style from the app name. Rules: `routeFor` checks the
     path first (`APP_STYLE_PATH` in `src/gateway/routes.ts`), before every provider table, so no provider forwards it. No vendor API uses
