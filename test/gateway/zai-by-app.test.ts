@@ -243,8 +243,9 @@ describe("an Anthropic-style zai app", () => {
     reply = () => Response.json({ type: "message", model: "claude-haiku-4-5", usage: { input_tokens: 12, output_tokens: 34 } });
     expect((await post("agents-zai", "/v1/messages", { model: "claude-haiku-4-5", messages: [] })).status).toBe(200);
     await rows();
-    const admin = createAdminApp({ store, adminToken: "adm-test-value-0001-0123456789abcdef", now: () => NOW });
-    const res = await admin.request("http://admin.test/usage/models?days=1&provider=zai", { headers: { authorization: "Bearer adm-test-value-0001-0123456789abcdef" } });
+    const adminToken = "SYNTHETIC_FIXTURE-admin-token-0001";
+    const admin = createAdminApp({ store, adminToken, now: () => NOW });
+    const res = await admin.request("http://admin.test/usage/models?days=1&provider=zai", { headers: { authorization: `Bearer ${adminToken}` } });
     const view = (await res.json()) as { models: Array<{ model: string | null }> };
     expect(view.models.map((m) => m.model)).toEqual(["glm-5.3-flash"]);
   });
