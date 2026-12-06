@@ -251,3 +251,13 @@ describe("unknown outcome classes", () => {
     expect(bad.timedOut).toBe(true);
   });
 });
+
+describe("not-sent code list", () => {
+  test("only certificate codes prove a TLS failure came before any request byte; ERR_SSL_* and EPROTO do not", async () => {
+    const { fetchRejectionSentNothing } = await import("../../src/identities/oauth-refresh.ts");
+    expect(fetchRejectionSentNothing({ code: "DEPTH_ZERO_SELF_SIGNED_CERT" })).toBe(true);
+    expect(fetchRejectionSentNothing({ code: "ERR_SSL_PROTOCOL_ERROR" })).toBe(false);
+    expect(fetchRejectionSentNothing({ code: "ERR_SSL_WRONG_VERSION_NUMBER" })).toBe(false);
+    expect(fetchRejectionSentNothing({ code: "EPROTO" })).toBe(false);
+  });
+});

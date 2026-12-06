@@ -1,9 +1,13 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Identity } from "../../src/identities/types.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { guardRefresh, MemoryRefreshBackend, RefreshGuardRetryable, RefreshRefused, type RefreshGuardBackend } from "../../src/gateway/refresh-guard.ts";
 import { grantFingerprint, type OAuthGrant } from "../../src/identities/oauth-reconcile.ts";
-import { grantFromTokenResponse, OAuthRefreshError, postRefreshTokenGrant, type IdentityGrantRefresh, type RefreshObserver } from "../../src/identities/oauth-refresh.ts";
+import { OAuthRefreshError, refreshIdentityOAuthGrant, type IdentityGrantRefresh, type RefreshableTool, type RefreshObserver } from "../../src/identities/oauth-refresh.ts";
 
 /**
  * Fake-integration tests (owner's testing order, 6 Dec 2026): a fake OAuth token endpoint on a local socket, two fake replicas
@@ -11,15 +15,21 @@ import { grantFromTokenResponse, OAuthRefreshError, postRefreshTokenGrant, type 
  * attempts rows, the at-risk or dead state seen by both replicas, and the log events and metric names that the case emits.
  */
 
-type Mode = "rotate" | "invalid_grant" | "reset" | "502" | "504" | "no-access-token" | "hang" | "slow-rotate";
+type Mode = "rotate" | "invalid_grant" | "reset" | "502" | "504" | "no-access-token" | "hang" | "slow-rotate" | "null-200" | "307-self" | "308-other";
 
 const ID = { name: "acct1", label: "acct1", configDir: "/x" } as never;
+const NOW = 1_789_200_000;
+const dirs: string[] = [];
+const b64 = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url");
+const kimiJwt = (n: string) => `${b64({ alg: "none" })}.${b64({ user_id: "user-a", iat: NOW - 900, exp: NOW - 100 })}.SYNTHETIC_FIXTURE-${n}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const servers: Server[] = [];
 const sockets = new Set<Socket>();
 
 class FakeEndpoint {
   mode: Mode = "rotate";
+  /** Where the 308 answer points (a second endpoint). */
+  redirectTo = "";
   /** Token requests that reached the endpoint (one per connection that sent bytes). */
   requests = 0;
   readonly seenTokens: string[] = [];
@@ -58,7 +68,11 @@ class FakeEndpoint {
     else if (this.mode === "invalid_grant") reply("400 Bad Request", JSON.stringify({ error: "invalid_grant" }));
     else if (this.mode === "502") reply("502 Bad Gateway", "<html>bad gateway</html>");
     else if (this.mode === "504") reply("504 Gateway Timeout", "");
-    else if (this.mode === "no-access-token") reply("200 OK", JSON.stringify({ refresh_token: "SYNTHETIC_FIXTURE-rotated-but-lost" }));
+    else if (this.mode === "null-200") reply("200 OK", "null");
+    else if (this.mode === "307-self" || this.mode === "308-other") {
+      const to = this.mode === "307-self" ? this.url : this.redirectTo;
+      void sock.end(`HTTP/1.1 ${this.mode === "307-self" ? "307 Temporary Redirect" : "308 Permanent Redirect"}\r\nLocation: ${to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    } else if (this.mode === "no-access-token") reply("200 OK", JSON.stringify({ refresh_token: "SYNTHETIC_FIXTURE-rotated-but-lost" }));
     else {
       const n = this.seenTokens.length;
       const body = JSON.stringify({ access_token: `SYNTHETIC_FIXTURE-access-n${n}`, refresh_token: `SYNTHETIC_FIXTURE-refresh-n${n}`, expires_in: 3600 });
@@ -69,9 +83,12 @@ class FakeEndpoint {
   }
 }
 
-/** Shared state of the two replicas: one credential store, one journal (and attempts table), one endpoint. */
+/**
+ * Shared state of the two replicas: one credential store (real files), one journal (and attempts table), one endpoint.
+ * Every replica runs the REAL refresher (`refreshIdentityOAuthGrant`) with a fetch that points at the fake endpoint, so a
+ * regression in the refresher itself (its catch, its answer mapping) fails these tests.
+ */
 class World {
-  grant: OAuthGrant = { access_token: "SYNTHETIC_FIXTURE-access-0", refresh_token: "SYNTHETIC_FIXTURE-refresh-0", expires_at: 1000 };
   readonly backend: RefreshGuardBackend & MemoryRefreshBackend = new MemoryRefreshBackend();
   readonly endpoint = new FakeEndpoint();
   /** Alerts raised per replica: `at-risk:<fresh>` and `dead:<fresh>`. */
@@ -79,40 +96,54 @@ class World {
   stopping = false;
   /** Overrides the URL the next request goes to (a closed port for a refused connection). */
   urlOverride: string | undefined;
+  readonly dir: string;
+  readonly registry: string;
+  readonly identity: Identity;
+
+  constructor(readonly tool: "claude" | "kimi" = "claude") {
+    this.dir = mkdtempSync(join(tmpdir(), "ais-fake-refresh-"));
+    dirs.push(this.dir);
+    this.identity = { name: "acct1", label: "acct1", configDir: join(this.dir, "acct1") };
+    mkdirSync(join(this.dir, "acct1", "credentials"), { recursive: true });
+    this.registry = join(this.dir, "registry.json");
+    writeFileSync(this.registry, JSON.stringify({ version: 1, identities: [this.identity] }));
+    this.grant = { access_token: this.tool === "kimi" ? kimiJwt("n0") : "SYNTHETIC_FIXTURE-access-0", refresh_token: "SYNTHETIC_FIXTURE-refresh-0", expires_at: NOW - 100 };
+  }
+
+  private get file(): string {
+    return this.tool === "kimi" ? join(this.identity.configDir, "credentials", "kimi-code.json") : join(this.identity.configDir, ".credentials.json");
+  }
+
+  /** The credential store as the real stores keep it (seconds in the grant, milliseconds in the Claude file). */
+  get grant(): OAuthGrant {
+    const raw = JSON.parse(readFileSync(this.file, "utf8"));
+    if (this.tool === "kimi") return { access_token: raw.access_token, refresh_token: raw.refresh_token, expires_at: raw.expires_at };
+    const o = raw.claudeAiOauth;
+    return { access_token: o.accessToken, refresh_token: o.refreshToken, expires_at: Math.floor(o.expiresAt / 1000) };
+  }
+
+  set grant(g: OAuthGrant) {
+    writeFileSync(this.file, JSON.stringify(this.tool === "kimi"
+      ? { access_token: g.access_token, refresh_token: g.refresh_token, expires_at: g.expires_at }
+      : { claudeAiOauth: { accessToken: g.access_token, refreshToken: g.refresh_token, expiresAt: (g.expires_at ?? 0) * 1000 } }));
+  }
+
+  /** Sends the real refresher's token request to the fake endpoint, with a short timeout. */
+  /** When set, the answer object breaks (a raw error after the request went out), as a bug in the answer mapping would. */
+  breakAnswer = false;
+
+  private readonly fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+    const res = await fetch(this.urlOverride ?? this.endpoint.url, { ...init, signal: AbortSignal.any([...(init?.signal ? [init.signal] : []), AbortSignal.timeout(400)]) });
+    if (this.breakAnswer) return { get ok(): boolean { throw new TypeError("synthetic bug after the send"); } };
+    return res;
+  }) as unknown as typeof fetch;
 
   replica(name: string) {
     const lines: string[] = [];
     this.alerts.set(name, []);
     const metrics = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
-    const refresh = (async (tool: string, id: { name: string }, o?: { force?: boolean; expectedAccessToken?: string; beforePost?: (i: { fingerprint: string }) => Promise<void>; observer?: RefreshObserver }): Promise<IdentityGrantRefresh> => {
-      const base = { tool, identity: id.name, written: [], writeFailures: [], detail: "" } as never as IdentityGrantRefresh;
-      if (!o?.force) return { ...base, outcome: "skipped-fresh" };
-      const current = this.grant;
-      const before = grantFingerprint(current);
-      await o.beforePost?.({ fingerprint: before });
-      o.observer?.onSend?.({ timeoutMs: 400 });
-      const t0 = Date.now();
-      let wire;
-      try {
-        wire = await postRefreshTokenGrant(this.urlOverride ?? this.endpoint.url, { grant_type: "refresh_token", refresh_token: current.refresh_token! }, { timeoutMs: 400 });
-      } catch (err) {
-        const e = err as OAuthRefreshError;
-        o.observer?.onResponse?.({ durationMs: Date.now() - t0, ok: false, timedOut: e.timedOut, rotated: false, ...(e.httpStatus !== undefined ? { status: e.httpStatus } : {}), ...(e.oauthCode ? { code: e.oauthCode } : {}) });
-        // As the real refresher: a dead answer keeps the fingerprint of the token that was sent.
-        if (e.revoked) throw new OAuthRefreshError(e.message, true, before, e.oauthCode);
-        throw err;
-      }
-      let next: OAuthGrant;
-      try {
-        next = grantFromTokenResponse(current, wire, 2000);
-      } catch (err) {
-        o.observer?.onResponse?.({ durationMs: Date.now() - t0, ok: false, timedOut: (err as OAuthRefreshError).timedOut, rotated: false, status: 200 });
-        throw err;
-      }
-      o.observer?.onResponse?.({ durationMs: Date.now() - t0, ok: true, status: 200, timedOut: false, rotated: next.refresh_token !== current.refresh_token });
-      this.grant = next; // persisted before the journal marks success
-      return { ...base, outcome: "refreshed", beforeFingerprint: before, afterFingerprint: grantFingerprint(next) };
-    }) as never;
+    const refresh = (async (tool: string, _id: { name: string }, o?: { force?: boolean; expectedAccessToken?: string; beforePost?: (i: { fingerprint: string }) => Promise<void>; observer?: RefreshObserver }): Promise<IdentityGrantRefresh> =>
+      refreshIdentityOAuthGrant(tool as RefreshableTool, this.identity, { ...o, fetchImpl: this.fetchImpl, now: () => NOW * 1000, claudeRegistryPath: this.registry, poolRegistryPath: this.registry })) as never;
     const guard = guardRefresh(refresh, {
       backend: this.backend,
       metrics,
@@ -129,7 +160,7 @@ class World {
       onDead: (_a, i) => void this.alerts.get(name)!.push(`dead:${i.fresh}`),
     });
     /** One forced refresh as the credential layer sends it: with the access token the caller holds. */
-    const run = (stale = this.grant.access_token) => guard("claude", ID, { force: true, expectedAccessToken: stale });
+    const run = (stale = this.grant.access_token) => guard(this.tool, ID, { force: true, expectedAccessToken: stale });
     const events = (): string[] => lines.map((l) => JSON.parse(l).event);
     return { run, lines, events, metrics, name };
   }
@@ -137,14 +168,23 @@ class World {
 
 const metricNames = (text: string): string[] => [...new Set([...text.matchAll(/^(ais_gateway_[a-z_]+)(?:\{|\s)/gm)].map((m) => m[1]!))].filter((n) => /refresh_(attempt_outcome|retry_refused|duration)/.test(n)).sort();
 
-async function world(mode: Mode): Promise<World> {
-  const w = new World();
+async function world(mode: Mode, tool: "claude" | "kimi" = "claude"): Promise<World> {
+  const w = new World(tool);
   await w.endpoint.start();
   w.endpoint.mode = mode;
   return w;
 }
 
+// The gateway is the owner process: only it runs the refresh machinery.
+const ownerWas = process.env.AIS_GATEWAY_OWNER;
+beforeAll(() => {
+  process.env.AIS_GATEWAY_OWNER = "1";
+});
+
 afterAll(() => {
+  if (ownerWas === undefined) delete process.env.AIS_GATEWAY_OWNER;
+  else process.env.AIS_GATEWAY_OWNER = ownerWas;
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
   for (const s of sockets) s.destroy();
   for (const s of servers) s.close();
 });
@@ -276,8 +316,77 @@ describe("fake token endpoint, two replicas, one store", () => {
     await w2.backend.recordAttempt({ attemptId: "22222222-2222-4222-8222-222222222222", provider: "claude", identity: "acct1", replica: "pod-x", podStartedAt: "2026-12-06T00:00:00.000Z", outcome: "retryable" });
     const ok = await c.run();
     expect(ok.outcome).toBe("refreshed");
-    expect(w2.backend.entries.map((e) => `${e.outcome}:${e.code ?? ""}`)).toEqual(["failed:not-sent", "refreshed:"]);
+    expect(w2.backend.entries.map((e) => `${e.outcome}:${e.code ?? ""}`)).toEqual(["failed:no-rotation", "refreshed:"]);
     expect(w2.alerts.get("pod-c")).toEqual([]);
     expect(w2.endpoint.requests).toBe(1);
+  });
+
+  // The same unknown-outcome rule through the real refresher, for answers the first set does not cover.
+  for (const [tool, mode, kind] of [
+    ["kimi", "null-200", "bad-answer"], ["kimi", "reset", "reset"], ["kimi", "502", "server-error"], ["kimi", "no-access-token", "bad-answer"], ["kimi", "hang", "timeout"],
+    ["claude", "null-200", "bad-answer"], ["claude", "307-self", "reset"], ["claude", "308-other", "reset"],
+  ] as const) {
+    test(`${tool} ${mode}: the token reaches the endpoint once, never a second origin, and both replicas refuse it`, async () => {
+      const w = await world(mode, tool);
+      const other = new FakeEndpoint();
+      await other.start();
+      w.endpoint.redirectTo = other.url;
+      const a = w.replica("pod-a");
+      const b = w.replica("pod-b");
+      const stale = w.grant.access_token;
+      await expect(a.run(stale)).rejects.toBeInstanceOf(OAuthRefreshError);
+      const again = await b.run(stale).catch((e) => e);
+      const third = await a.run(stale).catch((e) => e);
+      expect((again as RefreshRefused).kind).toBe("at-risk");
+      expect((third as RefreshRefused).kind).toBe("at-risk");
+      expect(w.endpoint.requests).toBe(1);
+      expect(other.requests).toBe(0);
+      expect(w.backend.entries.map((e) => `${e.outcome}:${e.code}`)).toEqual([`interrupted:${kind}`]);
+      expect(w.alerts.get("pod-b")).toEqual(["at-risk:false"]);
+      expect(a.lines.join("\n")).not.toContain("SYNTHETIC_FIXTURE");
+    }, 15_000);
+  }
+
+  test("a raw error after the send (a bug in the answer mapping) is an unknown outcome, never a plain failure", async () => {
+    const w = await world("rotate");
+    const a = w.replica("pod-a");
+    const b = w.replica("pod-b");
+    const stale = w.grant.access_token;
+    w.breakAnswer = true;
+    const err = await a.run(stale).catch((e) => e);
+    expect(err).toBeInstanceOf(OAuthRefreshError);
+    expect((err as OAuthRefreshError).timedOut).toBe(true);
+    w.breakAnswer = false;
+    const again = await b.run(stale).catch((e) => e);
+    expect((again as RefreshRefused).kind).toBe("at-risk");
+    expect(w.endpoint.requests).toBe(1);
+    expect(w.backend.entries.map((e) => `${e.outcome}:${e.code}`)).toEqual(["interrupted:bad-answer"]);
+  });
+
+  test("TLS handshake failure (https to a plain port): nothing is read as a token answer, the login goes at-risk and is not resent", async () => {
+    const w = await world("rotate");
+    const a = w.replica("pod-a");
+    const b = w.replica("pod-b");
+    const stale = w.grant.access_token;
+    w.urlOverride = w.endpoint.url.replace("http:", "https:");
+    const err = await a.run(stale).catch((e) => e);
+    expect(err).toBeInstanceOf(OAuthRefreshError);
+    expect(w.endpoint.seenTokens).toEqual([]); // the plain server saw handshake bytes, never a token request
+    w.urlOverride = undefined;
+    const again = await b.run(stale).catch((e) => e);
+    expect((again as RefreshRefused).kind).toBe("at-risk");
+    expect(w.endpoint.seenTokens).toEqual([]);
+    expect(w.backend.entries.map((e) => e.outcome)).toEqual(["interrupted"]);
+  });
+
+  test("a 4xx answer other than 400 and 401 frees the token and its late claim closes as no-rotation, not not-sent", async () => {
+    const w = await world("rotate");
+    const lock = await w.backend.acquire({ provider: "claude", identity: "acct1" }, 1000);
+    await lock.claim(grantFingerprint(w.grant), "pod-x:1", undefined, "33333333-3333-4333-8333-333333333333");
+    await lock.release();
+    await w.backend.recordAttempt({ attemptId: "33333333-3333-4333-8333-333333333333", provider: "claude", identity: "acct1", replica: "pod-x", podStartedAt: "2026-12-06T00:00:00.000Z", outcome: "failed", status: 429 });
+    const c = w.replica("pod-c");
+    expect((await c.run()).outcome).toBe("refreshed");
+    expect(w.backend.entries.map((e) => `${e.outcome}:${e.code ?? ""}`)).toEqual(["failed:no-rotation", "refreshed:"]);
   });
 });

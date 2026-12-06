@@ -1,3 +1,4 @@
+import { RefreshGuardRetryable } from "../../src/gateway/refresh-guard.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { cp, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
@@ -343,6 +344,10 @@ describe("CredentialCache", () => {
     expect((err as Error).message).not.toContain("/");
     expect((err as { code?: string }).code).toBe("refresh-lock-timeout");
     expect((err as Error).cause).toBeInstanceOf(SwapLockError);
+    const stopping = makeCache(async () => { throw new RefreshGuardRetryable("this replica is stopping", "shutdown"); });
+    const err3 = await stopping.refreshAfter401("claude", "id1", "SYNTHETIC_FIXTURE-claude-access-0001").catch((e: Error) => e);
+    expect((err3 as { code?: string }).code).toBe("refresh-lock-timeout");
+    expect(((err3 as Error).cause as RefreshGuardRetryable).why).toBe("shutdown");
     const plain = makeCache(async () => { throw new Error(`boom ${lockPath}`); });
     const err2 = await plain.refreshAfter401("claude", "id1", "SYNTHETIC_FIXTURE-claude-access-0001").catch((e: Error) => e);
     expect((err2 as { code?: string }).code).toBe("refresh-failed");
