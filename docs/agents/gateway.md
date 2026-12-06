@@ -1512,6 +1512,11 @@ adapter map keep working; the sync rewrites an old entry in place (also with `--
 folder on disk (and the `.gateway-token-sha` file of the old form: nothing reads it for a ZCode entry). The instances `t3-zcode-*`
 that a user made are never planned or changed, and the model sync reads only the rule `ais-gateway` on the gateway origin.
 The sync makes or moves an entry only after it has a model list (see "Provider file"), and on a host only when `zcode-acp` is installed.
+A moved entry loses `config.agentId` and the whole `ACP_GLM_*` and `Z_AI_API_KEY` environment. It gets `ZCODE_HOME`, `ZCODE_GATEWAY_URL`,
+`ZCODE_ENDPOINT_ORIGIN` and `ZCODE_PROVIDER`. The pool app stays Anthropic-style (`agents-zai`, ZCode calls `/v1/messages`). The sync never points the
+pool at an OpenAI-style app. An entry of the earlier form that cannot move for a fixed reason (no app token, or only an OpenAI-style app) is a
+`failed` item, not a silent skip (6 Dec 2026: such an entry posts `/chat/completions` to the Anthropic-style app and gets a 404). A skip that ends by
+itself (no model list, no `zcode-acp` yet) stays `skipped`. Tests: `test/t3/instances-sync-zcode.test.ts`.
 
 - **Entry.** `{driver: "acpRegistry", config: {source: "local", commandPath, commandArgs: []}, environment}`, no `agentId`.
   Environment (none is a secret): `ZCODE_HOME=<folder>/.zcode`, `ZCODE_GATEWAY_URL=<proxy>/<app>` and

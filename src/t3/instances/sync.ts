@@ -262,7 +262,19 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
 };
 
 async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  return putAccent(c, p, await applyInstance(c, p));
+  return putAccent(c, p, legacyNotMigrated(c, p, await applyInstance(c, p)));
+}
+
+/**
+ * An entry of the earlier form that a skip leaves unchanged is a broken entry (the `glm-acp-agent` form posts Chat Completions to the app).
+ * A skip for a fixed reason (no token, wrong app style) is a failure then, so the run is loud. A skip that ends by itself stays a skip:
+ * no model list (the gateway is down) and no `zcode-acp` (`ais upgrade` installs it), so a run in those states must not fail.
+ */
+function legacyNotMigrated(c: Ctx, p: PlannedInstance, item: SyncItem): SyncItem {
+  if (item.status !== "skipped" || !(item.detail?.startsWith("no gateway token") === true || item.detail?.includes(" style; ") === true)) return item;
+  const existing = instancesOf(c)[p.id];
+  if (existing === undefined || !PROTOCOL_DRIVERS[p.kind].isLegacyEntry?.(existing)) return item;
+  return { ...item, status: "failed", detail: `the entry of the earlier form is not migrated: ${item.detail ?? "skipped"}` };
 }
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
