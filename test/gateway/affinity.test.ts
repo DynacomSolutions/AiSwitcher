@@ -623,6 +623,8 @@ function harness(spec: Spec, opts: HarnessOptions) {
   const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "ns", provider: spec.provider, style: spec.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(opts.reserve ? { reservePercent: opts.reserve } : {}) };
   const t = generateToken();
   let ready: Promise<void> | undefined;
+  /** Each request starts 6 s later: past the 5 s memo of a fresh Gemini reading, so the next request reads the changed usage. */
+  let tick = 0;
   const setup = async () => {
     await store.putApp(app);
     await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
@@ -635,14 +637,14 @@ function harness(spec: Spec, opts: HarnessOptions) {
       get: async (_p: string, identity: string) => (opts.credFail?.(identity) ? Promise.reject(new GatewayCredentialError("refresh-failed", spec.provider, identity)) : { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: `SYNTHETIC_FIXTURE-project-${identity}`, region: "eu-west-1" }),
       loggedOut: async (_p: string, identity: string) => (opts.loggedOut ?? []).includes(identity),
     } as unknown as GatewayDeps["creds"],
-    usageFor: async (_p: string, id: string) => live(usage[id] ?? 50),
+    usageFor: async (_p: string, id: string) => ({ ...live(usage[id] ?? 50), capturedAt: deps.now().toISOString() }),
     poolMembers: async () => opts.members ?? ["alice", "bob"],
     fetch: (async (_u: string | URL | Request, init?: RequestInit) => {
       const member = /tok-(\w+?)-SYNTHETIC/.exec(new Headers(init?.headers).get("authorization") ?? "")?.[1] ?? "";
       if (opts.by) return opts.by(member);
       return new Response(spec.answer, { headers: { "content-type": spec.provider === "gemini" ? "text/event-stream" : "application/json" } });
     }) as unknown as typeof fetch,
-    now: () => (opts.clock ? new Date(opts.clock.t) : NOW),
+    now: () => (opts.clock ? new Date(opts.clock.t) : new Date(NOW.getTime() + tick)),
     metrics,
     log: () => {},
     sleep: opts.sleep ?? (async () => {}),
@@ -660,6 +662,7 @@ function harness(spec: Spec, opts: HarnessOptions) {
     async send(id: string | undefined): Promise<string> {
       ready ??= setup();
       await ready;
+      tick += 6_000;
       const r = spec.request(id);
       const before = store.written.length;
       const res = await gateway.request(`http://gw.test/${app.name}${spec.path}`, {

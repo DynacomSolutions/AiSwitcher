@@ -26,7 +26,7 @@ import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
-import { fullWindowReset, geminiMemberAvailability, genericLimitResponse, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
+import { fullWindowReset, genericLimitResponse, nativeLimitResponse, summariseLimit, type LimitCandidate } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
@@ -36,11 +36,11 @@ import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
-import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
+import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
-import type { HoldShare } from "./hold-share.ts";
-import { HoldSync } from "./hold-sync.ts";
+import { geminiFreshUsage } from "./gemini-fresh.ts";
+import { earliestReserveReset, geminiReserveRefusal } from "./gemini-reserve-limit.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { collapseSlashes, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
@@ -87,11 +87,6 @@ export interface GatewayDeps {
   accountState?: AccountState;
   /** Pool session affinity (affinity.ts, docs/agents/gateway.md "Pool session affinity"). Absent, or a provider flag off: the normal pick, exactly as before. */
   affinity?: PoolAffinity;
-  /**
-   * Gemini holds shared by every gateway replica (hold-share.ts). Absent: each replica keeps its own holds. A table that
-   * cannot be reached never stops a request: the replica keeps its own holds.
-   */
-  holdShare?: HoldShare;
   /**
    * One JSON line per request (app, provider, identity, status, tap status). Never carries tokens, bodies or query strings. An
    * upstream error adds the provider's own error type, code and message, cut short and redacted (upstream-error.ts). Defaults to console.info.
@@ -538,43 +533,13 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const sideCounts = new Map<string, number>(); // fallback only, while the store is down
   /** Short holds (burst 429, credential failures) by member key; quota exhaustion has no entry. */
   const holds = new Map<string, Hold>();
-  const geminiQuotaChecks = new Map<string, Promise<void>>();
   /** Quota holds (proven exhaustion, model-scoped): the time from which one request may probe the member again, by hold key. */
   const probes = new Map<string, number>();
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
   const geminiState = deps.geminiState ?? new GeminiState(undefined, deps.kvCache);
-  const geminiHoldSync = deps.holdShare && new HoldSync({
-    provider: "gemini",
-    share: deps.holdShare,
-    now: () => deps.now().getTime(),
-    exhausted,
-    keep: (key) => holds.get(key)?.kind === "cred" || Boolean(holds.get(key)?.false429?.trial), // a local credential hold or active false-429 trial is never replaced or dropped
-    apply: (h, until) => {
-      const existing = holds.get(h.key);
-      if (existing?.false429?.trial) return;
-      exhausted.set(h.key, until);
-      if (h.kind === "rate") {
-        provenQuota.delete(h.key);
-        holds.set(h.key, existing?.false429 ? { kind: "burst", long: false, false429: existing.false429 } : { kind: "burst", long: false });
-      } else {
-        provenQuota.set(h.key, until);
-        holds.delete(h.key);
-        probes.set(h.key, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS); // another replica probes; this one waits its turn
-      }
-      geminiState.setHold(memberOfHoldKey("gemini", h.key), { kind: h.kind, until, reason: h.reason, ...(h.family !== undefined ? { family: h.family } : {}) });
-    },
-    drop: (key) => {
-      exhausted.delete(key);
-      provenQuota.delete(key);
-      holds.delete(key);
-      probes.delete(key);
-      geminiState.dropHold(memberOfHoldKey("gemini", key), familyOfHoldKey("gemini", key));
-    },
-    onError: (op) => deps.metrics.holdShareError?.(op),
-  });
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, geminiQuotaChecks, allowZeroUsageDiagnostic, geminiHoldSync)
+    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -594,7 +559,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, holdSync?: HoldSync): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -615,6 +580,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return providerError(guessStyle(url.pathname), 404, "no app of this name", "unknown_app");
   }
   const app: GatewayApp = found;
+  if (app.provider === "gemini") {
+    // Owner rule (7 Dec 2026): a Gemini request is never refused from a marker, a stored or synced hold, or a cached usage reading.
+    // The hold state of this request lives in maps that die with it: pool failover inside ONE request still skips a member that
+    // really refused, and nothing carries over to the next request or to another replica.
+    exhausted = new Map();
+    provenQuota = new Map();
+    holds = new Map();
+    probes = new Map();
+    // The reserve decides on a reading taken now for the window of the requested model. A reading that is missing, old or failed never refuses.
+    const base = deps;
+    deps = { ...base, usageFor: geminiFreshUsage(base, log, app.name) };
+  }
   // The style of this request is the app's style. A zai app of either style is a plain proxy to its own Z.AI base: the
   // request path never picks the upstream (owner rule: the gateway is a proxy to the original APIs, not a custom harness).
   const style = app.style;
@@ -816,7 +793,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let releaseBody: (() => void) | undefined;
   let releaseAutoReset: (() => void) | undefined;
   let releaseCodexProbe: (() => void) | undefined;
-  let releaseGeminiTrial: ((accepted?: boolean) => void) | undefined;
   /** The full-pool probe this request claimed. Its wait is set in `finally` unless the probe settled it first. */
   let fullPoolProbeKey: string | undefined;
   let fullPoolFlight: FullPoolFlight | undefined;
@@ -858,7 +834,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     holdFullPoolProbe();
     releaseAutoReset?.();
     releaseCodexProbe?.();
-    releaseGeminiTrial?.();
     releaseBody?.();
   }
 
@@ -1105,9 +1080,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const holdScope: string | undefined = app.provider === "gemini" ? (model !== undefined ? geminiFamilyOf(model) : undefined) : model;
   /** The hold key of `name` for this request's scope, or undefined when the request has no scope. */
   const scopedKey = (name: string): string | undefined => (holdScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${holdScope}` : undefined);
-  let ownGeminiTrial: { member: string; promise: Promise<void>; holds: Array<{ key: string; hold: FalseGeminiRefusal }> } | undefined;
-  const geminiSendHeld = Symbol("gemini_send_held");
-  const geminiRefusals = new Map<string, { family: string | undefined; generation: number }>();
   /**
    * Gemini only: a quota refusal whose Google body names its model limits that model alone (other models of the same member still
    * serve), so its hold key is the model, not the family. The scope text is the model id; a family name never equals one.
@@ -1116,21 +1088,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const modelScopedKey = (name: string): string | undefined => (geminiModelScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${geminiModelScope}` : undefined);
   /** Pool members still marked exhausted (their reset has not passed). */
   const exhaustedNames = async (): Promise<Set<string>> => {
-    if (app.provider === "gemini") await holdSync?.pull(); // holds that other replicas share, before this replica picks a member
     const out = new Set<string>();
     const now = deps.now().getTime();
     for (const [key, until] of [...provenQuota]) if (until <= now) provenQuota.delete(key);
     for (const [k, until] of [...exhausted]) {
-      const soft = holds.get(k)?.false429;
-      // A soft hold stays in place after its cooldown so one request can probe it.
-      if (until <= now && !soft) {
+      if (until <= now) {
         exhausted.delete(k);
         provenQuota.delete(k);
         holds.delete(k);
         probes.delete(k);
-        geminiQuotaChecks.delete(k);
       } else if (k.startsWith(`${app.provider}\u0000`)) {
-        if (ownGeminiTrial && soft?.trial === ownGeminiTrial.promise) continue;
         const rest = k.slice(app.provider.length + 1);
         const scoped = rest.indexOf(MODEL_HOLD_SEP);
         if (scoped >= 0) {
@@ -1166,14 +1133,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const claim = headers.get("anthropic-ratelimit-unified-representative-claim") ?? "";
     limitResets.push({ resetAtSec: reset, claim: claim.startsWith("five_hour") ? "short" : "long" });
   };
-  const geminiRefusalTimes = new WeakMap<Response, GeminiHoldTiming>();
   /** Hold a member after confirmed exhaustion until reset, or after an ordinary rate limit for its retry window. */
   const holdQuota = (name: string, res: Response): void => {
     const nowMs = deps.now().getTime();
-    const geminiScoped = app.provider === "gemini" && res.headers.get(GEMINI_LIMIT_HEADER) === "quota" && holdScope !== undefined;
-    const geminiOwnModel = geminiScoped && res.headers.get(GEMINI_SCOPE_HEADER) === "model" && geminiModelScope !== undefined;
-    const geminiKey = geminiOwnModel ? modelScopedKey(name) : scopedKey(name);
-    const proofKey = (res.status === 429 && isModelScopedRejection(res.headers) ? scopedKey(name) : geminiScoped ? geminiKey : undefined) ?? exKey(name);
+    if (app.provider === "gemini") {
+      // Gemini keeps no hold: the member that really refused is skipped for the rest of THIS request only (the maps die with it).
+      exhausted.set(exKey(name), nowMs + GEMINI_REQUEST_SKIP_MS);
+      return;
+    }
+    const proofKey = (res.status === 429 && isModelScopedRejection(res.headers) ? scopedKey(name) : undefined) ?? exKey(name);
     const proven = res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || (res.status === 429 && provesSubscriptionExhaustion(res.headers));
     if (proven) provenQuota.set(proofKey, exhaustedUntil(res.headers, nowMs));
     if (res.status === 429 && isModelScopedRejection(res.headers)) {
@@ -1186,154 +1154,48 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         exhausted.set(exKey(name), burstHoldUntil(res.headers, nowMs));
         holds.set(exKey(name), { kind: "burst", long: false });
       }
-    } else if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || (res.status === 429 && provesSubscriptionExhaustion(res.headers))) {
+    } else if (proven) {
       if (res.status === 429) noteLimitReset(res.headers);
-      // A Gemini quota refusal belongs to the family of the model that was asked (third-party quota never holds a Gemini model).
-      const key = (geminiScoped ? geminiKey : undefined) ?? exKey(name);
+      const key = exKey(name);
       holds.delete(key);
-      const timing = geminiRefusalTimes.get(res);
-      const until = timing
-        ? Math.max(timing.reset?.at ?? nowMs + EXHAUSTED_DEFAULT_MS, timing.retry?.at ?? 0)
-        : exhaustedUntil(res.headers, nowMs);
-      if (timing && proven) provenQuota.set(proofKey, until);
-      // Google named the model and gave its own reset: the aggregate quota summary cannot overrule it (no false-429 downgrade).
-      bridgeUntilReading(name, key, until, geminiOwnModel);
+      bridgeUntilReading(name, key, exhaustedUntil(res.headers, nowMs));
     } else if (res.status === 429) {
       // A burst 429 (no window rejected) is not about usage: its hold is the provider's retry-after. The usage source is
       // not read again for it: the busiest member answers burst 429s most often, and a fresh read for each one (per
       // replica, past the shared reading) got its usage endpoint answering 429, so its reading went stale. The regular
       // shared poll keeps the figure current.
       const key = exKey(name);
-      const rateLimitedTrial = ownGeminiTrial?.member === name;
-      if (app.provider === "gemini" && (provenQuota.get(key) ?? 0) > nowMs) {
-        if (rateLimitedTrial) releaseGeminiTrial?.();
-        return;
-      }
-      const burstUntil = burstHoldUntil(res.headers, nowMs);
-      const trialRetryAt = rateLimitedTrial ? geminiRefusalTimes.get(res)?.retry?.at : undefined;
-      const until = Math.max(burstUntil, trialRetryAt ?? 0);
-      const previous = holds.get(key);
-      const previousUntil = exhausted.get(key) ?? 0;
-      // Keep the later deadline and its provider timing together when Gemini refusals overlap.
-      const keepBurst = app.provider === "gemini" && previous?.kind === "burst" && !previous.false429 &&
-        previousUntil > nowMs && previousUntil >= until;
-      if (!keepBurst) {
-        exhausted.set(key, until);
-        holds.set(key, { kind: "burst", long: false });
-        if (app.provider === "gemini") noteGeminiHold(name, res);
-      }
-      // Publish the rate hold before waking followers. The family hold still admits one trial after the delay.
-      if (rateLimitedTrial) releaseGeminiTrial?.();
-      return;
+      exhausted.set(key, burstHoldUntil(res.headers, nowMs));
+      holds.set(key, { kind: "burst", long: false });
     }
-    if (app.provider === "gemini") noteGeminiHold(name, res);
-  };
-  /** The Gemini hold of a member as the limits read-out shows it: a quota hold lasts until the reset, any other 429 is a short rate hold. */
-  const noteGeminiHold = (name: string, res: Response): void => {
-    const quota = res.headers.get(GEMINI_LIMIT_HEADER) === "quota";
-    const ownModel = quota && res.headers.get(GEMINI_SCOPE_HEADER) === "model" && geminiModelScope !== undefined;
-    const family = quota ? (ownModel ? geminiModelScope : holdScope) : undefined;
-    const key = (quota ? (ownModel ? modelScopedKey(name) : scopedKey(name)) : undefined) ?? exKey(name);
-    const until = exhausted.get(key);
-    if (until === undefined) return;
-    const reason = quota ? "QUOTA_EXHAUSTED" : "RESOURCE_EXHAUSTED";
-    geminiState.setHold(name, { kind: quota ? "quota" : "rate", until, reason, ...(family !== undefined ? { family } : {}) }, geminiRefusalTimes.get(res));
-    holdSync?.publish({ key, kind: quota ? "quota" : "rate", reason, ...(family !== undefined ? { family } : {}) }, until);
-    const timing = geminiRefusalTimes.get(res);
-    const stamp = timing?.reset ?? timing?.retry;
-    // Which time Google gave: a quota timestamp or delay, a Retry-After, or none (the gateway default stands in).
-    log(JSON.stringify({ event: "gemini_hold_set", app: app.name, member: name, kind: quota ? "quota" : "rate", scope: ownModel ? "model" : "family",
-      ...(model !== undefined ? { model } : {}), source: stamp?.source ?? "fallback", reset: new Date(until).toISOString(), fromGoogle: stamp !== undefined }));
   };
   /** Reads the member's usage from the source now (single-flight per member), so the next pick decides on real data. */
   const refreshFromSource = (name: string): Promise<void> =>
     deps.refreshUsage ? deps.refreshUsage(app.provider, name).catch(() => undefined) : Promise.resolve();
-  /** A Gemini reading must give a current figure for a window that applies to this request. */
-  const geminiQuotaUsed = (reading: PoolUsage | undefined, refusedAt: number, forModel: string | undefined): number | undefined => {
-    if (!reading || reading.stale || reading.error || reading.noPlan || (reading.status !== "live" && reading.status !== "rate-limited") ||
-      !(Date.parse(reading.capturedAt) >= refusedAt)) return undefined;
-    const applicable = usageForModel(reading, forModel)?.windows;
-    return utilisationOf({ ...reading, maxUtilization: undefined, windows: applicable });
-  };
-  /** Apply a quota reading that is newer than the refusal. Only the matching member and scope change. */
-  const reconcileGeminiQuota = (name: string, key: string, reading: PoolUsage | undefined, fromRefusalCheck = false): boolean => {
-    if (key === modelScopedKey(name)) return false; // Per-model quota hold: the aggregate quota summary cannot overrule it.
-    const now = deps.now().getTime();
-    const family = familyOfHoldKey("gemini", key);
-    const timing = geminiState.timingOf(name, family, now);
-    if (!timing || holds.has(key) || (exhausted.get(key) ?? 0) <= now) return false;
-    const refusedAt = timing.observedAt;
-    const util = geminiQuotaUsed(reading, refusedAt + (fromRefusalCheck ? 0 : 1), timing.model);
-    if (!reading || util === undefined || util >= 100) return false;
-    const generation = geminiState.quotaGeneration(name, family);
-    if (generation === undefined) return false;
-    const soft: FalseGeminiRefusal = { refusedAt, confirmedAt: reading.capturedAt, generation };
-    const retry = timing.retry;
-    const shortUntil = Math.max((fromRefusalCheck ? now : refusedAt) + GEMINI_FALSE_429_HOLD_MS, Math.min(retry?.at ?? 0, refusedAt + GEMINI_RETRY_RESPECT_MS));
-    provenQuota.delete(key);
-    probes.delete(key);
-    geminiQuotaChecks.delete(key);
-    exhausted.set(key, shortUntil);
-    holds.set(key, { kind: "burst", long: false, false429: soft });
-    geminiState.setHold(name, { kind: "rate", until: shortUntil, reason: "false_429", ...(family !== undefined ? { family } : {}) },
-      { observedAt: refusedAt, ...(retry ? { retry } : {}) });
-    if (shortUntil > now) holdSync?.publish({ key, kind: "rate", reason: "false_429", ...(family !== undefined ? { family } : {}) }, shortUntil);
-    else holdSync?.retract(key);
-    return true;
-  };
   /**
    * A quota hold only bridges until the source has been read again: when the fresh reading (live, not stale) shows the
    * windows that apply to this request's model below 100%, the hold ends; otherwise it stands until the provider's reset.
    */
-  const bridgeUntilReading = (name: string, key: string, until: number, final = false): void => {
+  const bridgeUntilReading = (name: string, key: string, until: number): void => {
     exhausted.set(key, until);
     probes.set(key, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS);
-    if (final) return; // Per-model quota hold: the aggregate quota summary cannot overrule it.
-    const gemini = app.provider === "gemini";
-    const family = key === exKey(name) ? undefined : holdScope;
-    const generation = gemini ? geminiState.noteQuotaRefusal(name, family) : undefined;
-    if (generation !== undefined) geminiRefusals.set(name, { family, generation });
     if (!deps.refreshUsage || recoverySignal) return; // Recovery reads direct usage and publishes confirmed headroom.
     const forModel = model;
-    const current = () => exhausted.get(key) === until && (!gemini || geminiQuotaChecks.get(key) === check);
-    const check = refreshFromSource(name).then(async () => {
+    const current = () => exhausted.get(key) === until;
+    void refreshFromSource(name).then(async () => {
       if (!current()) return;
       const reading = await deps.usageFor(app.provider, name).catch(() => undefined);
-      if (gemini) {
-        if (current()) reconcileGeminiQuota(name, key, reading, true);
-        return;
-      }
       const util = reading?.status === "live" && !reading.stale ? utilisationOf(usageForModel(reading, forModel)) : undefined;
       if (util !== undefined && util < 100 && current()) {
         exhausted.delete(key);
         provenQuota.delete(key);
         probes.delete(key);
       }
-    }).finally(() => {
-      if (geminiQuotaChecks.get(key) === check) geminiQuotaChecks.delete(key);
     });
-    if (gemini) geminiQuotaChecks.set(key, check);
   };
   /** The hold keys that keep `name` out of this request: its account-wide hold and its hold for this request's model. */
   const holdKeysFor = (name: string): string[] =>
     [exKey(name), ...(scopedKey(name) !== undefined ? [scopedKey(name)!] : []), ...(modelScopedKey(name) !== undefined ? [modelScopedKey(name)!] : [])].filter((k) => exhausted.has(k));
-  /**
-   * A provider Retry-After keeps a probe back, but never longer than `GEMINI_RETRY_RESPECT_MS` after the refusal: a quota hold that
-   * lasts days must still wake itself by probe (the retry time can equal the whole quota window).
-   */
-  const geminiRetryPending = (name: string, keys: string[], now: number): boolean =>
-    keys.some((key) => {
-      const timing = geminiState.timingOf(name, familyOfHoldKey("gemini", key), now);
-      const at = timing?.retry?.at;
-      return at !== undefined && Math.min(at, timing!.observedAt + GEMINI_RETRY_RESPECT_MS) > now;
-    });
-  const reconcileGeminiMember = (name: string, reading: PoolUsage | undefined, skipPending = false): boolean => {
-    let changed = false;
-    for (const key of holdKeysFor(name)) {
-      if ((!skipPending || !geminiQuotaChecks.has(key)) && reconcileGeminiQuota(name, key, reading)) changed = true;
-    }
-    return changed;
-  };
   /**
    * A held member whose quota-hold probe is due: only quota holds (no short burst or credential hold) whose interval
    * has passed. Claims the probe at once (no await between the check and the claim), so one request per member and
@@ -1344,7 +1206,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     for (const name of held) {
       const keys = holdKeysFor(name);
       if (keys.length === 0 || keys.some((k) => holds.has(k) || (probes.get(k) ?? 0) > now)) continue;
-      if (app.provider === "gemini" && geminiRetryPending(name, keys, now)) continue;
       for (const k of keys) probes.set(k, now + QUOTA_PROBE_INTERVAL_MS);
       return name;
     }
@@ -1356,29 +1217,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** A member answered the request without a quota error: its account-wide hold and its hold for this model are over. */
   const releaseHolds = (name: string): void => {
-    if (ownGeminiTrial?.member === name) {
-      releaseGeminiTrial?.(true);
-      return;
-    }
-    let keptGeminiHold = false;
     for (const k of holdKeysFor(name)) {
-      if (holds.get(k)?.false429 || geminiQuotaChecks.has(k) ||
-        (app.provider === "gemini" && geminiRetryPending(name, [k], deps.now().getTime()))) {
-        keptGeminiHold = true;
-        continue;
-      }
       exhausted.delete(k);
       holds.delete(k);
       probes.delete(k);
-      if (app.provider === "gemini") {
-        log(JSON.stringify({ event: "gemini_hold_cleared", app: app.name, member: name, scope: k.includes(MODEL_HOLD_SEP) ? "model" : "family", ...(model !== undefined ? { model } : {}) }));
-        geminiState.dropHold(name, familyOfHoldKey("gemini", k));
-        holdSync?.retract(k); // the member serves again: no replica need keep it out
-      }
-    }
-    if (app.provider === "gemini" && !keptGeminiHold) {
-      geminiState.clearHold(name, holdScope);
-      if (geminiModelScope !== undefined) geminiState.clearHold(name, geminiModelScope);
     }
   };
   // While the pool still has headroom and only short holds (burst 429s, brief credential retries) stand in the way,
@@ -1404,97 +1246,30 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return await untilStopped(signal, async () => {
         const held = await exhaustedNames();
         if (held.size === 0) return false;
-        const eligible = app.provider === "gemini" ? new Set(await eligibleMembers(app, deps)) : undefined;
-        const keys = new Map([...held].filter((name) => !exclude?.has(name) && (!eligible || eligible.has(name))).map((name) => [name, holdKeysFor(name)]));
-        if (eligible) {
-          const quotaMembers = [...keys].filter(([, applicable]) => applicable.some((key) => !holds.has(key) && !geminiQuotaChecks.has(key)));
-          const cached = await Promise.all(quotaMembers.map(async ([name]) => ({
-            name, reading: await deps.usageFor(app.provider, name).catch(() => undefined),
-          })));
-          signal.throwIfAborted();
-          let reconciled = false;
-          for (const { name, reading } of cached) {
-            if (reconcileGeminiMember(name, reading, true)) reconciled = true;
-          }
-          if (reconciled) {
-            waits++;
-            return true;
-          }
-        }
-        const short = [...keys].filter(([, keys]) => keys.length > 0 && keys.every((k) => holds.get(k)?.long === false));
-        const checks = [...keys.values()].filter((keys) => keys.every((k) => holds.get(k)?.long === false || geminiQuotaChecks.has(k)))
-          .flatMap((keys) => keys.flatMap((k) => geminiQuotaChecks.get(k) ?? []));
-        const waitForCheck = async (): Promise<boolean> => {
-          if (checks.length === 0) return false;
-          waits++;
-          await Promise.race(checks);
-          return true;
-        };
-        if (short.length === 0) return waitForCheck();
+        const keys = new Map([...held].filter((name) => !exclude?.has(name)).map((name) => [name, holdKeysFor(name)]));
+        const short = [...keys].filter(([, applicable]) => applicable.length > 0 && applicable.every((k) => holds.get(k)?.long === false));
+        if (short.length === 0) return false;
         const quotaOut = new Set([...held, ...(exclude ?? [])]);
         const now = deps.now().getTime();
-        const candidates = short.map(([name, keys]) => ({ name, keys, until: Math.max(...keys.map((k) => exhausted.get(k) ?? now)) }))
+        const candidates = short.map(([name, applicable]) => ({ name, keys: applicable, until: Math.max(...applicable.map((k) => exhausted.get(k) ?? now)) }))
           .sort((a, b) => a.until - b.until);
-        for (const { name, keys, until } of candidates) {
+        for (const { name, keys: applicable, until } of candidates) {
           quotaOut.delete(name);
-          const soft = keys.flatMap((k) => {
-            const h = holds.get(k)?.false429;
-            return h ? [{ key: k, hold: h }] : [];
-          });
-          if (soft.length) {
-            let reading = await deps.usageFor(app.provider, name).catch(() => undefined);
-            // The cache TTL can expire during the cooldown. Keep the confirmed sample if the cache only aged it.
-            if (reading?.stale && !reading.error && soft.every(({ hold }) => reading?.capturedAt === hold.confirmedAt)) {
-              reading = { ...reading, stale: false };
-            }
-            const util = geminiQuotaUsed(reading, Math.max(...soft.map(({ hold }) => hold.refusedAt)), model);
-            if (util === undefined || util >= Math.min(100, app.reservePercent ?? DEFAULT_RESERVE_PERCENT)) continue;
-          } else if (!("identity" in (await pickIdentity(app, deps, quotaOut, model)))) continue;
+          if (!("identity" in (await pickIdentity(app, deps, quotaOut, model)))) continue;
           signal.throwIfAborted();
-          if (keys.some((k) => holds.get(k)?.long !== false) || soft.some(({ key, hold }) => holds.get(key)?.false429 !== hold)) {
+          if (applicable.some((k) => holds.get(k)?.long !== false)) {
             waits++;
             return true;
           }
-          const flights = soft.flatMap(({ hold }) => hold.trial ?? []);
           const remaining = remainingWait();
           if (remaining <= 0) return false;
-          const delay = Math.max(...keys.map((k) => exhausted.get(k) ?? now)) - deps.now().getTime();
-          if (flights.length > 0) {
-            waits++;
-            await Promise.race(flights);
-            if (holdKeysFor(name).length === 0) retryMember = name;
-          } else if (delay <= 0 && soft.length) {
-            waits++;
-            releaseGeminiTrial?.();
-            const trial = Promise.withResolvers<void>();
-            ownGeminiTrial = { member: name, promise: trial.promise, holds: soft };
-            for (const { hold } of soft) hold.trial = trial.promise;
-            releaseGeminiTrial = (accepted) => {
-              for (const { key, hold } of soft) {
-                if (holds.get(key)?.false429 !== hold) continue;
-                if (accepted) {
-                  const family = key === exKey(name) ? undefined : holdScope;
-                  geminiState.noteQuotaRecovery(name, family, hold.generation);
-                  exhausted.delete(key);
-                  holds.delete(key);
-                  probes.delete(key);
-                  geminiState.dropHold(name, family);
-                  if (app.provider === "gemini") holdSync?.retract(key);
-                } else delete hold.trial;
-              }
-              if (ownGeminiTrial?.promise === trial.promise) ownGeminiTrial = undefined;
-              trial.resolve();
-              releaseGeminiTrial = undefined;
-            };
-            retryMember = name;
-          } else {
-            waits++;
-            await (deps.sleep ?? defaultSleep)(Math.min(Math.max(delay, SHORT_HOLD_MIN_SLEEP_MS), remaining), signal);
-            if (soft.length === 0 && until <= deps.now().getTime()) retryMember = name;
-          }
+          const delay = Math.max(...applicable.map((k) => exhausted.get(k) ?? now)) - deps.now().getTime();
+          waits++;
+          await (deps.sleep ?? defaultSleep)(Math.min(Math.max(delay, SHORT_HOLD_MIN_SLEEP_MS), remaining), signal);
+          if (until <= deps.now().getTime()) retryMember = name;
           return true;
         }
-        return waitForCheck();
+        return false;
       });
     } catch (err) {
       ctrl.signal.throwIfAborted();
@@ -1502,97 +1277,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (signal.aborted) return false;
       throw err;
     }
-  };
-  /**
-   * Find the first eligible Gemini member with a known recovery time. A short provider rate limit gets the standard rate-limit
-   * answer with the real reset. A soft refusal can carry a quota body that the gateway downgraded, so this answer also replaces
-   * the provider's own 429 after an upstream call.
-   */
-  const geminiPoolLimit = async (reason: string, why: string | undefined, refusedBy: string = identityForRow): Promise<Response> => {
-    const res = await geminiPoolLimitUncapped(reason, why, refusedBy);
-    const wait = Number(res.headers.get("retry-after"));
-    if (res.status === 429 && wait > GEMINI_CLIENT_RETRY_CAP_S && (await exhaustedNames()).size > 0) res.headers.set("retry-after", String(GEMINI_CLIENT_RETRY_CAP_S)); // withRetryInfo derives the body delay from it
-    return res;
-  };
-  const geminiPoolLimitUncapped = async (reason: string, why: string | undefined, refusedBy: string = identityForRow): Promise<Response> => {
-    await exhaustedNames();
-    const readings = await Promise.all((await eligibleMembers(app, deps)).map(async (name) => ({
-      name, reading: await deps.usageFor(app.provider, name).catch(() => undefined),
-    })));
-    const now = deps.now();
-    const nowMs = now.getTime();
-    const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
-    let first: GeminiBlocker | undefined;
-    /** The earliest reset Google itself gave in a 429, for members whose end is otherwise unknown. Used only when no member has a known end. */
-    let providerReset: GeminiBlocker | undefined;
-    let credential: Hold | undefined;
-    let quotaBlocked = false;
-    let nextProviderRetry = Infinity;
-    for (const { name, reading } of readings) {
-      reconcileGeminiMember(name, reading);
-      const usage = usageForModel(reading, model);
-      if (usage?.noPlan) continue;
-      const blockers: GeminiBlocker[] = [];
-      let cred: Hold | undefined;
-      let providerRetry: number | undefined;
-      for (const key of holdKeysFor(name)) {
-        const until = exhausted.get(key)!;
-        const h = holds.get(key);
-        const perModel = key === modelScopedKey(name);
-        if (h?.kind === "cred") {
-          if (until > nowMs) cred = h;
-        } else if (h?.kind === "burst") {
-          if (until > nowMs || h.false429?.trial) blockers.push({ kind: "rate", at: Math.max(until, nowMs + 1) });
-        } else if (until > nowMs) {
-          const timing = geminiState.timingOf(name, familyOfHoldKey("gemini", key), nowMs);
-          // Synced holds from another replica carry no GeminiHoldTiming; fall back to the shared deadline.
-          const reset = timing ? timing.reset?.at : until;
-          if (reset === undefined) blockers.push({ kind: "quota", ...(perModel ? { perModel: true } : {}) });
-          else if (reset > nowMs) blockers.push({ kind: "quota", at: reset, ...(perModel ? { perModel: true } : {}) });
-          const retry = timing?.retry?.at;
-          if (retry !== undefined && retry > nowMs) {
-            blockers.push({ kind: "rate", at: retry });
-            providerRetry = Math.max(providerRetry ?? 0, retry);
-          }
-        }
-      }
-      const available = geminiMemberAvailability(blockers, creditsCoverFullWindow(app, usage) ? undefined : usage, reserve, nowMs);
-      if (available?.kind === "quota") {
-        quotaBlocked = true;
-        if (available.at === undefined) {
-          for (const b of blockers) {
-            if (b.kind === "quota" && b.at !== undefined && (providerReset?.at === undefined || b.at < providerReset.at)) providerReset = b;
-          }
-        }
-        if (!cred && available.at === undefined && providerRetry !== undefined) {
-          nextProviderRetry = Math.min(nextProviderRetry, providerRetry);
-        }
-      }
-      if (cred) {
-        if (!available) credential ??= cred;
-      } else if (available?.at !== undefined && (first?.at === undefined || available.at < first.at)) first = available;
-    }
-    // A reading with no reset time must not hide the reset Google gave in its own 429. Never invent a time: this one is the provider's.
-    if (!first && providerReset) first = providerReset;
-    if (!first && !quotaBlocked && credential) {
-      record(refusedBy, "credential_error", 502, undefined, false, undefined, model, reason);
-      return providerError(style, 502, credential.message ?? "upstream credential unavailable", "credential_unavailable");
-    }
-    record(refusedBy, "rejected", 429, undefined, false, undefined, model, reason);
-    const message = `AIS gateway: ${why ?? "no eligible Gemini pool member has headroom"}`;
-    if (first?.at === undefined) {
-      const res = limitError(style, `You've hit your usage limit (${message}). The provider reset time is unknown.`, "provider_limit");
-      if (Number.isFinite(nextProviderRetry)) res.headers.set("retry-after", String(Math.ceil((nextProviderRetry - nowMs) / 1000)));
-      return res;
-    }
-    if (first.kind === "quota") {
-      if (first.perModel && model !== undefined) {
-        return genericLimitResponse(style, Math.ceil(first.at / 1000), now, `AIS gateway: Google limits model ${model} on every pool member for now`, "rate");
-      }
-      return genericLimitResponse(style, Math.ceil(first.at / 1000), now, message);
-    }
-    // A short rate hold: the standard rate-limit answer, with the hold's real end as the reset time.
-    return genericLimitResponse(style, Math.ceil(first.at / 1000), now, message, "rate");
   };
   /**
    * The answer for a pool that is out of capacity. When a member would be free without the short holds, the answer is
@@ -1605,7 +1289,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // After a member answered this request, the refusal is recorded against the last member that was tried (as the ledger rows of a
     // failed recovery are); with no member tried it stays the app's own identity ("-" for a pool).
     const refusedBy = afterUpstream ? identity : identityForRow;
-    if (app.provider === "gemini" && rejectKind !== "no-identities") return geminiPoolLimit(reason, why, refusedBy);
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
       // Only the short holds are ignored: members out for proven quota exhaustion stay excluded.
@@ -1697,13 +1380,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     ctrl.signal.throwIfAborted();
     checkShortWaitDrain();
   };
-  const modelCapacityLimitResponse = (until: number, reason: string): Response => {
-    const now = deps.now();
-    deps.metrics.rejection(app.name, "model_capacity");
-    // A member told the gateway it has no capacity, so the row names the last member tried; a request that tried none keeps "-".
-    record(identity, "rejected", 429, undefined, false, undefined, model, reason);
-    const label = model !== undefined ? `model ${model}` : "this model";
-    return genericLimitResponse(style, Math.ceil(until / 1000), now, `AIS gateway: Google reports no capacity for ${label}`, "rate");
+  /** Google's own 503 MODEL_CAPACITY_EXHAUSTED answer, as it came (status, headers, body): the gateway writes no capacity answer of its own. */
+  const googleCapacityAnswer = (res: Response): Response => {
+    req.signal.removeEventListener("abort", onAbort);
+    record(identity, "rejected", res.status, undefined, false, undefined, model, "model_capacity");
+    const headers = new Headers(res.headers);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   };
   const holdModelCapacity = (name: string, until: number): void => {
     const key = modelScopedKey(name);
@@ -1712,28 +1396,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     holds.set(key, { kind: "burst", long: true });
   };
 
+  /** A dead or unusable login: Gemini clients get Google's own 401 UNAUTHENTICATED (never a limit error, which would make them snooze), others the gateway's 502. */
+  const credentialStatus = (): number => (app.provider === "gemini" ? 401 : 502);
   const allPoolLoginsDead = (): Response => {
-    record(identityForRow, "credential_error", 502, undefined, false, undefined, model, "credential:login-dead");
-    return providerError(style, 502, `all ${app.provider} pool logins are logged out (saved logins cannot be refreshed); sign in again on the console Auth page`, "credential_unavailable");
+    const status = credentialStatus();
+    record(identityForRow, "credential_error", status, undefined, false, undefined, model, "credential:login-dead");
+    return providerError(style, status, `all ${app.provider} pool logins are logged out (saved logins cannot be refreshed); sign in again on the console Auth page`, "credential_unavailable");
   };
 
-  if (app.provider === "gemini" && !side && isModelCall(req.method, rest)) {
-    // Google said this model has no capacity (503 MODEL_CAPACITY_EXHAUSTED). Short backoffs wait and continue upstream;
-    // longer backoffs try another unheld pool member or return a standard 429 with the reset time so clients snooze.
-    const now = deps.now().getTime();
-    const until = geminiState.modelBackoffUntil(model, now);
-    if (until !== undefined) {
-      const remainingMs = until - now;
-      if (remainingMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
-        capacityWaited = true;
-        await waitForModelCapacity(remainingMs);
-      } else {
-        const alt = app.target.kind === "pool" ? await pickIdentity(app, deps, await exhaustedNames(), model) : undefined;
-        if (alt && "reject" in alt && alt.reject === "login-dead") return allPoolLoginsDead();
-        if (!alt || !("identity" in alt)) return modelCapacityLimitResponse(until, "model_capacity:backoff");
-      }
-    }
-  }
   // Session affinity: a pool request with a session key prefers the member its session is pinned to. `pickIdentity` keeps that member only
   // when it passes every normal check; otherwise the least-used pick runs. The lookup is fail-open and never refuses or delays the request.
   const affinity = deps.affinity;
@@ -1789,7 +1459,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const currentUtil = reserveUtilisationOf(current);
     if (currentUtil !== undefined && currentUtil >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current)) picked = { reject: "no-headroom" };
   }
-  if (ownGeminiTrial && (!("identity" in picked) || picked.identity !== ownGeminiTrial.member)) releaseGeminiTrial?.();
+  if (app.provider === "gemini" && "reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve")) {
+    // The reserve is reached on every member by a reading taken now. The refusal is the native Google quota answer with the reset
+    // of the requested model's windows. With no known reset there is no refusal: the request goes to Google.
+    const members = await eligibleMembers(app, deps);
+    const readings = await Promise.all(members.map(async (name) => usageForModel(await deps.usageFor(app.provider, name).catch(() => undefined), model)));
+    const nowMs = deps.now().getTime();
+    const resetAt = earliestReserveReset(readings, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowMs, (usage) => creditsCoverFullWindow(app, usage));
+    if (resetAt !== undefined) {
+      deps.metrics.rejection(app.name, "reserve");
+      record(identityForRow, "rejected", 429, undefined, false, undefined, model, "reserve");
+      log(JSON.stringify({ event: "gemini_reserve_refusal", app: app.name, ...(model !== undefined ? { model } : {}), members: members.length, reset: new Date(resetAt).toISOString() }));
+      return geminiReserveRefusal(model, resetAt, nowMs);
+    }
+    log(JSON.stringify({ event: "gemini_usage_degraded", app: app.name, ...(model !== undefined ? { model } : {}), reason: "no_known_reset" }));
+    const first = members.find((name) => name === pinned) ?? members[0];
+    if (first !== undefined) picked = { identity: first };
+  }
   if (autoReset && "reject" in picked && picked.reject === "no-headroom" && !autoResetSignal.aborted) {
     // The cached full-pool probe (any age) is one provider call per interval and pool state, like a quota-hold probe.
     // The claim key holds each member's weekly reset time, so a changed reset time ends the wait before the interval does.
@@ -1859,6 +1545,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const pick = picked;
   if ("reject" in pick) {
     if (pick.reject === "login-dead") return allPoolLoginsDead();
+    if (app.provider === "gemini") {
+      // No member can serve and the reason is not a limit: a native UNAVAILABLE error, never a limit error (a limit error makes the client snooze).
+      record(identityForRow, "rejected", 503, undefined, false, undefined, model, pick.reject);
+      return providerError(style, 503, `no ${app.provider} identity is configured for this app`, "no_identities");
+    }
     const why = pick.reject === "reserve" ? "identity is at its usage reserve" : pick.reject === "no-identities" ? `no identities configured for ${app.provider}` : "no pool member has headroom below the reserve";
     const reason = pick.reject === "no-headroom" && app.target.kind === "pool" && (await exhaustedNames()).size > 0 ? "no-headroom:exhausted" : pick.reject;
     deps.metrics.rejection(app.name, pick.reject === "reserve" ? "reserve" : pick.reject === "no-identities" ? "no_identities" : "no_headroom");
@@ -2000,19 +1691,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     try {
       let cred = await deps.creds.get(app.provider, ident);
       const checkedSend = async (): Promise<Response> => {
-        if (app.provider === "gemini" && app.target.kind === "pool") {
-          // A refusal can arrive while this request gets or refreshes the credential.
-          const keys = holdKeysFor(holdName);
-          const trial = ownGeminiTrial?.member === holdName ? ownGeminiTrial : undefined;
-          if (geminiRetryPending(holdName, keys, deps.now().getTime()) ||
-            keys.some((key) => {
-              const soft = holds.get(key)?.false429;
-              return soft && (!trial || soft.trial !== trial.promise);
-            }) ||
-            trial?.holds.some(({ key, hold }) => holds.get(key)?.false429 !== hold)) {
-            throw geminiSendHeld;
-          }
-        }
         const res = await send(cred, signal, attemptSpanId);
         if (signal.aborted) {
           void discard(res);
@@ -2060,9 +1738,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       recordAttempt(res.status, res.status >= 400);
       return res;
     } catch (err) {
-      const reason = err === geminiSendHeld
-        ? "send_held"
-        : ctrl.signal.aborted || signal.aborted
+      const reason = ctrl.signal.aborted || signal.aborted
           ? "aborted"
           : err instanceof GatewayCredentialError
             ? `credential:${err.code}`
@@ -2077,7 +1753,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * (`RESOURCE_EXHAUSTED`, with a `RetryInfo` delay or without) is a short refusal: the member rests for that delay (at most a
    * minute) and the pool serves the call from the next member. Both are quota answers for the failover: the next member gets the call.
    */
-  const geminiQuota = async (res: Response, signal?: AbortSignal): Promise<{ quota: boolean; res: Response }> => {
+  const geminiQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response }> => {
     const p = await peek(res, ERROR_PEEK_BYTES, signal);
     if (ctrl.signal.aborted) {
       void discard(p.res);
@@ -2086,44 +1762,35 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (!p.whole) return { quota: false, res: p.res };
     const now = deps.now().getTime();
     const limit = classifyGeminiError(429, p.bytes, now);
-    // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said.
+    // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said: the member, the model,
+    // Google's error code and Google's reset time when it gave one. This line is written for a REAL Google refusal only.
     const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
-    log(JSON.stringify({ event: "gemini_refusal", app: app.name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(google ? { google } : {}) }));
+    const googleReset = limit.kind === "quota" && limit.resetAtSec !== undefined ? new Date(limit.resetAtSec * 1000).toISOString() : undefined;
+    log(JSON.stringify({ event: "gemini_refusal", app: app.name, member: name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(googleReset ? { reset: googleReset } : {}), ...(google ? { google } : {}) }));
     // The label comes from the client, so only a model of the app's live pool list is a label; any other is "other".
     const listed = model === undefined ? undefined : await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id)))).catch(() => undefined);
     deps.metrics.geminiRefusal?.(app.name, model !== undefined && listed?.has(model) ? model : "other", limit.kind === "quota" ? "quota" : "rate");
+    // Google's answer stays as it is (status, headers, body bytes): the first refusal of the request is what the client gets when every member
+    // refuses. The markers below are for the failover of this request only and are removed before the answer leaves.
+    if (geminiFirstRefusal === undefined) {
+      const kept = new Headers(p.res.headers);
+      kept.delete("content-encoding");
+      kept.delete("content-length");
+      geminiFirstRefusal = { status: p.res.status, statusText: p.res.statusText, headers: kept, bytes: p.bytes, kind: limit.kind === "quota" ? "provider_quota" : "provider_rate_limit" };
+    }
     const headers = new Headers(p.res.headers);
-    const headerAt = retryAfterTime(headers, now);
-    const retryInfo = limit.kind === "quota" || limit.kind === "rate" ? limit.retryAfterSec : undefined;
-    const infoAt = retryInfo === undefined ? undefined : now + retryInfo * 1000;
-    const timing: GeminiHoldTiming = { observedAt: now, ...(model !== undefined ? { model } : {}) };
-    if (headerAt !== undefined) timing.retry = { at: headerAt, source: "retry_after" };
-    else if (infoAt !== undefined && !Number.isNaN(new Date(infoAt).getTime())) timing.retry = { at: infoAt, source: "retry_info" };
     if (limit.kind === "quota") {
       headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
       headers.set(GEMINI_LIMIT_HEADER, "quota");
       if (geminiQuotaModel(p.bytes) !== undefined) headers.set(GEMINI_SCOPE_HEADER, "model");
-      if (limit.resetAtSec !== undefined) {
-        headers.set(SUBSCRIPTION_RESET_HEADER, String(limit.resetAtSec));
-        timing.reset = { at: limit.resetAtSec * 1000, source: limit.resetSource };
-      }
+      if (limit.resetAtSec !== undefined) headers.set(SUBSCRIPTION_RESET_HEADER, String(limit.resetAtSec));
     } else {
-      const wait = timing.retry ? (timing.retry.at - now) / 1000 : GEMINI_RATE_HOLD_DEFAULT_S;
-      headers.set("retry-after", String(Math.min(60, Math.max(1, Math.ceil(wait)))));
       headers.set(GEMINI_LIMIT_HEADER, "rate");
     }
-    // The client must come back by the probe interval, or it never sends the request that wakes the hold: the headers and the RetryInfo of
-    // the answer are capped. The reset time in the message, the ErrorInfo and the reset header stay Google's real time.
-    let answerBody: ReadableStream<Uint8Array> | Uint8Array | null = p.res.body;
-    if (Number(headers.get("retry-after")) > GEMINI_CLIENT_RETRY_CAP_S) {
-      headers.set("retry-after", String(GEMINI_CLIENT_RETRY_CAP_S));
-      const capped = cappedRetryInfo(p.bytes);
-      if (capped) { answerBody = capped; headers.delete("content-length"); }
-    }
-    const answer = new Response(answerBody, { status: p.res.status, statusText: p.res.statusText, headers });
-    geminiRefusalTimes.set(answer, timing);
-    return { quota: true, res: answer };
+    return { quota: true, res: new Response(p.res.body, { status: p.res.status, statusText: p.res.statusText, headers }) };
   };
+  /** The first real Google 429 of this request (Gemini): the answer when every pool member refuses. */
+  let geminiFirstRefusal: { status: number; statusText: string; headers: Headers; bytes: Uint8Array; kind: string } | undefined;
   /** Members this request blocked (a suspension): the marker is written once for each. */
   const blockedHere = new Set<string>();
   /**
@@ -2177,7 +1844,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (side) return { quota: false, res }; // a side route's 402/403/429 is its own, not a sign this login is out of quota
     if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
     if (app.provider === "gemini" && (res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
-    if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, signal);
+    if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, name, signal);
     if (res.status === 402 || res.status === 429) {
       const receipt = quotaReceipts.get(res);
       // Claude proves an exhausted subscription with its headers, so no body is needed. Recovery needs a receipt for this response.
@@ -2274,7 +1941,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
     const delayMs = secs * 1000;
     const until = now + delayMs;
-    if (model !== undefined) geminiState.setModelBackoff(model, until, "MODEL_CAPACITY_EXHAUSTED");
     if (delayMs > MODEL_CAPACITY_WAIT_MAX_MS && app.target.kind === "pool") holdModelCapacity(name, until);
     return { capacity: true, res: p.res, delayMs, until };
   };
@@ -2482,47 +2148,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         first = await attempt(identity, ctrl.signal, pick.identity);
       }
     } catch (err) {
-      if (err === geminiSendHeld && !ctrl.signal.aborted) {
-        if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
-        // A held send must not leave a quota hold standing: when a member's probe slot is free, one request wakes it.
-        const heldNames = app.provider === "gemini" ? await exhaustedNames() : new Set<string>();
-        const probe = app.provider === "gemini" ? claimProbe(heldNames) : undefined;
-        if (probe !== undefined) {
-          // The probe passes the same checks as a pick-time probe: pool members, logged-out filter and the reserve recheck.
-          const eligible = await pickIdentity(app, deps, new Set([...heldNames].filter((n) => n !== probe)), model);
-          let allowed = "identity" in eligible && eligible.identity === probe;
-          if (allowed) {
-            const current = usageForModel(await deps.usageFor(app.provider, probe).catch(() => undefined), model);
-            const util = reserveUtilisationOf(current);
-            if (util !== undefined && util >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current)) allowed = false;
-          }
-          if (!allowed) releaseProbeClaim(probe); // no request went out: the slot stays free for the next request
-          if (allowed) {
-            log(JSON.stringify({ event: "quota_probe", app: app.name, provider: app.provider, identity: probe, path: "send_held", ...(model !== undefined ? { model } : {}) }));
-            try {
-              first = await attempt(probe, ctrl.signal, probe);
-              servedBy = probe;
-              identity = await canon(probe);
-            } catch (probeErr) {
-              if (ctrl.signal.aborted) throw probeErr;
-              if (isCredentialFailure(probeErr)) await holdCredentialFailure(probe, probeErr);
-              else if (probeErr !== geminiSendHeld) throw probeErr;
-            }
-          }
-        }
-        if (first === undefined) {
-          deps.metrics.rejection(app.name, "no_headroom");
-          return geminiPoolLimit("no-headroom:exhausted", undefined);
-        }
-      } else {
-        if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
-          if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
-          throw err;
-        }
-        credErr = err;
-        await holdCredentialFailure(pick.identity, err);
-        if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
+      if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
+        throw err;
       }
+      credErr = err;
+      await holdCredentialFailure(pick.identity, err);
     }
     let cur: Response | undefined = first;
     if (!poolReplay && cur) {
@@ -2533,7 +2163,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         cur = q.res;
         if (q.quota) {
           holdQuota(servedBy, cur);
-          if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
         }
       }
       if (app.provider === "gemini" && !side && isModelCall(req.method, rest) && cur.status === 503) {
@@ -2549,15 +2178,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               const cap2 = await checkGeminiCapacity(cur, servedBy);
               cur = cap2.res;
               if (cap2.capacity && cap2.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
-                await discard(cur);
-                req.signal.removeEventListener("abort", onAbort);
-                return modelCapacityLimitResponse(cap2.until, "model_capacity:backoff");
+                return googleCapacityAnswer(cur);
               }
             }
           } else {
-            await discard(cur);
-            req.signal.removeEventListener("abort", onAbort);
-            return modelCapacityLimitResponse(cap.until, "model_capacity:backoff");
+            return googleCapacityAnswer(cur);
           }
         }
       }
@@ -2618,9 +2243,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             } else if (retry) overloaded.add(servedBy);
             if (!cur) credErr = credErr ?? new Error("upstream answer unreadable");
           }
-          if ((quota || suspended || !cur || retry) && ownGeminiTrial?.member === servedBy) releaseGeminiTrial?.();
-        } else if (capacityFailover && ownGeminiTrial?.member === servedBy) {
-          releaseGeminiTrial?.();
         }
       }
       // Every quota answer before the first byte marks that member exhausted until its reset (or briefly for a burst
@@ -2633,24 +2255,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         while (quota || suspended || !cur || retry || capacityFailover) {
           tried.add(name);
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
-          if (ownGeminiTrial && (!("identity" in next) || next.identity !== ownGeminiTrial.member)) releaseGeminiTrial?.();
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
-            if (next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
-              const waited = await waitForShortHold(app.provider === "gemini" ? overloaded : undefined);
-              let acceptedElsewhere = false;
-              if (remainingWait() > 0) {
-                for (const member of tried) {
-                  const refusal = geminiRefusals.get(member);
-                  if (!refusal || !geminiState.quotaRecoveredSince(member, refusal.family, refusal.generation)) continue;
-                  geminiRefusals.delete(member);
-                  tried.delete(member);
-                  acceptedElsewhere = true;
-                }
-              }
-              if (waited || acceptedElsewhere) {
-                if (app.provider !== "gemini") tried.clear();
-                else if (retryMember !== undefined) tried.delete(retryMember);
+            // Gemini never waits for a hold: nothing is held, and Google's own refusal is the answer when no member is left.
+            if (app.provider !== "gemini" && next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
+              const waited = await waitForShortHold();
+              if (waited) {
+                tried.clear();
                 name = "";
                 continue;
               }
@@ -2666,24 +2277,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             second = await whileRecovering(() => attempt(next.identity, recoverySignal));
           } catch (err) {
             if (err === shortWaitDrained) {
-              if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
               throw err;
             }
             if (req.signal.aborted || ctrl.signal.aborted) {
-              if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
               if (cur) void discard(cur);
               throw new DOMException("aborted", "AbortError");
             }
             if (recoverySignal?.aborted) {
-              if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
               throw err;
             }
-            if (err === geminiSendHeld && ownGeminiTrial?.member === name) releaseGeminiTrial?.();
             if (isCredentialFailure(err)) {
               credErr = err;
               await whileRecovering(() => holdCredentialFailure(name, err));
             }
-            if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
             tried.add(name);
             continue;
           }
@@ -2709,7 +2315,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 quota = false;
                 suspended = false;
                 retry = undefined;
-                if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
                 if (cap.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
                   capacityFailover = true;
                   capacityLongUntil = capacityLongUntil === undefined ? cap.until : Math.min(capacityLongUntil, cap.until);
@@ -2742,7 +2347,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           }
           if (!o.res) {
             overloaded.add(name);
-            if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
             credErr = credErr ?? new Error("upstream answer unreadable");
             if (!cur) retry = o.retry;
             continue;
@@ -2783,7 +2387,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           capacityFailover = false;
           if (quota && !suspended) holdQuota(name, cur);
           else if (retry) overloaded.add(name);
-          if ((quota || suspended || retry) && ownGeminiTrial?.member === name) releaseGeminiTrial?.();
         }
       } catch (err) {
         if (!recoverySignal?.aborted || ctrl.signal.aborted) {
@@ -2793,14 +2396,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (!cur) throw credErr;
       // An enabled recovery still needs fresh proof from members with failed credentials.
-      if (quota && credErr && !firstQuota) {
+      if (quota && credErr && !firstQuota && app.provider !== "gemini") {
         void discard(cur);
         throw credErr;
       }
       if (capacityFailover && capacityLongUntil !== undefined) {
-        await discard(cur);
-        req.signal.removeEventListener("abort", onAbort);
-        return modelCapacityLimitResponse(capacityLongUntil, "model_capacity:backoff");
+        return googleCapacityAnswer(cur);
       }
       if (quota && firstQuota && recoverySignal) {
         const original = firstQuota;
@@ -2826,6 +2427,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (cachedQuotaProbe && quota) holdFullPoolProbe();
       }
       firstQuota = undefined;
+      if (app.provider === "gemini" && quota && !suspended && geminiFirstRefusal) {
+        // Every member really refused in this request: the client gets Google's own first refusal, byte for byte (status, snooze headers, body).
+        void discard(cur);
+        req.signal.removeEventListener("abort", onAbort);
+        const g = geminiFirstRefusal;
+        record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
+        return new Response(g.bytes, { status: g.status, statusText: g.statusText, headers: g.headers });
+      }
       if (quota && !suspended) {
         // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
         // a limit: its answer reaches the client as it is.
@@ -2840,7 +2449,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (!cur) throw credErr;
     up = cur;
     if (app.target.kind === "pool" && !side && up.status < 400) {
-      if (!ownGeminiTrial || (up.ok && !refusals.has(up))) releaseHolds(servedBy);
+      releaseHolds(servedBy);
       clearFullPoolProbe(); // The provider accepted the request: the pool has room, so no wait.
     }
   } catch (err) {
@@ -2857,13 +2466,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (err instanceof GatewayCredentialError) {
       // The stable code (login-dead, refresh-failed, ...) goes in the log row, so a 502 names its cause.
-      record(identity, "credential_error", 502, undefined, false, undefined, model, `credential:${err.code}`);
-      return providerError(style, 502, err.clientMessage, "credential_unavailable");
+      record(identity, "credential_error", credentialStatus(), undefined, false, undefined, model, `credential:${err.code}`);
+      return providerError(style, credentialStatus(), err.clientMessage, "credential_unavailable");
     }
     // Never echo the error: it may carry paths or provider text.
     const credential = err instanceof RefreshCooldownError || err instanceof NotRefreshableError || (err as { name?: string } | null)?.name === "SwapLockError";
-    record(identity, credential ? "credential_error" : "upstream_error", 502, undefined, false, undefined, model, credential ? undefined : failureName(err));
-    return providerError(style, 502, credential ? "upstream credential unavailable" : "could not reach the upstream provider or the connection broke before an answer", credential ? "credential_unavailable" : "upstream_unreachable");
+    record(identity, credential ? "credential_error" : "upstream_error", credential ? credentialStatus() : 502, undefined, false, undefined, model, credential ? undefined : failureName(err));
+    return providerError(style, credential ? credentialStatus() : 502, credential ? "upstream credential unavailable" : "could not reach the upstream provider or the connection broke before an answer", credential ? "credential_unavailable" : "upstream_unreachable");
   }
 
   if (!side && route === undefined && mediaAware(app.provider) && isUploadRequest(req.method, rest) && up.status >= 200 && up.status < 300) {
@@ -2929,10 +2538,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       geminiState.invalidateLiveModels(app.name);
     }
     if (limit.kind === "capacity") {
-      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer
-      // passes as it came, its headers included: the capped delay is the one the gateway keeps for its own backoff answer, not one it writes.
-      const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
-      if (model !== undefined) geminiState.setModelBackoff(model, deps.now().getTime() + secs * 1000, "MODEL_CAPACITY_EXHAUSTED");
+      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED). Google's answer passes as it came, its headers included. Nothing is stored.
       geminiReason = "model_capacity";
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
     else if (limit.kind === "quota") geminiReason = "provider_quota";
@@ -3078,13 +2684,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 /** The form T3 Code reads a reset time from: `Resets at <ISO UTC>Z.` at the end of the message. */
 const LIMIT_RESET_TEXT = /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/;
 
-interface FalseGeminiRefusal {
-  refusedAt: number;
-  confirmedAt: string;
-  trial?: Promise<void>;
-  generation: number;
-}
-
 interface Hold {
   kind: "burst" | "cred";
   /** Held for the long credential period and released early when the credential signature changes. */
@@ -3092,7 +2691,6 @@ interface Hold {
   sig?: string | undefined;
   /** Client message for a credential hold. */
   message?: string;
-  false429?: FalseGeminiRefusal;
 }
 
 const CREDENTIAL_HOLD_MS = 10 * 60_000;
@@ -3116,10 +2714,6 @@ const LIVE_MODELS_READ_MS = 10_000;
 const GEMINI_LIMIT_HEADER = "x-ais-gemini-limit";
 /** `model` on a Gemini quota refusal whose Google body names its model: the hold is for that model alone. */
 const GEMINI_SCOPE_HEADER = "x-ais-gemini-scope";
-/** A Gemini 429 without a `RetryInfo` delay holds the member this long (seconds). */
-const GEMINI_RATE_HOLD_DEFAULT_S = 30;
-/** A member that Google refused for quota while its quota summary shows room rests this long (a false 429). */
-const GEMINI_FALSE_429_HOLD_MS = 60_000;
 /** A model with no capacity (503) is left alone this long when Google names no delay, and never longer than the cap. */
 const GEMINI_CAPACITY_BACKOFF_DEFAULT_S = 30;
 const GEMINI_CAPACITY_BACKOFF_MAX_S = 120;
@@ -3127,26 +2721,6 @@ const GEMINI_CAPACITY_BACKOFF_MAX_S = 120;
 const MODEL_CAPACITY_WAIT_MAX_MS = 30_000;
 /** How often (per member, per replica) one request may probe a member held for quota while the pool has no headroom. */
 const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
-/** A provider Retry-After holds a quota probe back for at most this long after the refusal. */
-const GEMINI_RETRY_RESPECT_MS = 15 * 60_000;
-/** The longest `retry-after` that the gateway sends for a held Gemini model: the probe interval. A client that waits longer never wakes the hold. */
-const GEMINI_CLIENT_RETRY_CAP_S = QUOTA_PROBE_INTERVAL_MS / 1000;
-/** The body of a Google error with every RetryInfo delay above the cap set to the cap, or undefined when nothing changes. */
-function cappedRetryInfo(bytes: Uint8Array): Uint8Array | undefined {
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { error?: { details?: unknown } };
-    const details = parsed.error?.details;
-    if (!Array.isArray(details)) return undefined;
-    let changed = false;
-    for (const d of details as Array<Record<string, unknown> | null>) {
-      const secs = d && typeof d === "object" ? parseGoogleDuration(d.retryDelay) : undefined;
-      if (d && secs !== undefined && secs > GEMINI_CLIENT_RETRY_CAP_S) { d.retryDelay = `${GEMINI_CLIENT_RETRY_CAP_S}s`; changed = true; }
-    }
-    return changed ? new TextEncoder().encode(JSON.stringify(parsed)) : undefined;
-  } catch {
-    return undefined;
-  }
-}
 const FULL_POOL_PROBE_PREFIX = "full-pool:";
 /** A claimed full-pool probe is in flight at most this long: the probe wait (5 s) plus one recovery, with a margin. */
 export const FULL_POOL_PROBE_IN_FLIGHT_MS = RECOVERY_MS + 10_000;
@@ -3198,21 +2772,10 @@ export function provesSubscriptionExhaustion(headers: Headers): boolean {
 }
 
 /** Separates a member from the model its hold is scoped to, inside an `exhausted` key. */
+/** A Gemini member that refused for real is skipped for the rest of the request (the maps are per request, so this never outlives it). */
+const GEMINI_REQUEST_SKIP_MS = 3_600_000;
 const MODEL_HOLD_SEP = "\u0000model\u0000";
 
-/** The member of a hold key (`<provider>\0<member>` with an optional model scope after `MODEL_HOLD_SEP`). */
-function memberOfHoldKey(provider: string, key: string): string {
-  const rest = key.slice(provider.length + 1);
-  const at = rest.indexOf(MODEL_HOLD_SEP);
-  return at >= 0 ? rest.slice(0, at) : rest;
-}
-
-/** The model scope of a hold key, or undefined for a member-wide hold. */
-function familyOfHoldKey(provider: string, key: string): string | undefined {
-  const rest = key.slice(provider.length + 1);
-  const at = rest.indexOf(MODEL_HOLD_SEP);
-  return at >= 0 ? rest.slice(at + MODEL_HOLD_SEP.length) : undefined;
-}
 const ACCOUNT_WINDOW_STATUS = /^anthropic-ratelimit-unified-(5h|7d)-status$/;
 const SCOPED_WINDOW_STATUS = /^anthropic-ratelimit-unified-([a-z0-9]+_[a-z0-9_]+)-status$/;
 

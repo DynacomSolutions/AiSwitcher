@@ -78,14 +78,13 @@ export class Rig {
       now: () => new Date(this.clock),
       poolMembers: async (p) => (p === "gemini" ? ["a", "b"] : []),
       usageFor: async (_p, identity) => this.readings.get(identity),
-      holdsFor: async (_p, identity) => this.state.holdRowsOf(identity, this.clock),
     });
     const res = await admin.request("http://admin.test/limits?provider=gemini", { headers: { authorization: `Bearer ${ADMIN}` } });
     return ((await res.json()) as { limits: Array<Record<string, unknown>> }).limits;
   }
 }
 
-export async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void>; drainSignal?: AbortSignal; usageSource?: ReturnType<typeof createUsageSource>; holdShare?: GatewayDeps["holdShare"] } = {}): Promise<Rig> {
+export async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void>; drainSignal?: AbortSignal; usageSource?: ReturnType<typeof createUsageSource>; extraDeps?: Record<string, unknown> } = {}): Promise<Rig> {
   const r = new Rig();
   const store = new CapturingStore();
   r.store = store;
@@ -127,7 +126,7 @@ export async function rig(answer: (call: Call, who: string) => Response | Promis
     sleep: (ms, signal) => over.sleep?.(r, ms, signal) ?? Promise.resolve(),
     drainSignal: over.drainSignal,
     geminiState: r.state,
-    ...(over.holdShare ? { holdShare: over.holdShare } : {}),
+    ...(over.extraDeps as Partial<GatewayDeps> | undefined),
   };
   r.gw = createGatewayApp(deps);
   return r;

@@ -338,7 +338,7 @@ src/
                              gemini-wire.ts (Code Assist path logic, the one body change, read-only answer
                              readers, list mapping, 429/503 classification, quota summary and credit parsing);
                              gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the User-Agent of the gateway's own list and summary reads), gemini-state.ts (holds, model
-                             backoff, credit balances), hold-share.ts and hold-sync.ts (Gemini holds shared by the replicas, table `provider_holds`), gemini-settings.ts (owner setting `enabledCreditTypes`);
+                             backoff, credit balances), gemini-fresh.ts (fresh per-model reading for the reserve) and gemini-reserve-limit.ts (native Google reserve refusal), gemini-settings.ts (owner setting `enabledCreditTypes`);
                              the CONNECT proxy for the three vendor usage hosts and pod-local health checks is src/gateway/usage-proxy.ts (shared address helpers and refusal labels: src/gateway/connect-guard.ts);
                              model-scan.ts reads the top-level `model` of a JSON body for app.ts and for the Gemini
                              adapter (no import of its own, so the adapter causes no cycle through the app);

@@ -187,7 +187,7 @@ Rules:
   a key. Side calls (lists, search, speech) never use affinity.
 - "Cannot serve" is the test that `pickIdentity` applies to every member. The pin is checked by the same function: the pinned member
   stays only when it is a live pool member, not logged out, not in the held or exhausted list (quota hold, rate hold, credential hold,
-  model capacity, Gemini model-scoped hold), and its figure for the request model is under the app reserve, or credits cover a full
+  model capacity), and its figure for the request model is under the app reserve, or credits cover a full
   Gemini window, or it has no fresh figure and no other member has a known figure below the reserve. A member with a stale or
   missing figure (for Claude a stale reading often means a 429) yields to a member that has room. The pre-send recheck and the
   failover paths are unchanged.
@@ -1108,49 +1108,27 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     reset credit with a POST to the provider and then reads the windows again (`AUTO_RESET_PROVIDERS`: codex, claude). Google has no
     spend call: credits are drawn by Google inside a request when the envelope allows it. So Gemini stays in `AUTO_RESET_UNSUPPORTED`
     and the owner setting replaces the per-pool switch.
-  - *Holds (`app.ts` `geminiQuota`, `holdQuota`).* For `QUOTA_EXHAUSTED`, the gateway uses Google's future
-    `metadata.quotaResetTimeStamp` first and uses `metadata.quotaResetDelay` if the timestamp is absent or invalid.
-    Without either value, the reset stays unknown. A provider `Retry-After` or `RetryInfo` can still give a retry hint.
-    Other 429s hold the member briefly. The hold lasts at most 60 s and defaults to 30 s if Google supplies no delay.
-    The pool tries each eligible member. It calculates each member's availability from its latest applicable hold or
-    reserve window and reports the earliest known availability in the pool. A rate hold gives a retry delay.
-    Every Code Assist method gets this behaviour, model method or not; a hold after a method that runs no model is account-wide (the call
-    names no model family). A call another member now takes leaves a ledger row with the status only for the refused member.
+  - *No Gemini hold, fresh reserve (owner rule, 7 Dec 2026).* The gateway never refuses a Gemini request from a stored refusal. There is no quota hold,
+    rate hold, false-429 hold, probe timer, held-send gate, stored model backoff or shared hold table (`hold-share.ts`, `hold-sync.ts` and
+    `ais_gateway_hold_share_errors_total` are gone; the table `provider_holds` of migration 0028 stays unused). Each request goes to Google. A real
+    Google 429 only moves THIS request to the next pool member (the member is skipped in per-request maps that die with the request). When every
+    member really refuses, the client gets Google's FIRST refusal unchanged (status, headers, body bytes; no prefix, no rewrite). Google's 503
+    `MODEL_CAPACITY_EXHAUSTED` also passes unchanged. The logs say what Google said: `gemini_refusal` (app, member, model, http, kind, reset, google details).
+  - *The reserve (kept).* Before the first send, `pickIdentity` applies the app reserve to a reading taken now: `geminiFreshUsage`
+    (`src/gateway/gemini-fresh.ts`) refreshes the member (single flight, a 5 s memo, 3 s read limit). The figure is the ACCOUNT-LEVEL window: the
+    Gemini web 5-hour and weekly windows of `retrieveUserQuotaSummary` (`gemini-quota.ts`, windows with `model` "Gemini"; "Third-party" for a third-party
+    model; chosen by `usageForModel` + `utilisationOf`). This account has no per-model quota: per-model data never gates a request. A missing, stale, old or
+    failed reading never refuses: the request goes to Google and `gemini_usage_degraded` is logged.
+    When every member is at or over the reserve, the gateway answers in the NATIVE Google shape (`geminiReserveRefusal`, `gemini-reserve-limit.ts`):
+    429, `RESOURCE_EXHAUSTED`, ErrorInfo `QUOTA_EXHAUSTED` with `metadata.model`, `quotaResetDelay` and `quotaResetTimeStamp`, a RetryInfo `retryDelay`, the
+    `retry-after` header, all from the earliest window reset of any member (the latest blocking window of a member counts for that member). The message
+    ends with `You've hit your rate limit (AIS gateway reserve for <model>). Resets at <ISO>Z.`, the sentence that the ACP relay reads to snooze the thread
+    until the reset (`src/acp/relay.ts` `LIMIT_LINE`). With no known reset (a blocking window has none) there is no refusal. Log: `gemini_reserve_refusal`.
+  - *Non-limit failures.* A dead or unusable login answers a native `401 UNAUTHENTICATED` (never a limit error: a limit error makes the client snooze).
+    A pool with no identity answers a native `503 UNAVAILABLE`. A transport failure answers `502`. All carry `x-ais-gateway-error`.
     What agy does with a refusal (proved, 30 Nov 2026): a 429 with a long `RetryInfo`, a 403 or a 412 makes agy give up generating for
     the rest of that process, so the gateway's member switch is what hides it; on a 429 agy calls `loadCodeAssist` 10 times in 35 ms,
-    so the gateway's hold and switch on `loadCodeAssist` stops the burst.
-    A quota refusal starts one fresh quota check for the member (`bridgeUntilReading`). If the check confirms room for the model,
-    the gateway replaces the quota hold with a 60 s cooldown (`false_429`). Requests with no eligible member share the pending check.
-    A newer applicable shared reading, including one from a manual refresh on another replica, can also end a contradictory quota hold.
-    The gateway keeps any provider retry delay in effect. Stale, failed and unrelated readings leave the hold in place.
-    The wait has a 90 s total budget and stops on client disconnect or replica drain. After the cooldown, one waiting request probes the member
-    on each replica. The gateway retries a buffered request only before it sends a response to the client.
-    `503 MODEL_CAPACITY_EXHAUSTED` gives the model a short backoff:
-    the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
-    with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
-    Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
-    **Per-model quota (1 Dec 2026).** A `QUOTA_EXHAUSTED` whose ErrorInfo names its model (`metadata.model`) limits that model alone: the hold key is
-    the model id (the hold row's `family` shows it), other models still go to the member, and the false-429 downgrade does not apply (the aggregate
-    summary cannot overrule Google's own reset). Its reset is Google's `quotaResetTimeStamp`, else `quotaResetDelay`.
-    When no member can serve the model, the answer's "Resets at" is the earliest reset at which a member can serve THAT model: a member under its
-    reserve is held only by its own holds (Google's per-model reset, or a short rate hold), never by the 5-hour window; a member over its reserve is
-    held by its window. An answer decided by a per-model quota hold says `You've hit your rate limit (AIS gateway: Google limits model <m> on every pool member for
-    now; ...)`, so the ACP relay snoozes the thread only until that short reset (it reads `rate` like `usage`).
-    A quota hold without a model name belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
-    family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
-    check reads only the windows of that family; a full window of another family does not hide room.
-    Gemini holds are shared by the replicas (1 Dec 2026; `hold-share.ts`, `hold-sync.ts`, table `provider_holds`, migration 0028). A replica that gets a
-    refusal writes the hold (the opaque key of its own hold map, the kind `quota` or `rate`, the reason, the family and the remaining time by the
-    database clock; no token, body or message text). Each replica starts a read of the table at most every 2 s, on a good or a failed read. Only its first read after start-up can make a
-    request wait (1.5 s at most). Later reads run in the background, so a request never waits for the table. A replica takes every hold that is
-    longer than its own at its next read, so another replica can still send one call that Google refuses in the up to 2 s before the hold arrives.
-    After that, no replica sends that call to Google until the reset. A shared hold of quota also counts as proven quota, and a local credential hold is never replaced by one.
-    Writes of one key run in order, and a row keeps the later end: only a `false_429` write may shorten it. A hold that another replica shortens (the "false 429" path) is shortened here too. A member that
-    serves again removes the row, and the other replicas drop their copy at their next read. Fail-open: a failed or slow table leaves the local holds as
-    they are (`ais_gateway_hold_share_errors_total{op}` counts it). Each replica still probes a long quota hold once per 5 min, from the time it took the hold.
-    The backoff after a `503 MODEL_CAPACITY_EXHAUSTED` and the credit balances stay in memory per replica. `GET /limits` answers from one replica; the hold rows
-    it shows (also the ones taken from the table) carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X only".
-    Hold rows include `providerObservedAt`, `providerReset` and `providerRetry` when available. `until` is the gateway's hold deadline. Each provider time includes its source.
+    so the member switch on `loadCodeAssist` stops the burst. A call another member now takes leaves a ledger row with the status only for the refused member.
     Metric `ais_gateway_gemini_refusals_total{app,model,kind}` counts every Gemini 429 from Google by app and model (kind `quota` or `rate`). `model` is a model of the app's live pool list, else `other`.
   - *Where the flash-lite calls come from (1 Dec 2026, proved on `agy` 1.5.20 with a local stand-in gateway, no real account).* `agy acp` names a
     conversation with a small call to a flash-lite model: no tools, a system prompt of about 660 characters ("conversation title generator"), the
@@ -1160,8 +1138,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     `AGY_LLM_GATEWAY_TIER_FLASH` and `AGY_LLM_GATEWAY_TIER_PRO` exist for the other tiers). agy has no setting that turns the title call off. The T3 pod
     launch env (`.cluster`, `agent-runtime`) is where the variable belongs; whether to set it, and to which model, is an owner choice.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
-    `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
-    always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
+    `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `reserve`. The client
+    always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own non-limit answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Identities page (row 24.422).
 ### Gemini fixed vendor API surface (30 Nov 2026)
@@ -3608,13 +3586,9 @@ Known trade-offs: during a rollout an old replica still resends an at-risk token
 not roll back below this version without accepting that risk). A connect-phase timeout counts as sent, because fetch does not say whether
 the socket connected.
 
-### Gemini hold wake (6 Dec 2026)
+### Gemini: no hold, fresh reserve (7 Dec 2026, replaces "Gemini hold wake" of 6 Dec 2026)
 
-A Google quota refusal still holds its model until Google's reset time, and a hold on one model never holds another model or the usage bar.
-A provider Retry-After keeps a probe back for at most 15 minutes after the refusal (`GEMINI_RETRY_RESPECT_MS`), because Google can send the whole
-quota window as the retry time. After that, one request per member, per replica and per 5 minutes probes the held member; a 200 clears the hold. The same cap applies to a family-scope soft
-hold. The held-send branch claims the same probe and sends it through the pool pick and the reserve recheck first. A credential failure of the probed
-member holds it and the client gets the no-headroom 429. While a model is held, every Gemini 429 sends `retry-after` and the RetryInfo delay capped at
-the probe interval (5 min), so a client comes back and wakes the hold; the message text and the reset header keep Google's real reset time. A probe that is
-not allowed (reserve, logged out, left the pool) gives its slot back. Log events: `gemini_hold_set` (model, member, source, reset, `fromGoogle`), `quota_probe` and `gemini_hold_cleared`.
-Fake-Google tests: `test/gateway/gemini-hold-wake.test.ts` with the shared rig in `test/gateway/helpers/gemini-rig.ts` (snapshots in `test/gateway/__snapshots__`).
+The 6 Dec design (a hold per model until Google's reset, probes every 5 minutes, hold sharing) is removed: it refused requests from stored state
+while the console showed headroom. Tests: `test/gateway/gemini-no-markers.test.ts` (fake Google, fake usage source; a hand-made hold store is never read;
+real 429 passthrough; failover; reserve refusal snapshot; the relay contract; account-window reserve) with the rig in
+`test/gateway/helpers/gemini-rig.ts`. See "No Gemini hold, fresh reserve" above for the rules.
