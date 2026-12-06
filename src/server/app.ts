@@ -423,7 +423,14 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
 export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
   const ha = deps.ha;
-  const routeToken = deps.productRouteToken ?? (() => productRouteToken());
+  const readRouteToken = deps.productRouteToken ?? (() => productRouteToken());
+  // One read per request: the middleware and the handler share the result, so they cannot disagree.
+  const routeTokenReads = new WeakMap<Request, Promise<string | undefined>>();
+  const routeToken = (c: { req: { raw: Request } }): Promise<string | undefined> => {
+    let read = routeTokenReads.get(c.req.raw);
+    if (!read) routeTokenReads.set(c.req.raw, read = readRouteToken());
+    return read;
+  };
   const routeTokenWarning = productRouteTokenWarning();
   if (routeTokenWarning) console.error(`console: ${routeTokenWarning}`);
   const portable = portableReaders(deps);
@@ -482,9 +489,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // Route-scoped credential: only POST on the product route may carry it. Every other route sees the normal guard, so the
     // credential gets a 401 there. The guard still checks Host and X-AIS-Console, and never uses the loopback or vhost shortcut.
     let routeGuard = guard;
-    if (method === "POST" && path === PRODUCT_APP_ROUTE) {
-      const scoped = await routeToken();
-      if (scoped && matchesRouteToken(c.req.header("authorization"), scoped)) routeGuard = { ...guard, token: scoped, previousToken: undefined, requireBearerToken: true };
+    const presented = c.req.header("authorization");
+    if (method === "POST" && path === PRODUCT_APP_ROUTE && presented?.startsWith("Bearer ") && !matchesConsoleBearer(presented, guard.token, guard.previousToken)) {
+      const scoped = await routeToken(c);
+      if (scoped && matchesRouteToken(presented, scoped)) routeGuard = { ...guard, token: scoped, previousToken: undefined, requireBearerToken: true };
     }
     return consoleGuard(routeGuard, c, async () => {
       if (!ha) return next();
@@ -774,7 +782,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // A credential is required in every mode: a same-uid loopback peer or an allowed vhost is not enough to mint a token.
     // Accepted: the console bearer, or the route-scoped credential (dedicated env token, else the gateway admin token).
     const auth = c.req.header("authorization");
-    if (!matchesConsoleBearer(auth, guard.token, guard.previousToken) && !matchesRouteToken(auth, await routeToken())) throw new HttpError(401, "rejected: this route needs a console or product-app credential");
+    if (!matchesConsoleBearer(auth, guard.token, guard.previousToken) && !matchesRouteToken(auth, await routeToken(c))) throw new HttpError(401, "rejected: this route needs a console or product-app credential");
     const req = parseProductAppRequest(await c.req.json().catch(() => undefined));
     if (!(deps.productApps?.() ?? permittedProducts()).has(req.product)) throw new HttpError(403, `product "${req.product}" is not permitted on this console`);
     return c.json(await (deps.gatewayProductApp ?? ((r) => ensureProductApp(r)))(req), 200, { "cache-control": "no-store" });

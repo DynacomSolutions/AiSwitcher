@@ -333,6 +333,21 @@ describe("product pool apps: route-scoped credential", () => {
     expect(f.calls.length).toBe(0);
   });
 
+  test("the route credential is read once per request, so two reads cannot disagree", async () => {
+    const f = fakeAdmin();
+    let reads = 0;
+    // A source that changes on every read: a second read would return a value that no longer matches.
+    const app = createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, productRouteToken: async () => `${ADMIN_TOKEN}-${++reads === 1 ? "a" : "b"}`, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });
+    expect((await post(app, `${ADMIN_TOKEN}-a`)).status).toBe(200);
+    expect(reads).toBe(1);
+    expect((await post(app, "wrong-SYNTHETIC_FIXTURE")).status).toBe(401);
+    expect(reads).toBe(2);
+    // No credential read for a request that fails the cheap checks.
+    await app.request("/api/gateway/apps/product", { method: "POST", headers: hdr(), body });
+    await app.request("/api/status", { headers: hdr(`${ADMIN_TOKEN}-b`) });
+    expect(reads).toBe(2);
+  });
+
   test("an error body never holds a token", async () => {
     const f = fakeAdmin();
     const app = appWith(f, ADMIN_TOKEN);
