@@ -1,7 +1,7 @@
 import { mintedToken } from "../cli/gateway/apps.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { POOL_CONSUMER } from "../t3/instances/plan.ts";
-import { adminFor, type GatewayAppsDeps } from "./gateway-apps.ts";
+import { adminError, adminFor, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -13,8 +13,21 @@ import { HttpError } from "./types.ts";
  *    and `t3` are refused, so an `agents-*` or `t3-*` app is never created, rotated or read back by this route.
  *  - The token is returned once in the response. It is not written to a kube Secret, a secrets file or a log.
  *  - Create is create-only (`If-None-Match: *`). Only the caller whose PUT answers 201 mints the first token.
- *  - An existing app mints nothing unless `rotate` is true. Rotation needs the app to carry this product as its consumer.
+ *  - Limits (models, dailyTokens, reservePercent) are copied from `agents-<provider>`: same pool, same limits, no broader access.
+ *  - Ownership: an app made here carries the owner marker `PRODUCT_APP_OWNER` (no app name can produce it) and the namespace of
+ *    `agents-<provider>`. Only such an app is ever returned a token again. Any other same-named app answers 409 and stays unchanged.
+ *  - An existing app mints nothing unless `rotate` is true. One exception: a marked app with no usable token (a mint that failed
+ *    after the create) gets its first token, so a failed mint recovers on the next call.
+ *  - Only products named in AIS_CONSOLE_PRODUCT_APPS (comma list, deployment config) are allowed. Unset or empty refuses all (403).
  */
+
+/** Stored as `owner` on every app this route creates. The automatic ensurer ignores apps that carry it. */
+export const PRODUCT_APP_OWNER = "ais-console-product";
+
+/** The permitted products from the deployment. Unset or empty: none. */
+export function permittedProducts(env: Record<string, string | undefined> = process.env): Set<string> {
+  return new Set((env.AIS_CONSOLE_PRODUCT_APPS ?? "").split(",").map((v) => v.trim()).filter((v) => PRODUCT_PATTERN.test(v)));
+}
 
 export const PRODUCT_PATTERN = /^[a-z0-9]{2,24}$/;
 const RESERVED_PRODUCTS = new Set(["agents", "t3"]);
@@ -32,8 +45,8 @@ export interface ProductAppResult {
   style: string;
   target: { kind: "pool" };
   consumer: string;
-  /** "created": new app with a new token. "existed": app was there, no token. "rotated": app was there, new token. */
-  state: "created" | "existed" | "rotated";
+  /** "created": new app, new token. "existed": app was there, no token. "rotated": app was there, new token (rotate:true). "recovered": marked app with no token got its first one. */
+  state: "created" | "existed" | "rotated" | "recovered";
   /** Present only on created and rotated. Shown once; the gateway keeps only a prefix. */
   token?: string;
   previousTokensExpireAt?: string;
@@ -59,10 +72,13 @@ export interface ProductAppDeps extends GatewayAppsDeps {
   log?: (line: string) => void;
 }
 
-function adminFailure(e: unknown): HttpError {
-  if (e instanceof HttpError) return e;
-  const message = e instanceof Error ? e.message : String(e);
-  return new HttpError(502, message.includes("unreachable") ? "gateway admin unreachable" : message.replace(/\s+/g, " ").slice(0, 200));
+/** True when the app lists no token that still works (none, or every one expired). An unknown list never counts as empty. */
+function hasNoUsableToken(app: Record<string, unknown>, now: number): boolean {
+  if (!Array.isArray(app.tokens)) return false;
+  return !app.tokens.some((t) => {
+    const e = (t as { expiresAt?: unknown } | null)?.expiresAt;
+    return typeof e !== "string" || !(Date.parse(e) <= now);
+  });
 }
 
 export async function ensureProductApp(req: ProductAppRequest, deps: ProductAppDeps = {}): Promise<ProductAppResult> {
@@ -71,39 +87,44 @@ export async function ensureProductApp(req: ProductAppRequest, deps: ProductAppD
   const app = `${req.product}-${req.provider}`;
   const base = `${POOL_CONSUMER}-${req.provider}`;
   try {
-    const read = async (name: string) => (await admin.call("GET", `/apps/${name}`, undefined, [404])).json;
     const baseApp = await admin.call("GET", `/apps/${base}`, undefined, [404]);
     if (baseApp.status === 404 || baseApp.json.state === "revoked") throw new HttpError(409, `the pool app ${base} is missing or revoked, so there is nothing to copy the wiring from`);
-    const t = baseApp.json.target as { kind?: unknown } | undefined;
-    if (t?.kind !== "pool") throw new HttpError(409, `the app ${base} is not a pool app`);
-    const common = { provider: req.provider, style: str(baseApp.json.style), target: { kind: "pool" as const }, consumer: req.product };
-    const result = (state: ProductAppResult["state"], extra: Partial<ProductAppResult> = {}): ProductAppResult => ({ app, product: req.product, provider: req.provider, style: common.style, target: { kind: "pool" }, consumer: req.product, state, ...extra });
+    const b = baseApp.json;
+    if ((b.target as { kind?: unknown } | undefined)?.kind !== "pool") throw new HttpError(409, `the app ${base} is not a pool app`);
+    const style = str(b.style);
+    const namespace = str(b.namespace);
+    const limits: Record<string, unknown> = {};
+    for (const k of ["models", "dailyTokens", "reservePercent"] as const) if (b[k] !== undefined && b[k] !== null) limits[k] = b[k];
+    const body = { owner: PRODUCT_APP_OWNER, namespace, provider: req.provider, style, target: { kind: "pool" as const }, consumer: req.product, ...limits };
+    const result = (state: ProductAppResult["state"], extra: Partial<ProductAppResult> = {}): ProductAppResult => ({ app, product: req.product, provider: req.provider, style, target: { kind: "pool" }, consumer: req.product, state, ...extra });
     const mint = async () => {
       const minted = await admin.call("POST", `/apps/${app}/tokens`, {});
       const token = mintedToken(minted.json);
       const previous = str(minted.json.previousTokensExpireAt);
       return { token, ...(previous ? { previousTokensExpireAt: previous } : {}) };
     };
+    const audit = (state: string) => log(`[ais] gateway product app: product=${req.product} provider=${req.provider} app=${app} result=${state}`);
 
-    const put = await admin.call("PUT", `/apps/${app}`, { owner: str(baseApp.json.owner), namespace: str(baseApp.json.namespace), ...common }, [409], { "if-none-match": "*" });
+    const put = await admin.call("PUT", `/apps/${app}`, body, [409], { "if-none-match": "*" });
     if (put.status === 201) {
       const minted = await mint();
-      log(`[ais] gateway product app: product=${req.product} provider=${req.provider} app=${app} result=created`);
+      audit("created");
       return result("created", minted);
     }
-    // The name exists. Touch it only when this route's own wiring made it: a pool app of this provider with this product as consumer.
-    const cur = await read(app);
+    // The name exists. Touch it only when this route made it: the owner marker, a pool target, this provider and the pool namespace.
+    const cur = (await admin.call("GET", `/apps/${app}`)).json;
     const ct = cur.target as { kind?: unknown } | undefined;
     if (cur.state === "revoked") throw new HttpError(409, `the app ${app} is revoked; a revoked app is final`);
-    if (cur.provider !== req.provider || ct?.kind !== "pool" || cur.consumer !== req.product) throw new HttpError(409, `the app ${app} exists but was not made by this route; it is left unchanged`);
-    if (!req.rotate) {
-      log(`[ais] gateway product app: product=${req.product} provider=${req.provider} app=${app} result=existed`);
-      return result("existed");
+    if (cur.owner !== PRODUCT_APP_OWNER || cur.provider !== req.provider || ct?.kind !== "pool" || cur.namespace !== namespace) throw new HttpError(409, `the app ${app} exists but was not made by this route; it is left unchanged`);
+    if (req.rotate || hasNoUsableToken(cur, Date.now())) {
+      const recovering = !req.rotate;
+      const minted = await mint();
+      audit(recovering ? "recovered" : "rotated");
+      return result(recovering ? "recovered" : "rotated", minted);
     }
-    const minted = await mint();
-    log(`[ais] gateway product app: product=${req.product} provider=${req.provider} app=${app} result=rotated`);
-    return result("rotated", minted);
+    audit("existed");
+    return result("existed");
   } catch (e) {
-    throw adminFailure(e);
+    throw adminError(e);
   }
 }

@@ -347,6 +347,7 @@ already holds the admin credential and uses the same token delivery as `ais gate
 - Aliases: a sign-in trigger and an existing app pinned by an alias are resolved to the identity name before pins are matched.
 - Apps are matched by TARGET (provider and pinned identity, or provider and pool), never by name. An app under any other
   name counts. Revoked apps do not count. An existing app is never changed, renamed or revoked.
+- Product pool apps (`<product>-<provider>`, owner marker `ais-console-product`, made by `POST /api/gateway/apps/product`, see `docs/agents/console-web.md`) are not part of this design. The ensurer drops them before it matches anything: they never stand in for `agents-<provider>` and never set the owner or namespace of a new app. For a pool target the exact name `agents-<provider>` is checked first; only when it does not exist does the "any name counts" match apply to the other apps. A product that sorts before `agents` (for example `abc`) therefore never hides the `agents-<provider>` namespace move or its "no deliverable token" check. The route is allowed only for products in `AIS_CONSOLE_PRODUCT_APPS` and needs the console bearer in every mode.
 - New names follow `src/t3/instances/plan.ts`: pool `agents-<provider>`, pin `t3-<provider>-<identity>`. Style is fixed per
   provider (claude anthropic, codex openai, gemini gemini). Pin app namespace and owner come from `AIS_GATEWAY_APPS_NAMESPACE` and
   `AIS_GATEWAY_APPS_OWNER`, else from the existing apps of the provider.

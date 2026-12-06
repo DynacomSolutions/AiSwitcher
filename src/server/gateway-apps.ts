@@ -138,7 +138,7 @@ function checkName(name: string): string {
 }
 
 /** Admin errors carry the admin's own reason; map them to a console status without leaking anything else. */
-function adminError(e: unknown): HttpError {
+export function adminError(e: unknown): HttpError {
   if (e instanceof HttpError) return e;
   const message = e instanceof Error ? e.message : String(e);
   const status = /\((\d{3})\)/.exec(message)?.[1];
