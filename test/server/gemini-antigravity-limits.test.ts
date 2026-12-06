@@ -12,7 +12,7 @@ const admin = { url: "http://admin.test", token: "tok-SYNTHETIC_FIXTURE" };
 const consolePayload = async (body: unknown) => {
   const fake = (async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch;
   const view = await loadGatewayLimits({ admin, fetch: fake, provider: "gemini" });
-  return (await mergeGatewayLimits({ results: [] }, view, {}, async () => [])) as { results: Array<{ toolName: string; identity: { name: string }; status: string; windows: Array<{ label: string; usedPercent: number; model?: string; resetsAtMs?: number; category: string }>; holds?: unknown[]; error?: string; loginRevoked?: boolean }> };
+  return (await mergeGatewayLimits({ results: [] }, view, {}, async () => [])) as { results: Array<{ toolName: string; identity: { name: string }; status: string; windows: Array<{ label: string; usedPercent: number; model?: string; resetsAtMs?: number; resetsAt?: string; category: string }>; holds?: unknown[]; error?: string; loginRevoked?: boolean }> };
 };
 const rowOf = (payload: Awaited<ReturnType<typeof consolePayload>>, name: string) => payload.results.find((r) => r.identity.name === name)!;
 const webPercents = new Set([WEB_FIVE_HOUR_PERCENT, WEB_WEEKLY_PERCENT]);
@@ -27,7 +27,7 @@ describe("console Limits payload for Gemini: Antigravity per-model quota, never 
       ["gemini-4-sonar", "gemini-4-sonar", 31.5, "other", Date.parse("2026-12-07T05:00:00.000Z")],
     ]);
     // The exact row that the console sends to the web view.
-    expect(row).toEqual({
+    expect(row as unknown).toEqual({
       toolName: "gemini",
       provider: "google",
       identity: { name: "sample-headroom", label: "sample-headroom", configDir: "" },
