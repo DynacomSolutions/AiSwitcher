@@ -42,6 +42,8 @@ export interface JournalEntry {
   provider: string;
   identity: string;
   holder: string;
+  /** The attempt that wrote the claim (joins `gateway_refresh_attempts`). Absent on rows from older replicas. */
+  attemptId?: string;
   /** The replica, pod start time and sequence of the claim write (absent on rows from older replicas). */
   replica?: string;
   podStartedAt?: string;
@@ -80,7 +82,9 @@ export interface RefreshJournalOps {
   findByOldFp(fp: string): Promise<JournalEntry[]>;
   /** Marks unresolved claims for any other fingerprint as recovered (the stores moved on). */
   closeStale(currentFp: string): Promise<number>;
-  claim(oldFp: string, holder: string, origin?: JournalOrigin): Promise<number>;
+  claim(oldFp: string, holder: string, origin?: JournalOrigin, attemptId?: string): Promise<number>;
+  /** The recorded outcome of an attempt (`gateway_refresh_attempts`), when its row exists. Used to tell a claim that sent nothing from a crash. */
+  attemptOutcome?(attemptId: string): Promise<string | undefined>;
   resolve(id: number, outcome: JournalOutcome, newFp?: string, code?: string, origin?: JournalOrigin): Promise<void>;
   /** Same write on a fresh connection, for retries after the lock's own connection failed. Defaults to `resolve`. */
   resolveFresh?(id: number, outcome: JournalOutcome, newFp?: string, code?: string, origin?: JournalOrigin): Promise<void>;
@@ -172,6 +176,9 @@ function failureCodeOf(err: unknown): string {
   return "other";
 }
 
+/** Attempt outcomes that prove no token request went out (or that the provider answered with a plain refusal): the claim is closed as failed. */
+const NOT_SENT_OUTCOMES = new Set(["failed", "retryable", "aborted-by-shutdown", "refused-dead", "refused-ambiguous", "refused-rotated-out"]);
+
 export const JOURNAL_RETENTION_MS = 30 * 24 * 3_600_000;
 /** Rotated-out evidence outlives other rows by this factor (30 days x 12 = a year). */
 export const EVIDENCE_RETENTION_FACTOR = 12;
@@ -192,6 +199,15 @@ export class MemoryRefreshBackend implements RefreshGuardBackend {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly queued = new Map<string, number>();
   acquires = 0;
+  /** Attempt rows as the attempts table would hold them (shared by every guard that uses this backend). */
+  readonly attempts = new Map<string, AttemptRecord>();
+
+  async recordAttempt(rec: AttemptRecord): Promise<void> {
+    const have = this.attempts.get(rec.attemptId) ?? ({} as AttemptRecord);
+    const merged = { ...have };
+    for (const [k, v] of Object.entries(rec)) if (v !== undefined) (merged as Record<string, unknown>)[k] = v;
+    this.attempts.set(rec.attemptId, merged);
+  }
 
   async acquire(account: RefreshAccount, timeoutMs: number): Promise<RefreshLockHandle> {
     this.acquires += 1;
@@ -234,9 +250,9 @@ export class MemoryRefreshBackend implements RefreshGuardBackend {
         }
         return stale.length;
       },
-      claim: async (oldFp, holder, origin) => {
+      claim: async (oldFp, holder, origin, attemptId) => {
         const id = this.nextId++;
-        this.entries.push({ id, ts: new Date().toISOString(), ...account, holder, oldFp, ...(origin ? { replica: origin.replica, podStartedAt: origin.podStartedAt, seq: origin.seq } : {}) });
+        this.entries.push({ id, ts: new Date().toISOString(), ...account, holder, oldFp, ...(attemptId ? { attemptId } : {}), ...(origin ? { replica: origin.replica, podStartedAt: origin.podStartedAt, seq: origin.seq } : {}) });
         return id;
       },
       resolve: async (id, outcome, newFp, code, origin) => {
@@ -250,6 +266,7 @@ export class MemoryRefreshBackend implements RefreshGuardBackend {
           e.resolvedSeq = origin.seq;
         }
       },
+      attemptOutcome: async (attemptId) => this.attempts.get(attemptId)?.outcome,
       recentByFp: async (fp, limit) =>
         mineRows()
           .filter((e) => e.oldFp === fp || e.newFp === fp)
@@ -462,6 +479,13 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
     // A stopping process starts nothing: the next replica refreshes. Checked again after the lock wait, right before the claim.
     if (stopping()) {
       count("failure");
+      // Nothing is claimed or sent: two lines and the counters say so.
+      const attemptId = crypto.randomUUID();
+      const base = { attemptId, provider: tool, identity: identity.name, replica, podStartedAt };
+      emitLog(JSON.stringify({ event: "refresh_retry_refused", ...base, why: "shutdown", detail: "the gateway is stopping; no new refresh starts", fingerprint: null }));
+      emitLog(JSON.stringify({ event: "refresh_outcome", ...base, outcome: "aborted-by-shutdown", reason: "the gateway is stopping", fingerprint: null, durationMs: 0 }));
+      deps.metrics.refreshRefused?.(tool, "shutdown");
+      deps.metrics.refreshAttempt?.(tool, "aborted-by-shutdown", 0);
       throw new RefreshGuardRetryable("the gateway is stopping; no new refresh starts", "shutdown");
     }
 
@@ -667,8 +691,17 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
         // An earlier request with this very token has no recorded result (a crash, a kill, a lost answer, a timeout after the send):
         // the provider may have rotated the token. Sending it again would meet a spent token (invalid_grant, and a provider with
         // reuse detection may revoke the whole token family). It is never sent again; only a new login clears it.
-        const unresolved = rows.filter((x) => x.outcome === undefined && !settledLocally.has(x.id));
-        for (const e of rows) if (e.outcome === undefined && settledLocally.has(e.id)) await resolveClaim(e.id, "failed", undefined, "other").catch(() => undefined);
+        // An open claim whose attempt is recorded as ended without a send (a refusal, a plain failure, a claim whose INSERT only committed
+        // after its client timeout) sent nothing: it is closed as failed on any replica, not marked at-risk.
+        const unresolved: JournalEntry[] = [];
+        for (const e of rows.filter((x) => x.outcome === undefined)) {
+          const recorded = e.attemptId && lock.attemptOutcome ? await bounded(lock.attemptOutcome(e.attemptId), callMs, "refresh journal").catch(() => undefined) : undefined;
+          if (settledLocally.has(e.id) || (recorded !== undefined && NOT_SENT_OUTCOMES.has(recorded))) {
+            await resolveClaim(e.id, "failed", undefined, "not-sent").catch(() => undefined);
+            continue;
+          }
+          unresolved.push(e);
+        }
         const interruptedRows = rows.filter((x) => x.outcome === "interrupted");
         if (unresolved.length > 0 || interruptedRows.length > 0) {
           const why = unresolved.length > 0 ? "unresolved-claim" : interruptedRows.some((x) => x.code === "timeout") ? "timeout" : "interrupted";
@@ -685,7 +718,7 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
         deps.onInterrupted?.(account, 0);
         try {
           const by = origin();
-          claim = await bounded(lock.claim(fingerprint, holder, by), callMs, "refresh journal");
+          claim = await bounded(lock.claim(fingerprint, holder, by, attempt.id), callMs, "refresh journal");
           openClaims.add(claim);
           attempt.claimAt = Date.now();
           line("refresh_claim", { fingerprint, journalId: claim, seq: by.seq, leaseExpiresAt: new Date(attempt.claimAt + inFlightMs).toISOString() });
@@ -715,9 +748,10 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
         if (persistFailed) {
           await resolveClaim(claim!, "interrupted", undefined, "persist-failed").catch((e) => warn(`refresh journal write failed (${reason(e)})`));
           line("refresh_persist", { storeWrite: "failed", journalWrite: "interrupted", ms: 0 });
-          if (lastFp) {
-            await forensics("at-risk", lastFp, "persist-failed");
-            deps.onAtRisk?.(account, { fingerprint: lastFp, reason: "interrupted", fresh: true });
+          const fp = attempt.old ?? lastFp;
+          if (fp) {
+            await forensics("at-risk", fp, "persist-failed");
+            deps.onAtRisk?.(account, { fingerprint: fp, reason: "interrupted", fresh: true });
           }
           finish("interrupted", "persist-failed");
         } else if (err instanceof RefreshRefused || err instanceof RefreshGuardRetryable) {
@@ -741,10 +775,12 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
           finish("dead", dead);
         } else if (claim !== undefined && err instanceof OAuthRefreshError && err.timedOut) {
           // The request was sent and no usable answer came: the provider may have rotated the token. Closed as interrupted; the token is never sent again.
-          await resolveClaim(claim, "interrupted", undefined, "timeout").catch((e) => warn(`refresh journal write failed (${reason(e)})`));
-          await forensics("at-risk", lastFp ?? "", "timeout");
-          if (lastFp) deps.onAtRisk?.(account, { fingerprint: lastFp, reason: "timeout", fresh: true });
-          finish("interrupted", "timeout");
+          const kind = (err as OAuthRefreshError).unknownKind ?? "timeout";
+          const fp = attempt.old ?? lastFp;
+          await resolveClaim(claim, "interrupted", undefined, kind).catch((e) => warn(`refresh journal write failed (${reason(e)})`));
+          if (fp) await forensics("at-risk", fp, kind);
+          if (fp) deps.onAtRisk?.(account, { fingerprint: fp, reason: kind === "timeout" ? "timeout" : "interrupted", fresh: true });
+          finish("interrupted", kind);
         } else if (claim !== undefined) {
           markSettled(claim);
           await resolveClaim(claim, "failed", undefined, failureCodeOf(err)).catch((e) => warn(`refresh journal write failed (${reason(e)})`));
@@ -773,7 +809,8 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
         });
         line("refresh_persist", { storeWrite: deps.sync ? (stored ? "ok" : "failed") : "n/a", journalWrite, ms: Date.now() - persistStarted });
         track({ ...(res.afterFingerprint ? { newFp: res.afterFingerprint } : {}) });
-        finish(outcome, res.detail ?? outcome, { oldFingerprint: res.beforeFingerprint ?? null, newFingerprint: res.afterFingerprint ?? null });
+        // A fixed code, never `res.detail`: it can hold store paths and raw store error text.
+        finish(outcome, outcome === "lost" ? "no-store-written" : outcome, { oldFingerprint: res.beforeFingerprint ?? null, newFingerprint: res.afterFingerprint ?? null });
       }
       if (!degraded) deps.onHealthy?.(account);
       return settle(res);

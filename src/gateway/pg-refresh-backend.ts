@@ -30,6 +30,7 @@ const toEntry = (r: any): JournalEntry => ({
   identity: r.identity,
   holder: r.holder,
   oldFp: r.old_fp,
+  ...(r.attempt_id ? { attemptId: r.attempt_id as string } : {}),
   ...(r.replica ? { replica: r.replica as string } : {}),
   ...(r.pod_started_at ? { podStartedAt: iso(r.pod_started_at) } : {}),
   ...(r.seq !== null && r.seq !== undefined ? { seq: Number(r.seq) } : {}),
@@ -281,15 +282,19 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       },
       findByOldFp: async (fp) => {
         const rows = await c`
-          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq
+          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq, attempt_id
           FROM gateway_refresh_journal
           WHERE provider = ${account.provider} AND identity = ${account.identity} AND old_fp = ${fp}
           ORDER BY id DESC`;
         return rows.map(toEntry);
       },
+      attemptOutcome: async (attemptId) => {
+        const rows = await this.txSql`SELECT outcome FROM gateway_refresh_attempts WHERE attempt_id = ${attemptId}::uuid`;
+        return rows[0]?.outcome ?? undefined;
+      },
       recentByFp: async (fp, limit) => {
         const rows = await c`
-          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq
+          SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq, attempt_id
           FROM gateway_refresh_journal
           WHERE provider = ${account.provider} AND identity = ${account.identity} AND (old_fp = ${fp} OR new_fp = ${fp})
           ORDER BY id DESC LIMIT ${limit}`;
@@ -303,10 +308,10 @@ export class PgRefreshBackend implements RefreshGuardBackend {
           RETURNING id`;
         return rows.length;
       },
-      claim: async (oldFp, holder, origin?: JournalOrigin) => {
+      claim: async (oldFp, holder, origin?: JournalOrigin, attemptId?: string) => {
         const rows = await c`
-          INSERT INTO gateway_refresh_journal (provider, identity, holder, old_fp, replica, pod_started_at, seq)
-          VALUES (${account.provider}, ${account.identity}, ${holder}, ${oldFp}, ${origin?.replica ?? null}, ${origin?.podStartedAt ?? null}, ${origin?.seq ?? null})
+          INSERT INTO gateway_refresh_journal (provider, identity, holder, old_fp, replica, pod_started_at, seq, attempt_id)
+          VALUES (${account.provider}, ${account.identity}, ${holder}, ${oldFp}, ${origin?.replica ?? null}, ${origin?.podStartedAt ?? null}, ${origin?.seq ?? null}, ${attemptId ?? null})
           RETURNING id`;
         return Number(rows[0].id);
       },

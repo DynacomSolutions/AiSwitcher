@@ -3560,3 +3560,14 @@ holder at a time in a process: a second refresh of the same login queues in memo
 never uses up the slots of the other logins. When no slot is free the lock fails with `no free guard connection` and logs
 `refresh_guard_pool` (replica, podStartedAt, inUse, max, waiting, holders with account and heldMs). Gauges:
 `ais_gateway_refresh_guard_pool_in_use`, `_max`, `_waiting` and `_oldest_hold_seconds`.
+
+Unknown outcome rule (6 Dec 2026, review of PR 1350): after a token request went out, every failure that does not prove that nothing was
+sent counts as an unknown outcome: a timeout, a reset or broken pipe, any 5xx answer (also edge answers such as 502, 504 and 520-524, and
+500 and 503, by owner choice: a provider outage puts due logins at risk, a re-login fixes it), a 200 whose body is unreadable, `null` or has
+no `access_token`. The same rule holds for Kimi. Only a DNS failure, a refused connection or a TLS certificate failure before any request
+byte proves nothing was sent; those retry. The journal code is `timeout`, `reset`, `server-error` or `bad-answer`. Each claim row
+carries `attempt_id`; an open claim whose attempt row ends as `failed`, `retryable`, `aborted-by-shutdown` or `refused-*` sent nothing and is
+closed as `failed:not-sent` on any replica (a claim INSERT that commits after its client timeout, a failed result write).
+Known trade-offs: during a rollout an old replica still resends an at-risk token (roll when no Claude login is near its refresh, and do
+not roll back below this version without accepting that risk). A connect-phase timeout counts as sent, because fetch does not say whether
+the socket connected.

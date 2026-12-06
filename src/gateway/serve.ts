@@ -219,6 +219,8 @@ export interface GatewayHooks {
   stopCeilingMs?: number;
   /** Longest stop() waits for refreshes that are in flight. Default 120 s, well inside the 900 s grace. Past it they are counted as abandoned and logged. */
   refreshDrainMs?: number;
+  /** Shortest wait for in-flight refreshes after the HTTP drain. Default 10 s. */
+  refreshDrainFloorMs?: number;
   /** Tests: do not read or write the shared gateway heartbeat file. */
   noHeartbeat?: boolean;
   /** Replica HOME for the credential store mirror (default the process home). */
@@ -1927,6 +1929,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     const key = `${tool}/${account.name}`;
     const fingerprint = grant.refresh_token !== undefined ? grantFingerprint(grant) : undefined;
     noteGrant(tool, account.name, fingerprint);
+    const risk = atRiskLogins.get(key);
+    if (risk && fingerprint !== undefined && risk.fingerprint !== fingerprint) {
+      // A new login landed (here or on another replica): the at-risk entry and its alert clear on every replica, also on one that never refreshes.
+      atRiskLogins.delete(key);
+      alerter.recover("login-at-risk", `${key}:${risk.fingerprint}`);
+    }
     const dead = deadLogins.get(key);
     if (dead && fingerprint !== undefined && dead.fingerprint !== fingerprint) {
       // A new login landed (here or on another replica): the alert and the marker clear.
@@ -2321,7 +2329,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       // Refreshes and the keep-alive in flight finish (or fail) before the backend that guards them goes away.
       // The pass is given a short ceiling, so the ledger below is always flushed inside the grace period.
       const waitRefreshes = async (): Promise<void> => {
-        const limit = hooks.refreshDrainMs ?? 120_000;
+        // One deadline counted from SIGTERM (not from the end of the HTTP drain), with a short floor: the refreshes had the whole HTTP drain to finish.
+        const limit = Math.max(hooks.refreshDrainFloorMs ?? 10_000, shutdownStart + (hooks.refreshDrainMs ?? 120_000) - Date.now());
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([Promise.allSettled([...inflightRefreshes]), new Promise<void>((r) => (timer = setTimeout(r, limit)))]);
         clearTimeout(timer);

@@ -240,7 +240,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly lastSuccess = new Gauge("ais_gateway_refresh_last_success_timestamp_seconds", "Unix time of the newest successful refresh of the login, seeded from the shared journal at start.");
   private readonly loginExpiry = new Gauge("ais_gateway_login_expiry_timestamp_seconds", "Unix time the stored login's access token expires.");
   private readonly loginLifetime = new Gauge("ais_gateway_login_lifetime_seconds", "Access-token lifetime of the stored login (expiry minus mint time, or the provider default when the mint time is unknown).");
-  private readonly attemptOutcomes = new Counter("ais_gateway_refresh_attempt_outcome_total", "Refresh attempts that reached the journal claim, by provider and outcome (refreshed, dead, interrupted, failed, lost, refused-dead, refused-ambiguous, refused-rotated-out, aborted-by-shutdown, retryable).");
+  private readonly attemptOutcomes = new Counter("ais_gateway_refresh_attempt_outcome_total", "Finished refresh attempts, by provider and outcome (also refusals before the claim) (refreshed, dead, interrupted, failed, lost, refused-dead, refused-ambiguous, refused-rotated-out, aborted-by-shutdown, retryable).");
   private readonly refusedRetries = new Counter("ais_gateway_refresh_retry_refused_total", "Refresh tokens the gateway did not send again, by provider and reason (dead, rotated-out, ambiguous, shutdown).");
   private readonly attemptWriteFailures = new Counter("ais_gateway_refresh_attempt_write_failures_total", "Writes of a gateway_refresh_attempts row that failed (the refresh itself was not held up).");
   private readonly refreshDurations = new Map<string, Histogram>();

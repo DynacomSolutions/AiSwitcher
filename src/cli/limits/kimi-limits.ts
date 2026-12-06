@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { OAuthRefreshError } from "../../identities/oauth-refresh.ts";
+import { OAuthRefreshError, unknownKindOfRejection } from "../../identities/oauth-refresh.ts";
 import type { Identity } from "../../identities/types.ts";
 import { categorizeByMinutes } from "./bucket.ts";
 import { fetchWithRetry } from "./http.ts";
@@ -316,26 +316,44 @@ export async function refreshKimiOAuthToken(
   deps: { fetchImpl?: typeof fetch } = {},
 ): Promise<KimiOAuthCredentials> {
   const fetchImpl = deps.fetchImpl ?? fetch;
-  const response = await fetchImpl(TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-    body: new URLSearchParams({
-      client_id: OAUTH_CLIENT_ID,
-      grant_type: "refresh_token",
-      refresh_token: credentials.refresh_token!,
-    }),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  let response: Response;
+  try {
+    response = await fetchImpl(TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({
+        client_id: OAUTH_CLIENT_ID,
+        grant_type: "refresh_token",
+        refresh_token: credentials.refresh_token!,
+      }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch (err) {
+    // Same rule as the other providers: a rejection that may come after the request was sent is an unknown outcome.
+    const kind = unknownKindOfRejection(err);
+    throw new OAuthRefreshError(`token endpoint unreachable: ${err instanceof Error ? err.message : String(err)}`, false, undefined, undefined, kind !== undefined, undefined, kind);
+  }
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
     const revoked = response.status === 400 || response.status === 401;
+    const serverSide = response.status >= 500;
     throw new OAuthRefreshError(
       `token refresh failed (HTTP ${response.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`,
       revoked,
+      undefined,
+      undefined,
+      serverSide,
+      response.status,
+      serverSide ? "server-error" : undefined,
     );
   }
-  const body = (await response.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
-  if (!body.access_token) throw new OAuthRefreshError("token refresh returned no access_token", false);
+  let body: { access_token?: string; refresh_token?: string; expires_in?: number };
+  try {
+    body = (await response.json()) as typeof body;
+  } catch {
+    throw new OAuthRefreshError("token endpoint answered success but the body could not be read; the outcome of the refresh is unknown", false, undefined, undefined, true, undefined, "bad-answer");
+  }
+  if (!body.access_token) throw new OAuthRefreshError("token refresh returned no access_token", false, undefined, undefined, true, undefined, "bad-answer");
 
   return {
     ...credentials,

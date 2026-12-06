@@ -575,7 +575,7 @@ export class CredentialCache {
         this.liveness.delete(key);
         await markLoginRevoked(provider, identity, err.oauthCode!, err.refreshFingerprint);
       }
-      throw new GatewayCredentialError(err instanceof SwapLockError ? "refresh-lock-timeout" : revoked ? "login-dead" : "refresh-failed", provider, identity, err);
+      throw new GatewayCredentialError(err instanceof SwapLockError || (err as { why?: unknown }).why === "shutdown" ? "refresh-lock-timeout" : revoked ? "login-dead" : "refresh-failed", provider, identity, err);
     }
     if (result.outcome === "refreshed") this.lastRefreshAt.set(key, now);
     const next = await this.reload(provider, id);
