@@ -29,6 +29,8 @@ src/
     gemini-eligibility.ts   which names may hold a gemini login (live in the Gemini account registry; retired or unknown excluded)
     bedrock-key.ts          the stored AWS Bedrock login (`<member store>/bedrock/<identity>/api-key.json` = `{ apiKey, region }`), the strict
                              region check `BEDROCK_REGION`, key/identity validation, fingerprint; see gateway.md "bedrock"
+    grokbuild-key.ts        the stored Grok Build (T3 `cursor` driver) login (`<member store>/grokbuild/<identity>/api-key.json`), key
+                             validation, fingerprint and ConnectRPC API-key exchange helper; see gateway.md "grokbuild"
     gemini-registry.ts      reads the Gemini account registry (a store row that replicas write to `.ais/gemini/identities.json`)
     subq-key.ts             the stored SubQ API key of one identity (`<member store>/subq/<identity>/api-key.json`, store row `.ais/gateway-members/subq/<identity>/api-key.json`); read, write, parse; see gateway.md, "SubQ"
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)

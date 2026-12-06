@@ -218,6 +218,7 @@ Flags (all off by default; one per provider; a replica restart reads them):
 | `AIS_GATEWAY_AFFINITY_OPENCODE` | opencode |
 | `AIS_GATEWAY_AFFINITY_GROK` | grok |
 | `AIS_GATEWAY_AFFINITY_BEDROCK` | bedrock |
+| `AIS_GATEWAY_AFFINITY_GROKBUILD` | grokbuild |
 
 A flag is on for `1`, `true`, `on` or `yes`; anything else is off. Other variables: `AIS_GATEWAY_AFFINITY_TTL_MINUTES`,
 `AIS_GATEWAY_AFFINITY_LOOKUP_MS`, and the optional `AIS_GATEWAY_AFFINITY_SALT` (keys the hash of the shared store key).
@@ -583,6 +584,14 @@ back; meeting it is the app's job.
   - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): automatic apps, a T3 instance kind, limits and a pool adapter.
     Bedrock quotas are AWS service quotas, so there is no per-key window to read. A pool app uses every Bedrock account that holds a key.
   - Limit: a body over the replay cap is refused with 413 (the adapter has `prepare` and no `prepareStream`).
+- **grokbuild** (`cursor` style, T3 Grok Build `cursor` driver, `src/gateway/providers/grokbuild.ts`, added 7 Dec 2026): a DB-first gateway provider for T3 0.1.14's `@cursor/sdk` driver. It never translates wire formats and never reads host login files.
+  - Upstream hosts: REST catalog calls (`GET /v1/models`, `GET /v1/me`, `GET /v1/*`, `GET /v0/*`) go to `https://api.cursor.com` with `Authorization: Bearer <apiKey>`. ConnectRPC calls (`/agent.v1.AgentService/*`, `/aiserver.v1.BidiService/BidiAppend`, `/aiserver.v1.ServerConfigService/*`, `/aiserver.v1.DashboardService/*`, `/aiserver.v1.AnalyticsService/*`) go to `https://api2.cursor.sh` with `Authorization: Bearer <exchangedJwt>`.
+  - Token exchange and isolation: client `POST /auth/exchange_user_api_key` is answered by the gateway (`grokbuild-exchange`, meta) with `{ "accessToken": "<presented gateway token>" }`. No real Cursor API key or exchanged JWT leaves the gateway. Inside the gateway, `CredentialCache` exchanges the member's stored API key at `POST https://api2.cursor.sh/auth/exchange_user_api_key` (single-flight, cached until JWT expiry) and re-exchanges on HTTP 401 via `refreshAfter401` with the standard 60 s cooldown. A 401 or 403 from the exchange endpoint marks the member `login-dead`.
+  - Security: `POST /aiserver.v1.DashboardService/CreateUserApiKey` and `/auth/poll` return 403 so clients cannot mint durable keys from a member account.
+  - Multi-instance T3 routing: T3 0.1.14 reads one process-wide `CURSOR_BACKEND_URL` across all `cursor` instances in a pod. Standard `/<app>/*` URLs work directly (`GET /<app>/ais/app` returns style `cursor`). The gateway also serves `/_grokbuild/*`, which resolves the active `grokbuild` app from the presented Bearer `aisg_...` token so Pool (`agents-grokbuild`) and pinned apps (`t3-grokbuild-dynacom`) share one `CURSOR_BACKEND_URL` with full per-app isolation.
+  - Model list cache: `GET /v1/models` and `GET /models` merge `{ items: [...] }` across pool members and use the SWR single-flight cache (`grokbuild-models:`, 5 min fresh, 24 h stale-while-revalidate).
+  - Headers and streaming: `grokbuild` preserves `x-request-id` (needed to pair HTTP/1.1 `RunSSE` and `BidiAppend`) and forwards Connect frames byte-for-byte. `grokbuild` never refuses a request from a cross-request hold marker. Inference rows record `sessionKey` (from standard session headers, `x-cursor-conversation-id`, or `x-request-id`) and canonical serving `identity`. Model lists, `/v1/me`, `/auth/exchange_user_api_key`, `ServerConfigService`, `DashboardService`, and `AnalyticsService` stay `meta`.
+  - Credential storage: `.ais/grokbuild/identities.json` (store kind `derived`) and `.ais/gateway-members/grokbuild/<identity>/api-key.json` (store kind `login`). Operators add accounts via `POST /api/gateway/identities/grokbuild` and save keys write-only via `POST /api/auth/grokbuild-key`. Migration `0049_app_consumer_grokbuild` adds `grokbuild` to SQL consumer derivation.
 - **opencode** (openai style only): OpenCode Go. The gateway forwards the OpenCode v2 conversation ID from
   `x-opencode-session-id` as `x-opencode-session`. It also accepts a client-supplied `x-opencode-session` when the conversation header is absent.
   OpenCode Go requires `x-opencode-session` for inference. It returns 400 `MissingSessionID` when the header is absent.
