@@ -171,6 +171,24 @@ describe("LeaderJobRunner", () => {
     expect(logs.join("")).toContain("heartbeat_clamped");
   });
 
+  test("a mode flipped to observe between the read and the lease runs as observe and holds no lease", async () => {
+    const inner = new MemoryConsoleJobStore();
+    const flipping = {
+      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner), lease: inner.lease.bind(inner),
+      getMode: async (j: ConsoleJob) => { const m = await inner.getMode(j); await inner.setMode(j, "observe"); return m; },
+    } as unknown as ConsoleJobStore;
+    let seen = "";
+    let during: unknown;
+    const runner = new LeaderJobRunner({
+      store: flipping, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: () => {},
+      jobs: [{ name: "auth-refresh", intervalMs: 60_000, timeoutMs: 5_000, run: async ({ mode }) => { seen = mode; during = (await inner.list())[0]; } }],
+    });
+    await runner.tick();
+    expect(seen).toBe("observe");
+    expect(during).toMatchObject({ active: false });
+    expect((await inner.list())[0]).toMatchObject({ active: false });
+  });
+
   test("a heartbeat with a stale generation aborts the run as lost (no takeover of an expired lease)", async () => {
     const f = setup({ job: { timeoutMs: 2_000, run: (ctx) => new Promise<void>((_r, rej) => ctx.signal.addEventListener("abort", () => rej(new Error("stopped")))) } });
     const t = f.runner.tick();

@@ -160,9 +160,15 @@ export class LeaderJobRunner {
           m?.jobRun?.(job.name, "skipped");
           return {};
         }
-        generation = lease.generation;
-        mode = lease.mode;
-        deadline = sent + lease.remainingMs - heartbeatMs;
+        if (lease.mode === "observe") {
+          // The mode flipped to observe after the read: give the row back at once and run as a shadow run that holds no lease.
+          mode = "observe";
+          await this.o.store.release(job.name, this.o.holder, lease.generation).catch((e) => this.log(JSON.stringify({ event: "gateway_job", job: job.name, outcome: "release_failed", error: errorText(e) })));
+        } else {
+          generation = lease.generation;
+          mode = lease.mode;
+          deadline = sent + lease.remainingMs - heartbeatMs;
+        }
       }
     } catch (e) {
       this.schedule(job, Math.min(job.intervalMs, 30_000));
