@@ -4,7 +4,7 @@ import { LeaderJobRunner, type JobDef, type JobOutcome } from "../../../src/gate
 
 const T0 = Date.parse("2026-12-07T00:00:00.000Z");
 
-function setup(over: { leader?: () => boolean; draining?: () => boolean; store?: ConsoleJobStore; job?: Partial<JobDef> } = {}) {
+function setup(over: { leader?: () => boolean; draining?: () => boolean; store?: ConsoleJobStore; job?: Partial<JobDef>; heartbeatMs?: number } = {}) {
   let clock = T0;
   const store = over.store ?? new MemoryConsoleJobStore(() => clock);
   const outcomes: Array<[string, string]> = [];
@@ -13,7 +13,7 @@ function setup(over: { leader?: () => boolean; draining?: () => boolean; store?:
   const job: JobDef = { name: "spend-guard", intervalMs: 1_000, timeoutMs: 5_000, run: async () => { runs.push("ran"); }, ...over.job };
   const runner = new LeaderJobRunner({
     store, jobs: [job], isLeader: over.leader ?? (() => true), isDraining: over.draining ?? (() => false), holder: "pod-a:1:aaaaaaaa",
-    metrics: { jobRun: (j, o: JobOutcome) => outcomes.push([j, o]) }, log: (l) => logs.push(l), now: () => clock, random: () => 0, heartbeatMs: 10,
+    metrics: { jobRun: (j, o: JobOutcome) => outcomes.push([j, o]) }, log: (l) => logs.push(l), now: () => clock, random: () => 0, heartbeatMs: over.heartbeatMs ?? 10,
   });
   return { runner, store, outcomes, logs, runs, tick: (ms: number) => { clock += ms; } };
 }
@@ -134,6 +134,24 @@ describe("LeaderJobRunner", () => {
     expect(logs.join("")).toContain("heartbeat_clamped");
   });
 
+  test("a heartbeat that never settles does not hold the run or stop() open", async () => {
+    const inner = new MemoryConsoleJobStore();
+    const logs: string[] = [];
+    const hung = {
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      lease: (j: ConsoleJob, h: string, ttl: number, g?: number) => (g === undefined ? inner.lease(j, h, ttl) : new Promise<never>(() => {})),
+    } as unknown as ConsoleJobStore;
+    const runner = new LeaderJobRunner({
+      store: hung, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 400, heartbeatMs: 40,
+      jobs: [{ name: "gateway-apps", intervalMs: 60_000, timeoutMs: 1_000, run: async () => { await Bun.sleep(60); } }],
+    });
+    const res = await Promise.race([runner.tick().then(() => "done"), Bun.sleep(1_500).then(() => "hung")]);
+    expect(res).toBe("done");
+    expect(runner.isRunning("gateway-apps")).toBe(false);
+    expect(await Promise.race([runner.stop().then(() => "stopped"), Bun.sleep(500).then(() => "stop-hung")])).toBe("stopped");
+    expect(logs.join("")).toContain("heartbeat_abandoned");
+  });
+
   test("a heartbeat with a stale generation aborts the run as lost (no takeover of an expired lease)", async () => {
     const f = setup({ job: { timeoutMs: 2_000, run: (ctx) => new Promise<void>((_r, rej) => ctx.signal.addEventListener("abort", () => rej(new Error("stopped")))) } });
     const t = f.runner.tick();
@@ -158,9 +176,9 @@ describe("LeaderJobRunner", () => {
         return inner.lease(job, h, ttl, g);
       },
     } as unknown as ConsoleJobStore;
-    const f = setup({ store: slow, job: { run: async () => { await Bun.sleep(30); } } });
+    const f = setup({ store: slow, heartbeatMs: 200, job: { run: async () => { await Bun.sleep(260); } } });
     const t = f.runner.tick();
-    await Bun.sleep(60);
+    await Bun.sleep(300);
     // The body has ended and the heartbeat is still waiting: the runner must wait for it before it releases.
     expect(f.outcomes).toEqual([]);
     gate?.();

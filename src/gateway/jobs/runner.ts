@@ -47,7 +47,7 @@ const errorText = (e: unknown): string => redactText(e instanceof Error ? e.mess
 
 /**
  * Runs the registered jobs on the leader replica only, one lease per run (none in `observe`: a shadow run takes no lease, so the console copy is never refused; table lease, TTL `LEASE_DEFAULT_MS`, heartbeat every quarter of it).
- * The run aborts at its timeout, at drain (at once), when the lead is lost, when a heartbeat shows the lease is gone and when the local lease
+ * The wait for a last heartbeat is bounded by one heartbeat (`heartbeat_abandoned`). The run aborts at its timeout, at drain (at once), when the lead is lost, when a heartbeat shows the lease is gone and when the local lease
  * deadline passes (monotonic: the database `remainingMs` at the send time of the last granted call, minus one heartbeat), even when every heartbeat fails.
  * A renewal never takes a dead lease. After a timeout the lease and the `running` flag stay until the body settles (or `stuckGraceMs`
  * passes: then the lease is NOT released, it lapses by TTL, and a `stuck` line is logged). The lease is released at the end.
@@ -255,7 +255,13 @@ export class LeaderJobRunner {
       this.controllers.delete(abort);
     }
     // A heartbeat still in flight must settle first: a renewal that lands after the release would leave an orphan lease.
-    await beat;
+    // The wait is bounded by one heartbeat: a renewal that never returns must not keep the run, its flag or stop() open. The lease SQL fences a late renewal.
+    if (beat) {
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([beat.then(() => true), new Promise<boolean>((resolve) => { waitTimer = setTimeout(() => resolve(false), heartbeatMs); waitTimer.unref?.(); })]);
+      clearTimeout(waitTimer);
+      if (!settled) this.log(JSON.stringify({ event: "gateway_job", job: job.name, outcome: "heartbeat_abandoned", waitedMs: heartbeatMs }));
+    }
     if (leaseLost) outcome = "lost";
     if (generation !== undefined && outcome !== "lost") {
       try {
