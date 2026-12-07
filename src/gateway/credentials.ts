@@ -383,6 +383,7 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
       return {
         identity,
         apiKey: key.apiKey,
+        ...(key.apiKeyExpiresAtMs !== undefined ? { apiKeyExpiresAtMs: key.apiKeyExpiresAtMs } : {}),
         accessToken: key.accessToken ?? "",
         ...(key.accessToken !== undefined
           ? (key.accessTokenExpiresAtMs !== undefined ? { expiresAtMs: key.accessTokenExpiresAtMs } : {})
@@ -424,7 +425,7 @@ export class CredentialCache {
   /** Store signature (watched-file mtimes) at the moment a dead-grant diagnosis was made; a new login changes it. */
   private readonly deadSignature = new Map<string, string | undefined>();
   /** Confirmed no-credential liveness per member, keyed by the store signature it was read at (a rewrite invalidates it). */
-  private readonly liveness = new Map<string, { signature: string | undefined; dead: boolean }>();
+  private readonly liveness = new Map<string, { signature: string | undefined; dead: boolean; apiKeyExpiresAtMs?: number }>();
   /** In-memory exchanged ConnectRPC JWTs for Grok Build, keyed by canonical identity and bound to the source API key. */
   private readonly grokbuildTokens = new Map<string, { apiKey: string; accessToken: string; expiresAtMs: number }>();
   private readonly refresh: RefreshFn;
@@ -460,16 +461,21 @@ export class CredentialCache {
     // A Gemini login whose refresh token Google rejected carries a revoked marker for that very token (a new sign-in ends it).
     if (provider === "gemini" && ((await readGeminiRevoked(id.name, geminiRoot(id))) || (await readGeminiBlocked(id.name, geminiRoot(id))))) return true;
     // A plain identity with no credential is logged out. A second read confirms it (a store mid-rewrite is not dead).
-    const hit = this.liveness.get(key);
-    if (hit && hit.signature === signature) return hit.dead;
     const nowMs = (this.deps.now ?? Date.now)();
+    const hit = this.liveness.get(key);
+    if (hit && hit.signature === signature) {
+      if (hit.dead) return true;
+      if (provider !== GROKBUILD_PROVIDER || hit.apiKeyExpiresAtMs === undefined || !isGrokbuildKeyExpired({ apiKey: "", apiKeyExpiresAtMs: hit.apiKeyExpiresAtMs }, nowMs)) {
+        return false;
+      }
+    }
     let cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     if (!cred) {
       await new Promise((r) => setTimeout(r, 50));
       cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     }
     const dead = !cred && !isSwapPool(id);
-    this.liveness.set(key, { signature, dead });
+    this.liveness.set(key, { signature, dead, ...(cred?.apiKeyExpiresAtMs !== undefined ? { apiKeyExpiresAtMs: cred.apiKeyExpiresAtMs } : {}) });
     return dead;
   }
 
@@ -480,8 +486,12 @@ export class CredentialCache {
     if (provider === GEMINI_PROVIDER) return this.geminiFresh(id);
     const key = `${provider}\u0000${id.name}`;
     const signature = await mtimeSignature(provider, id, this.deps.claudeRegistryPath);
+    const nowMs = (this.deps.now ?? Date.now)();
     const cached = this.entries.get(key);
-    const cred = cached && signature !== undefined && cached.signature === signature ? cached.cred : await this.load(provider, id, signature);
+    const cacheValid = cached !== undefined && signature !== undefined && cached.signature === signature &&
+      (provider !== GROKBUILD_PROVIDER || cached.cred.apiKeyExpiresAtMs === undefined || !isGrokbuildKeyExpired({ apiKey: cached.cred.apiKey ?? "", apiKeyExpiresAtMs: cached.cred.apiKeyExpiresAtMs }, nowMs));
+    if (cached && !cacheValid) this.entries.delete(key);
+    const cred = cacheValid ? cached.cred : await this.load(provider, id, signature);
     return this.ensureUsable(provider, id, cred);
   }
 
@@ -597,7 +607,13 @@ export class CredentialCache {
     // Another caller may already have exchanged a fresh token for this key.
     const cached = this.grokbuildTokens.get(identity);
     if (cached && cached.apiKey === apiKey && cached.accessToken !== staleToken && cached.expiresAtMs > now + 30_000) {
-      const next: ProviderCredential = { identity, apiKey, accessToken: cached.accessToken, expiresAtMs: cached.expiresAtMs };
+      const next: ProviderCredential = {
+        identity,
+        apiKey,
+        ...(current.apiKeyExpiresAtMs !== undefined ? { apiKeyExpiresAtMs: current.apiKeyExpiresAtMs } : {}),
+        accessToken: cached.accessToken,
+        expiresAtMs: cached.expiresAtMs,
+      };
       const sig = await mtimeSignature(GROKBUILD_PROVIDER, id, this.deps.claudeRegistryPath);
       if (sig !== undefined) this.entries.set(key, { signature: sig, cred: next });
       return next;
@@ -624,7 +640,13 @@ export class CredentialCache {
     }
     this.grokbuildTokens.set(identity, { apiKey, accessToken: exchanged.accessToken, expiresAtMs: exchanged.expiresAtMs });
     if (staleToken !== "") this.lastRefreshAt.set(key, now);
-    const next: ProviderCredential = { identity, apiKey, accessToken: exchanged.accessToken, expiresAtMs: exchanged.expiresAtMs };
+    const next: ProviderCredential = {
+      identity,
+      apiKey,
+      ...(current.apiKeyExpiresAtMs !== undefined ? { apiKeyExpiresAtMs: current.apiKeyExpiresAtMs } : {}),
+      accessToken: exchanged.accessToken,
+      expiresAtMs: exchanged.expiresAtMs,
+    };
     const sig = await mtimeSignature(GROKBUILD_PROVIDER, id, this.deps.claudeRegistryPath);
     if (sig !== undefined) this.entries.set(key, { signature: sig, cred: next });
     if (staleToken !== "" && next.accessToken === staleToken) throw new GatewayCredentialError("token-unchanged", GROKBUILD_PROVIDER, identity);
@@ -692,7 +714,10 @@ export class CredentialCache {
       await new Promise((r) => setTimeout(r, 50));
       cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     }
-    if (!cred) throw new GatewayCredentialError(isSwapPool(id) ? "no-credential" : "login-dead", provider, id.name);
+    if (!cred) {
+      if (provider === GROKBUILD_PROVIDER) this.grokbuildTokens.delete(id.name);
+      throw new GatewayCredentialError(isSwapPool(id) ? "no-credential" : "login-dead", provider, id.name);
+    }
     if (provider === GROKBUILD_PROVIDER && cred.accessToken === "" && cred.apiKey !== undefined) {
       const cached = this.grokbuildTokens.get(id.name);
       if (cached && cached.apiKey === cred.apiKey && cached.expiresAtMs > nowMs + 30_000) {

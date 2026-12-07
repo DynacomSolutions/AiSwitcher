@@ -239,6 +239,20 @@ function grokHostRoute(m: string, path: string, orig: string, base: string): Rou
   return { kind: "upstream", url: `${base}${orig}`, side: false };
 }
 
+/**
+ * Explicit read-only allowlist of `aiserver.v1.DashboardService` RPCs that `@cursor/sdk` and T3's `cursor` driver
+ * may call through the gateway. All other `DashboardService` RPCs (account, billing, key management, and team
+ * mutations) are denied by default.
+ */
+const GROKBUILD_DASHBOARD_ALLOWLIST = new Set([
+  "/aiserver.v1.dashboardservice/getme",
+  "/aiserver.v1.dashboardservice/getplaninfo",
+  "/aiserver.v1.dashboardservice/getcurrentperiodusage",
+  "/aiserver.v1.dashboardservice/getusagebasedpremiumrequests",
+  "/aiserver.v1.dashboardservice/gethardlimit",
+  "/aiserver.v1.dashboardservice/getuserprivacymode",
+]);
+
 /** Decides whether `rest` (the path after the app name) is one of the special routes. Undefined: plain pass-through. */
 export function routeFor(provider: GatewayProvider, style: ApiStyle, method: string, rest: string): Route | undefined {
   const m = method.toUpperCase();
@@ -263,27 +277,30 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   if (provider === "grokbuild") {
     // T3 `cursor` driver ("Grok Build") routes:
     // - Client `POST /auth/exchange_user_api_key` is answered by the gateway with the client's own gateway token so no real upstream token leaks.
-    // - Credential-minting endpoints (`CreateUserApiKey`, `/auth/poll`) are denied with 403.
-    // - REST catalog (`GET /v1/models`, `GET /v1/me`, `GET /v1/*`, `GET /v0/*`) goes to `api.cursor.com` with the member's API key.
+    // - Credential-minting endpoints (`CreateUserApiKey`, `/auth/poll`) and non-allowlisted `DashboardService` RPCs are denied with 403.
+    // - Only explicitly allowlisted REST catalog reads (`GET /v1/models`, `GET /models`, `GET /v1/me`) go to `api.cursor.com` with the member's API key.
     // - ConnectRPC agent calls (`Run`, `RunSSE`, `RunPoll`, `NameAgent`, `CreateTranscriptOverview`, `BidiAppend`) pass through to `api2.cursor.sh` on the model path.
-    // - Non-inference ConnectRPC helpers (`ServerConfigService`, `DashboardService`, `AnalyticsService`, metadata `AgentService` calls) are side/account meta routes.
+    // - Non-inference ConnectRPC helpers (`ServerConfigService`, allowlisted read-only `DashboardService` RPCs, `AnalyticsService`, metadata `AgentService` calls) are side/account meta routes.
+    if (!n) return { kind: "deny", status: 404 };
     if (m === "GET") {
       const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
       if (models) return modelsRoute(provider, style, models[1] ?? "");
     }
-    if (!n) return { kind: "deny", status: 404 };
     if (m === "POST" && classified === "/auth/exchange_user_api_key") return { kind: "serve", name: "grokbuild-exchange" };
     if (classified === "/auth/poll" || classified === "/aiserver.v1.dashboardservice/createuserapikey" || CREDENTIAL_MINTING.test(classified)) {
       return { kind: "deny", status: 403 };
     }
-    if (m === "GET" && /^\/(?:v0|v1)(?:\/|$)/.test(classified)) {
+    if (m === "GET" && classified === "/v1/me") {
       return { kind: "account", op: "forward", url: `${GROKBUILD_CATALOG_BASE}${orig}` };
     }
     if (/^\/aiserver\.v1\.analyticsservice(?:\/|$)/.test(classified)) {
       return { kind: "account", op: "forward", url: `${GROKBUILD_BACKEND_BASE}${orig}`, count: false };
     }
     if (/^\/aiserver\.v1\.dashboardservice(?:\/|$)/.test(classified)) {
-      return { kind: "account", op: "forward", url: `${GROKBUILD_BACKEND_BASE}${orig}` };
+      if ((m === "POST" || m === "GET") && GROKBUILD_DASHBOARD_ALLOWLIST.has(classified)) {
+        return { kind: "account", op: "forward", url: `${GROKBUILD_BACKEND_BASE}${orig}` };
+      }
+      return { kind: "deny", status: 403 };
     }
     if (/^\/aiserver\.v1\.serverconfigservice(?:\/|$)/.test(classified)) {
       return { kind: "upstream", url: `${GROKBUILD_BACKEND_BASE}${orig}`, side: true };

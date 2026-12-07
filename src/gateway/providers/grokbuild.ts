@@ -8,8 +8,8 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter, typ
  *   Serves `GET /v1/models` (`{ items: [...] }`) and `GET /v1/me` with `Authorization: Bearer <apiKey>`.
  * - ConnectRPC backend host (`GROKBUILD_BACKEND_BASE`): `https://api2.cursor.sh`
  *   Serves `/agent.v1.AgentService/*` (Run, RunSSE, RunPoll, NameAgent, ...), `/aiserver.v1.BidiService/BidiAppend`,
- *   `/aiserver.v1.ServerConfigService/*`, `/aiserver.v1.DashboardService/*` and `/aiserver.v1.AnalyticsService/*`
- *   with `Authorization: Bearer <exchangedJwt>`.
+ *   `/aiserver.v1.ServerConfigService/*`, allowlisted read-only `/aiserver.v1.DashboardService/*` RPCs, and
+ *   `/aiserver.v1.AnalyticsService/*` with `Authorization: Bearer <exchangedJwt>`.
  * - Token exchange (`POST /auth/exchange_user_api_key`):
  *   Client-side exchange is served by the gateway itself (`routes.ts`, `"grokbuild-exchange"`) returning the client's
  *   own gateway token, so no real Cursor API key or exchanged JWT ever reaches the client.

@@ -534,7 +534,7 @@ export function AddGatewayIdentityDialog({
   initialTool: ToolName | GatewayOnlyTool;
   onClose: () => void;
 }) {
-  // Claude, codex, gemini, subq and bedrock reach this dialog. A gemini account joins the derived agent-pool when it signs in, and a subq or bedrock account is a
+  // Claude, codex, gemini, subq, bedrock and grokbuild reach this dialog. A gemini account joins the derived agent-pool when it signs in, and a subq, bedrock or grokbuild account is a
   // plain API key with no swap pools, so none has a pool field.
   const [tool, setTool] = useState<ToolName | GatewayOnlyTool>(initialTool);
   const registry = registries.find((r) => r.toolName === tool) ?? registries[0]!;
@@ -552,7 +552,8 @@ export function AddGatewayIdentityDialog({
   const gemini = tool === "gemini";
   const subq = tool === "subq";
   const bedrock = tool === "bedrock";
-  const noPool = gemini || subq || bedrock;
+  const grokbuild = tool === "grokbuild";
+  const noPool = gemini || subq || bedrock || grokbuild;
   const problem = addIdentityProblem(
     { ...input, pool: noPool ? "" : pool },
     registry.identities.map((i) => i.name),
@@ -582,7 +583,7 @@ export function AddGatewayIdentityDialog({
                 <span className="font-mono text-xs">
                   {tool}/{added}
                 </span>{" "}
-                is in the gateway store. {subq ? "It has no API key yet. Open its card and press Set API key." : bedrock ? "It has no API key yet. Open its card and press Set Bedrock API key." : "It has no login yet. Open its card and press Log in."}
+                is in the gateway store. {subq || grokbuild ? "It has no API key yet. Open its card and press Set API key." : bedrock ? "It has no API key yet. Open its card and press Set Bedrock API key." : "It has no login yet. Open its card and press Log in."}
                 {gemini ? " After the Google sign-in it joins the agent-pool." : ""}
               </DialogDescription>
             </DialogHeader>
@@ -603,10 +604,10 @@ export function AddGatewayIdentityDialog({
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>{gemini ? "Add Gemini account" : subq ? "Add SubQ account" : bedrock ? "Add Bedrock account" : `Add ${tool} identity`}</DialogTitle>
+              <DialogTitle>{gemini ? "Add Gemini account" : subq ? "Add SubQ account" : bedrock ? "Add Bedrock account" : grokbuild ? "Add Grok Build account" : `Add ${tool} identity`}</DialogTitle>
               <DialogDescription>
                 Adds a login slot to the gateway store. No file on this host changes.{" "}
-                {subq ? "Set its API key afterwards with Set API key on its card." : bedrock ? "Set its Bedrock API key and AWS region afterwards with Set Bedrock API key on its card." : "Sign it in afterwards with Log in on its card."}
+                {subq || grokbuild ? "Set its API key afterwards with Set API key on its card." : bedrock ? "Set its Bedrock API key and AWS region afterwards with Set Bedrock API key on its card." : "Sign it in afterwards with Log in on its card."}
               </DialogDescription>
             </DialogHeader>
             <form
@@ -667,7 +668,7 @@ export function AddGatewayIdentityDialog({
               </div>
               {noPool ? (
                 <p className="text-xs text-muted-foreground sm:col-span-2">
-                  {subq ? "A SubQ account is one API key. The gateway stores it encrypted." : bedrock ? "Set the Bedrock API key and AWS region on the account card after adding it." : "The account joins the agent-pool when it signs in with Google One AI."}
+                  {subq ? "A SubQ account is one API key. The gateway stores it encrypted." : bedrock ? "Set the Bedrock API key and AWS region on the account card after adding it." : grokbuild ? "A Grok Build account is one Cursor User API key. The gateway stores it encrypted." : "The account joins the agent-pool when it signs in with Google One AI."}
                 </p>
               ) : (
               <div className="space-y-2 sm:col-span-2">

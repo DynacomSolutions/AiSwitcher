@@ -560,7 +560,7 @@ const GATEWAY_STORE_ONLY_TOOLS = ["subq", "bedrock", "grokbuild"] as const;
 const isGatewayStoreOnlyTool = (tool: string): boolean => (GATEWAY_STORE_ONLY_TOOLS as readonly string[]).includes(tool);
 
 /**
- * GET /api/identities in gateway mode: the wrapped tool registries and the store-backed gateway-only registries (`subq`, `bedrock`)
+ * GET /api/identities in gateway mode: the wrapped tool registries and the store-backed gateway-only registries (`subq`, `bedrock`, `grokbuild`)
  * come from the store rows, not from this pod's files, so a registry the console just wrote is what the next read shows. A tool
  * without a row is an empty registry. Gemini keeps its read-only member-store view (the sign-ins), as outside gateway mode.
  */
@@ -589,7 +589,7 @@ export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Pro
     }
   });
   const emptyReader = async () => ({ path: "", file: { version: 1 as const, identities: [] } });
-  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, subq: emptyReader, bedrock: emptyReader } })).registries.filter(
+  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, subq: emptyReader, bedrock: emptyReader, grokbuild: emptyReader } })).registries.filter(
     (r) => !isGatewayStoreOnlyTool(r.toolName),
   );
   const wrapped = registries.filter((r) => !isGatewayStoreOnlyTool(r.toolName));

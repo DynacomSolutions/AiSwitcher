@@ -10,7 +10,7 @@ import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { accountKey, markSharedAccounts, accountInfoFromClaude, accountInfoFromCodex, type AccountWithShared } from "../identities/account-info.ts";
 import { tombstoneCovers } from "../identities/tombstones.ts";
 import { bedrockFingerprint, parseBedrockKey } from "../identities/bedrock-key.ts";
-import { grokbuildFingerprint, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
+import { grokbuildFingerprint, isGrokbuildKeyExpired, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
 import { parseSubqKey, subqKeyFingerprint } from "../identities/subq-key.ts";
 import type { Identity } from "../identities/types.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
@@ -148,21 +148,28 @@ async function staticKeyStatus(deps: GatewayRegistryDeps, snapshot: RegistrySnap
     row.kind === "login" && /^(bedrock|subq|grokbuild)\//.test(row.account!) && basename(row.path) === "api-key.json" ||
     row.kind === "hostfile" && row.account?.startsWith("zai/") && basename(row.path) === "crush.json"
   ));
-  const keys = new Map<string, string>();
+  const keys = new Map<string, { state: "ok" | "expired"; detail: string }>();
+  const nowMs = Date.now();
   for (const row of await checkedRows(deps, metas)) {
     if (row.account?.startsWith("bedrock/")) {
       const key = parseBedrockKey(row.content.toString("utf8"));
-      if (key) keys.set(row.account, `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}`);
+      if (key) keys.set(row.account, { state: "ok", detail: `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}` });
     } else if (row.account?.startsWith("grokbuild/")) {
       const key = parseGrokbuildKey(row.content.toString("utf8"));
-      if (key) keys.set(row.account, `Grok Build API key ${grokbuildFingerprint(key.apiKey)}`);
+      if (key) {
+        const expired = isGrokbuildKeyExpired(key, nowMs);
+        keys.set(row.account, {
+          state: expired ? "expired" : "ok",
+          detail: expired ? `Grok Build API key ${grokbuildFingerprint(key.apiKey)} expired` : `Grok Build API key ${grokbuildFingerprint(key.apiKey)}`,
+        });
+      }
     } else if (row.account?.startsWith("subq/")) {
       const key = parseSubqKey(row.content.toString("utf8"));
-      if (key) keys.set(row.account, `SubQ API key stored (${subqKeyFingerprint(key)})`);
+      if (key) keys.set(row.account, { state: "ok", detail: `SubQ API key stored (${subqKeyFingerprint(key)})` });
     } else if (row.account) {
       const data = parseObject(row.content) as { providers?: { zai?: { api_key?: unknown } } } | undefined;
       const key = data?.providers?.zai?.api_key;
-      if (typeof key === "string" && key.length > 0 && !key.startsWith("$")) keys.set(row.account, "Z.ai API key stored");
+      if (typeof key === "string" && key.length > 0 && !key.startsWith("$")) keys.set(row.account, { state: "ok", detail: "Z.ai API key stored" });
     }
   }
   return keys;
@@ -344,8 +351,8 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
         const account = accounts.get(key);
         const hasLogin = [...names].some((name) => stored.has(accountKey(tool, name)));
         if (tool === "zai" || tool === "bedrock" || tool === "subq" || tool === "grokbuild") {
-          const detail = keys.get(key);
-          return { ...base, kind: "apikey", state: detail ? "ok" : "missing", detail: detail ?? "No gateway key stored", fixable: [`${tool}-key`], ...(account ? { account } : {}) };
+          const entry = keys.get(key);
+          return { ...base, kind: "apikey", state: entry ? entry.state : "missing", detail: entry?.detail ?? "No gateway key stored", fixable: [`${tool}-key`], ...(account ? { account } : {}) };
         }
         const unavailable = login?.revoked || revoked.has(key);
         return {

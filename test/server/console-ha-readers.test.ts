@@ -629,3 +629,32 @@ test("both HA widget listeners dispatch only the two host panels", async () => {
     fetchHost.mockRestore();
   }
 });
+
+test("HA Console /api/auth reports expired grokbuild keys as expired, never ok", async () => {
+  const fake = fixture();
+  fake.files.push(
+    wireRow(registryStorePath("grokbuild"), "derived", null, {
+      version: 1,
+      identities: [
+        { name: "live-gb", label: "Live GB", configDir: "/synthetic/gb-live" },
+        { name: "expired-gb", label: "Expired GB", configDir: "/synthetic/gb-expired" },
+      ],
+    }),
+    wireRow(".ais/gateway-members/grokbuild/live-gb/api-key.json", "login", "grokbuild/live-gb", {
+      apiKey: "cur_SYNTHETIC_FIXTURE_ha_live_key",
+      apiKeyExpiresAtMs: Date.now() + 3_600_000,
+    }),
+    wireRow(".ais/gateway-members/grokbuild/expired-gb/api-key.json", "login", "grokbuild/expired-gb", {
+      apiKey: "cur_SYNTHETIC_FIXTURE_ha_expired_key",
+      apiKeyExpiresAtMs: 1_000,
+    }),
+  );
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const body = await getJson(server, "/api/auth") as { entries: Array<{ toolName: string; identity: string; state: string; detail: string }> };
+  const live = body.entries.find((e) => e.toolName === "grokbuild" && e.identity === "live-gb");
+  const expired = body.entries.find((e) => e.toolName === "grokbuild" && e.identity === "expired-gb");
+  expect(live?.state).toBe("ok");
+  expect(live?.detail).toContain("Grok Build API key");
+  expect(expired?.state).toBe("expired");
+  expect(expired?.detail).toContain("expired");
+});

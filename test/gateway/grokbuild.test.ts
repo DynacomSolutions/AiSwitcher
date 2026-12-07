@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, styleForPath, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CredentialCache, GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER } from "../../src/gateway/errors.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
@@ -48,12 +48,14 @@ describe("grokbuild gateway provider", () => {
 
   const hits: UpstreamHit[] = [];
   const KEY_POOL_A = "cur_SYNTHETIC_FIXTURE_pool_a_key_0001";
+  const KEY_POOL_B = "cur_SYNTHETIC_FIXTURE_pool_b_key_0003";
   const KEY_DYNACOM = "cur_SYNTHETIC_FIXTURE_dynacom_key_0002";
 
   // Mutable state for fake upstream scenarios.
   let exchangeCounter = 0;
   let forceModelsStatus: number | null = null;
   let forceRunStatus: number | null = null;
+  let forceRun429ForTokens = new Set<string>();
   let rejectNextRunForToken: string | null = null;
   let rejectExchangeForKey: string | null = null;
   let expectedBinaryResponse = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, 0x42]);
@@ -63,6 +65,7 @@ describe("grokbuild gateway provider", () => {
     dir = await mkdtemp(join(tmpdir(), "ais-gw-grokbuild-"));
     for (const [identity, apiKey] of [
       ["pool-a", KEY_POOL_A],
+      ["pool-b", KEY_POOL_B],
       ["dynacom", KEY_DYNACOM],
     ] as const) {
       const folder = join(dir, "grokbuild", identity);
@@ -95,11 +98,11 @@ describe("grokbuild gateway provider", () => {
           if (rejectExchangeForKey !== null && key === rejectExchangeForKey) {
             return Response.json({ code: "unauthenticated", message: "API key revoked" }, { status: 401 });
           }
-          if (key !== KEY_POOL_A && key !== KEY_DYNACOM) {
+          if (key !== KEY_POOL_A && key !== KEY_POOL_B && key !== KEY_DYNACOM) {
             return Response.json({ code: "unauthenticated", message: "unknown API key" }, { status: 401 });
           }
           exchangeCounter += 1;
-          const label = `${key === KEY_POOL_A ? "pool-a" : "dynacom"}-${exchangeCounter}`;
+          const label = `${key === KEY_POOL_A ? "pool-a" : key === KEY_POOL_B ? "pool-b" : "dynacom"}-${exchangeCounter}`;
           const jwt = makeSyntheticJwt(label, Math.floor(Date.now() / 1000) + 3600);
           issuedJwts.set(key, jwt);
           return Response.json({ accessToken: jwt });
@@ -146,7 +149,7 @@ describe("grokbuild gateway provider", () => {
             rejectNextRunForToken = null;
             return Response.json({ code: "unauthenticated", message: "expired session JWT" }, { status: 401 });
           }
-          if (forceRunStatus === 429) {
+          if (forceRunStatus === 429 || forceRun429ForTokens.has(token)) {
             return new Response(JSON.stringify({ code: "resource_exhausted", message: "Cursor rate limit reached" }), {
               status: 429,
               headers: { "content-type": "application/json", "retry-after": "17" },
@@ -214,10 +217,14 @@ describe("grokbuild gateway provider", () => {
     return fetch(mapped, { ...init, headers });
   }) as typeof fetch;
 
-  async function setupGateway(nowMsRef = { value: Date.parse("2026-12-07T06:00:00.000Z") }) {
+  async function setupGateway(
+    nowMsRef = { value: Date.parse("2026-12-07T06:00:00.000Z") },
+    members: string[] = ["pool-a"],
+  ) {
     hits.length = 0;
     forceModelsStatus = null;
     forceRunStatus = null;
+    forceRun429ForTokens = new Set();
     rejectNextRunForToken = null;
     rejectExchangeForKey = null;
 
@@ -262,7 +269,7 @@ describe("grokbuild gateway provider", () => {
       ledger,
       creds,
       usageFor: async () => undefined,
-      poolMembers: async () => ["pool-a"],
+      poolMembers: async () => members,
       fetch: routedFetch,
       now: () => new Date(nowMsRef.value),
       metrics,
@@ -535,9 +542,17 @@ describe("grokbuild gateway provider", () => {
     expect(await bad.json()).toMatchObject({ code: "unauthenticated" });
   });
 
-  test("credential-minting RPCs (CreateUserApiKey, /auth/poll) are denied with 403", async () => {
+  test("credential-minting RPCs and non-allowlisted DashboardService / REST paths are denied", async () => {
     const { gw, poolTok } = await setupGateway();
-    for (const path of ["/aiserver.v1.DashboardService/CreateUserApiKey", "/auth/poll"]) {
+    for (const path of [
+      "/aiserver.v1.DashboardService/CreateUserApiKey",
+      "/aiserver.v1.DashboardService/DeleteUserApiKey",
+      "/aiserver.v1.DashboardService/SetHardLimit",
+      "/aiserver.v1.DashboardService/InviteTeamMember",
+      "/aiserver.v1.DashboardService/GetBillingPortalUrl",
+      "/aiserver.v1.DashboardService/UpdateUserPrivacyMode",
+      "/auth/poll",
+    ]) {
       const res = await gw.request(`http://gw.test/agents-grokbuild${path}`, {
         method: "POST",
         headers: { authorization: `Bearer ${poolTok}`, "content-type": "application/json" },
@@ -546,7 +561,127 @@ describe("grokbuild gateway provider", () => {
       expect(res.status).toBe(403);
       expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("path_denied");
     }
+
+    for (const path of ["/v0/agents", "/v0/me", "/v1/agents", "/v1/billing", "/v1/settings"]) {
+      const res = await gw.request(`http://gw.test/agents-grokbuild${path}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${poolTok}` },
+      });
+      expect(res.status).toBe(404);
+      expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("path_denied");
+    }
+
+    const keysRes = await gw.request("http://gw.test/agents-grokbuild/v1/api-keys", {
+      method: "GET",
+      headers: { authorization: `Bearer ${poolTok}` },
+    });
+    expect(keysRes.status).toBe(403);
+    expect(keysRes.headers.get(GATEWAY_ERROR_HEADER)).toBe("path_denied");
     expect(hits).toHaveLength(0);
+
+    // Allowlisted read-only DashboardService RPCs pass through to api2.cursor.sh.
+    for (const path of [
+      "/aiserver.v1.DashboardService/GetMe",
+      "/aiserver.v1.DashboardService/GetPlanInfo",
+      "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+      "/aiserver.v1.DashboardService/GetUsageBasedPremiumRequests",
+      "/aiserver.v1.DashboardService/GetHardLimit",
+      "/aiserver.v1.DashboardService/GetUserPrivacyMode",
+    ]) {
+      const res = await gw.request(`http://gw.test/agents-grokbuild${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${poolTok}`, "content-type": "application/proto" },
+        body: new Uint8Array([0x08, 0x01]),
+      });
+      expect(res.status).toBe(200);
+    }
+    expect(hits.filter((h) => h.path.startsWith("/aiserver.v1.DashboardService/"))).toHaveLength(6);
+  });
+
+  test("multi-member pool fails over on 429 and on credential failure", async () => {
+    // 1. Member A returns 429 on RunSSE -> gateway fails over to member B and succeeds.
+    const ctx1 = await setupGateway(undefined, ["pool-a", "pool-b"]);
+    // Prime pool-a exchange so we know its JWT and can force 429 for pool-a only.
+    const credA = await ctx1.creds.get("grokbuild", "pool-a");
+    forceRun429ForTokens.add(credA.accessToken);
+    const res1 = await ctx1.gw.request("http://gw.test/agents-grokbuild/agent.v1.AgentService/RunSSE", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ctx1.poolTok}`,
+        "content-type": "application/connect+proto",
+        "x-request-id": "req-failover-429",
+      },
+      body: new Uint8Array([0x01, 0x02, 0x03]),
+    });
+    expect(res1.status).toBe(200);
+    expect(new Uint8Array(await res1.arrayBuffer())).toEqual(expectedBinaryResponse);
+    await ctx1.ledger.flush();
+    expect(ctx1.store.rows.find((r) => r.sessionKey === "req-failover-429")).toMatchObject({
+      app: "agents-grokbuild",
+      provider: "grokbuild",
+      identity: "pool-b",
+      status: "ok",
+      httpStatus: 200,
+    });
+
+    // 2. Member A fails credential exchange (401 -> login-dead) on BidiAppend -> fails over to member B and succeeds.
+    const ctx2 = await setupGateway(undefined, ["pool-a", "pool-b"]);
+    rejectExchangeForKey = KEY_POOL_A;
+    const appendBytes = new Uint8Array([0x0a, 0x02, 0xde, 0xad]);
+    const res2 = await ctx2.gw.request("http://gw.test/agents-grokbuild/aiserver.v1.BidiService/BidiAppend", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ctx2.poolTok}`,
+        "content-type": "application/proto",
+        "x-request-id": "req-failover-cred",
+      },
+      body: appendBytes,
+    });
+    expect(res2.status).toBe(200);
+    expect(new Uint8Array(await res2.arrayBuffer())).toEqual(appendBytes);
+    await ctx2.ledger.flush();
+    expect(ctx2.store.rows.find((r) => r.sessionKey === "req-failover-cred")).toMatchObject({
+      app: "agents-grokbuild",
+      provider: "grokbuild",
+      identity: "pool-b",
+      status: "ok",
+      httpStatus: 200,
+    });
+  });
+
+  test("CredentialCache invalidates cached grokbuild entries and liveness when apiKeyExpiresAtMs passes", async () => {
+    const t0 = Date.parse("2026-12-07T06:00:00.000Z");
+    const expiresAt = t0 + 60_000;
+    const expiringFolder = join(dir, "grokbuild", "expiring");
+    await mkdir(expiringFolder, { recursive: true });
+    await writeFile(join(expiringFolder, GROKBUILD_KEY_FILE), JSON.stringify({ apiKey: KEY_POOL_A, apiKeyExpiresAtMs: expiresAt }));
+
+    const clock = { value: t0 };
+    const { creds } = await setupGateway(clock);
+
+    // Before expiry: liveness is alive and get() succeeds (populates both caches).
+    expect(await creds.loggedOut("grokbuild", "expiring")).toBe(false);
+    const liveCred = await creds.get("grokbuild", "expiring");
+    expect(liveCred.apiKey).toBe(KEY_POOL_A);
+    expect(liveCred.apiKeyExpiresAtMs).toBe(expiresAt);
+
+    // Advance past apiKeyExpiresAtMs without modifying the file (mtime unchanged).
+    clock.value = expiresAt + 1;
+    expect(await creds.loggedOut("grokbuild", "expiring")).toBe(true);
+    let caught: unknown;
+    try {
+      await creds.get("grokbuild", "expiring");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(GatewayCredentialError);
+    expect((caught as GatewayCredentialError).code).toBe("login-dead");
+  });
+
+  test("styleForPath formats shared /_grokbuild mount errors as cursor", async () => {
+    const { store } = await setupGateway();
+    expect(await styleForPath({ store }, `/${GROKBUILD_SHARED_PREFIX}`)).toBe("cursor");
+    expect(await styleForPath({ store }, `/${GROKBUILD_SHARED_PREFIX}/v1/models`)).toBe("cursor");
   });
 
   test("regression: existing providers routes are unchanged", () => {

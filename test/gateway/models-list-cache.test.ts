@@ -53,6 +53,19 @@ describe("ModelsListCache", () => {
   test("only Gemini is exempt", () => {
     expect(MODELS_CACHE_EXEMPT).toEqual(["gemini"]);
   });
+
+  test("caches non-empty items lists (grokbuild) and never replaces them with an empty items list", async () => {
+    const { kv } = fakeKv();
+    let t = 1_000_000;
+    const cache = new ModelsListCache("grokbuild", kv, () => {}, () => {}, () => t);
+    const first = await cache.read("a", "http://up/v1/models", async () => Response.json({ items: [{ id: "grok-code-fast-1" }] }));
+    expect(first?.status).toBe(200);
+    expect(await first?.json()).toEqual({ items: [{ id: "grok-code-fast-1" }] });
+    t += CODEX_MODELS_FRESH_MS + 1;
+    const stale = await cache.read("a", "http://up/v1/models", async () => Response.json({ items: [] }));
+    expect(stale?.status).toBe(200);
+    expect(await stale?.json()).toEqual({ items: [{ id: "grok-code-fast-1" }] });
+  });
 });
 
 describe("ModelsListCache edge cases", () => {

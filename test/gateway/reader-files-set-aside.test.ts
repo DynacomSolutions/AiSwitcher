@@ -10,7 +10,7 @@ import type { HomeFileMeta, HomeStoreClient } from "../../src/gateway/home-store
 // Every file a gateway reader opens for a login must be set aside when the database has no row for it, so a host file in a
 // replica HOME is never served. A new reader file name fails this test until the set-aside covers it. Values are synthetic.
 
-const PROVIDERS = ["claude", "codex", "grok", "kimi", "zai", "opencode", "gemini", "subq", "bedrock"] as const;
+const PROVIDERS = ["claude", "codex", "grok", "kimi", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild"] as const;
 // Marker files beside a Gemini grant carry no login.
 const NOT_A_LOGIN = /(revoked|blocked)/;
 

@@ -455,6 +455,7 @@ function guessStyle(path: string): ApiStyle {
 export async function styleForPath(deps: Pick<GatewayDeps, "store">, pathname: string): Promise<ApiStyle> {
   const slash = pathname.indexOf("/", 1);
   const name = decodeSegment(pathname.slice(1, slash === -1 ? undefined : slash));
+  if (name === GROKBUILD_SHARED_PREFIX) return "cursor";
   try {
     const found = name ? await deps.store.getApp(name) : undefined;
     if (found) return found.style;
@@ -618,6 +619,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     provenQuota = new Map();
     holds = new Map();
     probes = new Map();
+    settlingResets = new Map();
   }
   if (app.provider === "gemini") {
     // Owner rule (7 Dec 2026): a Gemini request is never refused from a marker, a stored or synced hold, or a cached usage reading.
@@ -1199,8 +1201,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** Hold a member after confirmed exhaustion until reset, or after an ordinary rate limit for its retry window. */
   const holdQuota = (name: string, res: Response): void => {
     const nowMs = deps.now().getTime();
-    if (app.provider === "gemini") {
-      // Gemini keeps no hold: the member that really refused is skipped for the rest of THIS request only (the maps die with it).
+    if (app.provider === "gemini" || app.provider === "grokbuild") {
+      // Gemini and Grok Build keep no cross-request hold: the member that really refused is skipped for the rest of THIS request only (the maps die with it).
       exhausted.set(exKey(name), nowMs + GEMINI_REQUEST_SKIP_MS);
       return;
     }
@@ -1926,6 +1928,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
     if (app.provider === "gemini" && (res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
     if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, name, signal);
+    if (app.provider === "grokbuild" && (res.status === 402 || res.status === 429)) return { quota: true, res };
     if (res.status === 402 || res.status === 429) {
       const receipt = quotaReceipts.get(res);
       // Claude proves an exhausted subscription with its headers, so no body is needed. Recovery needs a receipt for this response.
@@ -2338,8 +2341,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
-            // Gemini never waits for a hold: nothing is held, and Google's own refusal is the answer when no member is left.
-            if (app.provider !== "gemini" && next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
+            // Gemini and Grok Build never wait for a hold: nothing persists across requests, and the provider's own refusal is the answer when no member is left.
+            if (app.provider !== "gemini" && app.provider !== "grokbuild" && next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
               const waited = await waitForShortHold();
               if (waited) {
                 tried.clear();
@@ -2516,9 +2519,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
         return new Response(g.bytes, { status: g.status, statusText: g.statusText, headers: g.headers });
       }
-      if (quota && !suspended) {
+      if (quota && !suspended && app.provider !== "grokbuild") {
         // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
-        // a limit: its answer reaches the client as it is.
+        // a limit: its answer reaches the client as it is. Grok Build keeps the provider's native 429 unchanged.
         const out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve", true);
         if (out) {
           await discard(cur);
