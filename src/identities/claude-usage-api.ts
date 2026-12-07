@@ -418,8 +418,11 @@ function usageFromLastGood(last: Awaited<ReturnType<typeof loadLastGood>>): Memb
 /** A last-good live read younger than the TTL, shared across processes. */
 export async function freshLastGood(member: Identity, cacheDir: string, nowMs: number) {
   const last = await loadLastGood(member, cacheDir);
-  const age = nowMs - Date.parse(last?.capturedAt ?? "");
-  return last?.status === "live" && age >= 0 && age < FRESH_READ_TTL_MS ? last : undefined;
+  const captured = Date.parse(last?.capturedAt ?? "");
+  const age = nowMs - captured;
+  if (!(last?.status === "live" && age >= 0 && age < FRESH_READ_TTL_MS)) return undefined;
+  if (last.windows.some((w) => w.usedPercent > 0 && w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs && captured < w.resetsAtMs)) return undefined;
+  return last;
 }
 
 /** Freshest stored access token for the account (member store or, while

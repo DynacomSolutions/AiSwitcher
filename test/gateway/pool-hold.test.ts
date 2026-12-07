@@ -3,7 +3,7 @@ import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics, noopMetrics } from "../../src/gateway/metrics.ts";
-import { weeklyUtilisation } from "../../src/gateway/native-limit.ts";
+import { RESET_SETTLE_BUFFER_SEC, weeklyUtilisation } from "../../src/gateway/native-limit.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { GatewayApp } from "../../src/gateway/types.ts";
@@ -103,12 +103,12 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     expect(res.headers.get("content-type")).toBe("application/json");
     expect(res.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
     expect(res.headers.get("anthropic-ratelimit-unified-representative-claim")).toBe("seven_day");
-    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(Math.floor((T0.getTime() + 3 * HOURS) / 1000)));
-    expect(res.headers.get("retry-after")).toBe(String(3 * 3600));
+    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(Math.floor((T0.getTime() + 3 * HOURS) / 1000) + RESET_SETTLE_BUFFER_SEC));
+    expect(res.headers.get("retry-after")).toBe(String(3 * 3600 + RESET_SETTLE_BUFFER_SEC));
     const body = (await res.json()) as { type: string; error: { type: string; message: string } };
     expect(body.error.type).toBe("rate_limit_error");
     expect(body.error.message).toMatch(/^You've hit your weekly limit \(/);
-    expect(body.error.message).toMatch(/Resets at 2026-11-25T03:00:00\.000Z\.$/);
+    expect(body.error.message).toMatch(/Resets at 2026-11-25T03:01:00\.000Z\.$/);
     expect(sleeps).toEqual([]);
     expect(seen).toEqual([]);
     expect(rejections).toBe(1);
@@ -121,8 +121,8 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     const res = await post(createGatewayApp(deps), "pool", token, true);
     expect(res.status).toBe(429);
     expect(res.headers.get("content-type")).toBe("application/json");
-    expect(res.headers.get("retry-after")).toBe(String(3 * 3600));
-    expect(await res.text()).toMatch(/Resets at 2026-11-25T03:00:00\.000Z\./);
+    expect(res.headers.get("retry-after")).toBe(String(3 * 3600 + RESET_SETTLE_BUFFER_SEC));
+    expect(await res.text()).toMatch(/Resets at 2026-11-25T03:01:00\.000Z\./);
     expect(sleeps).toEqual([]);
     expect(seen).toEqual([]);
   });
@@ -131,7 +131,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     const token = await add(mk("pool", { kind: "pool" }));
     const res = await post(createGatewayApp(deps), "pool", token, false);
     expect(res.status).toBe(429);
-    expect(res.headers.get("retry-after")).toBe(String(3 * 3600));
+    expect(res.headers.get("retry-after")).toBe(String(3 * 3600 + RESET_SETTLE_BUFFER_SEC));
     expect(sleeps).toEqual([]);
   });
 
@@ -153,8 +153,8 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     expect(res.status).toBe(429);
     expect(res.headers.get("content-type")).toBe("application/json");
     expect(res.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
-    expect(res.headers.get("retry-after")).toBe(String(3 * 3600));
-    expect(await res.text()).toMatch(/Resets at 2026-11-25T03:00:00\.000Z\./);
+    expect(res.headers.get("retry-after")).toBe(String(3 * 3600 + RESET_SETTLE_BUFFER_SEC));
+    expect(await res.text()).toMatch(/Resets at 2026-11-25T03:01:00\.000Z\./);
     expect(seen).toEqual(["a", "b"]);
     expect(sleeps).toEqual([]);
     expect(rows).toEqual([{ status: "rejected", httpStatus: 429 }]);
@@ -176,7 +176,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     const token = await add(mk("pin", { kind: "pin", identity: "a" }));
     const res = await post(createGatewayApp(deps), "pin", token, true);
     expect(res.status).toBe(429);
-    expect(Number(res.headers.get("retry-after"))).toBe(3 * 3600);
+    expect(Number(res.headers.get("retry-after"))).toBe(3 * 3600 + RESET_SETTLE_BUFFER_SEC);
     expect(seen).toEqual([]);
   });
 });

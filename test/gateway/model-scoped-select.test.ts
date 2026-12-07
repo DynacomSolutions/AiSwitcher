@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { memberUsages, pickIdentity, scopedModelMatches } from "../../src/gateway/select.ts";
-import { summariseLimit } from "../../src/gateway/native-limit.ts";
+import { RESET_SETTLE_BUFFER_SEC, summariseLimit } from "../../src/gateway/native-limit.ts";
 import { parseUsageBody } from "../../src/identities/claude-usage-api.ts";
 import type { GatewayApp } from "../../src/gateway/types.ts";
 
@@ -29,7 +29,7 @@ const pin: GatewayApp = { ...pool, target: { kind: "pin", identity: "low" } };
 
 // "low" has the lowest 7d but its Fable weekly is full; "high" has Fable headroom.
 const readings: Record<string, PoolUsage> = { low: usage(10, 100), high: usage(40, 20) };
-const deps = { usageFor: async (_p: string, id: string) => readings[id], poolMembers: async () => ["low", "high"] };
+const deps = { usageFor: async (_p: string, id: string) => readings[id], poolMembers: async () => ["low", "high"], now: () => new Date("2026-11-12T00:00:00.000Z") };
 
 describe("model-scoped selection", () => {
   test("a Fable request avoids a member whose Fable weekly is full, even with the lowest 7d", async () => {
@@ -51,7 +51,7 @@ describe("model-scoped selection", () => {
     expect(await pickIdentity(pool, full, undefined, FABLE)).toEqual({ reject: "no-headroom" });
     const fable = summariseLimit(await memberUsages(pool, full, FABLE), 100, new Date("2026-11-12T00:00:00.000Z"));
     expect(fable.claim).toBe("long");
-    expect(fable.resetAtSec).toBe(Date.parse(RESET) / 1000);
+    expect(fable.resetAtSec).toBe(Date.parse(RESET) / 1000 + RESET_SETTLE_BUFFER_SEC);
     expect((await memberUsages(pool, full, OPUS))[0]?.windows?.some((w) => w.model)).toBe(false);
   });
 
