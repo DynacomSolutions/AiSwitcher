@@ -93,17 +93,20 @@ describe("pushOwnerLogin", () => {
     expect(store.puts[0]!.path).toBe(MARKER);
   });
 
-  test("without a store config it says the host sync does the push, and changes nothing", async () => {
+  test("without a store config it says the login is not in the database yet and names the retry command", async () => {
     const { home, root } = await adopted();
     const note = await pushOwnerLogin("claude", "alpha", { root, home, env: {}, secretsPath: join(home, "no-secrets") });
     expect(note).toContain("no store config");
-    expect(note).toContain("host sync");
+    expect(note).not.toContain("host sync");
+    expect(note).toContain("not in the PostgreSQL store");
+    expect(note).toContain("ais gateway store import");
   });
 
   test("a store that throws gives a note, never an exception", async () => {
     const { home, root } = await adopted();
     const bad = { get: async () => { throw new Error("down"); } } as unknown as PgHomeStore;
     expect(await pushOwnerLogin("claude", "alpha", { root, home, store: bad })).toContain("could not push");
+    expect(await pushOwnerLogin("claude", "alpha", { root, home, store: bad })).toContain("ais gateway store import");
   });
 });
 

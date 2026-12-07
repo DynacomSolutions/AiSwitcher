@@ -18,9 +18,9 @@ import { droppedIdentities, mergeRegistries, readRegistryBase } from "./registry
 import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 /**
- * One-time (and idempotent) import of the gateway's login files from a host HOME into the PostgreSQL store. Run on the
- * host that holds the files (`ais gateway store import`), or at gateway startup with AIS_GATEWAY_STORE_IMPORT=1 on a
- * replica whose HOME is the host's files. Re-running only uploads what changed:
+ * Idempotent import of the gateway's login files from a host HOME into the PostgreSQL store. It is the ONLY importer: it runs
+ * only when an operator types `ais gateway store import` on the host that holds the files. The gateway has no start-up import
+ * (AIS_GATEWAY_STORE_IMPORT is removed) and the host sync runs none on a timer. Re-running only uploads what changed:
  * - a path the store lacks is added;
  * - host files and markers take the host copy;
  * - a registry follows the host mirror's rule (registry-sync.ts): a host copy that did not move since it was last in step with
