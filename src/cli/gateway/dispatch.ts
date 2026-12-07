@@ -294,7 +294,7 @@ export async function runReleaseCommand(args: string[], force: boolean, deps: Ga
   deps.out(`gateway release: ${target} released; host refreshers may renew it again`);
 }
 
-const STORE_USAGE = "Usage: ais gateway store import [--dry-run] | sync [--once] | prune [--dry-run] | prune --retired --tool=<tool> [--dry-run] | setup --key-file=<path>  (database URL on stdin)";
+const STORE_USAGE = "Usage: ais gateway store import [--dry-run] | sync [--once] | prune [--dry-run] | prune --retired --tool=<tool> [--dry-run] | prune --backups [--days=<n>] [--dry-run] | setup --key-file=<path>  (database URL on stdin)";
 
 /**
  * `ais gateway store import [--dry-run]`: copies this host's gateway login files into the PostgreSQL store (idempotent).
@@ -313,6 +313,7 @@ async function runStoreCommand(args: string[], flags: ParsedArgs["flags"], deps:
     if (!tool) throw new CliUsageError("Usage: ais gateway store prune --retired --tool=<tool> [--dry-run]  (--tool is required)");
     return runStorePruneRetired(tool, boolFlag(flags, "dry-run"), deps);
   }
+  if (action === "prune" && boolFlag(flags, "backups")) return runStorePruneBackups(stringFlag(flags, "days"), boolFlag(flags, "dry-run"), deps);
   if (action === "prune" && stringFlag(flags, "tool")) throw new CliUsageError("--tool only goes with --retired");
   if (action === "prune") return runStorePrune(boolFlag(flags, "dry-run"), deps);
   if (action !== "import") throw new CliUsageError(STORE_USAGE);
@@ -418,13 +419,33 @@ async function runStorePrune(dryRun: boolean, deps: GatewayCliDeps): Promise<voi
   }
 }
 
+/** `ais gateway store prune --backups [--days=<n>]`: removes import backup rows older than the retention (30 days by default). */
+async function runStorePruneBackups(daysFlag: string | undefined, dryRun: boolean, deps: GatewayCliDeps): Promise<void> {
+  const days = daysFlag === undefined ? undefined : Number(daysFlag);
+  if (days !== undefined && (!Number.isInteger(days) || days < 0)) throw new CliUsageError("--days must be a non-negative integer");
+  const { hostStoreConfig } = await import("../../gateway/host-sync.ts");
+  const cfg = await hostStoreConfig();
+  if (!cfg) throw new CliUsageError("No credential store configured on this host: run `ais gateway store setup --key-file=<path>` first");
+  if (!cfg.databaseUrl) throw new CliUsageError("`ais gateway store prune` needs direct database access: set AIS_GATEWAY_STORE_DIRECT=1 and AIS_GATEWAY_STORE_DATABASE_URL for this one command");
+  const { PgHomeStore } = await import("../../gateway/home-store.ts");
+  const { pruneImportBackups } = await import("../../gateway/store-prune.ts");
+  const store = new PgHomeStore(cfg.databaseUrl, cfg.key, `prune:${process.env.HOSTNAME ?? "host"}:${process.pid}`);
+  try {
+    const r = await pruneImportBackups(store, { dryRun, ...(days !== undefined ? { days } : {}) });
+    deps.out(`gateway store prune --backups: ${r.removed.length} ${dryRun ? "would be removed" : "removed"}, ${r.kept.length} kept`);
+    for (const p of r.removed) deps.out(`  - ${p}`);
+  } finally {
+    await store.close().catch(() => undefined);
+  }
+}
+
 async function runStorePruneRetired(tool: string, dryRun: boolean, deps: GatewayCliDeps): Promise<void> {
   const { hostStoreConfig } = await import("../../gateway/host-sync.ts");
   const cfg = await hostStoreConfig();
   if (!cfg) throw new CliUsageError("No credential store configured on this host: run `ais gateway store setup --key-file=<path>` first");
   if (!cfg.databaseUrl) throw new CliUsageError("`ais gateway store prune` needs direct database access: set AIS_GATEWAY_STORE_DIRECT=1 and AIS_GATEWAY_STORE_DATABASE_URL for this one command");
   const { PgHomeStore } = await import("../../gateway/home-store.ts");
-  const { pruneRetiredIdentities, PruneRefused } = await import("../../gateway/store-prune.ts");
+  const { pruneRetiredIdentities, pruneImportBackups, IMPORT_BACKUP_RETENTION_DAYS, PruneRefused } = await import("../../gateway/store-prune.ts");
   const { connect } = await import("./apps.ts");
   const { fetchGatewayApps } = await import("../../t3/instances/live.ts");
   const store = new PgHomeStore(cfg.databaseUrl, cfg.key, `prune:${process.env.HOSTNAME ?? "host"}:${process.pid}`);
@@ -452,6 +473,9 @@ async function runStorePruneRetired(tool: string, dryRun: boolean, deps: Gateway
     deps.out(`gateway store prune --retired --tool=${tool}: ${r.removed.length} ${dryRun ? "would be removed" : "removed"}, ${r.kept.length} kept`);
     for (const p of r.removed) deps.out(`  - ${p}`);
     for (const k of r.kept) deps.out(`  = ${k.path} (${k.why})`);
+    // The same run drops the import backup rows past the retention: they hold old logins of identities that may be retired now.
+    const b = await pruneImportBackups(store, { dryRun });
+    deps.out(`gateway store prune --retired: ${b.removed.length} import backup rows ${dryRun ? "would be removed" : "removed"} (older than ${IMPORT_BACKUP_RETENTION_DAYS} days)`);
   } catch (err) {
     if (err instanceof PruneRefused) throw new CliUsageError(`gateway store prune --retired refused, nothing removed: ${err.message}`);
     throw err;

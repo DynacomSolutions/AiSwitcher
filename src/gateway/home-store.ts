@@ -139,6 +139,12 @@ export class PgHomeStore {
     return rows.map(toMeta);
   }
 
+  /** Metadata of the import backup rows (kind backup) last written before `cutoff`, for the retention prune. */
+  async listBackupsBefore(cutoff: Date): Promise<HomeFileMeta[]> {
+    const rows = await this.sql`SELECT path, account, kind, sha256, version FROM gateway_home_files WHERE kind = 'backup' AND updated_at < ${cutoff} ORDER BY version`;
+    return rows.map(toMeta);
+  }
+
   /** Rows (decrypted) for an account, plus any extra paths. */
   async getAccount(account: string, extraPaths: string[] = []): Promise<HomeFileRow[]> {
     const rows = await this.sql`SELECT path, account, kind, sha256, version, cipher FROM gateway_home_files WHERE account = ${account} OR path IN ${this.sql(extraPaths.length > 0 ? extraPaths : [""])}`;
