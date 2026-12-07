@@ -151,12 +151,12 @@ function trimTrailingSlash(url: string): string {
 
 function parseHttpBaseUrl(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) return undefined;
   try {
     const url = new URL(trimmed);
     if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
     if (url.username || url.password || url.search || url.hash) return undefined;
-    return trimTrailingSlash(url.href);
+    return trimTrailingSlash(`${url.origin}${url.pathname}`);
   } catch {
     return undefined;
   }
@@ -226,8 +226,31 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 function isClusterInternalHost(hostname: string): boolean {
-  const bare = hostname.trim().toLowerCase().replace(/\.$/, "");
+  const bare = hostname.trim().toLowerCase().replace(/\.+$/, "");
   return bare.endsWith(".svc.cluster.local") || bare.endsWith(".cluster.local") || bare.endsWith(".local");
+}
+
+function isValidHostHeader(rawHost: string): boolean {
+  if (!rawHost || /[@/\\?#\s\x00-\x1f\x7f]/.test(rawHost)) return false;
+  const ipv6Match = /^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/.exec(rawHost);
+  if (ipv6Match) {
+    const portStr = ipv6Match[2];
+    if (portStr !== undefined) {
+      const port = Number(portStr);
+      if (port < 1 || port > 65535) return false;
+    }
+    return true;
+  }
+  const hostMatch = /^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/.exec(rawHost);
+  if (!hostMatch) return false;
+  const host = hostMatch[1];
+  if (host.startsWith(".") || host.endsWith(".") || host.includes("..")) return false;
+  const portStr = hostMatch[2];
+  if (portStr !== undefined) {
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return false;
+  }
+  return true;
 }
 
 function resolveRequestOrigin(req: { url: string; header(name: string): string | undefined }): URL | undefined {
@@ -238,7 +261,7 @@ function resolveRequestOrigin(req: { url: string; header(name: string): string |
     reqUrl = undefined;
   }
 
-  const forwardedProto = req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const forwardedProto = req.header("x-forwarded-proto")?.trim().toLowerCase();
   const proto =
     forwardedProto === "https" || forwardedProto === "http"
       ? `${forwardedProto}:`
@@ -246,8 +269,9 @@ function resolveRequestOrigin(req: { url: string; header(name: string): string |
         ? reqUrl.protocol
         : "http:";
 
-  const rawHost = req.header("host")?.trim() || reqUrl?.host;
-  if (!rawHost) return undefined;
+  const hostHeader = req.header("host");
+  const rawHost = hostHeader !== undefined ? hostHeader.trim() : reqUrl?.host;
+  if (!rawHost || !isValidHostHeader(rawHost)) return undefined;
 
   try {
     const parsed = new URL(`${proto}//${rawHost}`);
@@ -266,13 +290,29 @@ function resolveBrowserGatewayBaseUrl(
   publicGatewayUrl: string | undefined,
   req: { url: string; header(name: string): string | undefined },
 ): string {
-  if (publicGatewayUrl) return publicGatewayUrl;
+  if (publicGatewayUrl) {
+    const publicParsed = new URL(publicGatewayUrl);
+    if (isClusterInternalHost(publicParsed.hostname)) {
+      throw new HttpError(503, "gateway public URL cannot use a cluster-internal host");
+    }
+    return publicGatewayUrl;
+  }
 
   const proxyParsed = new URL(proxyUrl);
-  const requestOrigin = resolveRequestOrigin(req);
-  if (!requestOrigin) return proxyUrl;
-
   const proxyIsClusterInternal = isClusterInternalHost(proxyParsed.hostname);
+  const requestOrigin = resolveRequestOrigin(req);
+
+  if (!requestOrigin) {
+    if (proxyIsClusterInternal) {
+      throw new HttpError(503, "unable to resolve a browser-reachable gateway URL");
+    }
+    return proxyUrl;
+  }
+
+  if (isClusterInternalHost(requestOrigin.hostname)) {
+    throw new HttpError(503, "unable to resolve a browser-reachable gateway URL");
+  }
+
   const requestIsLoopback = isLoopbackHost(requestOrigin.hostname);
 
   if (requestIsLoopback && !proxyIsClusterInternal) {
@@ -827,11 +867,11 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       );
     }
 
+    const browserGatewayBase = resolveBrowserGatewayBaseUrl(gatewayBase, publicGatewayUrl, c.req);
     const minted =
       spec.transport === "webrtc"
         ? undefined
         : await mintInstanceToken(admin, chosen.name, fetchImpl);
-    const browserGatewayBase = resolveBrowserGatewayBaseUrl(gatewayBase, publicGatewayUrl, c.req);
     const appBaseHttp = `${browserGatewayBase}/${encodeURIComponent(chosen.name)}`;
     const url =
       spec.transport === "websocket"
