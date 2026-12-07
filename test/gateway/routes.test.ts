@@ -1158,7 +1158,7 @@ describe("claude account paths", () => {
 });
 
 describe("side routes do not disturb logins or the pool", () => {
-  for (const status of [401, 402, 403, 429]) {
+  for (const status of [402, 403, 429]) {
     test(`transcribe answering ${status} is passed through with no refresh and no hold`, async () => {
       await addApp("c", "codex", "openai");
       reply = (s) => (new URL(s.url).pathname.endsWith("/transcribe") ? new Response('{"detail":"nope"}', { status, headers: { "content-type": "application/json", "retry-after": "30" } }) : new Response("{}"));
@@ -1171,6 +1171,21 @@ describe("side routes do not disturb logins or the pool", () => {
       const chat = await call("c", "/responses", { method: "POST", body: "{}" });
       expect(chat.status).toBe(200);
       expect(seen).toHaveLength(1);
+    });
+  }
+  for (const path of ["/v1/audio/transcriptions", "/transcribe"]) {
+    test(`${path} answering 401 runs 1-shot locked refresh and retries`, async () => {
+      await addApp("c", "codex", "openai");
+      reply = (s) =>
+        s.headers.get("authorization") === "Bearer x"
+          ? new Response('{"text":"hello"}', { status: 200, headers: { "content-type": "application/json" } })
+          : new Response('{"detail":"expired"}', { status: 401, headers: { "content-type": "application/json" } });
+      const res = await call("c", path, { method: "POST", body: "audio-bytes" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ text: "hello" });
+      expect(refreshCalls).toBe(1);
+      expect(seen).toHaveLength(2);
+      expect(seen[1]!.headers.get("authorization")).toBe("Bearer x");
     });
   }
   test("kimi search 403 with a quota-looking body does not mark the member exhausted", async () => {
@@ -1731,4 +1746,100 @@ test("side and served calls have no gateway daily limit unless AIS_GATEWAY_SIDE_
   expect(sideDailyLimitFromEnv({})).toBeUndefined();
   expect(sideDailyLimitFromEnv({ AIS_GATEWAY_SIDE_DAILY_LIMIT: "0" })).toBeUndefined();
   expect(sideDailyLimitFromEnv({ AIS_GATEWAY_SIDE_DAILY_LIMIT: "12" })).toBe(12);
+});
+
+describe("codex WebRTC /realtime/calls and /settings/voices", () => {
+  for (const path of ["/realtime/calls", "/v1/realtime/calls", "/backend-api/codex/realtime/calls", "/backend-api/codex/v1/realtime/calls"]) {
+    test(`POST ${path} routes to /backend-api/codex/realtime/calls (strips /v1) and preserves Location`, async () => {
+      await addApp("c", "codex", "openai", { target: { kind: "pin", identity: "a" } });
+      reply = () =>
+        new Response("v=0\r\n", {
+          status: 201,
+          headers: { "content-type": "application/sdp", location: "/v1/realtime/calls/rtc_123" },
+        });
+      const res = await call("c", path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sdp: "v=0\r\n", session: { model: "gpt-realtime-1.5" } }),
+      });
+      expect(res.status).toBe(201);
+      expect(res.headers.get("location")).toBe("/v1/realtime/calls/rtc_123");
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.headers.get("x-orig-host")).toBe("chatgpt.com");
+      expect(new URL(seen[0]!.url).pathname).toBe("/backend-api/codex/realtime/calls");
+    });
+  }
+
+  test("POST /v1/realtime/calls enforces app.models allowlist for JSON session.model", async () => {
+    await addApp("c", "codex", "openai", { models: ["gpt-realtime-1.5"] });
+    const ok = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sdp: "v=0\r\n", session: { model: "gpt-realtime-1.5" } }),
+    });
+    expect(ok.status).toBe(200);
+    expect(seen).toHaveLength(1);
+
+    seen.length = 0;
+    const denied = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sdp: "v=0\r\n", session: { model: "gpt-4o-realtime-preview" } }),
+    });
+    expect(denied.status).toBe(403);
+    expect(seen).toHaveLength(0);
+  });
+
+  test("POST /v1/realtime/calls enforces app.models allowlist for multipart session part", async () => {
+    await addApp("c", "codex", "openai", { models: ["gpt-realtime-1.5"] });
+    const buildForm = (modelName: string) => {
+      const boundary = "----aisTestBoundary";
+      const body = [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="sdp"',
+        "",
+        "v=0",
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="session"',
+        "Content-Type: application/json",
+        "",
+        JSON.stringify({ type: "realtime", model: modelName }),
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
+      return { contentType: `multipart/form-data; boundary=${boundary}`, body };
+    };
+    const good = buildForm("gpt-realtime-1.5");
+    const ok = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": good.contentType },
+      body: good.body,
+    });
+    expect(ok.status).toBe(200);
+    expect(seen).toHaveLength(1);
+
+    seen.length = 0;
+    const bad = buildForm("gpt-4o-mini-realtime-preview");
+    const denied = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": bad.contentType },
+      body: bad.body,
+    });
+    expect(denied.status).toBe(403);
+    expect(seen).toHaveLength(0);
+  });
+
+  for (const path of ["/settings/voices", "/v1/settings/voices", "/backend-api/settings/voices"]) {
+    test(`GET ${path} forwards as account call to https://chatgpt.com/backend-api/settings/voices`, async () => {
+      await addApp("c", "codex", "openai", { target: { kind: "pin", identity: "a" } });
+      reply = () => new Response(JSON.stringify({ voices: ["alloy", "verse"] }), { headers: { "content-type": "application/json" } });
+      const res = await call("c", path, { method: "GET" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ voices: ["alloy", "verse"] });
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.headers.get("x-orig-host")).toBe("chatgpt.com");
+      expect(new URL(seen[0]!.url).pathname).toBe("/backend-api/settings/voices");
+      expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-a");
+    });
+  }
 });

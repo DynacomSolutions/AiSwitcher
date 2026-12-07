@@ -461,6 +461,41 @@ function requestModel(body: Body): string | undefined {
   }
 }
 
+/** Extracts `session.model` from a WebRTC `/realtime/calls` JSON or multipart body so `app.models` allowlists work cleanly. */
+async function realtimeCallModel(body: Body, contentType: string): Promise<string | undefined> {
+  if (body.kind !== "buffered") return undefined;
+  const extractFromJson = (text: string): string | undefined => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (typeof parsed !== "object" || parsed === null) return undefined;
+      const obj = parsed as { model?: unknown; session?: unknown };
+      if (typeof obj.model === "string" && obj.model.trim() !== "") return obj.model.trim();
+      if (typeof obj.session === "object" && obj.session !== null) {
+        const sm = (obj.session as { model?: unknown }).model;
+        if (typeof sm === "string" && sm.trim() !== "") return sm.trim();
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const ct = contentType.toLowerCase();
+  if (ct.includes("multipart/form-data")) {
+    try {
+      const form = await new Response(body.bytes, { headers: { "content-type": contentType } }).formData();
+      const sessionPart = form.get("session");
+      if (typeof sessionPart === "string") return extractFromJson(sessionPart);
+      if (sessionPart instanceof Blob) return extractFromJson(await sessionPart.text());
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+  const start = skipJsonWhitespace(body.bytes, 0);
+  if (body.bytes[start] !== 0x7b) return undefined;
+  return extractFromJson(new TextDecoder().decode(body.bytes));
+}
+
 function guessStyle(path: string): ApiStyle {
   return /\/messages(\/|$)/.test(path) ? "anthropic" : "openai";
 }
@@ -1075,6 +1110,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
+  if (model === undefined && app.provider === "codex" && req.method.toUpperCase() === "POST" && /^(?:\/backend-api)?(?:\/codex)?(?:\/v1)?\/realtime\/calls\/?$/i.test(rest)) {
+    model = await realtimeCallModel(body, req.headers.get("content-type") ?? "");
+  }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   // Use the cached live model list for thinking-level mapping; on a cold or invalidated cache,
@@ -1802,10 +1840,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         return res;
       };
       let res = await checkedSend();
-      if (res.status === 401 && adapter.refreshable && !side) {
+      const allowRefresh401 = !side || (route?.kind === "upstream" && route.refreshOn401 === true);
+      if (res.status === 401 && adapter.refreshable && allowRefresh401) {
         try {
           cred = await deps.creds.refreshAfter401(app.provider, ident, cred.accessToken);
         } catch (err) {
+          if (side) {
+            recordAttempt(res.status, res.status >= 400);
+            return res;
+          }
           if (err instanceof RefreshCooldownError || err instanceof NotRefreshableError) {
             if ((app.target.kind === "pool" && replayable) || codeAssist) {
               // A pool member whose refresh cannot run is held back and the next member tries the request. A Code Assist call never
