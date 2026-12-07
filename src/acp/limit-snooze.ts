@@ -21,6 +21,8 @@ export const MCP_SERVER_NAME = "t3-code";
 export const RESUME_DELAY_MS = 30_000;
 /** A reset at least this far away is a long usage-limit sleep, not a short burst retry. Two minutes. */
 export const IN_TURN_LIMIT_MIN_MS = 120_000;
+/** Tolerance window when deduplicating snoozes for the same session (covers retry-delay rounding and clock drift). */
+export const SNOOZE_DEDUPE_WINDOW_MS = IN_TURN_LIMIT_MIN_MS;
 /** A reset later than this is not trusted (a wrong clock or text): no snooze. */
 export const MAX_RESET_MS = 8 * 24 * 3600_000;
 export const RESUME_PROMPT = "The usage limit has reset. Continue the task from where you stopped.";
@@ -70,12 +72,22 @@ export function resetFromText(text: string, nowMs: number): Date | undefined {
   return Number.isNaN(at.getTime()) || at.getTime() <= nowMs || at.getTime() > nowMs + MAX_RESET_MS ? undefined : at;
 }
 
+/** Fallback reset time from a kimi-code retry notice (`in 302698s · ...`) when 240-char truncation clips `Resets at`. */
+export function resetFromRetryDelay(text: string, nowMs: number): Date | undefined {
+  const m = /(?:^|[\n·]\s*)in (\d+)s(?=\s*·)/.exec(text);
+  if (!m) return undefined;
+  const ms = Number(m[1]) * 1000;
+  return !Number.isFinite(ms) || ms <= IN_TURN_LIMIT_MIN_MS || ms > MAX_RESET_MS ? undefined : new Date(nowMs + ms);
+}
+
 export interface LimitFailure {
   /** The text the client would show. */
   text: string;
   status?: number;
   /** Agent error code (`provider.rate_limit`) or the JSON-RPC error code as text. */
   code?: string;
+  /** Explicit reset time when the agent truncated its trailing `Resets at <ISO>Z` text. */
+  resetAt?: Date;
 }
 
 const USAGE_LIMIT_TEXT = /(?:you['’]ve hit your (?:\d+(?:\.\d+)?[- ]hour|weekly|usage|rate) limit|usage limit (?:reached|exhausted)|subscription (?:usage )?limit (?:reached|exhausted))/i;
@@ -207,13 +219,18 @@ interface Scheduled {
   taskId: string;
   runAtMs: number;
   endpoint: McpEndpoint;
-  key: string;
+}
+
+interface ActiveSnooze {
+  resetMs: number;
+  clearOnSuccess: boolean;
 }
 
 /** Keeps the MCP endpoint of each session and snoozes plus schedules a resume once per failure. */
 export class LimitSnoozer {
   private readonly endpoints = new Map<string, McpEndpoint>();
-  private readonly done = new Set<string>();
+  /** The active snooze per session so shifted retry delays and exact turn-end resets do not double-snooze. */
+  private readonly activeSnooze = new Map<string, ActiveSnooze>();
   /** The resume task of each session, until it runs or a prompt succeeds first. */
   private readonly scheduled = new Map<string, Scheduled>();
   private readonly caller: McpCaller;
@@ -226,25 +243,36 @@ export class LimitSnoozer {
     return this.opts.now?.() ?? Date.now();
   }
 
+  /** True when `sessionId` already has a future snooze that covers `resetMs` within the dedupe window. */
+  private isDuplicateSnooze(sessionId: string, resetMs: number, nowMs: number): boolean {
+    const active = this.activeSnooze.get(sessionId);
+    return active !== undefined && active.resetMs > nowMs && resetMs <= active.resetMs + SNOOZE_DEDUPE_WINDOW_MS;
+  }
+
   setEndpoint(sessionId: string, endpoint: McpEndpoint): void {
     this.endpoints.set(sessionId, endpoint);
+  }
+
+  getEndpoint(sessionId: string): McpEndpoint | undefined {
+    return this.endpoints.get(sessionId);
   }
 
   /** Never throws and never waits for the MCP calls: the caller's answer to the client must not be delayed. */
   onFailure(sessionId: string, failure: LimitFailure): void {
     try {
       if (!isLimitFailure(failure)) return;
-      const reset = resetFromText(failure.text, this.nowMs());
+      const nowMs = this.nowMs();
+      const reset = resetFromText(failure.text, nowMs);
       if (!reset) return;
       const endpoint = this.endpoints.get(sessionId);
       if (!endpoint) {
         this.opts.log?.("acp-relay: usage limit with a reset time, but no T3 MCP server known for this session");
         return;
       }
-      const key = `${sessionId}|${reset.toISOString()}`;
-      if (this.done.has(key)) return;
-      this.done.add(key);
-      void this.run(sessionId, endpoint, reset, key, true);
+      const resetMs = reset.getTime();
+      if (this.isDuplicateSnooze(sessionId, resetMs, nowMs)) return;
+      this.activeSnooze.set(sessionId, { resetMs, clearOnSuccess: true });
+      void this.run(sessionId, endpoint, reset, true);
     } catch {
       // never changes the answer
     }
@@ -258,17 +286,22 @@ export class LimitSnoozer {
   onInTurnLimit(sessionId: string, failure: LimitFailure): boolean {
     try {
       if (!isLimitFailure(failure)) return false;
-      const reset = resetFromText(failure.text, this.nowMs());
-      if (!reset) return false;
+      const nowMs = this.nowMs();
+      const reset =
+        resetFromText(failure.text, nowMs) ??
+        (failure.resetAt && !Number.isNaN(failure.resetAt.getTime()) && failure.resetAt.getTime() > nowMs && failure.resetAt.getTime() <= nowMs + MAX_RESET_MS
+          ? failure.resetAt
+          : undefined);
+      if (!reset || reset.getTime() - nowMs <= IN_TURN_LIMIT_MIN_MS) return false;
       const endpoint = this.endpoints.get(sessionId);
       if (!endpoint) {
         this.opts.log?.("acp-relay: in-turn usage limit with a reset time, but no T3 MCP server known for this session");
         return false;
       }
-      const key = `${sessionId}|${reset.toISOString()}`;
-      if (this.done.has(key)) return false;
-      this.done.add(key);
-      void this.run(sessionId, endpoint, reset, key, false);
+      const resetMs = reset.getTime();
+      if (this.isDuplicateSnooze(sessionId, resetMs, nowMs)) return false;
+      this.activeSnooze.set(sessionId, { resetMs, clearOnSuccess: false });
+      void this.run(sessionId, endpoint, reset, false);
       return true;
     } catch {
       // never changes the answer
@@ -282,10 +315,11 @@ export class LimitSnoozer {
    */
   onSuccess(sessionId: string): void {
     try {
+      const active = this.activeSnooze.get(sessionId);
+      if (active?.clearOnSuccess) this.activeSnooze.delete(sessionId);
       const task = this.scheduled.get(sessionId);
       if (!task) return;
       this.scheduled.delete(sessionId);
-      this.done.delete(task.key);
       if (this.nowMs() >= task.runAtMs) return;
       void this.caller
         .call(task.endpoint, "delete_scheduled_task", { scheduledTaskId: task.taskId })
@@ -297,7 +331,7 @@ export class LimitSnoozer {
   }
 
   /** `registerResume` false keeps the resume task out of the map `onSuccess` deletes from (an in-turn limit). */
-  private async run(sessionId: string, endpoint: McpEndpoint, reset: Date, key: string, registerResume: boolean): Promise<void> {
+  private async run(sessionId: string, endpoint: McpEndpoint, reset: Date, registerResume: boolean): Promise<void> {
     try {
       await this.caller.call(endpoint, "t3_thread_organize", { action: "snooze", snoozedUntil: reset.toISOString() });
       const runAtMs = reset.getTime() + RESUME_DELAY_MS;
@@ -311,7 +345,7 @@ export class LimitSnoozer {
         this.opts.log?.(`acp-relay: thread snoozed until ${reset.toISOString()}; no resume for a provider-native subagent thread`);
         return;
       }
-      if (taskId !== undefined && registerResume) this.scheduled.set(sessionId, { taskId, runAtMs, endpoint, key });
+      if (taskId !== undefined && registerResume) this.scheduled.set(sessionId, { taskId, runAtMs, endpoint });
       this.opts.log?.(`acp-relay: thread snoozed until ${reset.toISOString()}, resume scheduled`);
     } catch (err) {
       this.opts.log?.(`acp-relay: snooze or resume failed: ${ownMessage(err)}`);
