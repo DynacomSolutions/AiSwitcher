@@ -1840,6 +1840,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
             return markGatewayResponse(retry);
           }
           if (rt.kind === "upgrade") {
+            // Strip client Sec-WebSocket-Protocol before upgrade so Bun never echoes credential subprotocols in 101.
+            req.headers.delete("sec-websocket-protocol");
             const protocolHeaders = rt.protocol ? { "sec-websocket-protocol": rt.protocol } : undefined;
             if (srv.upgrade(req, { data: rt.session, ...(protocolHeaders ? { headers: protocolHeaders } : {}) } as never)) {
               logRealtimeUpgrade((line) => console.info(line), rt.session, true);

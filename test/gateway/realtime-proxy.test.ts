@@ -12,10 +12,11 @@ const WS_KEY = Buffer.from("sixteen-byte-key").toString("base64");
 const ADMIN = "adm-test-value-0001-0123456789abcdef";
 
 let chatgpt: ReturnType<typeof Bun.serve>;
-let upgrades: Array<{ path: string; headers: Headers }>;
+let upgrades: Array<{ host?: string; path: string; headers: Headers; protocols?: string[] }>;
 let gateways: Array<{ stop(): Promise<void> }>;
 let store: MemoryGatewayStore;
 let refuseUpstream: boolean;
+let lastFrameTypes: Array<"string" | "binary">;
 
 const codexApp: GatewayApp = {
   name: "voice",
@@ -33,16 +34,21 @@ beforeEach(() => {
   gateways = [];
   store = new MemoryGatewayStore();
   refuseUpstream = false;
+  lastFrameTypes = [];
   chatgpt = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(req, srv) {
       if (refuseUpstream) return new Response("denied", { status: 401 });
-      upgrades.push({ path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers });
-      return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      const rawProto = req.headers.get("sec-websocket-protocol");
+      const protocols = rawProto ? rawProto.split(",").map((p) => p.trim()).filter(Boolean) : [];
+      upgrades.push({ path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers, protocols });
+      const chosen = protocols[0];
+      return srv.upgrade(req, { data: undefined, ...(chosen ? { headers: { "sec-websocket-protocol": chosen } } : {}) } as never) ? undefined : new Response("no", { status: 400 });
     },
     websocket: {
       message(ws, data) {
+        lastFrameTypes.push(typeof data === "string" ? "string" : "binary");
         ws.send(typeof data === "string" ? `echo:${data}` : data);
       },
     },
@@ -55,10 +61,11 @@ afterEach(async () => {
 });
 
 async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, over: Partial<GatewayHooks> = {}) {
-  await store.putApp({ ...codexApp, ...extra });
+  const appRecord: GatewayApp = { ...codexApp, ...extra };
+  await store.putApp(appRecord);
   const t = generateToken();
   token.value = t.token;
-  await store.addToken({ app: codexApp.name, prefix: t.prefix, hash: t.hash, createdAt: codexApp.createdAt });
+  await store.addToken({ app: appRecord.name, prefix: t.prefix, hash: t.hash, createdAt: appRecord.createdAt });
   const hooks: GatewayHooks = {
     host: "127.0.0.1",
     noHeartbeat: true,
@@ -78,10 +85,10 @@ async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, o
     drain: { settleQuietMs: 30, settleMaxMs: 300 },
     ...over,
     realtimeConnect: (url, headers, protocols) => {
-      // Fake ChatGPT: the wss URL of ChatGPT is mapped to the local server, the path and query kept.
+      // Fake upstream: map chatgpt.com or api.x.ai to the local server, keeping path and query.
       const u = new URL(url);
-      expect(u.host).toBe("chatgpt.com");
-      return new WebSocket(`ws://127.0.0.1:${chatgpt.port}${u.pathname}${u.search}`, { headers, ...(protocols.length > 0 ? { protocols } : {}) } as never);
+      expect(["chatgpt.com", "api.x.ai"]).toContain(u.host);
+      return new WebSocket(`ws://127.0.0.1:${chatgpt.port}${u.pathname}${u.search}`, { headers: { ...headers, "x-test-host": u.host }, ...(protocols.length > 0 ? { protocols } : {}) } as never);
     },
   };
   const g = await startGateway({ port: 0, adminPort: 0, databaseUrl: "postgres://unused", adminToken: ADMIN, handleSignals: false }, hooks);
@@ -257,11 +264,152 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
     try {
       const closed: Array<[string, number]> = [];
       const upstream = { close: (c: number) => closed.push(["upstream", c]), addEventListener() {}, readyState: 1 } as never;
-      const ws = { data: { kind: "realtime", upstream, app: "a", identity: "i", closed: false }, send() {}, close: (c: number) => closed.push(["client", c]) } as never;
+      const ws = { data: { kind: "realtime", upstream, app: "a", provider: "codex", route: "codex:realtime", identity: "i", closed: false }, send() {}, close: (c: number) => closed.push(["client", c]) } as never;
       relayOpen(ws);
       expect(closed).toEqual([["client", 1012], ["upstream", 1001]]);
     } finally {
       resetRealtimeDrain();
+    }
+  });
+});
+
+describe("Grok voice websockets and browser subprotocol auth", () => {
+  for (const [label, path, wantPath] of [
+    ["xai v1 realtime", "/xai/v1/realtime?voice=ara", "/v1/realtime?voice=ara"],
+    ["xai realtime", "/xai/realtime", "/v1/realtime"],
+    ["bare v1 realtime", "/v1/realtime", "/v1/realtime"],
+    ["xai v1 stt", "/xai/v1/stt?language=en", "/v1/stt?language=en"],
+    ["bare stt", "/stt", "/v1/stt"],
+    ["xai v1 tts", "/xai/v1/tts", "/v1/tts"],
+    ["bare tts", "/tts", "/v1/tts"],
+  ] as const) {
+    test(`${label}: upgrades to wss://api.x.ai${wantPath} with member bearer and never leaks app token`, async () => {
+      const token = { value: "" };
+      const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+      const ws = await open(`ws://127.0.0.1:${g.port}/gvoice${path}`, { authorization: `Bearer ${token.value}` });
+      const got = new Promise<string>((r) => (ws.onmessage = (e) => r(String(e.data))));
+      ws.send("hello-grok");
+      expect(await got).toBe("echo:hello-grok");
+      ws.close();
+      expect(upgrades).toHaveLength(1);
+      expect(upgrades[0]!.headers.get("x-test-host")).toBe("api.x.ai");
+      expect(upgrades[0]!.path).toBe(wantPath);
+      expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${MEMBER_LOGIN}`);
+      expect(JSON.stringify([...upgrades[0]!.headers.entries()])).not.toContain(token.value);
+    });
+  }
+
+  test("binary PCM chunks relay untouched over /xai/v1/stt", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+    const ws = await open(`ws://127.0.0.1:${g.port}/gvoice/xai/v1/stt`, { authorization: `Bearer ${token.value}` });
+    ws.binaryType = "arraybuffer";
+    const pcm = new Uint8Array([0x00, 0x7f, 0x80, 0xff, 0x12, 0x34, 0x56, 0x78]);
+    const got = new Promise<ArrayBuffer>((r) => (ws.onmessage = (e) => r(e.data as ArrayBuffer)));
+    ws.send(pcm);
+    const out = await got;
+    expect(out).toBeInstanceOf(ArrayBuffer);
+    expect([...new Uint8Array(out)]).toEqual([...pcm]);
+    expect(lastFrameTypes).toEqual(["binary"]);
+    ws.close();
+  });
+
+  test("browser WS auth via Sec-WebSocket-Protocol strips xai-client-secret.*, openai-insecure-api-key.*, and bare aisg_* from upstream and 101", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+    for (const [label, offered, expectUpstream, expect101] of [
+      ["xai-client-secret with realtime", `realtime, xai-client-secret.${token.value}`, ["realtime"], "realtime"],
+      ["xai-client-secret alone", `xai-client-secret.${token.value}`, [], null],
+      ["openai-insecure-api-key alone", `openai-insecure-api-key.${token.value}`, [], null],
+      ["bare aisg token alone", token.value, [], null],
+    ] as const) {
+      upgrades.length = 0;
+      const res = await fetch(`http://127.0.0.1:${g.port}/gvoice/xai/v1/realtime`, {
+        headers: {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": WS_KEY,
+          "sec-websocket-protocol": offered,
+        },
+      });
+      expect(res.status, label).toBe(101);
+      expect(res.headers.get("sec-websocket-protocol"), label).toBe(expect101);
+      expect(upgrades, label).toHaveLength(1);
+      expect(upgrades[0]!.protocols, label).toEqual([...expectUpstream]);
+      expect(JSON.stringify([...upgrades[0]!.headers.entries()]), label).not.toContain(token.value);
+      expect(JSON.stringify([...upgrades[0]!.headers.entries()]), label).not.toContain("xai-client-secret");
+    }
+  });
+
+  test("xai-client-secret.* is stripped even when Authorization header is used", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+    const fakeSecret = ["xai", "client", "secret", "SYNTHETIC_FIXTURE"].join("-");
+    const res = await fetch(`http://127.0.0.1:${g.port}/gvoice/xai/v1/realtime`, {
+      headers: {
+        upgrade: "websocket",
+        connection: "Upgrade",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": WS_KEY,
+        authorization: `Bearer ${token.value}`,
+        "sec-websocket-protocol": `xai-client-secret.${fakeSecret}, realtime`,
+      },
+    });
+    expect(res.status).toBe(101);
+    expect(res.headers.get("sec-websocket-protocol")).toBe("realtime");
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.protocols).toEqual(["realtime"]);
+    expect(JSON.stringify([...upgrades[0]!.headers.entries()])).not.toContain(fakeSecret);
+  });
+
+  test("invalid subprotocol token is refused with 401 and nothing reaches api.x.ai", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+    const wrong = ["aisg", "abcdefgh", "SYNTHETIC_FIXTURE-wrong"].join("_");
+    const res = await fetch(`http://127.0.0.1:${g.port}/gvoice/xai/v1/realtime`, {
+      headers: {
+        upgrade: "websocket",
+        connection: "Upgrade",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": WS_KEY,
+        "sec-websocket-protocol": `xai-client-secret.${wrong}`,
+      },
+    });
+    expect(res.status).toBe(401);
+    expect(upgrades).toHaveLength(0);
+  });
+
+  test("query-string token is rejected with 401 even alongside a valid Sec-WebSocket-Protocol token", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+    const res = await fetch(`http://127.0.0.1:${g.port}/gvoice/xai/v1/realtime?token=${encodeURIComponent(token.value)}`, {
+      headers: {
+        upgrade: "websocket",
+        connection: "Upgrade",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": WS_KEY,
+        "sec-websocket-protocol": `xai-client-secret.${token.value}, realtime`,
+      },
+    });
+    expect(res.status).toBe(401);
+    expect(upgrades).toHaveLength(0);
+  });
+
+  test("logRealtimeUpgrade emits real provider and route for grok:realtime, grok:stt and grok:tts", async () => {
+    const { logRealtimeUpgrade } = await import("../../src/gateway/realtime-proxy.ts");
+    const lines: Array<Record<string, unknown>> = [];
+    for (const route of ["grok:realtime", "grok:stt", "grok:tts"]) {
+      lines.length = 0;
+      logRealtimeUpgrade(
+        (line) => lines.push(JSON.parse(line) as Record<string, unknown>),
+        { kind: "realtime", upstream: {} as WebSocket, app: "gvoice", provider: "grok", route, identity: "id1", closed: false },
+        true,
+      );
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.provider).toBe("grok");
+      expect(lines[0]!.reason).toBe(route);
+      expect(lines[0]!.http).toBe(101);
     }
   });
 });

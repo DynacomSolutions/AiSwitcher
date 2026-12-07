@@ -4,7 +4,7 @@ import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { checkCodexRedemptionFence } from "../../src/gateway/pool-reset.ts";
 import { noopMetrics, type GatewayMetrics } from "../../src/gateway/metrics.ts";
-import { claudeUsageBodyOf, routeFor } from "../../src/gateway/routes.ts";
+import { claudeUsageBodyOf, realtimeSocketUrl, routeFor } from "../../src/gateway/routes.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "../../src/gateway/types.ts";
@@ -14,6 +14,7 @@ interface Seen {
   url: string;
   headers: Headers;
   body: string;
+  bytes: Uint8Array;
 }
 
 const NOW = new Date("2026-11-02T10:00:00.000Z");
@@ -49,7 +50,8 @@ beforeEach(async () => {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
-      const s: Seen = { method: req.method, url: req.url, headers: req.headers, body: await req.text() };
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      const s: Seen = { method: req.method, url: req.url, headers: req.headers, body: new TextDecoder().decode(bytes), bytes };
       seen.push(s);
       return reply(s);
     },
@@ -1731,4 +1733,224 @@ test("side and served calls have no gateway daily limit unless AIS_GATEWAY_SIDE_
   expect(sideDailyLimitFromEnv({})).toBeUndefined();
   expect(sideDailyLimitFromEnv({ AIS_GATEWAY_SIDE_DAILY_LIMIT: "0" })).toBeUndefined();
   expect(sideDailyLimitFromEnv({ AIS_GATEWAY_SIDE_DAILY_LIMIT: "12" })).toBe(12);
+});
+
+describe("grok voice stack and client_secrets security fix", () => {
+  test("realtime/client_secrets is denied with 403 across methods, trailing slashes, casing, encoding, query params and /cli-chat-proxy", async () => {
+    const paths = [
+      "/xai/v1/realtime/client_secrets",
+      "/xai/realtime/client_secrets",
+      "/v1/realtime/client_secrets",
+      "/realtime/client_secrets",
+      "/cli-chat-proxy/v1/realtime/client_secrets",
+      "/cli-chat-proxy/realtime/client_secrets",
+      "/xai/v1/realtime/client_secrets/",
+      "/v1/realtime/client_secrets/",
+      "/cli-chat-proxy/realtime/client_secrets/",
+      "/XAI/V1/REALTIME/CLIENT_SECRETS",
+      "/V1/REALTIME/CLIENT_SECRETS",
+      "/CLI-CHAT-PROXY/REALTIME/CLIENT_SECRETS",
+      "/xai/v1/realtime/%63lient_secrets",
+      "/v1/realtime/%63lient_secrets",
+      "/cli-chat-proxy/realtime/%63lient_secrets",
+    ];
+    for (const method of ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"] as const) {
+      for (const p of paths) {
+        expect(routeFor("grok", "openai", method, p), `${method} ${p}`).toEqual({ kind: "deny", status: 403 });
+      }
+    }
+    await addApp("gv", "grok", "openai");
+    for (const [method, p] of [
+      ["POST", "/xai/v1/realtime/client_secrets"],
+      ["GET", "/xai/v1/realtime/client_secrets?foo=bar"],
+      ["DELETE", "/v1/realtime/client_secrets/?ttl=60"],
+      ["GET", "/cli-chat-proxy/realtime/client_secrets?x=1"],
+      ["POST", "/V1/REALTIME/%63lient_secrets?a=b"],
+    ] as const) {
+      const res = await call("gv", p, { method, ...(method === "POST" ? { body: "{}" } : {}) });
+      expect(res.status, `${method} ${p}`).toBe(403);
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("malformed percent-escapes on grok client_secrets paths are denied and never reach upstream", async () => {
+    const malformed = [
+      "/v1/REALTIME/client_secrets/%ZZ",
+      "/xai/v1/realtime/client_secrets/%ZZ",
+      "/cli-chat-proxy/realtime/client_secrets/%ZZ",
+    ];
+    for (const method of ["GET", "POST", "DELETE"] as const) {
+      for (const p of malformed) {
+        expect(routeFor("grok", "openai", method, p), `${method} ${p}`).toEqual({ kind: "deny", status: 404 });
+      }
+    }
+    await addApp("gv", "grok", "openai");
+    for (const [method, p] of [
+      ["POST", "/v1/REALTIME/client_secrets/%ZZ"],
+      ["GET", "/xai/v1/realtime/client_secrets/%ZZ"],
+      ["DELETE", "/cli-chat-proxy/realtime/client_secrets/%ZZ"],
+    ] as const) {
+      const res = await call("gv", p, { method, ...(method === "POST" ? { body: "{}" } : {}) });
+      expect(res.status, `${method} ${p}`).toBe(404);
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("POST stt and tts route to api.x.ai/v1/{stt|tts} as side routes with refreshOn401", () => {
+    for (const [p, want] of [
+      ["/xai/v1/stt", "https://api.x.ai/v1/stt"],
+      ["/xai/stt", "https://api.x.ai/v1/stt"],
+      ["/v1/stt", "https://api.x.ai/v1/stt"],
+      ["/stt", "https://api.x.ai/v1/stt"],
+      ["/xai/v1/tts", "https://api.x.ai/v1/tts"],
+      ["/xai/tts", "https://api.x.ai/v1/tts"],
+      ["/v1/tts", "https://api.x.ai/v1/tts"],
+      ["/tts", "https://api.x.ai/v1/tts"],
+    ] as const) {
+      expect(routeFor("grok", "openai", "POST", p), p).toEqual({ kind: "upstream", url: want, side: true, refreshOn401: true });
+    }
+  });
+
+  test("realtimeSocketUrl supports grok realtime, stt and tts paths and rejects client_secrets", () => {
+    for (const [p, want] of [
+      ["/xai/v1/realtime", "wss://api.x.ai/v1/realtime"],
+      ["/xai/realtime", "wss://api.x.ai/v1/realtime"],
+      ["/v1/realtime", "wss://api.x.ai/v1/realtime"],
+      ["/realtime", "wss://api.x.ai/v1/realtime"],
+      ["/xai/v1/stt", "wss://api.x.ai/v1/stt"],
+      ["/xai/stt", "wss://api.x.ai/v1/stt"],
+      ["/v1/stt", "wss://api.x.ai/v1/stt"],
+      ["/stt", "wss://api.x.ai/v1/stt"],
+      ["/xai/v1/tts", "wss://api.x.ai/v1/tts"],
+      ["/xai/tts", "wss://api.x.ai/v1/tts"],
+      ["/v1/tts", "wss://api.x.ai/v1/tts"],
+      ["/tts", "wss://api.x.ai/v1/tts"],
+    ] as const) {
+      expect(realtimeSocketUrl("grok", p), p).toBe(want);
+    }
+    expect(realtimeSocketUrl("grok", "/xai/v1/realtime/client_secrets")).toBeUndefined();
+    expect(realtimeSocketUrl("grok", "/cli-chat-proxy/v1/realtime")).toBeUndefined();
+    expect(realtimeSocketUrl("grok", "/xai/v1/chat/completions")).toBeUndefined();
+  });
+
+  test("POST /xai/v1/stt forwards multipart audio to api.x.ai and bypasses model allowlist", async () => {
+    await addApp("gv", "grok", "openai", { models: ["grok-only-chat"] });
+    reply = () => Response.json({ text: "hello world" });
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/wav" }), "clip.wav");
+    const res = await call("gv", "/xai/v1/stt", { method: "POST", body: form });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ text: "hello world" });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.headers.get("x-orig-host")).toBe("api.x.ai");
+    expect(new URL(seen[0]!.url).pathname).toBe("/v1/stt");
+  });
+
+  test("POST /xai/v1/tts binary audio/* and application/octet-stream responses pass untouched without tap_miss", async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    deps.log = (line) => {
+      try {
+        logs.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        // ignore
+      }
+    };
+    await addApp("gv", "grok", "openai");
+    const audioBytes = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01, 0x02, 0x03, 0x04]);
+    for (const ct of ["audio/mpeg", "audio/wav", "application/octet-stream"]) {
+      logs.length = 0;
+      reply = () => new Response(audioBytes, { status: 200, headers: { "content-type": ct } });
+      const res = await call("gv", "/xai/v1/tts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "hi", voice: "ara" }) });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe(ct);
+      expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([...audioBytes]);
+      const reqLog = logs.find((l) => l.event === "request");
+      expect(reqLog).toBeDefined();
+      expect(reqLog!.tap).toBeUndefined();
+      expect(reqLog!.responseShape).toBeUndefined();
+    }
+  });
+
+  test("POST /xai/v1/tts performs 1-shot locked 401 refresh and retry on expired OIDC token", async () => {
+    await addApp("gv", "grok", "openai", { target: { kind: "pin", identity: "a" } });
+    const refreshed = ["tok", "refreshed", "SYNTHETIC_FIXTURE"].join("-");
+    deps.creds = {
+      get: async (_p: string, identity: string) => ({ identity, accessToken: "tok-expired-SYNTHETIC_FIXTURE" }),
+      refreshAfter401: async () => {
+        refreshCalls += 1;
+        return { identity: "a", accessToken: refreshed };
+      },
+    } as unknown as GatewayDeps["creds"];
+    const audioBytes = new Uint8Array([0x49, 0x44, 0x33, 0x04]);
+    reply = (s) => (s.headers.get("authorization") === `Bearer ${refreshed}`
+      ? new Response(audioBytes, { status: 200, headers: { "content-type": "audio/mpeg" } })
+      : new Response("expired", { status: 401 }));
+    const res = await call("gv", "/xai/v1/tts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "hi" }) });
+    expect(res.status).toBe(200);
+    expect(refreshCalls).toBe(1);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-expired-SYNTHETIC_FIXTURE");
+    expect(seen[1]!.headers.get("authorization")).toBe(`Bearer ${refreshed}`);
+    expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([...audioBytes]);
+  });
+
+  test("POST /xai/v1/stt performs 1-shot 401 refresh and retry preserving multipart/form-data boundary and binary bytes", async () => {
+    await addApp("gv", "grok", "openai", { target: { kind: "pin", identity: "a" } });
+    const refreshed = ["tok", "refreshed", "SYNTHETIC_FIXTURE"].join("-");
+    deps.creds = {
+      get: async (_p: string, identity: string) => ({ identity, accessToken: "tok-expired-SYNTHETIC_FIXTURE" }),
+      refreshAfter401: async () => {
+        refreshCalls += 1;
+        return { identity: "a", accessToken: refreshed };
+      },
+    } as unknown as GatewayDeps["creds"];
+    const boundary = "----AISGrokSttBoundary7MA4YWxkTrZu0gW";
+    const enc = new TextEncoder();
+    const head = enc.encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\nContent-Type: audio/wav\r\n\r\n`,
+    );
+    const binaryAudio = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0xff, 0x00, 0xfe, 0x80, 0x01, 0x02]);
+    const tail = enc.encode(`\r\n--${boundary}--\r\n`);
+    const payload = new Uint8Array(head.length + binaryAudio.length + tail.length);
+    payload.set(head, 0);
+    payload.set(binaryAudio, head.length);
+    payload.set(tail, head.length + binaryAudio.length);
+
+    reply = (s) => (s.headers.get("authorization") === `Bearer ${refreshed}`
+      ? Response.json({ text: "replayed audio" })
+      : new Response("expired", { status: 401 }));
+    const contentType = `multipart/form-data; boundary=${boundary}`;
+    const res = await call("gv", "/xai/v1/stt", {
+      method: "POST",
+      headers: { "content-type": contentType },
+      body: payload,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ text: "replayed audio" });
+    expect(refreshCalls).toBe(1);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-expired-SYNTHETIC_FIXTURE");
+    expect(seen[1]!.headers.get("authorization")).toBe(`Bearer ${refreshed}`);
+    expect(seen[0]!.headers.get("content-type")).toBe(contentType);
+    expect(seen[1]!.headers.get("content-type")).toBe(contentType);
+    expect([...seen[0]!.bytes]).toEqual([...payload]);
+    expect([...seen[1]!.bytes]).toEqual([...payload]);
+  });
+
+  test("POST /xai/v1/tts passes 401 through when refreshAfter401 hits cooldown without pool failover", async () => {
+    const { RefreshCooldownError } = await import("../../src/gateway/credentials.ts");
+    await addApp("gv", "grok", "openai");
+    deps.creds = {
+      get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }),
+      refreshAfter401: async () => {
+        refreshCalls += 1;
+        throw new RefreshCooldownError("grok", "a");
+      },
+    } as unknown as GatewayDeps["creds"];
+    reply = () => new Response("expired", { status: 401 });
+    const res = await call("gv", "/xai/v1/tts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "hi" }) });
+    expect(res.status).toBe(401);
+    expect(refreshCalls).toBe(1);
+    expect(seen).toHaveLength(1);
+  });
 });

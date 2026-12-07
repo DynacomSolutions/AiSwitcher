@@ -53,7 +53,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  *   which are denied with 403.
  */
 export type Route =
-  | { kind: "upstream"; url: string; side: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
+  | { kind: "upstream"; url: string; side: boolean; /** Allow one locked 401 refresh and retry on this side route (used by Grok speech routes whose OIDC token may expire). */ refreshOn401?: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
   | { kind: "serve"; name: ServedName }
   | { kind: "account"; op: AccountOp; url: string; /** false: not counted against the daily side limit (telemetry and the like). */ count?: false }
   | { kind: "deny"; status: 403 | 404; /** A Gemini refusal: the family, slug and reason that the answer body names. */ refusal?: SurfaceRefusal };
@@ -229,13 +229,20 @@ export function grokHostOf(n: ReturnType<typeof normalisePath>): { base: string;
  * `/chat/completions` takes the model path (ledger, caps, pool pick and failover).
  */
 function grokHostRoute(m: string, path: string, orig: string, base: string): Route {
+  if (/^(?:\/v1)?\/realtime\/client_secrets(?:\/|$)/.test(path)) return { kind: "deny", status: 403 };
   if (m === "GET") {
     const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
     if (models) return { kind: "upstream", url: `${base}/models${models[1] ?? ""}`, side: true, models: models[1] === undefined ? "list" : "one" };
     if (/^(?:\/v1)?\/billing$/.test(path)) return { kind: "account", op: "forward", url: `${base}/billing` };
     if (/^(?:\/v1)?\/api-key$/.test(path)) return { kind: "upstream", url: `${base}/api-key`, side: true };
   }
-  if (m === "POST" && /^(?:\/v1)?\/tokenize-text$/.test(path)) return { kind: "upstream", url: `${base}/tokenize-text`, side: true };
+  if (m === "POST") {
+    if (/^(?:\/v1)?\/tokenize-text$/.test(path)) return { kind: "upstream", url: `${base}/tokenize-text`, side: true };
+    if (base === GROK_XAI_BASE) {
+      const speech = /^(?:\/v1)?\/(stt|tts)$/.exec(path);
+      if (speech) return { kind: "upstream", url: `${GROK_XAI_BASE}/${speech[1]}`, side: true, refreshOn401: true };
+    }
+  }
   return { kind: "upstream", url: `${base}${orig}`, side: false };
 }
 
@@ -258,7 +265,7 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const m = method.toUpperCase();
   const strip = stripTrailingSlash;
   const { orig, n, path: classified } = classifiedPath(rest);
-  const strict = provider === "claude" || provider === "codex";
+  const strict = provider === "claude" || provider === "codex" || provider === "grok";
   // The gateway's own meta path, for every provider and every style (`anthropic`, `openai`, `gemini`), before any provider table: never forwarded upstream.
   if (classified === APP_STYLE_PATH) return m === "GET" ? { kind: "serve", name: "app-style" } : { kind: "deny", status: 404 };
   if (provider === "gemini") {
@@ -382,6 +389,7 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
       return { kind: "account", op: orgSegmentIndex(path.split("/")) >= 0 ? "claude-org" : "forward", url: `https://api.anthropic.com${orig}`, ...(CLAUDE_UNCOUNTED.test(path) ? { count: false as const } : {}) };
     }
   }
+  if (provider === "grok" && /^(?:\/v1)?\/realtime\/client_secrets(?:\/|$)/.test(path)) return { kind: "deny", status: 403 };
   if (m === "POST") {
     if (provider === "kimi") {
       const k = /^(?:\/v1)?\/(search|fetch)$/.exec(path);
@@ -390,6 +398,10 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
     if (provider === "codex") {
       if (/^(?:\/v1)?\/audio\/transcriptions$|^\/transcribe$/.test(path)) return { kind: "upstream", url: `${CODEX_BACKEND}/transcribe`, side: true };
       if (/^(?:\/api\/codex|\/wham)?\/rate-limit-reset-credits\/consume$/.test(path)) return { kind: "account", op: "codex-consume", url: `${CODEX_BACKEND}/wham/rate-limit-reset-credits/consume` };
+    }
+    if (provider === "grok") {
+      const speech = /^(?:\/v1)?\/(stt|tts)$/.exec(path);
+      if (speech) return { kind: "upstream", url: `${GROK_XAI_BASE}/${speech[1]}`, side: true, refreshOn401: true };
     }
   }
   if (provider === "codex" && m !== "GET" && m !== "HEAD" && CODEX_MODEL_WRITE.test(path)) return { kind: "upstream", url: `${CODEX_BACKEND}${orig}`, side: false };
@@ -417,15 +429,23 @@ export function chatgptCallerRoute(route: Route | undefined, app: string, header
 }
 
 /**
- * A websocket upgrade of a codex app that names a realtime route (voice): `realtime` under the ChatGPT backend (`/backend-api/...`)
- * or under the codex base (`/v1/realtime`, `/codex/v1/realtime`, the URL codex builds from the provider base). Returns the
- * `wss://` URL on ChatGPT, or undefined when the path is no realtime route. The path is matched in its normal form and sent as
- * the client spelled it; the query is added by the caller. Not proven against the live ChatGPT host (see docs/agents/gateway.md).
+ * A websocket upgrade of a codex or grok app that names a voice/realtime route:
+ * - codex: `realtime` under the ChatGPT backend (`/backend-api/...`) or under the codex base (`/v1/realtime`, `/codex/v1/realtime`).
+ * - grok: `/xai/(v1/)?realtime|stt|tts` or bare `/(v1/)?realtime|stt|tts` -> `wss://api.x.ai/v1/{realtime|stt|tts}`.
+ * Returns the `wss://` URL, or undefined when the path is no realtime/voice socket route. The query is added by the caller.
  */
 export function realtimeSocketUrl(provider: GatewayProvider, rest: string): string | undefined {
-  if (provider !== "codex") return undefined;
+  if (provider !== "codex" && provider !== "grok") return undefined;
   const { n } = classifiedPath(rest);
   if (!n) return undefined;
+  if (provider === "grok") {
+    const tail = n.nsegs[1] === "xai" ? n.nsegs.slice(2) : n.nsegs.slice(1);
+    const endpoint = tail[0] === "v1" ? tail.slice(1) : tail;
+    if (endpoint.length !== 1) return undefined;
+    const name = endpoint[0];
+    if (name !== "realtime" && name !== "stt" && name !== "tts") return undefined;
+    return `${GROK_XAI_BASE.replace(/^https:/, "wss:")}/${name}`;
+  }
   const backend = n.nsegs[1] === "backend-api";
   const from = backend ? 2 : 1;
   const tail = n.nsegs.slice(from);
