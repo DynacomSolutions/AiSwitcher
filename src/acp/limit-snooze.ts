@@ -19,6 +19,8 @@ const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim
 
 export const MCP_SERVER_NAME = "t3-code";
 export const RESUME_DELAY_MS = 30_000;
+/** A reset at least this far away is a long usage-limit sleep, not a short burst retry. Two minutes. */
+export const IN_TURN_LIMIT_MIN_MS = 120_000;
 /** A reset later than this is not trusted (a wrong clock or text): no snooze. */
 export const MAX_RESET_MS = 8 * 24 * 3600_000;
 export const RESUME_PROMPT = "The usage limit has reset. Continue the task from where you stopped.";
