@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ExternalLink,
+  Hand,
   MessageSquare,
   Mic,
   MicOff,
@@ -9,11 +10,14 @@ import {
   PanelRightOpen,
   Phone,
   PhoneOff,
+  Play,
   Plus,
   Radio,
   Send,
   Sparkles,
   Trash2,
+  Users,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -25,15 +29,18 @@ import {
   formatT3DeltaUpdate,
   paletteById,
   providerLabel,
+  roomModeLabel,
   shortModelName,
   stateLabel,
   type MicMode,
+  type RoomMode,
   type VoiceAgentSlot,
+  type VoiceRoomSnapshot,
   type VoiceState,
   type VoiceTranscriptItem,
 } from "@/features/voice/model";
 import { VoiceAuraCanvas } from "@/features/voice/VoiceAuraCanvas";
-import { VoiceSessionEngine } from "@/features/voice/voice-engine";
+import { MAX_AGENT_HOPS, VoiceRoomEngine } from "@/features/voice/voice-engine";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceT3Message } from "@/types/api";
@@ -42,21 +49,50 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
+  agents: {},
+  speakingAgentId: null,
+  roomMode: "round-table",
+  agentHopCount: 0,
+  maxAgentHops: MAX_AGENT_HOPS,
+  hopsExhausted: false,
+};
+
+function agentStatusBadge(state: VoiceState): string | null {
+  switch (state) {
+    case "connecting":
+      return "joining";
+    case "listening":
+      return "listening";
+    case "thinking":
+      return "thinking";
+    case "speaking":
+      return "speaking";
+    case "error":
+      return "error";
+    default:
+      return null;
+  }
+}
+
 export function VoicePage() {
   const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => createDefaultAgents());
-  const [activeAgentId, setActiveAgentId] = useState<string>("agent-grok-eve");
-  const [voiceState, setVoiceState] = useState<VoiceState>("idle");
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [focusedAgentId, setFocusedAgentId] = useState<string>("agent-grok-eve");
+  const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [micMode, setMicMode] = useState<MicMode>("open");
+  const [roomMode, setRoomMode] = useState<RoomMode>("round-table");
   const [pttActive, setPttActive] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true,
+  );
   const [drawerTab, setDrawerTab] = useState<"voice" | "t3">("voice");
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
   const [selectedThreadId, setSelectedThreadId] = useState<string>("");
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
-  const [liveCaption, setLiveCaption] = useState<string>("");
+  const [liveCaption, setLiveCaption] = useState<{ speaker?: string; text: string } | null>(null);
   const [quickSendText, setQuickSendText] = useState<string>("");
   const [sendingToT3, setSendingToT3] = useState(false);
   const [analysers, setAnalysers] = useState<{ input: AnalyserNode | null; output: AnalyserNode | null }>({
@@ -103,6 +139,53 @@ export function VoicePage() {
     [threads, effectiveThreadId],
   );
 
+  // Derived room states (computed directly during render, no redundant effects)
+  const joinedAgents = useMemo(
+    () =>
+      agents.filter((a) => {
+        const st = roomSnapshot.agents[a.id]?.state ?? "idle";
+        return st !== "idle" && st !== "error";
+      }),
+    [agents, roomSnapshot.agents],
+  );
+  const isAnyConnected = joinedAgents.length > 0;
+
+  const speakingAgent = useMemo(
+    () => (roomSnapshot.speakingAgentId ? agents.find((a) => a.id === roomSnapshot.speakingAgentId) ?? null : null),
+    [agents, roomSnapshot.speakingAgentId],
+  );
+
+  const focusedAgent = useMemo(
+    () =>
+      speakingAgent ??
+      agents.find((a) => a.id === focusedAgentId) ??
+      joinedAgents[0] ??
+      agents[0],
+    [speakingAgent, agents, focusedAgentId, joinedAgents],
+  );
+
+  const overallVoiceState: VoiceState = useMemo(() => {
+    const states = agents.map((a) => roomSnapshot.agents[a.id]?.state ?? "idle");
+    if (states.includes("speaking")) return "speaking";
+    if (states.includes("thinking")) return "thinking";
+    if (states.includes("connecting")) return "connecting";
+    if (states.includes("listening")) return "listening";
+    if (states.includes("error")) return "error";
+    return "idle";
+  }, [agents, roomSnapshot.agents]);
+
+  const primaryPalette = useMemo(() => paletteById(focusedAgent?.paletteId), [focusedAgent]);
+
+  const secondaryPalettes = useMemo(
+    () =>
+      joinedAgents
+        .filter((a) => a.id !== focusedAgent?.id)
+        .map((a) => paletteById(a.paletteId)),
+    [joinedAgents, focusedAgent?.id],
+  );
+
+  const isSomeoneBusy = overallVoiceState === "speaking" || overallVoiceState === "thinking";
+
   const threadDetailQuery = useQuery({
     queryKey: ["voice-t3-thread-detail", effectiveThreadId, effectiveEnvId],
     queryFn: () =>
@@ -111,7 +194,7 @@ export function VoicePage() {
         limit: 30,
       }),
     enabled: t3Configured && effectiveThreadId.length > 0,
-    refetchInterval: voiceState !== "idle" ? 4_000 : 12_000,
+    refetchInterval: isAnyConnected ? 4_000 : 12_000,
   });
 
   const t3Messages: VoiceT3Message[] = threadDetailQuery.data?.messages ?? [];
@@ -119,18 +202,11 @@ export function VoicePage() {
   const codexVoices = codexVoicesQuery.data?.voices ?? [];
   const gatewayApps = configQuery.data?.apps ?? [];
 
-  const activeAgent = useMemo(
-    () => agents.find((a) => a.id === activeAgentId) ?? agents[0],
-    [agents, activeAgentId],
-  );
-  const activePalette = useMemo(() => paletteById(activeAgent?.paletteId), [activeAgent]);
-  const isConnected = voiceState !== "idle" && voiceState !== "error";
-
-  const engineRef = useRef<VoiceSessionEngine | null>(null);
+  const engineRef = useRef<VoiceRoomEngine | null>(null);
   const seenT3MessageIdsRef = useRef<Set<string>>(new Set());
   const lastThreadKeyRef = useRef<string>("");
   const latestContextRef = useRef({
-    activeAgent,
+    focusedAgent,
     agents,
     activeThreadSummary,
     t3Messages,
@@ -138,9 +214,12 @@ export function VoicePage() {
     effectiveThreadId,
     effectiveEnvId,
     t3Configured,
+    roomMode,
+    micMode,
+    muted,
   });
   latestContextRef.current = {
-    activeAgent,
+    focusedAgent,
     agents,
     activeThreadSummary,
     t3Messages,
@@ -148,6 +227,9 @@ export function VoicePage() {
     effectiveThreadId,
     effectiveEnvId,
     t3Configured,
+    roomMode,
+    micMode,
+    muted,
   };
 
   const refetchThreadDetailRef = useRef(threadDetailQuery.refetch);
@@ -185,7 +267,7 @@ export function VoicePage() {
       return { ok: true, detail: "Posted to T3 Code thread" };
     } catch (err) {
       const detail = err instanceof Error ? err.message : "Failed to send to T3 thread";
-      toast.error(detail);
+      setErrorBanner(detail);
       return { ok: false, detail };
     } finally {
       setSendingToT3(false);
@@ -195,16 +277,15 @@ export function VoicePage() {
   const postToT3ThreadRef = useRef(postToT3Thread);
   postToT3ThreadRef.current = postToT3Thread;
 
-  // Manage VoiceSessionEngine external lifecycle (mount-only so React re-renders never disconnect)
+  // Manage VoiceRoomEngine external lifecycle (mount-only so React re-renders never disconnect)
   useEffect(() => {
-    const engine = new VoiceSessionEngine({
-      onStateChange: (next) => setVoiceState(next),
-      onError: (msg) => {
-        setErrorMessage(msg);
-        toast.error(msg);
+    const engine = new VoiceRoomEngine({
+      onSnapshotChange: (snap) => setRoomSnapshot(snap),
+      onError: (_agentId, agentName, msg) => {
+        setErrorBanner(`${agentName}: ${msg}`);
       },
       onUserTranscript: (text) => {
-        setLiveCaption(text);
+        setLiveCaption({ speaker: "You", text });
         setTranscript((prev) => [
           ...prev,
           {
@@ -215,10 +296,10 @@ export function VoicePage() {
           },
         ]);
       },
-      onAssistantTranscript: (text, isFinal) => {
-        setLiveCaption(text);
+      onAssistantTranscript: (agentId, text, isFinal) => {
+        const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        setLiveCaption({ speaker: speaker?.name ?? "Agent", text });
         if (!isFinal) return;
-        const current = latestContextRef.current.activeAgent;
         setTranscript((prev) => [
           ...prev,
           {
@@ -226,16 +307,16 @@ export function VoicePage() {
             role: "assistant",
             text,
             createdAt: new Date().toISOString(),
-            agentId: current?.id,
-            agentName: current?.name,
-            provider: current?.provider,
-            paletteId: current?.paletteId,
+            agentId: speaker?.id ?? agentId,
+            agentName: speaker?.name ?? "Voice Agent",
+            provider: speaker?.provider,
+            paletteId: speaker?.paletteId,
           },
         ]);
       },
-      onToolSendToThread: async (text) => {
-        const current = latestContextRef.current.activeAgent;
-        return postToT3ThreadRef.current(text, current?.name);
+      onToolSendToThread: async (agentId, text) => {
+        const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        return postToT3ThreadRef.current(text, speaker?.name);
       },
       onAnalysersReady: (input, output) => {
         setAnalysers({ input, output });
@@ -243,12 +324,12 @@ export function VoicePage() {
     });
     engineRef.current = engine;
     return () => {
-      engine.disconnect();
+      engine.disconnectAll();
       engineRef.current = null;
     };
   }, []);
 
-  // Inject new T3 thread turns into the active voice session when polling detects updates
+  // Inject new T3 thread turns into all joined voice agents when polling detects updates
   const loadedThreadId = threadDetailQuery.data?.thread?.id ?? "";
   useEffect(() => {
     if (!effectiveThreadId || !threadDetailQuery.data || loadedThreadId !== effectiveThreadId) {
@@ -280,17 +361,17 @@ export function VoicePage() {
       })),
     ]);
 
-    if (voiceState !== "idle" && voiceState !== "error") {
+    if (isAnyConnected) {
       const updatePrompt = formatT3DeltaUpdate(fresh);
       if (updatePrompt) {
-        engineRef.current?.injectContextUpdate(updatePrompt);
+        engineRef.current?.injectContextUpdate(updatePrompt, latestContextRef.current.focusedAgent?.id);
       }
     }
-  }, [t3Messages, threadDetailQuery.data, loadedThreadId, effectiveEnvId, effectiveThreadId, voiceState]);
+  }, [t3Messages, threadDetailQuery.data, loadedThreadId, effectiveEnvId, effectiveThreadId, isAnyConnected]);
 
   // Spacebar shortcut for push-to-talk when connected in PTT mode
   useEffect(() => {
-    if (micMode !== "ptt" || !isConnected) return;
+    if (micMode !== "ptt" || !isAnyConnected) return;
     const isEditable = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
@@ -316,81 +397,112 @@ export function VoicePage() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [micMode, isConnected]);
+  }, [micMode, isAnyConnected]);
 
-  const connectAgent = useCallback(
-    async (agent: VoiceAgentSlot) => {
-      setErrorMessage(null);
-      const { agents: allAgents, activeThreadSummary: thread, t3Messages: msgs, transcript: history } = latestContextRef.current;
-      const instructions = buildThreadContextPrompt({
-        activeAgent: agent,
-        allAgents,
-        thread,
-        t3Messages: msgs,
-        voiceTranscript: history,
-      });
-      await engineRef.current?.connect({
-        provider: agent.provider,
-        model: agent.model,
-        voice: agent.voice,
-        app: agent.app,
-        instructions,
-        micMode,
-        muted,
-      });
-    },
-    [micMode, muted],
-  );
+  const joinAgent = useCallback(async (agent: VoiceAgentSlot) => {
+    setErrorBanner(null);
+    setFocusedAgentId(agent.id);
+    const {
+      agents: allAgents,
+      activeThreadSummary: thread,
+      t3Messages: msgs,
+      transcript: history,
+      roomMode: currentRoomMode,
+      micMode: currentMicMode,
+      muted: currentMuted,
+    } = latestContextRef.current;
 
-  const handleToggleConnect = async () => {
-    if (!activeAgent) return;
-    if (isConnected) {
-      engineRef.current?.disconnect();
-      return;
-    }
-    await connectAgent(activeAgent);
+    const instructions = buildThreadContextPrompt({
+      activeAgent: agent,
+      allAgents,
+      roomMode: currentRoomMode,
+      thread,
+      t3Messages: msgs,
+      voiceTranscript: history,
+    });
+
+    setTranscript((prev) => [
+      ...prev,
+      {
+        id: makeId("join"),
+        role: "system",
+        text: `${agent.name} joined the voice room (${providerLabel(agent.provider)}, ${agent.voice})`,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+
+    await engineRef.current?.joinAgent({
+      agent,
+      instructions,
+      micMode: currentMicMode,
+      muted: currentMuted,
+      roomMode: currentRoomMode,
+    });
+  }, []);
+
+  const handleLeaveAgent = (agent: VoiceAgentSlot) => {
+    engineRef.current?.leaveAgent(agent.id);
+    setTranscript((prev) => [
+      ...prev,
+      {
+        id: makeId("leave"),
+        role: "system",
+        text: `${agent.name} left the voice room`,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
   };
 
-  const handleSelectAgent = async (agent: VoiceAgentSlot) => {
-    if (agent.id === activeAgent?.id) return;
-    setActiveAgentId(agent.id);
-    if (isConnected) {
-      setTranscript((prev) => [
-        ...prev,
-        {
-          id: makeId("handoff"),
-          role: "system",
-          text: `Handing off conversation to ${agent.name} (${providerLabel(agent.provider)}, ${agent.voice})`,
-          createdAt: new Date().toISOString(),
-        },
-      ]);
-      await connectAgent(agent);
+  const handleToggleConnect = async () => {
+    if (isAnyConnected) {
+      engineRef.current?.disconnectAll();
+      return;
+    }
+    const target = focusedAgent ?? agents[0];
+    if (target) {
+      await joinAgent(target);
+    }
+  };
+
+  const handleJoinAll = async () => {
+    const idleAgents = agents.filter((a) => {
+      const st = roomSnapshot.agents[a.id]?.state ?? "idle";
+      return st === "idle" || st === "error";
+    });
+    await Promise.all(idleAgents.map((a) => joinAgent(a)));
+  };
+
+  const handleAgentPillClick = async (agent: VoiceAgentSlot) => {
+    const st = roomSnapshot.agents[agent.id]?.state ?? "idle";
+    const isJoined = st !== "idle" && st !== "error";
+    if (!isJoined) {
+      await joinAgent(agent);
+      return;
+    }
+    setFocusedAgentId(agent.id);
+    if (st === "listening" || st === "thinking") {
+      engineRef.current?.triggerAgent(agent.id);
     }
   };
 
   const handleRemoveAgent = (id: string) => {
     if (agents.length <= 1) return;
+    engineRef.current?.leaveAgent(id);
     const nextList = agents.filter((a) => a.id !== id);
     setAgents(nextList);
     latestContextRef.current.agents = nextList;
-    if (activeAgentId === id) {
-      const fallback = nextList[0];
-      setActiveAgentId(fallback.id);
-      latestContextRef.current.activeAgent = fallback;
-      if (isConnected) {
-        connectAgent(fallback).catch(() => undefined);
-      }
+    if (focusedAgentId === id) {
+      setFocusedAgentId(nextList[0].id);
     }
   };
 
   const handleAddAgent = (agent: VoiceAgentSlot) => {
     const nextList = [...agents, agent];
     setAgents(nextList);
-    setActiveAgentId(agent.id);
+    setFocusedAgentId(agent.id);
     latestContextRef.current.agents = nextList;
-    latestContextRef.current.activeAgent = agent;
-    if (isConnected) {
-      connectAgent(agent).catch(() => undefined);
+    if (isAnyConnected) {
+      joinAgent(agent).catch(() => undefined);
     }
   };
 
@@ -407,11 +519,17 @@ export function VoicePage() {
     engineRef.current?.setMicMode(next);
   };
 
+  const handleToggleRoomMode = () => {
+    const next: RoomMode = roomMode === "round-table" ? "direct" : "round-table";
+    setRoomMode(next);
+    engineRef.current?.setRoomMode(next);
+  };
+
   const handleQuickSendSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = quickSendText.trim();
     if (!text) return;
-    const res = await postToT3Thread(text, activeAgent?.name);
+    const res = await postToT3Thread(text, focusedAgent?.name);
     if (res.ok) setQuickSendText("");
   };
 
@@ -420,15 +538,84 @@ export function VoicePage() {
     activeThreadSummary?.webUrl ??
     configQuery.data?.t3.webUrl;
 
+  const hasIdleAgents = agents.some((a) => {
+    const st = roomSnapshot.agents[a.id]?.state ?? "idle";
+    return st === "idle" || st === "error";
+  });
+
+  const renderT3Selectors = (compact: boolean) =>
+    t3Configured ? (
+      <div className={cn("flex items-center gap-2", compact ? "flex-wrap" : "flex-col items-stretch gap-2")}>
+        <select
+          aria-label="T3 machine or environment"
+          value={effectiveEnvId}
+          onChange={(e) => {
+            setSelectedEnvId(e.target.value);
+            setSelectedThreadId("");
+          }}
+          className={cn(
+            "h-8 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30",
+            compact ? "h-7 max-w-40" : "w-full",
+          )}
+        >
+          {environments.length === 0 ? (
+            <option value="">Local T3</option>
+          ) : (
+            environments.map((env) => (
+              <option key={env.id} value={env.id} className="bg-zinc-900">
+                {env.name}
+              </option>
+            ))
+          )}
+        </select>
+
+        <select
+          aria-label="T3 thread"
+          value={effectiveThreadId}
+          onChange={(e) => setSelectedThreadId(e.target.value)}
+          className={cn(
+            "h-8 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30",
+            compact ? "h-7 max-w-56" : "w-full",
+          )}
+        >
+          {threads.length === 0 ? (
+            <option value="">No threads found</option>
+          ) : (
+            threads.map((th) => (
+              <option key={th.id} value={th.id} className="bg-zinc-900">
+                {th.title}
+              </option>
+            ))
+          )}
+        </select>
+
+        {openInT3Url ? (
+          <a
+            href={openInT3Url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={cn(
+              "inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-white/8 px-2.5 text-xs font-medium text-zinc-100 transition hover:bg-white/15",
+              compact ? "h-7" : "h-8 w-full",
+            )}
+          >
+            Open in T3
+            <ExternalLink className="size-3" aria-hidden />
+          </a>
+        ) : null}
+      </div>
+    ) : null;
+
   return (
-    <div className="relative flex h-full w-full overflow-hidden bg-[#05060b] text-zinc-100">
+    <div className="relative flex h-dvh w-full overflow-hidden bg-[#090a0f] text-zinc-100">
       {/* Main full-viewport ambient stage */}
-      <div className="relative flex min-w-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Audio-reactive canvas background */}
         <div className="absolute inset-0">
           <VoiceAuraCanvas
-            state={voiceState}
-            palette={activePalette}
+            state={overallVoiceState}
+            palette={primaryPalette}
+            secondaryPalettes={secondaryPalettes}
             inputAnalyser={analysers.input}
             outputAnalyser={analysers.output}
             muted={muted}
@@ -436,196 +623,240 @@ export function VoicePage() {
         </div>
 
         {/* Top floating glass HUD */}
-        <header className="relative z-10 flex flex-wrap items-center justify-between gap-2 p-3 sm:p-4">
-          <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/10 bg-zinc-950/60 px-3 py-2 backdrop-blur-xl">
-            <div className="flex items-center gap-2 pr-1">
+        <header className="relative z-10 flex items-center justify-between gap-2 p-3 sm:p-4">
+          <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-white/10 bg-zinc-950/65 px-3 py-2 backdrop-blur-xl">
+            <div className="flex shrink-0 items-center gap-2 pr-1">
               <span
                 className="size-2 rounded-full"
                 style={{
-                  backgroundColor: activePalette.primary,
-                  boxShadow: `0 0 10px ${activePalette.glow}`,
+                  backgroundColor: primaryPalette.primary,
+                  boxShadow: `0 0 10px ${primaryPalette.glow}`,
                 }}
               />
-              <span className="text-xs font-semibold tracking-wide text-zinc-200 uppercase">Voice Agent</span>
+              <span className="text-xs font-semibold tracking-wide text-zinc-200 uppercase">Voice Room</span>
+              {joinedAgents.length > 0 ? (
+                <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
+                  {joinedAgents.length} live
+                </span>
+              ) : null}
             </div>
 
             {t3Configured ? (
-              <>
+              <div className="hidden items-center gap-2 md:flex">
                 <span aria-hidden className="h-4 w-px bg-white/12" />
-                <select
-                  aria-label="T3 machine or environment"
-                  value={effectiveEnvId}
-                  onChange={(e) => {
-                    setSelectedEnvId(e.target.value);
-                    setSelectedThreadId("");
-                  }}
-                  className="h-7 max-w-40 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30"
-                >
-                  {environments.length === 0 ? (
-                    <option value="">Local T3</option>
-                  ) : (
-                    environments.map((env) => (
-                      <option key={env.id} value={env.id} className="bg-zinc-900">
-                        {env.name}
-                      </option>
-                    ))
-                  )}
-                </select>
-
-                <select
-                  aria-label="T3 thread"
-                  value={effectiveThreadId}
-                  onChange={(e) => setSelectedThreadId(e.target.value)}
-                  className="h-7 max-w-56 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30"
-                >
-                  {threads.length === 0 ? (
-                    <option value="">No threads found</option>
-                  ) : (
-                    threads.map((th) => (
-                      <option key={th.id} value={th.id} className="bg-zinc-900">
-                        {th.title}
-                      </option>
-                    ))
-                  )}
-                </select>
-
-                {openInT3Url ? (
-                  <a
-                    href={openInT3Url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/12 bg-white/8 px-2.5 text-xs font-medium text-zinc-100 transition hover:bg-white/15"
-                  >
-                    Open in T3
-                    <ExternalLink className="size-3" aria-hidden />
-                  </a>
-                ) : null}
-              </>
+                {renderT3Selectors(true)}
+              </div>
             ) : (
-              <>
+              <div className="hidden items-center gap-2 sm:flex">
                 <span aria-hidden className="h-4 w-px bg-white/12" />
                 <span
                   className="text-xs text-zinc-400"
                   title={configQuery.data?.t3.note ?? "Set AIS_T3_API_URL to link T3 threads"}
                 >
-                  Standalone mode (T3 API not configured)
+                  Standalone mode
                 </span>
-              </>
+              </div>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {!configQuery.isLoading && configQuery.data && !configQuery.data.gatewayConfigured ? (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-950/50 px-3 py-1.5 text-xs text-amber-200 backdrop-blur-xl">
+              <div className="hidden rounded-xl border border-amber-500/30 bg-amber-950/50 px-3 py-1.5 text-xs text-amber-200 backdrop-blur-xl sm:block">
                 Gateway proxy not configured
               </div>
             ) : null}
             <button
               type="button"
               onClick={() => setDrawerOpen((v) => !v)}
-              aria-label={drawerOpen ? "Hide transcript drawer" : "Show transcript drawer"}
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-950/60 px-3 text-xs font-medium text-zinc-200 backdrop-blur-xl transition hover:bg-white/10"
+              aria-label={drawerOpen ? "Hide activity panel" : "Show activity panel"}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-950/65 px-3 text-xs font-medium text-zinc-200 backdrop-blur-xl transition hover:bg-white/10"
             >
               {drawerOpen ? <PanelRightClose className="size-4" aria-hidden /> : <PanelRightOpen className="size-4" aria-hidden />}
-              <span className="hidden sm:inline">Activity</span>
+              <span>Activity</span>
             </button>
           </div>
         </header>
 
-        {/* Centre overlay: active status badge & live caption */}
-        <div className="pointer-events-none relative z-10 flex flex-1 flex-col items-center justify-between px-4 py-6">
-          <div className="flex flex-col items-center gap-2">
-            <div className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-zinc-950/55 px-3.5 py-1 text-xs backdrop-blur-xl">
+        {/* Centre overlay: active status badge, dismissible top error banner, & live caption */}
+        <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 flex-col items-center justify-between px-4 py-3 sm:py-5">
+          <div className="flex w-full max-w-lg flex-col items-center gap-2">
+            <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-white/12 bg-zinc-950/65 px-3.5 py-1 text-xs backdrop-blur-xl">
               <span
                 className={cn(
-                  "size-2 rounded-full",
-                  voiceState === "error"
-                    ? "bg-red-500"
-                    : voiceState === "speaking" || voiceState === "listening"
+                  "size-2 shrink-0 rounded-full",
+                  overallVoiceState === "error"
+                    ? "bg-red-400"
+                    : overallVoiceState === "speaking" || overallVoiceState === "listening"
                       ? "animate-pulse"
                       : "",
                 )}
                 style={
-                  voiceState !== "error"
-                    ? { backgroundColor: activePalette.primary, boxShadow: `0 0 8px ${activePalette.glow}` }
+                  overallVoiceState !== "error"
+                    ? { backgroundColor: primaryPalette.primary, boxShadow: `0 0 8px ${primaryPalette.glow}` }
                     : undefined
                 }
               />
-              <span className="font-medium text-zinc-100">{stateLabel(voiceState)}</span>
-              {activeAgent ? (
+              <span className="font-medium text-zinc-100">{stateLabel(overallVoiceState)}</span>
+              {focusedAgent ? (
                 <>
                   <span aria-hidden className="text-white/25">/</span>
-                  <span className="text-zinc-300">{activeAgent.name}</span>
+                  <span className="truncate text-zinc-300">{focusedAgent.name}</span>
                   <span className="hidden text-zinc-400 sm:inline">
-                    ({shortModelName(activeAgent.model)} &middot; {activeAgent.voice})
+                    ({shortModelName(focusedAgent.model)} &middot; {focusedAgent.voice})
                   </span>
                 </>
               ) : null}
             </div>
-            {errorMessage ? (
-              <p className="max-w-md rounded-xl border border-red-500/30 bg-red-950/60 px-3 py-1.5 text-center text-xs text-red-200 backdrop-blur-md">
-                {errorMessage}
-              </p>
+
+            {/* Dismissible error toast strictly at top under status pill — never overlaps bottom controls */}
+            {errorBanner ? (
+              <div
+                role="alert"
+                className="pointer-events-auto flex w-full max-w-md items-start justify-between gap-2 rounded-xl border border-red-500/35 bg-zinc-950/90 px-3 py-2 text-xs text-red-200 shadow-lg backdrop-blur-xl"
+              >
+                <span className="leading-relaxed break-words">{errorBanner}</span>
+                <button
+                  type="button"
+                  onClick={() => setErrorBanner(null)}
+                  aria-label="Dismiss error"
+                  className="shrink-0 rounded-md p-0.5 text-red-300/80 transition hover:bg-red-500/20 hover:text-red-100"
+                >
+                  <X className="size-3.5" aria-hidden />
+                </button>
+              </div>
             ) : null}
           </div>
 
-          {/* Live caption strip */}
-          <div className="w-full max-w-xl text-center">
+          {/* Live caption strip + room turn prompt */}
+          <div className="flex w-full max-w-xl flex-col items-center gap-2 text-center">
+            {roomSnapshot.hopsExhausted && roomMode === "round-table" && joinedAgents.length >= 2 ? (
+              <button
+                type="button"
+                onClick={() => engineRef.current?.continueDiscussion()}
+                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/12 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-xl transition hover:bg-white/20"
+              >
+                <Play className="size-3" aria-hidden />
+                Let them continue
+              </button>
+            ) : null}
+
             {liveCaption ? (
-              <p className="inline-block rounded-2xl border border-white/10 bg-zinc-950/65 px-4 py-2 text-sm leading-relaxed text-zinc-100 backdrop-blur-xl">
-                {liveCaption}
+              <p className="inline-block max-w-full rounded-2xl border border-white/10 bg-zinc-950/70 px-4 py-2 text-sm leading-relaxed text-zinc-100 backdrop-blur-xl">
+                {liveCaption.speaker ? (
+                  <span className="mr-1.5 font-semibold text-zinc-300">{liveCaption.speaker}:</span>
+                ) : null}
+                {liveCaption.text}
               </p>
             ) : (
               <p className="text-xs text-zinc-400">
-                {isConnected
-                  ? micMode === "ptt"
-                    ? "Hold Space or Push to Talk to speak"
-                    : "Speak naturally or switch voice agents below"
-                  : "Pick a voice agent and press Connect to start talking"}
+                {isAnyConnected
+                  ? roomMode === "direct"
+                    ? "All joined agents are listening. Tap any agent pill or say its name to speak."
+                    : micMode === "ptt"
+                      ? "Hold Space or Push to Talk to address the room"
+                      : joinedAgents.length > 1
+                        ? "Round-table active: speak naturally and agents will discuss together"
+                        : "Speak naturally, or tap another agent pill below to join the room"
+                  : "Tap any agent pill or press Connect to start the voice room"}
               </p>
             )}
           </div>
         </div>
 
-        {/* Bottom floating multi-agent roster + control dock */}
-        <footer className="relative z-10 flex flex-col items-center gap-3 px-4 pb-5">
+        {/* Bottom floating multi-agent roster + control dock with safe mobile padding */}
+        <footer className="relative z-10 flex shrink-0 flex-col items-center gap-2.5 px-3 pt-1 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:gap-3 sm:px-4">
           {/* Multi-agent roster pills */}
           <div
             role="list"
             aria-label="Session voice agents"
-            className="flex max-w-full flex-wrap items-center justify-center gap-2"
+            className="flex max-w-full flex-wrap items-center justify-center gap-1.5 sm:gap-2"
           >
             {agents.map((agent) => {
               const pal = paletteById(agent.paletteId);
-              const selected = agent.id === activeAgent?.id;
+              const snap = roomSnapshot.agents[agent.id];
+              const st: VoiceState = snap?.state ?? "idle";
+              const isJoined = st !== "idle" && st !== "error";
+              const isSpeaking = st === "speaking";
+              const isError = st === "error";
+              const badge = agentStatusBadge(st);
+
               return (
                 <div
                   key={agent.id}
                   role="listitem"
                   className={cn(
-                    "group inline-flex items-center gap-1.5 rounded-full border pl-3 pr-2 py-1 text-xs backdrop-blur-xl transition",
-                    selected
-                      ? "border-white/35 bg-white/14 text-white shadow-lg"
-                      : "border-white/10 bg-zinc-950/55 text-zinc-300 hover:border-white/25 hover:bg-white/8",
+                    "group inline-flex items-center gap-1 rounded-full border py-1 pl-2.5 pr-1.5 text-xs backdrop-blur-xl transition sm:pl-3 sm:pr-2",
+                    isSpeaking
+                      ? "border-white/50 bg-white/18 text-white shadow-lg"
+                      : isJoined
+                        ? "border-white/28 bg-white/10 text-zinc-100"
+                        : isError
+                          ? "border-red-500/40 bg-red-950/40 text-red-200 hover:border-red-400/60"
+                          : "border-white/10 bg-zinc-950/65 text-zinc-300 hover:border-white/25 hover:bg-white/8",
                   )}
-                  style={selected ? { boxShadow: `0 0 22px ${pal.glow}` } : undefined}
+                  style={
+                    isSpeaking
+                      ? { boxShadow: `0 0 24px ${pal.glow}` }
+                      : isJoined
+                        ? { boxShadow: `0 0 12px ${pal.glow}` }
+                        : undefined
+                  }
                 >
                   <button
                     type="button"
-                    onClick={() => handleSelectAgent(agent)}
-                    className="flex items-center gap-2 text-left outline-none"
+                    onClick={() => handleAgentPillClick(agent)}
+                    title={
+                      isJoined
+                        ? `Trigger ${agent.name} to speak (${badge ?? "joined"})`
+                        : `Join ${agent.name} to the voice room`
+                    }
+                    className="flex items-center gap-1.5 text-left outline-none sm:gap-2"
                   >
                     <span
                       aria-hidden
-                      className="size-2.5 shrink-0 rounded-full"
-                      style={{ background: `linear-gradient(135deg, ${pal.primary}, ${pal.secondary})` }}
+                      className={cn(
+                        "size-2.5 shrink-0 rounded-full",
+                        isSpeaking || st === "connecting" ? "animate-pulse" : "",
+                      )}
+                      style={{
+                        background: isError
+                          ? "#f87171"
+                          : `linear-gradient(135deg, ${pal.primary}, ${pal.secondary})`,
+                        opacity: isJoined || isError ? 1 : 0.45,
+                      }}
                     />
                     <span className="font-medium">{agent.name}</span>
-                    <span className="hidden text-[11px] text-zinc-400 md:inline">
-                      {shortModelName(agent.model)} &middot; {agent.voice}
-                    </span>
+                    {badge ? (
+                      <span
+                        className={cn(
+                          "rounded-full px-1.5 py-0.5 text-[10px] font-medium capitalize",
+                          isSpeaking
+                            ? "bg-white/20 text-white"
+                            : isError
+                              ? "bg-red-500/25 text-red-200"
+                              : "bg-white/10 text-zinc-300",
+                        )}
+                      >
+                        {badge}
+                      </span>
+                    ) : (
+                      <span className="hidden text-[11px] text-zinc-400 md:inline">
+                        {shortModelName(agent.model)} &middot; {agent.voice}
+                      </span>
+                    )}
                   </button>
-                  {agents.length > 1 ? (
+
+                  {isJoined ? (
+                    <button
+                      type="button"
+                      onClick={() => handleLeaveAgent(agent)}
+                      aria-label={`Disconnect ${agent.name}`}
+                      title={`Leave room (${agent.name})`}
+                      className="ml-0.5 rounded-full p-0.5 text-zinc-300 transition hover:bg-red-500/25 hover:text-red-200"
+                    >
+                      <X className="size-3" aria-hidden />
+                    </button>
+                  ) : agents.length > 1 ? (
                     <button
                       type="button"
                       onClick={() => handleRemoveAgent(agent.id)}
@@ -639,10 +870,21 @@ export function VoicePage() {
               );
             })}
 
+            {agents.length > 1 && hasIdleAgents ? (
+              <button
+                type="button"
+                onClick={handleJoinAll}
+                className="inline-flex items-center gap-1 rounded-full border border-white/18 bg-white/8 px-2.5 py-1 text-xs font-medium text-zinc-200 backdrop-blur-xl transition hover:border-white/35 hover:bg-white/15 hover:text-white"
+              >
+                <Users className="size-3" aria-hidden />
+                Join all
+              </button>
+            ) : null}
+
             <button
               type="button"
               onClick={() => setAddDialogOpen(true)}
-              className="inline-flex items-center gap-1 rounded-full border border-dashed border-white/20 bg-zinc-950/50 px-3 py-1 text-xs text-zinc-300 backdrop-blur-xl transition hover:border-white/40 hover:bg-white/10 hover:text-white"
+              className="inline-flex items-center gap-1 rounded-full border border-dashed border-white/20 bg-zinc-950/60 px-2.5 py-1 text-xs text-zinc-300 backdrop-blur-xl transition hover:border-white/40 hover:bg-white/10 hover:text-white"
             >
               <Plus className="size-3.5" aria-hidden />
               Add agent
@@ -650,21 +892,21 @@ export function VoicePage() {
           </div>
 
           {/* Primary floating glass control dock */}
-          <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-white/12 bg-zinc-950/70 p-2 shadow-2xl backdrop-blur-2xl">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/12 bg-zinc-950/75 p-2 shadow-2xl backdrop-blur-2xl sm:gap-2">
             <button
               type="button"
               onClick={handleToggleConnect}
               className={cn(
-                "inline-flex h-10 items-center gap-2 rounded-xl px-4 text-sm font-medium transition",
-                isConnected
+                "inline-flex h-10 items-center gap-2 rounded-xl px-3.5 text-xs font-medium transition sm:px-4 sm:text-sm",
+                isAnyConnected
                   ? "bg-red-500/90 text-white hover:bg-red-500"
                   : "bg-white text-zinc-950 hover:bg-zinc-200",
               )}
             >
-              {isConnected ? (
+              {isAnyConnected ? (
                 <>
                   <PhoneOff className="size-4" aria-hidden />
-                  Disconnect
+                  {joinedAgents.length > 1 ? "Leave all" : "Disconnect"}
                 </>
               ) : (
                 <>
@@ -686,7 +928,26 @@ export function VoicePage() {
               )}
             >
               {muted ? <MicOff className="size-4" aria-hidden /> : <Mic className="size-4" aria-hidden />}
-              {muted ? "Muted" : "Mic on"}
+              <span className="hidden xs:inline sm:inline">{muted ? "Muted" : "Mic on"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleRoomMode}
+              title={
+                roomMode === "round-table"
+                  ? "Round-table: agents reply to you and each other (up to 2 hops)"
+                  : "Direct: all agents listen silently; tap a pill or say a name to trigger"
+              }
+              className={cn(
+                "inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition",
+                roomMode === "round-table"
+                  ? "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
+                  : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
+              )}
+            >
+              <Users className="size-3.5" aria-hidden />
+              {roomModeLabel(roomMode)}
             </button>
 
             <button
@@ -698,7 +959,18 @@ export function VoicePage() {
               {micMode === "open" ? "Open mic" : "Push to talk"}
             </button>
 
-            {micMode === "ptt" && isConnected ? (
+            {isSomeoneBusy ? (
+              <button
+                type="button"
+                onClick={() => engineRef.current?.interruptAll()}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-medium text-amber-100 transition hover:bg-amber-500/25"
+              >
+                <Hand className="size-3.5" aria-hidden />
+                Interrupt
+              </button>
+            ) : null}
+
+            {micMode === "ptt" && isAnyConnected ? (
               <button
                 type="button"
                 onMouseDown={() => {
@@ -739,16 +1011,16 @@ export function VoicePage() {
         </footer>
       </div>
 
-      {/* Collapsible compact live transcript & T3 thread activity drawer */}
+      {/* Full-screen mobile side panel (< md) / Docked right activity panel (>= md) */}
       {drawerOpen ? (
-        <aside className="relative z-20 flex h-full w-80 shrink-0 flex-col border-l border-white/10 bg-zinc-950/85 backdrop-blur-2xl sm:w-96">
-          <div className="flex items-center justify-between border-b border-white/10 px-3 py-2.5">
+        <aside className="fixed inset-0 z-50 flex h-full w-full flex-col bg-[#090a0f] md:relative md:inset-auto md:z-20 md:w-96 md:shrink-0 md:border-l md:border-white/10 md:bg-zinc-950/90 md:backdrop-blur-2xl">
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3 md:px-3 md:py-2.5">
             <div className="inline-flex rounded-lg border border-white/10 bg-white/5 p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => setDrawerTab("voice")}
                 className={cn(
-                  "rounded-md px-2.5 py-1 font-medium transition",
+                  "rounded-md px-2.5 py-1.5 font-medium transition md:py-1",
                   drawerTab === "voice" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
                 )}
               >
@@ -758,7 +1030,7 @@ export function VoicePage() {
                 type="button"
                 onClick={() => setDrawerTab("t3")}
                 className={cn(
-                  "rounded-md px-2.5 py-1 font-medium transition",
+                  "rounded-md px-2.5 py-1.5 font-medium transition md:py-1",
                   drawerTab === "t3" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
                 )}
               >
@@ -768,14 +1040,24 @@ export function VoicePage() {
             <button
               type="button"
               onClick={() => setDrawerOpen(false)}
-              aria-label="Close activity drawer"
-              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+              aria-label="Close activity panel"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/12 hover:text-white md:border-0 md:bg-transparent md:p-1.5 md:text-zinc-400"
             >
-              <PanelRightClose className="size-4" aria-hidden />
+              <X className="size-4 md:hidden" aria-hidden />
+              <span className="md:hidden">Close</span>
+              <PanelRightClose className="hidden size-4 md:block" aria-hidden />
             </button>
           </div>
 
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+          {/* Mobile-accessible T3 thread selectors inside the full-screen drawer */}
+          {t3Configured ? (
+            <div className="border-b border-white/10 px-4 py-3 md:hidden">
+              <p className="mb-2 text-[11px] font-medium tracking-wide text-zinc-400 uppercase">Linked T3 thread</p>
+              {renderT3Selectors(false)}
+            </div>
+          ) : null}
+
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-4 md:p-3">
             {drawerTab === "voice" ? (
               transcript.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-zinc-500">
@@ -811,14 +1093,14 @@ export function VoicePage() {
                           {item.role === "user"
                             ? "You"
                             : item.role === "system"
-                              ? "Session"
+                              ? "Room"
                               : item.agentName ?? "Voice Agent"}
                         </span>
                         {t3Configured && effectiveThreadId && item.role !== "system" && !item.sentToT3 ? (
                           <button
                             type="button"
                             disabled={sendingToT3}
-                            onClick={() => postToT3Thread(item.text, item.agentName ?? activeAgent?.name)}
+                            onClick={() => postToT3Thread(item.text, item.agentName ?? focusedAgent?.name)}
                             className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[11px] text-zinc-300 transition hover:bg-white/15 hover:text-white"
                           >
                             <Send className="size-2.5" aria-hidden />
@@ -864,8 +1146,11 @@ export function VoicePage() {
             )}
           </div>
 
-          {/* Quick send to T3 thread composer */}
-          <form onSubmit={handleQuickSendSubmit} className="border-t border-white/10 p-3">
+          {/* Quick send to T3 thread composer with safe bottom padding on mobile */}
+          <form
+            onSubmit={handleQuickSendSubmit}
+            className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+          >
             <div className="flex items-center gap-2">
               <input
                 type="text"
@@ -877,13 +1162,13 @@ export function VoicePage() {
                     ? "Send instruction to T3 thread..."
                     : "Link a T3 thread to send..."
                 }
-                className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
+                className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50 md:h-9"
               />
               <button
                 type="submit"
                 disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
                 aria-label="Send to T3 thread"
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40 md:h-9 md:w-9"
               >
                 <Send className="size-3.5" aria-hidden />
               </button>
