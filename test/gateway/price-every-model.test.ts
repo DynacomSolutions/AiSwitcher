@@ -193,6 +193,24 @@ describe("the vendor price rules", () => {
     expect(per("codex", "gpt-image-2", "outputTokens")).toBeCloseTo(30, 6);
   });
 
+  test.each([
+    ["gpt-realtime-1.5", 32, 64, 0.4],
+    ["gpt-realtime", 32, 64, 0.4],
+    ["gpt-4o-realtime-preview", 40, 80, 2.5],
+    ["gpt-4o-mini-realtime-preview", 10, 20, 0.3],
+    ["gpt-4o-transcribe", 6, 10, 6],
+    ["gpt-4o-mini-transcribe", 3, 5, 3],
+    ["whisper-1", 6, 0, 6],
+  ] as const)("OpenAI realtime and transcription model %s uses vendor list prices", (model, input, output, cacheRead) => {
+    expect(per("codex", model, "inputTokens")).toBeCloseTo(input, 6);
+    expect(per("codex", model, "outputTokens")).toBeCloseTo(output, 6);
+    expect(per("codex", model, "cacheReadTokens")).toBeCloseTo(cacheRead, 6);
+    const warnings: string[] = [];
+    const counts = { model, ...ONE_MILLION };
+    expect(estimateCostWarn("codex", counts, (line) => warnings.push(line))).toBeCloseTo(input, 6);
+    expect(warnings).toEqual([]);
+  });
+
   test("every vendor price row names its vendor, source and date", () => {
     expect(MODEL_PRICE_SOURCES.length).toBeGreaterThan(10);
     for (const row of MODEL_PRICE_SOURCES) {

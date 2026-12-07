@@ -53,7 +53,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  *   which are denied with 403.
  */
 export type Route =
-  | { kind: "upstream"; url: string; side: boolean; /** Allow one locked 401 refresh and retry on this side route (used by Grok speech routes whose OIDC token may expire). */ refreshOn401?: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
+  | { kind: "upstream"; url: string; side: boolean; /** Allow one locked 401 refresh and retry on this side route (e.g. speech-to-text and Grok speech routes). */ refreshOn401?: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
   | { kind: "serve"; name: ServedName }
   | { kind: "account"; op: AccountOp; url: string; /** false: not counted against the daily side limit (telemetry and the like). */ count?: false }
   | { kind: "deny"; status: 403 | 404; /** A Gemini refusal: the family, slug and reason that the answer body names. */ refusal?: SurfaceRefusal };
@@ -373,6 +373,7 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)?\/rate-limit-reset-credits$/.test(path)) return { kind: "serve", name: "codex-reset-credits" };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)?\/accounts\/check(?:\/[^/]+)?$/.test(path)) return { kind: "serve", name: "codex-accounts-check" };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)\/usage$/.test(path)) return { kind: "serve", name: "codex-usage" };
+    if (provider === "codex" && /^(?:\/v1)?\/settings\/voices$/.test(path)) return { kind: "account", op: "forward", url: `${CODEX_BACKEND}/settings/voices` };
   }
   // Claude Code on a kimi or zai app (Anthropic-style) reads its limits and account the Claude way; the gateway answers both
   // itself from the pool readings. Served routes count against the side limit like claude-usage does.
@@ -396,7 +397,8 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
       if (k) return { kind: "upstream", url: `${KIMI_V1}/${k[1]}`, side: true };
     }
     if (provider === "codex") {
-      if (/^(?:\/v1)?\/audio\/transcriptions$|^\/transcribe$/.test(path)) return { kind: "upstream", url: `${CODEX_BACKEND}/transcribe`, side: true };
+      if (/^(?:\/codex)?(?:\/v1)?\/realtime\/calls$/.test(path)) return { kind: "upstream", url: `${CODEX_UPSTREAM_BASE}/realtime/calls`, side: false };
+      if (/^(?:\/v1)?\/audio\/transcriptions$|^\/transcribe$/.test(path)) return { kind: "upstream", url: `${CODEX_BACKEND}/transcribe`, side: true, refreshOn401: true };
       if (/^(?:\/api\/codex|\/wham)?\/rate-limit-reset-credits\/consume$/.test(path)) return { kind: "account", op: "codex-consume", url: `${CODEX_BACKEND}/wham/rate-limit-reset-credits/consume` };
     }
     if (provider === "grok") {
