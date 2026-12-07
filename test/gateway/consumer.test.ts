@@ -46,7 +46,7 @@ describe("consumerOf", () => {
   });
   test("the newest consumer migration lists the same provider names as consumerOf", () => {
     // 0030 froze the list of its day; each later provider adds a migration that regroups with the full list. The newest one must match.
-    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0049_app_consumer_grokbuild.sql", import.meta.url), "utf8");
+    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0050_app_consumer_grokbuild.sql", import.meta.url), "utf8");
     const lists = [...sqlText.matchAll(/-\(\?:([a-z|]+)\)\[0-9\]\*/g)].map((m) => m[1]!.split("|").sort());
     // SET and IS DISTINCT use the new list; the WHERE equality uses the list that 0035 wrote.
     expect(lists.length).toBe(3);

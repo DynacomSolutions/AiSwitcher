@@ -36,6 +36,7 @@ import type { AutoResetProvider } from "./auto-reset-view.ts";
 import { consumeClaudeResetForIdentity, fetchGatewayClaudeState } from "./claude-reset.ts";
 import { checkCodexRedemptionFence, codexResetRelieved, confirmPoolReset, PgPoolResetJournal, PoolResetReservationCleanup, poolResetReview, poolUtilisation, type NamedGatewayPool } from "./pool-reset.ts";
 import { POOL_THRESHOLDS_PATH, validPoolRoute, type PoolThreshold } from "./pool-reset-view.ts";
+import { PgConsoleJobStore } from "./console-jobs.ts";
 import { PgAutoResetStore, type AutoResetStore } from "./auto-reset-store.ts";
 import { withStoreWaitTimeout } from "./admin-store.ts";
 import { SessionStore, type SessionsRestoreStore } from "./sessions/session-store.ts";
@@ -1466,6 +1467,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     store,
     toolsZone,
     autoReset: autoResetConfig,
+    ...(hooks.openStore || hooks.ping ? {} : { consoleJobs: new PgConsoleJobStore(sharedSql) }),
     resetLog: resetLogger,
     resetLogStore,
     ...(poolResetJournal && reservationCleanup ? { poolReset: {
