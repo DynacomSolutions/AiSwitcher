@@ -150,6 +150,9 @@ export function VoicePage() {
     t3Configured,
   };
 
+  const refetchThreadDetailRef = useRef(threadDetailQuery.refetch);
+  refetchThreadDetailRef.current = threadDetailQuery.refetch;
+
   const postToT3Thread = useCallback(async (text: string, agentName?: string): Promise<{ ok: boolean; detail?: string }> => {
     const { effectiveThreadId: tid, effectiveEnvId: eid, t3Configured: hasT3 } = latestContextRef.current;
     const clean = text.trim();
@@ -159,11 +162,14 @@ export function VoicePage() {
     }
     setSendingToT3(true);
     try {
-      await api.sendVoiceT3Message(tid, {
+      const sent = await api.sendVoiceT3Message(tid, {
         text: clean,
         environmentId: eid || undefined,
         agentName,
       });
+      if (sent.messageId) {
+        seenT3MessageIdsRef.current.add(sent.messageId);
+      }
       setTranscript((prev) => [
         ...prev,
         {
@@ -175,7 +181,7 @@ export function VoicePage() {
         },
       ]);
       toast.success("Sent to T3 thread");
-      threadDetailQuery.refetch().catch(() => undefined);
+      refetchThreadDetailRef.current().catch(() => undefined);
       return { ok: true, detail: "Posted to T3 Code thread" };
     } catch (err) {
       const detail = err instanceof Error ? err.message : "Failed to send to T3 thread";
@@ -184,9 +190,12 @@ export function VoicePage() {
     } finally {
       setSendingToT3(false);
     }
-  }, [threadDetailQuery]);
+  }, []);
 
-  // Manage VoiceSessionEngine external lifecycle
+  const postToT3ThreadRef = useRef(postToT3Thread);
+  postToT3ThreadRef.current = postToT3Thread;
+
+  // Manage VoiceSessionEngine external lifecycle (mount-only so React re-renders never disconnect)
   useEffect(() => {
     const engine = new VoiceSessionEngine({
       onStateChange: (next) => setVoiceState(next),
@@ -226,7 +235,7 @@ export function VoicePage() {
       },
       onToolSendToThread: async (text) => {
         const current = latestContextRef.current.activeAgent;
-        return postToT3Thread(text, current?.name);
+        return postToT3ThreadRef.current(text, current?.name);
       },
       onAnalysersReady: (input, output) => {
         setAnalysers({ input, output });
@@ -237,10 +246,14 @@ export function VoicePage() {
       engine.disconnect();
       engineRef.current = null;
     };
-  }, [postToT3Thread]);
+  }, []);
 
   // Inject new T3 thread turns into the active voice session when polling detects updates
+  const loadedThreadId = threadDetailQuery.data?.thread?.id ?? "";
   useEffect(() => {
+    if (!effectiveThreadId || !threadDetailQuery.data || loadedThreadId !== effectiveThreadId) {
+      return;
+    }
     const threadKey = `${effectiveEnvId}:${effectiveThreadId}`;
     if (lastThreadKeyRef.current !== threadKey) {
       lastThreadKeyRef.current = threadKey;
@@ -273,7 +286,7 @@ export function VoicePage() {
         engineRef.current?.injectContextUpdate(updatePrompt);
       }
     }
-  }, [t3Messages, effectiveEnvId, effectiveThreadId, voiceState]);
+  }, [t3Messages, threadDetailQuery.data, loadedThreadId, effectiveEnvId, effectiveThreadId, voiceState]);
 
   // Spacebar shortcut for push-to-talk when connected in PTT mode
   useEffect(() => {
@@ -359,9 +372,11 @@ export function VoicePage() {
     if (agents.length <= 1) return;
     const nextList = agents.filter((a) => a.id !== id);
     setAgents(nextList);
+    latestContextRef.current.agents = nextList;
     if (activeAgentId === id) {
       const fallback = nextList[0];
       setActiveAgentId(fallback.id);
+      latestContextRef.current.activeAgent = fallback;
       if (isConnected) {
         connectAgent(fallback).catch(() => undefined);
       }
@@ -369,8 +384,11 @@ export function VoicePage() {
   };
 
   const handleAddAgent = (agent: VoiceAgentSlot) => {
-    setAgents((prev) => [...prev, agent]);
+    const nextList = [...agents, agent];
+    setAgents(nextList);
     setActiveAgentId(agent.id);
+    latestContextRef.current.agents = nextList;
+    latestContextRef.current.activeAgent = agent;
     if (isConnected) {
       connectAgent(agent).catch(() => undefined);
     }

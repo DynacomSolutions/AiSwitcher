@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -50,6 +50,24 @@ export function AddAgentDialog({
   const [app, setApp] = useState<string>("");
   const [name, setName] = useState<string>("");
   const [paletteId, setPaletteId] = useState<string>(() => pickNextPalette(existingAgents, initialProvider));
+  const prevOpenRef = useRef(false);
+
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (open && !wasOpen) {
+      const nextProvider = providers[0]?.id ?? "grok";
+      const nextSpec = providers.find((p) => p.id === nextProvider) ?? providers[0];
+      const nextVoices =
+        nextProvider === "codex" && codexVoices.length > 0 ? codexVoices : nextSpec?.voices ?? [];
+      setProvider(nextProvider);
+      setModel(nextSpec?.defaultModel ?? "");
+      setVoice(nextVoices[0] ?? nextSpec?.defaultVoice ?? "");
+      setApp("");
+      setName("");
+      setPaletteId(pickNextPalette(existingAgents, nextProvider));
+    }
+  }, [open, providers, codexVoices, existingAgents]);
 
   const effectiveModel = modelsForProvider.includes(model) ? model : spec?.defaultModel ?? modelsForProvider[0] ?? "";
   const effectiveVoice = voicesForProvider.includes(voice) ? voice : spec?.defaultVoice ?? voicesForProvider[0] ?? "";

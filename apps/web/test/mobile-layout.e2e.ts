@@ -1073,7 +1073,7 @@ for (const vp of VIEWPORTS) {
       await page.eval(`${q(button)}.click()`);
       await waitFor("nav dialog", 5_000, () => page.eval<boolean>(`!!${q('[role=dialog] nav[aria-label=Main]')}`));
       // Limits and Auth are gone from the navigation: their content is on the Identities page.
-      expect(await page.eval<number>(`document.querySelectorAll('[role=dialog] nav a').length`)).toBe(12);
+      expect(await page.eval<number>(`document.querySelectorAll('[role=dialog] nav a').length`)).toBe(13);
       expect(await page.eval<string>(`${q(button)}.getAttribute('aria-expanded')`)).toBe("true");
 
       await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });

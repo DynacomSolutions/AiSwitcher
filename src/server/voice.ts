@@ -79,7 +79,7 @@ export interface VoiceSessionInfo {
   app: string;
   url: string;
   voicesUrl?: string;
-  token: string;
+  token?: string;
   expiresAt?: string;
 }
 
@@ -142,9 +142,69 @@ const VOICE_PROVIDER_MAP = new Map<VoiceProviderId, VoiceProviderSpec>(
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_T3_MESSAGE_CHARS = 16_000;
+const MAX_IDENTIFIER_CHARS = 128;
 
 function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
+}
+
+function parseHttpBaseUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (url.username || url.password || url.search || url.hash) return undefined;
+    return trimTrailingSlash(url.href);
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (url.username || url.password) return undefined;
+    if (url.pathname === "/" && !url.search && !url.hash) {
+      return trimTrailingSlash(url.href);
+    }
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function validateSafeIdentifier(value: string, label: string, maxLen = MAX_IDENTIFIER_CHARS): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > maxLen ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    /[\x00-\x1f\x7f\s?#%]/.test(trimmed)
+  ) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  return trimmed;
+}
+
+function validateModelName(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_IDENTIFIER_CHARS) {
+    throw new HttpError(400, "invalid model");
+  }
+  if (trimmed.startsWith("models/")) {
+    validateSafeIdentifier(trimmed.slice("models/".length), "model", MAX_IDENTIFIER_CHARS - "models/".length);
+    return trimmed;
+  }
+  return validateSafeIdentifier(trimmed, "model", MAX_IDENTIFIER_CHARS);
 }
 
 function toWebSocketBase(httpUrl: string): string {
@@ -155,24 +215,33 @@ function toWebSocketBase(httpUrl: string): string {
 }
 
 async function resolveProxyUrl(deps: VoiceRoutesDeps): Promise<string | undefined> {
-  if (deps.proxyUrl) return deps.proxyUrl();
+  if (deps.proxyUrl) return parseHttpBaseUrl(await deps.proxyUrl());
   const env = deps.env ?? process.env;
   const fromSecrets = await readSecretsKey("AIS_GATEWAY_PROXY_URL", deps.secretsPath).catch(() => undefined);
-  const raw = fromSecrets ?? env.AIS_GATEWAY_PROXY_URL;
-  return raw && raw.trim().length > 0 ? trimTrailingSlash(raw.trim()) : undefined;
+  return parseHttpBaseUrl(fromSecrets ?? env.AIS_GATEWAY_PROXY_URL);
 }
 
 async function resolveT3Config(deps: VoiceRoutesDeps): Promise<VoiceT3Config | undefined> {
-  if (deps.t3Config) return deps.t3Config();
+  if (deps.t3Config) {
+    const cfg = await deps.t3Config();
+    if (!cfg) return undefined;
+    const apiUrl = parseHttpBaseUrl(cfg.apiUrl);
+    if (!apiUrl) return undefined;
+    return {
+      apiUrl,
+      token: cfg.token?.trim() || undefined,
+      webUrl: parseHttpBaseUrl(cfg.webUrl),
+    };
+  }
   const env = deps.env ?? process.env;
-  const apiUrl = (env.AIS_T3_API_URL ?? env.T3_API_URL ?? "").trim();
+  const apiUrl = parseHttpBaseUrl(env.AIS_T3_API_URL ?? env.T3_API_URL);
   if (!apiUrl) return undefined;
   const token = (env.AIS_T3_API_TOKEN ?? env.T3_API_TOKEN ?? "").trim() || undefined;
-  const webUrl = (env.AIS_T3_WEB_URL ?? env.T3_WEB_URL ?? apiUrl).trim();
+  const webUrl = parseHttpBaseUrl(env.AIS_T3_WEB_URL ?? env.T3_WEB_URL ?? apiUrl);
   return {
-    apiUrl: trimTrailingSlash(apiUrl),
+    apiUrl,
     token,
-    webUrl: trimTrailingSlash(webUrl),
+    webUrl,
   };
 }
 
@@ -310,20 +379,21 @@ function normaliseEnvironments(payload: unknown, fallbackWebUrl?: string): Voice
     const id = typeof rec.id === "string" ? rec.id : typeof rec.environmentId === "string" ? rec.environmentId : "";
     if (!id) continue;
     const name = typeof rec.name === "string" ? rec.name : typeof rec.label === "string" ? rec.label : id;
+    const safeWebUrl = sanitizeHttpUrl(rec.webUrl) ?? sanitizeHttpUrl(fallbackWebUrl);
     envs.push({
       id,
       name,
       ...(typeof rec.kind === "string" ? { kind: rec.kind } : {}),
       ...(typeof rec.status === "string" ? { status: rec.status } : {}),
-      ...(typeof rec.webUrl === "string" ? { webUrl: rec.webUrl } : fallbackWebUrl ? { webUrl: fallbackWebUrl } : {}),
+      ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
     });
   }
   return envs;
 }
 
 function buildThreadWebUrl(webUrl: string | undefined, threadId: string, environmentId?: string): string | undefined {
-  if (!webUrl) return undefined;
-  const base = trimTrailingSlash(webUrl);
+  const base = parseHttpBaseUrl(webUrl);
+  if (!base) return undefined;
   const query = environmentId ? `?environmentId=${encodeURIComponent(environmentId)}` : "";
   return `${base}/threads/${encodeURIComponent(threadId)}${query}`;
 }
@@ -341,6 +411,7 @@ function normaliseThreads(payload: unknown, webUrl?: string): VoiceT3ThreadSumma
     const id = typeof rec.id === "string" ? rec.id : typeof rec.threadId === "string" ? rec.threadId : "";
     if (!id) continue;
     const envId = typeof rec.environmentId === "string" ? rec.environmentId : undefined;
+    const safeWebUrl = sanitizeHttpUrl(rec.webUrl) ?? buildThreadWebUrl(webUrl, id, envId);
     threads.push({
       id,
       title: typeof rec.title === "string" && rec.title.trim().length > 0 ? rec.title.trim() : id,
@@ -349,7 +420,7 @@ function normaliseThreads(payload: unknown, webUrl?: string): VoiceT3ThreadSumma
       ...(typeof rec.projectName === "string" ? { projectName: rec.projectName } : {}),
       ...(typeof rec.updatedAt === "string" ? { updatedAt: rec.updatedAt } : {}),
       ...(typeof rec.status === "string" ? { status: rec.status } : {}),
-      webUrl: typeof rec.webUrl === "string" ? rec.webUrl : buildThreadWebUrl(webUrl, id, envId),
+      ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
     });
   }
   return threads;
@@ -394,7 +465,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       gatewayProxyUrl: proxyUrl ?? null,
       apps,
       t3: t3
-        ? { configured: true, webUrl: t3.webUrl }
+        ? { configured: true, ...(sanitizeHttpUrl(t3.webUrl) ? { webUrl: sanitizeHttpUrl(t3.webUrl) } : {}) }
         : {
             configured: false,
             note: "T3 Code API is not configured. Set AIS_T3_API_URL to enable live thread sync, or use standalone voice chat.",
@@ -441,7 +512,8 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (!t3) {
       return c.json({ configured: false, threads: [] as VoiceT3ThreadSummary[] }, 200, noStore);
     }
-    const environmentId = c.req.query("environmentId")?.trim();
+    const environmentIdRaw = c.req.query("environmentId")?.trim();
+    const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
     const q = c.req.query("q")?.trim();
     const limitRaw = c.req.query("limit");
     const limit = limitRaw ? Math.min(Math.max(Number.parseInt(limitRaw, 10) || 40, 1), 100) : 40;
@@ -481,10 +553,11 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (!t3) {
       return c.json({ configured: false, thread: null, messages: [] as VoiceT3Message[] }, 200, noStore);
     }
-    const id = c.req.param("id").trim();
-    if (!id) throw new HttpError(400, "thread id is required");
-    const environmentId = c.req.query("environmentId")?.trim();
-    const after = c.req.query("after")?.trim();
+    const id = validateSafeIdentifier(c.req.param("id"), "threadId");
+    const environmentIdRaw = c.req.query("environmentId")?.trim();
+    const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
+    const afterRaw = c.req.query("after")?.trim();
+    const after = afterRaw ? validateSafeIdentifier(afterRaw, "after") : undefined;
     const limitRaw = c.req.query("limit");
     const limit = limitRaw ? Math.min(Math.max(Number.parseInt(limitRaw, 10) || 30, 1), 100) : 30;
     const params = new URLSearchParams({ limit: String(limit) });
@@ -512,6 +585,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
           : messages.length > 0
             ? messages[messages.length - 1].id
             : undefined;
+      const safeWebUrl = sanitizeHttpUrl(rawThread.webUrl) ?? buildThreadWebUrl(t3.webUrl, id, envId);
       const thread: VoiceT3ThreadDetail = {
         id,
         title: typeof rawThread.title === "string" && rawThread.title.trim().length > 0 ? rawThread.title.trim() : id,
@@ -520,7 +594,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         ...(typeof rawThread.projectName === "string" ? { projectName: rawThread.projectName } : {}),
         ...(typeof rawThread.updatedAt === "string" ? { updatedAt: rawThread.updatedAt } : {}),
         ...(typeof rawThread.status === "string" ? { status: rawThread.status } : {}),
-        webUrl: typeof rawThread.webUrl === "string" ? rawThread.webUrl : buildThreadWebUrl(t3.webUrl, id, envId),
+        ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
         messages,
         ...(cursor ? { cursor } : {}),
       };
@@ -536,15 +610,15 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (!t3) {
       throw new HttpError(503, "T3 Code API is not configured");
     }
-    const id = c.req.param("id").trim();
-    if (!id) throw new HttpError(400, "thread id is required");
+    const id = validateSafeIdentifier(c.req.param("id"), "threadId");
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (!text) throw new HttpError(400, '"text" is required');
     if (text.length > MAX_T3_MESSAGE_CHARS) {
       throw new HttpError(400, `"text" exceeds ${MAX_T3_MESSAGE_CHARS} characters`);
     }
-    const environmentId = typeof body.environmentId === "string" && body.environmentId.trim() ? body.environmentId.trim() : undefined;
+    const environmentIdRaw = typeof body.environmentId === "string" ? body.environmentId.trim() : "";
+    const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
     const agentName = typeof body.agentName === "string" && body.agentName.trim() ? body.agentName.trim() : undefined;
     try {
       const response = await fetchImpl(`${t3.apiUrl}/api/threads/${encodeURIComponent(id)}/send`, {
@@ -589,7 +663,9 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
     }
     const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
-    const chosen = pickDefaultApp(apps, "codex", c.req.query("app")?.trim());
+    const requestedAppRaw = c.req.query("app")?.trim();
+    const requestedApp = requestedAppRaw ? validateSafeIdentifier(requestedAppRaw, "app") : undefined;
+    const chosen = pickDefaultApp(apps, "codex", requestedApp);
     if (!chosen) {
       return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
     }
@@ -636,9 +712,18 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
-    const model = typeof body.model === "string" && body.model.trim().length > 0 ? body.model.trim() : spec.defaultModel;
-    const voice = typeof body.voice === "string" && body.voice.trim().length > 0 ? body.voice.trim() : spec.defaultVoice;
-    const requestedApp = typeof body.app === "string" && body.app.trim().length > 0 ? body.app.trim() : undefined;
+    const model =
+      typeof body.model === "string" && body.model.trim().length > 0
+        ? validateModelName(body.model)
+        : spec.defaultModel;
+    const voice =
+      typeof body.voice === "string" && body.voice.trim().length > 0
+        ? validateSafeIdentifier(body.voice, "voice")
+        : spec.defaultVoice;
+    const requestedApp =
+      typeof body.app === "string" && body.app.trim().length > 0
+        ? validateSafeIdentifier(body.app, "app")
+        : undefined;
 
     const [admin, proxyUrl] = await Promise.all([
       (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
@@ -659,7 +744,10 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       );
     }
 
-    const { token, expiresAt } = await mintInstanceToken(admin, chosen.name, fetchImpl);
+    const minted =
+      spec.transport === "webrtc"
+        ? undefined
+        : await mintInstanceToken(admin, chosen.name, fetchImpl);
     const appBaseHttp = `${proxyUrl}/${encodeURIComponent(chosen.name)}`;
     const url =
       spec.transport === "websocket"
@@ -674,8 +762,8 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       app: chosen.name,
       url,
       ...(spec.voicesPathSuffix ? { voicesUrl: `${appBaseHttp}${spec.voicesPathSuffix}` } : {}),
-      token,
-      ...(expiresAt ? { expiresAt } : {}),
+      ...(minted ? { token: minted.token } : {}),
+      ...(minted?.expiresAt ? { expiresAt: minted.expiresAt } : {}),
     };
 
     return c.json({ session }, 200, noStore);
@@ -686,9 +774,18 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const sdp = typeof body.sdp === "string" ? body.sdp : "";
     if (!sdp.trim()) throw new HttpError(400, '"sdp" is required');
     const spec = VOICE_PROVIDER_MAP.get("codex")!;
-    const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : spec.defaultModel;
-    const voice = typeof body.voice === "string" && body.voice.trim() ? body.voice.trim() : spec.defaultVoice;
-    const requestedApp = typeof body.app === "string" && body.app.trim() ? body.app.trim() : undefined;
+    const model =
+      typeof body.model === "string" && body.model.trim()
+        ? validateModelName(body.model)
+        : spec.defaultModel;
+    const voice =
+      typeof body.voice === "string" && body.voice.trim()
+        ? validateSafeIdentifier(body.voice, "voice")
+        : spec.defaultVoice;
+    const requestedApp =
+      typeof body.app === "string" && body.app.trim()
+        ? validateSafeIdentifier(body.app, "app")
+        : undefined;
 
     const [admin, proxyUrl] = await Promise.all([
       (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
@@ -703,16 +800,22 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(404, `no active gateway app found for provider "codex"`);
     }
     const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
-    const callUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}${spec.pathSuffix}?model=${encodeURIComponent(model)}&voice=${encodeURIComponent(voice)}`;
+    const callUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}${spec.pathSuffix}`;
     let response: Response;
     try {
       response = await fetchImpl(callUrl, {
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
-          "content-type": "application/sdp",
+          "content-type": "application/json",
         },
-        body: sdp,
+        body: JSON.stringify({
+          sdp,
+          session: {
+            type: "realtime",
+            model,
+          },
+        }),
         signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
         redirect: "error",
       });
@@ -720,7 +823,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(502, "gateway realtime call endpoint unreachable");
     }
     const answerSdp = await response.text().catch(() => "");
-    if (!response.ok || !answerSdp.trim()) {
+    if ((response.status !== 200 && response.status !== 201) || !answerSdp.trim()) {
       throw new HttpError(502, `gateway realtime call failed (${response.status})`);
     }
     return c.json({ sdp: answerSdp, app: chosen.name, model, voice }, 200, noStore);

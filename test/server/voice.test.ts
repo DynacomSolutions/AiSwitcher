@@ -125,19 +125,20 @@ describe("voice console API", () => {
     expect(geminiBody.session.url).toBe("wss://gw.example.com/gateway/agents-gemini/v1beta/live");
     expect(geminiBody.session.model).toBe("models/gemini-3.5-flash-lite");
 
-    // Codex Realtime WebRTC session
+    // Codex Realtime WebRTC session (no token minted; /api/voice/codex/offer authenticates server-side)
     const codexRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
       body: JSON.stringify({ provider: "codex", model: "gpt-realtime-1.5", voice: "coral" }),
     });
     expect(codexRes.status).toBe(200);
-    const codexBody = (await codexRes.json()) as { session: Record<string, string> };
+    const codexBody = (await codexRes.json()) as { session: Record<string, string | undefined> };
     expect(codexBody.session.transport).toBe("webrtc");
     expect(codexBody.session.url).toBe("https://gw.example.com/gateway/agents-codex/realtime/calls");
     expect(codexBody.session.voicesUrl).toBe("https://gw.example.com/gateway/agents-codex/settings/voices");
     expect(codexBody.session.voice).toBe("coral");
-    expect(mintedFor).toEqual(["agents-grok", "agents-gemini", "agents-codex"]);
+    expect(codexBody.session.token).toBeUndefined();
+    expect(mintedFor).toEqual(["agents-grok", "agents-gemini"]);
   });
 
   test("T3 environment, thread list, thread detail, and thread send endpoints sync cleanly", async () => {
@@ -146,7 +147,7 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://t3.example.com/api/environments") {
         return Response.json({
-          environments: [{ id: "env-hq", name: "hq0", kind: "linux", status: "online" }],
+          environments: [{ id: "env-1", name: "SYNTHETIC_FIXTURE-node-1", kind: "linux", status: "online" }],
         });
       }
       if (url.startsWith("https://t3.example.com/api/threads?")) {
@@ -155,7 +156,7 @@ describe("voice console API", () => {
             {
               id: "thr-1",
               title: "Build voice console",
-              environmentId: "env-hq",
+              environmentId: "env-1",
               updatedAt: "2026-12-08T04:00:00Z",
             },
           ],
@@ -163,7 +164,7 @@ describe("voice console API", () => {
       }
       if (url.startsWith("https://t3.example.com/api/threads/thr-1?")) {
         return Response.json({
-          thread: { id: "thr-1", title: "Build voice console", environmentId: "env-hq" },
+          thread: { id: "thr-1", title: "Build voice console", environmentId: "env-1" },
           messages: [
             { id: "m1", role: "user", text: "Build the voice page" },
             { id: "m2", role: "assistant", text: "Starting implementation now." },
@@ -196,16 +197,16 @@ describe("voice console API", () => {
     };
     expect(envsBody.configured).toBe(true);
     expect(envsBody.environments).toEqual([
-      { id: "env-hq", name: "hq0", kind: "linux", status: "online", webUrl: "https://t3.example.com" },
+      { id: "env-1", name: "SYNTHETIC_FIXTURE-node-1", kind: "linux", status: "online", webUrl: "https://t3.example.com" },
     ]);
 
-    const threadsRes = await app.request("/api/voice/t3/threads?environmentId=env-hq", { headers: authedHeaders() });
+    const threadsRes = await app.request("/api/voice/t3/threads?environmentId=env-1", { headers: authedHeaders() });
     expect(threadsRes.status).toBe(200);
     const threadsBody = (await threadsRes.json()) as { threads: Array<{ id: string; webUrl: string }> };
     expect(threadsBody.threads).toHaveLength(1);
-    expect(threadsBody.threads[0].webUrl).toBe("https://t3.example.com/threads/thr-1?environmentId=env-hq");
+    expect(threadsBody.threads[0].webUrl).toBe("https://t3.example.com/threads/thr-1?environmentId=env-1");
 
-    const detailRes = await app.request("/api/voice/t3/threads/thr-1?environmentId=env-hq", { headers: authedHeaders() });
+    const detailRes = await app.request("/api/voice/t3/threads/thr-1?environmentId=env-1", { headers: authedHeaders() });
     expect(detailRes.status).toBe(200);
     const detailBody = (await detailRes.json()) as {
       messages: Array<{ id: string; role: string; text: string }>;
@@ -226,7 +227,7 @@ describe("voice console API", () => {
     const sendRes = await app.request("/api/voice/t3/threads/thr-1/send", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ text: "Run tests", environmentId: "env-hq", agentName: "Grok Eve" }),
+      body: JSON.stringify({ text: "Run tests", environmentId: "env-1", agentName: "Grok Eve" }),
     });
     expect(sendRes.status).toBe(200);
     const sendBody = (await sendRes.json()) as { ok: boolean; messageId: string };
@@ -235,12 +236,13 @@ describe("voice console API", () => {
     expect(sentPayloads).toEqual([
       {
         url: "https://t3.example.com/api/threads/thr-1/send",
-        body: { text: "Run tests", environmentId: "env-hq", source: "ais-voice:Grok Eve" },
+        body: { text: "Run tests", environmentId: "env-1", source: "ais-voice:Grok Eve" },
       },
     ]);
   });
 
-  test("Codex voices and WebRTC offer endpoints proxy through gateway with short-lived token", async () => {
+  test("Codex voices and WebRTC offer endpoints proxy through gateway with JSON call payload", async () => {
+    let offerRequest: { url: string; contentType: string | null; body: unknown } | undefined;
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
@@ -254,9 +256,15 @@ describe("voice console API", () => {
       if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
         return Response.json({ voices: [{ id: "marin" }, { id: "cedar" }] });
       }
-      if (url.startsWith("https://gw.example.com/gateway/agents-codex/realtime/calls") && init?.method === "POST") {
+      if (url === "https://gw.example.com/gateway/agents-codex/realtime/calls" && init?.method === "POST") {
+        const headers = new Headers(init.headers);
+        offerRequest = {
+          url,
+          contentType: headers.get("content-type"),
+          body: JSON.parse(String(init.body ?? "{}")),
+        };
         return new Response("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", {
-          status: 200,
+          status: 201,
           headers: { "content-type": "application/sdp" },
         });
       }
@@ -285,5 +293,69 @@ describe("voice console API", () => {
     expect(offerBody.sdp).toContain("v=0");
     expect(offerBody.app).toBe("agents-codex");
     expect(offerBody.voice).toBe("marin");
+    expect(offerRequest).toEqual({
+      url: "https://gw.example.com/gateway/agents-codex/realtime/calls",
+      contentType: "application/json",
+      body: {
+        sdp: "v=0\r\n",
+        session: { type: "realtime", model: "gpt-realtime-1.5" },
+      },
+    });
+  });
+
+  test("validates voice identifiers and sanitizes configured and upstream URLs", async () => {
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://t3.example.com/api/environments") {
+        return Response.json({
+          environments: [{ id: "env-1", name: "SYNTHETIC_FIXTURE-node-1", webUrl: "javascript:alert(1)" }],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://user:pass@gw.example.com/gateway?foo=bar",
+      t3Config: async () => ({
+        apiUrl: "https://t3.example.com",
+        token: T3_TOKEN,
+        webUrl: "javascript:alert(1)",
+      }),
+      fetch: mockFetch,
+    });
+
+    const cfgRes = await app.request("/api/voice/config", { headers: authedHeaders() });
+    expect(cfgRes.status).toBe(200);
+    const cfg = (await cfgRes.json()) as { gatewayConfigured: boolean; gatewayProxyUrl: string | null; t3: { webUrl?: string } };
+    expect(cfg.gatewayConfigured).toBe(false);
+    expect(cfg.gatewayProxyUrl).toBeNull();
+    expect(cfg.t3.webUrl).toBeUndefined();
+
+    const envsRes = await app.request("/api/voice/t3/environments", { headers: authedHeaders() });
+    expect(envsRes.status).toBe(200);
+    const envs = (await envsRes.json()) as { environments: Array<{ webUrl?: string }> };
+    expect(envs.environments[0].webUrl).toBeUndefined();
+
+    expect((await app.request("/api/voice/t3/threads?environmentId=..%2Fetc", { headers: authedHeaders() })).status).toBe(400);
+    expect((await app.request("/api/voice/t3/threads/thr-1?after=..%5Cbad", { headers: authedHeaders() })).status).toBe(400);
+    expect(
+      (
+        await app.request("/api/voice/session", {
+          method: "POST",
+          headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+          body: JSON.stringify({ provider: "grok", voice: "Eve\nX-Bad: 1" }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request("/api/voice/session", {
+          method: "POST",
+          headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+          body: JSON.stringify({ provider: "gemini", model: "models/../evil" }),
+        })
+      ).status,
+    ).toBe(400);
   });
 });

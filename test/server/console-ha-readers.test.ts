@@ -658,3 +658,45 @@ test("HA Console /api/auth reports expired grokbuild keys as expired, never ok",
   expect(expired?.state).toBe("expired");
   expect(expired?.detail).toContain("expired");
 });
+
+test("HA Console admits voice read and write routes", async () => {
+  for (const path of [
+    "/api/voice/config",
+    "/api/voice/codex/voices",
+    "/api/voice/t3/environments",
+    "/api/voice/t3/threads",
+    "/api/voice/t3/threads/thr-1",
+  ]) {
+    expect(consoleHaRoute("GET", path)).toBe(true);
+    expect(consoleHaRoute("POST", path)).toBe(false);
+  }
+  for (const path of [
+    "/api/voice/session",
+    "/api/voice/codex/offer",
+    "/api/voice/t3/threads/thr-1/send",
+  ]) {
+    expect(consoleHaRoute("POST", path)).toBe(true);
+    expect(consoleHaRoute("GET", path)).toBe(false);
+    expect(consoleHaRoute("DELETE", path)).toBe(false);
+  }
+  const server = app({
+    ha: shared,
+    voice: {
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      t3Config: async () => undefined,
+    },
+  });
+  const cfg = await getJson(server, "/api/voice/config") as { providers: Array<{ id: string }>; gatewayConfigured: boolean };
+  expect(cfg.gatewayConfigured).toBe(false);
+  expect(cfg.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex"]);
+
+  const sessionRes = await server.request("/api/voice/session", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json", "X-AIS-Console": "1" },
+    body: JSON.stringify({ provider: "grok" }),
+  });
+  // Admitted by HA router; reaches the voice handler which reports 503 when unconfigured
+  expect(sessionRes.status).toBe(503);
+  expect(await sessionRes.json()).toEqual({ error: "gateway admin or proxy URL is not configured for voice sessions" });
+});

@@ -1573,7 +1573,7 @@ export interface VoiceSessionInfo {
   app: string;
   url: string;
   voicesUrl?: string;
-  token: string;
+  token?: string;
   expiresAt?: string;
 }
 
