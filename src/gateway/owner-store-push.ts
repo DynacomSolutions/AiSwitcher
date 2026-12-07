@@ -31,9 +31,11 @@ const ATTEMPTS = 3;
  * is (host sync keeps a login that is not fresher than its row). Both commands skip a grant that is not fresher than the row.
  */
 const RETRY =
-  "the login is not in the PostgreSQL store yet and the local copy is kept: on a host with direct database access run `ais gateway store import` " +
-  "(needs AIS_GATEWAY_DATABASE_URL and AIS_GATEWAY_STORE_KEY set), on a host with only the gateway admin address run `ais gateway store sync --once` " +
-  "(needs AIS_GATEWAY_STORE_KEY, AIS_GATEWAY_ADMIN_URL and AIS_GATEWAY_ADMIN_TOKEN from `ais gateway store setup`); both push it only when its grant is fresher than the row, otherwise sign that account in again";
+  "the login is not in the PostgreSQL store yet and the local copy is kept (the sync never overwrites a login that is not fresher than its row): " +
+  "on a host with direct database access run `ais gateway store import` (needs AIS_GATEWAY_DATABASE_URL and AIS_GATEWAY_STORE_KEY set), " +
+  "on a host with only the gateway admin address run `ais gateway store sync --once` (needs AIS_GATEWAY_STORE_KEY plus AIS_GATEWAY_ADMIN_URL and AIS_GATEWAY_ADMIN_TOKEN, " +
+  "set in the environment or ~/.secrets: `ais gateway store setup` writes only AIS_GATEWAY_STORE_DATABASE_URL and AIS_GATEWAY_STORE_KEY); " +
+  "both push it only when its grant is fresher than the row, otherwise sign that account in again";
 
 /** An open store, from the options or the process config. `reason` is set when this process has no usable store. */
 async function openStore(opts: OwnerPushOptions): Promise<{ store?: HomeStoreClient; own: boolean; reason?: string }> {

@@ -98,6 +98,9 @@ describe("pushOwnerLogin", () => {
     const note = await pushOwnerLogin("claude", "alpha", { root, home, env: {}, secretsPath: join(home, "no-secrets") });
     expect(note).toContain("no store config");
     expect(note).not.toContain("host sync");
+    // The retry note names where the admin address and token really come from.
+    expect(note).toContain("`ais gateway store setup` writes only AIS_GATEWAY_STORE_DATABASE_URL and AIS_GATEWAY_STORE_KEY");
+    expect(note).not.toContain("from `ais gateway store setup`");
     expect(note).toContain("not in the PostgreSQL store");
     expect(note).toContain("ais gateway store import");
     // The retry names the variables each command needs, and no longer offers a vague "sign in again" alone.
