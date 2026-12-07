@@ -1,5 +1,7 @@
 import type { PoolUsage } from "../identities/pool/adapter.ts";
+import { formatLimitTimes } from "../shared/limit-times.ts";
 import { GATEWAY_ERROR_HEADER } from "./errors.ts";
+import { RESET_SETTLE_BUFFER_SEC } from "./native-limit.ts";
 
 /**
  * The refusal the gateway gives when its own reserve is reached on every Gemini pool member (owner rule, 7 Dec 2026).
@@ -38,13 +40,14 @@ export function earliestReserveReset(readings: ReadonlyArray<PoolUsage | undefin
   return earliest !== undefined && earliest > nowMs ? earliest : undefined;
 }
 
-/** The refusal. `resetAtMs` is rounded up to a whole second. */
-export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number): Response {
-  const resetSec = Math.ceil(resetAtMs / 1000);
+/** The refusal. `resetAtMs` is rounded up to a whole second and buffered unless `buffered` is true. */
+export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number, buffered = false): Response {
+  const resetSec = Math.ceil(resetAtMs / 1000) + (buffered ? 0 : RESET_SETTLE_BUFFER_SEC);
   const delay = Math.max(1, resetSec - Math.floor(nowMs / 1000));
   const stamp = new Date(resetSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const local = `resets ${formatLimitTimes(resetSec * 1000)}`;
   // The message ends with the sentence the ACP relay reads (src/acp/relay.ts LIMIT_LINE), so T3 snoozes the thread until the reset.
-  const message = `You've hit your rate limit (AIS gateway reserve${model !== undefined ? ` for ${model}` : ""}). Resets at ${stamp}.`;
+  const message = `You've hit your rate limit (AIS gateway reserve${model !== undefined ? ` for ${model}` : ""}; ${local}). Resets at ${stamp}.`;
   const body = {
     error: {
       code: 429,

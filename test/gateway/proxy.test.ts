@@ -1799,7 +1799,7 @@ describe("native limit answers", () => {
     expect(res.status).toBe(429);
     expect(res.headers.get("retry-after")).toBe(String(14400 + RESET_SETTLE_BUFFER_SEC));
     const message = ((await res.json()) as { error: { message: string } }).error.message;
-    expect(message).toBe("You've hit your usage limit (AIS gateway: identity is at its usage reserve; resets 21:01 ICT Mon 2 Nov, 14:01 GMT Mon 2 Nov). Resets at 2026-11-02T14:01:00.000Z.");
+    expect(message).toBe("You've hit your weekly limit (AIS gateway: identity is at its usage reserve; resets 21:01 ICT Mon 2 Nov, 14:01 GMT Mon 2 Nov). Resets at 2026-11-02T14:01:00.000Z.");
   });
 
   const realBody = '{"type":"error","error":{"type":"rate_limit_error","message":"Number 3 SYNTHETIC_FIXTURE"},"request_id":"req_SYNTHETIC_FIXTURE"}';
@@ -1855,7 +1855,10 @@ describe("native limit answers", () => {
     handler = () => new Response(raw, { status: 429, headers: { "content-type": "application/json" } });
     const res = await call("/k/v1/chat/completions", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
-    expect(await res.text()).toBe(raw);
+    const message = ((await res.json()) as { error: { message: string } }).error.message;
+    expect(message).toContain("You've hit your weekly limit");
+    expect(message).toContain("Resets at 2026-11-05T09:01:00.000Z.");
+    expect(res.headers.get("retry-after")).toBe(String((Date.parse("2026-11-05T09:00:00.000Z") - NOW.getTime()) / 1000 + RESET_SETTLE_BUFFER_SEC));
     expect(seen).toHaveLength(1);
   });
   test("a pool with another member free keeps the served member's short hold, not another member's full window", async () => {
@@ -1906,8 +1909,9 @@ describe("native limit answers", () => {
     handler = () => new Response(raw, { status: 429, headers: { "content-type": "application/json" } });
     const res = await call("/k/v1/chat/completions", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
-    expect(await res.text()).toBe(raw);
-    expect(res.headers.get("retry-after")).toBeNull();
+    expect(res.headers.get("retry-after")).toBe(String(14400 + RESET_SETTLE_BUFFER_SEC));
+    const message = ((await res.json()) as { error: { message: string } }).error.message;
+    expect(message).toBe("You've hit your weekly limit (AIS gateway: provider usage limit reached; resets 21:01 ICT Mon 2 Nov, 14:01 GMT Mon 2 Nov). Resets at 2026-11-02T14:01:00.000Z.");
   });
   test("a non-429 upstream error of a provider with no native shape passes through byte for byte", async () => {
     const t = await addApp(baseApp({ name: "k", provider: "kimi", target: { kind: "pool" } }));

@@ -4,6 +4,8 @@ import type { GatewayDeps } from "../../src/gateway/app.ts";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { limitTextAtEnd } from "../../src/acp/relay.ts";
 import { isLimitFailure, resetFromText } from "../../src/acp/limit-snooze.ts";
+import { RESET_SETTLE_BUFFER_SEC } from "../../src/gateway/native-limit.ts";
+import { formatLimitTimes } from "../../src/shared/limit-times.ts";
 import { INFO, RETRY, T0, answerBody, errBody, limitBody, ok, rig, type Call, type Rig } from "./helpers/gemini-rig.ts";
 
 /**
@@ -116,20 +118,22 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
     const r = await rig(() => ok("must not be sent"), {
       readingFor: (who) => (who === "a" ? reading(acct(100, 40, T0 + 2 * HOUR, T0 + 5 * DAY)) : fullAccount(T0 + DAY)),
     });
+    const buffered = T0 + 2 * HOUR + RESET_SETTLE_BUFFER_SEC * 1000;
+    const delaySec = 7200 + RESET_SETTLE_BUFFER_SEC;
     const res = await r.call(NEON);
     expect(r.calls).toHaveLength(0);
     expect(res.status).toBe(429);
-    expect(res.headers.get("retry-after")).toBe("7200");
+    expect(res.headers.get("retry-after")).toBe(String(delaySec));
     const text = await res.text();
     expect(text).not.toContain("no-headroom");
     expect(JSON.parse(text)).toEqual({
       error: {
         code: 429,
-        message: `You've hit your rate limit (AIS gateway reserve for ${NEON}). Resets at ${noMillis(T0 + 2 * HOUR)}.`,
+        message: `You've hit your rate limit (AIS gateway reserve for ${NEON}; resets ${formatLimitTimes(buffered)}). Resets at ${noMillis(buffered)}.`,
         status: "RESOURCE_EXHAUSTED",
         details: [
-          { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", domain: "cloudcode-pa.googleapis.com", metadata: { model: NEON, quotaResetDelay: "7200s", quotaResetTimeStamp: noMillis(T0 + 2 * HOUR) } },
-          { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "7200s" },
+          { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", domain: "cloudcode-pa.googleapis.com", metadata: { model: NEON, quotaResetDelay: `${delaySec}s`, quotaResetTimeStamp: noMillis(buffered) } },
+          { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: `${delaySec}s` },
         ],
       },
     });
@@ -137,6 +141,7 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
 
   test("contract: the client snoozes until the real reset and the request is served after it", async () => {
     const reset = T0 + 90 * 60_000;
+    const buffered = reset + RESET_SETTLE_BUFFER_SEC * 1000;
     let after = false;
     const r = await rig(() => ok("woke"), { readingFor: () => (after ? low(r_clock()) : reading(acct(100, 40, reset, reset + 5 * DAY), r_clock())) });
     const r_clock = () => r.clock;
@@ -145,9 +150,9 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
     expect(read).toMatchObject({ http: 429, status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", model: NEON });
     // The three signals the client reads name the same instant: the stamp, the RetryInfo delay and the retry-after header.
     const snoozeUntil = Date.parse(read.resetStamp!);
-    expect(snoozeUntil).toBe(reset);
-    expect(read.delaySec).toBe(90 * 60);
-    expect(read.headerSec).toBe(90 * 60);
+    expect(snoozeUntil).toBe(buffered);
+    expect(read.delaySec).toBe(90 * 60 + RESET_SETTLE_BUFFER_SEC);
+    expect(read.headerSec).toBe(90 * 60 + RESET_SETTLE_BUFFER_SEC);
     expect(T0 + read.delaySec * 1000).toBe(snoozeUntil);
     // Waking: still refused one second before the reset, served after it.
     r.clock = reset - 1_000;
@@ -160,6 +165,7 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
 
   test("relay contract: the message is a limit sentence the ACP relay reads, and the snooze goes to the real reset", async () => {
     const reset = T0 + 3 * HOUR;
+    const buffered = reset + RESET_SETTLE_BUFFER_SEC * 1000;
     const r = await rig(() => ok("x"), { readingFor: () => reading(acct(100, 40, reset, reset + 5 * DAY)) });
     const body = (await (await r.call(NEON)).json()) as { error: { message: string } };
     // agy shows the message as the last line of the turn; the relay turns it into a usage-limit failure and snoozes until the reset.
@@ -167,7 +173,7 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
     const sentence = limitTextAtEnd(turnText);
     expect(sentence).toBe(body.error.message);
     expect(isLimitFailure({ text: sentence! })).toBe(true);
-    expect(resetFromText(sentence!, T0)?.getTime()).toBe(reset);
+    expect(resetFromText(sentence!, T0)?.getTime()).toBe(buffered);
   });
 
 });
@@ -186,7 +192,7 @@ describe("gemini: the reserve reads the account-level window only", () => {
     const r = await rig(() => ok("must not be sent"), { readingFor: () => reading([...acct(100, 40, T0 + 4 * HOUR, T0 + 5 * DAY), ...perModel(0)]) });
     const res = await r.call(NEON);
     expect(r.calls).toHaveLength(0);
-    expect(await clientReads(res)).toMatchObject({ http: 429, status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", model: NEON, resetStamp: noMillis(T0 + 4 * HOUR), headerSec: 4 * 3600 });
+    expect(await clientReads(res)).toMatchObject({ http: 429, status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", model: NEON, resetStamp: noMillis(T0 + 4 * HOUR + RESET_SETTLE_BUFFER_SEC * 1000), headerSec: 4 * 3600 + RESET_SETTLE_BUFFER_SEC });
   });
   test("a refresh that hangs is not rescued by a cached full reading: the request goes to Google and the degraded state is logged", async () => {
     const r = await rig(() => ok("served"), { readingFor: () => new Promise<never>(() => {}) });

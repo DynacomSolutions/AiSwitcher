@@ -136,6 +136,7 @@ describe("nativeLimitResponse for codex", () => {
     });
     expect(Object.fromEntries(res.headers)).toEqual({
       "content-type": "application/json",
+      "retry-after": String(9000 + BUF),
       "x-ais-gateway-error": "provider_limit",
       "x-codex-primary-used-percent": "100",
       "x-codex-primary-window-minutes": "300",
