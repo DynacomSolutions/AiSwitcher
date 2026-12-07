@@ -28,7 +28,9 @@ class FakeStore {
   async list(): Promise<HomeFileMeta[]> {
     return [...this.rows.values()].map(({ content: _c, ...meta }) => meta);
   }
+  getCalls: string[][] = [];
   async get(paths: string[]): Promise<HomeFileRow[]> {
+    this.getCalls.push(paths);
     return paths.flatMap((p) => (this.rows.has(p) ? [this.rows.get(p)!] : []));
   }
   async getAccount(account: string): Promise<HomeFileRow[]> {
@@ -155,6 +157,39 @@ describe("the gateway never reads host login files", () => {
     for (const rel of aside) expect(await readFile(join(home, `${rel}.unlisted`), "utf8")).toContain("SYNTHETIC_FIXTURE");
     expect(await readFile(join(home, ".kimi-code/identities/k1/notes.json"), "utf8")).toBe("{}");
     expect(await readFile(join(home, ".grok/identities/gk/auth.json"), "utf8")).toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("a host file store never pushes a login over a fresher row (a stale host token cannot roll the row back)", async () => {
+    const home = await fakeHost();
+    const store = new FakeStore();
+    store.seed(LOGIN, DB_GRANT);
+    await writeFile(join(home, LOGIN), DB_GRANT);
+    const mirror = new HomeMirror(asStore(store), { home, fileStore: true });
+    await mirror.pullAll(); // host file equals the row: base recorded
+    await writeFile(join(home, LOGIN), STALE_GRANT); // a host CLI writes back an older token it held in memory
+    await mirror.pushDirty();
+    expect(store.puts).toEqual([]);
+    expect(store.rows.get(LOGIN)!.content.toString("utf8")).toBe(DB_GRANT);
+    // A fresher host grant still reaches the row.
+    await writeFile(join(home, LOGIN), HOST_GRANT);
+    await mirror.pushDirty();
+    await mirror.stop();
+    expect(store.rows.get(LOGIN)!.content.toString("utf8")).toBe(HOST_GRANT);
+  });
+
+  test("a backup row is fetched once, not on every pull pass", async () => {
+    const home = await fakeHost();
+    const store = new FakeStore();
+    store.seed(LOGIN, DB_GRANT);
+    store.rows.set(".ais/import-backups/run/x", { path: ".ais/import-backups/run/x", account: null, kind: "backup", sha256: sha256Hex("old"), version: 99, content: Buffer.from("old") });
+    const mirror = new HomeMirror(asStore(store), { home });
+    await mirror.pullAll();
+    const gets = store.getCalls.filter((c) => c.includes(".ais/import-backups/run/x")).length;
+    await mirror.pullAll();
+    await mirror.pullAll();
+    await mirror.stop();
+    expect(store.getCalls.filter((c) => c.includes(".ais/import-backups/run/x")).length).toBe(gets);
+    expect(gets).toBe(0);
   });
 
   test("a backup row is never written into HOME", async () => {
