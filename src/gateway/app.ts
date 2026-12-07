@@ -962,6 +962,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (route?.kind === "serve" && app.target.kind === "pin" && PIN_FORWARD[route.name]) route = { kind: "account", op: "forward", url: PIN_FORWARD[route.name] as string };
   /** A list, search or speech call is not a model call: no model allowlist, and its upstream errors never touch logins or the pool. */
   const side = route?.kind === "upstream" && route.side;
+  /** Some side routes (Grok speech) still allow one locked 401 refresh and retry so expired OIDC tokens recover cleanly. */
+  const refreshOn401 = route?.kind === "upstream" && route.refreshOn401 === true;
   /**
    * A Gemini Code Assist call (`POST /v1internal:<method>`): a pass-through on the model path, so
    * every method gets the pool behaviour (the member pick, the refresh after a 401, the hold and the failover after a limit answer).
@@ -1859,8 +1861,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         return res;
       };
       let res = await checkedSend();
-      const allowRefresh401 = !side || (route?.kind === "upstream" && route.refreshOn401 === true);
-      if (res.status === 401 && adapter.refreshable && allowRefresh401) {
+      if (res.status === 401 && adapter.refreshable && (!side || refreshOn401)) {
         try {
           cred = await deps.creds.refreshAfter401(app.provider, ident, cred.accessToken);
         } catch (err) {
@@ -1869,7 +1870,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             return res;
           }
           if (err instanceof RefreshCooldownError || err instanceof NotRefreshableError) {
-            if ((app.target.kind === "pool" && replayable) || codeAssist) {
+            if ((app.target.kind === "pool" && replayable && !side) || codeAssist) {
               // A pool member whose refresh cannot run is held back and the next member tries the request. A Code Assist call never
               // gets the 401 itself: agy does not retry a 401, it ends the turn with an error (R8c), so the client gets the gateway's 502.
               await discard(res);
@@ -1878,9 +1879,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             recordAttempt(res.status, res.status >= 400);
             return res; // pass the upstream 401 through
           }
-          if (!replayable) {
+          if (!replayable || side) {
             recordAttempt(res.status, res.status >= 400);
-            return res; // The body cannot be replayed anyway: the client sees the 401.
+            return res; // The body cannot be replayed anyway (or side route): the client sees the 401.
           }
           await discard(res);
           throw err;
@@ -2733,11 +2734,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
 
   // Retain only the two client flags for a diagnostic after the response ends.
-  const observeShape = up.status >= 200 && up.status < 300 && !plainCall && !fileUpload;
+  const upstreamType = up.headers.get("content-type") ?? "";
+  // Binary audio / octet-stream responses (e.g. TTS audio) carry no JSON/SSE usage payloads and must never trigger tap_miss.
+  const ct = upstreamType.trim();
+  const binaryResponse = /^audio\//i.test(ct) || (side && /^application\/octet-stream\b/i.test(ct));
+  const observeShape = up.status >= 200 && up.status < 300 && !plainCall && !fileUpload && !binaryResponse;
   const requestFlags = observeShape
     ? outgoingUsage?.flags ?? streamUsage(body.kind === "buffered" ? body.bytes : undefined).flags
     : undefined;
-  const upstreamType = up.headers.get("content-type") ?? "";
   const upstreamContentType = observeShape ? usageLogContentType(upstreamType) : undefined;
   // The upstream has answered: no replay is possible or needed any more, so the request bytes can go.
   outgoingUsage = undefined;
@@ -2803,8 +2807,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const contentType = up.headers.get("content-type") ?? "";
   const sideFed = publicCall !== undefined && !refused && up.status < 400 && publicFrameOf(publicCall.method, url.search) !== "sse";
   // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
-  const tap = new UsageTap(usageStyle, sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
-  if (sideFed) {
+  const tap = binaryResponse ? undefined : new UsageTap(usageStyle, sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
+  if (sideFed && tap) {
     sideTap = (chunk) => tap.write(chunk);
     for (const chunk of pendingTap.splice(0)) tap.write(chunk);
   }
@@ -2828,11 +2832,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {
     req.signal.removeEventListener("abort", onAbort);
-    const counts = plainCall || fileUpload ? undefined : tap.result();
+    const counts = plainCall || fileUpload || !tap ? undefined : tap.result();
     // An error inside a 200 answer: the status line said success, the body said otherwise. It is logged and counted, and
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
     // A Gemini line carries no upstream message: Google's message can name the member's project.
-    const inBody = httpStatus < 400 && !recorded ? tap.streamError() : undefined;
+    const inBody = httpStatus < 400 && !recorded && tap ? tap.streamError() : undefined;
     if (inBody) {
       try {
         const requestId = inBody.requestId ?? upstreamRequestId(up.headers);
@@ -2842,16 +2846,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // Observation must never affect the response.
       }
     }
-    // Code Assist probes and file uploads do not report token usage.
-    const tapStatus = plainCall || fileUpload ? undefined : tap.status();
+    // Code Assist probes, file uploads and binary audio responses do not report token usage.
+    const tapStatus = plainCall || fileUpload || !tap ? undefined : tap.status();
     const zeroUsage = !metaCall && tapStatus === "ok" && counts !== undefined && !hasUsageTokens(counts);
     if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody &&
       (tapStatus === "none" || tapStatus === "unparseable" || (zeroUsage && allowZeroUsageDiagnostic(app)))) {
       rawShapeTap?.status();
-      tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
+      if (rawShapeTap || tap) tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap)!.shape() };
     }
     // Input counted but no output: log the key names of the usage object (never values) so a missing output counter shows its wire name.
-    if (!metaCall && tapStatus === "ok" && counts !== undefined && counts.outputTokens === 0 && counts.inputTokens + counts.cacheReadTokens > 0 && status === "ok" && !inBody && allowZeroUsageDiagnostic(app)) {
+    if (!metaCall && tap && tapStatus === "ok" && counts !== undefined && counts.outputTokens === 0 && counts.inputTokens + counts.cacheReadTokens > 0 && status === "ok" && !inBody && allowZeroUsageDiagnostic(app)) {
       try {
         log(JSON.stringify({ event: "usage_output_missing", app: app.name, provider: app.provider, style: usageStyle, streamed: tap.isSse(), usageKeys: tap.usageKeys() ?? [] }));
       } catch {
@@ -2859,8 +2863,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
     }
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
-    const meta = !plainCall && httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta);
+    const meta = !plainCall && httpStatus < 400 && tap && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
+    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap?.isSse() ?? false, tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta);
   };
 
   if (!up.body) {
@@ -2878,7 +2882,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           return;
         }
         if (ttfbMs === undefined && !peekedUpload && r.value.length > 0) ttfbMs = Math.round(performance.now() - started);
-        if (!sideFed) tap.write(r.value);
+        if (!sideFed && tap) tap.write(r.value);
         errorPeek?.write(r.value);
         c.enqueue(r.value);
       } catch {

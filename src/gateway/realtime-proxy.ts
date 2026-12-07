@@ -24,12 +24,15 @@ import { GatewayCredentialError } from "./credentials.ts";
 import { redactText } from "./upstream-error.ts";
 import { estimateCostWarn } from "./usage.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
+import type { GatewayProvider } from "./types.ts";
 
 /** What the server keeps per relayed socket (`ws.data`). */
 export interface RealtimeSession {
   kind: "realtime";
   upstream: WebSocket;
   app: string;
+  provider: GatewayProvider;
+  route: string;
   identity: string;
   /** True once either side has closed: no further frame is relayed. */
   closed: boolean;
@@ -68,21 +71,20 @@ const defaultConnect: ConnectUpstream = (url, headers, protocols) => {
 /** Maximum eligible pool members tried for one realtime upgrade before returning 502. */
 export const MAX_REALTIME_FAILOVER_MEMBERS = 5;
 
-const INSECURE_API_KEY_PREFIX = /^openai-insecure-api-key\.(.*)$/i;
+const SUBPROTOCOL_TOKEN_PREFIX = /^(?:xai-client-secret|openai-insecure-api-key)\./i;
 
 function isCredentialSubprotocol(p: string): boolean {
-  return INSECURE_API_KEY_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
+  return SUBPROTOCOL_TOKEN_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
 }
 
-/** Extracts a gateway token from `Sec-WebSocket-Protocol` (`openai-insecure-api-key.<token>` or bare `<aisg_...>`). */
+/** Extracts a gateway token from `Sec-WebSocket-Protocol` (`xai-client-secret.<token>`, `openai-insecure-api-key.<token>`, or bare `<aisg_...>`). */
 export function extractSubprotocolToken(req: Request): string | undefined {
   const raw = req.headers.get("sec-websocket-protocol");
   if (!raw) return undefined;
   for (const part of raw.split(",")) {
     const p = part.trim();
     if (!p) continue;
-    const prefixed = INSECURE_API_KEY_PREFIX.exec(p);
-    const candidate = prefixed ? prefixed[1]!.trim() : p;
+    const candidate = SUBPROTOCOL_TOKEN_PREFIX.test(p) ? p.replace(SUBPROTOCOL_TOKEN_PREFIX, "").trim() : p;
     if (parseToken(candidate) !== undefined) return candidate;
   }
   return undefined;
@@ -116,7 +118,7 @@ export class RealtimeHandshakeError extends Error {
 function sanitiseHandshakeDetail(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   // Remove query strings from any URL in runtime error messages before redacting.
-  const withoutQuery = raw.replace(/((?:wss?|https?):\/\/[^\s'"]+)\?[^\s'"]*/gi, "$1");
+  const withoutQuery = raw.replace(/((?:wss?|https?):\/\/[^\s'"?]+)\?[^\s'"]*/gi, "$1");
   const redacted = redactText(withoutQuery, 160);
   return redacted || undefined;
 }
@@ -211,7 +213,7 @@ async function dailyRefusal(deps: GatewayDeps, app: { name: string; dailyTokens?
 
 /** Logs the end of a successful handshake: the server calls it after the client upgrade works. */
 export function logRealtimeUpgrade(log: (line: string) => void, s: RealtimeSession, ok: boolean): void {
-  log(JSON.stringify({ event: "request", app: s.app, provider: "codex", identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason: "codex:realtime" }));
+  log(JSON.stringify({ event: "request", app: s.app, provider: s.provider, identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason: s.route }));
 }
 
 export const REALTIME_CONNECT_TIMEOUT_MS = 15_000;
@@ -305,9 +307,10 @@ export async function prepareRealtime(
   } catch {
     return { kind: "refused", res: providerError("openai", 502, "gateway store unavailable", "store_unavailable") };
   }
-  if (!app || app.provider !== "codex") return { kind: "none" };
+  if (!app || (app.provider !== "codex" && app.provider !== "grok")) return { kind: "none" };
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
+  const route = app.provider === "grok" ? `grok:${target.slice(target.lastIndexOf("/") + 1)}` : "codex:realtime";
   const style = app.style;
   const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
   let valid = false;
@@ -340,7 +343,7 @@ export async function prepareRealtime(
     }));
   };
   if (capped) {
-    done(429, "-", "codex:realtime");
+    done(429, "-", route);
     return { kind: "refused", res: capped };
   }
   const state = opts.state ?? newAccountState();
@@ -350,11 +353,11 @@ export async function prepareRealtime(
   try {
     members = await chooseAccountMembers(areq);
   } catch {
-    done(502, "-", "codex:realtime", { diagReason: "member_lookup_failed" });
+    done(502, "-", route, { diagReason: "member_lookup_failed" });
     return { kind: "refused", res: providerError(style, 502, "the realtime request to the provider failed", "realtime_failed") };
   }
   if (members.length === 0) {
-    done(409, "-", "codex:realtime", { diagReason: "no_login" });
+    done(409, "-", route, { diagReason: "no_login" });
     return { kind: "refused", res: providerError(style, 409, "no login is available for this app", "no_login") };
   }
   const adapter = adapterFor(app.provider);
@@ -445,6 +448,8 @@ export async function prepareRealtime(
           kind: "realtime",
           upstream,
           app: app.name,
+          provider: app.provider,
+          route,
           identity: member,
           closed: false,
           ledger: deps.ledger,
@@ -479,7 +484,7 @@ export async function prepareRealtime(
 
   const code = allCredErrors && lastErr instanceof GatewayCredentialError ? 409 : 502;
   const hs = lastErr instanceof RealtimeHandshakeError ? lastErr : undefined;
-  done(code, lastMember, "codex:realtime", hs ? { ...(hs.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}), diagReason: hs.reason, ...(hs.detail ? { detail: hs.detail } : {}) } : undefined);
+  done(code, lastMember, route, hs ? { ...(hs.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}), diagReason: hs.reason, ...(hs.detail ? { detail: hs.detail } : {}) } : undefined);
   return {
     kind: "refused",
     res: code === 409
@@ -531,12 +536,12 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
     const inputTokens = totalIn - cacheReadTokens;
     const outputTokens = rawOut ?? 0;
     const turnModel = typeof resp.model === "string" && resp.model.trim() !== "" ? resp.model.trim() : s.model;
-    const cost = estimateCostWarn("codex", { ...(turnModel ? { model: turnModel } : {}), inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 }, s.log);
+    const cost = estimateCostWarn(s.provider, { ...(turnModel ? { model: turnModel } : {}), inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 }, s.log);
     const stopReason = typeof resp.status === "string" && resp.status.trim() !== "" ? resp.status.trim().slice(0, 64) : undefined;
     s.ledger.push({
       ts: (s.now ? s.now() : new Date()).toISOString(),
       app: s.app,
-      provider: "codex",
+      provider: s.provider,
       identity: s.identity,
       ...(turnModel ? { model: turnModel } : {}),
       inputTokens,
@@ -613,7 +618,7 @@ export function relayMessage(ws: RelaySocket, data: string | Buffer | ArrayBuffe
   const s = ws.data;
   if (s.closed || s.upstream.readyState !== WebSocket.OPEN) return;
   try {
-    s.upstream.send(data as string);
+    s.upstream.send(data as string | ArrayBuffer | Uint8Array);
   } catch {
     // the upstream is closing: its close event ends the client socket
   }
