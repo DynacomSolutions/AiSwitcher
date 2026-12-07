@@ -47,6 +47,15 @@ export interface VoiceT3Environment {
   webUrl?: string;
 }
 
+export interface VoiceT3Project {
+  id: string;
+  name: string;
+  environmentId?: string;
+  path?: string;
+  repo?: string;
+  webUrl?: string;
+}
+
 export interface VoiceT3ThreadSummary {
   id: string;
   title: string;
@@ -143,6 +152,7 @@ const VOICE_PROVIDER_MAP = new Map<VoiceProviderId, VoiceProviderSpec>(
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_T3_MESSAGE_CHARS = 16_000;
+const MAX_T3_TITLE_CHARS = 240;
 const MAX_IDENTIFIER_CHARS = 128;
 
 function trimTrailingSlash(url: string): string {
@@ -512,6 +522,38 @@ function normaliseEnvironments(payload: unknown, fallbackWebUrl?: string): Voice
   return envs;
 }
 
+function normaliseProjects(payload: unknown, fallbackWebUrl?: string): VoiceT3Project[] {
+  const rawList = Array.isArray(payload)
+    ? payload
+    : Array.isArray((payload as { projects?: unknown })?.projects)
+      ? (payload as { projects: unknown[] }).projects
+      : [];
+  const projects: VoiceT3Project[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id : typeof rec.projectId === "string" ? rec.projectId : "";
+    if (!id) continue;
+    const name =
+      typeof rec.name === "string" && rec.name.trim().length > 0
+        ? rec.name.trim()
+        : typeof rec.title === "string" && rec.title.trim().length > 0
+          ? rec.title.trim()
+          : id;
+    const envId = typeof rec.environmentId === "string" ? rec.environmentId : undefined;
+    const safeWebUrl = sanitizeHttpUrl(rec.webUrl) ?? sanitizeHttpUrl(fallbackWebUrl);
+    projects.push({
+      id,
+      name,
+      ...(envId ? { environmentId: envId } : {}),
+      ...(typeof rec.path === "string" ? { path: rec.path } : {}),
+      ...(typeof rec.repo === "string" ? { repo: rec.repo } : {}),
+      ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
+    });
+  }
+  return projects;
+}
+
 function buildThreadWebUrl(webUrl: string | undefined, threadId: string, environmentId?: string): string | undefined {
   const base = parseHttpBaseUrl(webUrl);
   if (!base) return undefined;
@@ -628,6 +670,44 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     }
   });
 
+  app.get("/api/voice/t3/projects", async (c) => {
+    const t3 = await resolveT3Config(deps);
+    if (!t3) {
+      return c.json({ configured: false, projects: [] as VoiceT3Project[] }, 200, noStore);
+    }
+    const environmentIdRaw = c.req.query("environmentId")?.trim();
+    const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
+    const params = new URLSearchParams();
+    if (environmentId) params.set("environmentId", environmentId);
+    const query = params.toString();
+    try {
+      const response = await fetchImpl(`${t3.apiUrl}/api/projects${query ? `?${query}` : ""}`, {
+        headers: t3Headers(t3),
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        return c.json(
+          { configured: true, projects: [] as VoiceT3Project[], error: `T3 API answered ${response.status}` },
+          200,
+          noStore,
+        );
+      }
+      const data = await response.json().catch(() => []);
+      return c.json(
+        { configured: true, projects: normaliseProjects(data, t3.webUrl) },
+        200,
+        noStore,
+      );
+    } catch {
+      return c.json(
+        { configured: true, projects: [] as VoiceT3Project[], error: "T3 Code API is unreachable" },
+        200,
+        noStore,
+      );
+    }
+  });
+
   app.get("/api/voice/t3/threads", async (c) => {
     const t3 = await resolveT3Config(deps);
     if (!t3) {
@@ -635,11 +715,14 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     }
     const environmentIdRaw = c.req.query("environmentId")?.trim();
     const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
+    const projectIdRaw = c.req.query("projectId")?.trim();
+    const projectId = projectIdRaw ? validateSafeIdentifier(projectIdRaw, "projectId") : undefined;
     const q = c.req.query("q")?.trim();
     const limitRaw = c.req.query("limit");
     const limit = limitRaw ? Math.min(Math.max(Number.parseInt(limitRaw, 10) || 40, 1), 100) : 40;
     const params = new URLSearchParams({ limit: String(limit) });
     if (environmentId) params.set("environmentId", environmentId);
+    if (projectId) params.set("projectId", projectId);
     if (q) params.set("q", q);
     try {
       const response = await fetchImpl(`${t3.apiUrl}/api/threads?${params.toString()}`, {
@@ -666,6 +749,87 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         200,
         noStore,
       );
+    }
+  });
+
+  app.post("/api/voice/t3/threads", async (c) => {
+    const t3 = await resolveT3Config(deps);
+    if (!t3) {
+      throw new HttpError(503, "T3 Code API is not configured");
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const projectIdRaw = typeof body.projectId === "string" ? body.projectId.trim() : "";
+    if (!projectIdRaw) throw new HttpError(400, '"projectId" is required');
+    const projectId = validateSafeIdentifier(projectIdRaw, "projectId");
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    if (!title) throw new HttpError(400, '"title" is required');
+    if (title.length > MAX_T3_TITLE_CHARS) {
+      throw new HttpError(400, `"title" exceeds ${MAX_T3_TITLE_CHARS} characters`);
+    }
+    const promptRaw = typeof body.prompt === "string" ? body.prompt.trim() : "";
+    if (promptRaw.length > MAX_T3_MESSAGE_CHARS) {
+      throw new HttpError(400, `"prompt" exceeds ${MAX_T3_MESSAGE_CHARS} characters`);
+    }
+    const environmentIdRaw = typeof body.environmentId === "string" ? body.environmentId.trim() : "";
+    const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
+    const agentName = typeof body.agentName === "string" && body.agentName.trim() ? body.agentName.trim() : undefined;
+    try {
+      const response = await fetchImpl(`${t3.apiUrl}/api/threads`, {
+        method: "POST",
+        headers: t3Headers(t3, true),
+        body: JSON.stringify({
+          projectId,
+          title,
+          ...(promptRaw ? { prompt: promptRaw } : {}),
+          ...(environmentId ? { environmentId } : {}),
+          source: agentName ? `ais-voice:${agentName}` : "ais-voice",
+        }),
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        const status = [400, 403, 404, 409].includes(response.status) ? response.status : 502;
+        const errBody = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined;
+        throw new HttpError(
+          status,
+          typeof errBody?.error === "string" ? errBody.error.slice(0, 240) : `T3 API answered ${response.status}`,
+        );
+      }
+      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      const rawThread = (data.thread && typeof data.thread === "object" ? data.thread : data) as Record<string, unknown>;
+      const createdId =
+        typeof rawThread.id === "string"
+          ? rawThread.id
+          : typeof rawThread.threadId === "string"
+            ? rawThread.threadId
+            : "";
+      if (!createdId) {
+        throw new HttpError(502, "T3 API returned no thread id");
+      }
+      const envId = typeof rawThread.environmentId === "string" ? rawThread.environmentId : environmentId;
+      const safeWebUrl = sanitizeHttpUrl(rawThread.webUrl) ?? buildThreadWebUrl(t3.webUrl, createdId, envId);
+      const thread: VoiceT3ThreadSummary = {
+        id: createdId,
+        title: typeof rawThread.title === "string" && rawThread.title.trim().length > 0 ? rawThread.title.trim() : title,
+        ...(envId ? { environmentId: envId } : {}),
+        projectId: typeof rawThread.projectId === "string" ? rawThread.projectId : projectId,
+        ...(typeof rawThread.projectName === "string" ? { projectName: rawThread.projectName } : {}),
+        ...(typeof rawThread.updatedAt === "string" ? { updatedAt: rawThread.updatedAt } : {}),
+        ...(typeof rawThread.status === "string" ? { status: rawThread.status } : {}),
+        ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
+      };
+      return c.json(
+        {
+          ok: true,
+          thread,
+          createdAt: new Date().toISOString(),
+        },
+        201,
+        noStore,
+      );
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(502, "T3 Code API is unreachable");
     }
   });
 

@@ -664,12 +664,15 @@ test("HA Console admits voice read and write routes", async () => {
     "/api/voice/config",
     "/api/voice/codex/voices",
     "/api/voice/t3/environments",
-    "/api/voice/t3/threads",
+    "/api/voice/t3/projects",
     "/api/voice/t3/threads/thr-1",
   ]) {
     expect(consoleHaRoute("GET", path)).toBe(true);
     expect(consoleHaRoute("POST", path)).toBe(false);
   }
+  expect(consoleHaRoute("GET", "/api/voice/t3/threads")).toBe(true);
+  expect(consoleHaRoute("POST", "/api/voice/t3/threads")).toBe(true);
+  expect(consoleHaRoute("DELETE", "/api/voice/t3/threads")).toBe(false);
   for (const path of [
     "/api/voice/session",
     "/api/voice/codex/offer",
