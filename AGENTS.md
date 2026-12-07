@@ -174,9 +174,11 @@ Console, reporting and credentials:
   now belongs to the Cursor driver, which needs a Cursor account and speaks the
   Cursor protocol, so it cannot use the gateway). Grok instances are the
   `acpRegistry` agent `grok-build` (T3 0.1.14 floor; T3 0.1.13 reads the same
-  shape). The sync migrates and never writes a native `grok` entry. The T3 ACP
-  adapter supplies the xAI key itself (no token in the instance JSON). The
-  owner's order approves this exception.
+  shape). The sync migrates and never writes a native `grok` entry. In a pod
+  the agent-run adapter supplies the xAI key. On a host the AIS launcher reads
+  `$GROK_HOME/token` and exports `XAI_API_KEY`. No token is in the instance JSON.
+  T3 limits display for an `acpRegistry` Grok entry is unproven until the eu4
+  canary. The owner's order approves this exception.
 - One credential per (identity, provider): OAuth copies are views of one logical
   token (freshest wins); pi sync is ADD-ONLY for existing entries; a pool
   identity's refresh token must never fork. The pi single instance never copies
