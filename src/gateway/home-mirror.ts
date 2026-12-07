@@ -494,6 +494,8 @@ export class HomeMirror {
   private async applyMetas(metas: HomeFileMeta[]): Promise<void> {
     const changed = metas.filter((m) => {
       const b = this.bases.get(m.path);
+      // A backup row never lands in HOME and so never gets a base: fetching it each pass would decrypt it again and again.
+      if (m.kind === "backup") return false;
       return !b || b.version < m.version;
     });
     const byAccount = new Map<string, string[]>();
