@@ -23,6 +23,7 @@ const PermissionsPage = named(() => import("@/pages/permissions"), "PermissionsP
 const PricingPage = named(() => import("@/pages/pricing"), "PricingPage");
 const SessionsPage = named(() => import("@/pages/sessions"), "SessionsPage");
 const UsagePage = named(() => import("@/pages/usage"), "UsagePage");
+const VoicePage = named(() => import("@/pages/voice"), "VoicePage");
 
 /** Keeps the page frame while a page chunk loads: a title line, a filter row and a block. */
 export function RouteSkeleton() {
@@ -62,6 +63,7 @@ export function AppRoutes() {
         <Route path="usage/:tab?" element={page(<UsagePage />)} />
         <Route path="breakdown/:tab?" element={page(<BreakdownPage />)} />
         <Route path="sessions/:chat?" element={page(<SessionsPage />)} />
+        <Route path="voice" element={page(<VoicePage />)} />
         <Route path="gateway-apps/:app?" element={page(<GatewayPage />)} />
         <Route path="gateway" element={<GatewayRedirect />} />
         <Route path="gateway/:app" element={<GatewayRedirect />} />

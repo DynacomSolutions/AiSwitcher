@@ -1476,3 +1476,119 @@ export interface UsageSeriesResponse {
   };
   errors: UsageSeriesError[];
 }
+
+/* Voice Agent */
+
+export type VoiceProviderId = "grok" | "gemini" | "codex";
+export type VoiceTransport = "websocket" | "webrtc";
+
+export interface VoiceProviderSpec {
+  id: VoiceProviderId;
+  label: string;
+  transport: VoiceTransport;
+  defaultModel: string;
+  models: string[];
+  defaultVoice: string;
+  voices: string[];
+  pathSuffix: string;
+  voicesPathSuffix?: string;
+}
+
+export interface VoiceAppSummary {
+  name: string;
+  provider: VoiceProviderId;
+  target: { kind: "pin"; identity: string } | { kind: "pool" };
+  state: "active" | "revoked";
+}
+
+export interface VoiceConfigResponse {
+  providers: VoiceProviderSpec[];
+  gatewayConfigured: boolean;
+  gatewayProxyUrl: string | null;
+  apps: VoiceAppSummary[];
+  t3: {
+    configured: boolean;
+    webUrl?: string;
+    note?: string;
+  };
+}
+
+export interface VoiceT3Environment {
+  id: string;
+  name: string;
+  kind?: string;
+  status?: string;
+  webUrl?: string;
+}
+
+export interface VoiceT3ThreadSummary {
+  id: string;
+  title: string;
+  environmentId?: string;
+  projectId?: string;
+  projectName?: string;
+  updatedAt?: string;
+  status?: string;
+  webUrl?: string;
+}
+
+export interface VoiceT3Message {
+  id: string;
+  role: "user" | "assistant" | "system" | "tool";
+  text: string;
+  createdAt?: string;
+  author?: string;
+}
+
+export interface VoiceT3ThreadDetail extends VoiceT3ThreadSummary {
+  messages: VoiceT3Message[];
+  cursor?: string;
+}
+
+export interface VoiceT3EnvironmentsResponse {
+  configured: boolean;
+  environments: VoiceT3Environment[];
+  error?: string;
+}
+
+export interface VoiceT3ThreadsResponse {
+  configured: boolean;
+  threads: VoiceT3ThreadSummary[];
+  error?: string;
+}
+
+export interface VoiceT3ThreadDetailResponse {
+  configured: boolean;
+  thread: VoiceT3ThreadDetail | null;
+  messages: VoiceT3Message[];
+  cursor?: string;
+  error?: string;
+}
+
+export interface VoiceSessionInfo {
+  provider: VoiceProviderId;
+  transport: VoiceTransport;
+  model: string;
+  voice: string;
+  app: string;
+  url: string;
+  voicesUrl?: string;
+  token?: string;
+  expiresAt?: string;
+}
+
+export interface VoiceSessionResponse {
+  session: VoiceSessionInfo;
+}
+
+export interface VoiceCodexVoicesResponse {
+  voices: string[];
+  source: "gateway" | "default";
+}
+
+export interface VoiceCodexOfferResponse {
+  sdp: string;
+  app: string;
+  model: string;
+  voice: string;
+}

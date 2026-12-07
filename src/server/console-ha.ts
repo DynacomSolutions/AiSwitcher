@@ -189,6 +189,11 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/auth/refresh",
   "/api/widgets",
   "/api/widgets/:id",
+  "/api/voice/config",
+  "/api/voice/codex/voices",
+  "/api/voice/t3/environments",
+  "/api/voice/t3/threads",
+  "/api/voice/t3/threads/:id",
 ] as const;
 
 const readPaths = new RegExp(`^(?:${CONSOLE_HA_READ_ROUTES.map((route) => route.replace(/:\w+/g, "[^/]+")).join("|")})$`);
@@ -202,7 +207,10 @@ export function consoleHaRoute(method: string, path: string): boolean {
     return /^\/api\/identities\/[^/]+(?:\/[^/]+\/(?:retire|unretire|directories|aliases))?$/.test(path) ||
       /^\/api\/gateway\/identities\/[^/]+$/.test(path) ||
       path === "/api/gateway/apps/product" ||
-      /^\/api\/auth\/(?:zai-key|bedrock-key|kimi-refresh|refresh)$/.test(path);
+      /^\/api\/auth\/(?:zai-key|bedrock-key|kimi-refresh|refresh)$/.test(path) ||
+      path === "/api/voice/session" ||
+      path === "/api/voice/codex/offer" ||
+      /^\/api\/voice\/t3\/threads\/[^/]+\/send$/.test(path);
   }
   if (method === "PATCH") return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path);
   return method === "DELETE" && /^\/api\/identities\/[^/]+\/[^/]+(?:\/(?:directories|aliases))?$/.test(path);

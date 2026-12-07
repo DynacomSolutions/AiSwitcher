@@ -147,6 +147,11 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/auth/refresh` | Gateway renewal and pool registry | Report gateway renewers and mark host scheduler status unavailable. |
 | `GET /api/widgets` | Static panel catalogue | List panel names and links. |
 | `GET /api/widgets/:id` | Portable panel loaders or private host dispatch | Dispatch only Claude swap and spend guard. |
+| `GET /api/voice/config` | Gateway admin, proxy URL and T3 API config | Report voice providers, apps and T3 status. |
+| `GET /api/voice/codex/voices` | Gateway admin and proxy | List Codex realtime voices or fall back to defaults. |
+| `GET /api/voice/t3/environments` | T3 API | List linked T3 environments when configured. |
+| `GET /api/voice/t3/threads` | T3 API | List T3 threads for the selected environment. |
+| `GET /api/voice/t3/threads/:id` | T3 API | Read one T3 thread and its recent messages. |
 
 The following routes use their own entry point or interim host dispatch.
 

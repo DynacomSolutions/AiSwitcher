@@ -1,5 +1,6 @@
 import {
   ArrowLeftRight,
+  AudioLines,
   BarChart3,
   Boxes,
   DollarSign,
@@ -36,6 +37,7 @@ const NAV_ITEMS = [
   { to: "/usage", label: "Usage", icon: BarChart3, end: false },
   { to: "/breakdown", label: "Breakdown", icon: PieChart, end: false },
   { to: "/sessions", label: "Sessions", icon: History, end: false },
+  { to: "/voice", label: "Voice", icon: AudioLines, end: false },
   { to: "/gateway-apps", label: "Gateway", icon: Network, end: false },
   { to: "/browsers", label: "Browsers", icon: Globe, end: false },
   { to: "/permissions", label: "Permissions", icon: ListTree, end: false },
@@ -163,13 +165,15 @@ function Sidebar() {
 }
 
 export function AppShell() {
+  const { pathname } = useLocation();
+  const fullBleed = pathname === "/voice" || pathname.startsWith("/voice/");
   return (
     <TooltipProvider>
       <div className="flex min-h-full flex-col">
         <TopBar />
         <div className="flex min-h-0 flex-1">
           <Sidebar />
-          <main className="min-w-0 flex-1 p-4 md:p-6">
+          <main className={cn("min-w-0 flex-1", fullBleed ? "h-[calc(100vh-3.5rem)] overflow-hidden p-0" : "p-4 md:p-6")}>
             <Outlet />
           </main>
         </div>
