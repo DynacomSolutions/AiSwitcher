@@ -147,6 +147,30 @@ describe("the explicit import (operator-triggered)", () => {
     expect(lines).toMatchSnapshot();
   });
 
+  test("a failed backup write aborts the replace and the path is not reported as backed up", async () => {
+    const home = await fakeHost();
+    const store = new FakeStore();
+    store.seed(LOGIN, DB_GRANT);
+    const realPut = store.put.bind(store);
+    store.put = async (path, content, opts) => {
+      if (opts.kind === "backup") return { ok: false };
+      return realPut(path, content, opts);
+    };
+    const r = await runStoreImport(store, undefined, { home, runId: "run-2", entries: [{ abs: join(home, LOGIN), account: "claude/alpha", kind: "login" }] }, { out: () => undefined });
+    expect(r.updated).toEqual([]);
+    expect(r.backedUp ?? []).toEqual([]);
+    expect(r.skipped.map((s) => s.path)).toEqual([LOGIN]);
+    expect(store.text(LOGIN)).toBe(DB_GRANT);
+  });
+
+  test("the backup row is written before the login row is replaced", async () => {
+    const home = await fakeHost();
+    const store = new FakeStore();
+    store.seed(LOGIN, DB_GRANT);
+    await runStoreImport(store, undefined, { home, runId: "run-3", entries: [{ abs: join(home, LOGIN), account: "claude/alpha", kind: "login" }] }, { out: () => undefined });
+    expect(store.puts).toEqual([`.ais/import-backups/run-3/${LOGIN}`, LOGIN]);
+  });
+
   test("a dry run changes nothing", async () => {
     const home = await fakeHost();
     const store = new FakeStore();

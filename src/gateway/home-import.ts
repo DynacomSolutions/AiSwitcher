@@ -258,14 +258,20 @@ export async function importHome(
         }
       }
       if (!opts.dryRun) {
+        if (opts.backup) {
+          // Written BEFORE the replace (same lock, from the row just read): a failed backup aborts the replace, so the old
+          // content is never lost and a path is only reported as backed up when its row exists.
+          const backupPath = `${BACKUP_PREFIX}/${runId}/${rel}`;
+          const b = await store.put(backupPath, row.content, { account: null, kind: "backup", expectedVersion: null });
+          // An existing backup row with the same content (a retry after a lost compare-and-swap) counts as written.
+          if (!b.ok && b.current?.sha256 !== sha256Hex(row.content)) {
+            report.skipped.push({ path: rel, why: "its backup row could not be written, so the row was not replaced" });
+            return;
+          }
+          if (!report.backedUp?.includes(backupPath)) (report.backedUp ??= []).push(backupPath);
+        }
         const r = await store.put(rel, body, { account: e.account, kind: e.kind, expectedVersion: row.version });
         if (!r.ok) return once();
-        if (opts.backup) {
-          // Written after the replace, from the row read under the same compare-and-swap: the old content is never lost.
-          const backupPath = `${BACKUP_PREFIX}/${runId}/${rel}`;
-          await store.put(backupPath, row.content, { account: null, kind: "backup", expectedVersion: null });
-          (report.backedUp ??= []).push(backupPath);
-        }
       }
       report.updated.push(rel);
     };
