@@ -5,7 +5,7 @@ import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
 import { codexListClientVersion } from "./providers/codex.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
-import { CodexModelsCache } from "./models-cache.ts";
+import { MODELS_CACHE_EXEMPT, ModelsListCache, listCacheRequest } from "./models-cache.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
@@ -86,13 +86,16 @@ export function withoutAisQuota<T>(value: T): T {
   return out as T;
 }
 
-/** One Codex list cache for each gateway (its deps), shared by every app on it. */
-const codexCaches = new WeakMap<object, CodexModelsCache>();
-function codexCacheOf(deps: GatewayDeps): CodexModelsCache {
-  let c = codexCaches.get(deps);
+/** One list cache for each provider and gateway (its deps), shared by every app on it. */
+const listCaches = new WeakMap<object, Map<string, ModelsListCache>>();
+function listCacheOf(deps: GatewayDeps, provider: string): ModelsListCache {
+  let m = listCaches.get(deps);
+  if (!m) listCaches.set(deps, (m = new Map()));
+  let c = m.get(provider);
   if (!c) {
-    c = new CodexModelsCache(deps.kvCache, (e) => deps.metrics?.codexModelsCache?.(e), deps.log ?? ((l) => console.info(l)), () => deps.now().getTime());
-    codexCaches.set(deps, c);
+    const note = (e: "hit" | "stale" | "upstream" | "upstream_error"): void => (provider === "codex" ? deps.metrics?.codexModelsCache?.(e) : deps.metrics?.modelsListCache?.(provider, e));
+    c = new ModelsListCache(provider, deps.kvCache, note, deps.log ?? ((l) => console.info(l)), () => (deps.now ? deps.now().getTime() : Date.now()));
+    m.set(provider, c);
   }
   return c;
 }
@@ -116,12 +119,16 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const incoming = new Headers(input.incoming);
   for (const h of CONDITIONAL) incoming.delete(h);
 
+  const cacheable = !input.single && !MODELS_CACHE_EXEMPT.includes(app.provider) ? listCacheRequest(url, incoming) : undefined;
   const ask = async (name: string): Promise<MemberAnswer> => {
     try {
       const cred = await deps.creds.get(app.provider, name);
-      // Codex: one read per account for every app and replica (models-cache.ts). The shared read is not tied to this request's signal.
-      const res = app.provider === "codex"
-        ? await codexCacheOf(deps).read(name, url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s))
+      // Every provider but Gemini: one read per account for every app and replica, stale list kept on an upstream error (models-cache.ts).
+      // The shared read is not tied to this request's signal.
+      // Only the collection is cached: a single-model read (`/models/<id>`) goes live as before.
+      // A read with a query or header value outside the cache's small key space goes live and is not stored (models-cache.ts, `listCacheRequest`).
+      const res = cacheable
+        ? await listCacheOf(deps, app.provider).read(name, cacheable.url, (s) => fetchMemberList(deps, adapter, cred, cacheable.url, incoming, s), { headerKey: cacheable.headerKey, signal })
         : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
       if (!res) return { name };
       if (!res.ok) return { name, res };

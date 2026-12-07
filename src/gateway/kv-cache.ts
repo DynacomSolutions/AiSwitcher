@@ -34,6 +34,10 @@ export interface SwrCacheOptions<T> {
   kv?: HoardKvClient;
   now?: () => number;
   validate?: (value: unknown) => value is T;
+  /** Most entries kept in memory (default 512). Expired entries go first, then the least recently stored. */
+  maxEntries?: number;
+  /** Most distinct keys this replica writes to the KV store within one stale window (default 1024). Over it a value stays in memory only. */
+  maxKvKeys?: number;
 }
 
 async function discardBody(res: Response): Promise<void> {
@@ -196,7 +200,11 @@ export class SwrCache<T> {
   private readonly now: () => number;
   private readonly validate: ((value: unknown) => value is T) | undefined;
 
+  private readonly maxEntries: number;
+  private readonly maxKvKeys: number;
   private readonly l1 = new Map<string, SwrEnvelope<T>>();
+  /** Keys this replica wrote to the KV store, with the time their KV entry ends. */
+  private readonly kvWritten = new Map<string, number>();
   private readonly inflight = new Map<string, Promise<T | undefined>>();
   private readonly l2Inflight = new Map<string, Promise<SwrEnvelope<T> | undefined>>();
   private readonly gen = new Map<string, number>();
@@ -208,6 +216,31 @@ export class SwrCache<T> {
     this.kv = opts.kv;
     this.now = opts.now ?? Date.now;
     this.validate = opts.validate;
+    this.maxEntries = opts.maxEntries ?? 512;
+    this.maxKvKeys = opts.maxKvKeys ?? 1024;
+  }
+
+  /** Stores in L1 and keeps the map within `maxEntries`: expired entries first, then the oldest. */
+  private store(key: string, env: SwrEnvelope<T>, nowMs: number): void {
+    this.l1.delete(key);
+    this.l1.set(key, env);
+    if (this.l1.size <= this.maxEntries) return;
+    for (const [k, e] of this.l1) if (!this.isUsable(e, nowMs)) this.l1.delete(k);
+    while (this.l1.size > this.maxEntries) {
+      const oldest = this.l1.keys().next().value;
+      if (oldest === undefined) break;
+      this.l1.delete(oldest);
+    }
+  }
+
+  /** True when this replica may write `key` to the KV store: a known key, or room under the limit after dropping ended ones. */
+  private kvRoom(key: string, nowMs: number): boolean {
+    if (this.kvWritten.has(key)) return true;
+    if (this.kvWritten.size >= this.maxKvKeys) {
+      for (const [k, until] of this.kvWritten) if (until <= nowMs) this.kvWritten.delete(k);
+      if (this.kvWritten.size >= this.maxKvKeys) return false;
+    }
+    return true;
   }
 
   private kvKey(key: string): string {
@@ -247,8 +280,9 @@ export class SwrCache<T> {
       freshUntil: nowMs + this.freshTtlMs,
       updatedAt: nowMs,
     };
-    this.l1.set(key, env);
-    if (this.kv) {
+    this.store(key, env, nowMs);
+    if (this.kv && this.kvRoom(key, nowMs)) {
+      this.kvWritten.set(key, nowMs + this.staleTtlMs);
       void this.kv.putJson(this.kvKey(key), env, this.ttlSeconds()).catch(() => undefined);
     }
   }
@@ -257,6 +291,7 @@ export class SwrCache<T> {
   invalidate(key: string): void {
     this.gen.set(key, (this.gen.get(key) ?? 0) + 1);
     this.l1.delete(key);
+    this.kvWritten.delete(key);
     this.inflight.delete(key);
     this.l2Inflight.delete(key);
     if (this.kv) {
@@ -322,11 +357,11 @@ export class SwrCache<T> {
       const l2 = await this.readL2(key);
       if (l2 && (this.gen.get(key) ?? 0) === genBeforeKv) {
         if (this.isFresh(l2, t)) {
-          this.l1.set(key, l2);
+          this.store(key, l2, t);
           return l2.value;
         }
         if (this.isUsable(l2, t)) {
-          this.l1.set(key, l2);
+          this.store(key, l2, t);
           void this.runLoad(key, load, nowMs);
           return l2.value;
         }

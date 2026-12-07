@@ -131,7 +131,8 @@ describe("zai routes by app style", () => {
       expect(res.status).toBe(200);
       expect(((await res.json()) as { data: { id: string }[] }).data.map((m) => m.id)).toEqual(["glm-fixture-a", "glm-fixture-b"]);
     }
-    expect(sent.map((s) => s.url)).toEqual([`${OPENAI_BASE}/models`, `${OPENAI_BASE}/models`]);
+    // The second read is answered by the list cache: one upstream call for both paths.
+    expect(sent.map((s) => s.url)).toEqual([`${OPENAI_BASE}/models`]);
     expect(sent.every((s) => s.authorization === "Bearer SYNTHETIC_FIXTURE-zai-key-0001")).toBe(true);
     // The gateway token of the app never goes upstream.
     expect(sent.some((s) => s.authorization?.includes(tokens["zai-anthropic"]!))).toBe(false);

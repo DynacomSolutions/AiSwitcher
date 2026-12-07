@@ -18,7 +18,8 @@ import { redactLinks, redactText, summariseUpstreamError } from "./upstream-erro
  * `GET /<app>/models`, with the result of each stage on the way. It is read-only and spends nothing: it calls model list endpoints only.
  *
  * The gateway side runs `poolModels`, the code that the real route runs, over the same member reads. Each (URL, login) pair is read
- * once per run, so the upstream column and the app columns see the same answer and one run never asks a provider twice.
+ * once per run, so one run never asks a provider twice. The app columns read through the model list cache (models-cache.ts), which can serve a
+ * last-good list up to a day old when upstream fails, so they may differ from the upstream column, which reads live.
  * Nothing here carries a token, a header or a login path: a login shows as a short fingerprint of its access token.
  */
 
