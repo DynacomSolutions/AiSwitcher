@@ -278,6 +278,14 @@ async function mtimeSignature(provider: GatewayProvider, id: Identity, registry?
   return present.length === 0 ? undefined : present.join("\n");
 }
 
+/**
+ * Every file under an identity folder that a reader opens or watches for a login (the primary file and the watched ones).
+ * The start-up set-aside (home-mirror.ts) must cover each of them; test/gateway/reader-files-set-aside.test.ts walks this list.
+ */
+export function readerLoginFiles(provider: GatewayProvider, dir: string): string[] {
+  return [...new Set([primaryFile(provider, dir), ...watchedFiles(provider, dir)])];
+}
+
 /** The main credential file (paths from credential-paths.ts and the readers below). */
 function primaryFile(provider: GatewayProvider, dir: string): string {
   switch (provider) {
