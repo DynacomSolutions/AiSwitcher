@@ -8,6 +8,8 @@ import { startGateway } from "../../src/gateway/serve.ts";
 import { credentialStoreFromEnv, runStoreImport } from "../../src/cli/gateway/dispatch.ts";
 import { HomeMirror } from "../../src/gateway/home-mirror.ts";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type PgHomeStore, type PutResult } from "../../src/gateway/home-store.ts";
+import { forwardAccount, newAccountState } from "../../src/gateway/account.ts";
+import type { GatewayDeps } from "../../src/gateway/app.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 
 /**
@@ -243,6 +245,43 @@ describe("an empty database is an honest dead login", () => {
         else process.env[k] = v;
       }
     }
+  });
+});
+
+describe("an empty database answers over HTTP", () => {
+  test("a pinned app whose login has no row gets the provider-style 409 no_login, and the provider is never called", async () => {
+    let upstream = 0;
+    const deps = {
+      creds: {
+        get: async (provider: string, identity: string) => {
+          throw new GatewayCredentialError("no-credential", provider as never, identity);
+        },
+        refreshAfter401: async () => {
+          throw new Error("unused");
+        },
+      },
+      fetch: (async () => {
+        upstream += 1;
+        return new Response("{}");
+      }) as unknown as typeof fetch,
+      log: () => {},
+    } as unknown as GatewayDeps;
+    const out = await forwardAccount({
+      app: { name: "solo", owner: "o", namespace: "n", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "m" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" },
+      deps,
+      state: newAccountState(),
+      op: "forward",
+      method: "GET",
+      url: "https://provider.example.test/api/oauth/usage",
+      search: "",
+      headers: new Headers(),
+      body: undefined,
+      style: "anthropic",
+      signal: new AbortController().signal,
+    });
+    expect(out.res.status).toBe(409);
+    expect(JSON.stringify(await out.res.json())).toContain("credential unavailable (no-credential)");
+    expect(upstream).toBe(0);
   });
 });
 
