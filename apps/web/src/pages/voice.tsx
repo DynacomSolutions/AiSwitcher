@@ -235,44 +235,53 @@ export function VoicePage() {
   const refetchThreadDetailRef = useRef(threadDetailQuery.refetch);
   refetchThreadDetailRef.current = threadDetailQuery.refetch;
 
-  const postToT3Thread = useCallback(async (text: string, agentName?: string): Promise<{ ok: boolean; detail?: string }> => {
-    const { effectiveThreadId: tid, effectiveEnvId: eid, t3Configured: hasT3 } = latestContextRef.current;
-    const clean = text.trim();
-    if (!clean) return { ok: false, detail: "Empty message" };
-    if (!hasT3 || !tid) {
-      return { ok: false, detail: "No T3 Code thread is linked" };
-    }
-    setSendingToT3(true);
-    try {
-      const sent = await api.sendVoiceT3Message(tid, {
-        text: clean,
-        environmentId: eid || undefined,
-        agentName,
-      });
-      if (sent.messageId) {
-        seenT3MessageIdsRef.current.add(sent.messageId);
+  const postToT3Thread = useCallback(
+    async (
+      text: string,
+      agentName?: string,
+      opts?: { threadId?: string; environmentId?: string },
+    ): Promise<{ ok: boolean; detail?: string }> => {
+      const { effectiveThreadId: linkedTid, effectiveEnvId: linkedEid, t3Configured: hasT3 } = latestContextRef.current;
+      const tid = opts?.threadId?.trim() || linkedTid;
+      const eid = opts?.environmentId?.trim() || linkedEid;
+      const clean = text.trim();
+      if (!clean) return { ok: false, detail: "Empty message" };
+      if (!hasT3 || !tid) {
+        return { ok: false, detail: "No T3 Code thread is linked" };
       }
-      setTranscript((prev) => [
-        ...prev,
-        {
-          id: makeId("t3-sent"),
-          role: "system",
-          text: `Sent to T3 thread: ${clean}`,
-          createdAt: new Date().toISOString(),
-          sentToT3: true,
-        },
-      ]);
-      toast.success("Sent to T3 thread");
-      refetchThreadDetailRef.current().catch(() => undefined);
-      return { ok: true, detail: "Posted to T3 Code thread" };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : "Failed to send to T3 thread";
-      setErrorBanner(detail);
-      return { ok: false, detail };
-    } finally {
-      setSendingToT3(false);
-    }
-  }, []);
+      setSendingToT3(true);
+      try {
+        const sent = await api.sendVoiceT3Message(tid, {
+          text: clean,
+          environmentId: eid || undefined,
+          agentName,
+        });
+        if (sent.messageId) {
+          seenT3MessageIdsRef.current.add(sent.messageId);
+        }
+        setTranscript((prev) => [
+          ...prev,
+          {
+            id: makeId("t3-sent"),
+            role: "system",
+            text: `Sent to T3 thread: ${clean}`,
+            createdAt: new Date().toISOString(),
+            sentToT3: true,
+          },
+        ]);
+        toast.success("Sent to T3 thread");
+        refetchThreadDetailRef.current().catch(() => undefined);
+        return { ok: true, detail: "Posted to T3 Code thread" };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Failed to send to T3 thread";
+        setErrorBanner(detail);
+        return { ok: false, detail };
+      } finally {
+        setSendingToT3(false);
+      }
+    },
+    [],
+  );
 
   const postToT3ThreadRef = useRef(postToT3Thread);
   postToT3ThreadRef.current = postToT3Thread;
@@ -314,9 +323,39 @@ export function VoicePage() {
           },
         ]);
       },
-      onToolSendToThread: async (agentId, text) => {
+      onToolSendToThread: async (agentId, text, opts) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
-        return postToT3ThreadRef.current(text, speaker?.name);
+        return postToT3ThreadRef.current(text, speaker?.name, opts);
+      },
+      onToolCreateThread: async (agentId, opts) => {
+        const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        const { t3Configured: hasT3, effectiveEnvId } = latestContextRef.current;
+        if (!hasT3) return { ok: false, detail: "T3 Code API is not configured" };
+        try {
+          const created = await api.createVoiceT3Thread({
+            projectId: opts.projectId,
+            title: opts.title,
+            prompt: opts.prompt,
+            environmentId: opts.environmentId || effectiveEnvId || undefined,
+            agentName: speaker?.name,
+          });
+          setTranscript((prev) => [
+            ...prev,
+            {
+              id: makeId("t3-created"),
+              role: "system",
+              text: `Created T3 thread "${created.thread.title}" (${created.thread.id})`,
+              createdAt: new Date().toISOString(),
+              sentToT3: true,
+            },
+          ]);
+          toast.success(`Created T3 thread: ${created.thread.title}`);
+          return { ok: true, thread: created.thread, detail: `Created T3 thread "${created.thread.title}"` };
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : "Failed to create T3 thread";
+          setErrorBanner(detail);
+          return { ok: false, detail };
+        }
       },
       onAnalysersReady: (input, output) => {
         setAnalysers({ input, output });
