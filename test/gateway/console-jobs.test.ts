@@ -12,6 +12,30 @@ import { join } from "node:path";
 const ADMIN = "adm-test-value-0001-0123456789abcdef";
 const T0 = Date.parse("2026-12-07T00:00:00.000Z");
 
+/** The text between the braces of the named function, found by brace matching (comments removed first). */
+function functionBody(src: string, signature: string): string {
+  const text = src.replace(/\/\/.*$/gm, "");
+  const from = text.indexOf(signature);
+  if (from < 0) throw new Error(`function not found: ${signature}`);
+  const open = text.indexOf("{\n", from);
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return text.slice(open, i + 1);
+  }
+  throw new Error(`unbalanced braces: ${signature}`);
+}
+
+/** Every timer starter in a body: any `<receiver>.start(` call, `new Cls().start(`, and `startFoo(` / `warmFoo(` calls. */
+function startersIn(body: string): string[] {
+  const found = new Set<string>();
+  for (const m of body.matchAll(/\bnew\s+(\w+)\([^)]*\)\??\.start\(|\b(\w+)\??\.start\(|(?<![.\w])((?:start|warm)[A-Z]\w*)\(/g)) {
+    const name = m[1] ?? m[2] ?? m[3]!;
+    if (name !== "startManaged") found.add(name);
+  }
+  return [...found];
+}
+
 function setup() {
   let clock = T0;
   const jobs = new MemoryConsoleJobStore(() => clock);
@@ -131,14 +155,8 @@ describe("console job lease routes: duplicate holders, tokens, modes, errors", (
 
   test("every starter in startLocalConsoleJobs maps to one job of the table", async () => {
     const src = await Bun.file(new URL("../../src/server/serve.ts", import.meta.url)).text();
-    const from = src.indexOf("async function startLocalConsoleJobs(");
-    const body = src.slice(src.indexOf("{\n", from), src.indexOf("stop(managed", from));
-    // Every timer start in the function: `x.start()`, `startFoo()` and `warmFoo()` calls (the `startManaged` method itself is not a call).
-    const found = new Set<string>();
-    for (const m of body.replace(/\/\/.*$/gm, "").matchAll(/\b(\w+)\??\.start\(\)|(?<![.\w])((?:start|warm)[A-Z]\w*)\(/g)) {
-      const name = m[1] ?? m[2]!;
-      if (name !== "startManaged") found.add(name);
-    }
+    const body = functionBody(src, "async function startLocalConsoleJobs(");
+    const found = new Set(startersIn(body));
     const jobOf: Record<string, string> = {
       scheduler: "auth-refresh", spendGuard: "spend-guard", claudeSwap: "pool-swap", resetExpiryPush: "reset-expiry-push",
       gatewayEnsure: "gateway-apps", startModelPriceRefresh: "model-price-refresh", warmUsageCaches: "usage-caches",
@@ -149,6 +167,23 @@ describe("console job lease routes: duplicate holders, tokens, modes, errors", (
     // The client table is exactly the mapped jobs plus the Gemini registry join (a one-shot call, no start call).
     expect([...(CLIENT_JOBS as readonly string[])].sort()).toEqual([...new Set([...Object.values(jobOf), "gemini-registry"])].sort());
     expect(body).toContain("migrateGeminiRegistry()");
+  });
+
+  test("the starter scan reads the whole body and catches any shape of start call", () => {
+    const wrap = (inner: string, after = "") => `async function startLocalConsoleJobs() {\n${inner}\n  return { stop(managed: boolean) { if (managed) { x.stop(); } ${after} } };\n}\nfunction other() { late.start(); }\n`;
+    const scan = (src: string) => startersIn(functionBody(src, "async function startLocalConsoleJobs(")).sort();
+    expect(scan(wrap("scheduler.start();\n  warmUsageCaches();"))).toEqual(["scheduler", "warmUsageCaches"]);
+    // Added: a new timer, in front of or after the stop method, and with an optional chain, an argument or a constructor receiver.
+    expect(scan(wrap("scheduler.start();", "late.start();"))).toEqual(["late", "scheduler"]);
+    expect(scan(wrap("fooTimer.start();"))).toContain("fooTimer");
+    expect(scan(wrap("barLoop?.start();"))).toContain("barLoop");
+    expect(scan(wrap("x.start(arg);"))).toContain("x");
+    expect(scan(wrap("new Fresh().start();"))).toContain("Fresh");
+    expect(scan(wrap("startModelPriceRefresh();"))).toEqual(["startModelPriceRefresh"]);
+    // Removed: the starter vanishes from the result, so the mapping check fails on the row with no starter.
+    expect(scan(wrap(""))).toEqual([]);
+    // A call in a comment, in another function, or the `startManaged` method itself is not a starter.
+    expect(scan(wrap("// scheduler.start();\n  startManaged() { }"))).toEqual([]);
   });
 
   test("the job table lists every console starter with an explicit policy", () => {
