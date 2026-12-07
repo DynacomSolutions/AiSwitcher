@@ -1,7 +1,7 @@
 // Pure mapping from the panel's active tab to the agent sessions using it.
 import type { PanelSession } from "./panel.ts";
 
-export interface ActiveTab { id: number; groupId: number }
+export interface ActiveTab { id: number; groupId: number; url?: string }
 export type TabUse = "controlling" | "idle";
 export interface TabSession { session: PanelSession; use: TabUse }
 

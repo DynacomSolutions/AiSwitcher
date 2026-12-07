@@ -737,10 +737,14 @@ describe("visuals and abort hygiene", () => {
     const { readdirSync, readFileSync } = await import("node:fs");
     const dir = new URL("../src/background/", import.meta.url).pathname;
     for (const f of readdirSync(dir)) {
-      // The one allowed activation: chrome-api.ts implements tabs.activate, which only popups.ts calls, to give the owner their tab back.
-      const src = readFileSync(dir + f, "utf8").replace("activate: async tabId => { await chrome.tabs.update(tabId, { active: true }); },", "");
+      // Allowed activations: chrome-api.ts implements tabs.activate (only popups.ts calls it, to restore the owner's tab)
+      // and tabs.openActive (only index.ts wires it to PeerManager for explicit user-triggered open_url commands).
+      const src = readFileSync(dir + f, "utf8")
+        .replace("activate: async tabId => { await chrome.tabs.update(tabId, { active: true }); },", "")
+        .replace("openActive: async url => toTab(await chrome.tabs.create({ url, active: true })),", "");
       expect(src).not.toMatch(/active:\s*true|chrome\.tabs\.highlight|focused:\s*true|captureVisibleTab|bringToFront/);
       if (f !== "popups.ts") expect(src).not.toMatch(/tabs\.activate\(/);
+      if (f !== "index.ts") expect(src).not.toMatch(/tabs\.openActive\(/);
     }
   });
 

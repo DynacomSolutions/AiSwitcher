@@ -1,6 +1,8 @@
 // Status tab: connection status, binding and the agent sessions using the active tab, with Pause / Resume / Stop. Plain DOM.
+import { validateOpenUrl } from "../../../../src/browser/protocol.ts";
+import type { OpenUrlResult } from "../../../../src/browser/protocol.ts";
 import type { PanelMessage, PanelStatus, UpdateInfo } from "../shared/panel.ts";
-import { targetText } from "../shared/panel.ts";
+import { peerDisplayName, targetText } from "../shared/panel.ts";
 import { groupState, sessionsForTab } from "../shared/current-tab.ts";
 import type { ActiveTab, TabSession } from "../shared/current-tab.ts";
 import { KEYS, PairingError, parseConsoleUrl, signIn, UNREACHABLE_MESSAGE } from "../background/pairing.ts";
@@ -91,13 +93,63 @@ function groupControls(s: PanelStatus, tab: ActiveTab | undefined): HTMLElement 
   return h("div", { class: "grant" }, title, h("p", { class: "hint" }, "The agent can use and open tabs in it. It cannot rename or close the group."), h("div", { class: "grant-form" }, select, grant), err);
 }
 
+let openInBusy = false;
+let openInFeedback: { tone: "ok" | "bad"; text: string; tabId?: number } | undefined;
+let openInTimer: ReturnType<typeof setTimeout> | undefined;
+
+function openInControls(s: PanelStatus, tab: ActiveTab | undefined): HTMLElement | undefined {
+  const peers = s.peers ?? [];
+  if (s.status !== "connected" || peers.length === 0) return undefined;
+  const checked = validateOpenUrl(tab?.url);
+  const buttons = peers.map(p => {
+    const label = peerDisplayName(p);
+    const btn = h("button", { type: "button", class: "small" }, label);
+    btn.disabled = openInBusy || !checked.ok;
+    btn.addEventListener("click", () => {
+      if (!checked.ok || openInBusy) return;
+      openInBusy = true;
+      if (openInTimer) clearTimeout(openInTimer);
+      openInFeedback = undefined;
+      void refresh();
+      void send("ais-open-url", { targetBrowserId: p.id, url: checked.url })
+        .then(r => {
+          const res = r as OpenUrlResult | undefined;
+          openInFeedback = res?.ok
+            ? { tone: "ok", text: `Opened in ${label}.`, tabId: tab?.id }
+            : { tone: "bad", text: res && !res.ok && res.error ? res.error : "Could not open URL.", tabId: tab?.id };
+        })
+        .catch(() => {
+          openInFeedback = { tone: "bad", text: "Could not open URL.", tabId: tab?.id };
+        })
+        .finally(() => {
+          openInBusy = false;
+          openInTimer = setTimeout(() => { openInFeedback = undefined; void refresh(); }, 4000);
+          void refresh();
+        });
+    });
+    return btn;
+  });
+  const children: HTMLElement[] = [
+    h("div", { class: "grant-title" }, "Open current tab in..."),
+    h("div", { class: "open-in-actions" }, ...buttons),
+  ];
+  if (!checked.ok) {
+    children.push(h("p", { class: "hint" }, "Only http and https pages can be opened."));
+  }
+  if (openInFeedback && (openInFeedback.tabId === undefined || openInFeedback.tabId === tab?.id)) {
+    children.push(h("p", { class: `banner ${openInFeedback.tone}`, role: openInFeedback.tone === "bad" ? "alert" : "status" }, openInFeedback.text));
+  }
+  return h("div", { class: "open-in" }, ...children);
+}
+
 function thisTabCard(s: PanelStatus, tab: ActiveTab | undefined): HTMLElement {
   const using = sessionsForTab(s.sessions, tab, s.paused);
   const body = using.length
     ? h("ul", { class: "sessions" }, ...using.map(t => tabSessionRow(t, s.paused, tab)))
     : h("p", { class: "empty" }, "No agent is using this tab.");
   const controls = groupControls(s, tab);
-  return h("section", { class: "card", id: "this-tab" }, h("h2", {}, using.length ? `This tab (${using.length})` : "This tab"), body, ...(controls ? [controls] : []));
+  const openIn = openInControls(s, tab);
+  return h("section", { class: "card", id: "this-tab" }, h("h2", {}, using.length ? `This tab (${using.length})` : "This tab"), body, ...(controls ? [controls] : []), ...(openIn ? [openIn] : []));
 }
 
 const newer = (a: string | undefined, b: string): boolean => {
@@ -246,7 +298,7 @@ export function render(s: PanelStatus, root: HTMLElement, chip: HTMLElement, tab
 async function readActiveTab(): Promise<void> {
   try {
     const [t] = await chrome.tabs.query({ active: true, currentWindow: true });
-    activeTab = t?.id === undefined ? undefined : { id: t.id, groupId: t.groupId ?? -1 };
+    activeTab = t?.id === undefined ? undefined : { id: t.id, groupId: t.groupId ?? -1, url: t.url || t.pendingUrl || "" };
   } catch { activeTab = undefined; }
 }
 

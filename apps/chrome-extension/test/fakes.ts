@@ -195,6 +195,11 @@ export class FakeChrome implements ChromeApi {
     onRemoved: (l: (id: number) => void) => { this.removedListeners.push(l); },
     onReplaced: (l: (addedTabId: number, removedTabId: number) => void) => { this.replacedListeners.push(l); },
     activate: async (id: number) => { this.activations.push(id); this.setActive(id); },
+    openActive: async (url: string) => {
+      const tab = await this.tabs.create(url);
+      this.setActive(tab.id);
+      return tab;
+    },
     onCreated: (l: (tab: TabInfo) => void) => { this.createdListeners.push(l); },
     onActivated: (l: (tabId: number, windowId: number) => void) => { this.activatedListeners.push(l); },
   };

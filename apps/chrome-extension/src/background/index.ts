@@ -9,6 +9,7 @@ import { colorForIdentity, TabManager } from "./tabs.ts";
 import { PopupGuard } from "./popups.ts";
 import { HOST_NAME, Updater } from "./updater.ts";
 import { handleMessage } from "./messages.ts";
+import { PeerManager, realContextMenusApi } from "./peers.ts";
 import { ChatHub, servePort } from "./chat.ts";
 import { hexForIdentity, OverlayUi } from "./ui.ts";
 import { REQUESTS_CHANGED } from "../shared/request.ts";
@@ -45,15 +46,30 @@ const updater = new Updater({
 executor.requests.onChange(() => { void chrome.runtime.sendMessage({ type: REQUESTS_CHANGED }).catch(() => {}); });
 let disconnected = false;
 
+const peers = new PeerManager({
+  createTab: url => api.tabs.openActive(url),
+  sendOpenUrl: (id, targetBrowserId, url) => connection.sendOpenUrl(id, targetBrowserId, url),
+  menus: realContextMenusApi(),
+});
+// Registered at top level so Chrome wakes the worker when the user clicks "Open in AIS browser".
+chrome.contextMenus?.onClicked.addListener(info => { void peers.handleMenuClick(info); });
+
 const connection = new Connection({
   createSocket: url => new WebSocket(url) as unknown as SocketLike,
   version: chrome.runtime.getManifest().version,
   isPaused: () => state.paused,
   onCall: req => executor.run(req),
   onAbort: id => state.abort(id),
-  onStatus: status => { void api.storage.set({ status }); hub.setConnected(status === "connected"); },
+  onStatus: status => {
+    void api.storage.set({ status });
+    hub.setConnected(status === "connected");
+    if (status !== "connected") peers.onDisconnect();
+  },
   onChat: frame => hub.handleFrame(frame),
   onWelcome: () => hub.onWelcome(),
+  onPeers: (list, selfBinding) => peers.setPeers(list, selfBinding),
+  onOpenUrl: (id, url) => peers.handleIncomingOpenUrl(id, url),
+  onOpenUrlReply: result => peers.handleOpenUrlReply(result),
   onSignedOut: () => { void clearToken(api.storage); },
 });
 
@@ -107,6 +123,7 @@ async function panelStatus(): Promise<PanelStatus> {
     ...(s.binding ? { binding: s.binding } : {}),
     ...(s.target ? { target: s.target } : {}),
     ...(s.profileLabel ? { profileLabel: s.profileLabel } : {}),
+    peers: peers.list(),
     update: updater.info(),
     sessions: [...tabs.sessions].map(([id, t]) => ({
       id, identity: t.identity, label: t.label, tabs: t.tabIds.size, color: hexForIdentity(t.identity), group: colorForIdentity(t.identity),
@@ -147,4 +164,5 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, reply) => handleMess
   chatCommand: cmd => hub.command(cmd),
   requests: executor.requests,
   updater,
+  openUrl: (targetBrowserId, url) => peers.openUrlInPeer(targetBrowserId, url),
 }));
