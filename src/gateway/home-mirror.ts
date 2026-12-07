@@ -53,6 +53,11 @@ export interface MirrorOptions {
    * set-aside may rename login files. Default false: on any other HOME the set-aside refuses and renames nothing.
    */
   scratchHome?: boolean;
+  /**
+   * File store only. True when the refresh journal proves that one of these refresh-token fingerprints was rotated out for this
+   * account (`tool/identity`): the file holds an OLDER token of the account the row holds. Absent or failing counts as false.
+   */
+  journalShowsRotatedOut?: (account: string, fingerprints: string[]) => Promise<boolean>;
 }
 
 /**
@@ -306,6 +311,7 @@ export class HomeMirror {
   private readonly onOutcome: ((path: string, outcome: ReconcileOutcome) => void) | undefined;
   private readonly keepHostLogin: ((relPath: string) => Promise<boolean>) | undefined;
   private readonly scratchHome: boolean;
+  private readonly journalShowsRotatedOut: ((account: string, fingerprints: string[]) => Promise<boolean>) | undefined;
   private readonly hostOwnsLogin: ((relPath: string) => Promise<boolean>) | undefined;
   /** Time of the last full pass that reached the database (ms). */
   lastSyncAt = 0;
@@ -321,6 +327,7 @@ export class HomeMirror {
     this.keepHostLogin = opts.keepHostLogin;
     this.hostOwnsLogin = opts.hostOwnsLogin;
     this.scratchHome = opts.scratchHome === true;
+    this.journalShowsRotatedOut = opts.journalShowsRotatedOut;
   }
 
   /** HOME-relative form of an absolute path, or undefined outside HOME. */
@@ -400,14 +407,7 @@ export class HomeMirror {
         const r = row.content.toString("utf8");
         // A shared pi file merges per entry: each entry keeps its fresher token, so an older host entry never rolls the row back.
         if ((row.account ?? "").startsWith("pi/")) return this.mergeAndPush(row, local);
-        // Host sync: a host grant that is not fresher than the row never rolls the row back. The row replaces the file only when the
-        // file holds no real login (a placeholder), is provably the same lineage (it shares a refresh token with the row) or the owner replaced its token. Any other
-        // file can be the only copy of an adopted account whose push failed: it stays, and the push path retries.
-        if (!isFresher(l, r)) {
-          if (!isRefreshableLogin(l) || (await isReplacedLogin(this.store, row.path, l)) || sharesRefreshToken(l, r)) return write();
-          this.warnKept(row.path, localSha);
-          return "kept";
-        }
+        if (!isFresher(l, r)) return this.keepOrWrite(row, local, localSha, write);
       }
       return this.pushLogin(row, local, push, write);
     }
@@ -417,9 +417,32 @@ export class HomeMirror {
     if (row.kind === "login") {
       const l = local.toString("utf8");
       if (isFresher(l, row.content.toString("utf8"))) return this.pushLogin(row, local, push, write);
+      if (this.fileStore) return this.keepOrWrite(row, local, localSha, write);
     }
     if (this.fileStore && row.kind === "hostfile") return "kept";
     return write();
+  }
+
+  /**
+   * Host sync, a login file that is not fresher than its row (one rule for every branch: row unchanged, row moved, first pass of a
+   * process, `store sync --once`). The file can be the only copy of an adopted account whose push failed, so it is KEPT, untouched,
+   * with one warning. The row replaces it only when the file holds no real login (a placeholder), the owner replaced its token, or
+   * the file is provably an older copy of the same account: it shares a refresh token with the row or the refresh journal shows its
+   * token rotated out for this account. A file of another account, or without proof, is never overwritten.
+   */
+  private async keepOrWrite(row: HomeFileRow, local: Buffer, localSha: string, write: () => Promise<"wrote" | "kept">): Promise<ReconcileOutcome> {
+    const l = local.toString("utf8");
+    if (!isRefreshableLogin(l) || (await isReplacedLogin(this.store, row.path, l))) return write();
+    const proven = sharesRefreshToken(l, row.content.toString("utf8")) || (row.account && this.journalShowsRotatedOut ? await this.journalShowsRotatedOut(row.account, refreshFingerprints(l)).catch(() => false) : false);
+    if (proven) {
+      // The same account: the row wins where the file has nothing fresher, but an entry only the file holds (a Claude mcpOAuth
+      // entry, another Grok account) is merged in and pushed, never dropped.
+      const merged = mergeByKey(l, row.content.toString("utf8"));
+      if (!merged || losesLogin(merged.toString("utf8"), row.content.toString("utf8")) || sameJson(merged, row.content)) return write();
+      return this.putMerged(row, merged);
+    }
+    this.warnKept(row.path, localSha);
+    return "kept";
   }
 
   private readonly warnedKept = new Map<string, string>();
@@ -450,6 +473,11 @@ export class HomeMirror {
     if (!this.mustNotPush(row, local)) return push(row.version);
     const merged = mergeByKey(local.toString("utf8"), row.content.toString("utf8"));
     if (!merged || losesLogin(merged.toString("utf8"), row.content.toString("utf8")) || sameJson(merged, row.content)) return write();
+    return this.putMerged(row, merged);
+  }
+
+  /** Pushes `merged` against the row's version and, when accepted, writes it to the host file. */
+  private async putMerged(row: HomeFileRow, merged: Buffer): Promise<"pushed" | "conflict"> {
     const r = await this.store.put(row.path, merged, { account: row.account, kind: row.kind, expectedVersion: row.version });
     if (!r.ok) return "conflict";
     await writeAtomic(this.abs(row.path), merged);

@@ -117,12 +117,30 @@ async function recordHeld(home: string, rel: string, warn?: (m: string) => void)
   }
 }
 
-function mirrorFor(store: HomeStoreClient, home: string, warn?: (m: string) => void): CountingMirror {
+/** True when the refresh journal shows one of the fingerprints rotated out for `account` (`tool/identity`): an older token of that account. */
+async function journalShowsRotatedOut(lock: RefreshGuardBackend, account: string, fingerprints: string[]): Promise<boolean> {
+  const [provider, ...rest] = account.split("/");
+  const identity = rest.join("/");
+  if (!provider || !identity) return false;
+  const handle = await lock.acquire({ provider, identity }, 5_000);
+  try {
+    for (const fp of fingerprints) {
+      const rows = await handle.findByOldFp(fp);
+      if (rows.some((r) => r.provider === provider && r.identity === identity && r.outcome === "refreshed" && r.newFp !== undefined && r.newFp !== r.oldFp)) return true;
+    }
+    return false;
+  } finally {
+    await handle.release().catch(() => undefined);
+  }
+}
+
+function mirrorFor(store: HomeStoreClient, home: string, lock: RefreshGuardBackend, warn?: (m: string) => void): CountingMirror {
   const counts = { m: undefined as CountingMirror | undefined };
   const m = new CountingMirror(store, {
     home,
     fileStore: true,
     ...(warn ? { warn } : {}),
+    journalShowsRotatedOut: (account, fps) => journalShowsRotatedOut(lock, account, fps),
     // A row for a login the gateway owns (member copy here, or sticky ownership) never lands in its identity folder.
     keepHostLogin: async (rel) => {
       const guard = await loadGatewayGuard(home);
@@ -179,7 +197,7 @@ const open = async (cfg: HostStoreConfig | undefined, opts: HostSyncOptions, war
 export async function hostSyncOnce(cfg: HostStoreConfig | undefined, opts: HostSyncOptions = {}): Promise<HostSyncResult> {
   const home = opts.home ?? homedir();
   const { store, lock, own } = await open(cfg, opts, opts.warn);
-  const mirror = mirrorFor(store, home, opts.warn);
+  const mirror = mirrorFor(store, home, lock, opts.warn);
   try {
     return await pass(mirror);
   } finally {
@@ -197,7 +215,7 @@ export async function hostSyncOnce(cfg: HostStoreConfig | undefined, opts: HostS
 export function startHostSync(cfg: HostStoreConfig | undefined, opts: HostSyncOptions & { pollMs?: number } = {}): HostSync {
   const home = opts.home ?? homedir();
   const warn = opts.warn ?? ((m: string) => console.warn(`ais gateway store sync: ${m}`));
-  const opened = open(cfg, opts, warn).then((o) => ({ ...o, mirror: mirrorFor(o.store, home, warn) }));
+  const opened = open(cfg, opts, warn).then((o) => ({ ...o, mirror: mirrorFor(o.store, home, o.lock, warn) }));
   let stopped = false;
   const ready = (async () => {
     const { mirror } = await opened;

@@ -2,7 +2,9 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { HomeMirror } from "../../src/gateway/home-mirror.ts";
+import { hostSyncOnce } from "../../src/gateway/host-sync.ts";
+import { HomeMirror, refreshFingerprints } from "../../src/gateway/home-mirror.ts";
+import type { JournalEntry, RefreshGuardBackend } from "../../src/gateway/refresh-guard.ts";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type HomeStoreClient, type PutResult } from "../../src/gateway/home-store.ts";
 
 // Host sync (fileStore) and a login that is not fresher than its row: the host file is never written over, because it can be
@@ -89,6 +91,94 @@ describe("host sync keeps a login that is not fresher than its row", () => {
     await m.pushDirty();
     await m.stop();
     expect(store.text(LOGIN)).toBe(NEWER);
+  });
+});
+
+const RENEWED = grant("renewed", 2_200_000_000_000);
+const journalLock = (rotatedOut: string[]): RefreshGuardBackend =>
+  ({
+    acquire: async (account: { provider: string; identity: string }) => ({
+      waitedMs: 0,
+      contended: false,
+      release: async () => undefined,
+      findByOldFp: async (fp: string): Promise<JournalEntry[]> => (rotatedOut.includes(fp) ? [{ id: 1, ts: "", provider: account.provider, identity: account.identity, holder: "t", oldFp: fp, newFp: "next", outcome: "refreshed" }] : []),
+    }),
+  }) as unknown as RefreshGuardBackend;
+
+describe("the keep rule holds on every branch", () => {
+  test("the row moved since the last pass: the adopted file is kept", async () => {
+    const home = await scratch();
+    const store = new FakeStore();
+    store.seed(LOGIN, OLD);
+    const warnings: string[] = [];
+    const m = new HomeMirror(asStore(store), { home, fileStore: true, warn: (w) => void warnings.push(w) });
+    await m.pullAll();
+    await put(home, LOGIN, SOONER);
+    store.seed(LOGIN, RENEWED);
+    await m.pullAll();
+    await m.stop();
+    expect(await readFile(join(home, LOGIN), "utf8")).toBe(SOONER);
+    expect(store.text(LOGIN)).toBe(RENEWED);
+    expect(warnings.filter((w) => w.includes(LOGIN)).length).toBe(1);
+    expect(warnings.join("\n")).not.toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("first pass of a new process (no in-memory state): the adopted file is kept", async () => {
+    const home = await scratch();
+    const store = new FakeStore();
+    store.seed(LOGIN, OLD);
+    await put(home, LOGIN, SOONER);
+    const m = new HomeMirror(asStore(store), { home, fileStore: true });
+    await m.pullAll();
+    await m.stop();
+    expect(await readFile(join(home, LOGIN), "utf8")).toBe(SOONER);
+    expect(store.puts).toEqual([]);
+  });
+
+  test("store sync --once keeps the adopted file", async () => {
+    const home = await scratch();
+    const store = new FakeStore();
+    store.seed(LOGIN, OLD);
+    await put(home, LOGIN, SOONER);
+    const r = await hostSyncOnce(undefined, { home, store: asStore(store), lock: journalLock([]), warn: () => undefined });
+    expect(r.wrote).toBe(0);
+    expect(await readFile(join(home, LOGIN), "utf8")).toBe(SOONER);
+  });
+
+  test("the journal proves an older token of the same account: the row is written over the file", async () => {
+    const home = await scratch();
+    const store = new FakeStore();
+    store.seed(LOGIN, OLD);
+    const stale = grant("stale", 1_900_000_000_000);
+    await put(home, LOGIN, stale);
+    const r = await hostSyncOnce(undefined, { home, store: asStore(store), lock: journalLock(refreshFingerprints(stale)), warn: () => undefined });
+    expect(r.wrote).toBe(1);
+    expect(await readFile(join(home, LOGIN), "utf8")).toBe(OLD);
+  });
+
+  test("a placeholder file is still replaced by the row on a first pass", async () => {
+    const home = await scratch();
+    const store = new FakeStore();
+    store.seed(LOGIN, OLD);
+    await put(home, LOGIN, JSON.stringify({ claudeAiOauth: { accessToken: "ais-gw-SYNTHETIC_FIXTURE", refreshToken: "none", expiresAt: 4_000_000_000_000 } }));
+    const m = new HomeMirror(asStore(store), { home, fileStore: true });
+    await m.pullAll();
+    await m.stop();
+    expect(await readFile(join(home, LOGIN), "utf8")).toBe(OLD);
+  });
+
+  test("a shared refresh token never drops another entry of the file", async () => {
+    const home = await scratch();
+    const store = new FakeStore();
+    store.seed(LOGIN, OLD);
+    const withMcp = JSON.stringify({ ...JSON.parse(OLD), claudeAiOauth: { ...JSON.parse(OLD).claudeAiOauth, expiresAt: 1_700_000_000_000 }, mcpOAuth: { srv: { accessToken: "SYNTHETIC_FIXTURE-m", refreshToken: "SYNTHETIC_FIXTURE-mcp", expiresAt: 1_700_000_000_000 } } });
+    await put(home, LOGIN, withMcp);
+    const m = new HomeMirror(asStore(store), { home, fileStore: true });
+    await m.pullAll();
+    await m.stop();
+    expect(JSON.parse(store.text(LOGIN)!).mcpOAuth.srv.refreshToken).toBe("SYNTHETIC_FIXTURE-mcp");
+    expect(JSON.parse(await readFile(join(home, LOGIN), "utf8")).mcpOAuth.srv.refreshToken).toBe("SYNTHETIC_FIXTURE-mcp");
+    expect(JSON.parse(store.text(LOGIN)!).claudeAiOauth.refreshToken).toBe("SYNTHETIC_FIXTURE-old");
   });
 });
 
