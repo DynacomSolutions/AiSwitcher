@@ -39,6 +39,7 @@ import { ensureProductApp, matchesRouteToken, parseProductAppRequest, permittedP
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
+import { registerVoiceRoutes, type VoiceRoutesDeps } from "./voice.ts";
 import { extractCatalogueObservedModels, extractUsageObservedModels, registerPricingRoutes, type ObservedModel, type PricingRouteDeps } from "./pricing.ts";
 import { createSharedPricingReader } from "./pricing-snapshot.ts";
 import { registerGatewayResetLog, type GatewayResetLogDeps } from "./gateway-reset-log.ts";
@@ -157,6 +158,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayResetLog?: GatewayResetLogDeps;
   /** Test seam for GET /api/models; defaults to the gateway admin API. */
   gatewayModels?: GatewayModelsDeps;
+  /** Test seam for /api/voice/* routes (voice session token issuance and T3 thread sync). */
+  voice?: VoiceRoutesDeps;
   /** Test seam for GET /api/pricing; defaults to modelPriceSource plus recent live usage and models catalogue. */
   pricing?: PricingRouteDeps;
   /** The transcript archive routes (`/api/transcripts/*`); default: the AIS_TRANSCRIPT_* environment. */
@@ -882,6 +885,11 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         return extractUsageObservedModels(view);
       }),
     liveCatalogueModels: deps.pricing?.liveCatalogueModels ?? (async () => latestCatalogueModels),
+  });
+  registerVoiceRoutes(app, {
+    ...deps.voice,
+    env: deps.voice?.env ?? deps.env,
+    ...(portable && !deps.voice?.adminConfig ? { adminConfig: portable.adminConfig } : {}),
   });
   registerGatewayPoolReset(app, portable?.adminDeps ?? deps.gatewayAutoReset, (status) => {
     resetChanged();
