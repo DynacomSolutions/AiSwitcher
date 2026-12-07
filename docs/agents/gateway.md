@@ -2503,6 +2503,10 @@ unpushed, and the keep-alive stops starting refreshes once the gateway drains. T
 anywhere else. A row that does not decrypt is skipped with a warning naming only its path. Everything for one account in one process runs under an in-process mutex, so a background
 pull never lands between a refresh's write and its push.
 
+Host sync keeps a login that is not fresher than its row: the host file is never written over unless it holds no real login (a placeholder), shares a refresh token with the row, or holds a token the owner replaced. Otherwise it stays, one warning names the path, and a retry (`ais gateway store import` with direct database access, or `ais gateway store sync --once`) pushes it once it is fresher. A shared pi `auth.json` merges per entry instead.
+
+The host never creates rows, with one narrow exception: `pushDerivedRow` (OpenCode renewal) creates the `derived` OpenCode Go key row of an identity through the admin route, compare-and-swap.
+
 Sync rule per file (base = the version and hash this replica last synced): local unchanged and row moved, the row is
 written; local changed and row unchanged, the file is pushed; both changed (or no base yet), a login goes to the fresher
 grant (later expiry, ties to the store), registries and host files keep the host's copy under a file store and take the
@@ -2524,7 +2528,8 @@ Environment (`ais gateway serve`):
   The scan covers every login file name the readers read (`.credentials.json`, `auth.json`, `credentials.json`, `auth.toml`,
   `crush.json`, `api-key.json`, `oauth_creds.json`, `antigravity.json`, `credentials/kimi-code.json`, the OpenCode `auth.json` and
   `ais-gateway-key.json`, and the OpenCode `opencode.db` with its `-wal` and `-shm` files) in `.ais/gateway-members` (walked like a tool folder) and in the tool folders (`.claude`, `.codex`, `.grok`,
-  `.kimi-code`, `.pi`, `.opencode`, `.zai`, to depth 6, skipping history and cache folders). Update the list when a reader learns a new login file.
+  `.kimi-code`, `.pi`, `.opencode`, `.zai`, to depth 6, skipping history and cache folders). Update the list when a reader learns a new login file (`test/gateway/reader-files-set-aside.test.ts` walks `readerLoginFiles` and fails on a name the set-aside misses).
+  The set-aside renames files in real tool folders, so it runs only on a declared scratch HOME: `AIS_GATEWAY_SCRATCH_HOME=1`, or a pod (`KUBERNETES_SERVICE_HOST`); a HOME that holds `.ais/config` never counts. On any other HOME it logs why and renames nothing.
   `startGateway` itself needs `credentialStore` (the old file mode is gone for every caller, not only the CLI).
   Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
