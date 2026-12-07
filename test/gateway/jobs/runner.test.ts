@@ -146,9 +146,13 @@ describe("LeaderJobRunner", () => {
       },
     } as unknown as ConsoleJobStore;
     const f = setup({ store: slow, job: { run: async () => { await Bun.sleep(30); } } });
-    await f.runner.tick();
+    const t = f.runner.tick();
+    await Bun.sleep(60);
+    // The body has ended and the heartbeat is still waiting: the runner must wait for it before it releases.
+    expect(f.outcomes).toEqual([]);
     gate?.();
-    await Bun.sleep(5);
+    await t;
+    expect(f.outcomes).toEqual([["spend-guard", "ok"]]);
     expect(await inner.lease("spend-guard", "pod-b:2:bbbbbbbb", 60_000)).toMatchObject({ granted: true });
   });
 

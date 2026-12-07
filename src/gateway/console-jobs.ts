@@ -186,7 +186,7 @@ export class PgConsoleJobStore implements ConsoleJobStore {
   constructor(private readonly sql: SQL) {}
 
   async list(): Promise<ConsoleJobRow[]> {
-    const rows = await this.sql`SELECT job, holder, generation, acquired_at, heartbeat_at, lease_expires_at, (lease_expires_at > now()) AS active,
+    const rows = await this.sql`SELECT job, holder, generation, acquired_at, heartbeat_at, lease_expires_at, (lease_expires_at > clock_timestamp()) AS active,
       mode, last_status, last_run_at, last_error FROM gateway_console_jobs ORDER BY job`;
     return rows.filter((r: { job: string }) => isConsoleJob(r.job)).map((r: Record<string, unknown>) => ({
       job: r.job as ConsoleJob, holder: String(r.holder), generation: Number(r.generation), acquiredAt: iso(r.acquired_at), heartbeatAt: iso(r.heartbeat_at),
@@ -200,21 +200,23 @@ export class PgConsoleJobStore implements ConsoleJobStore {
   /**
    * One statement. A live lease is granted again only to the same holder that names the generation it holds (a heartbeat); a free or
    * expired lease goes to the first caller WITHOUT a generation (a renewal never takes a dead lease), and the row lock makes two racing pods get one grant. `active` and `remainingMs` are database time.
+   * Expiry is decided with `clock_timestamp()`, not `now()`: `now()` is the transaction start, and a statement that waits for the row lock would
+   * judge a lease live that a release had just ended.
    */
   async lease(job: ConsoleJob, holder: string, ttlMs: number, renewGeneration?: number): Promise<LeaseResult> {
     const renew = renewGeneration ?? null;
     const won = await this.sql`INSERT INTO gateway_console_jobs AS j (job, holder, generation, acquired_at, heartbeat_at, lease_expires_at, updated_at)
-      VALUES (${job}, ${holder}, 1, now(), now(), now() + ${ttlMs} * interval '1 millisecond', now())
+      VALUES (${job}, ${holder}, 1, clock_timestamp(), clock_timestamp(), clock_timestamp() + ${ttlMs} * interval '1 millisecond', clock_timestamp())
       ON CONFLICT (job) DO UPDATE SET
-        generation = CASE WHEN j.holder = EXCLUDED.holder AND j.lease_expires_at > now() THEN j.generation ELSE j.generation + 1 END,
-        acquired_at = CASE WHEN j.holder = EXCLUDED.holder AND j.lease_expires_at > now() THEN j.acquired_at ELSE now() END,
-        holder = EXCLUDED.holder, heartbeat_at = now(), lease_expires_at = EXCLUDED.lease_expires_at, updated_at = now()
-      WHERE (${renew}::bigint IS NULL AND j.lease_expires_at <= now())
-         OR (${renew}::bigint IS NOT NULL AND j.lease_expires_at > now() AND j.holder = EXCLUDED.holder AND j.generation = ${renew}::bigint)
+        generation = CASE WHEN j.holder = EXCLUDED.holder AND j.lease_expires_at > clock_timestamp() THEN j.generation ELSE j.generation + 1 END,
+        acquired_at = CASE WHEN j.holder = EXCLUDED.holder AND j.lease_expires_at > clock_timestamp() THEN j.acquired_at ELSE clock_timestamp() END,
+        holder = EXCLUDED.holder, heartbeat_at = clock_timestamp(), lease_expires_at = EXCLUDED.lease_expires_at, updated_at = clock_timestamp()
+      WHERE (${renew}::bigint IS NULL AND j.lease_expires_at <= clock_timestamp())
+         OR (${renew}::bigint IS NOT NULL AND j.lease_expires_at > clock_timestamp() AND j.holder = EXCLUDED.holder AND j.generation = ${renew}::bigint)
       RETURNING holder, generation, lease_expires_at, mode, true AS active, ${ttlMs}::bigint AS remaining_ms`;
     if (won[0]) return this.result(job, true, won[0]);
-    const cur = await this.sql`SELECT holder, generation, lease_expires_at, mode, (lease_expires_at > now()) AS active,
-      greatest(0, floor(extract(epoch FROM (lease_expires_at - now())) * 1000))::bigint AS remaining_ms FROM gateway_console_jobs WHERE job = ${job}`;
+    const cur = await this.sql`SELECT holder, generation, lease_expires_at, mode, (lease_expires_at > clock_timestamp()) AS active,
+      greatest(0, floor(extract(epoch FROM (lease_expires_at - clock_timestamp())) * 1000))::bigint AS remaining_ms FROM gateway_console_jobs WHERE job = ${job}`;
     // The row vanished between the two statements (a manual delete): report the lease as not granted and not active, the caller retries.
     return cur[0] ? this.result(job, false, cur[0]) : { granted: false, job, holder: "", generation: 0, leaseExpiresAt: new Date(0).toISOString(), active: false, remainingMs: 0, mode: "on" };
   }
@@ -239,7 +241,7 @@ export class PgConsoleJobStore implements ConsoleJobStore {
   }
 
   async release(job: ConsoleJob, holder: string, generation: number): Promise<boolean> {
-    const rows = await this.sql`UPDATE gateway_console_jobs SET lease_expires_at = now(), updated_at = now()
+    const rows = await this.sql`UPDATE gateway_console_jobs SET lease_expires_at = clock_timestamp(), updated_at = now()
       WHERE job = ${job} AND holder = ${holder} AND generation = ${generation} RETURNING job`;
     return rows.length > 0;
   }

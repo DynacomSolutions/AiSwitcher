@@ -166,6 +166,7 @@ export class LeaderJobRunner {
     let leaseLost = false;
     let finished = false;
     let beating = false;
+    let beat: Promise<void> | undefined;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     const lose = (reason: string): void => {
       leaseLost = true;
@@ -188,7 +189,7 @@ export class LeaderJobRunner {
         const held = generation;
         const sent = clock();
         beating = true;
-        void Promise.resolve(this.o.store.lease(job.name, this.o.holder, leaseMs, held)).then((r) => {
+        beat = Promise.resolve(this.o.store.lease(job.name, this.o.holder, leaseMs, held)).then((r) => {
           if (finished) return;
           // A renewal counts only when the SAME generation comes back. Anything else means the lease is gone.
           if (!r.granted || r.generation !== held) lose("lease lost");
@@ -243,6 +244,8 @@ export class LeaderJobRunner {
       clearTimeout(deadlineTimer);
       this.controllers.delete(abort);
     }
+    // A heartbeat still in flight must settle first: a renewal that lands after the release would leave an orphan lease.
+    await beat;
     if (leaseLost) outcome = "lost";
     if (generation !== undefined && outcome !== "lost") {
       try {
