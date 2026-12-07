@@ -2515,22 +2515,32 @@ Environment (`ais gateway serve`):
 - `AIS_GATEWAY_FILE_STORE` and `AIS_GATEWAY_STORE_IMPORT` are removed. The gateway has no startup import, no timed import and no file
   store mode: HOME is a writable pod-local directory (emptyDir) and is overwritten from the store. A deployment that still sets
   either variable fails to start (`credentialStoreFromEnv`). A login file found in a replica HOME is never uploaded: the mirror
-  replaces a file it never synced with the row. Test: `test/gateway/no-host-login-files.test.ts`.
+  replaces an older file with the row, and pushes a FRESHER local login again after a container restart (the emptyDir HOME survives a
+  container restart, the in-memory bases do not, so the only copy of a rotated token is never overwritten). A login file with no row at
+  all is renamed to `<file>.unlisted` at start (`HomeMirror.setAsideUnlistedLogins`), so no reader serves it and nothing is deleted.
+  `startGateway` itself needs `credentialStore` (the old file mode is gone for every caller, not only the CLI).
+  Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
 
-Import (the only operator-triggered read of host login files by the gateway side): `ais gateway store import [--dry-run]` on the host
+Import (the ONLY importer of host login files into the database): `ais gateway store import [--dry-run]` on the host
 that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and `AIS_GATEWAY_STORE_KEY`; nothing in the gateway or console server calls
 it). Every row it replaces is first copied to a `backup` row (`.ais/import-backups/<run>/<path>`, kind `backup`, never written into a
 HOME), and the answer lists paths only, never content (`runStoreImport`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
 login is replaced only by a strictly fresher grant, under the account's refresh lock, and never by a refresh token the
-journal shows rotated out; the heartbeat is only seeded. The host sync below re-runs it every 5 minutes.
+journal shows rotated out; the heartbeat is only seeded. The host sync below never runs it. The backup row is written BEFORE the
+replace, and a failed backup write aborts the replace. Backup rows have no account, so `ais gateway store prune --backups [--days=<n>]`
+(and `prune --retired`) removes the ones older than 30 days. The admin API never lists, serves or accepts a `backup` row, so a host never
+writes old login content to disk.
 
 Host files (`src/gateway/host-sync.ts`, `ais gateway store sync`): the replicas have no hostPath, so the host that holds the
 real login files keeps them in step itself. It runs the file-store mirror (HomeMirror with `fileStore`, the rule above)
-against the host HOME, plus the import every 5 minutes for new files: a gateway refresh is written into the host file (so
-grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and
-a host file that changed (a new login, a host tool's own refresh) is pushed when its grant is fresher. Newest token wins
-both ways; a login never replaces a fresher one, and the import never uploads a token the journal shows rotated out.
+against the host HOME. It has NO import: no startup import, no timed import (owner rule, 7 Dec 2026: new logins reach the database only
+through a console sign-in or `ais gateway store import`). TRANSITIONAL EXCEPTION, kept on purpose: a gateway refresh is written into the
+host file (so grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and a
+host file that changed (a host tool's own refresh) is still pushed when its grant is fresher. Blocking that push now would fork tokens,
+because those host CLIs refresh their own login: the database would keep a refresh token the host rotated out, and the gateway login
+would die. Follow-up: remove the push (make the host mirror database-authoritative) when no host CLI refreshes its own login.
+Newest token wins both ways; a login never replaces a fresher one, and the admin API refuses a token the journal shows rotated out.
 Freshness is the grant's expiry (`grantFreshness`); a refresh token's own expiry (`refreshTokenExpiresAt`,
 `refresh_token_expires_*`) is ignored, because Claude Code keeps it when it blanks a login after a failed refresh, and
 counting it made a blanked file look fresher than the live grant.

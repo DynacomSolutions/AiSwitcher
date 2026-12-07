@@ -312,6 +312,8 @@ column and never mixes with them. The rules:
 
 The gateway and console servers read logins from the gateway database only. They never read or sync `~/.claude`, `~/.codex`,
 `~/.gemini` or any other host login file on their own: no startup import, no timed import, no file store mode
-(`gateway.md`, "Credential store and replicas"). The only reader of host files is the operator command
-`ais gateway store import`, which keeps a `backup` row for each row it replaces. Host-side `ais` wrappers and the host profile-sync
-daemon (`ais gateway store sync`) keep using local identities: that is a separate path.
+(`gateway.md`, "Credential store and replicas"). The only importer of host files is the operator command
+`ais gateway store import`, which writes a `backup` row (before the replace) for each row it replaces. The host profile-sync daemon
+(`ais gateway store sync`) never imports. TRANSITIONAL EXCEPTION: its mirror still writes the database to the host files and pushes a
+FRESHER host login, because host CLIs (grok, kimi, pi, zai, opencode) refresh their own login and blocking that would fork their tokens.
+Follow-up: remove it when no host CLI refreshes its own login (`gateway.md`, "Host files").
