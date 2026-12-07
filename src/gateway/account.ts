@@ -370,6 +370,29 @@ export async function chooseAccountMember(r: AccountRequest): Promise<string | u
   return chooseMember(r);
 }
 
+/** Ordered eligible members for this app (the pin, else allowed non-logged-out pool members ranked by lowest utilisation). Throws on a failed lookup. */
+export async function chooseAccountMembers(r: AccountRequest): Promise<string[]> {
+  if (r.app.target.kind === "pin") return [await canon(r, r.app.target.identity)];
+  let names = await allowedMembers(r.app, r.deps);
+  const creds = r.deps.creds;
+  if (creds?.loggedOut) {
+    const alive = await Promise.all(names.map(async (n) => ((await creds.loggedOut!(r.app.provider, n).catch(() => false)) ? undefined : n)));
+    names = alive.filter((n): n is string => n !== undefined);
+  }
+  if (names.length === 0) return [];
+  const ordered = await ranked(r, names);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const name of ordered) {
+    const c = await canon(r, name);
+    if (!seen.has(c)) {
+      seen.add(c);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
 async function chooseMember(r: AccountRequest, owner?: OwnerFinder): Promise<string | undefined> {
   if (r.app.target.kind === "pin") return canon(r, r.app.target.identity);
   // A failed lookup (unreadable registry, failed login check) is a server-side failure: it throws, and the caller answers 502.
