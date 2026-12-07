@@ -374,7 +374,10 @@ export class HomeMirror {
       // Only the local file changed.
       if (row.kind === "registry" || row.kind === "hostfile") return hostTruth ? push(row.version) : write();
       if (row.kind === "meta" || row.kind === "derived") return write();
-      return row.kind === "login" ? this.pushLogin(row, local, push, write) : push(row.version);
+      if (row.kind !== "login") return push(row.version);
+      // Host sync: a host grant that is not fresher than the row (older, or not comparable) never rolls the row back; the row replaces it.
+      if (this.fileStore && !(row.account ?? "").startsWith("pi/") && !isFresher(local.toString("utf8"), row.content.toString("utf8"))) return write();
+      return this.pushLogin(row, local, push, write);
     }
     // Both changed, or first sight.
     if (hostTruth) return push(row.version);
