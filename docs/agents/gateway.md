@@ -2503,7 +2503,7 @@ unpushed, and the keep-alive stops starting refreshes once the gateway drains. T
 anywhere else. A row that does not decrypt is skipped with a warning naming only its path. Everything for one account in one process runs under an in-process mutex, so a background
 pull never lands between a refresh's write and its push.
 
-Host sync keeps a login that is not fresher than its row: the host file is never written over unless it holds no real login (a placeholder), shares a refresh token with the row, holds a token the refresh journal shows rotated out for the same account, or holds a token the owner replaced. The rule is the same on every branch: row unchanged, row moved, first pass after a restart and `ais gateway store sync --once`. A shared-token copy is merged per entry and pushed, so a second login in the file (Claude `mcpOAuth`, another Grok account) is never dropped. A file of another account, or without proof, stays, one warning names the path, and a retry (`ais gateway store import` with direct database access, or `ais gateway store sync --once`) pushes it once it is fresher. A shared pi `auth.json` merges per entry instead.
+Host sync keeps any login entry that is not fresher than its row: a host entry is never overwritten unless that entry holds no real login (a placeholder), shares a refresh token with the row's corresponding entry, holds a token the refresh journal shows rotated out for the same account, or holds a token the owner replaced. A shared sibling entry (Claude `mcpOAuth`, another Grok account) never proves lineage for a different entry. The rule is the same on every branch: row unchanged, row moved, first pass after a restart and `ais gateway store sync --once`. Proven copies merge per entry (including per server key inside Claude `mcpOAuth`) and push while respecting `keepHostLogin`, so a second login in the file is never dropped and a gateway-owned login never lands in a native identity folder. An unproven entry stays untouched, one warning names the path, and a retry (`ais gateway store import` with direct database access, or `ais gateway store sync --once`) pushes it once it is fresher. A shared pi `auth.json` merges per entry instead.
 
 The host never creates rows, with one narrow exception: `pushDerivedRow` (OpenCode renewal) creates the `derived` OpenCode Go key row of an identity through the admin route, compare-and-swap.
 
@@ -2576,7 +2576,7 @@ counting it made a blanked file look fresher than the live grant.
   and the key decrypts a row, writes both into `~/.secrets` (backup first, mode 0600) and restarts the daemon.
   The URL must reach the database from the host: the pooler's service address, not an in-cluster DNS name the host
   cannot resolve.
-- `ais gateway store sync --once`: one pass, prints counts only (written, pushed, import added/updated/kept).
+- `ais gateway store sync --once`: one pass, prints counts only (written, pushed).
 - Logs name paths and error class names only, never a token.
 
 Replicas:
