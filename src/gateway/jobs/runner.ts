@@ -46,7 +46,7 @@ export interface JobRunnerOptions {
 const errorText = (e: unknown): string => redactText(e instanceof Error ? e.message : String(e), 200);
 
 /**
- * Runs the registered jobs on the leader replica only, one lease per run (table lease, TTL `LEASE_DEFAULT_MS`, heartbeat every quarter of it).
+ * Runs the registered jobs on the leader replica only, one lease per run (none in `observe`: a shadow run takes no lease, so the console copy is never refused; table lease, TTL `LEASE_DEFAULT_MS`, heartbeat every quarter of it).
  * The run aborts at its timeout, at drain (at once), when the lead is lost, when a heartbeat shows the lease is gone and when the local lease
  * deadline passes (monotonic: the database `remainingMs` at the send time of the last granted call, minus one heartbeat), even when every heartbeat fails.
  * A renewal never takes a dead lease. After a timeout the lease and the `running` flag stay until the body settles (or `stuckGraceMs`
@@ -140,16 +140,20 @@ export class LeaderJobRunner {
     /** Monotonic time after which this run holds no lease for sure: send time + database `remainingMs` - one heartbeat. */
     let deadline: number | undefined;
     try {
-      const sent = clock();
-      const lease = await this.o.store.lease(job.name, this.o.holder, leaseMs);
-      if (!lease.granted) {
-        this.schedule(job);
-        m?.jobRun?.(job.name, "skipped");
-        return {};
+      // `observe` is a shadow run: it reads the mode and takes NO lease, so the console copy of the job is never refused.
+      mode = await this.o.store.getMode(job.name);
+      if (mode !== "observe") {
+        const sent = clock();
+        const lease = await this.o.store.lease(job.name, this.o.holder, leaseMs);
+        if (!lease.granted) {
+          this.schedule(job);
+          m?.jobRun?.(job.name, "skipped");
+          return {};
+        }
+        generation = lease.generation;
+        mode = lease.mode;
+        deadline = sent + lease.remainingMs - heartbeatMs;
       }
-      generation = lease.generation;
-      mode = lease.mode;
-      deadline = sent + lease.remainingMs - heartbeatMs;
     } catch (e) {
       this.schedule(job, Math.min(job.intervalMs, 30_000));
       m?.jobRun?.(job.name, "degraded");

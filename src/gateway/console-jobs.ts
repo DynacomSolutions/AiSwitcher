@@ -43,8 +43,9 @@ export const LEASE_MAX_MS = 120_000;
 export const LEASE_HEARTBEAT_MS = 15_000;
 
 /**
- * `observe` is a shadow mode for the GATEWAY runner only: the gateway copy of a job computes and logs and writes no effect, while the
- * console copy keeps running. The console client always receives `on`, so no console job ever loses its effect. `on`: it runs fully.
+ * `observe` is a shadow mode for the GATEWAY runner only: the gateway copy of a job computes and logs and writes no effect, and it takes NO
+ * lease (it reads the mode only), so the console copy always gets the lease and keeps running. The console client always receives `on`, so no
+ * console job ever loses its effect. `on`: it runs fully.
  * There is no `off`: a console job is never turned off.
  */
 export const CONSOLE_JOB_MODES = ["on", "observe"] as const;
@@ -95,6 +96,8 @@ export interface ConsoleJobStore {
    * without the matching generation, not even to the same holder name: that is how a second process with a duplicate holder name is refused.
    */
   lease(job: ConsoleJob, holder: string, ttlMs: number, renewGeneration?: number): Promise<LeaseResult>;
+  /** Reads the mode of a job without touching its lease. `on` when the job has no row. */
+  getMode(job: ConsoleJob): Promise<ConsoleJobMode>;
   /** Sets the mode of a job (creates an expired row when the job has none). */
   setMode(job: ConsoleJob, mode: ConsoleJobMode): Promise<ConsoleJobMode>;
   /** Ends the lease early. False when the holder or generation no longer matches. */
@@ -145,6 +148,10 @@ export class MemoryConsoleJobStore implements ConsoleJobStore {
     const next = { holder, generation: renewal ? r.generation : (r?.generation ?? 0) + 1, acquiredAt: renewal ? r.acquiredAt : t, heartbeatAt: t, expires: t + ttlMs, mode: r?.mode ?? "on", status: r?.status, runAt: r?.runAt, error: r?.error };
     this.rows.set(job, next);
     return this.answer(job, true, next, t);
+  }
+
+  async getMode(job: ConsoleJob): Promise<ConsoleJobMode> {
+    return this.rows.get(job)?.mode ?? "on";
   }
 
   async setMode(job: ConsoleJob, mode: ConsoleJobMode): Promise<ConsoleJobMode> {
@@ -217,6 +224,11 @@ export class PgConsoleJobStore implements ConsoleJobStore {
       granted, job, holder: String(r.holder), generation: Number(r.generation), leaseExpiresAt: iso(r.lease_expires_at),
       active: r.active === true, remainingMs: Number(r.remaining_ms), mode: isConsoleJobMode(r.mode) ? r.mode : "on",
     };
+  }
+
+  async getMode(job: ConsoleJob): Promise<ConsoleJobMode> {
+    const rows = await this.sql`SELECT mode FROM gateway_console_jobs WHERE job = ${job}`;
+    return isConsoleJobMode(rows[0]?.mode) ? rows[0].mode : "on";
   }
 
   async setMode(job: ConsoleJob, mode: ConsoleJobMode): Promise<ConsoleJobMode> {

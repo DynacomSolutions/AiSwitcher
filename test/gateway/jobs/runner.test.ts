@@ -85,7 +85,7 @@ describe("LeaderJobRunner", () => {
   });
 
   test("store down: idempotent job runs, token-forking job does not", async () => {
-    const down = { lease: async () => { throw new Error("db down"); }, report: async () => { throw new Error("db down"); }, release: async () => { throw new Error("db down"); } } as unknown as ConsoleJobStore;
+    const down = { getMode: async () => { throw new Error("db down"); }, lease: async () => { throw new Error("db down"); }, report: async () => { throw new Error("db down"); }, release: async () => { throw new Error("db down"); } } as unknown as ConsoleJobStore;
     const open = setup({ store: down });
     await open.runner.tick();
     expect(open.runs).toEqual(["ran"]);
@@ -102,6 +102,23 @@ describe("LeaderJobRunner", () => {
     await f.store.setMode("spend-guard", "observe");
     await f.runner.tick();
     expect(seen).toBe("observe");
+  });
+
+  test("observe takes no lease: the console copy of the job is never refused while the shadow run goes on", async () => {
+    let release!: () => void;
+    let seen = "";
+    const f = setup({ job: { run: (ctx) => { seen = ctx.mode; return new Promise<void>((r) => { release = r; }); } } });
+    await f.store.setMode("spend-guard", "observe");
+    const t = f.runner.tick();
+    await Bun.sleep(30);
+    expect(seen).toBe("observe");
+    expect(f.runner.isRunning("spend-guard")).toBe(true);
+    expect(await f.store.lease("spend-guard", "console:9:cccccccc", 60_000)).toMatchObject({ granted: true, mode: "observe" });
+    release();
+    await t;
+    // The shadow run wrote no lease and no report; the console holder still owns the row.
+    expect((await f.store.list())[0]).toMatchObject({ holder: "console:9:cccccccc", active: true });
+    expect(f.outcomes).toEqual([["spend-guard", "ok"]]);
   });
 
   test("a heartbeat with a stale generation aborts the run as lost (no takeover of an expired lease)", async () => {
@@ -121,7 +138,7 @@ describe("LeaderJobRunner", () => {
     const inner = new MemoryConsoleJobStore();
     let gate: (() => void) | undefined;
     const slow = {
-      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
       lease: async (job: ConsoleJob, h: string, ttl: number, g?: number) => {
         if (g === undefined) return inner.lease(job, h, ttl);
         await new Promise<void>((r) => { gate = r; });
@@ -138,7 +155,7 @@ describe("LeaderJobRunner", () => {
   test("the local deadline aborts the run when every heartbeat fails", async () => {
     const inner = new MemoryConsoleJobStore();
     const failing = {
-      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
       lease: async (job: ConsoleJob, h: string, ttl: number, g?: number) => {
         if (g !== undefined) throw new Error("db down");
         return inner.lease(job, h, ttl);
@@ -159,7 +176,7 @@ describe("LeaderJobRunner", () => {
   test("a heartbeat that throws synchronously is caught and the deadline still aborts", async () => {
     const inner = new MemoryConsoleJobStore();
     const throwing = {
-      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
       lease: (job: ConsoleJob, h: string, ttl: number, g?: number) => { if (g !== undefined) throw new Error("sync boom"); return inner.lease(job, h, ttl); },
     } as unknown as ConsoleJobStore;
     const logs: string[] = [];
