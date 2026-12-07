@@ -11,7 +11,7 @@ import { REPLACED_MARKER_FILE } from "./home-mirror.ts";
  * Pushes a member-store login the owner just adopted into the credential store through the gateway admin API, replacing the rows at once so
  * cluster gateways serve the new account at once. Each row is replaced by compare-and-swap on the
  * version just read (account key `<tool>/<identity>` unchanged). Never throws: the local write stands. A failed push does NOT reach
- * the database by itself (the host sync never creates a row); the note tells the operator to run `ais gateway store import`.
+ * the database by itself (the host sync never creates a row); the note names the retry commands (RETRY).
  */
 
 export interface OwnerPushOptions {
@@ -26,8 +26,14 @@ export interface OwnerPushOptions {
 }
 
 const ATTEMPTS = 3;
-/** The host sync never creates a row, so a failed adopt push reaches the database only when the operator retries. */
-const RETRY = "the login is not in the PostgreSQL store until you retry: run `ais gateway store import`, or sign in again";
+/**
+ * The host sync never creates a row, so a failed adopt push reaches the database only through a retry. The host file stays as it
+ * is (host sync keeps a login that is not fresher than its row). Both commands skip a grant that is not fresher than the row.
+ */
+const RETRY =
+  "the login is not in the PostgreSQL store yet and the local copy is kept: on a host with direct database access run `ais gateway store import` " +
+  "(needs AIS_GATEWAY_DATABASE_URL and AIS_GATEWAY_STORE_KEY set), on a host with only the gateway admin address run `ais gateway store sync --once` " +
+  "(needs AIS_GATEWAY_STORE_KEY, AIS_GATEWAY_ADMIN_URL and AIS_GATEWAY_ADMIN_TOKEN from `ais gateway store setup`); both push it only when its grant is fresher than the row, otherwise sign that account in again";
 
 /** An open store, from the options or the process config. `reason` is set when this process has no usable store. */
 async function openStore(opts: OwnerPushOptions): Promise<{ store?: HomeStoreClient; own: boolean; reason?: string }> {

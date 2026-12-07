@@ -100,6 +100,8 @@ describe("pushOwnerLogin", () => {
     expect(note).not.toContain("host sync");
     expect(note).toContain("not in the PostgreSQL store");
     expect(note).toContain("ais gateway store import");
+    // The retry names the variables each command needs, and no longer offers a vague "sign in again" alone.
+    for (const name of ["AIS_GATEWAY_DATABASE_URL", "AIS_GATEWAY_STORE_KEY", "ais gateway store sync --once", "AIS_GATEWAY_ADMIN_URL", "AIS_GATEWAY_ADMIN_TOKEN"]) expect(note).toContain(name);
   });
 
   test("a store that throws gives a note, never an exception", async () => {
