@@ -92,6 +92,7 @@ export interface VoiceT3Config {
 export interface VoiceRoutesDeps {
   adminConfig?: typeof gatewayAdminConfig;
   proxyUrl?: () => Promise<string | undefined>;
+  publicGatewayUrl?: () => Promise<string | undefined>;
   t3Config?: () => Promise<VoiceT3Config | undefined>;
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
@@ -150,12 +151,12 @@ function trimTrailingSlash(url: string): string {
 
 function parseHttpBaseUrl(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) return undefined;
   try {
     const url = new URL(trimmed);
     if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
     if (url.username || url.password || url.search || url.hash) return undefined;
-    return trimTrailingSlash(url.href);
+    return trimTrailingSlash(`${url.origin}${url.pathname}`);
   } catch {
     return undefined;
   }
@@ -214,11 +215,131 @@ function toWebSocketBase(httpUrl: string): string {
   return clean;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    bare === "localhost" ||
+    bare.endsWith(".localhost") ||
+    bare === "::1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare)
+  );
+}
+
+function isClusterInternalHost(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  return bare.endsWith(".svc.cluster.local") || bare.endsWith(".cluster.local") || bare.endsWith(".local");
+}
+
+function isValidHostHeader(rawHost: string): boolean {
+  if (!rawHost || /[@/\\?#\s\x00-\x1f\x7f]/.test(rawHost)) return false;
+  const ipv6Match = /^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/.exec(rawHost);
+  if (ipv6Match) {
+    const portStr = ipv6Match[2];
+    if (portStr !== undefined) {
+      const port = Number(portStr);
+      if (port < 1 || port > 65535) return false;
+    }
+    return true;
+  }
+  const hostMatch = /^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/.exec(rawHost);
+  if (!hostMatch) return false;
+  const host = hostMatch[1];
+  if (host.startsWith(".") || host.endsWith(".") || host.includes("..")) return false;
+  const portStr = hostMatch[2];
+  if (portStr !== undefined) {
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function resolveRequestOrigin(req: { url: string; header(name: string): string | undefined }): URL | undefined {
+  let reqUrl: URL | undefined;
+  try {
+    reqUrl = new URL(req.url);
+  } catch {
+    reqUrl = undefined;
+  }
+
+  const forwardedProto = req.header("x-forwarded-proto")?.trim().toLowerCase();
+  const proto =
+    forwardedProto === "https" || forwardedProto === "http"
+      ? `${forwardedProto}:`
+      : reqUrl && (reqUrl.protocol === "https:" || reqUrl.protocol === "http:")
+        ? reqUrl.protocol
+        : "http:";
+
+  const hostHeader = req.header("host");
+  const rawHost = hostHeader !== undefined ? hostHeader.trim() : reqUrl?.host;
+  if (!rawHost || !isValidHostHeader(rawHost)) return undefined;
+
+  try {
+    const parsed = new URL(`${proto}//${rawHost}`);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return undefined;
+    }
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveBrowserGatewayBaseUrl(
+  proxyUrl: string,
+  publicGatewayUrl: string | undefined,
+  req: { url: string; header(name: string): string | undefined },
+): string {
+  if (publicGatewayUrl) {
+    const publicParsed = new URL(publicGatewayUrl);
+    if (isClusterInternalHost(publicParsed.hostname)) {
+      throw new HttpError(503, "gateway public URL cannot use a cluster-internal host");
+    }
+    return publicGatewayUrl;
+  }
+
+  const proxyParsed = new URL(proxyUrl);
+  const proxyIsClusterInternal = isClusterInternalHost(proxyParsed.hostname);
+  const requestOrigin = resolveRequestOrigin(req);
+
+  if (!requestOrigin) {
+    if (proxyIsClusterInternal) {
+      throw new HttpError(503, "unable to resolve a browser-reachable gateway URL");
+    }
+    return proxyUrl;
+  }
+
+  if (isClusterInternalHost(requestOrigin.hostname)) {
+    throw new HttpError(503, "unable to resolve a browser-reachable gateway URL");
+  }
+
+  const requestIsLoopback = isLoopbackHost(requestOrigin.hostname);
+
+  if (requestIsLoopback && !proxyIsClusterInternal) {
+    return proxyUrl;
+  }
+
+  if (proxyIsClusterInternal || proxyParsed.origin !== requestOrigin.origin) {
+    return `${requestOrigin.origin}/gateway`;
+  }
+
+  return proxyUrl;
+}
+
 async function resolveProxyUrl(deps: VoiceRoutesDeps): Promise<string | undefined> {
   if (deps.proxyUrl) return parseHttpBaseUrl(await deps.proxyUrl());
   const env = deps.env ?? process.env;
   const fromSecrets = await readSecretsKey("AIS_GATEWAY_PROXY_URL", deps.secretsPath).catch(() => undefined);
   return parseHttpBaseUrl(fromSecrets ?? env.AIS_GATEWAY_PROXY_URL);
+}
+
+async function resolvePublicGatewayUrl(deps: VoiceRoutesDeps): Promise<string | undefined> {
+  if (deps.publicGatewayUrl) return parseHttpBaseUrl(await deps.publicGatewayUrl());
+  const env = deps.env ?? process.env;
+  const fromEnv = parseHttpBaseUrl(env.AIS_GATEWAY_PUBLIC_URL);
+  if (fromEnv) return fromEnv;
+  const fromSecrets = await readSecretsKey("AIS_GATEWAY_PUBLIC_URL", deps.secretsPath).catch(() => undefined);
+  return parseHttpBaseUrl(fromSecrets);
 }
 
 async function resolveT3Config(deps: VoiceRoutesDeps): Promise<VoiceT3Config | undefined> {
@@ -725,11 +846,13 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         ? validateSafeIdentifier(body.app, "app")
         : undefined;
 
-    const [admin, proxyUrl] = await Promise.all([
+    const [admin, proxyUrl, publicGatewayUrl] = await Promise.all([
       (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
       resolveProxyUrl(deps),
+      resolvePublicGatewayUrl(deps),
     ]);
-    if (!admin || !proxyUrl) {
+    const gatewayBase = proxyUrl ?? publicGatewayUrl;
+    if (!admin || !gatewayBase) {
       throw new HttpError(503, "gateway admin or proxy URL is not configured for voice sessions");
     }
 
@@ -744,11 +867,12 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       );
     }
 
+    const browserGatewayBase = resolveBrowserGatewayBaseUrl(gatewayBase, publicGatewayUrl, c.req);
     const minted =
       spec.transport === "webrtc"
         ? undefined
         : await mintInstanceToken(admin, chosen.name, fetchImpl);
-    const appBaseHttp = `${proxyUrl}/${encodeURIComponent(chosen.name)}`;
+    const appBaseHttp = `${browserGatewayBase}/${encodeURIComponent(chosen.name)}`;
     const url =
       spec.transport === "websocket"
         ? `${toWebSocketBase(appBaseHttp)}${spec.pathSuffix}`

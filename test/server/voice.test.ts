@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { Hono } from "hono";
 import { createApp } from "../../src/server/app.ts";
-import type { VoiceRoutesDeps } from "../../src/server/voice.ts";
+import { HttpError } from "../../src/server/types.ts";
+import { registerVoiceRoutes, type VoiceRoutesDeps } from "../../src/server/voice.ts";
 
 const CONSOLE_TOKEN = "console-SYNTHETIC_FIXTURE-token";
 const ADMIN_TOKEN = "admin-SYNTHETIC_FIXTURE-secret";
 const INSTANCE_TOKEN = "inst-SYNTHETIC_FIXTURE-short";
 const T3_TOKEN = "t3-SYNTHETIC_FIXTURE-token";
 
-function makeApp(voice?: VoiceRoutesDeps) {
+function makeApp(voice?: VoiceRoutesDeps, allowedHosts?: ReadonlySet<string>) {
   return createApp({
     token: CONSOLE_TOKEN,
     port: 47291,
@@ -15,6 +17,7 @@ function makeApp(voice?: VoiceRoutesDeps) {
     peerAddress: "127.0.0.1",
     peerPort: 50000,
     peerUid: () => process.getuid?.(),
+    allowedHosts,
     voice,
   });
 }
@@ -357,5 +360,446 @@ describe("voice console API", () => {
         })
       ).status,
     ).toBe(400);
+  });
+
+  test("POST /api/voice/session derives public /gateway URL for cluster-internal proxy while server calls keep proxy URL", async () => {
+    const serverFetchUrls: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      serverFetchUrls.push(url);
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [
+            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+            { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+          ],
+        });
+      }
+      const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
+      if (mintMatch && init?.method === "POST") {
+        return Response.json({ token: `${INSTANCE_TOKEN}-${mintMatch[1]}` });
+      }
+      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/settings/voices") {
+        return Response.json({ voices: ["marin"] });
+      }
+      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/realtime/calls" && init?.method === "POST") {
+        return new Response("v=0\r\n", { status: 201, headers: { "content-type": "application/sdp" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp(
+      {
+        adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+        proxyUrl: async () => "http://ais-gateway.dev.svc.cluster.local:47130",
+        t3Config: async () => undefined,
+        fetch: mockFetch,
+      },
+      new Set(["console.example.com"]),
+    );
+
+    const grokRes = await app.request("https://console.example.com/api/voice/session", {
+      method: "POST",
+      headers: {
+        Host: "console.example.com",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ provider: "grok" }),
+    });
+    expect(grokRes.status).toBe(200);
+    const grokBody = (await grokRes.json()) as { session: { url: string } };
+    expect(grokBody.session.url).toBe("wss://console.example.com/gateway/agents-grok/xai/v1/realtime");
+    expect(grokBody.session.url).not.toContain("svc.cluster.local");
+
+    // Reverse proxy terminating TLS and forwarding plain HTTP with X-Forwarded-Proto: https
+    const geminiRes = await app.request("http://console.example.com/api/voice/session", {
+      method: "POST",
+      headers: {
+        Host: "console.example.com",
+        "X-Forwarded-Proto": "https",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ provider: "gemini" }),
+    });
+    expect(geminiRes.status).toBe(200);
+    const geminiBody = (await geminiRes.json()) as { session: { url: string } };
+    expect(geminiBody.session.url).toBe("wss://console.example.com/gateway/agents-gemini/v1beta/live");
+
+    // WebRTC metadata also uses the browser-reachable HTTPS origin
+    const codexRes = await app.request("https://console.example.com/api/voice/session", {
+      method: "POST",
+      headers: {
+        Host: "console.example.com",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ provider: "codex" }),
+    });
+    expect(codexRes.status).toBe(200);
+    const codexBody = (await codexRes.json()) as { session: { url: string; voicesUrl?: string } };
+    expect(codexBody.session.url).toBe("https://console.example.com/gateway/agents-codex/realtime/calls");
+    expect(codexBody.session.voicesUrl).toBe("https://console.example.com/gateway/agents-codex/settings/voices");
+
+    // Server-to-gateway HTTP calls still use the internal proxy URL
+    const voicesRes = await app.request("https://console.example.com/api/voice/codex/voices", {
+      headers: {
+        Host: "console.example.com",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+      },
+    });
+    expect(voicesRes.status).toBe(200);
+    const offerRes = await app.request("https://console.example.com/api/voice/codex/offer", {
+      method: "POST",
+      headers: {
+        Host: "console.example.com",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ sdp: "v=0\r\n" }),
+    });
+    expect(offerRes.status).toBe(200);
+    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/settings/voices");
+    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/realtime/calls");
+  });
+
+  test("POST /api/voice/session prefers AIS_GATEWAY_PUBLIC_URL over proxy URL and request host", async () => {
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [
+            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+          ],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp(
+      {
+        adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+        proxyUrl: async () => "http://ais-gateway.dev.svc.cluster.local:47130",
+        env: { AIS_GATEWAY_PUBLIC_URL: "https://public-gw.example.com/gateway/" },
+        t3Config: async () => undefined,
+        fetch: mockFetch,
+      },
+      new Set(["console.example.com"]),
+    );
+
+    const grokRes = await app.request("https://console.example.com/api/voice/session", {
+      method: "POST",
+      headers: {
+        Host: "console.example.com",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ provider: "grok" }),
+    });
+    expect(grokRes.status).toBe(200);
+    const grokBody = (await grokRes.json()) as { session: { url: string } };
+    expect(grokBody.session.url).toBe("wss://public-gw.example.com/gateway/agents-grok/xai/v1/realtime");
+
+    const codexRes = await app.request("https://console.example.com/api/voice/session", {
+      method: "POST",
+      headers: {
+        Host: "console.example.com",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ provider: "codex" }),
+    });
+    expect(codexRes.status).toBe(200);
+    const codexBody = (await codexRes.json()) as { session: { url: string; voicesUrl?: string } };
+    expect(codexBody.session.url).toBe("https://public-gw.example.com/gateway/agents-codex/realtime/calls");
+    expect(codexBody.session.voicesUrl).toBe("https://public-gw.example.com/gateway/agents-codex/settings/voices");
+  });
+
+  test("POST /api/voice/session preserves direct localhost proxy URLs in local dev", async () => {
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "http://127.0.0.1:47130",
+      t3Config: async () => undefined,
+      fetch: mockFetch,
+    });
+
+    const res = await app.request("http://127.0.0.1:47291/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "grok" }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { session: { url: string } };
+    expect(body.session.url).toBe("ws://127.0.0.1:47130/agents-grok/xai/v1/realtime");
+  });
+
+  test("POST /api/voice/session ignores invalid X-Forwarded-Proto values", async () => {
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp(
+      {
+        adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+        proxyUrl: async () => "http://ais-gateway.dev.svc.cluster.local:47130",
+        t3Config: async () => undefined,
+        fetch: mockFetch,
+      },
+      new Set(["console.example.com"]),
+    );
+
+    for (const badProto of ["javascript", "ws", "https, http"]) {
+      const res = await app.request("http://console.example.com/api/voice/session", {
+        method: "POST",
+        headers: {
+          Host: "console.example.com",
+          "X-Forwarded-Proto": badProto,
+          Authorization: `Bearer ${CONSOLE_TOKEN}`,
+          "Content-Type": "application/json",
+          "X-AIS-Console": "1",
+        },
+        body: JSON.stringify({ provider: "grok" }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { session: { url: string } };
+      expect(body.session.url).toBe("ws://console.example.com/gateway/agents-grok/xai/v1/realtime");
+    }
+  });
+
+  test("POST /api/voice/session rejects invalid and cluster-internal AIS_GATEWAY_PUBLIC_URL values", async () => {
+    let mintCalls = 0;
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+        mintCalls++;
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const invalidPublicUrls = [
+      "javascript:alert(1)",
+      "ws://public-gw.example.com/gateway",
+      "https://user:pass@public-gw.example.com/gateway",
+      "https://public-gw.example.com/gateway?foo=bar",
+      "https://public-gw.example.com/gateway#frag",
+      "https://public-gw.example.com/gateway?",
+      "https://public-gw.example.com/gateway#",
+    ];
+
+    for (const badPublicUrl of invalidPublicUrls) {
+      // With a cluster-internal proxy URL, invalid AIS_GATEWAY_PUBLIC_URL is ignored in favour of the request origin.
+      const appWithProxy = makeApp(
+        {
+          adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+          proxyUrl: async () => "http://ais-gateway.dev.svc.cluster.local:47130",
+          env: { AIS_GATEWAY_PUBLIC_URL: badPublicUrl },
+          t3Config: async () => undefined,
+          fetch: mockFetch,
+        },
+        new Set(["console.example.com"]),
+      );
+      const fallbackRes = await appWithProxy.request("https://console.example.com/api/voice/session", {
+        method: "POST",
+        headers: {
+          Host: "console.example.com",
+          Authorization: `Bearer ${CONSOLE_TOKEN}`,
+          "Content-Type": "application/json",
+          "X-AIS-Console": "1",
+        },
+        body: JSON.stringify({ provider: "grok" }),
+      });
+      expect(fallbackRes.status).toBe(200);
+      const fallbackBody = (await fallbackRes.json()) as { session: { url: string } };
+      expect(fallbackBody.session.url).toBe("wss://console.example.com/gateway/agents-grok/xai/v1/realtime");
+
+      // Without a proxy URL, invalid AIS_GATEWAY_PUBLIC_URL leaves no gateway base and fails closed with 503.
+      const appNoProxy = makeApp(
+        {
+          adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+          proxyUrl: async () => undefined,
+          env: { AIS_GATEWAY_PUBLIC_URL: badPublicUrl },
+          t3Config: async () => undefined,
+          fetch: mockFetch,
+        },
+        new Set(["console.example.com"]),
+      );
+      const noProxyRes = await appNoProxy.request("https://console.example.com/api/voice/session", {
+        method: "POST",
+        headers: {
+          Host: "console.example.com",
+          Authorization: `Bearer ${CONSOLE_TOKEN}`,
+          "Content-Type": "application/json",
+          "X-AIS-Console": "1",
+        },
+        body: JSON.stringify({ provider: "grok" }),
+      });
+      expect(noProxyRes.status).toBe(503);
+    }
+
+    // Cluster-internal AIS_GATEWAY_PUBLIC_URL fails closed with 503 without minting a token.
+    const mintCallsBeforeInternal = mintCalls;
+    for (const internalPublicUrl of [
+      "http://ais-gateway.dev.svc.cluster.local:47130",
+      "https://ais-gateway.local/gateway",
+    ]) {
+      const appInternalPublic = makeApp(
+        {
+          adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+          proxyUrl: async () => "http://ais-gateway.dev.svc.cluster.local:47130",
+          env: { AIS_GATEWAY_PUBLIC_URL: internalPublicUrl },
+          t3Config: async () => undefined,
+          fetch: mockFetch,
+        },
+        new Set(["console.example.com"]),
+      );
+      const res = await appInternalPublic.request("https://console.example.com/api/voice/session", {
+        method: "POST",
+        headers: {
+          Host: "console.example.com",
+          Authorization: `Bearer ${CONSOLE_TOKEN}`,
+          "Content-Type": "application/json",
+          "X-AIS-Console": "1",
+        },
+        body: JSON.stringify({ provider: "grok" }),
+      });
+      expect(res.status).toBe(503);
+    }
+    expect(mintCalls).toBe(mintCallsBeforeInternal);
+  });
+
+  test("POST /api/voice/session rejects Host injection and fails closed on cluster-internal proxy without valid browser origin", async () => {
+    let mintCalls = 0;
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+        mintCalls++;
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const makeStandaloneVoiceApp = (proxyUrl: string) => {
+      const app = new Hono();
+      app.onError((err, c) => {
+        if (err instanceof HttpError) return c.json({ error: err.message }, err.status as 400);
+        return c.json({ error: "internal error" }, 500);
+      });
+      registerVoiceRoutes(app, {
+        adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+        proxyUrl: async () => proxyUrl,
+        t3Config: async () => undefined,
+        fetch: mockFetch,
+      });
+      return app;
+    };
+
+    const internalProxyApp = makeStandaloneVoiceApp("http://ais-gateway.dev.svc.cluster.local:47130");
+    for (const badHost of [
+      "@evil.example.com",
+      ":@evil.example.com",
+      "console.example.com/evil",
+      "console.example.com?foo=bar",
+      "console.example.com#frag",
+      "console.example.com evil.example.com",
+      "",
+      "console.dev.svc.cluster.local",
+      "console.local",
+    ]) {
+      const res = await internalProxyApp.request("https://console.example.com/api/voice/session", {
+        method: "POST",
+        headers: {
+          Host: badHost,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ provider: "grok" }),
+      });
+      expect(res.status).toBe(503);
+    }
+    expect(mintCalls).toBe(0);
+
+    // Through createApp as well, a cluster-internal Host fails closed with 503.
+    const guardedApp = makeApp(
+      {
+        adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+        proxyUrl: async () => "http://ais-gateway.dev.svc.cluster.local:47130",
+        t3Config: async () => undefined,
+        fetch: mockFetch,
+      },
+      new Set(["console.dev.svc.cluster.local"]),
+    );
+    const guardedRes = await guardedApp.request("https://console.dev.svc.cluster.local/api/voice/session", {
+      method: "POST",
+      headers: {
+        Host: "console.dev.svc.cluster.local",
+        Authorization: `Bearer ${CONSOLE_TOKEN}`,
+        "Content-Type": "application/json",
+        "X-AIS-Console": "1",
+      },
+      body: JSON.stringify({ provider: "grok" }),
+    });
+    expect(guardedRes.status).toBe(503);
+    expect(mintCalls).toBe(0);
+
+    // With a non-internal proxyUrl, rejected Host headers never redirect the session URL to the attacker host.
+    const publicProxyApp = makeStandaloneVoiceApp("https://gw.example.com/gateway");
+    for (const injectedHost of ["@evil.example.com", ":@evil.example.com"]) {
+      const res = await publicProxyApp.request("https://console.example.com/api/voice/session", {
+        method: "POST",
+        headers: {
+          Host: injectedHost,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ provider: "grok" }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { session: { url: string } };
+      expect(body.session.url).toBe("wss://gw.example.com/gateway/agents-grok/xai/v1/realtime");
+      expect(body.session.url).not.toContain("evil.example.com");
+    }
   });
 });
