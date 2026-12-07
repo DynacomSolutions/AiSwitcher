@@ -1132,22 +1132,26 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** Resets that members' own proven-exhaustion 429s reported during this request (they count even when a reading is stale). */
   const limitResets: LimitCandidate[] = [];
-  const noteLimitReset = (headers: Headers, key: string, nowMs: number): void => {
+  const noteLimitReset = (headers: Headers, key: string, nowMs: number, holdUntilMs: number): void => {
     const resetMs = parseResetMs(headers.get("anthropic-ratelimit-unified-reset") ?? undefined)
       ?? parseResetMs(headers.get(SUBSCRIPTION_RESET_HEADER) ?? undefined);
     if (resetMs === undefined) return;
-    const resetSec = Math.floor(resetMs / 1000);
+    const resetSec = Math.ceil(resetMs / 1000);
     const nowSec = Math.floor(nowMs / 1000);
     const claimHeader = headers.get("anthropic-ratelimit-unified-representative-claim") ?? "";
     const claim: LimitSlot = claimHeader.startsWith("five_hour") ? "short" : "long";
-    if (resetSec <= nowSec) {
-      // Upstream returned a 429 whose reset boundary already passed: hold and report a brief settle window instead of
-      // skipping this member and jumping to another member's much later reset.
-      const candidate: LimitCandidate = { resetAtSec: nowSec + RESET_SETTLE_BUFFER_SEC, claim, buffered: true };
+    if (resetMs <= nowMs) {
+      // Upstream returned a 429 after its reset boundary passed. Hold and report a brief settle window instead of
+      // jumping to another member's later reset. Round up from the hold deadline so `holdUntilMs <= resetAtSec * 1000`.
+      const candidate: LimitCandidate = { resetAtSec: Math.ceil(holdUntilMs / 1000), claim, buffered: true };
       limitResets.push(candidate);
       settlingResets.set(key, candidate);
     } else if (resetSec <= nowSec + RESET_SETTLE_BUFFER_SEC) {
-      const candidate: LimitCandidate = { resetAtSec: resetSec, claim };
+      const candidate: LimitCandidate = {
+        resetAtSec: Math.max(resetSec + RESET_SETTLE_BUFFER_SEC, Math.ceil(holdUntilMs / 1000)),
+        claim,
+        buffered: true,
+      };
       limitResets.push(candidate);
       settlingResets.set(key, candidate);
     } else {
@@ -1165,7 +1169,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     const proofKey = (res.status === 429 && isModelScopedRejection(res.headers) ? scopedKey(name) : undefined) ?? exKey(name);
     const proven = res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || (res.status === 429 && provesSubscriptionExhaustion(res.headers));
-    if (proven) provenQuota.set(proofKey, exhaustedUntil(res.headers, nowMs));
+    const until = proven ? exhaustedUntil(res.headers, nowMs) : undefined;
+    if (until !== undefined) provenQuota.set(proofKey, until);
     if (res.status === 429 && isModelScopedRejection(res.headers)) {
       // Only one model's own window is full (Anthropic's per-model weekly limits): the account still serves every other
       // model, so it is held for this model only, until that window's own reset. Without a model to scope it to, it is a
@@ -1176,11 +1181,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         exhausted.set(exKey(name), burstHoldUntil(res.headers, nowMs));
         holds.set(exKey(name), { kind: "burst", long: false });
       }
-    } else if (proven) {
+    } else if (until !== undefined) {
       const key = exKey(name);
-      if (res.status === 429) noteLimitReset(res.headers, key, nowMs);
+      if (res.status === 429) noteLimitReset(res.headers, key, nowMs, until);
       holds.delete(key);
-      bridgeUntilReading(name, key, exhaustedUntil(res.headers, nowMs));
+      bridgeUntilReading(name, key, until);
     } else if (res.status === 429) {
       // A burst 429 (no window rejected) is not about usage: its hold is the provider's retry-after. The usage source is
       // not read again for it: the busiest member answers burst 429s most often, and a fresh read for each one (per
@@ -1207,7 +1212,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     void refreshFromSource(name).then(async () => {
       if (!current()) return;
       const reading = await deps.usageFor(app.provider, name).catch(() => undefined);
-      const util = reading?.status === "live" && !reading.stale ? utilisationOf(usageForModel(reading, forModel), deps.now().getTime()) : undefined;
+      // Pass `nowMs = 0` so expired 100% windows stay visible while the usage endpoint lags after a reset.
+      const util = reading?.status === "live" && !reading.stale ? utilisationOf(usageForModel(reading, forModel), 0) : undefined;
       if (util !== undefined && util < 100 && current()) {
         exhausted.delete(key);
         provenQuota.delete(key);
