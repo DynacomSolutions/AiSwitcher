@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { endpointFromServers, LimitSnoozer, mcpCaller, RESUME_DELAY_MS, RESUME_PROMPT, resetFromText, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
+import { endpointFromServers, isLimitFailure, LimitSnoozer, mcpCaller, RESUME_DELAY_MS, RESUME_PROMPT, resetFromText, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { AcpRelay, type TurnFailure } from "../../src/acp/relay.ts";
 
 const NOW = Date.parse("2026-11-20T12:00:00Z");
@@ -59,6 +59,13 @@ describe("resetFromText", () => {
     expect(resetFromText(`x Resets at ${RESET}.`, NOW)?.toISOString()).toBe("2026-11-20T15:00:00.000Z");
     expect(resetFromText("Resets at 2026-11-20T11:00:00Z.", NOW)).toBeUndefined();
     expect(resetFromText("limit reached", NOW)).toBeUndefined();
+  });
+  test("kimi-code 4-day retry notice is detected as a limit failure and parses its reset", () => {
+    const now = Date.parse("2026-12-07T00:30:34.000Z");
+    const text =
+      "Model request failed; retrying (attempt 2)\nin 356471s · rate_limit · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at 2026-12-11T03:31:45.000Z.";
+    expect(isLimitFailure({ text })).toBe(true);
+    expect(resetFromText(text, now)?.toISOString()).toBe("2026-12-11T03:31:45.000Z");
   });
 });
 

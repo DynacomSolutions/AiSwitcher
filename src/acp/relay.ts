@@ -24,8 +24,9 @@
  * - otherwise `cancelled`, which agents report as a cancelled request, never as a user's rejection.
  *
  * A long usage-limit retry inside an open kimi turn was measured on 24 Nov 2026. kimi-code sleeps until the reset. The
- * turn never ends, so the thread looks running for days. While a prompt is open the relay watches the agent's log for a
- * 429 retry whose reset is over two minutes away. It snoozes the thread, sends the client a notice and cancels the turn.
+ * turn never ends, so the thread looks running for days. While a prompt is open the relay checks incoming `session/update`
+ * retry notices on the ACP stream (for remote pods without local logs) and polls the agent's log as a fallback for a 429
+ * retry whose reset is over two minutes away. It snoozes the thread, sends the client a notice and cancels the turn.
  *
  * A question or permission card that T3 Code drops without an answer (agy, measured 2 Dec 2026): a delegated child ended while an
  * `elicitation/create` card was open. T3 closed the card in its UI and sent neither a response nor `session/cancel`. agy kept
@@ -39,7 +40,7 @@
  */
 import { redactText } from "../gateway/upstream-error.ts";
 import { fromButtonAnswer, toButtonForm, type FormMap } from "./question-form.ts";
-import { endpointFromServers, isLimitFailure, resetFromText, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
+import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, resetFromText, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
 
 /** Why a turn failed, from the agent's own records. */
 export interface TurnFailure {
@@ -167,11 +168,53 @@ export function mayBeLimitMessage(text: string): boolean {
 
 /** Session updates that are output of the turn (text, thinking, tools, a plan). */
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
+/** Output updates where a usage-limit text can appear as normal prose unless it is an explicit retry notice. */
+const RETRY_TEXT_ONLY_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk"]);
+/** Updates that carry tool payloads, plans or turn completion, never an in-turn retry sleep notice. */
+const NON_RETRY_UPDATES = new Set(["tool_call", "tool_call_update", "plan", "prompt_complete"]);
+const IN_TURN_RETRY_TEXT = /\bretrying\b/i;
 const GENERIC_MESSAGE = /^(internal error|unknown error|error|request failed)\.?$/i;
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
+
+/** Collects text carried by a `session/update` payload for in-turn usage-limit retry detection. */
+function updateText(update: Json | undefined): string {
+  if (!update) return "";
+  const parts: string[] = [];
+  const push = (v: unknown): void => {
+    const s = str(v);
+    if (s !== undefined) parts.push(s);
+  };
+  const content = update.content;
+  if (typeof content === "string") push(content);
+  else if (Array.isArray(content)) {
+    for (const item of content) push(obj(item)?.text);
+  } else {
+    const c = obj(content);
+    if (c) {
+      push(c.text);
+      push(c.message);
+    }
+  }
+  for (const key of ["message", "text", "detail", "details", "errorMessage", "reason", "title"]) push(update[key]);
+  for (const key of ["system_notice", "error", "data"]) {
+    const v = update[key];
+    if (typeof v === "string") push(v);
+    else {
+      const nested = obj(v);
+      if (nested) {
+        push(nested.text);
+        push(nested.message);
+        push(nested.detail);
+        push(nested.details);
+        push(nested.errorMessage);
+      }
+    }
+  }
+  return parts.join("\n");
+}
 
 interface Prompt {
   /** The JSON-RPC id of the request, as the client sent it. */
@@ -536,6 +579,39 @@ export class AcpRelay {
   }
 
   /**
+   * Snoozes the thread, marks open prompts cancelled, cancels the sleeping turn and returns the client notice line when
+   * `failure` is a long usage limit (> IN_TURN_LIMIT_MIN_MS away) not yet snoozed for this session and reset.
+   */
+  private triggerInTurnLimit(sessionId: string, failure: TurnFailure): string | undefined {
+    const limit = this.opts.limit;
+    if (!limit) return undefined;
+    const info = { text: failure.message, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.code !== undefined ? { code: failure.code } : {}) };
+    if (!isLimitFailure(info)) return undefined;
+    const nowMs = this.now();
+    const reset = resetFromText(failure.message, nowMs);
+    if (!reset || reset.getTime() - nowMs <= IN_TURN_LIMIT_MIN_MS) return undefined;
+    if (!limit.onInTurnLimit(sessionId, info)) return undefined;
+    for (const p of this.prompts.values()) if (p.sessionId === sessionId) p.cancelled = true;
+    const resetIso = reset.toISOString();
+    this.opts.log?.(`acp-relay: in-turn usage limit, thread snoozed until ${resetIso}, turn cancelled`);
+    this.opts.toAgent?.(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
+    return JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: inTurnLimitNotice(resetIso) } } } });
+  }
+
+  /**
+   * Checks an agent-to-client `session/update` during an open prompt for a long usage-limit retry (needed when the agent
+   * runs in a remote pod and its local session log is not reachable by the relay).
+   */
+  private inTurnLimitFromUpdate(sessionId: string, kind: unknown, update: Json | undefined): string | undefined {
+    if (!this.opts.limit || !this.promptOpen(sessionId)) return undefined;
+    if (typeof kind === "string" && NON_RETRY_UPDATES.has(kind)) return undefined;
+    const text = updateText(update);
+    if (text === "" || !text.includes("Resets at ")) return undefined;
+    if (typeof kind === "string" && RETRY_TEXT_ONLY_UPDATES.has(kind) && !IN_TURN_RETRY_TEXT.test(text)) return undefined;
+    return this.triggerInTurnLimit(sessionId, { message: text });
+  }
+
+  /**
    * One pass of the in-turn limit watch. For each open prompt it asks the adapter for a long usage-limit retry. The first
    * one for a session and reset snoozes the thread, gives the client a notice and cancels the sleeping turn. It returns
    * the notice lines for the process to write to the client. The snoozer dedupes, so a later pass sends nothing. Never
@@ -544,8 +620,7 @@ export class AcpRelay {
   async watchInTurnLimits(): Promise<string[]> {
     const out: string[] = [];
     const adapter = this.opts.adapter;
-    const limit = this.opts.limit;
-    if (!limit || !adapter?.inTurnLimit || this.prompts.size === 0) return out;
+    if (!this.opts.limit || !adapter?.inTurnLimit || this.prompts.size === 0) return out;
     const inTurnLimit = adapter.inTurnLimit.bind(adapter);
     const seen = new Set<string>();
     for (const p of this.prompts.values()) {
@@ -558,15 +633,8 @@ export class AcpRelay {
         continue;
       }
       if (!failure) continue;
-      if (!isLimitFailure({ text: failure.message, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.code !== undefined ? { code: failure.code } : {}) })) continue;
-      const reset = resetFromText(failure.message, this.now());
-      if (!reset) continue;
-      const acted = limit.onInTurnLimit(p.sessionId, { text: failure.message, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.code !== undefined ? { code: failure.code } : {}) });
-      if (!acted) continue;
-      const resetIso = reset.toISOString();
-      this.opts.log?.(`acp-relay: in-turn usage limit, thread snoozed until ${resetIso}, turn cancelled`);
-      out.push(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: inTurnLimitNotice(resetIso) } } } }));
-      this.opts.toAgent?.(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: p.sessionId } }));
+      const notice = this.triggerInTurnLimit(p.sessionId, failure);
+      if (notice !== undefined) out.push(notice);
     }
     return out;
   }
@@ -583,14 +651,15 @@ export class AcpRelay {
     if (!msg) return [line];
     if (msg.method === "session/update") {
       const params = obj(msg.params);
-      const kind = obj(params?.update)?.sessionUpdate;
+      const update = obj(params?.update);
+      const kind = update?.sessionUpdate;
       const sessionId = str(params?.sessionId);
       if (this.opts.limitInMessage && sessionId !== undefined && kind === "agent_message_chunk" && this.promptOpen(sessionId)) {
-        const chunk = obj(obj(params?.update)?.content)?.text;
+        const chunk = obj(update?.content)?.text;
         if (typeof chunk === "string") this.messageTail.set(sessionId, ((this.messageTail.get(sessionId) ?? "") + chunk).slice(-MESSAGE_TAIL_MAX));
       }
       if (this.opts.limit && sessionId !== undefined && kind === "agent_message_chunk") {
-        const text = str(obj(obj(params?.update)?.content)?.text);
+        const text = str(obj(update?.content)?.text);
         const found = text !== undefined ? /Resets at \d{4}-\d{2}-\d{2}T[\d:.]+Z/.exec(text)?.[0] : undefined;
         if (found !== undefined) this.lastResetText.set(sessionId, found);
       }
@@ -601,7 +670,9 @@ export class AcpRelay {
           this.opts.log?.("acp-relay: the agent sent output with no prompt open (a turn it started itself)");
         }
       }
-      return this.holdLimitChunks(sessionId, kind, params, line);
+      const notice = sessionId !== undefined ? this.inTurnLimitFromUpdate(sessionId, kind, update) : undefined;
+      const lines = this.holdLimitChunks(sessionId, kind, params, line);
+      return notice !== undefined ? [...lines, notice] : lines;
     }
     if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit) this.xaiPromptComplete(msg);
     if (msg.method === "session/request_permission") return this.permissionRequest(msg, line);
