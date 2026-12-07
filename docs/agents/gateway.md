@@ -2529,7 +2529,7 @@ Environment (`ais gateway serve`):
   `crush.json`, `api-key.json`, `oauth_creds.json`, `antigravity.json`, `credentials/kimi-code.json`, the OpenCode `auth.json` and
   `ais-gateway-key.json`, and the OpenCode `opencode.db` with its `-wal` and `-shm` files) in `.ais/gateway-members` (walked like a tool folder) and in the tool folders (`.claude`, `.codex`, `.grok`,
   `.kimi-code`, `.pi`, `.opencode`, `.zai`, to depth 6, skipping history and cache folders). Update the list when a reader learns a new login file (`test/gateway/reader-files-set-aside.test.ts` walks `readerLoginFiles` and fails on a name the set-aside misses).
-  The set-aside renames files in real tool folders, so it runs only on a declared scratch HOME: `AIS_GATEWAY_SCRATCH_HOME=1`, or a pod (`KUBERNETES_SERVICE_HOST`); a HOME that holds `.ais/config` never counts. On any other HOME it logs why and renames nothing.
+  The set-aside renames files in real tool folders, so it runs only on a declared scratch HOME: `AIS_GATEWAY_SCRATCH_HOME=1` and nothing else (a pod alone never counts: agent pods hold live logins); a HOME that holds `.ais/config` never counts. On any other HOME it logs why and renames nothing. Rollout order: set `AIS_GATEWAY_SCRATCH_HOME=1` in the `ais-gateway-node` DaemonSet container env in `.cluster` FIRST (harmless to the old image), then release this change. Without the variable the set-aside does not run and the gateway logs it.
   `startGateway` itself needs `credentialStore` (the old file mode is gone for every caller, not only the CLI).
   Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.

@@ -231,11 +231,12 @@ describe("the set-aside only runs on a declared scratch HOME", () => {
     expect(warnings.join("\n")).toContain("not a declared gateway scratch HOME");
   });
 
-  test("isScratchHome: needs the cluster declaration and never accepts a HOME that holds the host config", async () => {
+  test("isScratchHome: only AIS_GATEWAY_SCRATCH_HOME=1 counts, a pod alone never does, and a HOME that holds the host config never does", async () => {
     const home = await fakeHost();
     expect(isScratchHome(home, {})).toBe(false);
     expect(isScratchHome(home, { AIS_GATEWAY_SCRATCH_HOME: "1" })).toBe(true);
-    expect(isScratchHome(home, { KUBERNETES_SERVICE_HOST: "x" })).toBe(true);
+    expect(isScratchHome(home, { KUBERNETES_SERVICE_HOST: "x" })).toBe(false);
+    expect(isScratchHome(home, { AIS_GATEWAY_SCRATCH_HOME: "0", KUBERNETES_SERVICE_HOST: "x" })).toBe(false);
     await mkdir(join(home, ".ais", "config"), { recursive: true });
     expect(isScratchHome(home, { AIS_GATEWAY_SCRATCH_HOME: "1", KUBERNETES_SERVICE_HOST: "x" })).toBe(false);
   });

@@ -61,12 +61,13 @@ export interface MirrorOptions {
 }
 
 /**
- * Whether the process HOME is a gateway scratch HOME: the cluster path sets AIS_GATEWAY_SCRATCH_HOME=1, or the process runs in
- * a pod (KUBERNETES_SERVICE_HOST). A HOME that holds the host's `.ais/config` is never scratch, whatever the environment says.
+ * Whether the process HOME is a gateway scratch HOME: only the explicit AIS_GATEWAY_SCRATCH_HOME=1 of the gateway pod counts.
+ * A pod alone never does (agent pods also run in a cluster and hold live logins). A HOME that holds the host's `.ais/config`
+ * is never scratch, whatever the environment says.
  */
 export function isScratchHome(home: string, env: Record<string, string | undefined> = process.env): boolean {
   if (existsSync(join(home, ".ais", "config"))) return false;
-  return env.AIS_GATEWAY_SCRATCH_HOME === "1" || Boolean(env.KUBERNETES_SERVICE_HOST?.trim());
+  return env.AIS_GATEWAY_SCRATCH_HOME === "1";
 }
 
 export type ReconcileOutcome = "same" | "wrote" | "pushed" | "kept" | "conflict";
