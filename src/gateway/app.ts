@@ -27,7 +27,7 @@ import { adapterFor } from "./providers/index.ts";
 import { GROKBUILD_SHARED_PREFIX } from "./providers/grokbuild.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
-import { RESET_SETTLE_BUFFER_SEC, fullWindowReset, genericLimitResponse, nativeLimitResponse, summariseLimit, type LimitCandidate, type LimitSlot } from "./native-limit.ts";
+import { RESET_SETTLE_BUFFER_SEC, fullWindowReset, genericLimitResponse, limitKind, nativeLimitResponse, summariseLimit, type LimitCandidate, type LimitSlot } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
@@ -380,11 +380,14 @@ export function isQuotaBody(bytes: Uint8Array): boolean {
   }
 }
 
+/** Explicit subscription/usage-limit phrases. Never matches generic per-minute or burst rate-limit text. */
+const SUBSCRIPTION_USAGE_MESSAGE = /(?:you['’]ve hit your .{0,40}limit|you(?:['’]ve| have)? (?:reached|exceeded) (?:your |the )?.{0,40}(?:usage|subscription|plan|weekly|monthly|daily|5[- ]hour|7[- ]day|quota) limit|(?:usage|subscription(?: usage)?|quota) limit (?:reached|exhausted|exceeded)|quota (?:used up|exhausted|exceeded)|(?:exhausted|used up|exceeded) (?:your |the )?quota|(?:insufficient|out of) quota)/i;
+
 /** True only for an explicit subscription-usage exhaustion signal, not a transient rate-limit code. */
 function isSubscriptionUsageError(type: string | undefined, code: string | undefined, message: string | undefined): boolean {
   if (type && /^(insufficient_quota|usage_limit_reached|quota_exceeded|billing_hard_limit_reached)$/i.test(type)) return true;
   if (code && /^(insufficient_quota|usage_limit_reached|quota_exceeded|billing_hard_limit_reached)$/i.test(code)) return true;
-  return message !== undefined && /(?:you['’]ve hit your .{0,40}limit|usage limit (?:reached|exhausted)|subscription (?:usage )?limit (?:reached|exhausted))/i.test(message);
+  return message !== undefined && SUBSCRIPTION_USAGE_MESSAGE.test(message);
 }
 
 function subscriptionResetAt(bytes: Uint8Array): number | undefined {
@@ -396,18 +399,29 @@ function subscriptionResetAt(bytes: Uint8Array): number | undefined {
   } catch { return undefined; }
 }
 
-function isSubscriptionUsageBody(bytes: Uint8Array): boolean {
+export function isSubscriptionUsageBody(bytes: Uint8Array): boolean {
   if (geminiQuotaExhausted(bytes)) return true;
+  const text = new TextDecoder().decode(bytes);
   try {
-    const top = JSON.parse(new TextDecoder().decode(bytes)) as { type?: unknown; code?: unknown; message?: unknown; error?: { type?: unknown; code?: unknown; message?: unknown } };
-    const error = top.error;
+    const top = JSON.parse(text) as { type?: unknown; code?: unknown; message?: unknown; msg?: unknown; detail?: unknown; error?: { type?: unknown; code?: unknown; message?: unknown } | string };
+    const error = typeof top.error === "object" && top.error !== null ? top.error : undefined;
     return isSubscriptionUsageError(
       typeof error?.type === "string" ? error.type : typeof error?.code === "string" ? error.code : typeof top.type === "string" ? top.type : typeof top.code === "string" ? top.code : undefined,
       typeof error?.code === "string" ? error.code : typeof top.code === "string" ? top.code : undefined,
-      typeof error?.message === "string" ? error.message : typeof top.message === "string" ? top.message : typeof top.error === "string" ? top.error : undefined,
+      typeof error?.message === "string"
+        ? error.message
+        : typeof top.message === "string"
+          ? top.message
+          : typeof top.error === "string"
+            ? top.error
+            : typeof top.msg === "string"
+              ? top.msg
+              : typeof top.detail === "string"
+                ? top.detail
+                : undefined,
     );
   } catch {
-    return false;
+    return isSubscriptionUsageError(undefined, undefined, text);
   }
 }
 
@@ -1413,8 +1427,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
       }
       const candidates = [...limitResets, ...activeSettling];
-      const answer = nativeLimitResponse(app.provider, usages, reserve, now, candidates, app.target.kind === "pool" && app.provider === "claude")
-        ?? (why === undefined ? undefined : genericLimitResponse(style, summariseLimit(usages, reserve, now, candidates).resetAtSec, now, `AIS gateway: ${why}`));
+      let answer = nativeLimitResponse(app.provider, usages, reserve, now, candidates, app.target.kind === "pool" && app.provider === "claude");
+      if (!answer) {
+        const info = summariseLimit(usages, reserve, now, candidates);
+        if (why !== undefined || !info.guessed) {
+          const detail = why ?? "all pool members are at their limit";
+          answer = genericLimitResponse(style, info.resetAtSec, now, `AIS gateway: ${detail}`, limitKind(info));
+        }
+      }
       if (answer) {
         record(refusedBy, "rejected", 429, undefined, false, undefined, model, reason);
         return answer;
@@ -1859,7 +1879,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const kept = new Headers(p.res.headers);
       kept.delete("content-encoding");
       kept.delete("content-length");
-      geminiFirstRefusal = { status: p.res.status, statusText: p.res.statusText, headers: kept, bytes: p.bytes, kind: limit.kind === "quota" ? "provider_quota" : "provider_rate_limit" };
+      const limitResetAtSec = limit.kind === "quota" ? limit.resetAtSec : undefined;
+      geminiFirstRefusal = { status: p.res.status, statusText: p.res.statusText, headers: kept, bytes: p.bytes, kind: limit.kind === "quota" ? "provider_quota" : "provider_rate_limit", ...(limitResetAtSec !== undefined ? { resetAtSec: limitResetAtSec } : {}) };
     }
     const headers = new Headers(p.res.headers);
     if (limit.kind === "quota") {
@@ -1873,7 +1894,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return { quota: true, res: new Response(p.res.body, { status: p.res.status, statusText: p.res.statusText, headers }) };
   };
   /** The first real Google 429 of this request (Gemini): the answer when every pool member refuses. */
-  let geminiFirstRefusal: { status: number; statusText: string; headers: Headers; bytes: Uint8Array; kind: string } | undefined;
+  let geminiFirstRefusal: { status: number; statusText: string; headers: Headers; bytes: Uint8Array; kind: string; resetAtSec?: number } | undefined;
   /** Members this request blocked (a suspension): the marker is written once for each. */
   const blockedHere = new Set<string>();
   /**
@@ -2512,10 +2533,22 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       firstQuota = undefined;
       if (app.provider === "gemini" && quota && !suspended && geminiFirstRefusal) {
-        // Every member really refused in this request: the client gets Google's own first refusal, byte for byte (status, snooze headers, body).
+        // Every member really refused in this request. When Google gave no reset time on a usage/quota refusal and
+        // usage readings hold a known reset, answer in Google's native quota shape with that reset; otherwise pass
+        // Google's first refusal through byte for byte.
         void discard(cur);
         req.signal.removeEventListener("abort", onAbort);
         const g = geminiFirstRefusal;
+        const nowDate = deps.now();
+        const upstreamMessage = summariseUpstreamError(g.bytes)?.message;
+        if (g.resetAtSec === undefined && !hasValidResetText(upstreamMessage, nowDate.getTime()) && (g.kind === "provider_quota" || isSubscriptionUsageBody(g.bytes))) {
+          const usages = await memberUsages(app, deps, model);
+          const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
+          if (!info.guessed) {
+            record(identity, "rejected", 429, undefined, false, undefined, model, g.kind);
+            return geminiReserveRefusal(model, info.resetAtSec * 1000, nowDate.getTime(), true);
+          }
+        }
         record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
         return new Response(g.bytes, { status: g.status, statusText: g.statusText, headers: g.headers });
       }
@@ -2535,6 +2568,48 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (app.target.kind === "pool" && !side && up.status < 400) {
       releaseHolds(servedBy);
       clearFullPoolProbe(); // The provider accepted the request: the pool has room, so no wait.
+    }
+    if (up.status === 429 && !side && !refusals.has(up) && !up.headers.has(GATEWAY_ERROR_HEADER) && app.provider !== "claude" && app.provider !== "codex") {
+      // A raw upstream usage-limit 429 lacking `Resets at <ISO>Z.` (e.g. pinned app, non-replayable pool body, or
+      // grokbuild/gemini bare quota refusal): when usage readings or `limitResets` provide a real reset time, format it
+      // with the gateway's standard limit message and `retry-after` so clients and the ACP relay can snooze and resume.
+      const p = await peek(up, ERROR_PEEK_BYTES);
+      up = p.res;
+      const nowDate = deps.now();
+      const upstreamMessage = p.whole ? summariseUpstreamError(p.bytes)?.message : undefined;
+      if (p.whole && !hasValidResetText(upstreamMessage, nowDate.getTime())) {
+        if (app.provider === "gemini") {
+          const limit = classifyGeminiError(429, p.bytes, nowDate.getTime());
+          const limitResetAtSec = limit.kind === "quota" ? limit.resetAtSec : undefined;
+          if (limitResetAtSec === undefined && (limit.kind === "quota" || isSubscriptionUsageBody(p.bytes))) {
+            const usages = await memberUsages(app, deps, model);
+            const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
+            if (!info.guessed) {
+              await discard(up);
+              body = { kind: "none" };
+              releaseBody?.();
+              req.signal.removeEventListener("abort", onAbort);
+              record(identity, "rejected", 429, undefined, false, undefined, model, "provider_quota");
+              return geminiReserveRefusal(model, info.resetAtSec * 1000, nowDate.getTime(), true);
+            }
+          }
+        } else if (isSubscriptionUsageBody(p.bytes)) {
+          const usages = await memberUsages(app, deps, model);
+          const extra: LimitCandidate[] = [...limitResets];
+          const bodyReset = subscriptionResetAt(p.bytes);
+          if (bodyReset !== undefined) extra.push({ resetAtSec: bodyReset, claim: "long" });
+          const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, extra);
+          if (!info.guessed) {
+            await discard(up);
+            body = { kind: "none" };
+            releaseBody?.();
+            req.signal.removeEventListener("abort", onAbort);
+            const detail = app.target.kind === "pool" ? "AIS gateway: no pool member has headroom below the reserve" : "AIS gateway: provider usage limit reached";
+            record(identity, "rejected", 429, undefined, false, undefined, model, "provider_limit");
+            return genericLimitResponse(style, info.resetAtSec, nowDate, detail, limitKind(info));
+          }
+        }
+      }
     }
   } catch (err) {
     if (err === shortWaitDrained) throw err;
@@ -2767,6 +2842,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
 /** The form T3 Code reads a reset time from: `Resets at <ISO UTC>Z.` at the end of the message. */
 const LIMIT_RESET_TEXT = /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/;
+
+function hasValidResetText(message: string | undefined, nowMs: number): boolean {
+  if (message === undefined) return false;
+  const match = LIMIT_RESET_TEXT.exec(message);
+  if (!match) return false;
+  const at = Date.parse(match[1]!);
+  return Number.isFinite(at) && at > nowMs;
+}
 
 interface Hold {
   kind: "burst" | "cred";

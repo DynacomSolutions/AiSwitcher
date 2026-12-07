@@ -191,6 +191,11 @@ export function genericLimitResponse(style: ApiStyle, resetAtSec: number, now: D
 
 const kindOf = (claim: LimitSlot): string => (claim === "short" ? "5-hour" : "weekly");
 
+/** The window kind label for a summarised limit: "usage" when guessed, else "5-hour" or "weekly". */
+export function limitKind(info: Pick<LimitInfo, "claim" | "guessed">): string {
+  return info.guessed ? "usage" : kindOf(info.claim);
+}
+
 function slotFor(info: LimitInfo, slot: LimitSlot): LimitWindow | undefined {
   return info.windows.find((w) => w.slot === slot);
 }
@@ -236,7 +241,12 @@ export function anthropicLimitResponse(info: LimitInfo, now: Date, claudePoolCom
  */
 export function codexLimitResponse(info: LimitInfo, now: Date): Response {
   const nowSec = Math.floor(now.getTime() / 1000);
-  const headers = new Headers({ "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "provider_limit" });
+  const retryAfter = Math.max(1, info.resetAtSec - nowSec);
+  const headers = new Headers({
+    "content-type": "application/json",
+    "retry-after": String(retryAfter),
+    [GATEWAY_ERROR_HEADER]: "provider_limit",
+  });
   const short = slotFor(info, "short");
   const long = slotFor(info, "long");
   const primary = info.claim === "short" ? { ...short, utilization: 100, resetsAtSec: info.resetAtSec } : short;
