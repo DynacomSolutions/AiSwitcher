@@ -89,7 +89,7 @@ ETA: 2026-11-15 23:00 ICT
 | 191 | Profile sync never writes shared hooks into a git-base checkout | done | claude | sync-skip-base-hooks | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/510 (3a8b469).<br>When `~/.ais/hooks` resolves into a base checkout, the sync no longer rewrites hook scripts in place and no longer applies incoming `.ais/hooks` files (tree merge, pull staging, live inbox).<br>The host still sends its hooks to peers; a plain hooks directory behaves as before.<br>Host updated to 0.5.48 on 12 November 2026; a sync worker started before the update keeps the old code until it restarts. |
 | 192 | Backup untracks excluded files in seconds, not hours (host updates failed on the backup lock) | done | claude | backup-lock-host-update | | 2026-11-12 12:00 ICT | Was 191. `git rm --cached --pathspec-from-file` matched 145k paths against a 687k-entry index for 40+ min; two v0.5.48 host updates timed out on the lock. `update-index --force-remove` takes 9.5 s on a copy. |
 | 214 | Claude sessions started by a host application through the Agent SDK keep the global memory | done | claude | claude-memory-sdk-hosts | | | Found 18 November 2026. A host that starts Claude through the Agent SDK control protocol (T3 Code) sends its own `appendSystemPrompt` in `initialize`. Claude Code then drops the text of `--append-system-prompt-file`, so those sessions ran without the global memory.<br>Fix: for an SDK host launch (`--input-format stream-json`) the launcher passes `--add-dir <aisHome>/claude-memory-projection` and sets `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`. That folder holds a `CLAUDE.md` link to the memory file. Other launches keep the file flag.<br>Proof: a live probe with a marker line. Under an `initialize` append the model sees the marker through the new channel and not through the file flag. `test/global-memory.test.ts` covers both launch kinds.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/580 (526dd9e), released v0.5.66. The host builds from `main`, and its build with this fix is installed.<br>Live 2026-11-18: a new Claude thread in T3 Code quoted two lines that are only in the global memory file, with no tool call. It named the source as the `CLAUDE.md` of the projection folder. |
-| 541 | Hide retired identities from active dashboards and preserve usage history | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1244 |
+| 541 | Hide retired identities from active dashboards and preserve usage history | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1244 |
 
 ## 2. Live USB
 ETA: 2026-11-15 23:00 ICT
@@ -183,9 +183,9 @@ ETA: 2026-11-28 18:00 ICT
 | 318 | Pool never selects a dead or non-gateway member | done | agent | opencode-pool-skip-dead | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/786. |
 | 321 | Model lists answer for pinned and pool apps at the reserve | done | claude | models-list-no-quota | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/794 after Opus review fixes.<br>Live on v0.5.115: a pinned codex app lists models on /v1/models and /backend-api/codex/models. |
 | 245 | T3 gateway homes get agent-guard when AIS creates or updates them | done | claude | t3-home-agent-guard | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/650 (ee78d3b).<br>Ships in v0.5.80. |
-| 530 | Pair AIS CLI and bootable-image devices with a QR code | todo |  |  |  |  | The protocol and CLI merged. Check the Console and bootable-image device flows. https://github.com/DynacomSolutions/AiSwitcher/pull/1162 |
-| 532 | Suppress false empty-turn errors after cancelling or steering Gemini | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1203 |
-| 542 | Share AIS Gateway metadata caches through HoardDB KV | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1258 |
+| 530 | Pair AIS CLI and bootable-image devices with a QR code | parked | | | | | Parked by owner 2026-12-07.<br>The protocol and CLI merged. Check the Console and bootable-image device flows. https://github.com/DynacomSolutions/AiSwitcher/pull/1162 |
+| 532 | Suppress false empty-turn errors after cancelling or steering Gemini | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1203 |
+| 542 | Share AIS Gateway metadata caches through HoardDB KV | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1258 |
 
 ## 5. Usage and limits accuracy across web, CLI and TUI
 
@@ -243,7 +243,7 @@ ETA: 2026-11-28 18:00 ICT
 | 339 | Release v0.5.123: recalibrate the sync read-budget test | done | agent | sync-io-budget | | | Two release runs failed in the sync steady-state test: a warm phase read 21.8 MB against a budget of 21.6 MB.<br>Fixed part of the budget 20 MB to 28 MB.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/836 (e73988b) at 00:36 ICT 26 Nov (17:36 GMT 25 Nov).<br>Release v0.5.123 published 00:41 ICT (17:41 GMT); release run green 00:44 ICT (17:44 GMT). |
 | 340 | Rotate two Kimi gateway app tokens shown in a T3 thread | dropped | | | | | Dropped: Thomas answered no on 26 Nov 2026 01:42 ICT (18:42 GMT 25 Nov), so the two tokens stay as they are.<br>The tokens stay valid and stay in the history of that thread.<br>To rotate later: `ais gateway app rotate <app>` for each app, then `ais gateway t3-instances sync`. |
 | 394 | Limits page: OpenAI cards go stale, reset buttons vanish, no manual refresh | done | claude | console-openai-limits-refresh | | 2026-11-27 16:00 ICT | Owner report 27 Nov 12:12 ICT: all Codex cards show Cached, 6 h old, and no reset buttons.<br>Cause found: the Codex logins need a new sign-in, so every usage and credit read fails.<br>Fix: show the failure on the card, keep reset buttons, add per-card and per-tab refresh that skips the 45 s cache.<br>Closed 1 Dec: #870 shipped in v0.5.140. |
-| 529 | Publish a model and provider pricing reference in AIS Console | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1152 |
+| 529 | Publish a model and provider pricing reference in AIS Console | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1152 |
 ## 6. Browser control extension
 ETA: 2026-11-28 01:20 ICT
 
@@ -385,7 +385,7 @@ AIS auth keeps working while any cluster node is up: logins in PostgreSQL, N gat
 | 334 | One gateway pod on every Linux node (DaemonSet), alert when a node has none | done | claude | gateway-every-node | 14.195 | | DaemonSet live on all six Linux nodes 26 Nov 01:13 ICT. Old Deployment removed 02:11 ICT.<br>Probes check the real CONNECT listener; listener retry and readiness merged in https://github.com/DynacomSolutions/AiSwitcher/pull/842.<br>26 Nov 05:00 ICT: 6/6 pods Ready, 0 restarts, no gateway alert since the last roll. |
 | 335 | Live proof: evict one gateway pod during a test turn, the turn continues | done | claude | | 14.333, 14.334 | | 26 Nov 01:15 ICT: evicted one gateway pod 20 s into an 8-step test turn.<br>Turn finished at 01:19 ICT with no error. No 5xx on any pod, no alert, all uptime probes up. |
 | 342 | Pod-local TLS health check for the CONNECT listener, loopback tunnel tests | done | | | 14.334 | | Cluster probes tunnel CONNECT to 127.0.0.1:47130 and skip the inner TLS server.<br>Add a gateway-owned health name (for example ais-gateway-health.invalid) so probes test TLS without leaving the pod.<br>Add tests: loopback CONNECT tunnels, a tunnel that closes after the 200 answer.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1255. |
-| 531 | Store gateway-mode identity and pool registries in the database | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1188 |
+| 531 | Store gateway-mode identity and pool registries in the database | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1188 |
 | 545 | Console runs on 3 nodes with no hostPath; host-bound routes split to ais-host | in_progress | AIS coordinator | | 14.531 | 2026-12-06 13:00 ICT | Worker Codex. `ais` has 1 replica, a node selector and 10 hostPaths.<br>Use 3 stateless replicas, topology spread, a PDB, PostgreSQL and a Secret. Lease singleton loops in PostgreSQL.<br>Optional `ais-host` serves files, WebUI logins and profile sync. Return 503 if it is down. The gateway DaemonSet serves `/gateway/`.<br>Design PR in progress (`docs/agents/console-ha.md`). Plan M (21.544). |
 
 ## 15. Gateway logins never revoked by AIS
@@ -421,7 +421,7 @@ The console serves the Headlamp widget panel API, so its identities, limits and 
 | 247 | Widgets: no row cap, no Other bucket | done | claude | widgets-no-cap | 16.242 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/654 (81eb879).<br>Live: agents 120 of 120 rows, gateway usage 83 of 83. |
 | 503 | Agents ring: pools by AIS pool name, whole labels, no pool logos, Idle | done | AIS coordinator thread mcp:launch:0042121b | | | | Merged AIS #1131, #1133 (v0.5.166) and headlamp-plugins #230 (v0.58.1).<br>Kiosk check 1 Dec 15:24 ICT: every owner point passes.<br>Gemini Neon review running. |
 | 505 | Plugin release webhook did not start the .cluster pin workflow | done | AIS coordinator thread mcp:launch:0042121b | | | | Cause: 1410 unsendable AiSwitcher stubs in DynacomDevWatcher (routes removed by #83, 29 Nov) delayed dispatch 2 min.<br>Merged https://github.com/DynacomSolutions/DynacomDevWatcher/pull/85 (5 s stub cap, drops stubs of unrouted sources). |
-| 536 | Expose every provider pool to the Headlamp AIS dashboard | todo |  |  |  |  | The widgets API change merged to main. End-to-end dashboard acceptance remains unverified https://github.com/DynacomSolutions/AiSwitcher/pull/1216 |
+| 536 | Expose every provider pool to the Headlamp AIS dashboard | todo | | | | | The widgets API change merged to main. End-to-end dashboard acceptance remains unverified https://github.com/DynacomSolutions/AiSwitcher/pull/1216 |
 
 ## 17. Rollouts without cold limits
 ETA: 2026-11-21 20:00 ICT
@@ -681,11 +681,11 @@ Owner rules of 29 Nov 2026: every provider ships with its CLI, every identity an
 | 477 | Z.AI: run ZCode instead of glm-acp-agent | done | claude thread mcp:launch:66f1ee269c66 | zai-zcode-driver-v3 | 25.459 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1070.<br>Runs zcode-acp-server with a gateway provider file. |
 | 479 | ZCode: provider file audit follow-ups | done | claude thread mcp:launch:66f1ee269c66 | zcode-audit-followups | 25.477 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1072. |
 | 484 | No full proxy for any provider; restrict gateway CONNECT to 3 hosts | done | codex thread mcp:launch:d204c9bc | | 24.453 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1276. |
-| 533 | Add Amazon Ergo through the AWS Bedrock gateway provider | todo |  |  |  |  | Merged to main. Live use of the requested model remains unverified by this audit https://github.com/DynacomSolutions/AiSwitcher/pull/1210 |
-| 534 | Add SubQ to AIS Gateway and expose the Dynacom identity in T3 | todo |  |  |  |  | Gateway and T3 sync code merged to main. The audit did not verify credential provisioning or a live turn https://github.com/DynacomSolutions/AiSwitcher/pull/1205 |
-| 538 | Keep SubQ and OpenCode Go model lists separate in T3 | todo |  |  |  |  | Both provider-list and instance-isolation changes merged to main. Live acceptance remains unverified by this audit https://github.com/DynacomSolutions/AiSwitcher/pull/1234 |
-| 539 | Show SubQ credit spend and remaining balance in AIS Console | todo |  |  |  |  | Verify the SubQ spend and balance display separately from provider routing. |
-| 543 | Require owner approval before switching away from a native T3 driver | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1233 |
+| 533 | Add Amazon Ergo through the AWS Bedrock gateway provider | todo | | | | | Merged to main. Live use of the requested model remains unverified by this audit https://github.com/DynacomSolutions/AiSwitcher/pull/1210 |
+| 534 | Add SubQ to AIS Gateway and expose the Dynacom identity in T3 | todo | | | | | Gateway and T3 sync code merged to main. The audit did not verify credential provisioning or a live turn https://github.com/DynacomSolutions/AiSwitcher/pull/1205 |
+| 538 | Keep SubQ and OpenCode Go model lists separate in T3 | todo | | | | | Both provider-list and instance-isolation changes merged to main. Live acceptance remains unverified by this audit https://github.com/DynacomSolutions/AiSwitcher/pull/1234 |
+| 539 | Show SubQ credit spend and remaining balance in AIS Console | todo | | | | | Verify the SubQ spend and balance display separately from provider routing. |
+| 543 | Require owner approval before switching away from a native T3 driver | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1233 |
 
 ## 26. AIS release starts when the release PR merges
 ETA: 2026-12-02 18:00 ICT
@@ -721,9 +721,9 @@ Ten owner requirements of 2 Dec 2026: stable layout, one Identities page, no Her
 | 524 | Shorten the web e2e CI job (331 tests take about 30 minutes) | done | | | | | Limit raised from 30 to 50 minutes in https://github.com/DynacomSolutions/AiSwitcher/pull/1249.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1261. |
 | 525 | Show real project labels on the Usage Projects, Repos and Orgs tabs | done | | | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1272 (shipped in v0.5.192).<br>Added session-based project attribution in the daily project rollup. |
 | 526 | Cut `ais herdr` to a plain launcher | done | | | | | Follow-up of https://github.com/DynacomSolutions/AiSwitcher/pull/1201; the bridge is gone, the launcher and overview stay for the live image tty1 boot.<br>Inside the owner decision of 2 Dec 2026.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1259. |
-| 535 | Restore legacy host usage to all-time Console totals | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1215 |
-| 537 | Limit Google One sign-in actions to Gemini identities | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1219 |
-| 540 | Keep older usage responses from overwriting newer Console data | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1242 |
+| 535 | Restore legacy host usage to all-time Console totals | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1215 |
+| 537 | Limit Google One sign-in actions to Gemini identities | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1219 |
+| 540 | Keep older usage responses from overwriting newer Console data | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1242 |
 
 ## Historical task details
 
