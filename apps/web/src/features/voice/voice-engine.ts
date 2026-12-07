@@ -373,7 +373,10 @@ export class VoiceSessionEngine {
     if (ctx.state === "suspended") {
       await ctx.resume();
       if (this.closed || gen !== this.connectGen) {
-        this.cleanupAudio();
+        for (const track of stream.getTracks()) track.stop();
+        ctx.close().catch(() => undefined);
+        if (this.micStream === stream) this.micStream = null;
+        if (this.audioCtx === ctx) this.audioCtx = null;
         return;
       }
     }
@@ -560,7 +563,7 @@ export class VoiceSessionEngine {
     if (!session.token) {
       throw new Error("Gemini voice session did not include an authentication token");
     }
-    const ws = new WebSocket(session.url, [`gemini-api-key.${session.token}`]);
+    const ws = new WebSocket(session.url, ["gemini-live", `gemini-api-key.${session.token}`]);
     this.ws = ws;
 
     ws.onopen = () => {
@@ -841,8 +844,7 @@ export class VoiceSessionEngine {
     } else if (type === "error") {
       const errObj = msg.error as { message?: unknown } | undefined;
       const errText = typeof errObj?.message === "string" ? errObj.message : "Voice provider returned an error";
-      this.callbacks.onError(errText);
-      this.callbacks.onStateChange("error");
+      this.handleUnexpectedDrop(errText);
     }
   }
 }
