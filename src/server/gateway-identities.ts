@@ -92,7 +92,7 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
 
 export async function addGatewayPoolMember(tool: string, poolName: string, identityName: string, deps: GatewayIdentitiesDeps = {}) {
   // Gemini has one derived pool (`agent-pool`) that no registry stores: a member joins it by signing in.
-  if (!isTool(tool) || tool === "gemini" || tool === "subq" || tool === "bedrock" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
+  if (!isTool(tool) || tool === "gemini" || tool === "subq" || tool === "bedrock" || tool === "grokbuild" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
   const edit = await editGatewayRegistry(tool, deps, (file) => {
     const identities = file.identities as Identity[];
     const pool = identities.find((entry) => entry.name === poolName);
@@ -121,6 +121,7 @@ export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: Ga
   if (toolRaw === "gemini") return addGeminiAccount(input, deps);
   if (toolRaw === "subq") return addKeyAccount("subq", "SubQ", input, deps);
   if (toolRaw === "bedrock") return addKeyAccount("bedrock", "Bedrock", input, deps);
+  if (toolRaw === "grokbuild") return addKeyAccount("grokbuild", "Grok Build", input, deps);
   const tool: WrappedGatewayTool = toolRaw;
   const edit = await editGatewayRegistry(
     tool,
@@ -208,7 +209,7 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
  * (`POST /api/auth/subq-key`, `POST /api/auth/bedrock-key`), which stores it as an encrypted row under the member store folder of the
  * identity. Only an identity that this registry lists is ever a member of the gateway pool of the provider.
  */
-async function addKeyAccount(tool: "subq" | "bedrock", label: string, input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
+async function addKeyAccount(tool: "subq" | "bedrock" | "grokbuild", label: string, input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
   if (input.pool) throw new HttpError(400, `${label} has no swap pools: an account is a plain API key`);
   const edit = await editGatewayRegistry(
     tool,

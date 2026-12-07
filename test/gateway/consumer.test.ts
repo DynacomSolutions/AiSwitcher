@@ -46,13 +46,13 @@ describe("consumerOf", () => {
   });
   test("the newest consumer migration lists the same provider names as consumerOf", () => {
     // 0030 froze the list of its day; each later provider adds a migration that regroups with the full list. The newest one must match.
-    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0035_app_consumer_bedrock.sql", import.meta.url), "utf8");
+    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0050_app_consumer_grokbuild.sql", import.meta.url), "utf8");
     const lists = [...sqlText.matchAll(/-\(\?:([a-z|]+)\)\[0-9\]\*/g)].map((m) => m[1]!.split("|").sort());
-    // SET and IS DISTINCT use the new list; the WHERE equality uses the list that 0030 wrote.
+    // SET and IS DISTINCT use the new list; the WHERE equality uses the list that 0035 wrote.
     expect(lists.length).toBe(3);
     expect(lists[0]).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
     expect(lists[2]).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
-    expect(lists[1]).toEqual([...CONSUMER_PROVIDER_NAMES].filter((n) => n !== "bedrock").sort());
+    expect(lists[1]).toEqual([...CONSUMER_PROVIDER_NAMES].filter((n) => n !== "grokbuild").sort());
   });
 
   test("appConsumer prefers the stored value and falls back to the derived one", () => {

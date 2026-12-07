@@ -8,7 +8,7 @@ import { adapterFor } from "../../src/gateway/providers/index.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures", "gateway");
-const cache = new CredentialCache({ resolveConfigDir: async (provider, identity) => (provider === "gemini" ? join(FIXTURES, "gemini", "gemini", identity) : provider === "subq" ? join(FIXTURES, "subq", "subq", identity) : provider === "bedrock" ? join(FIXTURES, "bedrock", "bedrock", identity) : join(FIXTURES, provider)) });
+const cache = new CredentialCache({ resolveConfigDir: async (provider, identity) => (provider === "gemini" ? join(FIXTURES, "gemini", "gemini", identity) : provider === "subq" ? join(FIXTURES, "subq", "subq", identity) : provider === "bedrock" ? join(FIXTURES, "bedrock", "bedrock", identity) : provider === "grokbuild" ? join(FIXTURES, "grokbuild", "grokbuild", identity) : join(FIXTURES, provider)) });
 // Gemini members live at <root>/gemini/<identity>/antigravity.json (the console sign-in's store), so its fixture root is fixtures/gateway/gemini.
 
 // Registries point at empty temp files so the cache never reads the real home directory.
@@ -41,6 +41,8 @@ describe("provider adapters", () => {
       subq: { authorization: "Bearer SYNTHETIC_FIXTURE-subq-key-0001" },
       // Bedrock: the API key as a bearer token (the region only picks the host, in prepare()).
       bedrock: { authorization: "Bearer SYNTHETIC_FIXTURE-bedrock-key-0001" },
+      // Grok Build: ConnectRPC uses the exchanged JWT access token; REST catalog uses the stored API key.
+      grokbuild: { authorization: "Bearer SYNTHETIC_FIXTURE-grokbuild-access-0001" },
     };
     for (const provider of Object.keys(expected) as GatewayProvider[]) {
       const cred = await cache.get(provider, "id1");
@@ -49,7 +51,7 @@ describe("provider adapters", () => {
   });
 
   test("gateway token headers are stripped", () => {
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild"] as const) {
       const strip = adapterFor(provider).stripRequestHeaders;
       expect(strip).toContain("authorization");
       expect(strip).toContain("x-api-key");
@@ -69,7 +71,7 @@ describe("provider adapters", () => {
     const headers = new Headers({
       Authorization: "x", "X-Api-Key": "x", "API-Key": "x", "X-Goog-Api-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
     });
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild"] as const) {
       const copy = new Headers(headers);
       for (const name of adapterFor(provider).stripRequestHeaders) copy.delete(name);
       expect([...copy.keys()]).toEqual(["content-type"]);
@@ -86,6 +88,7 @@ describe("provider adapters", () => {
     expect(adapterFor("opencode").upstreamBase("openai")).toBe("https://opencode.ai/zen/go/v1");
     expect(adapterFor("gemini").upstreamBase("gemini")).toBe("https://daily-cloudcode-pa.googleapis.com");
     expect(adapterFor("subq").upstreamBase("openai")).toBe("https://api.subq.ai/v1");
+    expect(adapterFor("grokbuild").upstreamBase("cursor")).toBe("https://api2.cursor.sh");
   });
 
   test("unsupported provider and style pairs throw a clear error", () => {

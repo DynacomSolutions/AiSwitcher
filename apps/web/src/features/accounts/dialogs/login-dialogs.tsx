@@ -316,13 +316,13 @@ export function BedrockKeyDialog({ identity, onClose }: { identity: string; onCl
   );
 }
 
-/** Sets the API key of a key-based identity: Z.ai (written into its crush.json) or SubQ (an encrypted row of the gateway store). The value is write-only. */
-export function ApiKeyDialog({ tool, identity, onClose }: { tool: "zai" | "subq"; identity: string; onClose: () => void }) {
+/** Sets the API key of a key-based identity: Z.ai (written into its crush.json), SubQ or Grok Build (an encrypted row of the gateway store). The value is write-only. */
+export function ApiKeyDialog({ tool, identity, onClose }: { tool: "zai" | "subq" | "grokbuild"; identity: string; onClose: () => void }) {
   const qc = useQueryClient();
   const [apiKey, setApiKey] = useState("");
 
   const mutation = useMutation({
-    mutationFn: () => (tool === "subq" ? api.setSubqKey(identity, apiKey) : api.setZaiKey(tool, identity, apiKey)),
+    mutationFn: () => (tool === "subq" ? api.setSubqKey(identity, apiKey) : tool === "grokbuild" ? api.setGrokbuildKey(identity, apiKey.trim()) : api.setZaiKey(tool, identity, apiKey)),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.auth });
       toast.success("API key updated", { description: `${tool}/${identity}` });
@@ -339,7 +339,9 @@ export function ApiKeyDialog({ tool, identity, onClose }: { tool: "zai" | "subq"
           <DialogDescription>
             {tool === "subq"
               ? `Stores the SubQ key of ${identity} encrypted in the gateway store. No file on this host changes.`
-              : `Writes the provider key into ${tool}/${identity}'s own crush.json.`}{" "}
+              : tool === "grokbuild"
+                ? `Stores the Grok Build key of ${identity} encrypted in the gateway store. No file on this host changes.`
+                : `Writes the provider key into ${tool}/${identity}'s own crush.json.`}{" "}
             The value is never displayed again.
           </DialogDescription>
         </DialogHeader>

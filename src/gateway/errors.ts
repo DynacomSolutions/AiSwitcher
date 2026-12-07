@@ -36,6 +36,12 @@ function googleStatus(status: number): string {
   return names[status] ?? (status >= 500 ? "INTERNAL" : "INVALID_ARGUMENT");
 }
 
+/** Cursor / ConnectRPC status codes (`@connectrpc/connect` and `CursorSdkCatalog`) for gateway-built refusals. */
+function cursorCode(status: number): string {
+  const names: Record<number, string> = { 400: "invalid_argument", 401: "unauthenticated", 403: "permission_denied", 404: "not_found", 413: "invalid_argument", 429: "resource_exhausted", 502: "unavailable", 503: "unavailable" };
+  return names[status] ?? (status >= 500 ? "internal" : "invalid_argument");
+}
+
 function build(style: ApiStyle, status: number, text: string, reason: string): Response {
   const type = typeFor(style, status);
   const body =
@@ -43,7 +49,9 @@ function build(style: ApiStyle, status: number, text: string, reason: string): R
       ? { type: "error", error: { type, message: text } }
       : style === "gemini"
         ? { error: { code: status, message: text, status: googleStatus(status) } }
-        : { error: { message: text, type, param: null, code: status === 401 ? "invalid_api_key" : null } };
+        : style === "cursor"
+          ? { code: cursorCode(status), message: text }
+          : { error: { message: text, type, param: null, code: status === 401 ? "invalid_api_key" : null } };
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: reason } });
 }
 

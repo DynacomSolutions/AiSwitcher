@@ -1,6 +1,6 @@
 import type { ApiStyle, GatewayProvider } from "../types.ts";
 
-export type UsageStyle = "anthropic" | "openai-responses" | "openai-chat" | "gemini" | "bedrock";
+export type UsageStyle = "anthropic" | "openai-responses" | "openai-chat" | "gemini" | "bedrock" | "cursor";
 
 /** Resolved upstream credential. Never serialised, logged or put in errors. */
 export interface ProviderCredential {
@@ -12,6 +12,10 @@ export interface ProviderCredential {
   projectId?: string;
   /** Bedrock: the AWS region the API key belongs to (validated against BEDROCK_REGION). The upstream host is built from it and from nothing else. */
   region?: string;
+  /** Grok Build: the stored Cursor User API key used directly for REST catalog calls (`api.cursor.com`) and exchanged for ConnectRPC JWTs (`accessToken`). */
+  apiKey?: string;
+  /** Grok Build: optional expiry timestamp of `apiKey` in ms since Unix epoch, checked against the clock on cached reads. */
+  apiKeyExpiresAtMs?: number;
 }
 
 /** A client request adapted for the provider (Gemini: the same call, with the serving member's project in the body). */
@@ -45,8 +49,8 @@ export interface RequestRefusal {
 export interface ProviderAdapter {
   provider: GatewayProvider;
   upstreamBase(style: ApiStyle): string;
-  /** Final credential header values for the upstream call. `incoming` is the client request's headers, so an adapter can merge rather than clobber. */
-  authHeaders(cred: ProviderCredential, incoming: Headers): Record<string, string>;
+  /** Final credential header values for the upstream call. `incoming` is the client request's headers, so an adapter can merge rather than clobber. `targetUrl` is the resolved upstream URL when known. */
+  authHeaders(cred: ProviderCredential, incoming: Headers, targetUrl?: string): Record<string, string>;
   /** Lower-case request headers removed before the upstream call (gateway auth and anything the adapter sets). */
   stripRequestHeaders: string[];
   refreshable: boolean;

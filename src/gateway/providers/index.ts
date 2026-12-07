@@ -4,6 +4,7 @@ import { claudeAdapter } from "./claude.ts";
 import { codexAdapter } from "./codex.ts";
 import { geminiAdapter } from "./gemini.ts";
 import { grokAdapter } from "./grok.ts";
+import { grokbuildAdapter } from "./grokbuild.ts";
 import { kimiAdapter } from "./kimi.ts";
 import { opencodeAdapter } from "./opencode.ts";
 import type { ProviderAdapter } from "./shared.ts";
@@ -22,6 +23,7 @@ const ADAPTERS: Record<GatewayProvider, ProviderAdapter> = {
   gemini: geminiAdapter,
   subq: subqAdapter,
   bedrock: bedrockAdapter,
+  grokbuild: grokbuildAdapter,
 };
 
 export function adapterFor(provider: GatewayProvider): ProviderAdapter {

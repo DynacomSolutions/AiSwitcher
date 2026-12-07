@@ -94,9 +94,9 @@ const isList = (v: unknown): v is CachedList => typeof v === "object" && v !== n
 
 function hasModels(body: string): boolean {
   try {
-    const j = JSON.parse(body) as { models?: unknown; data?: unknown };
+    const j = JSON.parse(body) as { models?: unknown; data?: unknown; items?: unknown };
     // An empty list is not a list worth keeping: it must never replace a good one.
-    const arr = Array.isArray(j?.models) ? j.models : Array.isArray(j?.data) ? j.data : undefined;
+    const arr = Array.isArray(j?.models) ? j.models : Array.isArray(j?.data) ? j.data : Array.isArray(j?.items) ? j.items : undefined;
     return arr !== undefined && arr.length > 0;
   } catch {
     return false;

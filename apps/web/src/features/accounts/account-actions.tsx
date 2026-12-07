@@ -91,15 +91,15 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   } else if (entry && supportsFix(entry, "login")) {
     actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>Log in</Button> });
   }
-  // A key-based identity: Z.ai writes it into its crush.json, SubQ stores it as an encrypted row of the gateway store.
-  const keyTool = entry && supportsFix(entry, "subq-key") ? "subq" : entry && supportsFix(entry, "zai-key") ? "zai" : undefined;
+  // A key-based identity: Z.ai writes it into its crush.json, SubQ and Grok Build store it as an encrypted row of the gateway store.
+  const keyTool = entry && supportsFix(entry, "subq-key") ? "subq" : entry && supportsFix(entry, "grokbuild-key") ? "grokbuild" : entry && supportsFix(entry, "zai-key") ? "zai" : undefined;
   if (keyTool) {
     actions.push({ key: `${keyTool}-key`, node: <Button key={`${keyTool}-key`} variant="outline" size="sm" onClick={() => setKeyDialog(true)}>Set API key</Button> });
   }
   if (entry && supportsFix(entry, "bedrock-key")) {
     actions.push({ key: "bedrock-key", node: <Button key="bedrock-key" variant="outline" size="sm" onClick={() => setBedrockDialog(true)}>Set Bedrock API key</Button> });
   }
-  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key", "subq-key", "bedrock-key"].includes(f.toLowerCase())) ?? []) {
+  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key", "subq-key", "bedrock-key", "grokbuild-key"].includes(f.toLowerCase())) ?? []) {
     actions.push({ key: fix, node: <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">{fix}</Button> });
   }
   if (row?.canRefreshHere) {

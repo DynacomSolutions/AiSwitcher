@@ -19,11 +19,12 @@ import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayE
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
-import { clientFamily, sessionKeyFromBodyTailWithSource, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
+import { clientFamily, grokbuildSessionKeyFromHeaders, sessionKeyFromBodyTailWithSource, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
+import { GROKBUILD_SHARED_PREFIX } from "./providers/grokbuild.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
 import { RESET_SETTLE_BUFFER_SEC, fullWindowReset, genericLimitResponse, nativeLimitResponse, summariseLimit, type LimitCandidate, type LimitSlot } from "./native-limit.ts";
@@ -255,7 +256,7 @@ export function stripHopByHop(headers: Headers): void {
 }
 
 /** The request headers for the provider: hop-by-hop and gateway-auth headers removed, the adapter's credential headers set. */
-export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers): Headers {
+export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers, targetUrl?: string): Headers {
   const headers = new Headers(incoming);
   stripHopByHop(headers);
   // `x-ais-project` is the wrapper's project label for the ledger. It stays at the gateway and never goes to a provider.
@@ -264,7 +265,7 @@ export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredenti
   // Proxy metadata (client and pod addresses, request ids, envoy/forwarding headers) stays inside too.
   for (const name of [...headers.keys()]) if (name.startsWith("cf-") || name.startsWith("x-envoy-") || name.startsWith("x-forwarded-") || PROXY_METADATA.has(name)) headers.delete(name);
   headers.set("accept-encoding", "identity");
-  for (const [k, v] of Object.entries(adapter.authHeaders(cred, incoming))) headers.set(k, v);
+  for (const [k, v] of Object.entries(adapter.authHeaders(cred, incoming, targetUrl))) headers.set(k, v);
   return headers;
 }
 
@@ -454,6 +455,7 @@ function guessStyle(path: string): ApiStyle {
 export async function styleForPath(deps: Pick<GatewayDeps, "store">, pathname: string): Promise<ApiStyle> {
   const slash = pathname.indexOf("/", 1);
   const name = decodeSegment(pathname.slice(1, slash === -1 ? undefined : slash));
+  if (name === GROKBUILD_SHARED_PREFIX) return "cursor";
   try {
     const found = name ? await deps.store.getApp(name) : undefined;
     if (found) return found.style;
@@ -571,17 +573,54 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const rest = slash === -1 ? "" : collapseSlashes(url.pathname.slice(slash));
 
   let found: GatewayApp | undefined;
-  try {
-    found = appName ? await deps.store.getApp(appName) : undefined;
-  } catch {
-    deps.metrics.authFailure("auth-error");
-    return providerError(guessStyle(url.pathname), 502, "gateway store unavailable", "store_unavailable");
-  }
-  if (!found) {
-    deps.metrics.authFailure("unknown-app");
-    return providerError(guessStyle(url.pathname), 404, "no app of this name", "unknown_app");
+  let sharedToken: string | undefined;
+  if (appName === GROKBUILD_SHARED_PREFIX) {
+    // T3 0.1.14 reads one process-wide `CURSOR_BACKEND_URL` across all `cursor` instances in a pod.
+    // On `/_grokbuild/*`, resolve the active `grokbuild` app that owns the presented gateway token.
+    const candidate = queryCarriesToken(url.search) ? undefined : extractToken(req, GROKBUILD_SHARED_PREFIX);
+    if (!candidate) {
+      deps.metrics.authFailure("bad-token");
+      return providerError("cursor", 401, "invalid or missing gateway token", "bad_token");
+    }
+    try {
+      const apps = await deps.store.listApps();
+      for (const candidateApp of apps) {
+        if (candidateApp.provider !== "grokbuild" || candidateApp.state !== "active") continue;
+        if (await verifyToken(deps.store, candidateApp.name, candidate, deps.now())) {
+          found = candidateApp;
+          sharedToken = candidate;
+          break;
+        }
+      }
+    } catch {
+      deps.metrics.authFailure("auth-error");
+      return providerError("cursor", 502, "gateway store unavailable", "store_unavailable");
+    }
+    if (!found) {
+      deps.metrics.authFailure("bad-token");
+      return providerError("cursor", 401, "invalid or missing gateway token", "bad_token");
+    }
+  } else {
+    try {
+      found = appName ? await deps.store.getApp(appName) : undefined;
+    } catch {
+      deps.metrics.authFailure("auth-error");
+      return providerError(guessStyle(url.pathname), 502, "gateway store unavailable", "store_unavailable");
+    }
+    if (!found) {
+      deps.metrics.authFailure("unknown-app");
+      return providerError(guessStyle(url.pathname), 404, "no app of this name", "unknown_app");
+    }
   }
   const app: GatewayApp = found;
+  if (app.provider === "grokbuild") {
+    // Never refuse a grokbuild call from a cross-request hold marker: in-request failover across pool members and app reserve stay active.
+    exhausted = new Map();
+    provenQuota = new Map();
+    holds = new Map();
+    probes = new Map();
+    settlingResets = new Map();
+  }
   if (app.provider === "gemini") {
     // Owner rule (7 Dec 2026): a Gemini request is never refused from a marker, a stored or synced hold, or a cached usage reading.
     // The hold state of this request lives in maps that die with it: pool failover inside ONE request still skips a member that
@@ -606,9 +645,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     queryKey = url.searchParams.get("key") ?? undefined;
     url.searchParams.delete("key");
   }
-  const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? (queryKey !== undefined && parseToken(queryKey) !== undefined ? queryKey : undefined));
-  let valid = false;
-  if (token) {
+  const token = sharedToken ?? (queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? (queryKey !== undefined && parseToken(queryKey) !== undefined ? queryKey : undefined)));
+  let valid = sharedToken !== undefined;
+  if (token && !valid) {
     try {
       valid = await verifyToken(deps.store, app.name, token, deps.now());
     } catch {
@@ -632,7 +671,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const trace = deps.otel?.startRequest(req.headers.get("traceparent"));
   let otelRouteKind = "model";
   // The client's own session id and tool family: a header read now, the body tail once the body is read.
-  let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
+  let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers) ?? (app.provider === "grokbuild" ? grokbuildSessionKeyFromHeaders(req.headers) : undefined);
   /** True when the id came from a body `prompt_cache_key`: a client-chosen key that may be one value per user or project. Pool affinity ignores it (except for Codex). */
   let sessionKeyIsCacheKey = false;
   /** True when the id was an escaped `session_id` inside message text (not the client's own field). Pool affinity ignores it. */
@@ -994,7 +1033,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return refused.res;
     }
     if (route?.kind !== "serve") throw new Error("unreachable: not a served route");
-    const served = await serveRoute(route.name, { app, style, deps, signal: ctrl.signal, cache: resetCredits });
+    const served = await serveRoute(route.name, { app, style, deps, signal: ctrl.signal, cache: resetCredits, ...(token ? { presentedToken: token } : {}) });
     req.signal.removeEventListener("abort", onAbort);
     record(identityForRow, served.status >= 400 ? "rejected" : "ok", served.status, undefined, false);
     return served;
@@ -1162,8 +1201,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** Hold a member after confirmed exhaustion until reset, or after an ordinary rate limit for its retry window. */
   const holdQuota = (name: string, res: Response): void => {
     const nowMs = deps.now().getTime();
-    if (app.provider === "gemini") {
-      // Gemini keeps no hold: the member that really refused is skipped for the rest of THIS request only (the maps die with it).
+    if (app.provider === "gemini" || app.provider === "grokbuild") {
+      // Gemini and Grok Build keep no cross-request hold: the member that really refused is skipped for the rest of THIS request only (the maps die with it).
       exhausted.set(exKey(name), nowMs + GEMINI_REQUEST_SKIP_MS);
       return;
     }
@@ -1626,7 +1665,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // A client that is already gone gets no upstream call.
     if (req.signal.aborted || signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
     checkShortWaitDrain();
-    let headers = upstreamHeaders(adapter, cred, req.headers);
+    let headers = upstreamHeaders(adapter, cred, req.headers, upstreamUrl);
     if (trace && attemptSpanId) {
       headers.set("traceparent", formatTraceparent(trace.traceId, attemptSpanId, trace.traceFlags));
     }
@@ -1889,6 +1928,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
     if (app.provider === "gemini" && (res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
     if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, name, signal);
+    if (app.provider === "grokbuild" && (res.status === 402 || res.status === 429)) return { quota: true, res };
     if (res.status === 402 || res.status === 429) {
       const receipt = quotaReceipts.get(res);
       // Claude proves an exhausted subscription with its headers, so no body is needed. Recovery needs a receipt for this response.
@@ -2301,8 +2341,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
-            // Gemini never waits for a hold: nothing is held, and Google's own refusal is the answer when no member is left.
-            if (app.provider !== "gemini" && next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
+            // Gemini and Grok Build never wait for a hold: nothing persists across requests, and the provider's own refusal is the answer when no member is left.
+            if (app.provider !== "gemini" && app.provider !== "grokbuild" && next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
               const waited = await waitForShortHold();
               if (waited) {
                 tried.clear();
@@ -2479,9 +2519,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
         return new Response(g.bytes, { status: g.status, statusText: g.statusText, headers: g.headers });
       }
-      if (quota && !suspended) {
+      if (quota && !suspended && app.provider !== "grokbuild") {
         // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
-        // a limit: its answer reaches the client as it is.
+        // a limit: its answer reaches the client as it is. Grok Build keeps the provider's native 429 unchanged.
         const out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve", true);
         if (out) {
           await discard(cur);

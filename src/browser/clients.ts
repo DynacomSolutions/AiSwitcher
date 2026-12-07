@@ -203,6 +203,8 @@ export const BROWSER_CLIENTS: Record<BrowserTool, BrowserClient[]> = {
   subq: [],
   // No client of its own: a Bedrock app serves the models of AWS. The browser MCP endpoint belongs to the coding agents above.
   bedrock: [],
+  // Grok Build runs through T3's bundled Cursor SDK driver, with no standalone browser MCP client file of its own.
+  grokbuild: [],
 };
 
 export const fileClients = (tool: BrowserTool): FileClient[] => BROWSER_CLIENTS[tool].filter((c): c is FileClient => c.kind === "file");

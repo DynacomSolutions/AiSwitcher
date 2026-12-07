@@ -53,6 +53,11 @@ export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | u
   return undefined;
 }
 
+/** Grok Build (`@cursor/sdk`) correlates `RunSSE` and `BidiAppend` with `x-request-id` (and optional `x-cursor-conversation-id`). */
+export function grokbuildSessionKeyFromHeaders(headers: Pick<Headers, "get">): string | undefined {
+  return readSessionHeader(headers, "x-cursor-conversation-id") ?? readSessionHeader(headers, "x-request-id");
+}
+
 /** The `metadata.user_id` field: a JSON string value (Claude Code writes its own JSON into it, so its quotes are escaped inside). */
 const USER_ID_VALUE = /(?<!\\)"user_id"\s*:\s*"(?:[^"\\]|\\.)*"/g;
 

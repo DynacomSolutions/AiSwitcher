@@ -144,6 +144,15 @@ export function aisBedrockRegistryPath(home: string = homedir()): string {
   return join(aisHome(home), "bedrock", "identities.json");
 }
 
+/**
+ * The Grok Build (T3 `cursor` driver) account registry: the accounts that the Console added for the gateway provider "grokbuild".
+ * Same shape and rules as the Bedrock registry (a `derived` store row, `.ais/grokbuild/identities.json`).
+ * The Cursor User API key of an account lives in its member-store row (`src/identities/grokbuild-key.ts`).
+ */
+export function aisGrokbuildRegistryPath(home: string = homedir()): string {
+  return join(aisHome(home), "grokbuild", "identities.json");
+}
+
 /** Last identity picked in the interactive picker, per tool:
  * `{"claude": "<name>"}`. Convenience only; safe to delete. */
 export function aisLastIdentityPath(home: string = homedir()): string {

@@ -26,7 +26,8 @@ import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.t
 import { zaiAuthContent } from "../identities/zai-auth.ts";
 import { CliUsageError } from "../cli/errors.ts";
 import { BEDROCK_KEY_FILE, bedrockFingerprint, bedrockKeyContent, isBedrockApiKey, isBedrockIdentityName, isBedrockRegion, parseBedrockKey } from "../identities/bedrock-key.ts";
-import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
+import { GROKBUILD_KEY_FILE, grokbuildFingerprint, grokbuildKeyContent, isGrokbuildApiKey, isGrokbuildIdentityName, isGrokbuildKeyExpired, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
+import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisGrokbuildRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { parseSubqKey, subqKeyContent, subqKeyFingerprint, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { loadGatewayOnlyPoolRefs, poolRefsFromFile, type PoolRef } from "./pools-usage.ts";
@@ -65,7 +66,7 @@ export type GatewayRegistryTool = (typeof GATEWAY_REGISTRY_TOOLS)[number];
  * `aisBedrockRegistryPath`, and their keys are login rows under `<member store>/<provider>/<identity>/api-key.json`. The Bedrock row also
  * holds the AWS region of the key (src/identities/bedrock-key.ts).
  */
-export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini", "subq", "bedrock"] as const;
+export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini", "subq", "bedrock", "grokbuild"] as const;
 export type GatewayEditableTool = (typeof GATEWAY_EDITABLE_TOOLS)[number];
 
 export const isGatewayRegistryTool = (tool: string): tool is GatewayRegistryTool => (GATEWAY_REGISTRY_TOOLS as readonly string[]).includes(tool);
@@ -142,6 +143,7 @@ export function registryStorePath(tool: GatewayEditableTool): string {
   if (tool === "gemini") return aisGeminiRegistryPath("");
   if (tool === "subq") return aisSubqRegistryPath("");
   if (tool === "bedrock") return aisBedrockRegistryPath("");
+  if (tool === "grokbuild") return aisGrokbuildRegistryPath("");
   // Every other registry sits directly under HOME in its tool's dot folder.
   return `${basename(dirname(TOOL_CONFIGS[tool].identitiesJsonPath))}/identities.json`;
 }
@@ -152,12 +154,12 @@ const escapeRegExp = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\
 const registryRowPattern = (tool: GatewayEditableTool): RegExp => new RegExp(`(^|/)${escapeRegExp(registryStorePath(tool))}$`);
 
 /** The row kind of a tool's registry: Gemini's is `derived` (a host mirror never writes it), every other is `registry`. */
-const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" || tool === "subq" || tool === "bedrock" ? "derived" : "registry");
+const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" || tool === "subq" || tool === "bedrock" || tool === "grokbuild" ? "derived" : "registry");
 
 /** The default folder of an identity that has no sample to copy: where the tool keeps its identities on a host. */
 export function defaultIdentityFolder(tool: GatewayEditableTool, name: string): string {
   // A folder name only: Gemini keeps its grant in the member store, and the console reads that folder, never this value.
-  if (tool === "gemini" || tool === "subq" || tool === "bedrock") return `~/.ais/gateway-members/${tool}/${name}`;
+  if (tool === "gemini" || tool === "subq" || tool === "bedrock" || tool === "grokbuild") return `~/.ais/gateway-members/${tool}/${name}`;
   return join(dirname(TOOL_CONFIGS[tool].identitiesJsonPath), "identities", name);
 }
 
@@ -554,11 +556,11 @@ export async function readGatewayRegistries(deps: GatewayRegistryDeps) {
  * Gateway-only providers whose account registries are `derived` rows in the PostgreSQL store (never on a pod's local disk).
  * `listGatewayRegistries` reads these directly from the store alongside the wrapped tools instead of the disk `GATEWAY_ONLY_READERS`.
  */
-const GATEWAY_STORE_ONLY_TOOLS = ["subq", "bedrock"] as const;
+const GATEWAY_STORE_ONLY_TOOLS = ["subq", "bedrock", "grokbuild"] as const;
 const isGatewayStoreOnlyTool = (tool: string): boolean => (GATEWAY_STORE_ONLY_TOOLS as readonly string[]).includes(tool);
 
 /**
- * GET /api/identities in gateway mode: the wrapped tool registries and the store-backed gateway-only registries (`subq`, `bedrock`)
+ * GET /api/identities in gateway mode: the wrapped tool registries and the store-backed gateway-only registries (`subq`, `bedrock`, `grokbuild`)
  * come from the store rows, not from this pod's files, so a registry the console just wrote is what the next read shows. A tool
  * without a row is an empty registry. Gemini keeps its read-only member-store view (the sign-ins), as outside gateway mode.
  */
@@ -587,7 +589,7 @@ export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Pro
     }
   });
   const emptyReader = async () => ({ path: "", file: { version: 1 as const, identities: [] } });
-  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, subq: emptyReader, bedrock: emptyReader } })).registries.filter(
+  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, subq: emptyReader, bedrock: emptyReader, grokbuild: emptyReader } })).registries.filter(
     (r) => !isGatewayStoreOnlyTool(r.toolName),
   );
   const wrapped = registries.filter((r) => !isGatewayStoreOnlyTool(r.toolName));
@@ -709,6 +711,62 @@ export async function gatewayBedrockAuthEntries(deps: GatewayRegistryDeps = {}):
         return key
           ? { toolName: "bedrock", identity, kind: "apikey", state: "ok", detail: `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}`, fixable: ["bedrock-key"] }
           : { toolName: "bedrock", identity, kind: "apikey", state: "missing", detail: "no Bedrock API key yet: set the key and the AWS region", fixable: ["bedrock-key"] };
+      });
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * POST /api/auth/grokbuild-key in gateway mode: stores a Cursor User API key in the grokbuild identity's member-store row
+ * (`.ais/gateway-members/grokbuild/<identity>/api-key.json`, kind login, account `grokbuild/<identity>`) by compare-and-swap.
+ * Nothing is written to disk and the key is never echoed or logged.
+ */
+export async function gatewayWriteGrokbuildKey(
+  identityName: string,
+  apiKey: unknown,
+  opts: { email?: unknown; apiKeyExpiresAtMs?: unknown } = {},
+  deps: GatewayRegistryDeps = {},
+): Promise<{ ok: true; fingerprint: string }> {
+  if (!isGrokbuildApiKey(apiKey)) throw new HttpError(400, "apiKey must be one token of printable characters without spaces (at most 4096)");
+  const email = typeof opts.email === "string" && opts.email.trim().length > 0 ? opts.email.trim() : undefined;
+  const apiKeyExpiresAtMs = typeof opts.apiKeyExpiresAtMs === "number" && Number.isFinite(opts.apiKeyExpiresAtMs) ? opts.apiKeyExpiresAtMs : undefined;
+  const { identity } = await gatewayRegistryIdentity("grokbuild", identityName, deps);
+  if (!isGrokbuildIdentityName(identity.name)) throw new HttpError(400, "the identity name is not valid");
+  const path = credentialRowPath(join(memberDir("grokbuild", identity.name)), GROKBUILD_KEY_FILE);
+  await putGatewayCredential("grokbuild", identity.name, path, deps, () =>
+    grokbuildKeyContent({
+      apiKey,
+      ...(email !== undefined ? { email } : {}),
+      ...(apiKeyExpiresAtMs !== undefined ? { apiKeyExpiresAtMs } : {}),
+    }),
+  );
+  return { ok: true, fingerprint: grokbuildFingerprint(apiKey) };
+}
+
+/**
+ * The Auth page rows of the Grok Build accounts, from the gateway store: one row per non-retired registry account.
+ * Reports only the key fingerprint (never the key value).
+ */
+export async function gatewayGrokbuildAuthEntries(deps: GatewayRegistryDeps = {}): Promise<AuthEntryDto[]> {
+  return withGatewayStore(deps, async (store) => {
+    try {
+      const read = await readRegistry(store, "grokbuild", true);
+      const names = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
+      const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.path.endsWith(`/${GROKBUILD_KEY_FILE}`) && names.some((n) => m.account === `grokbuild/${n}`));
+      const rows = metas.length > 0 ? await store.get(metas.map((m) => m.path)) : [];
+      const keyOf = new Map(rows.map((r) => [r.account, parseGrokbuildKey(r.content.toString("utf8"))] as const));
+      const nowMs = Date.now();
+      return names.map((identity): AuthEntryDto => {
+        const key = keyOf.get(`grokbuild/${identity}`);
+        if (!key) {
+          return { toolName: "grokbuild", identity, kind: "apikey", state: "missing", detail: "no Grok Build API key yet: set the key", fixable: ["grokbuild-key"] };
+        }
+        if (isGrokbuildKeyExpired(key, nowMs)) {
+          return { toolName: "grokbuild", identity, kind: "apikey", state: "expired", detail: `Grok Build API key ${grokbuildFingerprint(key.apiKey)} expired`, fixable: ["grokbuild-key"] };
+        }
+        return { toolName: "grokbuild", identity, kind: "apikey", state: "ok", detail: `Grok Build API key ${grokbuildFingerprint(key.apiKey)}`, fixable: ["grokbuild-key"] };
       });
     } catch {
       return [];

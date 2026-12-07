@@ -164,6 +164,7 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
     kinds: [{ kind: "opencode-subq", suffix: "", driver: "acpRegistry" }],
   },
   bedrock: null,
+  grokbuild: null,
 };
 
 /** Every gateway provider that has an active T3 provider specification. */

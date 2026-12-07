@@ -28,6 +28,7 @@ import { classifyGeminiIdentity, type GeminiEligibility } from "../identities/ge
 import { listGeminiRegistered } from "../identities/gemini-registry.ts";
 import { memberDir, memberStoreRoot } from "../identities/gateway-members.ts";
 import { BEDROCK_PROVIDER } from "../identities/bedrock-key.ts";
+import { GROKBUILD_PROVIDER } from "../identities/grokbuild-key.ts";
 import { SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
 import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
@@ -107,6 +108,11 @@ export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
   bedrock: async () => {
     const root = memberStoreRoot();
     return { path: join(root, BEDROCK_PROVIDER), file: await loadRegistryFor(BEDROCK_PROVIDER, root) };
+  },
+  // Grok Build: the accounts of the Grok Build registry (a store row, mirrored into this process's home), each with its key folder.
+  grokbuild: async () => {
+    const root = memberStoreRoot();
+    return { path: join(root, GROKBUILD_PROVIDER), file: await loadRegistryFor(GROKBUILD_PROVIDER, root) };
   },
 };
 

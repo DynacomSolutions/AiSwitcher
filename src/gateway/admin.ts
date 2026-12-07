@@ -47,13 +47,13 @@ const PROVIDERS: readonly GatewayProvider[] = GATEWAY_PROVIDERS;
 /** Managed providers checked by GET /limits. Providers without a usage reader do not replace host data. Gemini reads its quota summary from Google. */
 export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"];
 /** Providers with a Gateway usage reader. Other providers must not replace host-derived rows with empty Gateway data. */
-const STYLES: readonly ApiStyle[] = ["anthropic", "openai", "gemini"];
+const STYLES: readonly ApiStyle[] = ["anthropic", "openai", "gemini", "cursor"];
 /** Paths the proxy port answers itself; an app of this name could never be reached. */
-const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser", "api", "pair", "device"]);
+const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser", "api", "pair", "device", "_grokbuild"]);
 /** A DNS-1123 label: the name becomes a URL path segment and may become a Kubernetes label. */
 const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
-/** Providers that speak one API style only; the others (kimi, zai) offer both. */
-const FIXED_STYLE: Partial<Record<GatewayProvider, ApiStyle>> = { claude: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini" };
+/** Providers that speak one API style only; the others (kimi, zai, bedrock) offer both. */
+const FIXED_STYLE: Partial<Record<GatewayProvider, ApiStyle>> = { claude: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini", grokbuild: "cursor" };
 
 export type IdentityState = "ok" | "missing" | "retired" | "pool";
 
@@ -206,7 +206,7 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
   if (typeof owner !== "string" || !owner) return "owner is required";
   if (typeof namespace !== "string" || !namespace) return "namespace is required";
   if (!PROVIDERS.includes(provider as GatewayProvider)) return `provider must be one of ${PROVIDERS.join(", ")}`;
-  if (!STYLES.includes(style as ApiStyle)) return "style must be anthropic, openai or gemini";
+  if (!STYLES.includes(style as ApiStyle)) return "style must be anthropic, openai, gemini or cursor";
   const fixed = FIXED_STYLE[provider as GatewayProvider];
   if (fixed !== undefined && style !== fixed) return `${provider as string} supports only the ${fixed} style`;
   try {
