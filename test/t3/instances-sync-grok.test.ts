@@ -286,6 +286,21 @@ test("an entry named *-acp that is a real native grok entry is not a twin and is
   expect((await settings()).providerInstances["t3-grok-pool"]!.enabled).toBe(false);
 });
 
+// `planT3Instances` refuses a pin named `*-acp`, so this input is out of contract (the reviewer probe used target kind "identity").
+// The test pins the sync guard itself: a planned id is never removed as a legacy twin.
+test("a planned id shaped like a legacy twin stays next to its stem instance across runs", async () => {
+  await writeFile(secrets, ["AIS_GATEWAY_APP_T3_GROK_POOL_TOKEN", "AIS_GATEWAY_APP_T3_GROK_ORG_TOKEN", "AIS_GATEWAY_APP_T3_GROK_ORG_ACP_TOKEN"].map((n) => `${n}=${TOKEN}\n`).join(""));
+  const odd = { name: "t3-grok-org-acp", provider: "grok", style: "anthropic", state: "active", target: { kind: "identity", identity: "org-acp" } } as unknown as GatewayApp;
+  const apps = [...APPS, odd];
+  const first = await run({ apps });
+  expect(first.find((i) => i.id === "t3-grok-org-acp")?.status).toBe("created");
+  const second = await run({ apps });
+  expect(second.filter((i) => i.status === "removed")).toEqual([]);
+  const s = await settings();
+  expect(s.providerInstances["t3-grok-org"]).toMatchObject({ driver: "acpRegistry" });
+  expect(s.providerInstances["t3-grok-org-acp"]).toMatchObject({ driver: "acpRegistry" });
+});
+
 test("twins go when other stale instances are refused by the size guard", async () => {
   await seedOld({ "t3-grok-pool": true });
   const s0 = await settings();
