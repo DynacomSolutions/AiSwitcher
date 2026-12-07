@@ -228,7 +228,7 @@ if (!url && process.env.CI && !optOut) {
   const row = async (store: PgHomeStore, rel: string): Promise<string> => (await store.get([rel]))[0]!.content.toString();
 
   describe("host store sync", () => {
-    test("a gateway refresh lands in the host file; a new host login reaches the store; a blanked host login never replaces the live one", async () => {
+    test("a gateway refresh lands in the host file; a new host-only login is not imported; a blanked host login never replaces the live one", async () => {
       const store = await fresh();
       const home = await tmp();
       // The gateway refreshed a1 and g1 (the store moved past the host files).
@@ -239,12 +239,12 @@ if (!url && process.env.CI && !optOut) {
       // A login made on the host only.
       await put(home, NEW, grant("k-host", 2_000_000_100_000));
       const lock = new MemoryRefreshBackend();
-      const r = await hostSyncOnce(undefined, { home, store, lock, importEntries: async () => [{ abs: join(home, NEW), account: "kimi/k1", kind: "login" }, { abs: join(home, GROK), account: "grok/g1", kind: "login" }] });
+      const r = await hostSyncOnce(undefined, { home, store, lock });
       expect(await readFile(join(home, MEMBER), "utf8")).toContain("SYNTHETIC_FIXTURE-new");
       expect(await readFile(join(home, GROK), "utf8")).toContain("SYNTHETIC_FIXTURE-g-live");
       expect(await row(store, GROK)).toContain("SYNTHETIC_FIXTURE-g-live");
-      expect(await row(store, NEW)).toContain("SYNTHETIC_FIXTURE-k-host");
-      expect(r.imported.added).toEqual([NEW]);
+      // Owner rule: the sync never imports a host-only login; only the explicit `ais gateway store import` does.
+      expect((await store.get([NEW])).length).toBe(0);
       expect(r.wrote).toBe(2);
       const line = describeHostSync(r);
       expect(line).not.toContain("SYNTHETIC_FIXTURE");
@@ -258,7 +258,7 @@ if (!url && process.env.CI && !optOut) {
       await store.put(GROK, Buffer.from(grant("s2", 2_000_000_500_000)), { account: "grok/g1", kind: "login", expectedVersion: null });
       await put(home, MEMBER, grant("h1", 2_000_000_200_000));
       await put(home, GROK, grant("h2", 2_000_000_400_000));
-      await hostSyncOnce(undefined, { home, store, lock: new MemoryRefreshBackend(), importEntries: async () => [] });
+      await hostSyncOnce(undefined, { home, store, lock: new MemoryRefreshBackend() });
       expect(await row(store, MEMBER)).toContain("SYNTHETIC_FIXTURE-h1");
       expect(await readFile(join(home, GROK), "utf8")).toContain("SYNTHETIC_FIXTURE-s2");
       expect(await row(store, GROK)).toContain("SYNTHETIC_FIXTURE-s2");
@@ -268,7 +268,7 @@ if (!url && process.env.CI && !optOut) {
       const store = await fresh();
       const home = await tmp();
       await store.put(MEMBER, Buffer.from(grant("v1", 2_000_000_100_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
-      const sync = startHostSync(undefined, { home, store, lock: new MemoryRefreshBackend(), importEntries: async () => [], pollMs: 50, warn: () => undefined });
+      const sync = startHostSync(undefined, { home, store, lock: new MemoryRefreshBackend(), pollMs: 50, warn: () => undefined });
       await sync.ready;
       expect(await readFile(join(home, MEMBER), "utf8")).toContain("v1");
       const [cur] = await store.get([MEMBER]);
