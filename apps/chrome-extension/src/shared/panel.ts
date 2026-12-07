@@ -1,4 +1,5 @@
 // Message shapes shared by the service worker and side panel.
+import type { PeerBrowser } from "../../../../src/browser/protocol.ts";
 import type { BrowserTarget } from "../../../../src/browser/types.ts";
 
 export interface PanelSession { id: string; identity: string; label: string; tabs: number; color: string; group: string;
@@ -41,10 +42,14 @@ export interface PanelStatus {
   target?: BrowserTarget;
   profileLabel?: string;
   sessions: PanelSession[];
+  peers?: PeerBrowser[];
   update?: UpdateInfo;
 }
 
-export type PanelMessage = "ais-pause" | "ais-resume" | "ais-stop" | "ais-stop-session" | "ais-resume-session" | "ais-disconnect" | "ais-connect" | "ais-grant" | "ais-revoke" | "ais-update-check" | "ais-update-now" | "ais-update-auto";
+export type PanelMessage = "ais-pause" | "ais-resume" | "ais-stop" | "ais-stop-session" | "ais-resume-session" | "ais-disconnect" | "ais-connect" | "ais-grant" | "ais-revoke" | "ais-update-check" | "ais-update-now" | "ais-update-auto" | "ais-open-url";
 
 export const targetText = (t: BrowserTarget | undefined): string =>
   t ? (t.kind === "pool" ? `Pool ${t.pool}` : `Identity ${t.identity}`) : "Not bound";
+
+export const peerDisplayName = (p: PeerBrowser): string =>
+  p.label && p.label !== p.id ? `${p.id} (${p.label})` : p.id;

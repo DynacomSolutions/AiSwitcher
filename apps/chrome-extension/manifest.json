@@ -18,6 +18,7 @@
     "storage",
     "sidePanel",
     "alarms",
+    "contextMenus",
     "notifications",
     "identity",
     "identity.email",

@@ -1,4 +1,5 @@
-import type { CallRequest, CallResult, ExtToGateway, GatewayToExt } from "../../../../src/browser/protocol.ts";
+import { sanitiseOpenUrlResult } from "../../../../src/browser/protocol.ts";
+import type { CallRequest, CallResult, ExtToGateway, GatewayToExt, OpenUrlResult, PeerBrowser } from "../../../../src/browser/protocol.ts";
 import { parseChatToExt } from "../../../../src/browser/chat-protocol.ts";
 import type { ChatFromExt, ChatToExt } from "../../../../src/browser/chat-protocol.ts";
 import { connectUrl, validateGatewayUrl } from "./pairing.ts";
@@ -34,6 +35,12 @@ export interface ConnectionDeps {
   onChat?(frame: ChatToExt): void;
   /** The gateway accepted the hello. Called after the status changed to connected. */
   onWelcome?(): void;
+  /** The gateway pushed the list of connected peer browsers (excluding self). */
+  onPeers?(peers: PeerBrowser[], selfBinding?: string): void;
+  /** Another paired browser asked this browser to open an http/https URL in a new active tab. */
+  onOpenUrl?(id: string, url: string): Promise<OpenUrlResult>;
+  /** The gateway replied to an outgoing open_url request. */
+  onOpenUrlReply?(result: OpenUrlResult): void;
   scheduler?: Scheduler;
 }
 
@@ -52,6 +59,7 @@ export class Connection {
   status: ConnectionStatus = "idle";
   private socket: SocketLike | null = null;
   private welcomed = false;
+  private binding: string | undefined;
   private url = "";
   private token = "";
   private backoff = BACKOFF_START_MS;
@@ -65,6 +73,7 @@ export class Connection {
   }
 
   get ready(): boolean { return this.welcomed; }
+  get bindingName(): string | undefined { return this.binding; }
 
   /** Throws if the URL is not wss:// (or ws:// on localhost). */
   start(url: string, token: string): void {
@@ -98,6 +107,12 @@ export class Connection {
     try { this.socket.send(JSON.stringify(frame)); return true; } catch { return false; }
   }
 
+  /** Sends an open_url request to a peer browser via the gateway. Returns false when not welcomed. */
+  sendOpenUrl(id: string, targetBrowserId: string, url: string): boolean {
+    if (!this.welcomed || !this.socket) return false;
+    try { this.socket.send(JSON.stringify({ t: "open_url", id, targetBrowserId, url } satisfies ExtToGateway)); return true; } catch { return false; }
+  }
+
   private setStatus(s: ConnectionStatus): void {
     this.status = s;
     this.deps.onStatus(s);
@@ -106,6 +121,7 @@ export class Connection {
   private teardown(): void {
     this.generation++;
     this.welcomed = false;
+    this.binding = undefined;
     if (this.retryTimer !== undefined) this.sched.clearTimeout(this.retryTimer);
     if (this.pingTimer !== undefined) this.sched.clearInterval(this.pingTimer);
     this.retryTimer = undefined;
@@ -139,6 +155,7 @@ export class Connection {
 
   private onClosed(code: number): void {
     this.welcomed = false;
+    this.binding = undefined;
     this.socket = null;
     if (this.pingTimer !== undefined) this.sched.clearInterval(this.pingTimer);
     this.pingTimer = undefined;
@@ -168,12 +185,31 @@ export class Connection {
     switch (msg.t) {
       case "welcome":
         this.welcomed = true;
+        this.binding = typeof msg.binding === "string" ? msg.binding : undefined;
         this.backoff = BACKOFF_START_MS;
         this.pingTimer = this.sched.setInterval(() => this.send({ t: "ping" }), PING_INTERVAL_MS);
         this.setStatus("connected");
         if (this.deps.isPaused()) this.send({ t: "state", paused: true });
+        if (Array.isArray(msg.peers)) this.deps.onPeers?.(msg.peers, this.binding);
         this.deps.onWelcome?.();
         return;
+      case "peers":
+        if (this.welcomed && Array.isArray(msg.peers)) this.deps.onPeers?.(msg.peers, this.binding);
+        return;
+      case "open_url": {
+        if (!this.welcomed || typeof msg.id !== "string" || typeof msg.url !== "string" || !this.deps.onOpenUrl) return;
+        const gen = this.generation;
+        void this.deps.onOpenUrl(msg.id, msg.url).then(result => {
+          if (gen === this.generation) this.send({ t: "open_url_result", result });
+        });
+        return;
+      }
+      case "open_url_reply": {
+        if (!this.welcomed) return;
+        const result = sanitiseOpenUrlResult(msg.result);
+        if (result) this.deps.onOpenUrlReply?.(result);
+        return;
+      }
       case "call": {
         if (typeof msg.req !== "object" || msg.req === null || typeof msg.req.id !== "string") return; // malformed frame
         if (!this.welcomed) return; // commands are rejected until a token-authenticated hello succeeded

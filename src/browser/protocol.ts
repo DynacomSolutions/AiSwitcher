@@ -22,9 +22,72 @@ export type CallResult =
   | { id: string; ok: true; content: Array<{ type: "text"; text: string } | { type: "image"; mimeType: "image/jpeg" | "image/png"; data: string }> }
   | { id: string; ok: false; error: BrowserErrorCode; message: string };
 
-export type ExtToGateway = { t: "hello"; token: string; version: string; paused: boolean } | { t: "ping" } | { t: "result"; result: CallResult } | { t: "state"; paused: boolean } | ChatFromExt;
+export interface PeerBrowser {
+  /** Binding name (unique browser id). */
+  id: string;
+  /** Profile label shown to the user. */
+  label: string;
+  /** True while connected to the gateway. */
+  online: boolean;
+}
 
-export type GatewayToExt = { t: "welcome"; binding: string; target: BrowserTarget } | { t: "pong" } | { t: "call"; req: CallRequest } | { t: "abort"; id: string } | ChatToExt;
+export type OpenUrlResult =
+  | { id: string; ok: true; tabId: number }
+  | { id: string; ok: false; error: string };
+
+export const MAX_OPEN_URL_LENGTH = 8192;
+export const OPEN_URL_TIMEOUT_MS = 10_000;
+
+/** Validates a URL for manual cross-browser opening. Accepts only http: and https:. */
+export function validateOpenUrl(raw: unknown): { ok: true; url: string } | { ok: false; error: string } {
+  if (typeof raw !== "string") return { ok: false, error: "URL must be a string." };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "URL is required." };
+  if (trimmed.length > MAX_OPEN_URL_LENGTH) return { ok: false, error: "URL is too long." };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "URL is not valid." };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: `Only http and https URLs are allowed (got ${parsed.protocol}).` };
+  }
+  return { ok: true, url: parsed.href };
+}
+
+/** Parses an untrusted OpenUrlResult frame, capping error length. */
+export function sanitiseOpenUrlResult(v: unknown): OpenUrlResult | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const r = v as Record<string, unknown>;
+  if (typeof r.id !== "string" || !r.id || typeof r.ok !== "boolean") return undefined;
+  if (r.ok) {
+    if (typeof r.tabId !== "number" || !Number.isInteger(r.tabId) || r.tabId < 0) return undefined;
+    return { id: r.id, ok: true, tabId: r.tabId };
+  }
+  const error = typeof r.error === "string" && r.error.trim() ? r.error.slice(0, MAX_ERROR_MESSAGE) : "Could not open URL.";
+  return { id: r.id, ok: false, error };
+}
+
+export type ExtToGateway =
+  | { t: "hello"; token: string; version: string; paused: boolean }
+  | { t: "ping" }
+  | { t: "result"; result: CallResult }
+  | { t: "state"; paused: boolean }
+  | { t: "peers_list" }
+  | { t: "open_url"; id: string; targetBrowserId: string; url: string }
+  | { t: "open_url_result"; result: OpenUrlResult }
+  | ChatFromExt;
+
+export type GatewayToExt =
+  | { t: "welcome"; binding: string; target: BrowserTarget; peers?: PeerBrowser[] }
+  | { t: "pong" }
+  | { t: "call"; req: CallRequest }
+  | { t: "abort"; id: string }
+  | { t: "peers"; peers: PeerBrowser[] }
+  | { t: "open_url"; id: string; url: string }
+  | { t: "open_url_reply"; result: OpenUrlResult }
+  | ChatToExt;
 
 export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 export const WAIT_CALL_TIMEOUT_MS = 120_000;

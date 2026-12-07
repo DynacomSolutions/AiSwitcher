@@ -37,6 +37,8 @@ export interface ChromeApi {
     query(): Promise<TabInfo[]>;
     /** Opens a tab in the current window. Agents never open or switch to a tab in the foreground, so it is always created inactive. */
     create(url?: string, opts?: { splitWithTabId?: number; windowId?: number }): Promise<TabInfo>;
+    /** Opens an active tab for an explicit user-triggered open_url command. Never called by agent tools. */
+    openActive(url: string): Promise<TabInfo>;
     /** True when this Chrome has split view (Chrome 155 or later). */
     splitSupported(): boolean;
     /** Moves the tab to this index in its window. Group and window stay as they are. */
@@ -191,6 +193,7 @@ export function realChromeApi(): ChromeApi {
       onRemoved: listener => chrome.tabs.onRemoved.addListener(listener),
       onReplaced: listener => chrome.tabs.onReplaced.addListener(listener),
       activate: async tabId => { await chrome.tabs.update(tabId, { active: true }); },
+      openActive: async url => toTab(await chrome.tabs.create({ url, active: true })),
       onCreated: listener => chrome.tabs.onCreated.addListener(t => listener(toTab(t))),
       onActivated: listener => chrome.tabs.onActivated.addListener(info => listener(info.tabId, info.windowId)),
     },

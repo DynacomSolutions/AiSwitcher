@@ -1,4 +1,5 @@
 // runtime.onMessage handling, kept free of chrome.* so it can be unit tested with fake senders.
+import type { OpenUrlResult } from "../../../../src/browser/protocol.ts";
 import type { PanelStatus } from "../shared/panel.ts";
 import type { ChatCommandResult } from "../shared/chat.ts";
 import { parsePanelCommand } from "../shared/chat.ts";
@@ -23,6 +24,8 @@ export interface MessageDeps {
   /** Pending request_group approvals. Present when the executor is wired. */
   requests?: { list(): PendingRequest[]; answer(id: string, approve: boolean): boolean; popupRequestId(tabId: number): string | undefined };
   updater?: { check(): Promise<unknown>; update(): Promise<void>; setAuto(enabled: boolean): Promise<void> };
+  /** Opens a URL in a connected peer browser via the gateway. */
+  openUrl?(targetBrowserId: string, url: string): Promise<OpenUrlResult>;
 }
 
 const CONTENT_TYPES = new Set(["ais-stop", "ais-stop-session", "ais-stop-tab"]);
@@ -118,6 +121,15 @@ export function handleMessage(msg: unknown, sender: MessageSender, reply: (r: un
       const { enabled } = msg as { enabled?: unknown };
       if (!deps.updater || typeof enabled !== "boolean") { reply({ ok: false, error: "bad_args" }); return false; }
       void deps.updater.setAuto(enabled).then(() => reply({ ok: true }));
+      return true;
+    }
+    case "ais-open-url": {
+      const { targetBrowserId, url } = msg as { targetBrowserId?: unknown; url?: unknown };
+      if (!deps.openUrl || typeof targetBrowserId !== "string" || typeof url !== "string") {
+        reply({ ok: false, error: "bad_args" });
+        return false;
+      }
+      void deps.openUrl(targetBrowserId, url).then(reply);
       return true;
     }
     default: return false;
