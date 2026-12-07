@@ -18,9 +18,9 @@ import { droppedIdentities, mergeRegistries, readRegistryBase } from "./registry
 import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 /**
- * One-time (and idempotent) import of the gateway's login files from a host HOME into the PostgreSQL store. Run on the
- * host that holds the files (`ais gateway store import`), or at gateway startup with AIS_GATEWAY_STORE_IMPORT=1 on a
- * replica whose HOME is the host's files. Re-running only uploads what changed:
+ * Idempotent import of the gateway's login files from a host HOME into the PostgreSQL store. It is the ONLY importer: it runs
+ * only when an operator types `ais gateway store import` on the host that holds the files. The gateway has no start-up import
+ * (AIS_GATEWAY_STORE_IMPORT is removed) and the host sync runs none on a timer. Re-running only uploads what changed:
  * - a path the store lacks is added;
  * - host files and markers take the host copy;
  * - a registry follows the host mirror's rule (registry-sync.ts): a host copy that did not move since it was last in step with
@@ -36,6 +36,8 @@ import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 /** File that records the host home the registries were written on, so a replica on another node can translate their paths. */
 export const STORE_META_PATH = ".ais/gateway-store-meta.json";
+/** Where an explicit import keeps the content it replaced: `<prefix>/<run id>/<row path>`, kind `backup`. */
+export const BACKUP_PREFIX = ".ais/import-backups";
 /** Opencode's credential when only its SQLite database holds it: a small file the gateway reads on scratch replicas. */
 export const OPENCODE_GATEWAY_KEY_FILE = join("data", "opencode", "ais-gateway-key.json");
 
@@ -58,6 +60,8 @@ export interface ImportReport {
   unchanged: string[];
   /** Kept the store's copy, with why ("store is fresher", "rotated out", "outside HOME"...). */
   skipped: Array<{ path: string; why: string }>;
+  /** Backup rows written before a row was replaced (`backup` option only). */
+  backedUp?: string[];
 }
 
 const exists = async (p: string): Promise<boolean> => stat(p).then((s) => s.isFile(), () => false);
@@ -156,10 +160,11 @@ const relOf = (home: string, abs: string): string | undefined => {
 
 export async function importHome(
   store: Pick<HomeStoreClient, "get" | "put">,
-  opts: { home?: string; dryRun?: boolean; lock?: RefreshGuardBackend; entries?: ImportEntry[]; lockTimeoutMs?: number } = {},
+  opts: { home?: string; dryRun?: boolean; backup?: boolean; runId?: string; lock?: RefreshGuardBackend; entries?: ImportEntry[]; lockTimeoutMs?: number } = {},
 ): Promise<ImportReport> {
   const home = opts.home ?? homedir();
-  const report: ImportReport = { added: [], updated: [], unchanged: [], skipped: [] };
+  const report: ImportReport = { added: [], updated: [], unchanged: [], skipped: [], ...(opts.backup ? { backedUp: [] } : {}) };
+  const runId = (opts.runId ?? new Date().toISOString().replace(/[:.]/g, "-")).replace(/[^A-Za-z0-9_-]/g, "-");
   const handle = async (e: ImportEntry): Promise<void> => {
     const rel = relOf(home, e.abs);
     if (!rel) {
@@ -253,6 +258,18 @@ export async function importHome(
         }
       }
       if (!opts.dryRun) {
+        if (opts.backup) {
+          // Written BEFORE the replace (same lock, from the row just read): a failed backup aborts the replace, so the old
+          // content is never lost and a path is only reported as backed up when its row exists.
+          const backupPath = `${BACKUP_PREFIX}/${runId}/${rel}`;
+          const b = await store.put(backupPath, row.content, { account: null, kind: "backup", expectedVersion: null });
+          // An existing backup row with the same content (a retry after a lost compare-and-swap) counts as written.
+          if (!b.ok && b.current?.sha256 !== sha256Hex(row.content)) {
+            report.skipped.push({ path: rel, why: "its backup row could not be written, so the row was not replaced" });
+            return;
+          }
+          if (!report.backedUp?.includes(backupPath)) (report.backedUp ??= []).push(backupPath);
+        }
         const r = await store.put(rel, body, { account: e.account, kind: e.kind, expectedVersion: row.version });
         if (!r.ok) return once();
       }

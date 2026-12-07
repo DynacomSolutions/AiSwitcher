@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { isGatewayAccessToken } from "../identities/claude-gateway-entry.ts";
@@ -48,6 +48,26 @@ export interface MirrorOptions {
    * overwritten from it (outcome "kept"). A failed check counts as true.
    */
   hostOwnsLogin?: (relPath: string) => Promise<boolean>;
+  /**
+   * True when this HOME is the scratch directory the cluster gave the gateway (an emptyDir), the only HOME where the start-up
+   * set-aside may rename login files. Default false: on any other HOME the set-aside refuses and renames nothing.
+   */
+  scratchHome?: boolean;
+  /**
+   * File store only. True when the refresh journal proves that one of these refresh-token fingerprints was rotated out for this
+   * account (`tool/identity`): the file holds an OLDER token of the account the row holds. Absent or failing counts as false.
+   */
+  journalShowsRotatedOut?: (account: string, fingerprints: string[]) => Promise<boolean>;
+}
+
+/**
+ * Whether the process HOME is a gateway scratch HOME: only the explicit AIS_GATEWAY_SCRATCH_HOME=1 of the gateway pod counts.
+ * A pod alone never does (agent pods also run in a cluster and hold live logins). A HOME that holds the host's `.ais/config`
+ * is never scratch, whatever the environment says.
+ */
+export function isScratchHome(home: string, env: Record<string, string | undefined> = process.env): boolean {
+  if (existsSync(join(home, ".ais", "config"))) return false;
+  return env.AIS_GATEWAY_SCRATCH_HOME === "1";
 }
 
 export type ReconcileOutcome = "same" | "wrote" | "pushed" | "kept" | "conflict";
@@ -83,10 +103,22 @@ export function isPlaceholderLogin(text: string): boolean {
   }
 }
 
+const REFRESH_FIELD = /^refresh_?token$|^refresh$/i;
+
+function losesObjectLogin(n: Record<string, unknown>, p: Record<string, unknown>): boolean {
+  return Object.entries(p).some(([k, v]) => {
+    if (!(k in n) || !isPlainObject(v)) return false;
+    const nv = n[k];
+    if (k === "mcpOAuth" && isPlainObject(nv)) return losesObjectLogin(nv, v);
+    return refreshFingerprints(JSON.stringify(v)).length > 0 && refreshFingerprints(JSON.stringify(nv)).length === 0;
+  });
+}
+
 /**
  * True when writing `next` over `prev` would lose a login the gateway can renew: the file stops being refreshable, or one of its
- * entries (a top-level key: a pi provider, claude's `claudeAiOauth`, codex's `tokens`) that was refreshable is still there but is
- * not any more (a gateway entry put in its place). An entry that is missing is no loss here (a provider removed on purpose).
+ * entries (a top-level key: a pi provider, claude's `claudeAiOauth`, codex's `tokens`, or a server under `mcpOAuth`) that was
+ * refreshable is still there but is not any more (a gateway entry put in its place). An entry that is missing is no loss here (a
+ * provider removed on purpose).
  */
 export function losesLogin(next: string, prev: string): boolean {
   if (!isRefreshableLogin(prev)) return false;
@@ -95,7 +127,7 @@ export function losesLogin(next: string, prev: string): boolean {
     const n = JSON.parse(next) as unknown;
     const p = JSON.parse(prev) as unknown;
     if (!isPlainObject(n) || !isPlainObject(p)) return false;
-    return Object.entries(p).some(([k, v]) => k in n && isPlainObject(v) && refreshFingerprints(JSON.stringify(v)).length > 0 && refreshFingerprints(JSON.stringify(n[k])).length === 0);
+    return losesObjectLogin(n, p);
   } catch {
     return false;
   }
@@ -157,7 +189,7 @@ export function refreshFingerprints(text: string): string[] {
   const walk = (v: unknown, depth: number): void => {
     if (depth > 6 || typeof v !== "object" || v === null) return;
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      if (/^refresh_?token$|^refresh$/i.test(k) && typeof x === "string" && x.trim() && x !== "none") out.push(grantFingerprint({ refresh_token: x, access_token: "" }));
+      if (REFRESH_FIELD.test(k) && typeof x === "string" && x.trim() && x !== "none") out.push(grantFingerprint({ refresh_token: x, access_token: "" }));
       else walk(x, depth + 1);
     }
   };
@@ -178,33 +210,54 @@ export const isFresher = (a: string, b: string): boolean => {
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * Merges two JSON-object credential files per top-level key (the shared pi auth.json holds one entry per provider): keys on
- * one side only are kept; where both differ the subtree with the greater grantFreshness wins, a tie going to `theirs`
- * (the store). Undefined when either side is not a JSON object.
- */
-export function mergeByKey(mine: string, theirs: string): Buffer | undefined {
-  let a: unknown;
-  let b: unknown;
+function parsePlainObject(text: string): Record<string, unknown> | undefined {
   try {
-    a = JSON.parse(mine);
-    b = JSON.parse(theirs);
+    const parsed = JSON.parse(text) as unknown;
+    return isPlainObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
-  if (!isPlainObject(a) || !isPlainObject(b)) return undefined;
+}
+
+/** True when `v` directly holds a usable refresh-token field (a flat login object such as Kimi or Gemini, not a container of entries). */
+function hasDirectRefreshToken(v: Record<string, unknown>): boolean {
+  return Object.entries(v).some(([k, x]) => REFRESH_FIELD.test(k) && typeof x === "string" && x.trim() !== "" && x !== "none");
+}
+
+function mergeObjects(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...b };
   for (const [k, v] of Object.entries(a)) {
     if (!(k in b)) {
       out[k] = v;
       continue;
     }
-    if (JSON.stringify(v) === JSON.stringify(b[k])) continue;
+    const bv = b[k];
+    if (JSON.stringify(v) === JSON.stringify(bv)) continue;
+    if (k === "mcpOAuth" && isPlainObject(v) && isPlainObject(bv)) {
+      out[k] = mergeObjects(v, bv);
+      continue;
+    }
+    if (k === "mcpOAuth" && isPlainObject(v) && bv === null) {
+      out[k] = v;
+      continue;
+    }
     const fm = grantFreshness(JSON.stringify(v));
-    const fs = grantFreshness(JSON.stringify(b[k]));
+    const fs = grantFreshness(JSON.stringify(bv));
     if (fm !== undefined && (fs === undefined || fm > fs)) out[k] = v;
   }
-  return Buffer.from(`${JSON.stringify(out, null, 2)}\n`);
+  return out;
+}
+
+/**
+ * Merges two JSON-object credential files per top-level key (the shared pi auth.json holds one entry per provider) and per server
+ * key inside Claude `mcpOAuth`: keys on one side only are kept; where both differ the subtree with the greater grantFreshness
+ * wins, a tie going to `theirs` (the store). Undefined when either side is not a JSON object.
+ */
+export function mergeByKey(mine: string, theirs: string): Buffer | undefined {
+  const a = parsePlainObject(mine);
+  const b = parsePlainObject(theirs);
+  if (!a || !b) return undefined;
+  return Buffer.from(`${JSON.stringify(mergeObjects(a, b), null, 2)}\n`);
 }
 
 /** File beside a member-store login that lists the refresh tokens the owner replaced (login-replaced.ts). */
@@ -264,6 +317,14 @@ async function registryNamesAt(abs: string, sha: string): Promise<string[] | und
 
 const readLocal = async (abs: string): Promise<Buffer | undefined> => readFile(abs).catch(() => undefined);
 
+
+/** Login file suffixes (relative to an identity folder) the credential readers read in the tool folders (credential-paths.ts, opencode-go key file). */
+const TOOL_LOGIN_SUFFIXES = [".credentials.json", "auth.json", "credentials.json", "auth.toml", "crush.json", "api-key.json", "oauth_creds.json", "credentials/kimi-code.json", "opencode/auth.json", "data/opencode/auth.json", "data/opencode/ais-gateway-key.json", "data/opencode/opencode.db", "data/opencode/opencode.db-wal", "data/opencode/opencode.db-shm", "antigravity.json"];
+const TOOL_LOGIN_ROOTS = [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai"];
+const TOOL_SCAN_DEPTH = 6;
+/** Folders that hold history or caches, never logins: the scan skips them. */
+const TOOL_SCAN_SKIP = new Set(["projects", "sessions", "logs", "node_modules", "plugins", "cache", "history"]);
+
 export class HomeMirror {
   readonly home: string;
   readonly fileStore: boolean;
@@ -277,6 +338,8 @@ export class HomeMirror {
   private readonly warn: (message: string) => void;
   private readonly onOutcome: ((path: string, outcome: ReconcileOutcome) => void) | undefined;
   private readonly keepHostLogin: ((relPath: string) => Promise<boolean>) | undefined;
+  private readonly scratchHome: boolean;
+  private readonly journalShowsRotatedOut: ((account: string, fingerprints: string[]) => Promise<boolean>) | undefined;
   private readonly hostOwnsLogin: ((relPath: string) => Promise<boolean>) | undefined;
   /** Time of the last full pass that reached the database (ms). */
   lastSyncAt = 0;
@@ -291,6 +354,8 @@ export class HomeMirror {
     this.onOutcome = opts.onOutcome;
     this.keepHostLogin = opts.keepHostLogin;
     this.hostOwnsLogin = opts.hostOwnsLogin;
+    this.scratchHome = opts.scratchHome === true;
+    this.journalShowsRotatedOut = opts.journalShowsRotatedOut;
   }
 
   /** HOME-relative form of an absolute path, or undefined outside HOME. */
@@ -334,9 +399,10 @@ export class HomeMirror {
     const local = await readLocal(abs);
     const base = this.bases.get(row.path);
     this.kinds.set(row.path, { kind: row.kind, account: row.account });
+    if (row.kind === "backup") return "kept";
     if (this.fileStore && row.kind === "login" && this.hostOwnsLogin && (await this.hostOwnsLogin(row.path).catch(() => true))) return "kept";
     const write = async (): Promise<"wrote" | "kept"> => {
-      if (this.fileStore && row.kind === "login" && this.keepHostLogin && (await this.keepHostLogin(row.path).catch(() => true))) return "kept";
+      if (await this.shouldKeepHostLogin(row)) return "kept";
       await writeAtomic(abs, row.content);
       await this.setBase(row.path, row.version, row.sha256);
       return "wrote";
@@ -363,7 +429,15 @@ export class HomeMirror {
       // Only the local file changed.
       if (row.kind === "registry" || row.kind === "hostfile") return hostTruth ? push(row.version) : write();
       if (row.kind === "meta" || row.kind === "derived") return write();
-      return row.kind === "login" ? this.pushLogin(row, local, push, write) : push(row.version);
+      if (row.kind !== "login") return push(row.version);
+      if (this.fileStore) {
+        const l = local.toString("utf8");
+        const r = row.content.toString("utf8");
+        // A shared pi file merges per entry: each entry keeps its fresher token, so an older host entry never rolls the row back.
+        if ((row.account ?? "").startsWith("pi/")) return this.mergeAndPush(row, local);
+        if (!isFresher(l, r)) return this.keepOrWrite(row, local, localSha, write);
+      }
+      return this.pushLogin(row, local, push, write);
     }
     // Both changed, or first sight.
     if (hostTruth) return push(row.version);
@@ -371,9 +445,134 @@ export class HomeMirror {
     if (row.kind === "login") {
       const l = local.toString("utf8");
       if (isFresher(l, row.content.toString("utf8"))) return this.pushLogin(row, local, push, write);
+      if (this.fileStore) return this.keepOrWrite(row, local, localSha, write);
     }
     if (this.fileStore && row.kind === "hostfile") return "kept";
     return write();
+  }
+
+  /** True when `keepHostLogin` forbids writing a gateway login row into this host file. */
+  private async shouldKeepHostLogin(row: HomeFileRow): Promise<boolean> {
+    if (!this.fileStore || row.kind !== "login" || !this.keepHostLogin) return false;
+    return this.keepHostLogin(row.path).catch(() => true);
+  }
+
+  /**
+   * True when the store's corresponding entry may replace this host entry: the host entry holds no real refresh token (a
+   * placeholder or blanked login), shares a refresh token with the store's corresponding entry, or the refresh journal proves
+   * this entry's refresh token rotated out for `account`.
+   */
+  private async isEntryProven(localText: string, rowText: string, account: string | null): Promise<boolean> {
+    const localFps = refreshFingerprints(localText);
+    if (localFps.length === 0) return true;
+    const rowFps = new Set(refreshFingerprints(rowText));
+    if (localFps.some((fp) => rowFps.has(fp))) return true;
+    if (!account || !this.journalShowsRotatedOut) return false;
+    return this.journalShowsRotatedOut(account, localFps).catch(() => false);
+  }
+
+  /**
+   * Reconciles a container credential object (Claude, Grok, Codex, Pi) one login entry at a time, recursing into Claude `mcpOAuth`
+   * per server key. Proof is evaluated per entry so a shared sibling entry never proves lineage for another entry.
+   */
+  private async reconcileEntries(
+    localObj: Record<string, unknown>,
+    rowObj: Record<string, unknown>,
+    account: string | null,
+  ): Promise<{ hostOut: Record<string, unknown>; rowOut: Record<string, unknown>; hasUnproven: boolean; hostUpdated: boolean }> {
+    const hostOut: Record<string, unknown> = { ...localObj };
+    const rowOut: Record<string, unknown> = { ...rowObj };
+    let hasUnproven = false;
+    let hostUpdated = false;
+    const keys = new Set([...Object.keys(localObj), ...Object.keys(rowObj)]);
+    for (const k of keys) {
+      const inLocal = Object.hasOwn(localObj, k);
+      const inRow = Object.hasOwn(rowObj, k);
+      if (!inRow) {
+        rowOut[k] = localObj[k];
+        continue;
+      }
+      if (!inLocal) continue;
+      const lv = localObj[k];
+      const rv = rowObj[k];
+      if (JSON.stringify(lv) === JSON.stringify(rv)) continue;
+      if (k === "mcpOAuth" && isPlainObject(lv) && isPlainObject(rv)) {
+        const sub = await this.reconcileEntries(lv, rv, account);
+        hostOut[k] = sub.hostOut;
+        rowOut[k] = sub.rowOut;
+        if (sub.hasUnproven) hasUnproven = true;
+        if (sub.hostUpdated) hostUpdated = true;
+        continue;
+      }
+      if (k === "mcpOAuth" && isPlainObject(lv) && rv === null) {
+        rowOut[k] = lv;
+        continue;
+      }
+      const lStr = JSON.stringify(lv);
+      const rStr = JSON.stringify(rv);
+      if (isFresher(lStr, rStr) && !(isRefreshableLogin(rStr) && !isRefreshableLogin(lStr))) {
+        rowOut[k] = lv;
+        continue;
+      }
+      if (!isRefreshableLogin(lStr)) {
+        if (isRefreshableLogin(rStr)) {
+          hostOut[k] = rv;
+          hostUpdated = true;
+        }
+        continue;
+      }
+      if (await this.isEntryProven(lStr, rStr, account)) {
+        hostOut[k] = rv;
+        hostUpdated = true;
+      } else {
+        hasUnproven = true;
+      }
+    }
+    return { hostOut, rowOut, hasUnproven, hostUpdated };
+  }
+
+  /**
+   * Host sync, a login file that is not fresher than its row (one rule for every branch: row unchanged, row moved, first pass of a
+   * process, `store sync --once`). The file can be the only copy of an adopted account whose push failed, so each unproven login
+   * entry is KEPT, untouched, with one warning. The row replaces a host entry only when that entry holds no real login (a
+   * placeholder), the owner replaced the login (checked in reconcileRow), or that entry is provably an older copy of the same
+   * account: it shares a refresh token with the row's corresponding entry or the refresh journal shows its token rotated out for
+   * this account. A shared sibling entry (Claude `mcpOAuth`, another Grok account) never proves lineage for a different entry.
+   */
+  private async keepOrWrite(row: HomeFileRow, local: Buffer, localSha: string, write: () => Promise<"wrote" | "kept">): Promise<ReconcileOutcome> {
+    const l = local.toString("utf8");
+    if (!isRefreshableLogin(l)) return write();
+    const r = row.content.toString("utf8");
+    const parsedLocal = parsePlainObject(l);
+    const parsedRow = parsePlainObject(r);
+    if (!parsedLocal || !parsedRow || hasDirectRefreshToken(parsedLocal) || hasDirectRefreshToken(parsedRow)) {
+      if (await this.isEntryProven(l, r, row.account)) return write();
+      this.warnKept(row.path, localSha);
+      return "kept";
+    }
+    const res = await this.reconcileEntries(parsedLocal, parsedRow, row.account);
+    if (res.hasUnproven) {
+      if (res.hostUpdated && !(await this.shouldKeepHostLogin(row))) {
+        const hostBuf = Buffer.from(`${JSON.stringify(res.hostOut, null, 2)}\n`);
+        await writeAtomic(this.abs(row.path), hostBuf);
+        this.warnKept(row.path, sha256Hex(hostBuf));
+        return "kept";
+      }
+      this.warnKept(row.path, localSha);
+      return "kept";
+    }
+    const merged = Buffer.from(`${JSON.stringify(res.rowOut, null, 2)}\n`);
+    if (losesLogin(merged.toString("utf8"), r) || sameJson(merged, row.content)) return write();
+    return this.putMerged(row, merged);
+  }
+
+  private readonly warnedKept = new Map<string, string>();
+
+  /** One warning per path and file content: a kept login is reported again only when the file changes. Names only. */
+  private warnKept(path: string, sha: string): void {
+    if (this.warnedKept.get(path) === sha) return;
+    this.warnedKept.set(path, sha);
+    this.warn(`kept ${path}: the host file holds a login that is not fresher than the store row and is not a copy of it, so it was not overwritten. It is pushed when it becomes fresher; otherwise sign that account in again`);
   }
 
   /** True for a login file that would lose a login the row holds: a placeholder or blanked file, or a gateway entry put over a real entry. */
@@ -395,8 +594,14 @@ export class HomeMirror {
     if (!this.mustNotPush(row, local)) return push(row.version);
     const merged = mergeByKey(local.toString("utf8"), row.content.toString("utf8"));
     if (!merged || losesLogin(merged.toString("utf8"), row.content.toString("utf8")) || sameJson(merged, row.content)) return write();
+    return this.putMerged(row, merged);
+  }
+
+  /** Pushes `merged` against the row's version and, when accepted and allowed by `keepHostLogin`, writes it to the host file. */
+  private async putMerged(row: HomeFileRow, merged: Buffer): Promise<"pushed" | "conflict"> {
     const r = await this.store.put(row.path, merged, { account: row.account, kind: row.kind, expectedVersion: row.version });
     if (!r.ok) return "conflict";
+    if (await this.shouldKeepHostLogin(row)) return "pushed";
     await writeAtomic(this.abs(row.path), merged);
     await this.setBase(row.path, r.version, sha256Hex(merged));
     return "pushed";
@@ -441,7 +646,7 @@ export class HomeMirror {
    * A shared file (pi's auth.json, one entry per provider) changed on both sides: merge per key, write the merge locally and
    * push it against the row's version, again on a further conflict. Throws when it stays unresolved.
    */
-  private async mergeAndPush(row: HomeFileRow, local: Buffer): Promise<"wrote" | "pushed"> {
+  private async mergeAndPush(row: HomeFileRow, local: Buffer): Promise<"wrote" | "pushed" | "kept"> {
     let cur = row;
     let mine = local;
     for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt += 1) {
@@ -449,14 +654,16 @@ export class HomeMirror {
       if (!merged) throw new Error("gateway store: shared file is no longer a JSON object");
       const sha = sha256Hex(merged);
       if (sha === cur.sha256) {
+        if (await this.shouldKeepHostLogin(cur)) return "kept";
         await writeAtomic(this.abs(cur.path), cur.content);
         await this.setBase(cur.path, cur.version, cur.sha256);
         return "wrote";
       }
-      await writeAtomic(this.abs(cur.path), merged);
+      const keep = await this.shouldKeepHostLogin(cur);
+      if (!keep) await writeAtomic(this.abs(cur.path), merged);
       const r = await this.store.put(cur.path, merged, { account: cur.account, kind: cur.kind, expectedVersion: cur.version });
       if (r.ok) {
-        await this.setBase(cur.path, r.version, sha);
+        if (!keep) await this.setBase(cur.path, r.version, sha);
         return "pushed";
       }
       mine = merged;
@@ -480,6 +687,8 @@ export class HomeMirror {
   private async applyMetas(metas: HomeFileMeta[]): Promise<void> {
     const changed = metas.filter((m) => {
       const b = this.bases.get(m.path);
+      // A backup row never lands in HOME and so never gets a base: fetching it each pass would decrypt it again and again.
+      if (m.kind === "backup") return false;
       return !b || b.version < m.version;
     });
     const byAccount = new Map<string, string[]>();
@@ -497,6 +706,43 @@ export class HomeMirror {
       if (account) await this.withAccount(account, run);
       else await run();
     }
+  }
+
+  /**
+   * Gateway side, once at start: a login file under the member store that the database has no row for is no login source. It is
+   * renamed to `<file>.unlisted` so no reader serves it and nothing is deleted (the token stays on the pod's scratch disk). Never
+   * run on a file store (the host's real files). Returns the relative paths set aside.
+   */
+  async setAsideUnlistedLogins(): Promise<string[]> {
+    if (this.fileStore) return [];
+    if (!this.scratchHome) {
+      this.warn("the start-up set-aside of unlisted login files did not run: this HOME is not a declared gateway scratch HOME, so no file was renamed (set AIS_GATEWAY_SCRATCH_HOME=1 in the cluster pod only)");
+      return [];
+    }
+    const listed = new Set((await this.store.list(0)).map((m) => m.path));
+    const aside: string[] = [];
+    const setAside = async (abs: string): Promise<void> => {
+      const rel = this.rel(abs);
+      if (!rel || listed.has(rel) || aside.includes(rel)) return;
+      await rename(abs, `${abs}.unlisted`).catch(() => undefined);
+      aside.push(rel);
+    };
+    // The tool folders (kimi, grok, zai, opencode, pi, claude, codex): every file whose path ends in a login suffix the readers read.
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+        const abs = join(dir, e.name);
+        if (e.isDirectory()) {
+          if (depth < TOOL_SCAN_DEPTH && !TOOL_SCAN_SKIP.has(e.name)) await walk(abs, depth + 1);
+        } else if (e.isFile()) {
+          const rel = this.rel(abs);
+          if (rel && TOOL_LOGIN_SUFFIXES.some((x) => rel === x || rel.endsWith(`/${x}`))) await setAside(abs);
+        }
+      }
+    };
+    // The member store holds every tool's logins (kimi and opencode keep theirs in nested folders): same suffix walk.
+    await walk(join(this.home, ".ais", "gateway-members"), 0);
+    for (const t of TOOL_LOGIN_ROOTS) await walk(join(this.home, t), 0);
+    return aside;
   }
 
   /** Pulls one account's rows (and `extraPaths`) now. Call it holding the account's refresh lock. */

@@ -399,7 +399,7 @@ Decision (7 Dec 2026, PR 1372): the console job slice uses a TTL lease row (`gat
 - The lease is visible in a table: holder, fencing generation, expiry, mode and last run. An operator can read it with `GET /console-jobs`.
 - The fencing generation lets the gateway refuse a late write of a stale holder. An advisory lock has no such token.
 - The gateway and the old console pod share one lease per job while a job moves.
-The cost: a crashed holder keeps its lease until the TTL ends, where an advisory lock ends with the session. The TTL is 60 s with a heartbeat every 15 s. This bounds the gap at 60 s and survives one missed heartbeat. A run aborts itself at 45 s without a confirmed renewal. The old maximum of 10 minutes is gone (maximum 120 s).
+The cost: a crashed holder keeps its lease until the TTL ends, where an advisory lock ends with the session. The TTL is 60 s with a heartbeat every 15 s. This bounds the gap at 60 s and survives one missed heartbeat. A run signal aborts at 45 s without a confirmed renewal (a body can ignore the abort; see `console-web.md`, "Console jobs in the gateway"). The old maximum of 10 minutes is gone (maximum 120 s).
 Jobs that fork a token or act twice fail CLOSED when the lease cannot be confirmed. Idempotent jobs fail open.
 
 On connection loss, stop new work and cancel work that can still stop.

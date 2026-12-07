@@ -93,17 +93,25 @@ describe("pushOwnerLogin", () => {
     expect(store.puts[0]!.path).toBe(MARKER);
   });
 
-  test("without a store config it says the host sync does the push, and changes nothing", async () => {
+  test("without a store config it says the login is not in the database yet and names the retry command", async () => {
     const { home, root } = await adopted();
     const note = await pushOwnerLogin("claude", "alpha", { root, home, env: {}, secretsPath: join(home, "no-secrets") });
     expect(note).toContain("no store config");
-    expect(note).toContain("host sync");
+    expect(note).not.toContain("host sync");
+    // The retry note names where the admin address and token really come from.
+    expect(note).toContain("`ais gateway store setup` writes only AIS_GATEWAY_STORE_DATABASE_URL and AIS_GATEWAY_STORE_KEY");
+    expect(note).not.toContain("from `ais gateway store setup`");
+    expect(note).toContain("not in the PostgreSQL store");
+    expect(note).toContain("ais gateway store import");
+    // The retry names the variables each command needs, and no longer offers a vague "sign in again" alone.
+    for (const name of ["AIS_GATEWAY_DATABASE_URL", "AIS_GATEWAY_STORE_KEY", "ais gateway store sync --once", "AIS_GATEWAY_ADMIN_URL", "AIS_GATEWAY_ADMIN_TOKEN"]) expect(note).toContain(name);
   });
 
   test("a store that throws gives a note, never an exception", async () => {
     const { home, root } = await adopted();
     const bad = { get: async () => { throw new Error("down"); } } as unknown as PgHomeStore;
     expect(await pushOwnerLogin("claude", "alpha", { root, home, store: bad })).toContain("could not push");
+    expect(await pushOwnerLogin("claude", "alpha", { root, home, store: bad })).toContain("ais gateway store import");
   });
 });
 

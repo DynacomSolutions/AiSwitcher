@@ -6,6 +6,7 @@ import { RefreshGuardRetryable } from "../../src/gateway/refresh-guard.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
+import { RESET_SETTLE_BUFFER_SEC } from "../../src/gateway/native-limit.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { GatewayApp } from "../../src/gateway/types.ts";
@@ -167,11 +168,11 @@ describe("a streamed pool request never lands on a dead login", () => {
     const res = await send(t, bigBody());
     expect(res.status).toBe(429);
     expect(seenAuth).toEqual([]);
-    // opencode has no native limit shape: the generic answer carries the real reset from the full window.
-    const resetSec = Date.parse(resetIso) / 1000;
+    // opencode has no native limit shape: the generic answer carries the buffered reset from the full window.
+    const resetSec = Date.parse(resetIso) / 1000 + RESET_SETTLE_BUFFER_SEC;
     expect(Number(res.headers.get("retry-after"))).toBe(resetSec - Math.floor(NOW.getTime() / 1000));
     const text = await res.text();
-    expect(text).toContain(`Resets at ${resetIso}.`);
+    expect(text).toContain(`Resets at ${new Date(resetSec * 1000).toISOString()}.`);
     expect(text).not.toContain("logged out");
   });
 

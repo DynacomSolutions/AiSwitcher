@@ -41,13 +41,15 @@ describe("grant freshness", () => {
 });
 
 describe("env", () => {
-  test("files is the default; pg needs the key; the replica URL comes from POD_IP", () => {
-    expect(credentialStoreFromEnv({})).toBeUndefined();
+  test("pg is the only mode and the host-file switches fail closed; the replica URL comes from POD_IP", () => {
+    expect(() => credentialStoreFromEnv({})).toThrow("CREDENTIAL_STORE=pg is required");
+    expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "files" })).toThrow("CREDENTIAL_STORE=pg is required");
     expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "pg" })).toThrow("AIS_GATEWAY_STORE_KEY");
-    expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "nfs" })).toThrow('"pg" or "files"');
-    const s = credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "pg", AIS_GATEWAY_STORE_KEY: KEY.toString("base64"), AIS_GATEWAY_FILE_STORE: "1" });
-    expect(s?.fileStore).toBe(true);
-    expect(s?.importOnStart).toBe(false);
+    expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "nfs" })).toThrow("CREDENTIAL_STORE=pg is required");
+    const env = { AIS_GATEWAY_CREDENTIAL_STORE: "pg", AIS_GATEWAY_STORE_KEY: KEY.toString("base64") };
+    expect(credentialStoreFromEnv(env).key.equals(KEY)).toBe(true);
+    expect(() => credentialStoreFromEnv({ ...env, AIS_GATEWAY_FILE_STORE: "1" })).toThrow("was removed");
+    expect(() => credentialStoreFromEnv({ ...env, AIS_GATEWAY_STORE_IMPORT: "1" })).toThrow("was removed");
     expect(replicaUrlFromEnv({}, 47131)).toBeUndefined();
     expect(replicaUrlFromEnv({ POD_IP: "192.0.2.4" }, 47131)).toBe("http://192.0.2.4:47131");
     expect(replicaUrlFromEnv({ POD_IP: "2001:db8::1" }, 47131)).toBe("http://[2001:db8::1]:47131");
@@ -144,12 +146,25 @@ if (!url && process.env.CI && !optOut) {
       const { store, home } = await fresh();
       const h = await home();
       await put(h, ".claude/identities.json", '{"host":true}');
-      await put(h, LOGIN, grant("r0", 2_000_000_000_000));
+      const oldGrant = grant("r0", 2_000_000_000_000);
+      await put(h, LOGIN, oldGrant);
       await store.put(".claude/identities.json", Buffer.from('{"store":true}'), { account: null, kind: "registry", expectedVersion: null });
       await store.put(LOGIN, Buffer.from(grant("r5", 2_000_000_500_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
       await store.put(".opencode/identities/o1/data/opencode/ais-gateway-key.json", Buffer.from("{}"), { account: "opencode/o1", kind: "derived", expectedVersion: null });
-      const m = new HomeMirror(store, { home: h, fileStore: true });
+      const expectedFps = refreshFingerprints(oldGrant);
+      let journalChecked = false;
+      const m = new HomeMirror(store, {
+        home: h,
+        fileStore: true,
+        journalShowsRotatedOut: async (account, fps) => {
+          journalChecked = true;
+          expect(account).toBe("claude/a1");
+          expect(fps).toEqual(expectedFps);
+          return true;
+        },
+      });
       await m.pullAll();
+      expect(journalChecked).toBe(true);
       expect(await readFile(join(h, ".claude/identities.json"), "utf8")).toBe('{"host":true}');
       expect((await store.get([".claude/identities.json"]))[0]!.content.toString()).toBe('{"host":true}');
       expect(await readFile(join(h, LOGIN), "utf8")).toContain("r5");

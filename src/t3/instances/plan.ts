@@ -3,7 +3,7 @@
 // Pattern (the one `src/t3/favourites/mapping.ts` reads):
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
-//   grok:          `t3-grok-<x>` on T3's native `grok` driver only (the earlier ACP twin `t3-grok-<x>-acp` is removed by the sync)
+//   grok:          `t3-grok-<x>` as the `acpRegistry` agent `grok-build` (T3 0.1.14 retired the native `grok` driver; the earlier twin `t3-grok-<x>-acp` is removed by the sync)
 //   kimi:          ACP only, `t3-kimi-<x>-acp`
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
@@ -140,7 +140,7 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
   },
   grok: {
     label: "Grok",
-    kinds: [{ kind: "grok", suffix: "", driver: "grok" }],
+    kinds: [{ kind: "grok", suffix: "", driver: "acpRegistry" }],
     legacyAcpTwin: { suffix: "-acp", matchesEntry: isGrokTwinEntry },
   },
   kimi: {

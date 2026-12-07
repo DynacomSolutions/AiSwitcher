@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type PgHomeStore } from "../../src/gateway/home-store.ts";
-import { PruneRefused, pruneRetiredIdentities } from "../../src/gateway/store-prune.ts";
+import { PruneRefused, pruneImportBackups, pruneRetiredIdentities } from "../../src/gateway/store-prune.ts";
 
 // Every name and value is fake.
 
@@ -184,5 +184,51 @@ describe("store prune --retired", () => {
   test("a bad tool name is refused", async () => {
     const s = fixture([{ name: "live" }]);
     await expect(pruneRetiredIdentities(asStore(s), { tool: "../x", activePins: noPins })).rejects.toBeInstanceOf(PruneRefused);
+  });
+});
+
+describe("store prune: import backup rows", () => {
+  const BP = ".ais/import-backups/run/.claude/x.json";
+  /** A FakeStore whose backup rows carry an age. */
+  class AgedStore extends FakeStore {
+    ages = new Map<string, number>();
+    async listBackupsBefore(cutoff: Date): Promise<HomeFileMeta[]> {
+      return [...this.rows.values()].filter((r) => r.kind === "backup" && (this.ages.get(r.path) ?? 0) < cutoff.getTime()).map(({ content: _c, ...m }) => m);
+    }
+  }
+  const now = new Date("2026-12-07T00:00:00Z");
+  const day = 86_400_000;
+  const aged = (): AgedStore => {
+    const s = new AgedStore();
+    s.seed(BP, "old", "backup");
+    s.seed(".ais/import-backups/run/.claude/y.json", "newer", "backup");
+    s.seed(F("keep"), "login");
+    s.ages.set(BP, now.getTime() - 40 * day);
+    s.ages.set(".ais/import-backups/run/.claude/y.json", now.getTime() - 2 * day);
+    return s;
+  };
+  test("rows past the retention go, newer backups and other rows stay", async () => {
+    const s = aged();
+    const r = await pruneImportBackups(s as never, { now });
+    expect(r.removed).toEqual([BP]);
+    expect(keys(s)).toEqual([".ais/import-backups/run/.claude/y.json", F("keep")].sort());
+  });
+  test("a dry run removes nothing, and --days changes the cutoff", async () => {
+    const s = aged();
+    expect((await pruneImportBackups(s as never, { now, dryRun: true })).removed).toEqual([BP]);
+    expect(s.rows.has(BP)).toBe(true);
+    expect((await pruneImportBackups(s as never, { now, days: 1 })).removed.length).toBe(2);
+  });
+  test("a row that moved after the list is kept", async () => {
+    const s = aged();
+    const real = s.listBackupsBefore.bind(s);
+    s.listBackupsBefore = async (c: Date) => {
+      const m = await real(c);
+      s.seed(BP, "moved", "backup");
+      return m;
+    };
+    const r = await pruneImportBackups(s as never, { now });
+    expect(r.removed).toEqual([]);
+    expect(r.kept.map((k) => k.path)).toEqual([BP]);
   });
 });

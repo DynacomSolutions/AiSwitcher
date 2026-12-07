@@ -33,6 +33,8 @@ export interface StoreAdminDeps {
 export const STORE_REFUSALS_HEADER = "x-ais-store-refusals";
 export const STORE_WAIT_MAX_MS = 30_000;
 const KINDS: readonly HomeFileKind[] = ["registry", "login", "hostfile", "heartbeat", "marker", "meta", "derived"];
+/** Import backup rows (home-import.ts) hold old login content: they are never offered to a host over the admin API, and a host never writes one. */
+const isListed = (m: { kind: string }): boolean => m.kind !== "backup";
 /** Rows one read may name. The host mirror asks for the changed paths of one account at a time. */
 const MAX_READ_PATHS = 500;
 const MAX_CIPHER_BYTES = 8 * 1024 * 1024;
@@ -66,7 +68,7 @@ export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined,
     if (!deps) return missing();
     const since = Number(c.req.query("since") ?? "0");
     if (!Number.isInteger(since) || since < 0) return err(400, "since must be a non-negative integer");
-    return c.json({ files: await deps.homeStore.list(since) });
+    return c.json({ files: (await deps.homeStore.list(since)).filter(isListed) });
   });
 
   hono.post("/store/files/read", async (c) => {
@@ -86,7 +88,7 @@ export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined,
       }
       rows = await deps.homeStore.getCipher({ paths: body.paths });
     }
-    return c.json({ files: rows.map((r) => ({ path: r.path, account: r.account, kind: r.kind, sha256: r.sha256, version: r.version, cipher: r.cipher.toString("base64") })) });
+    return c.json({ files: rows.filter(isListed).map((r) => ({ path: r.path, account: r.account, kind: r.kind, sha256: r.sha256, version: r.version, cipher: r.cipher.toString("base64") })) });
   });
 
   hono.put("/store/files", async (c) => {
@@ -154,7 +156,7 @@ export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined,
     const changed = new Promise<void>((r) => (wake = r));
     const unlisten = await deps.homeStore.listen(() => wake()).catch(() => undefined);
     try {
-      if ((await deps.homeStore.list(since)).length > 0) return c.json({ changed: true });
+      if ((await deps.homeStore.list(since)).some(isListed)) return c.json({ changed: true });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timedOut = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), unlisten ? ms : Math.min(ms, 1_000))));
       const who = await Promise.race([changed.then(() => "change" as const), timedOut, new Promise<"gone">((r) => c.req.raw.signal.addEventListener("abort", () => r("gone")))]);

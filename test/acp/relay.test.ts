@@ -427,6 +427,327 @@ describe("in-turn limit watch", () => {
   });
 });
 
+describe("in-turn limit from session/update stream (remote pod without wire.jsonl)", () => {
+  const NOW = Date.parse("2026-12-07T00:30:34.000Z");
+  const RESET = "2026-12-11T03:31:45.000Z";
+  const RETRY_TEXT =
+    `Model request failed; retrying (attempt 2)\nin 356471s · rate_limit · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at ${RESET}.`;
+  const EP: McpEndpoint = { url: "http://127.0.0.1:1/mcp", authorization: ["Bear", "er SYNTHETIC"].join("") };
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  function streamRelay(
+    adapter?: { inTurnLimit?: () => Promise<TurnFailure | undefined>; turnOutcome?: () => Promise<TurnOutcome> },
+    now: () => number = () => NOW,
+  ) {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const caller: McpCaller = {
+      async call(_e, tool, args) {
+        calls.push([tool, args]);
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: null } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now, log: () => {} });
+    limit.setEndpoint("s1", EP);
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({ ...(adapter ? { adapter } : {}), limit, toAgent: (l) => toAgent.push(l), log: (l) => logs.push(l), now });
+    return { r, calls, toAgent, logs };
+  }
+
+  test("long usage-limit retry in agent_message_chunk snoozes, notifies and cancels without wire.jsonl", async () => {
+    const { r, calls, toAgent } = streamRelay();
+    r.fromClient(prompt(1));
+    const retryLine = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: RETRY_TEXT } } },
+    });
+    const out = await r.fromAgent(retryLine);
+    expect(out.length).toBe(2);
+    expect(out[0]).toBe(retryLine);
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(RESET));
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+    await tick();
+    expect(calls.map((c) => c[0])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: RESET });
+    expect(calls[1]![1]).toMatchObject({ bindToCurrentThread: true, schedule: { type: "once", runAt: "2026-12-11T03:32:15.000Z" } });
+    expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+  });
+
+  test("kimi-code 2.9.0 ACP notice update (title + description) snoozes, cancels and resumes across session/resume, session/load and session/fork", async () => {
+    const LIVE_NOW = Date.parse("2026-12-07T15:26:47.553Z");
+    const LIVE_DESCRIPTION =
+      `in 302698s · rate_limit · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at ${RESET}.`;
+    const stdioServer = {
+      name: "t3-code",
+      command: "t3",
+      args: ["acp-mcp-bridge"],
+      env: [
+        { name: "T3_ACP_MCP_ENDPOINT", value: EP.url },
+        { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization },
+      ],
+    };
+    const modes: Array<"resume" | "load" | "fork"> = ["resume", "load", "fork"];
+    for (const mode of modes) {
+      const calls: Array<[string, Record<string, unknown>]> = [];
+      const caller: McpCaller = {
+        async call(_e, tool, args) {
+          calls.push([tool, args]);
+          if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+          if (tool === "t3_thread_read") return { thread: { relationshipToParent: null } };
+          return {};
+        },
+      };
+      const limit = new LimitSnoozer({ caller, now: () => LIVE_NOW, log: () => {} });
+      const toAgent: string[] = [];
+      const r = new AcpRelay({ limit, toAgent: (l) => toAgent.push(l), now: () => LIVE_NOW });
+      let sid = "s-live";
+      if (mode === "fork") {
+        r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [stdioServer] } }));
+        await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s-parent" } }));
+        r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/fork", params: { sessionId: "s-parent", cwd: "/x" } }));
+        await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-forked" } }));
+        sid = "s-forked";
+      } else {
+        r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: `session/${mode}`, params: { sessionId: sid, cwd: "/x", mcpServers: [stdioServer] } }));
+      }
+      r.fromClient(prompt(3, sid));
+      // Exact wire shape emitted by kimi-code 2.9.0 retryingToSessionUpdate() when notices capability is negotiated.
+      const noticeLine = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "notice",
+            severity: "warning",
+            title: "Model request failed; retrying (attempt 2)",
+            description: LIVE_DESCRIPTION,
+          },
+        },
+      });
+      const out = await r.fromAgent(noticeLine);
+      expect(out.length).toBe(2);
+      expect(out[0]).toBe(noticeLine);
+      expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(RESET));
+      expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sid } });
+      await tick();
+      expect(calls.map((c) => c[0])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+      expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: RESET });
+      expect(calls[1]![1]).toMatchObject({ bindToCurrentThread: true, schedule: { type: "once", runAt: "2026-12-11T03:32:15.000Z" } });
+      expect(await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } }))).toEqual([
+        JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } }),
+      ]);
+    }
+  });
+
+  test("kimi-code 2.9.0 240-char truncated retry notice falls back to in <N>s delay", async () => {
+    const { r, calls, toAgent } = streamRelay();
+    r.fromClient(prompt(1));
+    // kimi-code caps description at 240 chars (`${detail.slice(0, 239)}…`), which can clip the trailing Resets at timestamp.
+    const truncated =
+      "in 356471s · APIProviderRateLimitError · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec; (reset after 99h 1m)). Resets at 2026-12-11T03:3…";
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Model request failed; retrying (attempt 2)",
+          description: truncated,
+        },
+      },
+    });
+    const expectedReset = new Date(NOW + 356471 * 1000).toISOString();
+    const out = await r.fromAgent(line);
+    expect(out.length).toBe(2);
+    expect(out[0]).toBe(line);
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(expectedReset));
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+    await tick();
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: expectedReset });
+  });
+
+  test("advancing clock: repeated 240-char truncated retry notices with decremented delays produce one snooze, notice and cancel", async () => {
+    let clock = Date.parse("2026-12-07T15:26:47.553Z");
+    const { r, calls, toAgent } = streamRelay(undefined, () => clock);
+    r.fromClient(prompt(1));
+    const truncatedNotice = (attempt: number, secs: number) =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "s1",
+          update: {
+            sessionUpdate: "notice",
+            severity: "warning",
+            title: `Model request failed; retrying (attempt ${attempt})`,
+            description: `in ${secs}s · APIProviderRateLimitError · 429 · You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE no pool member has headroom; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at 2026-12-11T03:3…`,
+          },
+        },
+      });
+    const firstExpectedReset = new Date(clock + 302698 * 1000).toISOString();
+    const first = truncatedNotice(2, 302698);
+    const out1 = await r.fromAgent(first);
+    expect(out1.length).toBe(2);
+    expect(out1[0]).toBe(first);
+    expect(JSON.parse(out1[1]!).params.update.content.text).toBe(inTurnLimitNotice(firstExpectedReset));
+
+    // Second truncated notice arrives 4.4s later with decremented delay: shifts computed reset by +400ms.
+    clock += 4_400;
+    const second = truncatedNotice(3, 302694);
+    expect(await r.fromAgent(second)).toEqual([second]);
+
+    // Third truncated notice arrives 10.2s later with decremented delay: shifts computed reset by -800ms.
+    clock += 10_200;
+    const third = truncatedNotice(4, 302683);
+    expect(await r.fromAgent(third)).toEqual([third]);
+
+    await tick();
+    expect(toAgent.length).toBe(1);
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+    expect(calls.filter((c) => c[0] === "t3_thread_organize").length).toBe(1);
+    expect(calls.filter((c) => c[0] === "schedule_task").length).toBe(1);
+  });
+
+  test("advancing clock: truncated in-turn notice (.553Z) followed by exact Resets at (.000Z) turn-end failure does not double-snooze, and a later reset snoozes again", async () => {
+    let clock = Date.parse("2026-12-07T15:26:47.553Z");
+    const exactEndFailure: TurnFailure = {
+      message: `You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE). Resets at ${RESET}.`,
+      code: "APIProviderRateLimitError",
+      status: 429,
+    };
+    const { r, calls, toAgent } = streamRelay({ turnOutcome: async () => exactEndFailure }, () => clock);
+    r.fromClient(prompt(1));
+    const truncatedLine = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Model request failed; retrying (attempt 2)",
+          description:
+            "in 302698s · APIProviderRateLimitError · 429 · You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE no pool member has headroom; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at 2026-12-11T03:3…",
+        },
+      },
+    });
+    const out1 = await r.fromAgent(truncatedLine);
+    expect(out1.length).toBe(2);
+    expect(JSON.parse(out1[1]!).params.update.content.text).toBe(inTurnLimitNotice("2026-12-11T03:31:45.553Z"));
+
+    // Turn ends 3s later with exact .000Z reset: turn still reports an error, but snooze and schedule_task stay deduplicated.
+    clock += 3_000;
+    const endOut = await r.fromAgent(endTurn(1));
+    expect(JSON.parse(endOut[0]!).error.code).toBe(TURN_FAILED_CODE);
+    await tick();
+    expect(toAgent.length).toBe(1);
+    expect(calls.filter((c) => c[0] === "t3_thread_organize").length).toBe(1);
+    expect(calls.filter((c) => c[0] === "schedule_task").length).toBe(1);
+
+    // After the earlier reset passes, a genuine new in-turn limit snoozes cleanly again.
+    clock = Date.parse("2026-12-11T03:32:30.200Z");
+    r.fromClient(prompt(2));
+    const laterLine = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Model request failed; retrying (attempt 2)",
+          description:
+            "in 18000s · APIProviderRateLimitError · 429 · You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE no pool member has headroom)…",
+        },
+      },
+    });
+    const laterExpectedReset = new Date(clock + 18000 * 1000).toISOString();
+    const out2 = await r.fromAgent(laterLine);
+    expect(out2.length).toBe(2);
+    expect(JSON.parse(out2[1]!).params.update.content.text).toBe(inTurnLimitNotice(laterExpectedReset));
+    await tick();
+    expect(toAgent.length).toBe(2);
+    expect(calls.filter((c) => c[0] === "t3_thread_organize").length).toBe(2);
+    expect(calls.filter((c) => c[0] === "schedule_task").length).toBe(2);
+  });
+
+  test("long usage-limit retry in system_notice fields snoozes, cancels and suppresses empty-turn notice", async () => {
+    const payloads: Array<Record<string, unknown>> = [
+      { sessionUpdate: "system_notice", message: RETRY_TEXT },
+      { sessionUpdate: "system_notice", text: RETRY_TEXT },
+      { sessionUpdate: "system_notice", system_notice: RETRY_TEXT },
+      { sessionUpdate: "system_notice", content: { type: "text", text: RETRY_TEXT } },
+    ];
+    for (const payload of payloads) {
+      const { r, calls, toAgent } = streamRelay();
+      r.fromClient(prompt(1));
+      const line = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: payload } });
+      const out = await r.fromAgent(line);
+      expect(out.length).toBe(2);
+      expect(out[0]).toBe(line);
+      expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(RESET));
+      expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+      await tick();
+      expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: RESET });
+      // No local wire.jsonl and no output updates: the cancelled end_turn must not add EMPTY_TURN_NOTICE.
+      expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+    }
+  });
+
+  test("deduplicates repeated stream updates and fallback wire.jsonl polling", async () => {
+    const { r, calls, toAgent } = streamRelay({
+      inTurnLimit: async () => ({ message: RETRY_TEXT, code: "APIProviderRateLimitError", status: 429 }),
+    });
+    r.fromClient(prompt(1));
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+    });
+    expect((await r.fromAgent(line)).length).toBe(2);
+    expect((await r.fromAgent(line)).length).toBe(1);
+    expect(await r.watchInTurnLimits()).toEqual([]);
+    await tick();
+    expect(toAgent.length).toBe(1);
+    expect(calls.filter((c) => c[0] === "t3_thread_organize").length).toBe(1);
+  });
+
+  test("does not snooze on short burst retries, non-limit notices, closed prompts or tool outputs", async () => {
+    const shortReset = "2026-12-07T00:31:19.000Z"; // 45s away (< 2 min)
+    const shortRetry =
+      `Model request failed; retrying (attempt 2)\nin 45s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic). Resets at ${shortReset}.`;
+    const nonLimit = "Model request failed; retrying (attempt 2)\nin 300s · 500 · Internal server error";
+
+    const cases: Array<{ open: boolean; update: Record<string, unknown> }> = [
+      { open: true, update: { sessionUpdate: "system_notice", message: shortRetry } },
+      { open: true, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: `in 45s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic). Resets at ${shortReset}.` } },
+      { open: true, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: "in 45s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic)…" } },
+      { open: true, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: "in 300s · internal_error · 500 · Internal server error" } },
+      { open: true, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: shortRetry } } },
+      { open: true, update: { sessionUpdate: "system_notice", message: nonLimit } },
+      { open: false, update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+      { open: false, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: `in 356471s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic). Resets at ${RESET}.` } },
+      { open: true, update: { sessionUpdate: "tool_call_update", content: { type: "text", text: RETRY_TEXT } } },
+      { open: true, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: RETRY_TEXT } } },
+    ];
+    for (const c of cases) {
+      const { r, calls, toAgent } = streamRelay();
+      if (c.open) r.fromClient(prompt(1));
+      const line = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: c.update } });
+      expect(await r.fromAgent(line)).toEqual([line]);
+      await tick();
+      expect(toAgent).toEqual([]);
+      expect(calls).toEqual([]);
+    }
+  });
+});
+
 describe("a usage limit shown as the final chat message (agy, board 24.507)", () => {
   const NOW = Date.parse("2026-12-01T12:00:00Z");
   const RESET = "2026-12-01T16:03:50.000Z";

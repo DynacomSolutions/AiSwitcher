@@ -25,7 +25,7 @@ const APPS: GatewayApp[] = [app("t3-grok-pool", "grok", pool), app("t3-grok-org"
 /** Every native instance with the app its URL names. */
 const NATIVE: Array<[string, string]> = [["t3-grok-pool", "t3-grok-pool"], ["t3-grok-org", "t3-grok-org"]];
 type Env = { name: string; value: string; sensitive: boolean };
-type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[]; config?: { binaryPath?: string; agentId?: string } }> };
+type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[]; config?: { binaryPath?: string; agentId?: string; source?: string; commandPath?: string } }> };
 
 const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => syncT3Instances({ apps: APPS, home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => 1_700_000_000_000, ...extra });
 const settings = async (): Promise<Settings> => JSON.parse(await readFile(settingsPath, "utf8"));
@@ -48,7 +48,7 @@ test("each native instance holds the xAI base URL and never the chat-proxy URL",
   expect(items.filter((i) => i.status === "failed")).toEqual([]);
   const s = await settings();
   for (const [id, name] of NATIVE) {
-    expect(s.providerInstances[id]).toMatchObject({ driver: "grok", enabled: true });
+    expect(s.providerInstances[id]).toMatchObject({ driver: "acpRegistry", enabled: true, config: { source: "registry", agentId: "grok-build" } });
     expect(envOf(s, id, XAI)).toEqual({ name: XAI, value: `${ROOT}/${name}/xai/v1`, sensitive: false });
     // No vendor token and no key: the launcher reads the gateway token from the folder.
     expect(names(s, id)).toEqual(["GROK_HOME", "GROK_AUTH_PATH", XAI]);
@@ -77,7 +77,7 @@ test("the pod flavour names the agent-run shim, writes no launcher or token, and
   for (const [id, name] of NATIVE) {
     expect(envOf(s, id, XAI)?.value).toBe(`${ROOT}/${name}/xai/v1`);
     expect(names(s, id)).toEqual(["GROK_HOME", XAI]);
-    expect(s.providerInstances[id]).toMatchObject({ driver: "grok", config: { binaryPath: "/opt/agents/grok" } });
+    expect(s.providerInstances[id]).toMatchObject({ driver: "acpRegistry", config: { agentId: "grok-build", commandPath: "/opt/agents/grok" } });
     expect(s.providerInstances[id]!.environment!.every((e) => e.sensitive === false)).toBe(true);
     // No AiSwitcher launcher and no token file: agent-run sets the gateway login in the agent pod.
     await expect(stat(join(home, ".ais", "t3", "grok", id))).rejects.toThrow();
@@ -116,7 +116,7 @@ test("the host flavour names the launcher and keeps the token file", async () =>
   await run();
   const s = await settings();
   for (const [id] of NATIVE) {
-    expect(s.providerInstances[id]).toMatchObject({ config: { binaryPath: join(home, ".ais", "t3", "grok", id) } });
+    expect(s.providerInstances[id]).toMatchObject({ config: { commandPath: join(home, ".ais", "t3", "grok", id) } });
     expect((await readFile(join(home, ".t3", "gateway", id, "token"), "utf8")).trim()).toBe(TOKEN);
     expect(await readFile(join(home, ".t3", "gateway", id, "auth.json"), "utf8")).toContain(TOKEN);
   }
@@ -213,15 +213,69 @@ test("a twin stays, enabled, when its planned native instance failed", async () 
   expect(s.providerInstances["t3-grok-pool"]!.enabled).toBe(false);
 });
 
-test("only-missing leaves an existing native entry as it is, so its twin stays", async () => {
+test("only-missing leaves an existing acpRegistry grok entry as it is, so its twin stays", async () => {
   await seedOld({ "t3-grok-pool": true });
+  const s0 = await settings();
+  s0.providerInstances["t3-grok-pool"] = { driver: "acpRegistry", enabled: false, config: { source: "registry", agentId: "grok-build" }, environment: [{ name: XAI, value: `${ROOT}/t3-grok-pool`, sensitive: false }] };
+  await writeFile(settingsPath, JSON.stringify(s0) + "\n");
   const items = await run({ onlyMissing: true });
   expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "skipped", detail: expect.stringContaining("kept") });
   const s = await settings();
   expect(s.providerInstances["t3-grok-pool-acp"]).toBeDefined();
-  // The native entry keeps its bare URL and its disabled flag: it was not repaired and it was not enabled.
+  // The entry keeps its bare URL and its disabled flag: it was not repaired and it was not enabled.
   expect(s.providerInstances["t3-grok-pool"]!.enabled).toBe(false);
   expect(envOf(s, "t3-grok-pool", XAI)?.value).toBe(`${ROOT}/t3-grok-pool`);
+});
+
+test("only-missing still migrates a native grok entry of T3 before 0.1.14 to the acpRegistry shape", async () => {
+  await seedOld({});
+  await run({ onlyMissing: true });
+  const s = await settings();
+  expect(s.providerInstances["t3-grok-pool"]).toMatchObject({ driver: "acpRegistry", config: { source: "registry", agentId: "grok-build" } });
+  expect(s.providerInstances["t3-grok-pool"]!.config).not.toHaveProperty("binaryPath");
+});
+
+test("end to end: registry apps in, grok-build entries out, no native grok entry left", async () => {
+  await writeFile(settingsPath, JSON.stringify({ providerInstances: { "t3-grok-pool": { driver: "grok", enabled: true, config: { binaryPath: "/old/launcher", customModels: ["keep"] } }, "t3-grok-org": { driver: "grok", enabled: true } } }) + "\n");
+  const items = await run();
+  expect(items.filter((i) => i.status === "failed")).toEqual([]);
+  const s = await settings();
+  const entries = Object.entries(s.providerInstances);
+  expect(entries.filter(([, e]) => e.driver === "grok")).toEqual([]);
+  expect(entries.map(([id]) => id).sort()).toEqual(["t3-grok-org", "t3-grok-pool"]);
+  for (const [id, name] of NATIVE) {
+    expect(s.providerInstances[id]).toMatchObject({ driver: "acpRegistry", enabled: true, config: { source: "registry", agentId: "grok-build", commandPath: join(home, ".ais", "t3", "grok", id) } });
+    expect(s.providerInstances[id]!.config).not.toHaveProperty("binaryPath");
+    expect(envOf(s, id, XAI)?.value).toBe(`${ROOT}/${name}/xai/v1`);
+  }
+});
+
+test("the generated entry has exactly the proven keys and no token or key variable (pod and host)", async () => {
+  for (const flavour of ["pod", "host"] as const) {
+    await writeFile(settingsPath, JSON.stringify({ providerInstances: {} }) + "\n", { mode: 0o600 });
+    await run({ flavour, binaryDir: "/opt/agents", gatewayDir: join(home, `gw-${flavour}`) });
+    const s = await settings();
+    for (const [id, name] of NATIVE) {
+      const entry = s.providerInstances[id]!;
+      expect(Object.keys(entry).filter((k) => k !== "accentColor").sort(), `${flavour} ${id}`).toEqual(["config", "displayName", "driver", "enabled", "environment"]);
+      expect(entry.driver).toBe("acpRegistry");
+      expect(Object.keys(entry.config as object).sort()).toEqual(["agentId", "commandPath", "source"]);
+      expect(entry.config).toMatchObject({ source: "registry", agentId: "grok-build" });
+      expect(envOf(s, id, XAI)).toEqual({ name: XAI, value: `${ROOT}/${name}/xai/v1`, sensitive: false });
+      expect(names(s, id)).not.toContain(["XAI", "API", "KEY"].join("_"));
+      expect(entry.environment!.every((e) => e.sensitive === false)).toBe(true);
+      // The adapter supplies the key itself: no token value anywhere in the entry.
+      expect(JSON.stringify(entry)).not.toContain(TOKEN);
+      expect(JSON.stringify(entry)).not.toContain("aisg_");
+      if (flavour === "pod") expect(names(s, id)).toEqual(["GROK_HOME", XAI]);
+    }
+  }
+});
+
+test("the usage login still reads an acpRegistry grok-build instance", async () => {
+  await run();
+  const results = await syncT3UsageCredentials({ home, env: {}, secretsPath: secrets, check: true });
+  expect(results.map((r) => r.id).sort()).toEqual(expect.arrayContaining(["t3-grok-org", "t3-grok-pool"]));
 });
 
 test("an entry named *-acp that is a real native grok entry is not a twin and is not removed as one", async () => {
@@ -230,6 +284,21 @@ test("an entry named *-acp that is a real native grok entry is not a twin and is
   expect(items.find((i) => i.id === "t3-grok-pool-acp")?.status).not.toBe("removed");
   expect((await settings()).providerInstances["t3-grok-pool-acp"]).toMatchObject({ driver: "grok", enabled: true });
   expect((await settings()).providerInstances["t3-grok-pool"]!.enabled).toBe(false);
+});
+
+// `planT3Instances` refuses a pin named `*-acp`, so this input is out of contract (the reviewer probe used target kind "identity").
+// The test pins the sync guard itself: a planned id is never removed as a legacy twin.
+test("a planned id shaped like a legacy twin stays next to its stem instance across runs", async () => {
+  await writeFile(secrets, ["AIS_GATEWAY_APP_T3_GROK_POOL_TOKEN", "AIS_GATEWAY_APP_T3_GROK_ORG_TOKEN", "AIS_GATEWAY_APP_T3_GROK_ORG_ACP_TOKEN"].map((n) => `${n}=${TOKEN}\n`).join(""));
+  const odd = { name: "t3-grok-org-acp", provider: "grok", style: "anthropic", state: "active", target: { kind: "identity", identity: "org-acp" } } as unknown as GatewayApp;
+  const apps = [...APPS, odd];
+  const first = await run({ apps });
+  expect(first.find((i) => i.id === "t3-grok-org-acp")?.status).toBe("created");
+  const second = await run({ apps });
+  expect(second.filter((i) => i.status === "removed")).toEqual([]);
+  const s = await settings();
+  expect(s.providerInstances["t3-grok-org"]).toMatchObject({ driver: "acpRegistry" });
+  expect(s.providerInstances["t3-grok-org-acp"]).toMatchObject({ driver: "acpRegistry" });
 });
 
 test("twins go when other stale instances are refused by the size guard", async () => {
@@ -248,7 +317,7 @@ test("the enabled carry-over works in the pod flavour too", async () => {
   await run({ flavour: "pod", binaryDir: "/opt/agents", gatewayDir: join(home, "gw") });
   const s = await settings();
   expect(s.providerInstances["t3-grok-pool-acp"]).toBeUndefined();
-  expect(s.providerInstances["t3-grok-pool"]).toMatchObject({ enabled: true, config: { binaryPath: "/opt/agents/grok" } });
+  expect(s.providerInstances["t3-grok-pool"]).toMatchObject({ enabled: true, config: { commandPath: "/opt/agents/grok" } });
   expect(s.providerInstances["t3-grok-org"]!.enabled).toBe(false);
 });
 

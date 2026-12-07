@@ -347,11 +347,12 @@ async function canon(r: AccountRequest, name: string): Promise<string> {
 
 /** Members by utilisation, lowest first; members without a figure after those with one. */
 async function ranked(r: AccountRequest, names: string[]): Promise<string[]> {
+  const nowMs = r.deps.now().getTime();
   const rows = await Promise.all(
     names.map(async (n, i) => {
       let util: number | undefined;
       try {
-        util = utilisationOf(await r.deps.usageFor(r.app.provider, n));
+        util = utilisationOf(await r.deps.usageFor(r.app.provider, n), nowMs);
       } catch {
         util = undefined;
       }

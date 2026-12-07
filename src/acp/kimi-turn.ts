@@ -14,8 +14,10 @@ import { readdirSync, statSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resetFromText } from "./limit-snooze.ts";
+import { IN_TURN_LIMIT_MIN_MS, resetFromText } from "./limit-snooze.ts";
 import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
+
+export { IN_TURN_LIMIT_MIN_MS };
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** The end of the log that is read: a turn's last lines are small, the lines before them can be large. */
@@ -23,8 +25,6 @@ const TAIL_BYTES = 1024 * 1024;
 /** How long to wait for the `turn.ended` line of this turn: the answer can reach the client before the log is written. */
 const WAIT_MS = 600;
 const STEP_MS = 40;
-/** A reset at least this far away is a long usage-limit sleep, not a short burst retry. Two minutes. */
-export const IN_TURN_LIMIT_MIN_MS = 120_000;
 
 export const kimiHome = (env: Record<string, string | undefined> = process.env, home = homedir()): string => env.KIMI_CODE_HOME || join(home, ".kimi-code");
 
@@ -77,7 +77,11 @@ async function lastTurnEnd(path: string, from: number): Promise<TurnEnd | undefi
   return undefined;
 }
 
-/** The newest `turn.step.retrying` line of `path` at or after byte `from`, as a parsed object. */
+/**
+ * The newest `turn.step.retrying` line of `path` at or after byte `from`, as a parsed object.
+ * Note: kimi-code 2.9.0 marks `TurnStepRetrying` non-durable (`durable = false`), so it does not write this event to
+ * `wire.jsonl`. Stream detection in `relay.ts` handles 2.9.0+, and this log reader stays as a fallback for older builds.
+ */
 async function lastStepRetry(path: string, from: number): Promise<Json | undefined> {
   const lines = await tailLines(path, from);
   for (let i = lines.length - 1; i >= 0; i--) {

@@ -73,7 +73,7 @@ const poolOf = (text: string): string[] => (JSON.parse(text) as { identities: Ar
 
 const entries = (home: string) => async () => [{ abs: join(home, REG), account: null, kind: "registry" as const }];
 const sync = (home: string, store: FakeStore) =>
-  hostSyncOnce(undefined, { home, store: store as unknown as PgHomeStore, lock: new MemoryRefreshBackend(), importEntries: entries(home), warn: () => undefined });
+  hostSyncOnce(undefined, { home, store: store as unknown as PgHomeStore, lock: new MemoryRefreshBackend(), warn: () => undefined });
 const run = (home: string, store: FakeStore) => importHome(store as unknown as PgHomeStore, { home, lock: new MemoryRefreshBackend(), entries: [{ abs: join(home, REG), account: null, kind: "registry" }] });
 
 /** A host and a store in step on the old registry (the state before a console add). */
@@ -97,7 +97,6 @@ describe("a registry row that moved in the store", () => {
     const r = await sync(home, store); // a fresh mirror: the restart case, no in-memory base
     expect(r.wrote).toBe(1);
     expect(r.pushed).toBe(0);
-    expect(r.imported.updated).toEqual([]);
     expect(await read(home, REG)).toBe(added);
     expect(store.text(REG)).toBe(added);
     expect(store.rows.get(REG)!.version).toBe(version);
@@ -138,7 +137,7 @@ describe("a registry row that moved in the store", () => {
     const { home, store } = await inStep();
     const added = registry(["alpha", "newcomer"], ["alpha", "newcomer"]);
     store.seed(REG, added, null, "registry");
-    const sync2 = startHostSync(undefined, { home, store: store as unknown as PgHomeStore, lock: new MemoryRefreshBackend(), importEntries: entries(home), pollMs: 20, importMs: 20, warn: () => undefined });
+    const sync2 = startHostSync(undefined, { home, store: store as unknown as PgHomeStore, lock: new MemoryRefreshBackend(), pollMs: 20, warn: () => undefined });
     try {
       await sync2.ready;
       await new Promise((r) => setTimeout(r, 300));
@@ -162,7 +161,6 @@ describe("a registry file that moved on the host", () => {
     const hostNew = registry(["alpha", "hostnew"], ["alpha", "hostnew"]);
     await put(home, REG, hostNew);
     const r = await sync(home, store);
-    expect(r.imported.updated).toEqual([REG]);
     expect(store.text(REG)).toBe(hostNew);
     await sync(home, store);
     expect(store.text(REG)).toBe(hostNew);

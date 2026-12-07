@@ -158,7 +158,7 @@ describe("5. pi's copy of a host-owned login", () => {
     await put(home, PI("pi-only"), piFile("only"));
     const store = new FakeStore();
     for (const n of ["hostwise", "held", "pi-only"]) store.seed(PI(n), piFile("stale", 1_900_000_000_000), `pi/${n}`, "login");
-    await hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend(), importEntries: async () => [] });
+    await hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend() });
     expect(store.rows.get(PI("hostwise"))?.content.toString()).toContain("rt-stale");
     expect(store.rows.get(PI("held"))?.content.toString()).toContain("rt-held");
     expect(store.rows.get(PI("pi-only"))?.content.toString()).toContain("rt-only"); // no claude or codex identity of that name: the host copy goes as before

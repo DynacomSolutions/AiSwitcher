@@ -516,11 +516,12 @@ function codexAccountsCheck(app: GatewayApp): Response {
 export async function leastUsed(ctx: ServeContext, scoped = false): Promise<PoolUsage | undefined> {
   const chosen = await memberUsages(ctx.app, ctx.deps);
   const full = scoped ? await memberUsages(ctx.app, ctx.deps, undefined, true) : chosen;
+  const nowMs = ctx.deps.now().getTime();
   let best: number | undefined;
   chosen.forEach((u, i) => {
-    const util = utilisationOf(u);
+    const util = utilisationOf(u, nowMs);
     if (u === undefined || util === undefined) return;
-    if (best === undefined || util < (utilisationOf(chosen[best]) ?? 0)) best = i;
+    if (best === undefined || util < (utilisationOf(chosen[best], nowMs) ?? 0)) best = i;
   });
   return best === undefined ? undefined : full[best];
 }

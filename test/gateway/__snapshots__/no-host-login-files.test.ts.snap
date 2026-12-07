@@ -1,0 +1,9 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`the explicit import (operator-triggered) writes through the database, keeps a backup row and answers with paths only 1`] = `
+[
+  "gateway store import: 0 added, 1 updated, 0 unchanged, 0 kept, 1 backed up",
+  "  ~ .ais/gateway-members/claude/alpha/.credentials.json",
+  "  > .ais/import-backups/run-1/.ais/gateway-members/claude/alpha/.credentials.json",
+]
+`;

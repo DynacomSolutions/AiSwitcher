@@ -154,3 +154,25 @@ export async function pruneRetiredIdentities(store: Pick<PgHomeStore, "list" | "
   }
   return report;
 }
+
+/** Days an import backup row (home-import.ts, account null) is kept before the prune removes it. */
+export const IMPORT_BACKUP_RETENTION_DAYS = 30;
+
+/**
+ * Removes import backup rows older than the retention. They hold old login content and carry no account, so no identity
+ * prune reaches them. Each delete is compare-and-swap on the version listed; a row that moved is kept.
+ */
+export async function pruneImportBackups(
+  store: Pick<PgHomeStore, "listBackupsBefore" | "delete">,
+  opts: { dryRun?: boolean; days?: number; now?: Date } = {},
+): Promise<PruneReport> {
+  const days = opts.days ?? IMPORT_BACKUP_RETENTION_DAYS;
+  const cutoff = new Date((opts.now ?? new Date()).getTime() - days * 86_400_000);
+  const report: PruneReport = { removed: [], kept: [] };
+  for (const meta of await store.listBackupsBefore(cutoff)) {
+    if (meta.kind !== "backup") continue;
+    if (opts.dryRun || (await store.delete(meta.path, meta.version))) report.removed.push(meta.path);
+    else report.kept.push({ path: meta.path, why: "the row changed while it was checked" });
+  }
+  return report;
+}

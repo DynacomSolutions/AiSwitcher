@@ -765,7 +765,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
   To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
   Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
-- **T3 native drivers (owner rule, 3 Dec 2026).** Never swap a T3 provider off its native driver onto a custom or generic ACP driver without explicit owner approval. Keep every provider on its native T3 driver wherever one exists for feature support and parity.
+- **T3 native drivers (owner rule, 3 Dec 2026).** Never swap a T3 provider off its native driver onto a custom or generic ACP driver without explicit owner approval. Keep every provider on its native T3 driver wherever one exists for feature support and parity. Exception (7 Dec 2026): Grok, whose native driver T3 0.1.14 retired (see "Grok on T3 0.1.14").
 - **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
@@ -1321,7 +1321,7 @@ speech call is not a model call); the daily token cap does.
   pick and failover). Any other path under a prefix is sent on as a bare path is. The bare
   prefix names nothing (404). The bare form (an instance whose two variables are the app URL
   itself) keeps its behaviour: every path goes to the chat proxy, and no path selects the xAI
-  API. The built-in grok driver (`t3-grok-<identity>`) keeps the bare app URL. Sources and the
+  API. The bare form was for the earlier built-in grok driver (`t3-grok-<identity>` now uses `/xai/v1`, see "Grok on T3 0.1.14"). Sources and the
   open points: docs/agents/tools-grok-kimi.md, "grok 1.0.79 upstream capture".
 - **codex** `POST /v1/audio/transcriptions` (or `/transcribe`), sent to ChatGPT's
   `backend-api/transcribe` with the multipart body untouched. UNPROVEN live.
@@ -1579,7 +1579,7 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
 
 ### T3 Code ACP agents: a failed turn shows its error (`src/acp/`)
 
-T3 Code runs Kimi through an ACP agent from its registry (`kimi-code`). Z.ai runs the ZCode CLI (see above, it was `glm-acp-agent` until 30 Nov 2026). Grok runs on T3's native `grok` driver (an earlier release also made an ACP twin on `grok-build`; the sync removes it). It
+T3 Code runs Kimi through an ACP agent from its registry (`kimi-code`). Z.ai runs the ZCode CLI (see above, it was `glm-acp-agent` until 30 Nov 2026). Grok runs as the `grok-build` ACP agent (since T3 0.1.14 retired the native `grok` driver, 7 Dec 2026; the old `t3-grok-<x>-acp` twin is removed by the sync). It
 shows a turn as failed, with a message, only when the agent answers `session/prompt` with a JSON-RPC error. Measured on
 18 Nov 2026 with each real agent against a stub provider:
 
@@ -1845,11 +1845,13 @@ The gateway now keeps one Codex model list for each upstream account (identity).
 
 - Fresh for 5 minutes. After that, a stale list is served at once and one background read refreshes it (stale window 24 hours).
 - Single flight: one upstream read for each account at a time on a replica. The shared read has its own 15 s timeout, so one client abort does not cancel it for the others.
-- An upstream 429, 5xx or bad body is never cached. A stale list is served with 200 and one `codex_models_stale_served` log line. A failed read starts a 30 s backoff for that account on that replica.
-- With no list ever cached, the upstream error passes through unchanged. The gateway never answers with an empty list.
+- An upstream 429, 5xx or bad body is never cached. A stale list is served with 200 and one `codex_models_stale_served` log line. A failed read starts a 30 s backoff for the background refresh of that key, and only when the key has a list to serve.
+- A key with no list is never refused from a stored marker: it always calls upstream. Parallel callers share that one read and all get its answer. The gateway stores no error for a later caller and never answers with an empty list.
 - Hold check: `/models` answers before the member pick and before any hold code. A 429 on `/models` sets no hold and does not count against the account. A test proves that `/responses` still goes upstream after it.
 - The only gateway-made `/models` reads are the model list check (admin `GET /models-check`) and the Gemini live list (`listAppModels`). Both use the same cache for Codex. They do not cause the storm: the client fan-out does.
 - Metric `ais_gateway_codex_models_cache_total{event}`: `hit`, `stale`, `upstream`, `upstream_error`.
+
+Every provider but Gemini now uses the same cache (`ModelsListCache`, key prefix `<provider>-models:`, owner rule 7 Dec 2026: never an empty list while a last-good list exists). Grok, Claude, Kimi, Z.ai, OpenCode, SubQ and Bedrock keep one shared list per account and URL, fresh 5 minutes, stale one day, one read at a time, KV shared across replicas. An error, a non-list body or an EMPTY list is never stored and never replaces a good list. A key with no list always calls upstream (no refusal from a stored marker, hold or error), and parallel callers share that one read. Its error goes to those callers with the upstream status, headers (without hop-by-hop headers) and body, and nobody gets it later. Gemini is exempt: its list carries live quota and GeminiState keeps its own cache of model ids. Metric `ais_gateway_models_list_cache_total{provider,event}`. The proven cause of the missing Grok picker entries is the T3 0.1.14 retirement of the native grok driver ("No V2 provider adapter is registered"); the gateway was healthy. This cache only guards against upstream failures. It covers the list route only: a single-model read (`/models/<id>`) goes live. The key holds provider, account, URL and the list-relevant request headers (`x-grok-client-version`, `anthropic-version`, `anthropic-beta`), so one caller's headers never decide the answer of another; Codex keeps its original key. The empty-list rule applies to Codex too: an account with a truly empty list reads upstream again after the 30 s backoff of its background refresh. Bounds: the key space is small. The query is limited to `client_version` and `limit` with short values (sorted), and header values are sorted, deduplicated and limited to 16 short tokens. Any other read goes live and is not cached. Each cache holds at most 512 entries in memory (expired first, then the oldest), a replica writes at most 1024 distinct keys to the KV store per stale window, and the backoff map holds at most 256 keys.
 
 ### Codex reset outcomes that need reconciliation
 
@@ -2158,7 +2160,24 @@ windows: [{id, kind, label, usedPercent, resetsAt?}]}]}`. The Limits page shows 
   Tests: `test/gateway/admin-t3-quota.test.ts`, `test/t3/gemini-quota-source.test.ts`.
 - **Not covered.** No live read on a real node before rollout. The figures are the gateway's cached Google readings, so a cold login shows no row until the gateway has read it.
 
-Grok twin removal (owner order, 30 Nov 2026). T3 runs Grok on its native `grok` driver only. The sync removes a leftover
+Grok on T3 0.1.14 (7 Dec 2026). T3 0.1.14 disabled the native `grok` driver (`resolveProviderInstanceEnabled` is false for it; the picker shows
+a stale model as Unavailable). The name "Grok Build" now belongs to T3's `cursor` driver (Cursor SDK, `CURSOR_API_KEY` or a Cursor sign-in,
+Cursor backend model catalogue, a paid Cursor plan): it cannot use a gateway app and the gateway never translates formats, so it is not an
+option. Grok instances (`t3-grok-pool`, `t3-grok-<identity>`) are now `acpRegistry` entries with `config: { source: "registry", agentId:
+"grok-build", commandPath: <launcher or pod shim> }`; the wire stays native xAI through the app. The environment is unchanged
+(`GROK_HOME`, `GROK_AUTH_PATH` on a host, `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`). The native key `binaryPath` is dropped. Both 0.1.13 and
+0.1.14 list `grok-build` as an ACP registry agent, so the generator needs no T3 version switch: one shape serves both, and the stop-gap
+revert to 0.1.13 keeps working. The floor is T3 0.1.14 for the new shape to be the only one that works. The sync migrates an existing native
+`grok` entry in place (also under `--only-missing`), and the usage login reads an `acpRegistry` `grok-build` entry as it read the native one.
+This is a move off a native driver (owner rule of 3 Dec 2026), approved for Grok only because the native driver is gone.
+Adapter dependency (proved by live handshake, grok CLI 1.0.100 and 1.0.106): `grok agent stdio` reads its key from the environment variable
+`XAI_API_KEY` (a login file alone fails with -32000 "Authentication required") and its base URL from `GROK_XAI_API_BASE_URL`. In a pod, the agent-run adapter that T3 starts
+supplies the key. On a host, the AIS launcher reads `$GROK_HOME/token` and exports `XAI_API_KEY` for the grok process. So the instance JSON holds no token and no key variable.
+T3 limits display for an `acpRegistry` Grok entry is unproven: `GROK_AUTH_PATH` stays on host entries for T3's usage reader, which belonged to the native driver. Check it in the eu4 canary. A pod entry is exactly `GROK_HOME` and
+`GROK_XAI_API_BASE_URL`, with `config` keys `source`, `agentId`, `commandPath` only (no `commandArgs`). This shape is not yet run in T3.
+The owner's order of 7 Dec 2026 approves the exception to the 3 Dec 2026 rule, because the native driver is gone.
+
+Grok twin removal (owner order, 30 Nov 2026). Before T3 0.1.14 T3 ran Grok on its native `grok` driver only. The sync removes a leftover
 `t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
 "more than half" guard, because the native instance proves the app list holds that app. If the twin was enabled, the native instance
 becomes enabled in the same run, because the user ran Grok through the twin. After that run the native `enabled` flag is the
@@ -2493,7 +2512,10 @@ database first, then that derived file, then `auth.json`.
 The Console login is a 30-day OAuth grant with a rotating refresh token that OpenCode renews only when it runs. The
 console's auth refresh scheduler renews it 72 hours before expiry (`src/identities/opencode-console-refresh.ts`,
 OpenCode's own `POST <server>/auth/device/token` request) and writes it back to opencode.db with a compare-and-swap;
-the next import carries the new token to the gateway. `ais auth refresh <identity> --tool=opencode` renews it now.
+after every pass (renewal or not) the same refresher pushes the derived key row straight into the gateway database through
+the admin path (`pushDerivedRow`, kind `derived`, compare-and-swap, like a kimi login). No host-sync import runs and the gateway
+reads no host file. A failed push is a loud error and is retried on the next pass; with no store config in the process the
+refresher only says so. `ais auth refresh <identity> --tool=opencode` renews it now.
 
 Encryption: AES-256-GCM, key in `AIS_GATEWAY_STORE_KEY` (32 random bytes, base64 or hex; `openssl rand -base64 32`), the
 path as associated data. Losing the key loses the logins (re-run the import from the host files); rotating it means a
@@ -2509,6 +2531,10 @@ unpushed, and the keep-alive stops starting refreshes once the gateway drains. T
 anywhere else. A row that does not decrypt is skipped with a warning naming only its path. Everything for one account in one process runs under an in-process mutex, so a background
 pull never lands between a refresh's write and its push.
 
+Host sync keeps any login entry that is not fresher than its row: a host entry is never overwritten unless that entry holds no real login (a placeholder), shares a refresh token with the row's corresponding entry, holds a token the refresh journal shows rotated out for the same account, or holds a token the owner replaced. A shared sibling entry (Claude `mcpOAuth`, another Grok account) never proves lineage for a different entry. The rule is the same on every branch: row unchanged, row moved, first pass after a restart and `ais gateway store sync --once`. Proven copies merge per entry (including per server key inside Claude `mcpOAuth`) and push while respecting `keepHostLogin`, so a second login in the file is never dropped and a gateway-owned login never lands in a native identity folder. An unproven entry stays untouched, one warning names the path, and a retry (`ais gateway store import` with direct database access, or `ais gateway store sync --once`) pushes it once it is fresher. A shared pi `auth.json` merges per entry instead.
+
+The host never creates rows, with one narrow exception: `pushDerivedRow` (OpenCode renewal) creates the `derived` OpenCode Go key row of an identity through the admin route, compare-and-swap.
+
 Sync rule per file (base = the version and hash this replica last synced): local unchanged and row moved, the row is
 written; local changed and row unchanged, the file is pushed; both changed (or no base yet), a login goes to the fresher
 grant (later expiry, ties to the store), registries and host files keep the host's copy under a file store and take the
@@ -2518,26 +2544,43 @@ settle throws. Every pass lists all row metadata (versions can commit out of ord
 
 Environment (`ais gateway serve`):
 
-- `AIS_GATEWAY_CREDENTIAL_STORE=pg` turns it on; default `files` is the old behaviour.
-- `AIS_GATEWAY_STORE_KEY` (required with `pg`).
-- `AIS_GATEWAY_FILE_STORE=1` only on a replica whose HOME is the host's real files (hostPath): refreshed grants are written
-  back to the files and host changes (a new login) are imported (every 5 s for tracked files, every 5 minutes for new
-  ones). Without it HOME must be a writable pod-local directory (emptyDir) and is overwritten from the store. No replica
-  needs it any more: the host runs the same mirror itself (Host files, below).
-- `AIS_GATEWAY_STORE_IMPORT=1` with a file store: run the import at startup.
+- `AIS_GATEWAY_CREDENTIAL_STORE=pg` is the only mode (owner rule, 7 Dec 2026: the accounts are only logged into the gateway, everything
+  goes through the database, never host files). `files` or unset fails closed at start.
+- `AIS_GATEWAY_STORE_KEY` (required).
+- `AIS_GATEWAY_FILE_STORE` and `AIS_GATEWAY_STORE_IMPORT` are removed. The gateway has no startup import, no timed import and no file
+  store mode: HOME is a writable pod-local directory (emptyDir) and is overwritten from the store. A deployment that still sets
+  either variable fails to start (`credentialStoreFromEnv`). A login file found in a replica HOME is never uploaded: the mirror
+  replaces an older file with the row, and pushes a FRESHER local login again after a container restart (the emptyDir HOME survives a
+  container restart, the in-memory bases do not, so the only copy of a rotated token is never overwritten). A login file with no row at
+  all is renamed to `<file>.unlisted` at start (`HomeMirror.setAsideUnlistedLogins`), so no reader serves it and nothing is deleted.
+  The scan covers every login file name the readers read (`.credentials.json`, `auth.json`, `credentials.json`, `auth.toml`,
+  `crush.json`, `api-key.json`, `oauth_creds.json`, `antigravity.json`, `credentials/kimi-code.json`, the OpenCode `auth.json` and
+  `ais-gateway-key.json`, and the OpenCode `opencode.db` with its `-wal` and `-shm` files) in `.ais/gateway-members` (walked like a tool folder) and in the tool folders (`.claude`, `.codex`, `.grok`,
+  `.kimi-code`, `.pi`, `.opencode`, `.zai`, to depth 6, skipping history and cache folders). Update the list when a reader learns a new login file (`test/gateway/reader-files-set-aside.test.ts` walks `readerLoginFiles` and fails on a name the set-aside misses).
+  The set-aside renames files in real tool folders, so it runs only on a declared scratch HOME: `AIS_GATEWAY_SCRATCH_HOME=1` and nothing else (a pod alone never counts: agent pods hold live logins); a HOME that holds `.ais/config` never counts. On any other HOME it logs why and renames nothing. Rollout order: set `AIS_GATEWAY_SCRATCH_HOME=1` in the `ais-gateway-node` DaemonSet container env in `.cluster` FIRST (harmless to the old image), then release this change. Without the variable the set-aside does not run and the gateway logs it.
+  `startGateway` itself needs `credentialStore` (the old file mode is gone for every caller, not only the CLI).
+  Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
 
-Import: `ais gateway store import [--dry-run]` on the host that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and
-`AIS_GATEWAY_STORE_KEY`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
+Import (the ONLY importer of host login files into the database): `ais gateway store import [--dry-run]` on the host
+that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and `AIS_GATEWAY_STORE_KEY`; nothing in the gateway or console server calls
+it). Every row it replaces is first copied to a `backup` row (`.ais/import-backups/<run>/<path>`, kind `backup`, never written into a
+HOME), and the answer lists paths only, never content (`runStoreImport`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
 login is replaced only by a strictly fresher grant, under the account's refresh lock, and never by a refresh token the
-journal shows rotated out; the heartbeat is only seeded. The host sync below re-runs it every 5 minutes.
+journal shows rotated out; the heartbeat is only seeded. The host sync below never runs it. The backup row is written BEFORE the
+replace, and a failed backup write aborts the replace. Backup rows have no account, so `ais gateway store prune --backups [--days=<n>]`
+(and `prune --retired`) removes the ones older than 30 days. The admin API never lists, serves or accepts a `backup` row, so a host never
+writes old login content to disk.
 
 Host files (`src/gateway/host-sync.ts`, `ais gateway store sync`): the replicas have no hostPath, so the host that holds the
 real login files keeps them in step itself. It runs the file-store mirror (HomeMirror with `fileStore`, the rule above)
-against the host HOME, plus the import every 5 minutes for new files: a gateway refresh is written into the host file (so
-grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and
-a host file that changed (a new login, a host tool's own refresh) is pushed when its grant is fresher. Newest token wins
-both ways; a login never replaces a fresher one, and the import never uploads a token the journal shows rotated out.
+against the host HOME. It has NO import: no startup import, no timed import (owner rule, 7 Dec 2026: new logins reach the database only
+through a console sign-in or `ais gateway store import`). TRANSITIONAL EXCEPTION, kept on purpose: a gateway refresh is written into the
+host file (so grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and a
+host file that changed (a host tool's own refresh) is still pushed when its grant is fresher. Blocking that push now would fork tokens,
+because those host CLIs refresh their own login: the database would keep a refresh token the host rotated out, and the gateway login
+would die. Follow-up: remove the push (make the host mirror database-authoritative) when no host CLI refreshes its own login.
+Newest token wins both ways; a login never replaces a fresher one, and the admin API refuses a token the journal shows rotated out.
 Freshness is the grant's expiry (`grantFreshness`); a refresh token's own expiry (`refreshTokenExpiresAt`,
 `refresh_token_expires_*`) is ignored, because Claude Code keeps it when it blanks a login after a failed refresh, and
 counting it made a blanked file look fresher than the live grant.
@@ -2561,7 +2604,7 @@ counting it made a blanked file look fresher than the live grant.
   and the key decrypts a row, writes both into `~/.secrets` (backup first, mode 0600) and restarts the daemon.
   The URL must reach the database from the host: the pooler's service address, not an in-cluster DNS name the host
   cannot resolve.
-- `ais gateway store sync --once`: one pass, prints counts only (written, pushed, import added/updated/kept).
+- `ais gateway store sync --once`: one pass, prints counts only (written, pushed).
 - Logs name paths and error class names only, never a token.
 
 Replicas:

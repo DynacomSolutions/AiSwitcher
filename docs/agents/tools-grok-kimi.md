@@ -205,7 +205,7 @@ Proved facts (API-key mode):
 
 Design (the gateway fix):
 
-- The native `grok` instance (`src/identities/t3-instance.ts`, grok branch; the sync calls it) holds
+- The Grok instance (an `acpRegistry` `grok-build` entry since T3 0.1.14; a native `grok` entry before) (`src/identities/t3-instance.ts`, grok branch; the sync calls it) holds
   `GROK_XAI_API_BASE_URL=<app URL>/xai/v1` and never `GROK_CLI_CHAT_PROXY_BASE_URL`. The host launcher derives
   `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` from it for the grok process only. In a pod agent-run sets it, and the
   entry names the agent-run `grok` shim directly (no launcher, no token file, no key).
