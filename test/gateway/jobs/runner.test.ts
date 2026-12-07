@@ -152,6 +152,25 @@ describe("LeaderJobRunner", () => {
     expect(logs.join("")).toContain("heartbeat_abandoned");
   });
 
+  test("a lease of exactly two heartbeats shortens the heartbeat: a long run is not aborted", async () => {
+    const store = new MemoryConsoleJobStore();
+    const logs: string[] = [];
+    let aborted = true;
+    const runner = new LeaderJobRunner({
+      store, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 200, heartbeatMs: 100,
+      jobs: [{ name: "gateway-apps", intervalMs: 60_000, timeoutMs: 2_000, run: async ({ signal }) => { await Bun.sleep(300); aborted = signal.aborted; } }],
+    });
+    await runner.tick();
+    expect(aborted).toBe(false);
+    expect(logs.join("")).toContain("heartbeat_clamped");
+  });
+
+  test("the default 15 s heartbeat with a 30 s lease is shortened", () => {
+    const logs: string[] = [];
+    new LeaderJobRunner({ store: new MemoryConsoleJobStore(), holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 30_000, jobs: [] });
+    expect(logs.join("")).toContain("heartbeat_clamped");
+  });
+
   test("a heartbeat with a stale generation aborts the run as lost (no takeover of an expired lease)", async () => {
     const f = setup({ job: { timeoutMs: 2_000, run: (ctx) => new Promise<void>((_r, rej) => ctx.signal.addEventListener("abort", () => rej(new Error("stopped")))) } });
     const t = f.runner.tick();
