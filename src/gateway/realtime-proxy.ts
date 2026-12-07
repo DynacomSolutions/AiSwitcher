@@ -19,12 +19,15 @@ import { providerError } from "./errors.ts";
 import { collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./routes.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
 import { GatewayCredentialError } from "./credentials.ts";
+import type { GatewayProvider } from "./types.ts";
 
 /** What the server keeps per relayed socket (`ws.data`). */
 export interface RealtimeSession {
   kind: "realtime";
   upstream: WebSocket;
   app: string;
+  provider: GatewayProvider;
+  route: string;
   identity: string;
   /** True once either side has closed: no further frame is relayed. */
   closed: boolean;
@@ -121,7 +124,7 @@ async function dailyRefusal(deps: GatewayDeps, app: { name: string; dailyTokens?
 
 /** Logs the end of a successful handshake: the server calls it after the client upgrade works. */
 export function logRealtimeUpgrade(log: (line: string) => void, s: RealtimeSession, ok: boolean): void {
-  log(JSON.stringify({ event: "request", app: s.app, provider: "codex", identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason: "codex:realtime" }));
+  log(JSON.stringify({ event: "request", app: s.app, provider: s.provider, identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason: s.route }));
 }
 
 export const REALTIME_CONNECT_TIMEOUT_MS = 15_000;
@@ -130,11 +133,30 @@ export function isWebSocketUpgrade(req: Request): boolean {
   return req.method === "GET" && (req.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
 }
 
+const SUBPROTOCOL_TOKEN_PREFIX = /^(?:xai-client-secret|openai-insecure-api-key)\./i;
+
+function isCredentialProtocol(p: string): boolean {
+  return SUBPROTOCOL_TOKEN_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
+}
+
+/** Extracts a gateway token from `Sec-WebSocket-Protocol` for browser WebSockets that cannot set `Authorization`. */
+function extractSubprotocolToken(req: Request): string | undefined {
+  const raw = req.headers.get("sec-websocket-protocol");
+  if (!raw) return undefined;
+  for (const part of raw.split(",")) {
+    const p = part.trim();
+    if (!p) continue;
+    const candidate = SUBPROTOCOL_TOKEN_PREFIX.test(p) ? p.replace(SUBPROTOCOL_TOKEN_PREFIX, "") : p;
+    if (parseToken(candidate) !== undefined) return candidate;
+  }
+  return undefined;
+}
+
 /** The client's offered subprotocols without any that carry a credential. */
 function offeredProtocols(req: Request): string[] {
   const raw = req.headers.get("sec-websocket-protocol");
   if (!raw) return [];
-  return raw.split(",").map((p) => p.trim()).filter((p) => p !== "" && !/^openai-insecure-api-key\./i.test(p) && parseToken(p) === undefined && !p.toLowerCase().includes("aisg_"));
+  return raw.split(",").map((p) => p.trim()).filter((p) => p !== "" && !isCredentialProtocol(p));
 }
 
 function connectOnce(connect: ConnectUpstream, url: string, headers: Record<string, string>, protocols: string[], timeoutMs: number): Promise<WebSocket> {
@@ -193,11 +215,12 @@ export async function prepareRealtime(
   } catch {
     return { kind: "refused", res: providerError("openai", 502, "gateway store unavailable", "store_unavailable") };
   }
-  if (!app || app.provider !== "codex") return { kind: "none" };
+  if (!app || (app.provider !== "codex" && app.provider !== "grok")) return { kind: "none" };
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
+  const route = app.provider === "grok" ? `grok:${target.slice(target.lastIndexOf("/") + 1)}` : "codex:realtime";
   const style = app.style;
-  const token = queryCarriesToken(url.search) ? undefined : extractToken(req, app.name);
+  const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
   let valid = false;
   if (token) {
     try {
@@ -215,7 +238,7 @@ export async function prepareRealtime(
     log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: "meta", status: status < 400 ? "ok" : "rejected", http: status, reason, ...(status >= 400 ? { method: "GET", path: url.pathname } : {}) }));
   };
   if (capped) {
-    done(429, "-", "codex:realtime");
+    done(429, "-", route);
     return { kind: "refused", res: capped };
   }
   const state = opts.state ?? newAccountState();
@@ -225,11 +248,11 @@ export async function prepareRealtime(
   try {
     member = await chooseAccountMember(areq);
   } catch {
-    done(502, "-", "codex:realtime");
+    done(502, "-", route);
     return { kind: "refused", res: providerError(style, 502, "the realtime request to the provider failed", "realtime_failed") };
   }
   if (!member) {
-    done(409, "-", "codex:realtime");
+    done(409, "-", route);
     return { kind: "refused", res: providerError(style, 409, "no login is available for this app", "no_login") };
   }
   const protocols = offeredProtocols(req);
@@ -239,10 +262,11 @@ export async function prepareRealtime(
     for (const name of [...headers.keys()]) if (name.startsWith("sec-websocket-")) headers.delete(name);
     headers.delete("accept-encoding");
     const upstream = await connectOnce(opts.connect ?? defaultConnect, target + url.search, Object.fromEntries(headers.entries()), protocols, opts.timeoutMs ?? REALTIME_CONNECT_TIMEOUT_MS);
-    return { kind: "upgrade", session: { kind: "realtime", upstream, app: app.name, identity: member, closed: false }, protocol: upstream.protocol || undefined };
+    const protocol = upstream.protocol && !isCredentialProtocol(upstream.protocol) ? upstream.protocol : undefined;
+    return { kind: "upgrade", session: { kind: "realtime", upstream, app: app.name, provider: app.provider, route, identity: member, closed: false }, protocol };
   } catch (err) {
     const code = err instanceof GatewayCredentialError ? 409 : 502;
-    done(code, member, "codex:realtime");
+    done(code, member, route);
     return { kind: "refused", res: code === 409 ? providerError(style, 409, "no login is available for this app", "no_login") : providerError(style, 502, "the realtime connection to the provider failed", "realtime_failed") };
   }
 }
@@ -309,7 +333,7 @@ export function relayMessage(ws: RelaySocket, data: string | Buffer | ArrayBuffe
   const s = ws.data;
   if (s.closed || s.upstream.readyState !== WebSocket.OPEN) return;
   try {
-    s.upstream.send(data as string);
+    s.upstream.send(data as string | ArrayBuffer | Uint8Array);
   } catch {
     // the upstream is closing: its close event ends the client socket
   }
