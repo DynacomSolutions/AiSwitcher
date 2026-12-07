@@ -4,7 +4,7 @@ import { LeaderJobRunner, type JobDef, type JobOutcome } from "../../../src/gate
 
 const T0 = Date.parse("2026-12-07T00:00:00.000Z");
 
-function setup(over: { leader?: () => boolean; draining?: () => boolean; store?: ConsoleJobStore; job?: Partial<JobDef> } = {}) {
+function setup(over: { leader?: () => boolean; draining?: () => boolean; store?: ConsoleJobStore; job?: Partial<JobDef>; heartbeatMs?: number } = {}) {
   let clock = T0;
   const store = over.store ?? new MemoryConsoleJobStore(() => clock);
   const outcomes: Array<[string, string]> = [];
@@ -13,7 +13,7 @@ function setup(over: { leader?: () => boolean; draining?: () => boolean; store?:
   const job: JobDef = { name: "spend-guard", intervalMs: 1_000, timeoutMs: 5_000, run: async () => { runs.push("ran"); }, ...over.job };
   const runner = new LeaderJobRunner({
     store, jobs: [job], isLeader: over.leader ?? (() => true), isDraining: over.draining ?? (() => false), holder: "pod-a:1:aaaaaaaa",
-    metrics: { jobRun: (j, o: JobOutcome) => outcomes.push([j, o]) }, log: (l) => logs.push(l), now: () => clock, random: () => 0, heartbeatMs: 10,
+    metrics: { jobRun: (j, o: JobOutcome) => outcomes.push([j, o]) }, log: (l) => logs.push(l), now: () => clock, random: () => 0, heartbeatMs: over.heartbeatMs ?? 10,
   });
   return { runner, store, outcomes, logs, runs, tick: (ms: number) => { clock += ms; } };
 }
@@ -85,7 +85,7 @@ describe("LeaderJobRunner", () => {
   });
 
   test("store down: idempotent job runs, token-forking job does not", async () => {
-    const down = { lease: async () => { throw new Error("db down"); }, report: async () => { throw new Error("db down"); }, release: async () => { throw new Error("db down"); } } as unknown as ConsoleJobStore;
+    const down = { getMode: async () => { throw new Error("db down"); }, lease: async () => { throw new Error("db down"); }, report: async () => { throw new Error("db down"); }, release: async () => { throw new Error("db down"); } } as unknown as ConsoleJobStore;
     const open = setup({ store: down });
     await open.runner.tick();
     expect(open.runs).toEqual(["ran"]);
@@ -102,6 +102,91 @@ describe("LeaderJobRunner", () => {
     await f.store.setMode("spend-guard", "observe");
     await f.runner.tick();
     expect(seen).toBe("observe");
+  });
+
+  test("observe takes no lease: the console copy of the job is never refused while the shadow run goes on", async () => {
+    let release!: () => void;
+    let seen = "";
+    const f = setup({ job: { run: (ctx) => { seen = ctx.mode; return new Promise<void>((r) => { release = r; }); } } });
+    await f.store.setMode("spend-guard", "observe");
+    const t = f.runner.tick();
+    await Bun.sleep(30);
+    expect(seen).toBe("observe");
+    expect(f.runner.isRunning("spend-guard")).toBe(true);
+    expect(await f.store.lease("spend-guard", "console:9:cccccccc", 60_000)).toMatchObject({ granted: true, mode: "observe" });
+    release();
+    await t;
+    // The shadow run wrote no lease and no report; the console holder still owns the row.
+    expect((await f.store.list())[0]).toMatchObject({ holder: "console:9:cccccccc", active: true });
+    expect(f.outcomes).toEqual([["spend-guard", "ok"]]);
+  });
+
+  test("a lease shorter than two heartbeats shortens the heartbeat and logs it: the run is not aborted at once", async () => {
+    const store = new MemoryConsoleJobStore();
+    const logs: string[] = [];
+    let aborted = true;
+    const runner = new LeaderJobRunner({
+      store, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 5_000,
+      jobs: [{ name: "gateway-apps", intervalMs: 60_000, timeoutMs: 2_000, run: async ({ signal }) => { await Bun.sleep(20); aborted = signal.aborted; } }],
+    });
+    await runner.tick();
+    expect(aborted).toBe(false);
+    expect(logs.join("")).toContain("heartbeat_clamped");
+  });
+
+  test("a heartbeat that never settles does not hold the run or stop() open", async () => {
+    const inner = new MemoryConsoleJobStore();
+    const logs: string[] = [];
+    const hung = {
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      lease: (j: ConsoleJob, h: string, ttl: number, g?: number) => (g === undefined ? inner.lease(j, h, ttl) : new Promise<never>(() => {})),
+    } as unknown as ConsoleJobStore;
+    const runner = new LeaderJobRunner({
+      store: hung, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 400, heartbeatMs: 40,
+      jobs: [{ name: "gateway-apps", intervalMs: 60_000, timeoutMs: 1_000, run: async () => { await Bun.sleep(60); } }],
+    });
+    const res = await Promise.race([runner.tick().then(() => "done"), Bun.sleep(1_500).then(() => "hung")]);
+    expect(res).toBe("done");
+    expect(runner.isRunning("gateway-apps")).toBe(false);
+    expect(await Promise.race([runner.stop().then(() => "stopped"), Bun.sleep(500).then(() => "stop-hung")])).toBe("stopped");
+    expect(logs.join("")).toContain("heartbeat_abandoned");
+  });
+
+  test("a lease of exactly two heartbeats shortens the heartbeat: a long run is not aborted", async () => {
+    const store = new MemoryConsoleJobStore();
+    const logs: string[] = [];
+    let aborted = true;
+    const runner = new LeaderJobRunner({
+      store, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 200, heartbeatMs: 100,
+      jobs: [{ name: "gateway-apps", intervalMs: 60_000, timeoutMs: 2_000, run: async ({ signal }) => { await Bun.sleep(300); aborted = signal.aborted; } }],
+    });
+    await runner.tick();
+    expect(aborted).toBe(false);
+    expect(logs.join("")).toContain("heartbeat_clamped");
+  });
+
+  test("the default 15 s heartbeat with a 30 s lease is shortened", () => {
+    const logs: string[] = [];
+    new LeaderJobRunner({ store: new MemoryConsoleJobStore(), holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 30_000, jobs: [] });
+    expect(logs.join("")).toContain("heartbeat_clamped");
+  });
+
+  test("a mode flipped to observe between the read and the lease runs as observe and holds no lease", async () => {
+    const inner = new MemoryConsoleJobStore();
+    const flipping = {
+      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner), lease: inner.lease.bind(inner),
+      getMode: async (j: ConsoleJob) => { const m = await inner.getMode(j); await inner.setMode(j, "observe"); return m; },
+    } as unknown as ConsoleJobStore;
+    let seen = "";
+    let during: unknown;
+    const runner = new LeaderJobRunner({
+      store: flipping, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: () => {},
+      jobs: [{ name: "auth-refresh", intervalMs: 60_000, timeoutMs: 5_000, run: async ({ mode }) => { seen = mode; during = (await inner.list())[0]; } }],
+    });
+    await runner.tick();
+    expect(seen).toBe("observe");
+    expect(during).toMatchObject({ active: false });
+    expect((await inner.list())[0]).toMatchObject({ active: false });
   });
 
   test("a heartbeat with a stale generation aborts the run as lost (no takeover of an expired lease)", async () => {
@@ -121,24 +206,28 @@ describe("LeaderJobRunner", () => {
     const inner = new MemoryConsoleJobStore();
     let gate: (() => void) | undefined;
     const slow = {
-      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
       lease: async (job: ConsoleJob, h: string, ttl: number, g?: number) => {
         if (g === undefined) return inner.lease(job, h, ttl);
         await new Promise<void>((r) => { gate = r; });
         return inner.lease(job, h, ttl, g);
       },
     } as unknown as ConsoleJobStore;
-    const f = setup({ store: slow, job: { run: async () => { await Bun.sleep(30); } } });
-    await f.runner.tick();
+    const f = setup({ store: slow, heartbeatMs: 200, job: { run: async () => { await Bun.sleep(260); } } });
+    const t = f.runner.tick();
+    await Bun.sleep(300);
+    // The body has ended and the heartbeat is still waiting: the runner must wait for it before it releases.
+    expect(f.outcomes).toEqual([]);
     gate?.();
-    await Bun.sleep(5);
+    await t;
+    expect(f.outcomes).toEqual([["spend-guard", "ok"]]);
     expect(await inner.lease("spend-guard", "pod-b:2:bbbbbbbb", 60_000)).toMatchObject({ granted: true });
   });
 
   test("the local deadline aborts the run when every heartbeat fails", async () => {
     const inner = new MemoryConsoleJobStore();
     const failing = {
-      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
       lease: async (job: ConsoleJob, h: string, ttl: number, g?: number) => {
         if (g !== undefined) throw new Error("db down");
         return inner.lease(job, h, ttl);
@@ -159,7 +248,7 @@ describe("LeaderJobRunner", () => {
   test("a heartbeat that throws synchronously is caught and the deadline still aborts", async () => {
     const inner = new MemoryConsoleJobStore();
     const throwing = {
-      list: () => inner.list(), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
+      list: () => inner.list(), getMode: inner.getMode.bind(inner), setMode: inner.setMode.bind(inner), release: inner.release.bind(inner), report: inner.report.bind(inner),
       lease: (job: ConsoleJob, h: string, ttl: number, g?: number) => { if (g !== undefined) throw new Error("sync boom"); return inner.lease(job, h, ttl); },
     } as unknown as ConsoleJobStore;
     const logs: string[] = [];
