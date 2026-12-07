@@ -293,6 +293,13 @@ async function grokInstance(id: string, env: InstanceEnv, opts: UsageOptions, ho
   return out;
 }
 
+/** A Grok instance: the ACP registry agent `grok-build` (T3 0.1.14 and later), or the native `grok` driver of T3 before 0.1.14. */
+function isGrokEntry(raw: Record<string, unknown>): boolean {
+  if (raw.driver === "grok") return true;
+  const cfg = raw.config;
+  return raw.driver === "acpRegistry" && isObject(cfg) && cfg.agentId === "grok-build";
+}
+
 /** One result per file of every OpenCode and Grok instance in T3's settings.json. Never writes settings.json. */
 export async function syncT3UsageCredentials(opts: UsageOptions = {}): Promise<UsageResult[]> {
   const home = opts.home ?? homedir();
@@ -311,7 +318,7 @@ export async function syncT3UsageCredentials(opts: UsageOptions = {}): Promise<U
     if (!isObject(raw)) continue;
     try {
       if (raw.driver === "opencode") results.push(...(await opencodeInstance(id, readEnv(raw), opts, home)));
-      else if (raw.driver === "grok") results.push(...(await grokInstance(id, readEnv(raw), opts, home)));
+      else if (isGrokEntry(raw)) results.push(...(await grokInstance(id, readEnv(raw), opts, home)));
     } catch (err) {
       results.push({ id, driver: String(raw.driver), file: "-", status: "failed", detail: (err as Error).message });
     }

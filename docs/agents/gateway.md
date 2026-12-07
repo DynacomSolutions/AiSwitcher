@@ -756,7 +756,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
   To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
   Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
-- **T3 native drivers (owner rule, 3 Dec 2026).** Never swap a T3 provider off its native driver onto a custom or generic ACP driver without explicit owner approval. Keep every provider on its native T3 driver wherever one exists for feature support and parity.
+- **T3 native drivers (owner rule, 3 Dec 2026).** Never swap a T3 provider off its native driver onto a custom or generic ACP driver without explicit owner approval. Keep every provider on its native T3 driver wherever one exists for feature support and parity. Exception (7 Dec 2026): Grok, whose native driver T3 0.1.14 retired (see "Grok on T3 0.1.14").
 - **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
@@ -1312,7 +1312,7 @@ speech call is not a model call); the daily token cap does.
   pick and failover). Any other path under a prefix is sent on as a bare path is. The bare
   prefix names nothing (404). The bare form (an instance whose two variables are the app URL
   itself) keeps its behaviour: every path goes to the chat proxy, and no path selects the xAI
-  API. The built-in grok driver (`t3-grok-<identity>`) keeps the bare app URL. Sources and the
+  API. The bare form was for the earlier built-in grok driver (`t3-grok-<identity>` now uses `/xai/v1`, see "Grok on T3 0.1.14"). Sources and the
   open points: docs/agents/tools-grok-kimi.md, "grok 1.0.79 upstream capture".
 - **codex** `POST /v1/audio/transcriptions` (or `/transcribe`), sent to ChatGPT's
   `backend-api/transcribe` with the multipart body untouched. UNPROVEN live.
@@ -1570,7 +1570,7 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
 
 ### T3 Code ACP agents: a failed turn shows its error (`src/acp/`)
 
-T3 Code runs Kimi through an ACP agent from its registry (`kimi-code`). Z.ai runs the ZCode CLI (see above, it was `glm-acp-agent` until 30 Nov 2026). Grok runs on T3's native `grok` driver (an earlier release also made an ACP twin on `grok-build`; the sync removes it). It
+T3 Code runs Kimi through an ACP agent from its registry (`kimi-code`). Z.ai runs the ZCode CLI (see above, it was `glm-acp-agent` until 30 Nov 2026). Grok runs as the `grok-build` ACP agent (since T3 0.1.14 retired the native `grok` driver, 7 Dec 2026; the old `t3-grok-<x>-acp` twin is removed by the sync). It
 shows a turn as failed, with a message, only when the agent answers `session/prompt` with a JSON-RPC error. Measured on
 18 Nov 2026 with each real agent against a stub provider:
 
@@ -2151,7 +2151,24 @@ windows: [{id, kind, label, usedPercent, resetsAt?}]}]}`. The Limits page shows 
   Tests: `test/gateway/admin-t3-quota.test.ts`, `test/t3/gemini-quota-source.test.ts`.
 - **Not covered.** No live read on a real node before rollout. The figures are the gateway's cached Google readings, so a cold login shows no row until the gateway has read it.
 
-Grok twin removal (owner order, 30 Nov 2026). T3 runs Grok on its native `grok` driver only. The sync removes a leftover
+Grok on T3 0.1.14 (7 Dec 2026). T3 0.1.14 disabled the native `grok` driver (`resolveProviderInstanceEnabled` is false for it; the picker shows
+a stale model as Unavailable). The name "Grok Build" now belongs to T3's `cursor` driver (Cursor SDK, `CURSOR_API_KEY` or a Cursor sign-in,
+Cursor backend model catalogue, a paid Cursor plan): it cannot use a gateway app and the gateway never translates formats, so it is not an
+option. Grok instances (`t3-grok-pool`, `t3-grok-<identity>`) are now `acpRegistry` entries with `config: { source: "registry", agentId:
+"grok-build", commandPath: <launcher or pod shim> }`; the wire stays native xAI through the app. The environment is unchanged
+(`GROK_HOME`, `GROK_AUTH_PATH` on a host, `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`). The native key `binaryPath` is dropped. Both 0.1.13 and
+0.1.14 list `grok-build` as an ACP registry agent, so the generator needs no T3 version switch: one shape serves both, and the stop-gap
+revert to 0.1.13 keeps working. The floor is T3 0.1.14 for the new shape to be the only one that works. The sync migrates an existing native
+`grok` entry in place (also under `--only-missing`), and the usage login reads an `acpRegistry` `grok-build` entry as it read the native one.
+This is a move off a native driver (owner rule of 3 Dec 2026), approved for Grok only because the native driver is gone.
+Adapter dependency (proved by live handshake, grok CLI 1.0.100 and 1.0.106): `grok agent stdio` reads its key from the environment variable
+`XAI_API_KEY` (a login file alone fails with -32000 "Authentication required") and its base URL from `GROK_XAI_API_BASE_URL`. In a pod, the agent-run adapter that T3 starts
+supplies the key. On a host, the AIS launcher reads `$GROK_HOME/token` and exports `XAI_API_KEY` for the grok process. So the instance JSON holds no token and no key variable.
+T3 limits display for an `acpRegistry` Grok entry is unproven: `GROK_AUTH_PATH` stays on host entries for T3's usage reader, which belonged to the native driver. Check it in the eu4 canary. A pod entry is exactly `GROK_HOME` and
+`GROK_XAI_API_BASE_URL`, with `config` keys `source`, `agentId`, `commandPath` only (no `commandArgs`). This shape is not yet run in T3.
+The owner's order of 7 Dec 2026 approves the exception to the 3 Dec 2026 rule, because the native driver is gone.
+
+Grok twin removal (owner order, 30 Nov 2026). Before T3 0.1.14 T3 ran Grok on its native `grok` driver only. The sync removes a leftover
 `t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
 "more than half" guard, because the native instance proves the app list holds that app. If the twin was enabled, the native instance
 becomes enabled in the same run, because the user ran Grok through the twin. After that run the native `enabled` flag is the

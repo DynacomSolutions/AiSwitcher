@@ -138,7 +138,7 @@ describe("dynamic provider registry", () => {
     expect(driverForKind("claude")).toBe("claudeAgent");
     expect(driverForKind("codex")).toBe("codex");
     expect(driverForKind("antigravity")).toBe("antigravity");
-    expect(driverForKind("grok")).toBe("grok");
+    expect(driverForKind("grok")).toBe("acpRegistry");
     expect(driverForKind("opencode", "host")).toBe("opencode");
     expect(driverForKind("opencode", "pod")).toBe("acpRegistry");
     expect(driverForKind("acp-kimi")).toBe("acpRegistry");

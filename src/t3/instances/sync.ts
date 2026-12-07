@@ -222,6 +222,8 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
     apply: async (c, p, url, token) => viaWriter(c, p, url, token, "claude", { source: await claudeSource(c, p.id) }),
   },
   grok: {
+    // A native `grok` entry (T3 before 0.1.14) migrates in place to the `acpRegistry` entry, also under `onlyMissing`.
+    isLegacyEntry: (entry) => obj(entry)?.driver === "grok",
     // A pod runs the real grok in the agent pod through the agent-run shim: the entry names the shim, no launcher and no token.
     apply: (c, p, url, token) => viaWriter(c, p, url, token, "grok", c.flavour === "pod" ? { agentPod: true } : {}),
   },
@@ -695,7 +697,8 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
   const legacyTargetOf = (id: string): string | undefined => legacyTwinTarget(id, instancesOf(c)[id]);
   const twinOf = (id: string): string | undefined => {
     const legacy = legacyTargetOf(id);
-    if (legacy !== undefined) return keep.has(legacy) ? legacy : undefined;
+    // A planned id is an instance in its own right (an identity named `*-acp`), never a legacy twin.
+    if (legacy !== undefined) return !keep.has(id) && keep.has(legacy) ? legacy : undefined;
     return alternateFormTarget(id, keep);
   };
   // With onlyMissing, retain both existing IDs even when Gemini repairs the selected entry.

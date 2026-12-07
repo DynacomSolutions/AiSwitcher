@@ -52,7 +52,7 @@ describe("syncT3Instances", () => {
     expect(s.theme).toBe("dark");
     expect(s.providerInstances[POOL_CLAUDE].driver).toBe("claudeAgent");
     expect(s.providerInstances["codex-pool"].driver).toBe("codex");
-    expect(s.providerInstances["t3-grok-pool"].driver).toBe("grok");
+    expect(s.providerInstances["t3-grok-pool"]).toMatchObject({ driver: "acpRegistry", config: { source: "registry", agentId: "grok-build" } });
     expect(s.providerInstances["t3-opencode-pool"].driver).toBe("opencode");
     const kimi = s.providerInstances["t3-kimi-pool-acp"];
     expect(kimi).toMatchObject({ driver: "acpRegistry", enabled: true, config: { source: "registry", agentId: "kimi-code" } });
