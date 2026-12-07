@@ -380,6 +380,22 @@ describe("Grok voice websockets and browser subprotocol auth", () => {
     expect(upgrades).toHaveLength(0);
   });
 
+  test("query-string token is rejected with 401 even alongside a valid Sec-WebSocket-Protocol token", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "gvoice", provider: "grok", style: "openai" });
+    const res = await fetch(`http://127.0.0.1:${g.port}/gvoice/xai/v1/realtime?token=${encodeURIComponent(token.value)}`, {
+      headers: {
+        upgrade: "websocket",
+        connection: "Upgrade",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": WS_KEY,
+        "sec-websocket-protocol": `xai-client-secret.${token.value}, realtime`,
+      },
+    });
+    expect(res.status).toBe(401);
+    expect(upgrades).toHaveLength(0);
+  });
+
   test("logRealtimeUpgrade emits real provider and route for grok:realtime, grok:stt and grok:tts", async () => {
     const { logRealtimeUpgrade } = await import("../../src/gateway/realtime-proxy.ts");
     const lines: Array<Record<string, unknown>> = [];

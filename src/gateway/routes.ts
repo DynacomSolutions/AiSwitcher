@@ -229,6 +229,7 @@ export function grokHostOf(n: ReturnType<typeof normalisePath>): { base: string;
  * `/chat/completions` takes the model path (ledger, caps, pool pick and failover).
  */
 function grokHostRoute(m: string, path: string, orig: string, base: string): Route {
+  if (/^(?:\/v1)?\/realtime\/client_secrets(?:\/|$)/.test(path)) return { kind: "deny", status: 403 };
   if (m === "GET") {
     const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
     if (models) return { kind: "upstream", url: `${base}/models${models[1] ?? ""}`, side: true, models: models[1] === undefined ? "list" : "one" };
@@ -236,7 +237,6 @@ function grokHostRoute(m: string, path: string, orig: string, base: string): Rou
     if (/^(?:\/v1)?\/api-key$/.test(path)) return { kind: "upstream", url: `${base}/api-key`, side: true };
   }
   if (m === "POST") {
-    if (/^(?:\/v1)?\/realtime\/client_secrets(?:\/|$)/.test(path)) return { kind: "deny", status: 403 };
     if (/^(?:\/v1)?\/tokenize-text$/.test(path)) return { kind: "upstream", url: `${base}/tokenize-text`, side: true };
     if (base === GROK_XAI_BASE) {
       const speech = /^(?:\/v1)?\/(stt|tts)$/.exec(path);
@@ -265,7 +265,7 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const m = method.toUpperCase();
   const strip = stripTrailingSlash;
   const { orig, n, path: classified } = classifiedPath(rest);
-  const strict = provider === "claude" || provider === "codex";
+  const strict = provider === "claude" || provider === "codex" || provider === "grok";
   // The gateway's own meta path, for every provider and every style (`anthropic`, `openai`, `gemini`), before any provider table: never forwarded upstream.
   if (classified === APP_STYLE_PATH) return m === "GET" ? { kind: "serve", name: "app-style" } : { kind: "deny", status: 404 };
   if (provider === "gemini") {
@@ -389,6 +389,7 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
       return { kind: "account", op: orgSegmentIndex(path.split("/")) >= 0 ? "claude-org" : "forward", url: `https://api.anthropic.com${orig}`, ...(CLAUDE_UNCOUNTED.test(path) ? { count: false as const } : {}) };
     }
   }
+  if (provider === "grok" && /^(?:\/v1)?\/realtime\/client_secrets(?:\/|$)/.test(path)) return { kind: "deny", status: 403 };
   if (m === "POST") {
     if (provider === "kimi") {
       const k = /^(?:\/v1)?\/(search|fetch)$/.exec(path);
@@ -399,7 +400,6 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
       if (/^(?:\/api\/codex|\/wham)?\/rate-limit-reset-credits\/consume$/.test(path)) return { kind: "account", op: "codex-consume", url: `${CODEX_BACKEND}/wham/rate-limit-reset-credits/consume` };
     }
     if (provider === "grok") {
-      if (/^(?:\/v1)?\/realtime\/client_secrets(?:\/|$)/.test(path)) return { kind: "deny", status: 403 };
       const speech = /^(?:\/v1)?\/(stt|tts)$/.exec(path);
       if (speech) return { kind: "upstream", url: `${GROK_XAI_BASE}/${speech[1]}`, side: true, refreshOn401: true };
     }

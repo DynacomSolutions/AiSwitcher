@@ -2675,7 +2675,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // Retain only the two client flags for a diagnostic after the response ends.
   const upstreamType = up.headers.get("content-type") ?? "";
   // Binary audio / octet-stream responses (e.g. TTS audio) carry no JSON/SSE usage payloads and must never trigger tap_miss.
-  const binaryResponse = /^(?:audio\/|application\/octet-stream\b)/i.test(upstreamType.trim());
+  const ct = upstreamType.trim();
+  const binaryResponse = /^audio\//i.test(ct) || (side && /^application\/octet-stream\b/i.test(ct));
   const observeShape = up.status >= 200 && up.status < 300 && !plainCall && !fileUpload && !binaryResponse;
   const requestFlags = observeShape
     ? outgoingUsage?.flags ?? streamUsage(body.kind === "buffered" ? body.bytes : undefined).flags
