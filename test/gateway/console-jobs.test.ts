@@ -104,6 +104,14 @@ describe("console job lease routes: duplicate holders, tokens, modes, errors", (
     expect(await (await call("POST", "/console-jobs/gateway-apps/lease", { holder: "pod-a", ttlMs: 30_000 })).json()).toMatchObject({ granted: true, mode: "observe" });
   });
 
+  test("PUT mode without a token or with a wrong token is 401 and the mode does not change", async () => {
+    const { call, jobs } = setup();
+    expect((await call("PUT", "/console-jobs/pool-swap/mode", { mode: "observe" }, null)).status).toBe(401);
+    expect((await call("PUT", "/console-jobs/pool-swap/mode", { mode: "observe" }, "wrong-SYNTHETIC_FIXTURE-token")).status).toBe(401);
+    expect(await jobs.list()).toEqual([]);
+    expect(await jobs.getMode("pool-swap")).toBe("on");
+  });
+
   test("a store failure answers 503, is logged and counted", async () => {
     const lines: string[] = [];
     const orig = console.error;
