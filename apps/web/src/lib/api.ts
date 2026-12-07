@@ -52,6 +52,14 @@ import type {
   UsageResponse,
   UsageSeriesResponse,
   GatewayOnlyTool,
+  VoiceCodexOfferResponse,
+  VoiceCodexVoicesResponse,
+  VoiceConfigResponse,
+  VoiceProviderId,
+  VoiceSessionResponse,
+  VoiceT3EnvironmentsResponse,
+  VoiceT3ThreadDetailResponse,
+  VoiceT3ThreadsResponse,
 } from "@/types/api";
 
 const TOKEN_STORAGE_KEY = "ais_console_token";
@@ -342,6 +350,36 @@ export const api = {
   saveFile: (root: string, path: string, content: string) =>
     request<unknown>("/api/files/file", { method: "PUT", body: { root, path, content } }),
   runBackup: () => request<{ summary?: string }>("/api/files/backup", { method: "POST" }),
+
+  getVoiceConfig: () => request<VoiceConfigResponse>("/api/voice/config"),
+  getVoiceCodexVoices: (app?: string) =>
+    request<VoiceCodexVoicesResponse>(withParams("/api/voice/codex/voices", { app })),
+  getVoiceT3Environments: () => request<VoiceT3EnvironmentsResponse>("/api/voice/t3/environments"),
+  getVoiceT3Threads: (params: { environmentId?: string; q?: string; limit?: number } = {}) =>
+    request<VoiceT3ThreadsResponse>(
+      withParams("/api/voice/t3/threads", {
+        environmentId: params.environmentId,
+        q: params.q,
+        limit: params.limit ? String(params.limit) : undefined,
+      }),
+    ),
+  getVoiceT3Thread: (id: string, params: { environmentId?: string; after?: string; limit?: number } = {}) =>
+    request<VoiceT3ThreadDetailResponse>(
+      withParams(`/api/voice/t3/threads/${encodeURIComponent(id)}`, {
+        environmentId: params.environmentId,
+        after: params.after,
+        limit: params.limit ? String(params.limit) : undefined,
+      }),
+    ),
+  sendVoiceT3Message: (id: string, body: { text: string; environmentId?: string; agentName?: string }) =>
+    request<{ ok: true; messageId?: string; sentAt: string }>(
+      `/api/voice/t3/threads/${encodeURIComponent(id)}/send`,
+      { method: "POST", body },
+    ),
+  createVoiceSession: (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) =>
+    request<VoiceSessionResponse>("/api/voice/session", { method: "POST", body }),
+  exchangeVoiceCodexOffer: (body: { sdp: string; model?: string; voice?: string; app?: string }) =>
+    request<VoiceCodexOfferResponse>("/api/voice/codex/offer", { method: "POST", body }),
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */

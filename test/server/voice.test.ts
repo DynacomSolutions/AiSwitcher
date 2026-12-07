@@ -1,0 +1,289 @@
+import { describe, expect, test } from "bun:test";
+import { createApp } from "../../src/server/app.ts";
+import type { VoiceRoutesDeps } from "../../src/server/voice.ts";
+
+const CONSOLE_TOKEN = "console-SYNTHETIC_FIXTURE-token";
+const ADMIN_TOKEN = "admin-SYNTHETIC_FIXTURE-secret";
+const INSTANCE_TOKEN = "inst-SYNTHETIC_FIXTURE-short";
+const T3_TOKEN = "t3-SYNTHETIC_FIXTURE-token";
+
+function makeApp(voice?: VoiceRoutesDeps) {
+  return createApp({
+    token: CONSOLE_TOKEN,
+    port: 47291,
+    startedAt: Date.now(),
+    peerAddress: "127.0.0.1",
+    peerPort: 50000,
+    peerUid: () => process.getuid?.(),
+    voice,
+  });
+}
+
+function authedHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Host: "127.0.0.1:47291",
+    Authorization: `Bearer ${CONSOLE_TOKEN}`,
+    ...extra,
+  };
+}
+
+describe("voice console API", () => {
+  test("GET /api/voice/config degrades gracefully when gateway and T3 are unconfigured", async () => {
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      t3Config: async () => undefined,
+    });
+
+    const res = await app.request("/api/voice/config", { headers: authedHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      providers: Array<{ id: string; voices: string[]; models: string[] }>;
+      gatewayConfigured: boolean;
+      gatewayProxyUrl: string | null;
+      apps: unknown[];
+      t3: { configured: boolean; note?: string };
+    };
+    expect(body.gatewayConfigured).toBe(false);
+    expect(body.gatewayProxyUrl).toBeNull();
+    expect(body.apps).toEqual([]);
+    expect(body.t3.configured).toBe(false);
+    expect(body.t3.note).toContain("AIS_T3_API_URL");
+    expect(body.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex"]);
+    expect(body.providers.find((p) => p.id === "grok")?.voices).toEqual(["Eve", "Ara", "Rex", "Sal", "Leo"]);
+    expect(body.providers.find((p) => p.id === "gemini")?.models).toEqual([
+      "models/gemini-4-hydrogen",
+      "models/gemini-3.5-flash-lite",
+      "models/gemini-omni-1.2-flash",
+    ]);
+    expect(body.providers.find((p) => p.id === "codex")?.models).toEqual(["gpt-realtime-1.5"]);
+  });
+
+  test("POST /api/voice/session enforces X-AIS-Console: 1 and issues short-lived tokens for all 3 providers", async () => {
+    const mintedFor: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [
+            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+            { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+            { name: "revoked-grok", provider: "grok", target: { kind: "pool" }, state: "revoked" },
+          ],
+        });
+      }
+      const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
+      if (mintMatch && init?.method === "POST") {
+        mintedFor.push(decodeURIComponent(mintMatch[1]));
+        return Response.json({
+          token: `${INSTANCE_TOKEN}-${mintMatch[1]}`,
+          expiresAt: "2026-12-08T12:00:00.000Z",
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      t3Config: async () => undefined,
+      fetch: mockFetch,
+    });
+
+    // Missing CSRF header must be rejected with 403
+    const csrfRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ provider: "grok" }),
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // Grok Realtime WebSocket session
+    const grokRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "grok", voice: "Rex" }),
+    });
+    expect(grokRes.status).toBe(200);
+    const grokBody = (await grokRes.json()) as { session: Record<string, string> };
+    expect(grokBody.session.transport).toBe("websocket");
+    expect(grokBody.session.url).toBe("wss://gw.example.com/gateway/agents-grok/xai/v1/realtime");
+    expect(grokBody.session.voice).toBe("Rex");
+    expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-agents-grok`);
+    expect(grokBody.session.token).not.toBe(ADMIN_TOKEN);
+
+    // Gemini Live WebSocket session
+    const geminiRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "gemini", model: "models/gemini-3.5-flash-lite" }),
+    });
+    expect(geminiRes.status).toBe(200);
+    const geminiBody = (await geminiRes.json()) as { session: Record<string, string> };
+    expect(geminiBody.session.transport).toBe("websocket");
+    expect(geminiBody.session.url).toBe("wss://gw.example.com/gateway/agents-gemini/v1beta/live");
+    expect(geminiBody.session.model).toBe("models/gemini-3.5-flash-lite");
+
+    // Codex Realtime WebRTC session
+    const codexRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "codex", model: "gpt-realtime-1.5", voice: "coral" }),
+    });
+    expect(codexRes.status).toBe(200);
+    const codexBody = (await codexRes.json()) as { session: Record<string, string> };
+    expect(codexBody.session.transport).toBe("webrtc");
+    expect(codexBody.session.url).toBe("https://gw.example.com/gateway/agents-codex/realtime/calls");
+    expect(codexBody.session.voicesUrl).toBe("https://gw.example.com/gateway/agents-codex/settings/voices");
+    expect(codexBody.session.voice).toBe("coral");
+    expect(mintedFor).toEqual(["agents-grok", "agents-gemini", "agents-codex"]);
+  });
+
+  test("T3 environment, thread list, thread detail, and thread send endpoints sync cleanly", async () => {
+    const sentPayloads: Array<{ url: string; body: unknown }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://t3.example.com/api/environments") {
+        return Response.json({
+          environments: [{ id: "env-hq", name: "hq0", kind: "linux", status: "online" }],
+        });
+      }
+      if (url.startsWith("https://t3.example.com/api/threads?")) {
+        return Response.json({
+          threads: [
+            {
+              id: "thr-1",
+              title: "Build voice console",
+              environmentId: "env-hq",
+              updatedAt: "2026-12-08T04:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.startsWith("https://t3.example.com/api/threads/thr-1?")) {
+        return Response.json({
+          thread: { id: "thr-1", title: "Build voice console", environmentId: "env-hq" },
+          messages: [
+            { id: "m1", role: "user", text: "Build the voice page" },
+            { id: "m2", role: "assistant", text: "Starting implementation now." },
+          ],
+        });
+      }
+      if (url === "https://t3.example.com/api/threads/thr-1/send" && init?.method === "POST") {
+        sentPayloads.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
+        return Response.json({ ok: true, messageId: "m3" });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      t3Config: async () => ({
+        apiUrl: "https://t3.example.com",
+        token: T3_TOKEN,
+        webUrl: "https://t3.example.com",
+      }),
+      fetch: mockFetch,
+    });
+
+    const envsRes = await app.request("/api/voice/t3/environments", { headers: authedHeaders() });
+    expect(envsRes.status).toBe(200);
+    const envsBody = (await envsRes.json()) as {
+      configured: boolean;
+      environments: Array<{ id: string; name: string; kind?: string; status?: string; webUrl?: string }>;
+    };
+    expect(envsBody.configured).toBe(true);
+    expect(envsBody.environments).toEqual([
+      { id: "env-hq", name: "hq0", kind: "linux", status: "online", webUrl: "https://t3.example.com" },
+    ]);
+
+    const threadsRes = await app.request("/api/voice/t3/threads?environmentId=env-hq", { headers: authedHeaders() });
+    expect(threadsRes.status).toBe(200);
+    const threadsBody = (await threadsRes.json()) as { threads: Array<{ id: string; webUrl: string }> };
+    expect(threadsBody.threads).toHaveLength(1);
+    expect(threadsBody.threads[0].webUrl).toBe("https://t3.example.com/threads/thr-1?environmentId=env-hq");
+
+    const detailRes = await app.request("/api/voice/t3/threads/thr-1?environmentId=env-hq", { headers: authedHeaders() });
+    expect(detailRes.status).toBe(200);
+    const detailBody = (await detailRes.json()) as {
+      messages: Array<{ id: string; role: string; text: string }>;
+      cursor: string;
+    };
+    expect(detailBody.messages).toHaveLength(2);
+    expect(detailBody.cursor).toBe("m2");
+
+    // Mutating send without X-AIS-Console fails with 403
+    const noCsrf = await app.request("/api/voice/t3/threads/thr-1/send", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ text: "Run tests" }),
+    });
+    expect(noCsrf.status).toBe(403);
+
+    // Mutating send with X-AIS-Console succeeds
+    const sendRes = await app.request("/api/voice/t3/threads/thr-1/send", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ text: "Run tests", environmentId: "env-hq", agentName: "Grok Eve" }),
+    });
+    expect(sendRes.status).toBe(200);
+    const sendBody = (await sendRes.json()) as { ok: boolean; messageId: string };
+    expect(sendBody.ok).toBe(true);
+    expect(sendBody.messageId).toBe("m3");
+    expect(sentPayloads).toEqual([
+      {
+        url: "https://t3.example.com/api/threads/thr-1/send",
+        body: { text: "Run tests", environmentId: "env-hq", source: "ais-voice:Grok Eve" },
+      },
+    ]);
+  });
+
+  test("Codex voices and WebRTC offer endpoints proxy through gateway with short-lived token", async () => {
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+        return Response.json({ voices: [{ id: "marin" }, { id: "cedar" }] });
+      }
+      if (url.startsWith("https://gw.example.com/gateway/agents-codex/realtime/calls") && init?.method === "POST") {
+        return new Response("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", {
+          status: 200,
+          headers: { "content-type": "application/sdp" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      t3Config: async () => undefined,
+      fetch: mockFetch,
+    });
+
+    const voicesRes = await app.request("/api/voice/codex/voices", { headers: authedHeaders() });
+    expect(voicesRes.status).toBe(200);
+    const voicesBody = (await voicesRes.json()) as { voices: string[]; source: string };
+    expect(voicesBody).toEqual({ voices: ["marin", "cedar"], source: "gateway" });
+
+    const offerRes = await app.request("/api/voice/codex/offer", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ sdp: "v=0\r\n", model: "gpt-realtime-1.5", voice: "marin" }),
+    });
+    expect(offerRes.status).toBe(200);
+    const offerBody = (await offerRes.json()) as { sdp: string; app: string; voice: string };
+    expect(offerBody.sdp).toContain("v=0");
+    expect(offerBody.app).toBe("agents-codex");
+    expect(offerBody.voice).toBe("marin");
+  });
+});
