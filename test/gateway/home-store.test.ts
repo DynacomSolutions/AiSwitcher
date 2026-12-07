@@ -150,7 +150,7 @@ if (!url && process.env.CI && !optOut) {
       await store.put(".claude/identities.json", Buffer.from('{"store":true}'), { account: null, kind: "registry", expectedVersion: null });
       await store.put(LOGIN, Buffer.from(grant("r5", 2_000_000_500_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
       await store.put(".opencode/identities/o1/data/opencode/ais-gateway-key.json", Buffer.from("{}"), { account: "opencode/o1", kind: "derived", expectedVersion: null });
-      const m = new HomeMirror(store, { home: h, fileStore: true });
+      const m = new HomeMirror(store, { home: h, fileStore: true, journalShowsRotatedOut: async () => true });
       await m.pullAll();
       expect(await readFile(join(h, ".claude/identities.json"), "utf8")).toBe('{"host":true}');
       expect((await store.get([".claude/identities.json"]))[0]!.content.toString()).toBe('{"host":true}');
