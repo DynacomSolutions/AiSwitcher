@@ -70,12 +70,22 @@ export function resetFromText(text: string, nowMs: number): Date | undefined {
   return Number.isNaN(at.getTime()) || at.getTime() <= nowMs || at.getTime() > nowMs + MAX_RESET_MS ? undefined : at;
 }
 
+/** Fallback reset time from a kimi-code retry notice (`in 302698s · ...`) when 240-char truncation clips `Resets at`. */
+export function resetFromRetryDelay(text: string, nowMs: number): Date | undefined {
+  const m = /(?:^|[\n·]\s*)in (\d+)s(?=\s*·)/.exec(text);
+  if (!m) return undefined;
+  const ms = Number(m[1]) * 1000;
+  return !Number.isFinite(ms) || ms <= IN_TURN_LIMIT_MIN_MS || ms > MAX_RESET_MS ? undefined : new Date(nowMs + ms);
+}
+
 export interface LimitFailure {
   /** The text the client would show. */
   text: string;
   status?: number;
   /** Agent error code (`provider.rate_limit`) or the JSON-RPC error code as text. */
   code?: string;
+  /** Explicit reset time when the agent truncated its trailing `Resets at <ISO>Z` text. */
+  resetAt?: Date;
 }
 
 const USAGE_LIMIT_TEXT = /(?:you['’]ve hit your (?:\d+(?:\.\d+)?[- ]hour|weekly|usage|rate) limit|usage limit (?:reached|exhausted)|subscription (?:usage )?limit (?:reached|exhausted))/i;
@@ -230,6 +240,10 @@ export class LimitSnoozer {
     this.endpoints.set(sessionId, endpoint);
   }
 
+  getEndpoint(sessionId: string): McpEndpoint | undefined {
+    return this.endpoints.get(sessionId);
+  }
+
   /** Never throws and never waits for the MCP calls: the caller's answer to the client must not be delayed. */
   onFailure(sessionId: string, failure: LimitFailure): void {
     try {
@@ -258,7 +272,12 @@ export class LimitSnoozer {
   onInTurnLimit(sessionId: string, failure: LimitFailure): boolean {
     try {
       if (!isLimitFailure(failure)) return false;
-      const reset = resetFromText(failure.text, this.nowMs());
+      const nowMs = this.nowMs();
+      const reset =
+        resetFromText(failure.text, nowMs) ??
+        (failure.resetAt && !Number.isNaN(failure.resetAt.getTime()) && failure.resetAt.getTime() > nowMs && failure.resetAt.getTime() <= nowMs + MAX_RESET_MS
+          ? failure.resetAt
+          : undefined);
       if (!reset) return false;
       const endpoint = this.endpoints.get(sessionId);
       if (!endpoint) {

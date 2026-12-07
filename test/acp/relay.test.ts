@@ -473,6 +473,102 @@ describe("in-turn limit from session/update stream (remote pod without wire.json
     expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
   });
 
+  test("kimi-code 2.9.0 ACP notice update (title + description) snoozes, cancels and resumes across session/resume, session/load and session/fork", async () => {
+    const LIVE_NOW = Date.parse("2026-12-07T15:26:47.553Z");
+    const LIVE_DESCRIPTION =
+      `in 302698s · rate_limit · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at ${RESET}.`;
+    const stdioServer = {
+      name: "t3-code",
+      command: "t3",
+      args: ["acp-mcp-bridge"],
+      env: [
+        { name: "T3_ACP_MCP_ENDPOINT", value: EP.url },
+        { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization },
+      ],
+    };
+    const modes: Array<"resume" | "load" | "fork"> = ["resume", "load", "fork"];
+    for (const mode of modes) {
+      const calls: Array<[string, Record<string, unknown>]> = [];
+      const caller: McpCaller = {
+        async call(_e, tool, args) {
+          calls.push([tool, args]);
+          if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+          if (tool === "t3_thread_read") return { thread: { relationshipToParent: null } };
+          return {};
+        },
+      };
+      const limit = new LimitSnoozer({ caller, now: () => LIVE_NOW, log: () => {} });
+      const toAgent: string[] = [];
+      const r = new AcpRelay({ limit, toAgent: (l) => toAgent.push(l), now: () => LIVE_NOW });
+      let sid = "s-live";
+      if (mode === "fork") {
+        r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [stdioServer] } }));
+        await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s-parent" } }));
+        r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/fork", params: { sessionId: "s-parent", cwd: "/x" } }));
+        await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-forked" } }));
+        sid = "s-forked";
+      } else {
+        r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: `session/${mode}`, params: { sessionId: sid, cwd: "/x", mcpServers: [stdioServer] } }));
+      }
+      r.fromClient(prompt(3, sid));
+      // Exact wire shape emitted by kimi-code 2.9.0 retryingToSessionUpdate() when notices capability is negotiated.
+      const noticeLine = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "notice",
+            severity: "warning",
+            title: "Model request failed; retrying (attempt 2)",
+            description: LIVE_DESCRIPTION,
+          },
+        },
+      });
+      const out = await r.fromAgent(noticeLine);
+      expect(out.length).toBe(2);
+      expect(out[0]).toBe(noticeLine);
+      expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(RESET));
+      expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sid } });
+      await tick();
+      expect(calls.map((c) => c[0])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+      expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: RESET });
+      expect(calls[1]![1]).toMatchObject({ bindToCurrentThread: true, schedule: { type: "once", runAt: "2026-12-11T03:32:15.000Z" } });
+      expect(await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } }))).toEqual([
+        JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } }),
+      ]);
+    }
+  });
+
+  test("kimi-code 2.9.0 240-char truncated retry notice falls back to in <N>s delay", async () => {
+    const { r, calls, toAgent } = streamRelay();
+    r.fromClient(prompt(1));
+    // kimi-code caps description at 240 chars (`${detail.slice(0, 239)}…`), which can clip the trailing Resets at timestamp.
+    const truncated =
+      "in 356471s · APIProviderRateLimitError · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec; (reset after 99h 1m)). Resets at 2026-12-11T03:3…";
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Model request failed; retrying (attempt 2)",
+          description: truncated,
+        },
+      },
+    });
+    const expectedReset = new Date(NOW + 356471 * 1000).toISOString();
+    const out = await r.fromAgent(line);
+    expect(out.length).toBe(2);
+    expect(out[0]).toBe(line);
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(expectedReset));
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+    await tick();
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: expectedReset });
+  });
+
   test("long usage-limit retry in system_notice fields snoozes, cancels and suppresses empty-turn notice", async () => {
     const payloads: Array<Record<string, unknown>> = [
       { sessionUpdate: "system_notice", message: RETRY_TEXT },
@@ -522,10 +618,15 @@ describe("in-turn limit from session/update stream (remote pod without wire.json
 
     const cases: Array<{ open: boolean; update: Record<string, unknown> }> = [
       { open: true, update: { sessionUpdate: "system_notice", message: shortRetry } },
+      { open: true, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: `in 45s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic). Resets at ${shortReset}.` } },
+      { open: true, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: "in 45s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic)…" } },
+      { open: true, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: "in 300s · internal_error · 500 · Internal server error" } },
       { open: true, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: shortRetry } } },
       { open: true, update: { sessionUpdate: "system_notice", message: nonLimit } },
       { open: false, update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+      { open: false, update: { sessionUpdate: "notice", severity: "warning", title: "Model request failed; retrying (attempt 2)", description: `in 356471s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic). Resets at ${RESET}.` } },
       { open: true, update: { sessionUpdate: "tool_call_update", content: { type: "text", text: RETRY_TEXT } } },
+      { open: true, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: RETRY_TEXT } } },
     ];
     for (const c of cases) {
       const { r, calls, toAgent } = streamRelay();

@@ -77,7 +77,11 @@ async function lastTurnEnd(path: string, from: number): Promise<TurnEnd | undefi
   return undefined;
 }
 
-/** The newest `turn.step.retrying` line of `path` at or after byte `from`, as a parsed object. */
+/**
+ * The newest `turn.step.retrying` line of `path` at or after byte `from`, as a parsed object.
+ * Note: kimi-code 2.9.0 marks `TurnStepRetrying` non-durable (`durable = false`), so it does not write this event to
+ * `wire.jsonl`. Stream detection in `relay.ts` handles 2.9.0+, and this log reader stays as a fallback for older builds.
+ */
 async function lastStepRetry(path: string, from: number): Promise<Json | undefined> {
   const lines = await tailLines(path, from);
   for (let i = lines.length - 1; i >= 0; i--) {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { endpointFromServers, isLimitFailure, LimitSnoozer, mcpCaller, RESUME_DELAY_MS, RESUME_PROMPT, resetFromText, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
+import { endpointFromServers, isLimitFailure, LimitSnoozer, mcpCaller, RESUME_DELAY_MS, RESUME_PROMPT, resetFromRetryDelay, resetFromText, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { AcpRelay, type TurnFailure } from "../../src/acp/relay.ts";
 
 const NOW = Date.parse("2026-11-20T12:00:00Z");
@@ -66,6 +66,19 @@ describe("resetFromText", () => {
       "Model request failed; retrying (attempt 2)\nin 356471s · rate_limit · 429 · You've hit your usage limit (AIS gateway: no pool member has headroom below the reserve; resets 10:32 ICT Fri 11 Dec, 03:32 GMT Fri 11 Dec). Resets at 2026-12-11T03:31:45.000Z.";
     expect(isLimitFailure({ text })).toBe(true);
     expect(resetFromText(text, now)?.toISOString()).toBe("2026-12-11T03:31:45.000Z");
+  });
+  test("resetFromRetryDelay parses long kimi-code retry delays when Resets at was clipped", () => {
+    const now = Date.parse("2026-12-07T15:26:47.000Z");
+    const noticeText =
+      "Model request failed; retrying (attempt 2)\nin 302698s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic)…";
+    const chunkText =
+      "Model request failed; retrying (attempt 2) · in 302698s · rate_limit · 429 · You've hit your usage limit (AIS gateway: synthetic)…";
+    const expected = new Date(now + 302698 * 1000).toISOString();
+    expect(resetFromRetryDelay(noticeText, now)?.toISOString()).toBe(expected);
+    expect(resetFromRetryDelay(chunkText, now)?.toISOString()).toBe(expected);
+    expect(resetFromRetryDelay("in 45s · rate_limit · 429 · You've hit your usage limit", now)).toBeUndefined();
+    expect(resetFromRetryDelay("in 9999999s · rate_limit · 429 · You've hit your usage limit", now)).toBeUndefined();
+    expect(resetFromRetryDelay("immediately · rate_limit · 429 · You've hit your usage limit", now)).toBeUndefined();
   });
 });
 
@@ -201,6 +214,15 @@ describe("in-turn limit snooze", () => {
     await tick();
     expect(calls.map((c) => c[1])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read", "delete_scheduled_task"]);
     expect(logs[0]).toContain("subagent");
+  });
+  test("onInTurnLimit accepts explicit resetAt when trailing Resets at was truncated", async () => {
+    const { limit, calls } = setup();
+    limit.setEndpoint("s1", EP);
+    const resetAt = new Date(Date.parse(RESET));
+    expect(limit.onInTurnLimit("s1", { text: "in 10800s · rate_limit · 429 · You've hit your usage limit (SYNTHETIC_FIXTURE)…", resetAt })).toBe(true);
+    await tick();
+    expect(calls.map((c) => c[1])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+    expect(calls[0]![2]).toEqual({ action: "snooze", snoozedUntil: "2026-11-20T15:00:00.000Z" });
   });
   test("no reset, a non-limit failure, or no endpoint: nothing happens", async () => {
     const { limit, calls } = setup();
