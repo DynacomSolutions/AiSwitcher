@@ -20,8 +20,8 @@ import { googleError, parseGeminiListPath, parsePublicCall } from "./gemini-wire
 /** What a row does with a request. */
 export type SurfaceVerdict = "pass" | "refuse";
 
-/** How a passed route is served: `list` (the live pool list), `model-call` (public model method), `code-assist` (a Code Assist method as agy sends it). */
-export type SurfaceKind = "list" | "model-call" | "code-assist";
+/** How a passed route is served: `list` (the live pool list), `model-call` (public model method), `code-assist` (a Code Assist method as agy sends it), `live` (WebSocket-to-gRPC bridge). */
+export type SurfaceKind = "list" | "model-call" | "code-assist" | "live";
 
 export interface SurfaceRow {
   /** Short family name (also the `family` of a refusal). */
@@ -67,6 +67,8 @@ export const SURFACE: readonly SurfaceRow[] = [
   { family: "count", verdict: "pass", api: "public", http: "POST", route: "/{v1|v1beta}/models/{model}:countTokens", shape: "verb", collection: "models", verb: "countTokens", versions: PUBLIC_V, kind: "model-call", upstream: "countTokens", enforcement: "app token, member pick, live model bound; no usage tokens counted; no project in the envelope (contract table)" },
   { family: "models", verdict: "pass", api: "public", http: "GET", route: "/{v1|v1beta}/models and /models (query pageSize, pageToken ignored)", shape: "collection", collection: "models", versions: LIST_V, kind: "list", upstream: "fetchAvailableModels", enforcement: "app token; the live pool list, never a static list" },
   { family: "model", verdict: "pass", api: "public", http: "GET", route: "/{v1|v1beta}/models/{model} and /models/{model}", shape: "item", collection: "models", versions: LIST_V, kind: "list", upstream: "fetchAvailableModels", enforcement: "app token; cut from the live pool list" },
+  { family: "live", verdict: "pass", api: "public", http: "GET", route: "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", shape: "deep", collection: "ws", has: "google.ai.generativelanguage.v1beta.generativeservice.bidigeneratecontent", kind: "live", upstream: "BidiGenerateContent", enforcement: "app token, daily cap, member pick and pre-setupComplete failover; WebSocket-to-gRPC bridge to aicode.googleapis.com" },
+  { family: "live", verdict: "pass", api: "public", http: "GET", route: "/v1beta/live", shape: "collection", collection: "live", versions: ["v1beta"], kind: "live", upstream: "BidiGenerateContent", enforcement: "app token, daily cap, member pick and pre-setupComplete failover; WebSocket-to-gRPC bridge to aicode.googleapis.com" },
 
   // REFUSE on Code Assist: the account writes that are not in the normal path of agy. Everything else on /v1internal keeps the behaviour of main (below).
   { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:onboardUser", shape: "verb", verb: "onboardUser", upstream: "-", enforcement: "refused 403", slug: "account_change", reason: "This call changes the member account, so an app cannot make it." },
@@ -104,8 +106,13 @@ export const SURFACE: readonly SurfaceRow[] = [
   { family: "embeddings", verdict: "refuse", api: "public", http: "*", route: "(same)", shape: "verb", verb: "asyncBatchEmbedContent", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_embeddings", reason: "Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it." },
   { family: "predict", verdict: "refuse", api: "public", http: "*", route: "/{version}/models/{model}:predict", shape: "verb", verb: "predict", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_predict", reason: "Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it." },
   { family: "predict", verdict: "refuse", api: "public", http: "*", route: "/{version}/models/{model}:predictLongRunning", shape: "verb", verb: "predictLongRunning", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_predict", reason: "Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it." },
-  { family: "live", verdict: "refuse", api: "public", http: "*", route: "/ws/... (Live API, bidirectional WebSocket)", shape: "any", collection: "ws", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_live", reason: "The Live API is a WebSocket session that the gateway cannot meter or bound, so it is not served." },
 ];
+
+/** True when `rest` is one of the two supported Gemini Live WebSocket endpoints. */
+export function isGeminiLivePath(rest: string): boolean {
+  const clean = rest.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  return clean === "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" || clean === "/v1beta/live";
+}
 
 /** The segments of a path in the shape the table reads. */
 interface Parsed {
@@ -198,6 +205,7 @@ export function classifySurface(method: string, rest: string): SurfaceDecision {
       // The table and the parsers of the adapter must agree: a pass row that its own parser would not read is not a pass (default deny).
       if (row.kind === "model-call" && parsePublicCall(rest) === undefined) return UNKNOWN;
       if (row.kind === "list" && parseGeminiListPath(rest) === undefined) return UNKNOWN;
+      if (row.kind === "live" && !isGeminiLivePath(rest)) return UNKNOWN;
       return { verdict: "pass", row };
     }
     return { verdict: "refuse", status: 403, family: row.family, slug: row.slug as string, reason: row.reason as string };
@@ -216,7 +224,7 @@ export function refusedFamilies(): Array<{ family: string; slug: string; reason:
 // --- Sanitised path ------------------------------------------------------------------------------------------------------------
 
 const KEEP_SEGMENTS: ReadonlyMap<string, string> = new Map(
-  ["v1", "v1beta", "v1alpha", "v1beta1", "v1alpha1", "v1internal", "upload", "ws", "models", "files", "cachedContents", "batches", "tunedModels", "corpora", "fileSearchStores", "documents", "operations", "permissions", "generatedFiles"].map((s) => [s.toLowerCase(), s]),
+  ["v1", "v1beta", "v1alpha", "v1beta1", "v1alpha1", "v1internal", "upload", "ws", "live", "models", "files", "cachedContents", "batches", "tunedModels", "corpora", "fileSearchStores", "documents", "operations", "permissions", "generatedFiles"].map((s) => [s.toLowerCase(), s]),
 );
 const KEEP_VERBS: ReadonlyMap<string, string> = new Map(
   ["generateContent", "streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents", "asyncBatchEmbedContent", "batchGenerateContent", "predict", "predictLongRunning", "fetchAvailableModels", "loadCodeAssist", "retrieveUserQuota", "retrieveUserQuotaSummary", "fetchAdminControls", "listExperiments", "fetchUserInfo", "onboardUser", "setCodeAssistGlobalUserSetting", "getCodeAssistGlobalUserSetting", "writeTrajectoryAcls", "recordCodeAssistMetrics", "cancel", "transferOwnership", "generateAnswer", "generateMessage", "generateText", "query", "countTextTokens", "countMessageTokens", "embedText", "batchEmbedText", "get", "list", "create", "delete", "patch", "register", "download"].map((s) => [s.toLowerCase(), s]),

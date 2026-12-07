@@ -19,6 +19,14 @@ import { providerError } from "./errors.ts";
 import { collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./routes.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
 import { GatewayCredentialError } from "./credentials.ts";
+import {
+  closeAllGeminiLive,
+  createGeminiLiveSession,
+  resetGeminiLiveDrain,
+  type GeminiLiveOptions,
+  type GeminiLiveSession,
+} from "./gemini-live-bridge.ts";
+import { isGeminiLivePath } from "./gemini-surface.ts";
 
 /** What the server keeps per relayed socket (`ws.data`). */
 export interface RealtimeSession {
@@ -35,7 +43,7 @@ export interface RealtimeSession {
 export type RealtimePrep =
   | { kind: "none" }
   | { kind: "refused"; res: Response }
-  | { kind: "upgrade"; session: RealtimeSession; protocol: string | undefined };
+  | { kind: "upgrade"; session: RealtimeSession | GeminiLiveSession; protocol: string | undefined };
 
 /** Opens the upstream socket. Replaced in tests; never given a token it can log. */
 export type ConnectUpstream = (url: string, headers: Record<string, string>, protocols: string[]) => WebSocket;
@@ -53,12 +61,14 @@ let draining = false;
 /** Test hook: a new gateway in the same process starts without the flag of an earlier one. */
 export function resetRealtimeDrain(): void {
   draining = false;
+  resetGeminiLiveDrain();
 }
 export const liveRealtimeCount = (): number => live.size;
 
 /** Closes every relay at the start of a drain: the client with 1012 (it reconnects to another replica), the upstream with 1001. */
 export function closeAllRealtime(code = 1012): void {
   draining = true;
+  closeAllGeminiLive(code);
   for (const s of [...live]) {
     s.closed = true;
     live.delete(s);
@@ -120,8 +130,11 @@ async function dailyRefusal(deps: GatewayDeps, app: { name: string; dailyTokens?
 }
 
 /** Logs the end of a successful handshake: the server calls it after the client upgrade works. */
-export function logRealtimeUpgrade(log: (line: string) => void, s: RealtimeSession, ok: boolean): void {
-  log(JSON.stringify({ event: "request", app: s.app, provider: "codex", identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason: "codex:realtime" }));
+export function logRealtimeUpgrade(log: (line: string) => void, s: RealtimeSession | GeminiLiveSession, ok: boolean): void {
+  const provider = s.kind === "gemini-live" ? "gemini" : "codex";
+  const app = s.kind === "gemini-live" ? s.app.name : s.app;
+  const reason = s.kind === "gemini-live" ? "gemini:live" : "codex:realtime";
+  log(JSON.stringify({ event: "request", app, provider, identity: s.identity, kind: "meta", status: ok ? "ok" : "rejected", http: ok ? 101 : 426, reason }));
 }
 
 export const REALTIME_CONNECT_TIMEOUT_MS = 15_000;
@@ -134,7 +147,33 @@ export function isWebSocketUpgrade(req: Request): boolean {
 function offeredProtocols(req: Request): string[] {
   const raw = req.headers.get("sec-websocket-protocol");
   if (!raw) return [];
-  return raw.split(",").map((p) => p.trim()).filter((p) => p !== "" && !/^openai-insecure-api-key\./i.test(p) && parseToken(p) === undefined && !p.toLowerCase().includes("aisg_"));
+  return raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter(
+      (p) =>
+        p !== "" &&
+        !/^openai-insecure-api-key\./i.test(p) &&
+        !/^gemini-api-key\./i.test(p) &&
+        parseToken(p) === undefined &&
+        !p.toLowerCase().includes("aisg_"),
+    );
+}
+
+/** Extracts a gateway token from standard headers or `Sec-WebSocket-Protocol` (`aisg_...` or `gemini-api-key.<token>`). Never query string. */
+function extractWebSocketToken(req: Request, app: string): string | undefined {
+  const fromHeader = extractToken(req, app);
+  if (fromHeader) return fromHeader;
+  const raw = req.headers.get("sec-websocket-protocol");
+  if (!raw) return undefined;
+  for (const part of raw.split(",")) {
+    const p = part.trim();
+    if (!p) continue;
+    if (parseToken(p) !== undefined) return p;
+    const m = /^gemini-api-key\.(.+)$/i.exec(p);
+    if (m && parseToken(m[1]!) !== undefined) return m[1]!;
+  }
+  return undefined;
 }
 
 function connectOnce(connect: ConnectUpstream, url: string, headers: Record<string, string>, protocols: string[], timeoutMs: number): Promise<WebSocket> {
@@ -178,7 +217,7 @@ export async function prepareRealtime(
   req: Request,
   deps: GatewayDeps,
   log: (line: string) => void,
-  opts: { connect?: ConnectUpstream; state?: AccountState; timeoutMs?: number } = {},
+  opts: { connect?: ConnectUpstream; state?: AccountState; timeoutMs?: number; geminiLive?: GeminiLiveOptions } = {},
 ): Promise<RealtimePrep> {
   if (!isWebSocketUpgrade(req)) return { kind: "none" };
   const url = new URL(req.url);
@@ -193,7 +232,38 @@ export async function prepareRealtime(
   } catch {
     return { kind: "refused", res: providerError("openai", 502, "gateway store unavailable", "store_unavailable") };
   }
-  if (!app || app.provider !== "codex") return { kind: "none" };
+  if (!app) return { kind: "none" };
+
+  if (app.provider === "gemini") {
+    if (!isGeminiLivePath(rest)) return { kind: "none" };
+    const style = app.style;
+    const token = queryCarriesToken(url.search) ? undefined : extractWebSocketToken(req, app.name);
+    let valid = false;
+    if (token) {
+      try {
+        valid = await verifyToken(deps.store, app.name, token, deps.now());
+      } catch {
+        return { kind: "refused", res: providerError(style, 502, "gateway store unavailable", "store_unavailable") };
+      }
+    }
+    if (!valid) {
+      deps.metrics.authFailure("bad-token", app.name);
+      return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
+    }
+    const capped = await dailyRefusal(deps, app);
+    if (capped) {
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity: "-", kind: "meta", status: "rejected", http: 429, reason: "gemini:live", method: "GET", path: url.pathname }));
+      return { kind: "refused", res: capped };
+    }
+    const protocols = offeredProtocols(req);
+    return {
+      kind: "upgrade",
+      session: createGeminiLiveSession(app, deps, log, opts.geminiLive),
+      protocol: protocols[0],
+    };
+  }
+
+  if (app.provider !== "codex") return { kind: "none" };
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
   const style = app.style;
