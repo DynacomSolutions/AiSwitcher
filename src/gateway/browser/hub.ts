@@ -1,4 +1,4 @@
-import { BROWSER_ERROR_CODES, MAX_ERROR_MESSAGE, SESSION_END_TOOL, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type ExtToGateway, type GatewayToExt } from "../../browser/protocol.ts";
+import { BROWSER_ERROR_CODES, MAX_ERROR_MESSAGE, OPEN_URL_TIMEOUT_MS, SESSION_END_TOOL, sanitiseOpenUrlResult, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type ExtToGateway, type GatewayToExt, type OpenUrlResult, type PeerBrowser } from "../../browser/protocol.ts";
 import { parseChatFromExt, type ChatFromExt, type ChatToExt } from "../../browser/chat-protocol.ts";
 import type { BrowserBinding } from "../../browser/types.ts";
 import { noopMetrics, type GatewayMetrics } from "../metrics.ts";
@@ -54,6 +54,12 @@ interface Pending {
   resolve(r: CallResult): void;
 }
 
+interface PendingOpenUrl {
+  ws: HubSocket;
+  timer: ReturnType<typeof setTimeout>;
+  resolve(r: OpenUrlResult): void;
+}
+
 export interface HubOptions {
   /** Maps a browser token to its active binding. */
   authToken(token: string): Promise<BrowserBinding | undefined>;
@@ -89,11 +95,16 @@ export class BrowserHub {
   private readonly conns = new Map<HubSocket, Conn>();
   private readonly byBinding = new Map<string, Conn>();
   private readonly pending = new Map<string, Pending>();
+  private readonly pendingOpenUrl = new Map<string, PendingOpenUrl>();
   private readonly sessions = new Map<string, number>();
   private readonly metrics: GatewayMetrics;
   private readonly now: () => number;
   /** Settable after construction so a cluster wrapper can hook in. Never allowed to throw into the hub. */
   onChange?: () => void;
+  /** Optional cluster-wide list of connected bindings. Defaults to local `connected()`. */
+  peersProvider?: () => BrowserBinding[];
+  /** Optional cluster-wide open_url forwarder. Defaults to local `openUrl()`. */
+  openUrlForwarder?: (binding: string, url: string, timeoutMs: number) => Promise<OpenUrlResult>;
 
   constructor(private readonly opts: HubOptions) {
     this.metrics = opts.metrics ?? noopMetrics;
@@ -154,7 +165,8 @@ export class BrowserHub {
       if (typeof v === "string" && /^[0-9A-Za-z.+_-]{1,40}$/.test(v)) conn.extensionVersion = v;
       conn.authenticating = false;
       this.attach(ws, binding);
-      this.send(ws, { t: "welcome", binding: binding.name, target: binding.target });
+      this.send(ws, { t: "welcome", binding: binding.name, target: binding.target, peers: this.peersFor(binding.name) });
+      this.broadcastPeers(binding.name);
       this.guard(() => this.opts.onAttach?.(binding));
       return;
     }
@@ -172,6 +184,30 @@ export class BrowserHub {
         if (!result) return;
         const p = this.pending.get(result.id);
         if (p && p.ws === ws) this.settle(result.id, result);
+        return;
+      }
+      case "peers_list":
+        this.send(ws, { t: "peers", peers: this.peersFor(conn.binding.name) });
+        return;
+      case "open_url": {
+        const reqId = typeof msg.id === "string" && msg.id.length > 0 && msg.id.length <= 128 ? msg.id : undefined;
+        if (!reqId) return;
+        const target = typeof msg.targetBrowserId === "string" ? msg.targetBrowserId : "";
+        if (!target) {
+          this.send(ws, { t: "open_url_reply", result: { id: reqId, ok: false, error: "Target browser is required." } });
+          return;
+        }
+        const dispatch = this.openUrlForwarder ?? ((b, u, t) => this.openUrl(b, u, t));
+        void dispatch(target, msg.url, OPEN_URL_TIMEOUT_MS).then((res) => {
+          if (this.conns.has(ws)) this.send(ws, { t: "open_url_reply", result: res.ok ? { id: reqId, ok: true, tabId: res.tabId } : { id: reqId, ok: false, error: res.error } });
+        });
+        return;
+      }
+      case "open_url_result": {
+        const result = sanitiseOpenUrlResult(msg.result);
+        if (!result) return;
+        const p = this.pendingOpenUrl.get(result.id);
+        if (p && p.ws === ws) this.settleOpenUrl(result.id, result);
         return;
       }
       default:
@@ -245,7 +281,13 @@ export class BrowserHub {
     for (const [id, p] of [...this.pending]) {
       if (p.ws === ws) this.settle(id, { id, ok: false, error: "browser_disconnected", message: "The browser disconnected during the call." });
     }
-    if (wasBound) this.changed();
+    for (const [id, p] of [...this.pendingOpenUrl]) {
+      if (p.ws === ws) this.settleOpenUrl(id, { id, ok: false, error: "The target browser disconnected." });
+    }
+    if (wasBound) {
+      this.changed();
+      this.broadcastPeers();
+    }
   }
 
   /** Extension version reported in `hello` by the live connection of `binding`, if any. */
@@ -265,6 +307,44 @@ export class BrowserHub {
 
   connected(): BrowserBinding[] {
     return [...this.byBinding.values()].map((c) => c.binding as BrowserBinding);
+  }
+
+  /** Connected peer browsers for a given binding (excluding itself), sorted deterministically. */
+  peersFor(selfBinding?: string): PeerBrowser[] {
+    const all = this.peersProvider ? this.peersProvider() : this.connected();
+    return all
+      .filter((b) => b.name !== selfBinding)
+      .map((b) => ({ id: b.name, label: b.profileLabel || b.name, online: true }))
+      .sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()) || a.id.localeCompare(b.id));
+  }
+
+  /** Pushes the current peer list to every locally connected browser socket (optionally excluding one that just got it in `welcome`). */
+  broadcastPeers(excludeBinding?: string): void {
+    for (const [name, conn] of this.byBinding) {
+      if (name === excludeBinding) continue;
+      this.send(conn.ws, { t: "peers", peers: this.peersFor(name) });
+    }
+  }
+
+  /** Sends an explicit open_url command to a locally connected browser. Validates http/https strictly. */
+  openUrl(binding: string, rawUrl: string, timeoutMs = OPEN_URL_TIMEOUT_MS): Promise<OpenUrlResult> {
+    const id = crypto.randomUUID();
+    const checked = validateOpenUrl(rawUrl);
+    if (!checked.ok) return Promise.resolve({ id, ok: false, error: checked.error });
+    const conn = this.byBinding.get(binding);
+    if (!conn) return Promise.resolve({ id, ok: false, error: "That browser is not connected." });
+    return new Promise<OpenUrlResult>((resolve) => {
+      const timer = setTimeout(() => {
+        this.settleOpenUrl(id, { id, ok: false, error: "The target browser did not respond in time." });
+      }, timeoutMs);
+      this.pendingOpenUrl.set(id, { ws: conn.ws, timer, resolve });
+      try {
+        const sent = conn.ws.send(JSON.stringify({ t: "open_url", id, url: checked.url } satisfies GatewayToExt));
+        if (sent === 0) this.settleOpenUrl(id, { id, ok: false, error: "The target browser connection failed." });
+      } catch {
+        this.settleOpenUrl(id, { id, ok: false, error: "The target browser connection failed." });
+      }
+    });
   }
 
   /** Distinct agent sessions that called within the last ten minutes. */
@@ -331,6 +411,14 @@ export class BrowserHub {
     if (!p) return;
     clearTimeout(p.timer);
     this.pending.delete(id);
+    p.resolve(r);
+  }
+
+  private settleOpenUrl(id: string, r: OpenUrlResult): void {
+    const p = this.pendingOpenUrl.get(id);
+    if (!p) return;
+    clearTimeout(p.timer);
+    this.pendingOpenUrl.delete(id);
     p.resolve(r);
   }
 

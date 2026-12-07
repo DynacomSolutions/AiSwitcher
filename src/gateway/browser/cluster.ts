@@ -1,6 +1,6 @@
 import { SQL } from "bun";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type { CallRequest, CallResult } from "../../browser/protocol.ts";
+import { OPEN_URL_TIMEOUT_MS, sanitiseOpenUrlResult, validateOpenUrl, type CallRequest, type CallResult, type OpenUrlResult } from "../../browser/protocol.ts";
 import type { BrowserBinding } from "../../browser/types.ts";
 import { sanitiseResult, type BrowserHub, type HubSocket } from "./hub.ts";
 import type { PgListener } from "../pg-listen.ts";
@@ -92,6 +92,8 @@ export class ClusterBrowserHub {
     this.relayBearer = relaySecret(opts.adminToken);
     this.token = digest(this.relayBearer);
     this.hub.onChange = () => this.schedule(true);
+    this.hub.peersProvider = () => this.connected();
+    this.hub.openUrlForwarder = (binding, url, timeoutMs) => this.openUrl(binding, url, timeoutMs);
   }
 
   async start(): Promise<void> {
@@ -167,6 +169,32 @@ export class ClusterBrowserHub {
     return this.hub.extensionVersion(binding) ?? this.remote.get(binding)?.extensionVersion;
   }
 
+  async openUrl(binding: string, rawUrl: string, timeoutMs = OPEN_URL_TIMEOUT_MS): Promise<OpenUrlResult> {
+    const id = crypto.randomUUID();
+    const checked = validateOpenUrl(rawUrl);
+    if (!checked.ok) return { id, ok: false, error: checked.error };
+    const local = this.hub.connected().some((b) => b.name === binding);
+    const row = this.remote.get(binding);
+    if (local || !row) return this.hub.openUrl(binding, checked.url, timeoutMs);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs + FORWARD_GRACE_MS);
+    try {
+      const res = await this.doFetch(`${row.replicaUrl}${RELAY_PATH}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.relayBearer}`, "content-type": "application/json" },
+        body: JSON.stringify({ kind: "open_url", binding, url: checked.url, timeoutMs }),
+        signal: ctl.signal,
+      });
+      if (res.status !== 200) return { id, ok: false, error: "The target browser's gateway replica did not answer." };
+      const result = sanitiseOpenUrlResult(await res.json());
+      return result ?? { id, ok: false, error: "The target browser's gateway replica returned an invalid response." };
+    } catch {
+      return { id, ok: false, error: "The target browser's gateway replica did not answer." };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async call(binding: string, req: CallRequest, timeoutMs: number): Promise<CallResult> {
     const local = this.hub.connected().some((b) => b.name === binding);
     const row = this.remote.get(binding);
@@ -234,11 +262,23 @@ export class ClusterBrowserHub {
     if (req.method !== "POST") return Response.json({ error: "method_not_allowed" }, { status: 405 });
     const m = /^Bearer (.+)$/i.exec(req.headers.get("authorization") ?? "");
     if (!m?.[1] || !timingSafeEqual(digest(m[1].trim()), this.token)) return Response.json({ error: "unauthorised" }, { status: 401 });
-    let body: { binding?: unknown; req?: unknown; timeoutMs?: unknown };
+    let body: { kind?: unknown; binding?: unknown; req?: unknown; url?: unknown; timeoutMs?: unknown };
     try {
       body = (await req.json()) as typeof body;
     } catch {
       return Response.json({ error: "bad_request" }, { status: 400 });
+    }
+    if (body.kind === "open_url") {
+      if (typeof body.binding !== "string" || typeof body.url !== "string" || typeof body.timeoutMs !== "number" || !(body.timeoutMs > 0)) {
+        return Response.json({ error: "bad_request" }, { status: 400 });
+      }
+      const active = await this.bindingActive(body.binding);
+      if (active === false) {
+        this.hub.revoke(body.binding);
+        return Response.json({ id: crypto.randomUUID(), ok: false, error: "The browser binding is not active." });
+      }
+      const result = await this.hub.openUrl(body.binding, body.url, Math.min(body.timeoutMs, MAX_RELAY_TIMEOUT_MS));
+      return Response.json(result);
     }
     const r = body.req as Partial<CallRequest> | null | undefined;
     if (typeof body.binding !== "string" || typeof r !== "object" || r === null || typeof r.id !== "string" || typeof r.session?.id !== "string" || typeof body.timeoutMs !== "number" || !(body.timeoutMs > 0)) {
@@ -353,7 +393,10 @@ export class ClusterBrowserHub {
         ...(typeof r.extension_version === "string" ? { extensionVersion: r.extension_version } : {}),
       });
     }
+    const prevKeys = [...this.remote.entries()].map(([k, v]) => `${k}:${v.binding.profileLabel}`).sort().join("\n");
     this.remote = next;
+    const nextKeys = [...next.entries()].map(([k, v]) => `${k}:${v.binding.profileLabel}`).sort().join("\n");
+    if (prevKeys !== nextKeys) this.hub.broadcastPeers();
     // A newer attach elsewhere replaces our older socket.
     for (const p of this.hub.localPresence()) {
       const other = next.get(p.binding.name);

@@ -1,11 +1,11 @@
 import { Hono } from "hono";
-import { BROWSER_TOOLS, SESSION_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, UPLOAD_CALL_TIMEOUT_MS, WAIT_CALL_TIMEOUT_MS, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult } from "../../browser/protocol.ts";
+import { BROWSER_TOOLS, SESSION_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, UPLOAD_CALL_TIMEOUT_MS, WAIT_CALL_TIMEOUT_MS, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type PeerBrowser } from "../../browser/protocol.ts";
 import { shortSessionId } from "../../browser/session-label.ts";
 import { validateToolArgs } from "../../browser/tool-args.ts";
 import type { BrowserAgent, BrowserBinding } from "../../browser/types.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { ChatAuth } from "./chat-auth.ts";
-import { authAgentToken } from "./auth.ts";
+import { authAgentToken, authBrowserToken } from "./auth.ts";
 import type { BrowserHub } from "./hub.ts";
 import type { BrowserDeps } from "./deps.ts";
 
@@ -75,6 +75,8 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 
 /** The hub surface the call routes need. The cluster hub adds cancel fan-out between replicas. */
 export type CallHub = Pick<BrowserHub, "connected" | "call" | "abort" | "revoke" | "extensionVersion"> & {
+  /** Opens a validated http/https URL in a connected browser tab. */
+  openUrl?: BrowserHub["openUrl"];
   /** Tells the other replicas to abort the in-flight MCP call with this key (the call may run on any replica). */
   broadcastCancel?(key: string): void;
   /** Registers the handler for cancels that arrive from other replicas. */
@@ -212,7 +214,15 @@ function scopeTabsContext(result: Extract<CallResult, { ok: true }>, linked: Rea
 
 const summary = (b: BrowserBinding) => ({ name: b.name, profileLabel: b.profileLabel, target: b.target });
 
-/** Agent routes, mounted at /browser. Tool-level failures are 200 with `ok:false`; HTTP errors are for auth and malformed requests. */
+/** The active browser binding behind `Authorization: Bearer <browser token>`, or undefined. */
+export async function browserFromRequest(deps: Pick<BrowserDeps, "store">, req: Request): Promise<BrowserBinding | undefined> {
+  const m = /^Bearer (.+)$/i.exec(req.headers.get("authorization") ?? "");
+  return m?.[1] ? authBrowserToken(deps.store, m[1].trim()) : undefined;
+}
+
+const toPeerBrowser = (b: BrowserBinding): PeerBrowser => ({ id: b.name, label: b.profileLabel || b.name, online: true });
+
+/** Agent and paired-browser routes, mounted at /browser. Tool-level failures are 200 with `ok:false`; HTTP errors are for auth and malformed requests. */
 export function createCallRoutes(deps: CallDeps): Hono {
   const hono = new Hono();
   const caller = createBrowserCaller(deps);
@@ -227,6 +237,34 @@ export function createCallRoutes(deps: CallDeps): Hono {
     }
     const out = await caller(a, body, c.req.raw.signal);
     return c.json(out.body, out.status as 200);
+  });
+  hono.get("/peers", async (c) => {
+    const self = await browserFromRequest(deps, c.req.raw);
+    if (!self) return c.json({ error: "unauthorised" }, 401);
+    const peers = deps.hub
+      .connected()
+      .filter((b) => b.name !== self.name)
+      .map(toPeerBrowser)
+      .sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()) || a.id.localeCompare(b.id));
+    return c.json({ self: self.name, peers });
+  });
+  hono.post("/open-url", async (c) => {
+    const self = await browserFromRequest(deps, c.req.raw);
+    if (!self) return c.json({ error: "unauthorised" }, 401);
+    let body: unknown;
+    try {
+      body = JSON.parse(await c.req.text());
+    } catch {
+      return c.json({ error: "invalid JSON" }, 400);
+    }
+    if (!isObj(body) || typeof body.targetBrowserId !== "string" || !body.targetBrowserId.trim()) {
+      return c.json({ error: "targetBrowserId is required" }, 400);
+    }
+    const checked = validateOpenUrl(body.url);
+    if (!checked.ok) return c.json({ error: checked.error }, 400);
+    if (!deps.hub.openUrl) return c.json({ error: "open_url is not available" }, 501);
+    const result = await deps.hub.openUrl(body.targetBrowserId.trim(), checked.url);
+    return c.json(result, 200);
   });
   return hono;
 }
