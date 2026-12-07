@@ -176,7 +176,7 @@ function hasHeadroom(
   if (!reading || reading.status !== "live" || reading.codexRateLimitAllowed === false ||
     !weeklyWindow(reading, now, provider) || absoluteTime(reading.capturedAt) < since) return false;
   const scoped = input.model === undefined ? reading : usageForModel(reading, input.model);
-  const utilisation = reserveUtilisationOf(scoped);
+  const utilisation = reserveUtilisationOf(scoped, now);
   return scoped?.windows?.every((w) => Number.isFinite(w.utilization) && w.utilization >= 0) === true &&
     utilisation !== undefined && utilisation < Math.min(100, input.reservePercent);
 }

@@ -9,6 +9,7 @@ import { GatewayCredentialError, RefreshCooldownError } from "../../src/gateway/
 import { providerError } from "../../src/gateway/errors.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
+import { RESET_SETTLE_BUFFER_SEC } from "../../src/gateway/native-limit.ts";
 import { eligibleMembers, pickIdentity } from "../../src/gateway/select.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken, hashSecret, parseToken } from "../../src/gateway/tokens.ts";
@@ -959,7 +960,7 @@ describe("failover and refresh", () => {
     expect(res.status).toBe(429);
     expect(clock.ms).toBe(start);
     expect(res.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
-    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(early));
+    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(early + RESET_SETTLE_BUFFER_SEC));
     expect(res.headers.get("anthropic-ratelimit-unified-representative-claim")).toBe("five_hour");
   });
 
@@ -973,7 +974,7 @@ describe("failover and refresh", () => {
     const res = await call();
     expect(res.status).toBe(429);
     expect(seen.length).toBe(2);
-    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(early));
+    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(early + RESET_SETTLE_BUFFER_SEC));
     expect(res.headers.get("anthropic-ratelimit-unified-representative-claim")).toBe("seven_day");
   });
 
@@ -1728,14 +1729,14 @@ describe("native limit answers", () => {
     expect(res.status).toBe(429);
     expect(res.headers.get("x-ais-gateway")).toBe("1");
     expect(res.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
-    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe("1793622600");
+    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(1793622600 + RESET_SETTLE_BUFFER_SEC));
     expect(res.headers.get("anthropic-ratelimit-unified-representative-claim")).toBe("five_hour");
-    expect(res.headers.get("retry-after")).toBe("9000");
+    expect(res.headers.get("retry-after")).toBe(String(9000 + RESET_SETTLE_BUFFER_SEC));
     const message = ((await res.clone().json()) as { error: { message: string } }).error.message;
-    expect(message).toContain("(reset after 2h 30m 0s)");
+    expect(message).toContain("(reset after 2h 31m 0s)");
     expect(message).toMatch(/^You\'ve hit your [^\n]*\blimit\b/);
     expect(message).toMatch(/\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/);
-    expect(message).toMatch(/Resets at 2026-11-02T12:30:00\.000Z\.$/);
+    expect(message).toMatch(/Resets at 2026-11-02T12:31:00\.000Z\.$/);
     expect(((await res.json()) as { error: { type: string } }).error.type).toBe("rate_limit_error");
     expect(seen.length).toBe(0);
     expect((await rows())[0]).toMatchObject({ status: "rejected", httpStatus: 429 });
@@ -1746,7 +1747,7 @@ describe("native limit answers", () => {
     usage.id1 = win(75, "2026-11-02T12:30:00.000Z");
     const res = await call("/pin/v1/messages", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
-    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe("1793622600");
+    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(1793622600 + RESET_SETTLE_BUFFER_SEC));
     expect(seen.length).toBe(0);
   });
 
@@ -1757,8 +1758,8 @@ describe("native limit answers", () => {
     usage.b = full("2026-11-02T12:30:00.000Z");
     const res = await call("/cx/v1/responses", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
-    expect(await res.json()).toEqual({ error: { type: "usage_limit_reached", message: "You've hit your 5-hour limit (AIS gateway: all pool members are at their limit; resets 19:30 ICT Mon 2 Nov, 12:30 GMT Mon 2 Nov). Resets at 2026-11-02T12:30:00.000Z.", resets_at: 1793622600, resets_in_seconds: 9000 } });
-    expect(res.headers.get("x-codex-primary-reset-at")).toBe("1793622600");
+    expect(await res.json()).toEqual({ error: { type: "usage_limit_reached", message: "You've hit your 5-hour limit (AIS gateway: all pool members are at their limit; resets 19:31 ICT Mon 2 Nov, 12:31 GMT Mon 2 Nov). Resets at 2026-11-02T12:31:00.000Z.", resets_at: 1793622600 + RESET_SETTLE_BUFFER_SEC, resets_in_seconds: 9000 + RESET_SETTLE_BUFFER_SEC } });
+    expect(res.headers.get("x-codex-primary-reset-at")).toBe(String(1793622600 + RESET_SETTLE_BUFFER_SEC));
   });
 
   test("Codex uses the official per-member resets_at body to choose the earliest pool reset", async () => {
@@ -1773,8 +1774,8 @@ describe("native limit answers", () => {
     const res = await call("/codex-reset-pool/v1/responses", token, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
     expect(seen.map((request) => [...request.headers.values()].find((value) => value.includes("tok-"))?.replace(/^Bearer /, ""))).toEqual(["tok-a", "tok-b"]);
-    expect(res.headers.get("x-codex-secondary-reset-at")).toBe("1793622600");
-    expect((await res.json() as { error: { resets_at: number } }).error.resets_at).toBe(1793622600);
+    expect(res.headers.get("x-codex-secondary-reset-at")).toBe(String(1793622600 + RESET_SETTLE_BUFFER_SEC));
+    expect((await res.json() as { error: { resets_at: number } }).error.resets_at).toBe(1793622600 + RESET_SETTLE_BUFFER_SEC);
   });
 
   test("a provider without a native shape keeps the generic reason", async () => {
@@ -1796,9 +1797,9 @@ describe("native limit answers", () => {
     usage.id1 = { status: "live", maxUtilization: 90, capturedAt: NOW.toISOString(), windows: [{ label: "week", utilization: 90, resetsAt: "2026-11-02T14:00:00.000Z" }] };
     const res = await call("/kp/v1/chat/completions", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
-    expect(res.headers.get("retry-after")).toBe("14400");
+    expect(res.headers.get("retry-after")).toBe(String(14400 + RESET_SETTLE_BUFFER_SEC));
     const message = ((await res.json()) as { error: { message: string } }).error.message;
-    expect(message).toBe("You've hit your usage limit (AIS gateway: identity is at its usage reserve; resets 21:00 ICT Mon 2 Nov, 14:00 GMT Mon 2 Nov). Resets at 2026-11-02T14:00:00.000Z.");
+    expect(message).toBe("You've hit your usage limit (AIS gateway: identity is at its usage reserve; resets 21:01 ICT Mon 2 Nov, 14:01 GMT Mon 2 Nov). Resets at 2026-11-02T14:01:00.000Z.");
   });
 
   const realBody = '{"type":"error","error":{"type":"rate_limit_error","message":"Number 3 SYNTHETIC_FIXTURE"},"request_id":"req_SYNTHETIC_FIXTURE"}';
@@ -1832,7 +1833,7 @@ describe("native limit answers", () => {
     expect(seen.length).toBe(2); // both members tried
     expect(await res.text()).not.toContain("SYNTHETIC_FIXTURE");
     expect(res.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
-    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe("1793622600");
+    expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(1793622600 + RESET_SETTLE_BUFFER_SEC));
   });
 
   test("a pool of a provider with no native shape answers an upstream 429 with the reset in the text", async () => {

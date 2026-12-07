@@ -16,6 +16,24 @@ import { bounded } from "./refresh-guard.ts";
 import type { SharedReading, UsageReadings } from "./usage-readings.ts";
 import { redactLinks, redactText } from "./upstream-error.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
+import { parseResetMs } from "./select.ts";
+
+/**
+ * True when a cached reading has a non-zero window whose reset boundary was crossed since `anchorMs`
+ * (or is at or before `nowMs` when no post-reset sample time is known).
+ */
+export function hasCrossedResetBoundary(reading: PoolUsage | undefined, nowMs: number, anchorMs?: number): boolean {
+  if (!reading?.windows || reading.windows.length === 0) return false;
+  const captured = Date.parse(reading.capturedAt ?? "");
+  const sampleAt = anchorMs !== undefined ? anchorMs : (Number.isFinite(captured) ? captured : undefined);
+  for (const w of reading.windows) {
+    if (typeof w.utilization !== "number" || !Number.isFinite(w.utilization) || w.utilization <= 0) continue;
+    const resetMs = parseResetMs(w.resetsAt);
+    if (resetMs === undefined || resetMs > nowMs) continue;
+    if (sampleAt === undefined || sampleAt < resetMs) return true;
+  }
+  return false;
+}
 
 export const USAGE_TTL_MS = 45_000;
 /** A manual refresh keeps the reading of an upstream read younger than this. */
@@ -456,10 +474,16 @@ export function createUsageSource(opts: {
   };
   // The store samples age during the query. Use dispatch as the earliest possible sample time.
   const earliestLocalTime = (s: SharedSample): number => (s.requestedAt ?? now()) - s.ageMs;
+  const sharedSampleTime = (s: SharedSample, fallbackNow: number): number => {
+    const localAt = (s.requestedAt ?? fallbackNow) - s.ageMs;
+    const captured = capturedMs(s.reading);
+    return captured > 0 ? Math.min(localAt, captured) : localAt;
+  };
   const validGeminiObservation = (identity: string, s: SharedReading): boolean =>
     s.ageMs >= 0 && (s.observedAtMs === undefined || s.observedAtMs !== futureGemini.get(keyOf("gemini", identity)));
   const young = (provider: GatewayProvider, identity: string, s: SharedSample | undefined): s is SharedSample =>
     !!s && usableShared(provider, s.reading) && s.ageMs >= 0 && s.ageMs < ttl &&
+    !hasCrossedResetBoundary(s.reading, now(), sharedSampleTime(s, now())) &&
     (provider !== "gemini" || (validGeminiObservation(identity, s) && now() - earliestLocalTime(s) < ttl));
   const useGeminiObservation = (identity: string, s: SharedSample, fromStore: boolean, beforeLoad?: Entry, sharedHit = fromStore): void => {
     if ((fromStore && !validGeminiObservation(identity, s)) || !usableShared("gemini", s.reading)) return;
@@ -487,7 +511,8 @@ export function createUsageSource(opts: {
         return;
       }
     }
-    const expired = now() - freshnessAt >= ttl;
+    const crossed = hasCrossedResetBoundary(s.reading, now(), sharedSampleTime(s, now()));
+    const expired = now() - freshnessAt >= ttl || crossed;
     const value = fromStore && failure && !hasFigure(s.reading) && lastGood && hasFigure(lastGood)
       ? { ...lastGood, stale: true, error: failure }
       : expired && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
@@ -505,9 +530,9 @@ export function createUsageSource(opts: {
     const runningFresh = freshInflight.get(key);
     if (runningFresh) return runningFresh;
     const started = performance.now();
-    const write = (value: PoolUsage | undefined, at: number) => {
+    const write = (value: PoolUsage | undefined, at: number, freshnessAt = at) => {
       const publishedAt = entries.get(key)?.publishedAt;
-      entries.set(key, { value, at, publishedAt });
+      entries.set(key, { value, at, freshnessAt, publishedAt });
       notifyReading(provider, identity, value);
     };
     const newerPublication = () => (entries.get(key)?.publishedAt ?? -Infinity) >= started;
@@ -526,7 +551,8 @@ export function createUsageSource(opts: {
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
         opts.onRead?.(provider, "shared");
         if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
-        write(s.reading, now() - s.ageMs + jitter());
+        const readNow = now();
+        write(s.reading, readNow - s.ageMs + jitter(), sharedSampleTime(s, readNow));
       };
       /** No figure upstream: the newer of the local figure and the shared one, always stale (display only). */
       const noFigure = async (prev: PoolUsage | undefined): Promise<PoolUsage | undefined> => {
@@ -652,10 +678,13 @@ export function createUsageSource(opts: {
           } else if (hasFigure(latest.reading) && latest.ageMs >= 0) {
             const current = entries.get(key);
             if (!hasFigure(current?.value) || capturedMs(latest.reading) > capturedMs(current?.value)) {
-              const freshShared = latest.ageMs < ttl && !latest.reading.stale;
+              const readNow = now();
+              const sampleAt = sharedSampleTime(latest, readNow);
+              const crossedShared = hasCrossedResetBoundary(latest.reading, readNow, sampleAt);
+              const freshShared = latest.ageMs < ttl && !latest.reading.stale && !crossedShared;
               const value = freshShared ? latest.reading : staleOf(latest.reading);
-              const at = freshShared ? now() - latest.ageMs + jitter() : now() - ttl;
-              entries.set(key, { value, at, publishedAt: current?.publishedAt });
+              const at = freshShared ? readNow - latest.ageMs + jitter() : readNow - ttl;
+              entries.set(key, { value, at, freshnessAt: sampleAt, publishedAt: current?.publishedAt });
               if (freshShared) {
                 opts.onRead?.(provider, "shared");
                 if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
@@ -667,7 +696,9 @@ export function createUsageSource(opts: {
       }
       const e = entries.get(key);
       const readAt = now();
-      if (!e || readAt - e.at >= ttl) void refresh(provider, identity);
+      const crossed = e ? hasCrossedResetBoundary(e.value, readAt, e.freshnessAt ?? e.at) : false;
+      if (!e || readAt - e.at >= ttl || crossed) void refresh(provider, identity);
+      if (crossed && hasFigure(e?.value)) return staleOf(e!.value);
       if (provider === "gemini" && opts.shared && e && readAt - (e.freshnessAt ?? e.at) >= ttl && hasFigure(e.value)) return staleOf(e.value);
       return e?.value;
     },
@@ -678,9 +709,10 @@ export function createUsageSource(opts: {
       if (!hasFigure(reading) || reading.stale || (current && !current.stale && capturedMs(current) > capturedMs(reading))) return;
       const age = now() - capturedMs(reading);
       if (age < 0 || age >= ttl) return;
-      entries.set(key, { value: reading, at: now() - age, publishedAt: performance.now() });
+      const sampleAt = now() - age;
+      entries.set(key, { value: reading, at: sampleAt, freshnessAt: sampleAt, publishedAt: performance.now() });
       notifyReading(provider, identity, reading);
-      lastUpstream.set(key, now() - age);
+      lastUpstream.set(key, sampleAt);
       opts.onRead?.(provider, "upstream");
       noteOutcome(provider, identity, reading, false);
       await guarded((s) => s.save(provider, identity, reading, age), undefined);
@@ -696,8 +728,11 @@ export function createUsageSource(opts: {
           continue;
         }
         if (!hasFigure(r.reading)) continue;
-        if (r.ageMs >= 0 && r.ageMs < ttl) entries.set(key, { value: r.reading, at: now() - r.ageMs + jitter() });
-        else entries.set(key, { value: staleOf(r.reading), at: now() - ttl });
+        const seedNow = now();
+        const sampleAt = sharedSampleTime(r, seedNow);
+        const crossed = hasCrossedResetBoundary(r.reading, seedNow, sampleAt);
+        if (r.ageMs >= 0 && r.ageMs < ttl && !crossed) entries.set(key, { value: r.reading, at: seedNow - r.ageMs + jitter(), freshnessAt: sampleAt });
+        else entries.set(key, { value: staleOf(r.reading), at: seedNow - ttl, freshnessAt: sampleAt });
       }
     },
     /** Fetches now and waits; used at warm-up. */
@@ -726,8 +761,10 @@ export function createUsageSource(opts: {
         // A plain read may have answered from a shared reading up to one ttl old: a refresh needs one under `minAgeMs`.
         if (now() - capturedMs(entries.get(key)?.value) < minAgeMs) return false;
       }
+      const current = entries.get(key);
+      const crossed = current ? hasCrossedResetBoundary(current.value, now(), current.freshnessAt ?? current.at) : false;
       const last = lastUpstream.get(key);
-      if (last !== undefined && now() - last < minAgeMs) return false;
+      if (last !== undefined && now() - last < minAgeMs && !crossed) return false;
       await refresh(provider, identity, true);
       return true;
     },

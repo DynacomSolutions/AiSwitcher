@@ -1256,7 +1256,7 @@ describe("usage read log", () => {
     const a = sourceWithLog(logs[0]);
     const b = sourceWithLog(logs[1]);
     const pinned: GatewayApp = { ...app, provider: "gemini", style: "gemini", target: { kind: "pin", identity: "g1" } };
-    const pick = () => pickIdentity(pinned, { usageFor: b.get, poolMembers: async () => ["g1"] }, undefined, "gemini-example");
+    const pick = () => pickIdentity(pinned, { usageFor: b.get, poolMembers: async () => ["g1"], now: () => new Date(now) }, undefined, "gemini-example");
 
     await a.prefill("gemini", "g1");
     await b.prefill("gemini", "g1");

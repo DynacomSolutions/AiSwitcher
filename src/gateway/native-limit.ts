@@ -14,6 +14,8 @@ import type { ApiStyle, GatewayProvider } from "./types.ts";
 
 /** Used when no member carries a reset time: long enough not to hammer, short enough to recover soon. */
 export const FALLBACK_RESET_SECONDS = 300;
+/** Added to known provider resets so clients resume after the provider clears its quota backend. */
+export const RESET_SETTLE_BUFFER_SEC = 60;
 
 export type LimitSlot = "short" | "long";
 
@@ -91,6 +93,8 @@ function memberRecovery(usage: PoolUsage | undefined, reservePercent: number): {
 export interface LimitCandidate {
   resetAtSec: number;
   claim: LimitSlot;
+  /** True when `resetAtSec` already includes `RESET_SETTLE_BUFFER_SEC`. */
+  buffered?: boolean;
 }
 
 export interface GeminiBlocker {
@@ -122,18 +126,24 @@ export function geminiMemberAvailability(holds: GeminiBlocker[], usage: PoolUsag
   }, undefined);
 }
 
-/** The earliest reset across the members, from their usage readings and their own 429 answers. Resets already in the past are ignored (stale figures). */
+/**
+ * The earliest reset across the members, from their usage readings and their own 429 answers.
+ * Resets already in the past are ignored (stale figures). Confirmed provider resets receive `RESET_SETTLE_BUFFER_SEC`
+ * so clients resume after the provider finishes clearing its quota backend; guessed fallbacks stay unchanged.
+ */
 export function summariseLimit(usages: Array<PoolUsage | undefined>, reservePercent: number, now: Date, extra: LimitCandidate[] = []): LimitInfo {
   const nowSec = Math.floor(now.getTime() / 1000);
   let best: { resetAtSec: number; claim: LimitSlot; windows: LimitWindow[] } | undefined;
   for (const u of usages) {
     const r = memberRecovery(u, reservePercent);
     if (!r || r.resetAtSec <= nowSec) continue;
-    if (!best || r.resetAtSec < best.resetAtSec) best = r;
+    const resetAtSec = r.resetAtSec + RESET_SETTLE_BUFFER_SEC;
+    if (!best || resetAtSec < best.resetAtSec) best = { ...r, resetAtSec };
   }
   for (const c of extra) {
     if (c.resetAtSec <= nowSec) continue;
-    if (!best || c.resetAtSec < best.resetAtSec) best = { resetAtSec: c.resetAtSec, claim: c.claim, windows: [] };
+    const resetAtSec = c.buffered ? c.resetAtSec : c.resetAtSec + RESET_SETTLE_BUFFER_SEC;
+    if (!best || resetAtSec < best.resetAtSec) best = { resetAtSec, claim: c.claim, windows: [] };
   }
   if (best) return { ...best, guessed: false };
   return { resetAtSec: nowSec + FALLBACK_RESET_SECONDS, guessed: true, claim: "short", windows: [] };

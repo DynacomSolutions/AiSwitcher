@@ -48,17 +48,37 @@ export function usageForModel(usage: PoolUsage | undefined, model: string | unde
   return { ...usage, windows: usage.windows.filter((w) => w.model === undefined || scopedModelMatches(w.model, model)) };
 }
 
+/** Parses a window reset timestamp (ISO string or epoch seconds/ms) to epoch ms, or undefined when missing/invalid. */
+export function parseResetMs(v: string | undefined): number | undefined {
+  if (!v) return undefined;
+  const trimmed = v.trim();
+  if (!trimmed) return undefined;
+  const asNumber = Number(trimmed);
+  const ms = Number.isFinite(asNumber) && /^\d+(\.\d+)?$/.test(trimmed)
+    ? (asNumber > 0 ? (asNumber < 1e11 ? asNumber * 1000 : asNumber) : Number.NaN)
+    : Date.parse(trimmed);
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
+
 /**
- * The worst window percent, or undefined when the reading carries no number.
+ * The worst active window percent, or undefined when the reading carries no active number.
+ * Windows whose `resetsAt` is at or before `nowMs` have already reset and are ignored.
  * A status alone never counts: for claude "rate-limited" means the usage
  * endpoint answered 429, not that the account is full.
  */
-export function utilisationOf(usage: PoolUsage | undefined): number | undefined {
+export function utilisationOf(usage: PoolUsage | undefined, nowMs = Date.now()): number | undefined {
   if (!usage) return undefined;
-  const nums: number[] = [];
-  if (typeof usage.maxUtilization === "number" && Number.isFinite(usage.maxUtilization)) nums.push(usage.maxUtilization);
-  for (const w of usage.windows ?? []) if (typeof w.utilization === "number" && Number.isFinite(w.utilization)) nums.push(w.utilization);
-  return nums.length === 0 ? undefined : Math.max(...nums);
+  if (usage.windows && usage.windows.length > 0) {
+    const nums: number[] = [];
+    for (const w of usage.windows) {
+      if (typeof w.utilization !== "number" || !Number.isFinite(w.utilization)) continue;
+      const resetMs = parseResetMs(w.resetsAt);
+      if (resetMs !== undefined && resetMs <= nowMs) continue;
+      nums.push(w.utilization);
+    }
+    return nums.length === 0 ? undefined : Math.max(...nums);
+  }
+  return typeof usage.maxUtilization === "number" && Number.isFinite(usage.maxUtilization) ? usage.maxUtilization : undefined;
 }
 
 /**
@@ -66,8 +86,8 @@ export function utilisationOf(usage: PoolUsage | undefined): number | undefined 
  * usage API stopped answering, as Anthropic's does with 429 for a full account)
  * may predate a reset, so it never blocks: the provider's own answer decides.
  */
-export function reserveUtilisationOf(usage: PoolUsage | undefined): number | undefined {
-  return usage?.stale ? undefined : utilisationOf(usage);
+export function reserveUtilisationOf(usage: PoolUsage | undefined, nowMs = Date.now()): number | undefined {
+  return usage?.stale ? undefined : utilisationOf(usage, nowMs);
 }
 
 /**
@@ -116,8 +136,8 @@ export async function memberUsages(
  * `enabledCreditTypes`, and the member has a credit balance. Credits are drawn only for a FULL window (100% or more), never
  * for a member that is merely over the app's reserve. Without the setting a full Gemini member stays refused.
  */
-export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undefined): boolean {
-  const util = reserveUtilisationOf(usage);
+export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undefined, nowMs = Date.now()): boolean {
+  const util = reserveUtilisationOf(usage, nowMs);
   return app.provider === "gemini" && util !== undefined && util >= 100 && usage?.extraUsage?.available === true && geminiCreditTypes().length > 0;
 }
 
@@ -129,17 +149,18 @@ export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undef
  */
 export async function pickIdentity(
   app: GatewayApp,
-  deps: Pick<GatewayDeps, "usageFor" | "poolMembers"> & Partial<Pick<GatewayDeps, "creds">>,
+  deps: Pick<GatewayDeps, "usageFor" | "poolMembers"> & Partial<Pick<GatewayDeps, "creds" | "now">>,
   exclude?: string | ReadonlySet<string>,
   model?: string,
   allowFull = false,
   prefer?: string,
 ): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" | "login-dead" }> {
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
+  const nowMs = deps.now ? deps.now().getTime() : Date.now();
   if (app.target.kind === "pin") {
     const pinned = usageForModel(await usageOf(deps, app, app.target.identity), model);
-    const util = reserveUtilisationOf(pinned);
-    if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned)) return { reject: "reserve" };
+    const util = reserveUtilisationOf(pinned, nowMs);
+    if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned, nowMs)) return { reject: "reserve" };
     return { identity: app.target.identity };
   }
   const configured = await allowedMembers(app, deps);
@@ -152,11 +173,11 @@ export async function pickIdentity(
   const rows = await Promise.all(
     names.map(async (name) => {
       const usage = usageForModel(await usageOf(deps, app, name), model);
-      const util = reserveUtilisationOf(usage);
+      const util = reserveUtilisationOf(usage, nowMs);
       return { name, usage: util === undefined ? undefined : ({ status: "live", maxUtilization: util, capturedAt: "", ...(usage?.extraUsage ? { extraUsage: usage.extraUsage } : {}) } as PoolUsage) };
     }),
   );
-  const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage) => creditsCoverFullWindow(app, usage) };
+  const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage) => creditsCoverFullWindow(app, usage, nowMs) };
   // Session affinity (affinity.ts): the preferred member stays when it passes the same test as any other member (it is in `names`, so it is
   // configured, not logged out and not excluded; its figure is below the reserve, or credits cover a full window, or it has no fresh figure and no other member has room).
   // Headroom elsewhere is never a reason to leave it. A FULL member (100% or more) is the one exception: the normal pick spends credits

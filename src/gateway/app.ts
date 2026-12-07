@@ -26,7 +26,7 @@ import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
-import { fullWindowReset, genericLimitResponse, nativeLimitResponse, summariseLimit, type LimitCandidate } from "./native-limit.ts";
+import { RESET_SETTLE_BUFFER_SEC, fullWindowReset, genericLimitResponse, nativeLimitResponse, summariseLimit, type LimitCandidate, type LimitSlot } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
@@ -43,7 +43,7 @@ import { geminiFreshUsage } from "./gemini-fresh.ts";
 import { earliestReserveReset, geminiReserveRefusal } from "./gemini-reserve-limit.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
-import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
+import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, parseResetMs, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
 
@@ -535,11 +535,13 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const holds = new Map<string, Hold>();
   /** Quota holds (proven exhaustion, model-scoped): the time from which one request may probe the member again, by hold key. */
   const probes = new Map<string, number>();
+  /** Reset candidates from recent post-reset/settling 429s, by hold key, so subsequent requests during the hold do not jump to a much later member reset. */
+  const settlingResets = new Map<string, LimitCandidate>();
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
   const geminiState = deps.geminiState ?? new GeminiState(undefined, deps.kvCache);
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic)
+    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, settlingResets, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -559,7 +561,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, settlingResets: Map<string, LimitCandidate>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -1098,6 +1100,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         provenQuota.delete(k);
         holds.delete(k);
         probes.delete(k);
+        settlingResets.delete(k);
       } else if (k.startsWith(`${app.provider}\u0000`)) {
         const rest = k.slice(app.provider.length + 1);
         const scoped = rest.indexOf(MODEL_HOLD_SEP);
@@ -1114,6 +1117,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (h?.kind === "cred" && (await credentialSignature(deps, app.provider, name)) !== h.sig) {
           exhausted.delete(k);
           holds.delete(k);
+          settlingResets.delete(k);
         } else out.add(name);
       }
     }
@@ -1128,11 +1132,32 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** Resets that members' own proven-exhaustion 429s reported during this request (they count even when a reading is stale). */
   const limitResets: LimitCandidate[] = [];
-  const noteLimitReset = (headers: Headers): void => {
-    const reset = Number(headers.get("anthropic-ratelimit-unified-reset"));
-    if (!Number.isFinite(reset) || reset <= 0) return;
-    const claim = headers.get("anthropic-ratelimit-unified-representative-claim") ?? "";
-    limitResets.push({ resetAtSec: reset, claim: claim.startsWith("five_hour") ? "short" : "long" });
+  const noteLimitReset = (headers: Headers, key: string, nowMs: number, holdUntilMs: number): void => {
+    const resetMs = parseResetMs(headers.get("anthropic-ratelimit-unified-reset") ?? undefined)
+      ?? parseResetMs(headers.get(SUBSCRIPTION_RESET_HEADER) ?? undefined);
+    if (resetMs === undefined) return;
+    const resetSec = Math.ceil(resetMs / 1000);
+    const nowSec = Math.floor(nowMs / 1000);
+    const claimHeader = headers.get("anthropic-ratelimit-unified-representative-claim") ?? "";
+    const claim: LimitSlot = claimHeader.startsWith("five_hour") ? "short" : "long";
+    if (resetMs <= nowMs) {
+      // Upstream returned a 429 after its reset boundary passed. Hold and report a brief settle window instead of
+      // jumping to another member's later reset. Round up from the hold deadline so `holdUntilMs <= resetAtSec * 1000`.
+      const candidate: LimitCandidate = { resetAtSec: Math.ceil(holdUntilMs / 1000), claim, buffered: true };
+      limitResets.push(candidate);
+      settlingResets.set(key, candidate);
+    } else if (resetSec <= nowSec + RESET_SETTLE_BUFFER_SEC) {
+      const candidate: LimitCandidate = {
+        resetAtSec: Math.max(resetSec + RESET_SETTLE_BUFFER_SEC, Math.ceil(holdUntilMs / 1000)),
+        claim,
+        buffered: true,
+      };
+      limitResets.push(candidate);
+      settlingResets.set(key, candidate);
+    } else {
+      limitResets.push({ resetAtSec: resetSec, claim });
+      settlingResets.delete(key);
+    }
   };
   /** Hold a member after confirmed exhaustion until reset, or after an ordinary rate limit for its retry window. */
   const holdQuota = (name: string, res: Response): void => {
@@ -1144,7 +1169,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     const proofKey = (res.status === 429 && isModelScopedRejection(res.headers) ? scopedKey(name) : undefined) ?? exKey(name);
     const proven = res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || (res.status === 429 && provesSubscriptionExhaustion(res.headers));
-    if (proven) provenQuota.set(proofKey, exhaustedUntil(res.headers, nowMs));
+    const until = proven ? exhaustedUntil(res.headers, nowMs) : undefined;
+    if (until !== undefined) provenQuota.set(proofKey, until);
     if (res.status === 429 && isModelScopedRejection(res.headers)) {
       // Only one model's own window is full (Anthropic's per-model weekly limits): the account still serves every other
       // model, so it is held for this model only, until that window's own reset. Without a model to scope it to, it is a
@@ -1155,11 +1181,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         exhausted.set(exKey(name), burstHoldUntil(res.headers, nowMs));
         holds.set(exKey(name), { kind: "burst", long: false });
       }
-    } else if (proven) {
-      if (res.status === 429) noteLimitReset(res.headers);
+    } else if (until !== undefined) {
       const key = exKey(name);
+      if (res.status === 429) noteLimitReset(res.headers, key, nowMs, until);
       holds.delete(key);
-      bridgeUntilReading(name, key, exhaustedUntil(res.headers, nowMs));
+      bridgeUntilReading(name, key, until);
     } else if (res.status === 429) {
       // A burst 429 (no window rejected) is not about usage: its hold is the provider's retry-after. The usage source is
       // not read again for it: the busiest member answers burst 429s most often, and a fresh read for each one (per
@@ -1186,11 +1212,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     void refreshFromSource(name).then(async () => {
       if (!current()) return;
       const reading = await deps.usageFor(app.provider, name).catch(() => undefined);
-      const util = reading?.status === "live" && !reading.stale ? utilisationOf(usageForModel(reading, forModel)) : undefined;
+      // Pass `nowMs = 0` so expired 100% windows stay visible while the usage endpoint lags after a reset.
+      const util = reading?.status === "live" && !reading.stale ? utilisationOf(usageForModel(reading, forModel), 0) : undefined;
       if (util !== undefined && util < 100 && current()) {
         exhausted.delete(key);
         provenQuota.delete(key);
         probes.delete(key);
+        settlingResets.delete(key);
       }
     });
   };
@@ -1222,6 +1250,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       exhausted.delete(k);
       holds.delete(k);
       probes.delete(k);
+      settlingResets.delete(k);
     }
   };
   // While the pool still has headroom and only short holds (burst 429s, brief credential retries) stand in the way,
@@ -1332,8 +1361,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const usages = await memberUsages(app, deps, model);
       const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
       const now = deps.now();
-      const answer = nativeLimitResponse(app.provider, usages, reserve, now, limitResets, app.target.kind === "pool" && app.provider === "claude")
-        ?? (why === undefined ? undefined : genericLimitResponse(style, summariseLimit(usages, reserve, now, limitResets).resetAtSec, now, `AIS gateway: ${why}`));
+      const activeSettling: LimitCandidate[] = [];
+      if (app.target.kind === "pool") {
+        const names = await eligibleMembers(app, deps).catch(() => []);
+        const nowTime = now.getTime();
+        for (const memberName of names) {
+          for (const k of holdKeysFor(memberName)) {
+            const until = exhausted.get(k);
+            const candidate = settlingResets.get(k);
+            if (candidate && until !== undefined && until > nowTime) activeSettling.push(candidate);
+          }
+        }
+      }
+      const candidates = [...limitResets, ...activeSettling];
+      const answer = nativeLimitResponse(app.provider, usages, reserve, now, candidates, app.target.kind === "pool" && app.provider === "claude")
+        ?? (why === undefined ? undefined : genericLimitResponse(style, summariseLimit(usages, reserve, now, candidates).resetAtSec, now, `AIS gateway: ${why}`));
       if (answer) {
         record(refusedBy, "rejected", 429, undefined, false, undefined, model, reason);
         return answer;
@@ -1456,9 +1498,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   if (app.target.kind === "pool" && "identity" in picked) {
     // Recheck immediately before a send. Held replays must not bypass the configured reserve.
+    const recheckNowMs = deps.now().getTime();
     const current = usageForModel(await deps.usageFor(app.provider, picked.identity).catch(() => undefined), model);
-    const currentUtil = reserveUtilisationOf(current);
-    if (currentUtil !== undefined && currentUtil >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current)) picked = { reject: "no-headroom" };
+    const currentUtil = reserveUtilisationOf(current, recheckNowMs);
+    if (currentUtil !== undefined && currentUtil >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current, recheckNowMs)) picked = { reject: "no-headroom" };
   }
   if (app.provider === "gemini" && "reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve")) {
     // The reserve is reached on every member by a reading taken now. The refusal is the native Google quota answer with the reset
@@ -1466,7 +1509,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const members = await eligibleMembers(app, deps);
     const readings = await Promise.all(members.map(async (name) => usageForModel(await deps.usageFor(app.provider, name).catch(() => undefined), model)));
     const nowMs = deps.now().getTime();
-    const resetAt = earliestReserveReset(readings, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowMs, (usage) => creditsCoverFullWindow(app, usage));
+    const resetAt = earliestReserveReset(readings, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowMs, (usage) => creditsCoverFullWindow(app, usage, nowMs));
     if (resetAt !== undefined) {
       deps.metrics.rejection(app.name, "reserve");
       record(identityForRow, "rejected", 429, undefined, false, undefined, model, "reserve");
@@ -2835,15 +2878,20 @@ export function scopedResetUntil(headers: Headers, nowMs: number): number {
 const EXHAUSTED_DEFAULT_MS = 5 * 60_000;
 const EXHAUSTED_MAX_MS = 7 * 24 * 3_600_000;
 
-/** Epoch ms until which a member that answered a quota error counts as exhausted: its reset header, else five minutes. */
+/** Epoch ms until which a member that answered a quota error counts as exhausted: its reset header, a 60s settle hold if its reported reset already passed, else five minutes. */
 export function exhaustedUntil(headers: Headers, nowMs: number): number {
   const candidates: number[] = [];
-  const unified = Number(headers.get("anthropic-ratelimit-unified-reset") ?? "");
-  const iso = Date.parse(headers.get("anthropic-ratelimit-unified-reset") ?? "");
-  if (Number.isFinite(unified) && unified > 0) candidates.push(unified < 1e11 ? unified * 1000 : unified);
-  else if (Number.isFinite(iso)) candidates.push(iso);
-  const bodyReset = Number(headers.get(SUBSCRIPTION_RESET_HEADER) ?? "");
-  if (Number.isFinite(bodyReset) && bodyReset > 0) candidates.push(bodyReset < 1e11 ? bodyReset * 1000 : bodyReset);
+  let sawPastReset = false;
+  const unified = parseResetMs(headers.get("anthropic-ratelimit-unified-reset") ?? undefined);
+  if (unified !== undefined) {
+    if (unified <= nowMs) sawPastReset = true;
+    else candidates.push(unified);
+  }
+  const bodyReset = parseResetMs(headers.get(SUBSCRIPTION_RESET_HEADER) ?? undefined);
+  if (bodyReset !== undefined) {
+    if (bodyReset <= nowMs) sawPastReset = true;
+    else candidates.push(bodyReset);
+  }
   const retry = headers.get("retry-after");
   if (retry !== null) {
     const secs = Number(retry);
@@ -2851,7 +2899,8 @@ export function exhaustedUntil(headers: Headers, nowMs: number): number {
     else if (Number.isFinite(Date.parse(retry))) candidates.push(Date.parse(retry));
   }
   const valid = candidates.filter((t) => t > nowMs && t <= nowMs + EXHAUSTED_MAX_MS);
-  return valid.length > 0 ? Math.max(...valid) : nowMs + EXHAUSTED_DEFAULT_MS;
+  if (valid.length > 0) return Math.max(...valid);
+  return nowMs + (sawPastReset ? RESET_SETTLE_BUFFER_SEC * 1000 : EXHAUSTED_DEFAULT_MS);
 }
 
 /**
