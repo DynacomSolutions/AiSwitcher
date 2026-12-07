@@ -250,6 +250,28 @@ test("end to end: registry apps in, grok-build entries out, no native grok entry
   }
 });
 
+test("the generated entry has exactly the proven keys and no token or key variable (pod and host)", async () => {
+  for (const flavour of ["pod", "host"] as const) {
+    await writeFile(settingsPath, JSON.stringify({ providerInstances: {} }) + "\n", { mode: 0o600 });
+    await run({ flavour, binaryDir: "/opt/agents", gatewayDir: join(home, `gw-${flavour}`) });
+    const s = await settings();
+    for (const [id, name] of NATIVE) {
+      const entry = s.providerInstances[id]!;
+      expect(Object.keys(entry).filter((k) => k !== "accentColor").sort(), `${flavour} ${id}`).toEqual(["config", "displayName", "driver", "enabled", "environment"]);
+      expect(entry.driver).toBe("acpRegistry");
+      expect(Object.keys(entry.config as object).sort()).toEqual(["agentId", "commandPath", "source"]);
+      expect(entry.config).toMatchObject({ source: "registry", agentId: "grok-build" });
+      expect(envOf(s, id, XAI)).toEqual({ name: XAI, value: `${ROOT}/${name}/xai/v1`, sensitive: false });
+      expect(names(s, id)).not.toContain(["XAI", "API", "KEY"].join("_"));
+      expect(entry.environment!.every((e) => e.sensitive === false)).toBe(true);
+      // The adapter supplies the key itself: no token value anywhere in the entry.
+      expect(JSON.stringify(entry)).not.toContain(TOKEN);
+      expect(JSON.stringify(entry)).not.toContain("aisg_");
+      if (flavour === "pod") expect(names(s, id)).toEqual(["GROK_HOME", XAI]);
+    }
+  }
+});
+
 test("the usage login still reads an acpRegistry grok-build instance", async () => {
   await run();
   const results = await syncT3UsageCredentials({ home, env: {}, secretsPath: secrets, check: true });

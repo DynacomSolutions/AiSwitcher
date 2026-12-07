@@ -2159,6 +2159,11 @@ option. Grok instances (`t3-grok-pool`, `t3-grok-<identity>`) are now `acpRegist
 revert to 0.1.13 keeps working. The floor is T3 0.1.14 for the new shape to be the only one that works. The sync migrates an existing native
 `grok` entry in place (also under `--only-missing`), and the usage login reads an `acpRegistry` `grok-build` entry as it read the native one.
 This is a move off a native driver (owner rule of 3 Dec 2026), approved for Grok only because the native driver is gone.
+Adapter dependency (proved by live handshake, grok CLI 1.0.100 and 1.0.106): `grok agent stdio` reads its key from the environment variable
+`XAI_API_KEY` (a login file alone fails with -32000 "Authentication required") and its base URL from `GROK_XAI_API_BASE_URL`. The ACP adapter
+that T3 starts supplies the key itself, so the instance JSON holds no token and no key variable. A pod entry is exactly `GROK_HOME` and
+`GROK_XAI_API_BASE_URL`, with `config` keys `source`, `agentId`, `commandPath` only (no `commandArgs`). This shape is not yet run in T3.
+The owner's order of 7 Dec 2026 approves the exception to the 3 Dec 2026 rule, because the native driver is gone.
 
 Grok twin removal (owner order, 30 Nov 2026). Before T3 0.1.14 T3 ran Grok on its native `grok` driver only. The sync removes a leftover
 `t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
