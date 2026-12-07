@@ -1235,6 +1235,8 @@ stubs it), so no PASS entry exists. On `/v1internal` an `embedContent` call pass
 | PASS | count | POST | `/{v1\|v1beta}/models/{model}:countTokens` | `countTokens` | app token, member pick, live model bound; no usage tokens counted; no project in the envelope (contract table) |
 | PASS | models | GET | `/{v1\|v1beta}/models and /models (query pageSize, pageToken ignored)` | `fetchAvailableModels` | app token; the live pool list, never a static list |
 | PASS | model | GET | `/{v1\|v1beta}/models/{model} and /models/{model}` | `fetchAvailableModels` | app token; cut from the live pool list |
+| PASS | live | GET | `/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | `BidiGenerateContent` | app token, daily cap, app.models allowlist on setup.model, member pick and pre-setupComplete failover; WebSocket-to-gRPC bridge to aicode.googleapis.com |
+| PASS | live | GET | `/v1beta/live` | `BidiGenerateContent` | app token, daily cap, app.models allowlist on setup.model, member pick and pre-setupComplete failover; WebSocket-to-gRPC bridge to aicode.googleapis.com |
 | REFUSE | account | any | `/v1internal:onboardUser` | - | 403 `account_change`: This call changes the member account, so an app cannot make it. |
 | REFUSE | account | any | `/v1internal:setCodeAssistGlobalUserSetting` | - | 403 `account_change`: This call changes the member account settings, so an app cannot make it. |
 | PASS | ca-generate | POST | `/v1internal:generateContent` | `generateContent` | app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here) |
@@ -1263,7 +1265,6 @@ stubs it), so no PASS entry exists. On `/v1internal` an `embedContent` call pass
 | REFUSE | embeddings | any | `(same)` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
 | REFUSE | predict | any | `/{version}/models/{model}:predict` | - | 403 `no_quota_path_predict`: Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it. |
 | REFUSE | predict | any | `/{version}/models/{model}:predictLongRunning` | - | 403 `no_quota_path_predict`: Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it. |
-| REFUSE | live | any | `/ws/... (Live API, bidirectional WebSocket)` | - | 403 `no_quota_path_live`: The Live API is a WebSocket session that the gateway cannot meter or bound, so it is not served. |
 | REFUSE | unknown | any | any other path or method | - | 404 `unknown_path`: default deny |
 
 ### Claude usage body: one parser and the raw body (row 24.471)

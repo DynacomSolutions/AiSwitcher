@@ -124,6 +124,9 @@ describe("gemini surface: the table", () => {
     expect(classifySurface("POST", "/v1beta/models/x:countTokens")).toMatchObject({ verdict: "pass", row: { family: "count" } });
     expect(classifySurface("GET", "/v1/models")).toMatchObject({ verdict: "pass", row: { kind: "list" } });
     expect(classifySurface("GET", "/v1beta/models/x")).toMatchObject({ verdict: "pass", row: { kind: "list" } });
+    expect(classifySurface("GET", "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")).toMatchObject({ verdict: "pass", row: { family: "live", kind: "live" } });
+    expect(classifySurface("GET", "/v1beta/live")).toMatchObject({ verdict: "pass", row: { family: "live", kind: "live" } });
+    expect(classifySurface("GET", "/ws/other")).toMatchObject({ verdict: "refuse", status: 404, family: "unknown" });
     expect(classifySurface("GET", "/v1beta/models/x:generateContent")).toMatchObject({ verdict: "refuse", status: 404, family: "unknown" });
     // Only the exact spelling passes: a variant is refused as unknown, never forwarded.
     for (const p of ["/V1BETA/models/x:generateContent", "/upload/v1beta/models/x:generateContent", "/v1beta/models/a:b:generateContent", "/v1beta/models/x%3AgenerateContent", "/v1alpha/models/x:generateContent", "/v1beta/Models/x:generateContent", "/v1beta/models/x:GenerateContent", "/v1beta/models/x/y:generateContent", "/oauth2/v2/token", "/v1internal:x/y", "/_prod/v1internal:loadCodeAssist", "/"]) {
@@ -463,7 +466,6 @@ describe("gemini surface: refusals", () => {
     { family: "embeddings", slug: "no_quota_path_embeddings", method: "POST", path: `/gem/v1beta/models/${MAIN}:batchEmbedContents` },
     { family: "predict", slug: "no_quota_path_predict", method: "POST", path: "/gem/v1beta/models/imagen-synthetic:predict" },
     { family: "predict", slug: "no_quota_path_predict", method: "POST", path: "/gem/v1beta/models/veo-synthetic:predictLongRunning" },
-    { family: "live", slug: "no_quota_path_live", method: "GET", path: "/gem/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" },
   ];
 
   for (const c of refusals) {
