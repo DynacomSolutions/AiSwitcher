@@ -43,7 +43,7 @@ import type { PoolAffinity } from "./affinity.ts";
 import { geminiFreshUsage } from "./gemini-fresh.ts";
 import { earliestReserveReset, geminiReserveRefusal } from "./gemini-reserve-limit.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
-import { collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
+import { classifiedPath, collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, parseResetMs, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
@@ -467,14 +467,17 @@ async function realtimeCallModel(body: Body, contentType: string): Promise<strin
   const extractFromJson = (text: string): string | undefined => {
     try {
       const parsed: unknown = JSON.parse(text);
-      if (typeof parsed !== "object" || parsed === null) return undefined;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
       const obj = parsed as { model?: unknown; session?: unknown };
-      if (typeof obj.model === "string" && obj.model.trim() !== "") return obj.model.trim();
-      if (typeof obj.session === "object" && obj.session !== null) {
+      const topModel = typeof obj.model === "string" && obj.model.trim() !== "" ? obj.model.trim() : undefined;
+      let sessionModel: string | undefined;
+      if (typeof obj.session === "object" && obj.session !== null && !Array.isArray(obj.session)) {
         const sm = (obj.session as { model?: unknown }).model;
-        if (typeof sm === "string" && sm.trim() !== "") return sm.trim();
+        if (typeof sm === "string" && sm.trim() !== "") sessionModel = sm.trim();
       }
-      return undefined;
+      // Reject conflicting top-level and session models by returning undefined so `app.models` denies the request.
+      if (topModel !== undefined && sessionModel !== undefined && topModel !== sessionModel) return undefined;
+      return sessionModel ?? topModel;
     } catch {
       return undefined;
     }
@@ -483,13 +486,24 @@ async function realtimeCallModel(body: Body, contentType: string): Promise<strin
   if (ct.includes("multipart/form-data")) {
     try {
       const form = await new Response(body.bytes, { headers: { "content-type": contentType } }).formData();
-      const sessionPart = form.get("session");
-      if (typeof sessionPart === "string") return extractFromJson(sessionPart);
-      if (sessionPart instanceof Blob) return extractFromJson(await sessionPart.text());
+      const sessionParts = form.getAll("session");
+      if (sessionParts.length !== 1) return undefined;
+      const sessionPart = sessionParts[0]!;
+      const sessionText = typeof sessionPart === "string" ? sessionPart : sessionPart instanceof Blob ? await sessionPart.text() : undefined;
+      if (sessionText === undefined) return undefined;
+      const sessionModel = extractFromJson(sessionText);
+      const modelParts = form.getAll("model");
+      if (modelParts.length > 0) {
+        if (modelParts.length > 1) return undefined;
+        const mp = modelParts[0];
+        const formModel = typeof mp === "string" && mp.trim() !== "" ? mp.trim() : undefined;
+        if (formModel !== undefined && sessionModel !== undefined && formModel !== sessionModel) return undefined;
+        return sessionModel ?? formModel;
+      }
+      return sessionModel;
     } catch {
       return undefined;
     }
-    return undefined;
   }
   const start = skipJsonWhitespace(body.bytes, 0);
   if (body.bytes[start] !== 0x7b) return undefined;
@@ -1109,9 +1123,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
-  model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
-  if (model === undefined && app.provider === "codex" && req.method.toUpperCase() === "POST" && /^(?:\/backend-api)?(?:\/codex)?(?:\/v1)?\/realtime\/calls\/?$/i.test(rest)) {
+  const isRealtimeCall =
+    app.provider === "codex" &&
+    req.method.toUpperCase() === "POST" &&
+    /^(?:\/backend-api)?(?:\/codex)?(?:\/v1)?\/realtime\/calls$/.test(classifiedPath(rest).path);
+  if (isRealtimeCall) {
     model = await realtimeCallModel(body, req.headers.get("content-type") ?? "");
+  } else {
+    model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
   }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");

@@ -68,7 +68,7 @@ const defaultConnect: ConnectUpstream = (url, headers, protocols) => {
 /** Maximum eligible pool members tried for one realtime upgrade before returning 502. */
 export const MAX_REALTIME_FAILOVER_MEMBERS = 5;
 
-const INSECURE_API_KEY_PREFIX = /^openai-insecure-api-key\.(.+)$/i;
+const INSECURE_API_KEY_PREFIX = /^openai-insecure-api-key\.(.*)$/i;
 
 function isCredentialSubprotocol(p: string): boolean {
   return INSECURE_API_KEY_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
@@ -116,7 +116,7 @@ export class RealtimeHandshakeError extends Error {
 function sanitiseHandshakeDetail(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   // Remove query strings from any URL in runtime error messages before redacting.
-  const withoutQuery = raw.replace(/(wss?:\/\/[^\s'"]+)\?[^\s'"]*/gi, "$1");
+  const withoutQuery = raw.replace(/((?:wss?|https?):\/\/[^\s'"]+)\?[^\s'"]*/gi, "$1");
   const redacted = redactText(withoutQuery, 160);
   return redacted || undefined;
 }
@@ -397,6 +397,7 @@ export async function prepareRealtime(
       const headers = realtimeUpstreamHeaders(adapter, c, req.headers, upstreamUrl);
       return connectOnce(connect, upstreamUrl, headers, protocols, timeoutMs);
     };
+    let failureLogged = false;
     try {
       let upstream: WebSocket;
       try {
@@ -427,6 +428,7 @@ export async function prepareRealtime(
               reason: refreshErr instanceof GatewayCredentialError ? `refresh:${refreshErr.code}` : "refresh_failed",
               action: hasNext ? "failover" : "abort",
             }));
+            failureLogged = true;
             throw err;
           }
           upstream = await dial(refreshed);
@@ -434,7 +436,9 @@ export async function prepareRealtime(
           throw err;
         }
       }
-      const negotiated = upstream.protocol && !isCredentialSubprotocol(upstream.protocol) ? upstream.protocol : undefined;
+      const negotiated = upstream.protocol
+        ? (!isCredentialSubprotocol(upstream.protocol) ? upstream.protocol : undefined)
+        : protocols[0];
       return {
         kind: "upgrade",
         session: {
@@ -456,17 +460,19 @@ export async function prepareRealtime(
     } catch (err) {
       allCredErrors = false;
       lastErr = err;
-      const hs = err instanceof RealtimeHandshakeError ? err : undefined;
-      log(JSON.stringify({
-        event: "realtime_handshake_failed",
-        app: app.name,
-        provider: app.provider,
-        identity: member,
-        ...(hs?.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}),
-        reason: hs?.reason ?? "upstream_error",
-        ...(hs?.detail ? { detail: hs.detail } : {}),
-        action: hasNext ? "failover" : "abort",
-      }));
+      if (!failureLogged) {
+        const hs = err instanceof RealtimeHandshakeError ? err : undefined;
+        log(JSON.stringify({
+          event: "realtime_handshake_failed",
+          app: app.name,
+          provider: app.provider,
+          identity: member,
+          ...(hs?.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}),
+          reason: hs?.reason ?? "upstream_error",
+          ...(hs?.detail ? { detail: hs.detail } : {}),
+          action: hasNext ? "failover" : "abort",
+        }));
+      }
       if (hasNext) continue;
     }
   }
@@ -516,8 +522,10 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
     const rawIn = nonNegInt(usage.input_tokens);
     const rawOut = nonNegInt(usage.output_tokens);
     if (rawIn === undefined && rawOut === undefined) return;
-    const inDetails = isObj(usage.input_token_details) ? usage.input_token_details : undefined;
-    const cachedRaw = nonNegInt(inDetails?.cached_tokens) ?? 0;
+    const cachedRaw =
+      (isObj(usage.input_token_details) ? nonNegInt(usage.input_token_details.cached_tokens) : undefined) ??
+      (isObj(usage.input_tokens_details) ? nonNegInt(usage.input_tokens_details.cached_tokens) : undefined) ??
+      0;
     const totalIn = rawIn ?? 0;
     const cacheReadTokens = Math.min(cachedRaw, totalIn);
     const inputTokens = totalIn - cacheReadTokens;

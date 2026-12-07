@@ -1788,28 +1788,63 @@ describe("codex WebRTC /realtime/calls and /settings/voices", () => {
     });
     expect(denied.status).toBe(403);
     expect(seen).toHaveLength(0);
+
+    // Top-level allowed model with disallowed session.model must be rejected (no allowlist bypass).
+    seen.length = 0;
+    const bypassed = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-realtime-1.5", sdp: "v=0\r\n", session: { model: "gpt-4o-realtime-preview" } }),
+    });
+    expect(bypassed.status).toBe(403);
+    expect(seen).toHaveLength(0);
+
+    // Disallowed top-level model with allowed session.model must also be rejected.
+    seen.length = 0;
+    const reverseConflict = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o-realtime-preview", sdp: "v=0\r\n", session: { model: "gpt-realtime-1.5" } }),
+    });
+    expect(reverseConflict.status).toBe(403);
+    expect(seen).toHaveLength(0);
+
+    // Encoded / matrix-param paths match classifiedPath parity with routes.ts.
+    for (const encodedPath of ["/%761/realtime/calls", "/v1/realtime/calls;x=1"]) {
+      seen.length = 0;
+      const res = await call("c", encodedPath, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-realtime-1.5", sdp: "v=0\r\n", session: { model: "gpt-4o-realtime-preview" } }),
+      });
+      expect(res.status).toBe(403);
+      expect(seen).toHaveLength(0);
+    }
   });
 
-  test("POST /v1/realtime/calls enforces app.models allowlist for multipart session part", async () => {
+  test("POST /v1/realtime/calls enforces app.models allowlist for multipart session part and rejects duplicate session parts", async () => {
     await addApp("c", "codex", "openai", { models: ["gpt-realtime-1.5"] });
-    const buildForm = (modelName: string) => {
+    const buildForm = (sessions: string[]) => {
       const boundary = "----aisTestBoundary";
-      const body = [
+      const parts = [
         `--${boundary}`,
         'Content-Disposition: form-data; name="sdp"',
         "",
         "v=0",
-        `--${boundary}`,
-        'Content-Disposition: form-data; name="session"',
-        "Content-Type: application/json",
-        "",
-        JSON.stringify({ type: "realtime", model: modelName }),
-        `--${boundary}--`,
-        "",
-      ].join("\r\n");
-      return { contentType: `multipart/form-data; boundary=${boundary}`, body };
+      ];
+      for (const modelName of sessions) {
+        parts.push(
+          `--${boundary}`,
+          'Content-Disposition: form-data; name="session"',
+          "Content-Type: application/json",
+          "",
+          JSON.stringify({ type: "realtime", model: modelName }),
+        );
+      }
+      parts.push(`--${boundary}--`, "");
+      return { contentType: `multipart/form-data; boundary=${boundary}`, body: parts.join("\r\n") };
     };
-    const good = buildForm("gpt-realtime-1.5");
+    const good = buildForm(["gpt-realtime-1.5"]);
     const ok = await call("c", "/v1/realtime/calls", {
       method: "POST",
       headers: { "content-type": good.contentType },
@@ -1819,13 +1854,24 @@ describe("codex WebRTC /realtime/calls and /settings/voices", () => {
     expect(seen).toHaveLength(1);
 
     seen.length = 0;
-    const bad = buildForm("gpt-4o-mini-realtime-preview");
+    const bad = buildForm(["gpt-4o-mini-realtime-preview"]);
     const denied = await call("c", "/v1/realtime/calls", {
       method: "POST",
       headers: { "content-type": bad.contentType },
       body: bad.body,
     });
     expect(denied.status).toBe(403);
+    expect(seen).toHaveLength(0);
+
+    // Duplicate multipart session parts (allowed first, disallowed second) must be rejected with 403.
+    seen.length = 0;
+    const dup = buildForm(["gpt-realtime-1.5", "gpt-4o-mini-realtime-preview"]);
+    const dupDenied = await call("c", "/v1/realtime/calls", {
+      method: "POST",
+      headers: { "content-type": dup.contentType },
+      body: dup.body,
+    });
+    expect(dupDenied.status).toBe(403);
     expect(seen).toHaveLength(0);
   });
 
