@@ -3,10 +3,106 @@ import type {
   VoiceProviderSpec,
   VoiceT3Message,
   VoiceT3ThreadSummary,
-} from "@/types/api";
+} from "../../types/api";
+
+export const MAX_AGENT_HOPS = 2;
+
+export const SEND_TO_THREAD_TOOL = {
+  name: "send_to_thread",
+  description:
+    "Send an instruction, prompt, or update to the linked T3 Code thread so the coding agent acts on it immediately.",
+  parameters: {
+    type: "object",
+    properties: {
+      text: {
+        type: "string",
+        description: "Clear instruction or message to post to the T3 Code thread.",
+      },
+    },
+    required: ["text"],
+  },
+};
+
+export function buildCodexSessionUpdate(opts: {
+  instructions?: string;
+  voice?: string;
+  turnDetection: { type: "server_vad" } | null;
+  includeTools?: boolean;
+  includeTranscription?: boolean;
+}): Record<string, unknown> {
+  const audioInput: Record<string, unknown> = {
+    turn_detection: opts.turnDetection,
+  };
+  if (opts.includeTranscription) {
+    audioInput.transcription = { model: "gpt-4o-mini-transcribe" };
+  }
+  const audio: Record<string, unknown> = {
+    input: audioInput,
+  };
+  if (opts.voice) {
+    audio.output = { voice: opts.voice };
+  }
+  const session: Record<string, unknown> = {
+    type: "realtime",
+    audio,
+  };
+  if (opts.instructions !== undefined) {
+    session.instructions = opts.instructions;
+  }
+  if (opts.includeTools) {
+    session.tools = [{ type: "function", ...SEND_TO_THREAD_TOOL }];
+  }
+  return {
+    type: "session.update",
+    session,
+  };
+}
+
+export function buildGrokSessionUpdate(opts: {
+  instructions?: string;
+  voice?: string;
+  turnDetection: { type: "server_vad" } | null;
+  includeTools?: boolean;
+  includeAudioFormat?: boolean;
+}): Record<string, unknown> {
+  const session: Record<string, unknown> = {
+    turn_detection: opts.turnDetection,
+  };
+  if (opts.voice) session.voice = opts.voice;
+  if (opts.instructions !== undefined) session.instructions = opts.instructions;
+  if (opts.includeAudioFormat) {
+    session.audio = {
+      input: { format: { type: "audio/pcm", rate: 24000 } },
+      output: { format: { type: "audio/pcm", rate: 24000 } },
+    };
+  }
+  if (opts.includeTools) {
+    session.tools = [{ type: "function", ...SEND_TO_THREAD_TOOL }];
+  }
+  return {
+    type: "session.update",
+    session,
+  };
+}
 
 export type VoiceState = "idle" | "connecting" | "listening" | "thinking" | "speaking" | "error";
 export type MicMode = "open" | "ptt";
+export type RoomMode = "round-table" | "direct";
+
+export interface AgentConnectionSnapshot {
+  agentId: string;
+  state: VoiceState;
+  error: string | null;
+}
+
+export interface VoiceRoomSnapshot {
+  agents: Record<string, AgentConnectionSnapshot>;
+  speakingAgentId: string | null;
+  roomMode: RoomMode;
+  agentHopCount: number;
+  maxAgentHops: number;
+  hopsExhausted: boolean;
+}
 
 export interface AuraPalette {
   id: string;
@@ -209,15 +305,48 @@ export function stateLabel(state: VoiceState): string {
   }
 }
 
+export function roomModeLabel(mode: RoomMode): string {
+  return mode === "round-table" ? "Round-table" : "Direct";
+}
+
+export function findMentionedAgent(
+  transcript: string,
+  joinedAgents: readonly VoiceAgentSlot[],
+): VoiceAgentSlot | null {
+  const lower = transcript.toLowerCase();
+  for (const agent of joinedAgents) {
+    const candidates = new Set<string>();
+    const full = agent.name.trim().toLowerCase();
+    if (full.length >= 2) candidates.add(full);
+    for (const part of full.split(/\s+/)) {
+      if (part.length >= 3 && part !== "voice" && part !== "live" && part !== "agent") {
+        candidates.add(part);
+      }
+    }
+    const voice = agent.voice.trim().toLowerCase();
+    if (voice.length >= 3) candidates.add(voice);
+    candidates.add(agent.provider.toLowerCase());
+
+    for (const token of candidates) {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\b${escaped}\\b`, "i").test(lower)) {
+        return agent;
+      }
+    }
+  }
+  return null;
+}
+
 export function buildThreadContextPrompt(args: {
   activeAgent: VoiceAgentSlot;
   allAgents: readonly VoiceAgentSlot[];
+  roomMode?: RoomMode;
   thread?: VoiceT3ThreadSummary | null;
   t3Messages: readonly VoiceT3Message[];
   voiceTranscript: readonly VoiceTranscriptItem[];
 }): string {
   const lines: string[] = [
-    `You are "${args.activeAgent.name}", a concise real-time voice collaborator in AIS Console.`,
+    `You are "${args.activeAgent.name}", a concise real-time voice collaborator in an AIS Console multi-agent voice room.`,
     "Keep spoken replies natural, crisp, and brief unless the user asks for deep detail.",
     "You have a tool named send_to_thread({ text }) that sends instructions or updates directly to the linked T3 Code thread. Call it whenever the user asks you to send a prompt, command, or instruction to T3 Code.",
   ];
@@ -225,10 +354,22 @@ export function buildThreadContextPrompt(args: {
   const peers = args.allAgents.filter((a) => a.id !== args.activeAgent.id);
   if (peers.length > 0) {
     lines.push(
-      `Other voice agents collaborating in this same chat: ${peers
+      `Other voice agents live in this same room: ${peers
         .map((p) => `${p.name} (${providerLabel(p.provider)}, ${shortModelName(p.model)})`)
-        .join(", ")}. Continue the conversation seamlessly without repeating prior answers.`,
+        .join(", ")}.`,
     );
+    lines.push(
+      "Messages prefixed with [AgentName]: come from other voice agents in this room. Build on their points concisely without repeating what was already said.",
+    );
+    if (args.roomMode === "round-table") {
+      lines.push(
+        "Room mode is Round-table: engage constructively with both the user and other agents in short, conversational turns.",
+      );
+    } else if (args.roomMode === "direct") {
+      lines.push(
+        "Room mode is Direct: listen to all context silently and speak only when addressed or prompted.",
+      );
+    }
   }
 
   if (args.thread) {

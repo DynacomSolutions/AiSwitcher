@@ -1,41 +1,36 @@
 import { api } from "@/lib/api";
 import type { VoiceProviderId, VoiceSessionInfo } from "@/types/api";
-import type { MicMode, VoiceState } from "./model";
+import {
+  buildCodexSessionUpdate,
+  buildGrokSessionUpdate,
+  findMentionedAgent,
+  MAX_AGENT_HOPS,
+  SEND_TO_THREAD_TOOL,
+  type MicMode,
+  type RoomMode,
+  type VoiceAgentSlot,
+  type VoiceRoomSnapshot,
+  type VoiceState,
+} from "./model";
 
-export interface VoiceEngineCallbacks {
-  onStateChange: (state: VoiceState) => void;
-  onError: (message: string) => void;
+export { buildCodexSessionUpdate, buildGrokSessionUpdate, MAX_AGENT_HOPS };
+
+export interface VoiceRoomCallbacks {
+  onSnapshotChange: (snapshot: VoiceRoomSnapshot) => void;
+  onError: (agentId: string, agentName: string, message: string) => void;
   onUserTranscript: (text: string) => void;
-  onAssistantTranscript: (text: string, isFinal: boolean) => void;
-  onToolSendToThread: (text: string) => Promise<{ ok: boolean; detail?: string }>;
+  onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
+  onToolSendToThread: (agentId: string, text: string) => Promise<{ ok: boolean; detail?: string }>;
   onAnalysersReady: (input: AnalyserNode | null, output: AnalyserNode | null) => void;
 }
 
-export interface VoiceConnectOptions {
-  provider: VoiceProviderId;
-  model: string;
-  voice: string;
-  app?: string;
+export interface VoiceAgentConnectOptions {
+  agent: VoiceAgentSlot;
   instructions: string;
   micMode: MicMode;
   muted: boolean;
+  roomMode: RoomMode;
 }
-
-const SEND_TO_THREAD_TOOL = {
-  name: "send_to_thread",
-  description:
-    "Send an instruction, prompt, or update to the linked T3 Code thread so the coding agent acts on it immediately.",
-  parameters: {
-    type: "object",
-    properties: {
-      text: {
-        type: "string",
-        description: "Clear instruction or message to post to the T3 Code thread.",
-      },
-    },
-    required: ["text"],
-  },
-};
 
 function float32ToPcm16Base64(input: Float32Array): string {
   const buffer = new ArrayBuffer(input.length * 2);
@@ -86,31 +81,100 @@ function downsample(buffer: Float32Array, fromRate: number, toRate: number): Flo
   return result;
 }
 
-export class VoiceSessionEngine {
-  private callbacks: VoiceEngineCallbacks;
+interface AgentSession {
+  agent: VoiceAgentSlot;
+  state: VoiceState;
+  error: string | null;
+  closed: boolean;
+  connectGen: number;
+  ws: WebSocket | null;
+  pc: RTCPeerConnection | null;
+  dc: RTCDataChannel | null;
+  remoteAudioEl: HTMLAudioElement | null;
+  outputGain: GainNode | null;
+  remoteAnalyser: AnalyserNode | null;
+  activeSources: Set<AudioBufferSourceNode>;
+  nextPlayTime: number;
+  speakingResetTimer: number | null;
+  remoteAudioMonitorId: number | null;
+  webrtcSpeaking: boolean;
+  webrtcSilenceSince: number;
+  assistantDraft: string;
+  pendingFinalTranscript: string | null;
+  pcmRate: number | null;
+  onPcmChunk: ((pcm16Base64: string) => void) | null;
+  suppressedTurn: boolean;
+}
+
+export class VoiceRoomEngine {
+  private callbacks: VoiceRoomCallbacks;
+  private sessions = new Map<string, AgentSession>();
   private audioCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
+  private inputAnalyser: AnalyserNode | null = null;
   private outputAnalyser: AnalyserNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
-  private ws: WebSocket | null = null;
-  private pc: RTCPeerConnection | null = null;
-  private dc: RTCDataChannel | null = null;
-  private remoteAudioEl: HTMLAudioElement | null = null;
-  private nextPlayTime = 0;
-  private speakingResetTimer: number | null = null;
-  private remoteAudioMonitorId: number | null = null;
-  private webrtcSpeaking = false;
-  private webrtcSilenceSince = 0;
-  private activeProvider: VoiceProviderId | null = null;
+  private audioSetupPromise: Promise<void> | null = null;
+
   private muted = false;
   private micMode: MicMode = "open";
   private pttPressed = false;
-  private assistantDraft = "";
-  private closed = false;
-  private connectGen = 0;
+  private roomMode: RoomMode = "round-table";
 
-  constructor(callbacks: VoiceEngineCallbacks) {
+  private speakingAgentId: string | null = null;
+  private lastSpeakerId: string | null = null;
+  private speakerQueue: string[] = [];
+  private agentHopCount = 0;
+  private hopsExhausted = false;
+
+  private lastUserTranscript = "";
+  private lastUserTranscriptAt = 0;
+
+  constructor(callbacks: VoiceRoomCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  getSnapshot(): VoiceRoomSnapshot {
+    const agents: VoiceRoomSnapshot["agents"] = {};
+    for (const [id, session] of this.sessions) {
+      agents[id] = {
+        agentId: id,
+        state: session.state,
+        error: session.error,
+      };
+    }
+    return {
+      agents,
+      speakingAgentId: this.speakingAgentId,
+      roomMode: this.roomMode,
+      agentHopCount: this.agentHopCount,
+      maxAgentHops: MAX_AGENT_HOPS,
+      hopsExhausted: this.hopsExhausted,
+    };
+  }
+
+  private emitSnapshot(): void {
+    this.callbacks.onSnapshotChange(this.getSnapshot());
+  }
+
+  private getJoinedSessions(): AgentSession[] {
+    const out: AgentSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (!s.closed && s.state !== "idle" && s.state !== "error") {
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  private getActiveLiveSessions(): AgentSession[] {
+    const out: AgentSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (!s.closed && (s.state === "listening" || s.state === "thinking" || s.state === "speaking")) {
+        out.push(s);
+      }
+    }
+    return out;
   }
 
   setMuted(muted: boolean): void {
@@ -118,31 +182,27 @@ export class VoiceSessionEngine {
     this.syncTrackEnabled();
   }
 
+  setRoomMode(mode: RoomMode): void {
+    if (this.roomMode === mode) return;
+    this.roomMode = mode;
+    if (mode === "direct") {
+      this.speakerQueue = [];
+      this.agentHopCount = 0;
+      this.hopsExhausted = false;
+    }
+    // Sync turn detection across active Grok/Codex sessions
+    for (const session of this.getActiveLiveSessions()) {
+      this.sendTurnDetectionUpdate(session);
+    }
+    this.emitSnapshot();
+  }
+
   setMicMode(mode: MicMode): void {
     this.micMode = mode;
     if (mode === "open") this.pttPressed = false;
     this.syncTrackEnabled();
-    if (this.closed) return;
-    const turnDetection = mode === "open" ? { type: "server_vad" } : null;
-    if (this.activeProvider === "codex" && this.dc?.readyState === "open") {
-      this.dc.send(
-        JSON.stringify({
-          type: "session.update",
-          session: {
-            type: "realtime",
-            turn_detection: turnDetection,
-          },
-        }),
-      );
-    } else if (this.activeProvider === "grok" && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
-          type: "session.update",
-          session: {
-            turn_detection: turnDetection,
-          },
-        }),
-      );
+    for (const session of this.getActiveLiveSessions()) {
+      this.sendTurnDetectionUpdate(session);
     }
   }
 
@@ -151,7 +211,38 @@ export class VoiceSessionEngine {
     this.pttPressed = pressed;
     this.syncTrackEnabled();
     if (this.micMode === "ptt" && wasPressed && !pressed) {
-      this.commitTurn();
+      this.agentHopCount = 0;
+      this.hopsExhausted = false;
+      this.commitTurnForRoom();
+    }
+  }
+
+  private effectiveTurnDetection(): { type: "server_vad" } | null {
+    if (this.micMode !== "open") return null;
+    // In Direct mode with multiple joined agents, keep server_vad on only for a single agent
+    // or use server_vad with speaker arbitration so transcripts still flow seamlessly.
+    return { type: "server_vad" };
+  }
+
+  private sendTurnDetectionUpdate(session: AgentSession): void {
+    if (session.closed) return;
+    const turnDetection = this.effectiveTurnDetection();
+    if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
+      session.dc.send(
+        JSON.stringify(
+          buildCodexSessionUpdate({
+            turnDetection,
+          }),
+        ),
+      );
+    } else if (session.agent.provider === "grok" && session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(
+        JSON.stringify(
+          buildGrokSessionUpdate({
+            turnDetection,
+          }),
+        ),
+      );
     }
   }
 
@@ -170,54 +261,227 @@ export class VoiceSessionEngine {
     }
   }
 
-  async connect(opts: VoiceConnectOptions): Promise<void> {
-    this.disconnect();
-    const gen = ++this.connectGen;
-    this.closed = false;
-    this.activeProvider = opts.provider;
+  async joinAgent(opts: VoiceAgentConnectOptions): Promise<void> {
+    const { agent } = opts;
     this.muted = opts.muted;
     this.micMode = opts.micMode;
-    this.assistantDraft = "";
-    this.callbacks.onStateChange("connecting");
+    this.roomMode = opts.roomMode;
+
+    // Clean up any existing session for this agent id before reconnecting
+    this.teardownSession(agent.id, false);
+
+    const session: AgentSession = {
+      agent,
+      state: "connecting",
+      error: null,
+      closed: false,
+      connectGen: (this.sessions.get(agent.id)?.connectGen ?? 0) + 1,
+      ws: null,
+      pc: null,
+      dc: null,
+      remoteAudioEl: null,
+      outputGain: null,
+      remoteAnalyser: null,
+      activeSources: new Set(),
+      nextPlayTime: 0,
+      speakingResetTimer: null,
+      remoteAudioMonitorId: null,
+      webrtcSpeaking: false,
+      webrtcSilenceSince: 0,
+      assistantDraft: "",
+      pendingFinalTranscript: null,
+      pcmRate: null,
+      onPcmChunk: null,
+      suppressedTurn: false,
+    };
+    const gen = session.connectGen;
+    this.sessions.set(agent.id, session);
+    this.emitSnapshot();
 
     try {
-      await this.setupAudio(gen);
-      if (this.closed || gen !== this.connectGen) return;
+      await this.ensureAudio();
+      if (session.closed || session.connectGen !== gen) return;
 
-      const { session } = await api.createVoiceSession({
-        provider: opts.provider,
-        model: opts.model,
-        voice: opts.voice,
-        app: opts.app,
+      if (this.audioCtx && this.outputAnalyser) {
+        const gain = this.audioCtx.createGain();
+        gain.gain.value = 1;
+        gain.connect(this.outputAnalyser);
+        session.outputGain = gain;
+      }
+
+      const { session: remoteSession } = await api.createVoiceSession({
+        provider: agent.provider,
+        model: agent.model,
+        voice: agent.voice,
+        app: agent.app,
       });
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || session.connectGen !== gen) return;
 
-      if (session.transport === "webrtc") {
-        await this.connectCodexWebRtc(session, opts, gen);
-      } else if (session.provider === "gemini") {
-        await this.connectGeminiWebSocket(session, opts, gen);
+      if (remoteSession.transport === "webrtc") {
+        await this.connectCodexWebRtc(session, remoteSession, opts, gen);
+      } else if (remoteSession.provider === "gemini") {
+        await this.connectGeminiWebSocket(session, remoteSession, opts, gen);
       } else {
-        await this.connectGrokWebSocket(session, opts, gen);
+        await this.connectGrokWebSocket(session, remoteSession, opts, gen);
       }
     } catch (err) {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || session.connectGen !== gen) return;
       const message = err instanceof Error ? err.message : "Failed to connect voice session";
-      this.handleUnexpectedDrop(message);
+      this.handleAgentDrop(session, message);
     }
   }
 
-  injectContextUpdate(text: string): void {
-    if (!text.trim() || this.closed) return;
-    if (this.activeProvider === "gemini" && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(
+  leaveAgent(agentId: string): void {
+    this.teardownSession(agentId, true);
+    this.maybeCleanupSharedAudio();
+    this.emitSnapshot();
+  }
+
+  disconnectAll(): void {
+    for (const agentId of Array.from(this.sessions.keys())) {
+      this.teardownSession(agentId, false);
+    }
+    this.sessions.clear();
+    this.speakingAgentId = null;
+    this.lastSpeakerId = null;
+    this.speakerQueue = [];
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+    this.cleanupAudio();
+    this.callbacks.onAnalysersReady(null, null);
+    this.emitSnapshot();
+  }
+
+  interruptAll(): void {
+    this.speakerQueue = [];
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+    this.speakingAgentId = null;
+
+    for (const session of this.getActiveLiveSessions()) {
+      this.stopAgentPlayback(session);
+      this.cancelAgentResponse(session);
+      session.suppressedTurn = false;
+      if (session.outputGain) {
+        session.outputGain.gain.value = 1;
+      }
+      session.state = "listening";
+    }
+    this.emitSnapshot();
+  }
+
+  triggerAgent(agentId: string, prompt?: string): void {
+    const target = this.sessions.get(agentId);
+    if (!target || target.closed || target.state === "idle" || target.state === "error" || target.state === "connecting") {
+      return;
+    }
+
+    // Interrupt any other currently speaking agent so only one speaks at a time
+    for (const other of this.getActiveLiveSessions()) {
+      if (other.agent.id !== agentId) {
+        this.stopAgentPlayback(other);
+        this.cancelAgentResponse(other);
+        other.suppressedTurn = true;
+        if (other.state === "speaking" || other.state === "thinking") {
+          other.state = "listening";
+        }
+      }
+    }
+
+    this.speakerQueue = this.speakerQueue.filter((id) => id !== agentId);
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+    this.speakingAgentId = agentId;
+    target.suppressedTurn = false;
+    if (target.outputGain) {
+      target.outputGain.gain.value = 1;
+    }
+
+    this.sendResponseTrigger(target, prompt);
+    this.emitSnapshot();
+  }
+
+  continueDiscussion(): void {
+    const live = this.getActiveLiveSessions();
+    if (live.length < 2) return;
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+
+    const nextId = this.pickNextRoundRobinAgent(this.lastSpeakerId ?? this.speakingAgentId);
+    if (nextId) {
+      const target = this.sessions.get(nextId);
+      if (target) {
+        this.speakingAgentId = nextId;
+        target.suppressedTurn = false;
+        if (target.outputGain) target.outputGain.gain.value = 1;
+        this.sendResponseTrigger(target, "Continue the discussion concisely based on what was just said.");
+      }
+    }
+    this.emitSnapshot();
+  }
+
+  injectContextUpdate(text: string, preferredAgentId?: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+    const live = this.getActiveLiveSessions();
+    if (live.length === 0) return;
+
+    const speaker =
+      (preferredAgentId ? live.find((s) => s.agent.id === preferredAgentId) : undefined) ?? live[0];
+
+    for (const session of live) {
+      const shouldRespond = session.agent.id === speaker.agent.id;
+      this.sendTextContext(session, clean, shouldRespond);
+      if (shouldRespond) {
+        this.speakingAgentId = session.agent.id;
+        session.state = "thinking";
+      }
+    }
+    this.emitSnapshot();
+  }
+
+  private commitTurnForRoom(): void {
+    const live = this.getActiveLiveSessions();
+    if (live.length === 0) return;
+
+    const primary = live[0];
+    for (const session of live) {
+      const shouldRespond = this.roomMode === "round-table" && session.agent.id === primary.agent.id;
+      if (session.agent.provider === "gemini" && session.ws?.readyState === WebSocket.OPEN) {
+        session.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+        if (shouldRespond) session.state = "thinking";
+      } else {
+        const commitMsg = JSON.stringify({ type: "input_audio_buffer.commit" });
+        const respMsg = JSON.stringify({ type: "response.create" });
+        if (session.dc?.readyState === "open") {
+          session.dc.send(commitMsg);
+          if (shouldRespond) {
+            session.dc.send(respMsg);
+            session.state = "thinking";
+          }
+        } else if (session.ws?.readyState === WebSocket.OPEN) {
+          session.ws.send(commitMsg);
+          if (shouldRespond) {
+            session.ws.send(respMsg);
+            session.state = "thinking";
+          }
+        }
+      }
+    }
+    this.emitSnapshot();
+  }
+
+  private sendTextContext(session: AgentSession, text: string, triggerResponse: boolean): void {
+    if (session.closed) return;
+    if (session.agent.provider === "gemini" && session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(
         JSON.stringify({
           clientContent: {
             turns: [{ role: "user", parts: [{ text }] }],
-            turnComplete: true,
+            turnComplete: triggerResponse,
           },
         }),
       );
-      this.callbacks.onStateChange("thinking");
       return;
     }
 
@@ -231,104 +495,160 @@ export class VoiceSessionEngine {
     });
     const payloadRespond = JSON.stringify({ type: "response.create" });
 
-    if (this.dc?.readyState === "open") {
-      this.dc.send(payloadCreate);
-      this.dc.send(payloadRespond);
-      this.callbacks.onStateChange("thinking");
-    } else if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(payloadCreate);
-      this.ws.send(payloadRespond);
-      this.callbacks.onStateChange("thinking");
+    if (session.dc?.readyState === "open") {
+      session.dc.send(payloadCreate);
+      if (triggerResponse) session.dc.send(payloadRespond);
+    } else if (session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(payloadCreate);
+      if (triggerResponse) session.ws.send(payloadRespond);
     }
   }
 
-  private commitTurn(): void {
-    if (this.activeProvider === "gemini" && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
-      this.callbacks.onStateChange("thinking");
+  private sendResponseTrigger(session: AgentSession, optionalPrompt?: string): void {
+    if (session.closed) return;
+    session.state = "thinking";
+    if (session.agent.provider === "gemini" && session.ws?.readyState === WebSocket.OPEN) {
+      const prompt = optionalPrompt ?? "Please respond concisely to the conversation now.";
+      session.ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [{ role: "user", parts: [{ text: prompt }] }],
+            turnComplete: true,
+          },
+        }),
+      );
       return;
     }
-    const commitMsg = JSON.stringify({ type: "input_audio_buffer.commit" });
-    const respMsg = JSON.stringify({ type: "response.create" });
-    if (this.dc?.readyState === "open") {
-      this.dc.send(commitMsg);
-      this.dc.send(respMsg);
-      this.callbacks.onStateChange("thinking");
-    } else if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(commitMsg);
-      this.ws.send(respMsg);
-      this.callbacks.onStateChange("thinking");
+
+    if (optionalPrompt) {
+      this.sendTextContext(session, optionalPrompt, true);
+      return;
+    }
+
+    const payloadRespond = JSON.stringify({ type: "response.create" });
+    if (session.dc?.readyState === "open") {
+      session.dc.send(payloadRespond);
+    } else if (session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(payloadRespond);
     }
   }
 
-  disconnect(): void {
-    this.closed = true;
-    this.connectGen += 1;
-    this.cleanupTransport();
-    this.cleanupAudio();
-    this.activeProvider = null;
-    this.callbacks.onAnalysersReady(null, null);
-    this.callbacks.onStateChange("idle");
+  private cancelAgentResponse(session: AgentSession): void {
+    if (session.closed) return;
+    if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
+      session.dc.send(JSON.stringify({ type: "response.cancel" }));
+    } else if (session.agent.provider === "grok" && session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(JSON.stringify({ type: "response.cancel" }));
+    }
   }
 
-  private handleUnexpectedDrop(errorMessage?: string): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.connectGen += 1;
-    this.cleanupTransport();
-    this.cleanupAudio();
-    this.activeProvider = null;
-    this.callbacks.onAnalysersReady(null, null);
-    if (errorMessage) {
-      this.callbacks.onError(errorMessage);
-      this.callbacks.onStateChange("error");
+  private stopAgentPlayback(session: AgentSession): void {
+    if (session.speakingResetTimer !== null) {
+      window.clearTimeout(session.speakingResetTimer);
+      session.speakingResetTimer = null;
+    }
+    for (const src of session.activeSources) {
+      try {
+        src.stop();
+      } catch {
+        // ignore already-stopped buffer sources
+      }
+    }
+    session.activeSources.clear();
+    session.nextPlayTime = 0;
+    session.webrtcSpeaking = false;
+    session.webrtcSilenceSince = 0;
+  }
+
+  private teardownSession(agentId: string, removeFromMap: boolean): void {
+    const session = this.sessions.get(agentId);
+    if (!session) return;
+    session.closed = true;
+    session.connectGen += 1;
+    session.onPcmChunk = null;
+    session.pcmRate = null;
+    this.stopAgentPlayback(session);
+    if (session.remoteAudioMonitorId !== null) {
+      window.clearInterval(session.remoteAudioMonitorId);
+      session.remoteAudioMonitorId = null;
+    }
+    if (session.ws) {
+      try {
+        session.ws.close();
+      } catch {
+        // ignore
+      }
+      session.ws = null;
+    }
+    if (session.dc) {
+      try {
+        session.dc.close();
+      } catch {
+        // ignore
+      }
+      session.dc = null;
+    }
+    if (session.pc) {
+      try {
+        session.pc.close();
+      } catch {
+        // ignore
+      }
+      session.pc = null;
+    }
+    if (session.remoteAudioEl) {
+      session.remoteAudioEl.srcObject = null;
+      session.remoteAudioEl = null;
+    }
+    if (session.outputGain) {
+      try {
+        session.outputGain.disconnect();
+      } catch {
+        // ignore
+      }
+      session.outputGain = null;
+    }
+    session.remoteAnalyser = null;
+
+    if (this.speakingAgentId === agentId) {
+      this.speakingAgentId = null;
+    }
+    this.speakerQueue = this.speakerQueue.filter((id) => id !== agentId);
+
+    if (removeFromMap) {
+      this.sessions.delete(agentId);
     } else {
-      this.callbacks.onStateChange("idle");
+      session.state = "idle";
+      session.error = null;
     }
   }
 
-  private cleanupTransport(): void {
-    if (this.speakingResetTimer !== null) {
-      window.clearTimeout(this.speakingResetTimer);
-      this.speakingResetTimer = null;
+  private handleAgentDrop(session: AgentSession, errorMessage?: string): void {
+    if (session.closed) return;
+    const agentId = session.agent.id;
+    const agentName = session.agent.name;
+    this.teardownSession(agentId, false);
+    if (errorMessage) {
+      session.state = "error";
+      session.error = errorMessage;
+      this.callbacks.onError(agentId, agentName, errorMessage);
+    } else {
+      session.state = "idle";
+      session.error = null;
     }
-    if (this.remoteAudioMonitorId !== null) {
-      window.clearInterval(this.remoteAudioMonitorId);
-      this.remoteAudioMonitorId = null;
-    }
-    this.webrtcSpeaking = false;
-    this.webrtcSilenceSince = 0;
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore close errors
-      }
-      this.ws = null;
-    }
-    if (this.dc) {
-      try {
-        this.dc.close();
-      } catch {
-        // ignore
-      }
-      this.dc = null;
-    }
-    if (this.pc) {
-      try {
-        this.pc.close();
-      } catch {
-        // ignore
-      }
-      this.pc = null;
-    }
-    if (this.remoteAudioEl) {
-      this.remoteAudioEl.srcObject = null;
-      this.remoteAudioEl = null;
+    this.maybeCleanupSharedAudio();
+    this.emitSnapshot();
+  }
+
+  private maybeCleanupSharedAudio(): void {
+    if (this.getJoinedSessions().length === 0) {
+      this.cleanupAudio();
+      this.callbacks.onAnalysersReady(null, null);
     }
   }
 
   private cleanupAudio(): void {
+    this.audioSetupPromise = null;
     if (this.processorNode) {
       try {
         this.processorNode.disconnect();
@@ -345,80 +665,131 @@ export class VoiceSessionEngine {
       this.audioCtx.close().catch(() => undefined);
       this.audioCtx = null;
     }
+    this.inputAnalyser = null;
     this.outputAnalyser = null;
-    this.nextPlayTime = 0;
   }
 
-  private async setupAudio(gen: number): Promise<void> {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("Microphone access is not available in this browser context");
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    });
-    if (this.closed || gen !== this.connectGen) {
-      for (const track of stream.getTracks()) track.stop();
+  private async ensureAudio(): Promise<void> {
+    if (this.audioCtx && this.micStream && this.outputAnalyser && this.inputAnalyser) {
+      if (this.audioCtx.state === "suspended") {
+        await this.audioCtx.resume();
+      }
       return;
     }
-    this.micStream = stream;
-    this.syncTrackEnabled();
-
-    const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new AudioContextCtor();
-    this.audioCtx = ctx;
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-      if (this.closed || gen !== this.connectGen) {
-        for (const track of stream.getTracks()) track.stop();
-        ctx.close().catch(() => undefined);
-        if (this.micStream === stream) this.micStream = null;
-        if (this.audioCtx === ctx) this.audioCtx = null;
-        return;
-      }
+    if (this.audioSetupPromise) {
+      return this.audioSetupPromise;
     }
 
-    const inputAnalyser = ctx.createAnalyser();
-    inputAnalyser.fftSize = 256;
-    inputAnalyser.smoothingTimeConstant = 0.78;
+    this.audioSetupPromise = (async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Microphone access is not available in this browser context");
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (this.getJoinedSessions().length === 0) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      this.micStream = stream;
+      this.syncTrackEnabled();
 
-    const outputAnalyser = ctx.createAnalyser();
-    outputAnalyser.fftSize = 256;
-    outputAnalyser.smoothingTimeConstant = 0.75;
-    outputAnalyser.connect(ctx.destination);
+      const AudioContextCtor =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioContextCtor();
+      this.audioCtx = ctx;
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
 
-    const micSource = ctx.createMediaStreamSource(stream);
-    micSource.connect(inputAnalyser);
+      const inputAnalyser = ctx.createAnalyser();
+      inputAnalyser.fftSize = 256;
+      inputAnalyser.smoothingTimeConstant = 0.78;
 
-    this.outputAnalyser = outputAnalyser;
-    this.callbacks.onAnalysersReady(inputAnalyser, outputAnalyser);
+      const outputAnalyser = ctx.createAnalyser();
+      outputAnalyser.fftSize = 256;
+      outputAnalyser.smoothingTimeConstant = 0.75;
+      outputAnalyser.connect(ctx.destination);
+
+      const micSource = ctx.createMediaStreamSource(stream);
+      micSource.connect(inputAnalyser);
+
+      // Single shared PCM processor fans out mic audio to all joined WebSocket agents
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const sampleRate = ctx.sampleRate;
+      processor.onaudioprocess = (ev) => {
+        if (!this.canTransmitMic()) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        let pcm16k: string | null = null;
+        let pcm24k: string | null = null;
+        for (const s of this.sessions.values()) {
+          if (s.closed || !s.onPcmChunk || !s.pcmRate) continue;
+          if (s.pcmRate === 16_000) {
+            if (pcm16k === null) pcm16k = float32ToPcm16Base64(downsample(input, sampleRate, 16_000));
+            s.onPcmChunk(pcm16k);
+          } else {
+            if (pcm24k === null) pcm24k = float32ToPcm16Base64(downsample(input, sampleRate, 24_000));
+            s.onPcmChunk(pcm24k);
+          }
+        }
+      };
+      micSource.connect(processor);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+
+      this.inputAnalyser = inputAnalyser;
+      this.outputAnalyser = outputAnalyser;
+      this.processorNode = processor;
+      this.callbacks.onAnalysersReady(inputAnalyser, outputAnalyser);
+    })();
+
+    try {
+      await this.audioSetupPromise;
+    } finally {
+      this.audioSetupPromise = null;
+    }
   }
 
-  private startPcmMicStream(targetRate: number, onChunk: (pcm16Base64: string) => void): void {
-    if (!this.audioCtx || !this.micStream) return;
-    const source = this.audioCtx.createMediaStreamSource(this.micStream);
-    const processor = this.audioCtx.createScriptProcessor(4096, 1, 1);
-    const sampleRate = this.audioCtx.sampleRate;
-    processor.onaudioprocess = (ev) => {
-      if (this.closed || !this.canTransmitMic()) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      const resampled = downsample(input, sampleRate, targetRate);
-      onChunk(float32ToPcm16Base64(resampled));
-    };
-    source.connect(processor);
-    // Keep node alive without echoing mic to speakers
-    const silentGain = this.audioCtx.createGain();
-    silentGain.gain.value = 0;
-    processor.connect(silentGain);
-    silentGain.connect(this.audioCtx.destination);
-    this.processorNode = processor;
+  private claimOrQueueFloor(session: AgentSession): boolean {
+    const id = session.agent.id;
+    // In Direct mode, if an agent wasn't explicitly triggered and another agent or no one was requested,
+    // allow a single agent if it's the only one in the room; if multiple agents are joined in Direct mode,
+    // only allow the explicitly triggered speaker (`speakingAgentId === id`).
+    const liveCount = this.getActiveLiveSessions().length;
+    if (this.roomMode === "direct" && liveCount > 1 && this.speakingAgentId !== id) {
+      session.suppressedTurn = true;
+      if (session.outputGain) session.outputGain.gain.value = 0;
+      this.cancelAgentResponse(session);
+      return false;
+    }
+
+    if (this.speakingAgentId === null || this.speakingAgentId === id) {
+      this.speakingAgentId = id;
+      session.suppressedTurn = false;
+      if (session.outputGain) session.outputGain.gain.value = 1;
+      return true;
+    }
+
+    // Another agent already holds the floor: suppress this concurrent reply and queue it for after
+    session.suppressedTurn = true;
+    if (session.outputGain) session.outputGain.gain.value = 0;
+    this.cancelAgentResponse(session);
+    if (this.roomMode === "round-table" && !this.speakerQueue.includes(id)) {
+      this.speakerQueue.push(id);
+    }
+    return false;
   }
 
-  private playPcm16Chunk(base64Audio: string, sampleRate: number): void {
-    if (!this.audioCtx || !this.outputAnalyser || this.closed) return;
+  private playPcm16Chunk(session: AgentSession, base64Audio: string, sampleRate: number): void {
+    if (!this.audioCtx || !session.outputGain || session.closed) return;
+    if (!this.claimOrQueueFloor(session)) return;
+
     const samples = base64Pcm16ToFloat32(base64Audio);
     if (samples.length === 0) return;
 
@@ -427,32 +798,42 @@ export class VoiceSessionEngine {
 
     const source = this.audioCtx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(this.outputAnalyser);
+    source.connect(session.outputGain);
+    session.activeSources.add(source);
+    source.onended = () => {
+      session.activeSources.delete(source);
+    };
 
     const now = this.audioCtx.currentTime;
-    const startAt = Math.max(now + 0.02, this.nextPlayTime);
+    const startAt = Math.max(now + 0.02, session.nextPlayTime);
     source.start(startAt);
-    this.nextPlayTime = startAt + audioBuffer.duration;
+    session.nextPlayTime = startAt + audioBuffer.duration;
 
-    this.callbacks.onStateChange("speaking");
-    if (this.speakingResetTimer !== null) window.clearTimeout(this.speakingResetTimer);
-    const remainingMs = Math.max(250, Math.round((this.nextPlayTime - now) * 1000) + 180);
-    this.speakingResetTimer = window.setTimeout(() => {
-      if (!this.closed) this.callbacks.onStateChange("listening");
+    if (session.state !== "speaking") {
+      session.state = "speaking";
+      this.emitSnapshot();
+    }
+
+    if (session.speakingResetTimer !== null) window.clearTimeout(session.speakingResetTimer);
+    const remainingMs = Math.max(250, Math.round((session.nextPlayTime - now) * 1000) + 180);
+    session.speakingResetTimer = window.setTimeout(() => {
+      if (session.closed) return;
+      session.speakingResetTimer = null;
+      this.finishAgentSpeaking(session);
     }, remainingMs);
   }
 
-  private startWebRtcOutputMonitor(gen: number): void {
-    if (this.remoteAudioMonitorId !== null) {
-      window.clearInterval(this.remoteAudioMonitorId);
-      this.remoteAudioMonitorId = null;
+  private startWebRtcOutputMonitor(session: AgentSession, gen: number): void {
+    if (session.remoteAudioMonitorId !== null) {
+      window.clearInterval(session.remoteAudioMonitorId);
+      session.remoteAudioMonitorId = null;
     }
-    const analyser = this.outputAnalyser;
+    const analyser = session.remoteAnalyser;
     if (!analyser) return;
     const buf = new Uint8Array(analyser.fftSize);
-    this.remoteAudioMonitorId = window.setInterval(() => {
-      if (this.closed || gen !== this.connectGen || !this.outputAnalyser) return;
-      this.outputAnalyser.getByteTimeDomainData(buf);
+    session.remoteAudioMonitorId = window.setInterval(() => {
+      if (session.closed || gen !== session.connectGen || !session.remoteAnalyser) return;
+      session.remoteAnalyser.getByteTimeDomainData(buf);
       let sumSq = 0;
       for (let i = 0; i < buf.length; i++) {
         const centered = (buf[i] - 128) / 128;
@@ -460,22 +841,148 @@ export class VoiceSessionEngine {
       }
       const rms = Math.sqrt(sumSq / buf.length);
       if (rms > 0.015) {
-        this.webrtcSilenceSince = 0;
-        if (!this.webrtcSpeaking) {
-          this.webrtcSpeaking = true;
-          this.callbacks.onStateChange("speaking");
+        session.webrtcSilenceSince = 0;
+        if (!session.webrtcSpeaking) {
+          if (!this.claimOrQueueFloor(session)) return;
+          session.webrtcSpeaking = true;
+          session.state = "speaking";
+          this.emitSnapshot();
         }
-      } else if (this.webrtcSpeaking) {
+      } else if (session.webrtcSpeaking) {
         const now = Date.now();
-        if (this.webrtcSilenceSince === 0) {
-          this.webrtcSilenceSince = now;
-        } else if (now - this.webrtcSilenceSince > 350) {
-          this.webrtcSpeaking = false;
-          this.webrtcSilenceSince = 0;
-          this.callbacks.onStateChange("listening");
+        if (session.webrtcSilenceSince === 0) {
+          session.webrtcSilenceSince = now;
+        } else if (now - session.webrtcSilenceSince > 350) {
+          session.webrtcSpeaking = false;
+          session.webrtcSilenceSince = 0;
+          this.finishAgentSpeaking(session);
         }
       }
     }, 80);
+  }
+
+  private finishAgentSpeaking(session: AgentSession): void {
+    if (session.closed) return;
+    const wasSpeaker = this.speakingAgentId === session.agent.id;
+    session.state = "listening";
+    if (wasSpeaker) {
+      this.lastSpeakerId = session.agent.id;
+      this.speakingAgentId = null;
+    }
+    const pending = session.pendingFinalTranscript;
+    session.pendingFinalTranscript = null;
+    if (pending) {
+      this.broadcastAgentReplyAndAdvance(session, pending);
+    } else {
+      this.emitSnapshot();
+    }
+  }
+
+  private onAgentTranscriptFinal(session: AgentSession, finalText: string): void {
+    const clean = finalText.trim();
+    if (!clean || session.suppressedTurn) return;
+
+    this.callbacks.onAssistantTranscript(session.agent.id, clean, true);
+
+    const hasQueuedPcm = Boolean(this.audioCtx && session.nextPlayTime > this.audioCtx.currentTime + 0.08);
+    if (hasQueuedPcm || session.webrtcSpeaking) {
+      // Wait for audio to finish playing before advancing the speaker queue
+      session.pendingFinalTranscript = clean;
+      return;
+    }
+
+    session.state = "listening";
+    if (this.speakingAgentId === session.agent.id) {
+      this.lastSpeakerId = session.agent.id;
+      this.speakingAgentId = null;
+    }
+    this.broadcastAgentReplyAndAdvance(session, clean);
+  }
+
+  private broadcastAgentReplyAndAdvance(speaker: AgentSession, transcript: string): void {
+    const peers = this.getActiveLiveSessions().filter((s) => s.agent.id !== speaker.agent.id);
+    if (peers.length === 0) {
+      this.emitSnapshot();
+      return;
+    }
+
+    const formatted = `[${speaker.agent.name}]: ${transcript}`;
+
+    if (this.roomMode === "direct") {
+      // Share context silently with all peers; no auto-reply cross-talk
+      for (const peer of peers) {
+        this.sendTextContext(peer, formatted, false);
+      }
+      this.emitSnapshot();
+      return;
+    }
+
+    // Round-table mode: broadcast to all peers, then trigger at most one next speaker up to MAX_AGENT_HOPS
+    let nextSpeakerId: string | null = null;
+    if (this.agentHopCount < MAX_AGENT_HOPS) {
+      while (this.speakerQueue.length > 0 && !nextSpeakerId) {
+        const candidate = this.speakerQueue.shift() ?? null;
+        if (candidate && candidate !== speaker.agent.id && peers.some((p) => p.agent.id === candidate)) {
+          nextSpeakerId = candidate;
+        }
+      }
+      if (!nextSpeakerId) {
+        nextSpeakerId = this.pickNextRoundRobinAgent(speaker.agent.id);
+      }
+    } else {
+      this.hopsExhausted = true;
+    }
+
+    for (const peer of peers) {
+      const shouldReply = peer.agent.id === nextSpeakerId;
+      if (shouldReply) {
+        this.agentHopCount += 1;
+        this.speakingAgentId = peer.agent.id;
+        peer.suppressedTurn = false;
+        if (peer.outputGain) peer.outputGain.gain.value = 1;
+        peer.state = "thinking";
+        this.sendTextContext(peer, formatted, true);
+      } else {
+        this.sendTextContext(peer, formatted, false);
+      }
+    }
+    this.emitSnapshot();
+  }
+
+  private pickNextRoundRobinAgent(afterAgentId: string | null): string | null {
+    const live = this.getActiveLiveSessions();
+    if (live.length < 2) return null;
+    if (!afterAgentId) return live[0].agent.id;
+    const idx = live.findIndex((s) => s.agent.id === afterAgentId);
+    if (idx === -1) return live[0].agent.id;
+    return live[(idx + 1) % live.length].agent.id;
+  }
+
+  private handleUserTranscript(text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+
+    const now = Date.now();
+    if (
+      clean.toLowerCase() === this.lastUserTranscript.toLowerCase() &&
+      now - this.lastUserTranscriptAt < 2_500
+    ) {
+      return;
+    }
+    this.lastUserTranscript = clean;
+    this.lastUserTranscriptAt = now;
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+    this.callbacks.onUserTranscript(clean);
+
+    // If user named a specific joined agent, route directly to them
+    const liveAgents = this.getActiveLiveSessions().map((s) => s.agent);
+    if (liveAgents.length > 1) {
+      const mentioned = findMentionedAgent(clean, liveAgents);
+      if (mentioned) {
+        this.triggerAgent(mentioned.id);
+      }
+    }
   }
 
   private waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2_000): Promise<void> {
@@ -502,40 +1009,43 @@ export class VoiceSessionEngine {
     });
   }
 
-  private async connectGrokWebSocket(session: VoiceSessionInfo, opts: VoiceConnectOptions, gen: number): Promise<void> {
-    if (!session.token) {
+  private async connectGrokWebSocket(
+    session: AgentSession,
+    remoteSession: VoiceSessionInfo,
+    opts: VoiceAgentConnectOptions,
+    gen: number,
+  ): Promise<void> {
+    if (!remoteSession.token) {
       throw new Error("Grok voice session did not include an authentication token");
     }
-    const ws = new WebSocket(session.url, ["realtime", `xai-client-secret.${session.token}`]);
-    this.ws = ws;
+    const ws = new WebSocket(remoteSession.url, ["realtime", `xai-client-secret.${remoteSession.token}`]);
+    session.ws = ws;
 
     ws.onopen = () => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       ws.send(
-        JSON.stringify({
-          type: "session.update",
-          session: {
-            voice: session.voice,
+        JSON.stringify(
+          buildGrokSessionUpdate({
+            voice: remoteSession.voice,
             instructions: opts.instructions,
-            turn_detection: opts.micMode === "open" ? { type: "server_vad" } : null,
-            audio: {
-              input: { format: { type: "audio/pcm", rate: 24000 } },
-              output: { format: { type: "audio/pcm", rate: 24000 } },
-            },
-            tools: [{ type: "function", ...SEND_TO_THREAD_TOOL }],
-          },
-        }),
+            turnDetection: this.effectiveTurnDetection(),
+            includeAudioFormat: true,
+            includeTools: true,
+          }),
+        ),
       );
-      this.startPcmMicStream(24_000, (audio) => {
+      session.pcmRate = 24_000;
+      session.onPcmChunk = (audio) => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio }));
         }
-      });
-      this.callbacks.onStateChange("listening");
+      };
+      session.state = "listening";
+      this.emitSnapshot();
     };
 
     ws.onmessage = (event) => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       if (typeof event.data !== "string") return;
       let msg: Record<string, unknown>;
       try {
@@ -543,40 +1053,45 @@ export class VoiceSessionEngine {
       } catch {
         return;
       }
-      this.handleRealtimeJsonEvent(msg, (payload) => {
+      this.handleRealtimeJsonEvent(session, msg, (payload) => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
       });
     };
 
     ws.onerror = () => {
-      if (this.closed || gen !== this.connectGen) return;
-      this.handleUnexpectedDrop("Grok Realtime WebSocket connection failed");
+      if (session.closed || gen !== session.connectGen) return;
+      this.handleAgentDrop(session, "Grok Realtime WebSocket connection failed");
     };
 
     ws.onclose = () => {
-      if (this.closed || gen !== this.connectGen) return;
-      this.handleUnexpectedDrop();
+      if (session.closed || gen !== session.connectGen) return;
+      this.handleAgentDrop(session);
     };
   }
 
-  private async connectGeminiWebSocket(session: VoiceSessionInfo, opts: VoiceConnectOptions, gen: number): Promise<void> {
-    if (!session.token) {
+  private async connectGeminiWebSocket(
+    session: AgentSession,
+    remoteSession: VoiceSessionInfo,
+    opts: VoiceAgentConnectOptions,
+    gen: number,
+  ): Promise<void> {
+    if (!remoteSession.token) {
       throw new Error("Gemini voice session did not include an authentication token");
     }
-    const ws = new WebSocket(session.url, ["gemini-live", `gemini-api-key.${session.token}`]);
-    this.ws = ws;
+    const ws = new WebSocket(remoteSession.url, ["gemini-live", `gemini-api-key.${remoteSession.token}`]);
+    session.ws = ws;
 
     ws.onopen = () => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       ws.send(
         JSON.stringify({
           setup: {
-            model: session.model,
+            model: remoteSession.model,
             generationConfig: {
               responseModalities: ["AUDIO"],
               speechConfig: {
                 voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: session.voice },
+                  prebuiltVoiceConfig: { voiceName: remoteSession.voice },
                 },
               },
             },
@@ -589,7 +1104,8 @@ export class VoiceSessionEngine {
           },
         }),
       );
-      this.startPcmMicStream(16_000, (data) => {
+      session.pcmRate = 16_000;
+      session.onPcmChunk = (data) => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
@@ -599,14 +1115,15 @@ export class VoiceSessionEngine {
             }),
           );
         }
-      });
-      this.callbacks.onStateChange("listening");
+      };
+      session.state = "listening";
+      this.emitSnapshot();
     };
 
     ws.onmessage = async (event) => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       const text = typeof event.data === "string" ? event.data : await (event.data as Blob).text().catch(() => "");
-      if (!text || this.closed || gen !== this.connectGen) return;
+      if (!text || session.closed || gen !== session.connectGen) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(text) as Record<string, unknown>;
@@ -620,36 +1137,42 @@ export class VoiceSessionEngine {
           for (const part of modelTurn.parts) {
             const inline = part.inlineData as { mimeType?: string; data?: string } | undefined;
             if (inline?.data && inline.mimeType?.startsWith("audio/pcm")) {
-              this.playPcm16Chunk(inline.data, 24_000);
+              this.playPcm16Chunk(session, inline.data, 24_000);
             }
-            if (typeof part.text === "string" && part.text.trim()) {
-              this.assistantDraft += part.text;
-              this.callbacks.onAssistantTranscript(this.assistantDraft, false);
+            if (typeof part.text === "string" && part.text.trim() && !session.suppressedTurn) {
+              session.assistantDraft += part.text;
+              this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
             }
           }
         }
         const outputTranscript = (serverContent.outputTranscription as { text?: string } | undefined)?.text;
-        if (typeof outputTranscript === "string" && outputTranscript.trim()) {
-          this.assistantDraft += outputTranscript;
-          this.callbacks.onAssistantTranscript(this.assistantDraft, false);
+        if (typeof outputTranscript === "string" && outputTranscript.trim() && !session.suppressedTurn) {
+          session.assistantDraft += outputTranscript;
+          this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
         }
         const inputTranscript = (serverContent.inputTranscription as { text?: string } | undefined)?.text;
         if (typeof inputTranscript === "string" && inputTranscript.trim()) {
-          this.callbacks.onUserTranscript(inputTranscript.trim());
+          this.handleUserTranscript(inputTranscript);
         }
-        if (serverContent.turnComplete && this.assistantDraft.trim()) {
-          this.callbacks.onAssistantTranscript(this.assistantDraft.trim(), true);
-          this.assistantDraft = "";
+        if (serverContent.turnComplete) {
+          const finalText = session.assistantDraft.trim();
+          session.assistantDraft = "";
+          if (finalText) {
+            this.onAgentTranscriptFinal(session, finalText);
+          }
+          session.suppressedTurn = false;
         }
       }
 
-      const toolCall = msg.toolCall as { functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> } | undefined;
+      const toolCall = msg.toolCall as
+        | { functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> }
+        | undefined;
       if (Array.isArray(toolCall?.functionCalls)) {
         for (const call of toolCall.functionCalls) {
           if (call.name === "send_to_thread") {
             const rawText = typeof call.args?.text === "string" ? call.args.text.trim() : "";
             const sendToolReply = (ok: boolean, detail: string) => {
-              if (this.closed || gen !== this.connectGen || ws.readyState !== WebSocket.OPEN) return;
+              if (session.closed || gen !== session.connectGen || ws.readyState !== WebSocket.OPEN) return;
               ws.send(
                 JSON.stringify({
                   toolResponse: {
@@ -669,7 +1192,7 @@ export class VoiceSessionEngine {
               continue;
             }
             this.callbacks
-              .onToolSendToThread(rawText)
+              .onToolSendToThread(session.agent.id, rawText)
               .then((res) => {
                 sendToolReply(res.ok, res.detail ?? (res.ok ? "Sent to T3 thread" : "Failed"));
               })
@@ -683,19 +1206,24 @@ export class VoiceSessionEngine {
     };
 
     ws.onerror = () => {
-      if (this.closed || gen !== this.connectGen) return;
-      this.handleUnexpectedDrop("Gemini Live WebSocket connection failed");
+      if (session.closed || gen !== session.connectGen) return;
+      this.handleAgentDrop(session, "Gemini Live WebSocket connection failed");
     };
 
     ws.onclose = () => {
-      if (this.closed || gen !== this.connectGen) return;
-      this.handleUnexpectedDrop();
+      if (session.closed || gen !== session.connectGen) return;
+      this.handleAgentDrop(session);
     };
   }
 
-  private async connectCodexWebRtc(session: VoiceSessionInfo, opts: VoiceConnectOptions, gen: number): Promise<void> {
+  private async connectCodexWebRtc(
+    session: AgentSession,
+    remoteSession: VoiceSessionInfo,
+    opts: VoiceAgentConnectOptions,
+    gen: number,
+  ): Promise<void> {
     const pc = new RTCPeerConnection();
-    this.pc = pc;
+    session.pc = pc;
 
     if (this.micStream) {
       for (const track of this.micStream.getAudioTracks()) {
@@ -704,113 +1232,140 @@ export class VoiceSessionEngine {
     }
 
     pc.ontrack = (ev) => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       const stream = ev.streams[0];
-      if (!stream || !this.audioCtx || !this.outputAnalyser) return;
+      if (!stream || !this.audioCtx || !session.outputGain) return;
       const audioEl = new Audio();
       audioEl.autoplay = true;
       audioEl.muted = true;
       audioEl.srcObject = stream;
       audioEl.play().catch(() => undefined);
-      this.remoteAudioEl = audioEl;
+      session.remoteAudioEl = audioEl;
+
+      const remoteAnalyser = this.audioCtx.createAnalyser();
+      remoteAnalyser.fftSize = 256;
+      remoteAnalyser.smoothingTimeConstant = 0.75;
+      session.remoteAnalyser = remoteAnalyser;
 
       const remoteSource = this.audioCtx.createMediaStreamSource(stream);
-      remoteSource.connect(this.outputAnalyser);
-      this.startWebRtcOutputMonitor(gen);
+      remoteSource.connect(remoteAnalyser);
+      remoteAnalyser.connect(session.outputGain);
+      this.startWebRtcOutputMonitor(session, gen);
     };
 
     const dc = pc.createDataChannel("oai-events");
-    this.dc = dc;
+    session.dc = dc;
 
     dc.onopen = () => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       dc.send(
-        JSON.stringify({
-          type: "session.update",
-          session: {
-            type: "realtime",
-            voice: session.voice,
+        JSON.stringify(
+          buildCodexSessionUpdate({
             instructions: opts.instructions,
-            turn_detection: opts.micMode === "open" ? { type: "server_vad" } : null,
-            tools: [{ type: "function", ...SEND_TO_THREAD_TOOL }],
-          },
-        }),
+            voice: remoteSession.voice,
+            turnDetection: this.effectiveTurnDetection(),
+            includeTranscription: true,
+            includeTools: true,
+          }),
+        ),
       );
-      this.callbacks.onStateChange("listening");
+      session.state = "listening";
+      this.emitSnapshot();
     };
 
     dc.onmessage = (ev) => {
-      if (this.closed || gen !== this.connectGen || typeof ev.data !== "string") return;
+      if (session.closed || gen !== session.connectGen || typeof ev.data !== "string") return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(ev.data) as Record<string, unknown>;
       } catch {
         return;
       }
-      this.handleRealtimeJsonEvent(msg, (payload) => {
+      this.handleRealtimeJsonEvent(session, msg, (payload) => {
         if (dc.readyState === "open") dc.send(JSON.stringify(payload));
       });
     };
 
     pc.onconnectionstatechange = () => {
-      if (this.closed || gen !== this.connectGen) return;
+      if (session.closed || gen !== session.connectGen) return;
       if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        this.handleUnexpectedDrop("Codex Realtime WebRTC connection dropped");
+        this.handleAgentDrop(session, "Codex Realtime WebRTC connection dropped");
       }
     };
 
     const offer = await pc.createOffer();
-    if (this.closed || gen !== this.connectGen) return;
+    if (session.closed || gen !== session.connectGen) return;
     await pc.setLocalDescription(offer);
-    if (this.closed || gen !== this.connectGen) return;
+    if (session.closed || gen !== session.connectGen) return;
     await this.waitForIceGathering(pc, 2_000);
-    if (this.closed || gen !== this.connectGen) return;
+    if (session.closed || gen !== session.connectGen) return;
     const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
 
     const answer = await api.exchangeVoiceCodexOffer({
       sdp: localSdp,
-      model: session.model,
-      voice: session.voice,
-      app: session.app,
+      model: remoteSession.model,
+      voice: remoteSession.voice,
+      app: remoteSession.app,
     });
-    if (this.closed || gen !== this.connectGen) return;
+    if (session.closed || gen !== session.connectGen) return;
     await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
   }
 
   private handleRealtimeJsonEvent(
+    session: AgentSession,
     msg: Record<string, unknown>,
     send: (payload: Record<string, unknown>) => void,
   ): void {
     const type = typeof msg.type === "string" ? msg.type : "";
     if (type === "input_audio_buffer.speech_started") {
-      this.callbacks.onStateChange("listening");
-    } else if (type === "input_audio_buffer.speech_stopped" || type === "response.created") {
-      this.callbacks.onStateChange("thinking");
+      this.agentHopCount = 0;
+      this.hopsExhausted = false;
+      session.suppressedTurn = false;
+      if (session.state !== "listening") {
+        session.state = "listening";
+        this.emitSnapshot();
+      }
+    } else if (type === "input_audio_buffer.speech_stopped") {
+      if (this.roomMode === "round-table" || this.getActiveLiveSessions().length <= 1) {
+        session.state = "thinking";
+        this.emitSnapshot();
+      }
+    } else if (type === "response.created") {
+      if (this.claimOrQueueFloor(session)) {
+        session.state = "thinking";
+        this.emitSnapshot();
+      }
     } else if (
       (type === "response.output_audio.delta" || type === "response.audio.delta") &&
       typeof msg.delta === "string"
     ) {
-      this.playPcm16Chunk(msg.delta, 24_000);
+      this.playPcm16Chunk(session, msg.delta, 24_000);
     } else if (
       (type === "response.output_audio_transcript.delta" || type === "response.audio_transcript.delta") &&
       typeof msg.delta === "string"
     ) {
-      this.assistantDraft += msg.delta;
-      this.callbacks.onAssistantTranscript(this.assistantDraft, false);
+      if (!session.suppressedTurn) {
+        session.assistantDraft += msg.delta;
+        this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
+      }
     } else if (type === "response.output_audio_transcript.done" || type === "response.audio_transcript.done") {
-      const finalText = typeof msg.transcript === "string" ? msg.transcript : this.assistantDraft;
-      if (finalText.trim()) this.callbacks.onAssistantTranscript(finalText.trim(), true);
-      this.assistantDraft = "";
-      const hasQueuedPcm = Boolean(this.audioCtx && this.nextPlayTime > this.audioCtx.currentTime + 0.05);
-      if (!hasQueuedPcm && !this.webrtcSpeaking) {
-        this.callbacks.onStateChange("listening");
+      const finalText = typeof msg.transcript === "string" ? msg.transcript : session.assistantDraft;
+      session.assistantDraft = "";
+      if (finalText.trim() && !session.suppressedTurn) {
+        this.onAgentTranscriptFinal(session, finalText.trim());
+      } else {
+        session.suppressedTurn = false;
+        if (session.state !== "listening") {
+          session.state = "listening";
+          this.emitSnapshot();
+        }
       }
     } else if (type === "conversation.item.input_audio_transcription.completed" && typeof msg.transcript === "string") {
-      if (msg.transcript.trim()) this.callbacks.onUserTranscript(msg.transcript.trim());
+      if (msg.transcript.trim()) this.handleUserTranscript(msg.transcript.trim());
     } else if (type === "response.function_call_arguments.done" && msg.name === "send_to_thread") {
       const callId = typeof msg.call_id === "string" ? msg.call_id : "";
       const sendToolOutput = (ok: boolean, detail: string) => {
-        if (this.closed) return;
+        if (session.closed) return;
         send({
           type: "conversation.item.create",
           item: {
@@ -832,7 +1387,7 @@ export class VoiceSessionEngine {
         sendToolOutput(false, 'Missing or invalid "text" argument');
       } else {
         this.callbacks
-          .onToolSendToThread(parsedText)
+          .onToolSendToThread(session.agent.id, parsedText)
           .then((res) => {
             sendToolOutput(res.ok, res.detail ?? (res.ok ? "Sent to T3 thread" : "Failed"));
           })
@@ -842,9 +1397,13 @@ export class VoiceSessionEngine {
           });
       }
     } else if (type === "error") {
-      const errObj = msg.error as { message?: unknown } | undefined;
+      const errObj = msg.error as { message?: unknown; code?: unknown } | undefined;
+      // Ignore benign cancellation errors when speaker arbitration cancels a queued response
+      if (errObj?.code === "response_cancel_not_active") return;
       const errText = typeof errObj?.message === "string" ? errObj.message : "Voice provider returned an error";
-      this.handleUnexpectedDrop(errText);
+      this.handleAgentDrop(session, errText);
     }
   }
 }
+
+export type VoiceProviderOrFallback = VoiceProviderId;
