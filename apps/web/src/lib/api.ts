@@ -60,7 +60,7 @@ import type {
   VoiceT3EnvironmentsResponse,
   VoiceT3ThreadDetailResponse,
   VoiceT3ThreadsResponse,
-} from "@/types/api";
+} from "../types/api";
 
 const TOKEN_STORAGE_KEY = "ais_console_token";
 
