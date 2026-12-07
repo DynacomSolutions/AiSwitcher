@@ -3,7 +3,7 @@ import { createAdminApp } from "../../src/gateway/admin.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { CONSOLE_JOBS, MemoryConsoleJobStore } from "../../src/gateway/console-jobs.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { ConsoleJobsClient, type ConsoleJobsClientDeps } from "../../src/server/console-jobs-client.ts";
+import { CLIENT_JOBS, ConsoleJobsClient, type ConsoleJobsClientDeps } from "../../src/server/console-jobs-client.ts";
 import { failsClosed, LEASE_DEFAULT_MS } from "../../src/gateway/console-jobs.ts";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -123,18 +123,24 @@ describe("console job lease routes: duplicate holders, tokens, modes, errors", (
 
   test("every starter in startLocalConsoleJobs maps to one job of the table", async () => {
     const src = await Bun.file(new URL("../../src/server/serve.ts", import.meta.url)).text();
-    const body = src.slice(src.indexOf("async function startLocalConsoleJobs("));
-    const markers: Record<string, string> = {
-      "auth-refresh": "scheduler.start()", "spend-guard": "spendGuard.start()", "pool-swap": "claudeSwap.start()", "reset-expiry-push": "resetExpiryPush.start()",
-      "gateway-apps": "gatewayEnsure.start()", "model-price-refresh": "startModelPriceRefresh()", "usage-caches": "startManaged",
-    };
-    for (const [job, marker] of Object.entries(markers)) {
-      expect(CONSOLE_JOBS as readonly string[]).toContain(job);
-      expect(body).toContain(marker);
+    const from = src.indexOf("async function startLocalConsoleJobs(");
+    const body = src.slice(src.indexOf("{\n", from), src.indexOf("stop(managed", from));
+    // Every timer start in the function: `x.start()`, `startFoo()` and `warmFoo()` calls (the `startManaged` method itself is not a call).
+    const found = new Set<string>();
+    for (const m of body.replace(/\/\/.*$/gm, "").matchAll(/\b(\w+)\??\.start\(\)|(?<![.\w])((?:start|warm)[A-Z]\w*)\(/g)) {
+      const name = m[1] ?? m[2]!;
+      if (name !== "startManaged") found.add(name);
     }
-    // A job added to the table without a starter marker here (or the reverse) fails this count: add the marker above.
-    expect(CONSOLE_JOBS.length).toBe(Object.keys(markers).length + 1); // + gemini-registry (a one-shot join, no start call)
-    expect(body).toContain("Gemini account registry");
+    const jobOf: Record<string, string> = {
+      scheduler: "auth-refresh", spendGuard: "spend-guard", claudeSwap: "pool-swap", resetExpiryPush: "reset-expiry-push",
+      gatewayEnsure: "gateway-apps", startModelPriceRefresh: "model-price-refresh", warmUsageCaches: "usage-caches",
+    };
+    // A starter with no row here fails the first check; a row with no starter fails the second.
+    expect([...found].filter((n) => !(n in jobOf))).toEqual([]);
+    expect(Object.keys(jobOf).filter((n) => !found.has(n))).toEqual([]);
+    // The client table is exactly the mapped jobs plus the Gemini registry join (a one-shot call, no start call).
+    expect([...(CLIENT_JOBS as readonly string[])].sort()).toEqual([...new Set([...Object.values(jobOf), "gemini-registry"])].sort());
+    expect(body).toContain("migrateGeminiRegistry()");
   });
 
   test("the job table lists every console starter with an explicit policy", () => {
