@@ -35,8 +35,11 @@ export const isConsoleJobStatus = (v: unknown): v is ConsoleJobStatus => typeof 
 export const LEASE_MIN_MS = 5_000;
 /**
  * Default lease TTL: 60 s, renewed every quarter of it (15 s). A crashed holder blocks its job for at most 60 s. A holder survives ONE
- * missed heartbeat (a short database or network blip): the run aborts itself at TTL minus one heartbeat (45 s) when two in a row fail,
- * before the lease can pass to another holder. The maximum is 120 s, far below the old 10 minutes.
+ * missed heartbeat (a short database or network blip): when two in a row fail, the run signal ABORTS at TTL minus one heartbeat (45 s),
+ * before the lease can pass to another holder. A body that ignores the abort signal goes on running: the abort is a request, not a kill.
+ * A runner whose heartbeat is longer than half its lease shortens the heartbeat to a quarter of the lease and logs `heartbeat_clamped`.
+ * The runner deadline is the lease end minus one heartbeat. The client `deadline` is the lease end with NO margin: a caller must stop
+ * before `deadline` minus its own margin (at least one heartbeat). The maximum is 120 s, far below the old 10 minutes.
  */
 export const LEASE_DEFAULT_MS = 60_000;
 export const LEASE_MAX_MS = 120_000;

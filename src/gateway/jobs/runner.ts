@@ -64,11 +64,21 @@ export class LeaderJobRunner {
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly log: (line: string) => void;
+  private readonly leaseMs: number;
+  private readonly heartbeatMs: number;
 
   constructor(private readonly o: JobRunnerOptions) {
     this.now = o.now ?? Date.now;
     this.random = o.random ?? Math.random;
     this.log = o.log ?? ((l) => console.warn(l));
+    this.leaseMs = o.leaseMs ?? LEASE_DEFAULT_MS;
+    // The local deadline is lease minus one heartbeat, and a run survives one missed heartbeat only when the lease is longer than two.
+    // A heartbeat too long for the lease is shortened to a quarter of it, never rejected (a job is never turned off), and logged.
+    const wanted = o.heartbeatMs ?? LEASE_HEARTBEAT_MS;
+    if (wanted * 2 > this.leaseMs) {
+      this.heartbeatMs = Math.max(1, Math.floor(this.leaseMs / 4));
+      this.log(JSON.stringify({ event: "gateway_job", outcome: "heartbeat_clamped", leaseMs: this.leaseMs, requestedHeartbeatMs: wanted, heartbeatMs: this.heartbeatMs }));
+    } else this.heartbeatMs = wanted;
     const seen = new Set<string>();
     for (const j of o.jobs) {
       if (seen.has(j.name)) throw new Error(`duplicate job name "${j.name}"`);
@@ -132,8 +142,8 @@ export class LeaderJobRunner {
 
   private async run(job: JobDef): Promise<{ pending?: Promise<void> }> {
     const m = this.o.metrics;
-    const leaseMs = this.o.leaseMs ?? LEASE_DEFAULT_MS;
-    const heartbeatMs = this.o.heartbeatMs ?? LEASE_HEARTBEAT_MS;
+    const leaseMs = this.leaseMs;
+    const heartbeatMs = this.heartbeatMs;
     const clock = this.o.clock ?? (() => performance.now());
     let generation: number | undefined;
     let mode: ConsoleJobMode = "on";

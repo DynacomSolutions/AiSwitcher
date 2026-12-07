@@ -121,6 +121,19 @@ describe("LeaderJobRunner", () => {
     expect(f.outcomes).toEqual([["spend-guard", "ok"]]);
   });
 
+  test("a lease shorter than two heartbeats shortens the heartbeat and logs it: the run is not aborted at once", async () => {
+    const store = new MemoryConsoleJobStore();
+    const logs: string[] = [];
+    let aborted = true;
+    const runner = new LeaderJobRunner({
+      store, holder: "pod-a:1:aaaaaaaa", isLeader: () => true, isDraining: () => false, log: (l) => logs.push(l), leaseMs: 5_000,
+      jobs: [{ name: "gateway-apps", intervalMs: 60_000, timeoutMs: 2_000, run: async ({ signal }) => { await Bun.sleep(20); aborted = signal.aborted; } }],
+    });
+    await runner.tick();
+    expect(aborted).toBe(false);
+    expect(logs.join("")).toContain("heartbeat_clamped");
+  });
+
   test("a heartbeat with a stale generation aborts the run as lost (no takeover of an expired lease)", async () => {
     const f = setup({ job: { timeoutMs: 2_000, run: (ctx) => new Promise<void>((_r, rej) => ctx.signal.addEventListener("abort", () => rej(new Error("stopped")))) } });
     const t = f.runner.tick();
