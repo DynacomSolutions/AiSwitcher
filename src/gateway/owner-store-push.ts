@@ -41,7 +41,7 @@ async function openStore(opts: OwnerPushOptions): Promise<{ store?: HomeStoreCli
 }
 
 /** Replaces one row by compare-and-swap on the version just read (null when the row is new). False when it kept changing. */
-async function putRow(store: HomeStoreClient, relPath: string, content: Buffer, account: string, kind: "login" | "marker"): Promise<boolean> {
+async function putRow(store: HomeStoreClient, relPath: string, content: Buffer, account: string, kind: "login" | "marker" | "derived"): Promise<boolean> {
   for (let i = 0; i < ATTEMPTS; i++) {
     const [row] = await store.get([relPath]);
     if (row && row.sha256 === sha256Hex(content)) return true;
@@ -160,6 +160,29 @@ export async function pushLoginFile(account: string, abs: string, opts: OwnerPus
     const rel = relative(home, abs);
     if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return { ok: false, note: "the login path is outside HOME, so the store row path cannot be formed" };
     if (!(await putRow(open.store, rel.split(sep).join("/"), content, account, kind))) return { ok: false, note: "the store row kept changing" };
+    return { ok: true, note: "pushed 1 file to the PostgreSQL store" };
+  } catch (err) {
+    return { ok: false, note: `could not reach the store (${err instanceof Error ? err.name : "error"})` };
+  } finally {
+    if (opened.own) await opened.store?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Puts a row whose content the caller made (kind derived, for example the OpenCode Go key built from the renewed Console grant)
+ * into the credential store through the same admin route, by compare-and-swap. `abs` only forms the row path and must lie
+ * under HOME. Nothing is read from the host disk. The note never holds a token.
+ */
+export async function pushDerivedRow(account: string, abs: string, content: Buffer, opts: OwnerPushOptions): Promise<FirstLoginPush> {
+  const home = opts.home ?? homedir();
+  let opened: { store?: HomeStoreClient; own: boolean } = { own: false };
+  try {
+    const open = await openStore(opts);
+    if (!open.store) return { ok: false, note: open.reason ?? "no store" };
+    opened = open;
+    const rel = relative(home, abs);
+    if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return { ok: false, note: "the path is outside HOME, so the store row path cannot be formed" };
+    if (!(await putRow(open.store, rel.split(sep).join("/"), content, account, "derived"))) return { ok: false, note: "the store row kept changing" };
     return { ok: true, note: "pushed 1 file to the PostgreSQL store" };
   } catch (err) {
     return { ok: false, note: `could not reach the store (${err instanceof Error ? err.name : "error"})` };

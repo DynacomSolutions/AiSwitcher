@@ -2484,7 +2484,10 @@ database first, then that derived file, then `auth.json`.
 The Console login is a 30-day OAuth grant with a rotating refresh token that OpenCode renews only when it runs. The
 console's auth refresh scheduler renews it 72 hours before expiry (`src/identities/opencode-console-refresh.ts`,
 OpenCode's own `POST <server>/auth/device/token` request) and writes it back to opencode.db with a compare-and-swap;
-the next import carries the new token to the gateway. `ais auth refresh <identity> --tool=opencode` renews it now.
+after every pass (renewal or not) the same refresher pushes the derived key row straight into the gateway database through
+the admin path (`pushDerivedRow`, kind `derived`, compare-and-swap, like a kimi login). No host-sync import runs and the gateway
+reads no host file. A failed push is a loud error and is retried on the next pass; with no store config in the process the
+refresher only says so. `ais auth refresh <identity> --tool=opencode` renews it now.
 
 Encryption: AES-256-GCM, key in `AIS_GATEWAY_STORE_KEY` (32 random bytes, base64 or hex; `openssl rand -base64 32`), the
 path as associated data. Losing the key loses the logins (re-run the import from the host files); rotating it means a

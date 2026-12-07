@@ -6,6 +6,7 @@ import { loadIdentitiesFile } from "../identities/store.ts";
 import {
   DEFAULT_EXPIRY_WINDOW_HOURS,
   OAuthRefreshError,
+  type FetchImpl,
   readEffectiveGrant,
   refreshIdentityOAuthGrant,
   type RefreshableTool,
@@ -16,6 +17,8 @@ import type { Identity } from "../identities/types.ts";
 import { consoleWebDir } from "./state.ts";
 import { gatewayOwnership } from "./gateway-renewal.ts";
 import { GATEWAY_REFRESH_TOOLS } from "../identities/gateway-managed.ts";
+import { OPENCODE_GATEWAY_KEY_FILE, opencodeDerivedKeyFile } from "../gateway/home-import.ts";
+import { pushDerivedRow, type OwnerPushOptions } from "../gateway/owner-store-push.ts";
 import { OPENCODE_CONSOLE_EXPIRY_WINDOW_HOURS, opencodeConsoleFingerprint, refreshOpencodeConsoleGrant } from "../identities/opencode-console-refresh.ts";
 
 async function listIdentitiesFromRegistry(tool: string): Promise<Identity[]> {
@@ -90,21 +93,49 @@ function oauthRefresherFor(tool: RefreshableTool): Refresher {
   };
 }
 
+export interface OpencodeRefresherDeps {
+  fetch?: FetchImpl;
+  now?: () => number;
+  /** Where the derived row goes (tests: an open store); the default is the host store config of this process. */
+  push?: Partial<OwnerPushOptions>;
+}
+
+/**
+ * Renews the OpenCode Console grant and puts the derived Go key row (`data/opencode/ais-gateway-key.json`) straight into the
+ * gateway database through the admin path, the way a kimi login is stored. The gateway reads no host file. The push runs on every
+ * pass, not only after a renewal, so a failed push is retried (a no-op when the row already holds the key). Without a store
+ * config in this process nothing is pushed and the detail says so.
+ */
+export function makeOpencodeRefresher(deps: OpencodeRefresherDeps = {}): Refresher {
+  return async (identity, context) => {
+    const result = await refreshOpencodeConsoleGrant(identity.name, identity.configDir, {
+      force: context.force,
+      expiryWindowHours: Math.max(context.expiryWindowHours, OPENCODE_CONSOLE_EXPIRY_WINDOW_HOURS),
+      ...(context.revokedFingerprint ? { revokedFingerprint: context.revokedFingerprint } : {}),
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+    let detail = result.detail;
+    const derived = await opencodeDerivedKeyFile(identity.configDir).catch(() => undefined);
+    if (derived) {
+      const pushed = await pushDerivedRow(`opencode/${identity.name}`, join(identity.configDir, OPENCODE_GATEWAY_KEY_FILE), derived, { root: homedir(), ...deps.push });
+      if (!pushed.ok && !/no store config/.test(pushed.note)) {
+        throw new Error(`OpenCode Console login ${result.outcome === "refreshed" ? "renewed" : "checked"} but the gateway database push failed (${pushed.note}); it is retried on the next pass`);
+      }
+      if (!pushed.ok) detail = `${detail}; not pushed to the gateway database (${pushed.note})`;
+    }
+    return result.outcome === "refreshed" ? detail : { skipped: true, detail };
+  };
+}
+
 const REFRESHERS: Record<string, Refresher> = {
   codex: oauthRefresherFor("codex"),
   claude: oauthRefresherFor("claude"),
   grok: oauthRefresherFor("grok"),
   kimi: oauthRefresherFor("kimi"),
-  // The OpenCode Console login (Go plan): OpenCode renews it only when used, so a host that does not run OpenCode would let
-  // the 30-day grant lapse and the gateway fail. Renewed here and written back to opencode.db; the store import carries it on.
-  opencode: async (identity, context) => {
-    const result = await refreshOpencodeConsoleGrant(identity.name, identity.configDir, {
-      force: context.force,
-      expiryWindowHours: Math.max(context.expiryWindowHours, OPENCODE_CONSOLE_EXPIRY_WINDOW_HOURS),
-      ...(context.revokedFingerprint ? { revokedFingerprint: context.revokedFingerprint } : {}),
-    });
-    return result.outcome === "refreshed" ? result.detail : { skipped: true, detail: result.detail };
-  },
+  // The OpenCode Console login (Go plan): OpenCode renews it only when it is used, so a host that does not run OpenCode would let
+  // the 30-day grant lapse and the gateway fail. Renewed here, written back to opencode.db and pushed to the credential store.
+  opencode: makeOpencodeRefresher(),
 };
 
 const OAUTH_TOOLS: ReadonlySet<string> = new Set(["codex", "claude", "grok", "kimi"]);
