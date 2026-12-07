@@ -169,6 +169,12 @@ export function refreshFingerprints(text: string): string[] {
   return out;
 }
 
+/** True when both files hold a refresh token and share at least one (the same grant lineage). */
+function sharesRefreshToken(a: string, b: string): boolean {
+  const fb = new Set(refreshFingerprints(b));
+  return refreshFingerprints(a).some((f) => fb.has(f));
+}
+
 /** True when `a` is strictly fresher than `b` (a grant with a known expiry beats one without). */
 export const isFresher = (a: string, b: string): boolean => {
   const fa = grantFreshness(a);
@@ -375,8 +381,20 @@ export class HomeMirror {
       if (row.kind === "registry" || row.kind === "hostfile") return hostTruth ? push(row.version) : write();
       if (row.kind === "meta" || row.kind === "derived") return write();
       if (row.kind !== "login") return push(row.version);
-      // Host sync: a host grant that is not fresher than the row (older, or not comparable) never rolls the row back; the row replaces it.
-      if (this.fileStore && !(row.account ?? "").startsWith("pi/") && !isFresher(local.toString("utf8"), row.content.toString("utf8"))) return write();
+      if (this.fileStore) {
+        const l = local.toString("utf8");
+        const r = row.content.toString("utf8");
+        // A shared pi file merges per entry: each entry keeps its fresher token, so an older host entry never rolls the row back.
+        if ((row.account ?? "").startsWith("pi/")) return this.mergeAndPush(row, local);
+        // Host sync: a host grant that is not fresher than the row never rolls the row back. The row replaces the file only when the
+        // file holds no real login (a placeholder), is provably the same lineage (it shares a refresh token with the row) or the owner replaced its token. Any other
+        // file can be the only copy of an adopted account whose push failed: it stays, and the push path retries.
+        if (!isFresher(l, r)) {
+          if (!isRefreshableLogin(l) || (await isReplacedLogin(this.store, row.path, l)) || sharesRefreshToken(l, r)) return write();
+          this.warnKept(row.path, localSha);
+          return "kept";
+        }
+      }
       return this.pushLogin(row, local, push, write);
     }
     // Both changed, or first sight.
@@ -388,6 +406,15 @@ export class HomeMirror {
     }
     if (this.fileStore && row.kind === "hostfile") return "kept";
     return write();
+  }
+
+  private readonly warnedKept = new Map<string, string>();
+
+  /** One warning per path and file content: a kept login is reported again only when the file changes. Names only. */
+  private warnKept(path: string, sha: string): void {
+    if (this.warnedKept.get(path) === sha) return;
+    this.warnedKept.set(path, sha);
+    this.warn(`kept ${path}: the host file holds a login that is not fresher than the store row and is not a copy of it, so it was not overwritten. It is pushed when it becomes fresher; otherwise sign that account in again`);
   }
 
   /** True for a login file that would lose a login the row holds: a placeholder or blanked file, or a gateway entry put over a real entry. */
