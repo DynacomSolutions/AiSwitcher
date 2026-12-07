@@ -761,6 +761,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     if (t === opts.adminToken) throw new Error("gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must differ from the admin token");
     if (opts.sessions && t === opts.sessions.token) throw new Error("gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must differ from the ingest token");
   }
+  // The database is the only login source. The old file mode (no credential store: logins read from the process HOME) is gone:
+  // the CLI enforces it, and so does the server, whoever calls it. Only a test that replaces the whole store (openStore) may omit it.
+  if (!opts.credentialStore && !hooks.openStore) throw new Error("gateway: a credential store is required (AIS_GATEWAY_CREDENTIAL_STORE=pg and AIS_GATEWAY_STORE_KEY); the file mode was removed");
   startModelPriceRefresh();
   enableMemberStore(); // read each account's login from the gateway member store, not the local identity folders
   markGatewayOwnerProcess(); // this process alone refreshes gateway-managed logins
@@ -1743,6 +1746,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         if (mirror && homeStore && !storeSynced) {
           stage = "credential store";
           await mirror.pullAll();
+          // A login file with no database row (left in HOME by anything but this mirror) is set aside, never read.
+          const aside = await mirror.setAsideUnlistedLogins();
+          if (aside.length > 0) console.warn(`gateway: ${aside.length} login file(s) in HOME had no database row and were set aside (${aside.map((p) => p.split("/").slice(-3, -1).join("/")).join(", ")})`);
           await adoptStoreMeta();
           await seedFromHeartbeat();
           await mirror.start(hooks.storePollMs ?? 5_000);

@@ -2,6 +2,9 @@ import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { CredentialCache, GatewayCredentialError } from "../../src/gateway/credentials.ts";
+import { CLAUDE_CONFIG } from "../../src/identities/tool-configs.ts";
+import { startGateway } from "../../src/gateway/serve.ts";
 import { credentialStoreFromEnv, runStoreImport } from "../../src/cli/gateway/dispatch.ts";
 import { HomeMirror } from "../../src/gateway/home-mirror.ts";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type PgHomeStore, type PutResult } from "../../src/gateway/home-store.ts";
@@ -112,6 +115,21 @@ describe("the gateway never reads host login files", () => {
     expect(store.rows.size).toBe(0);
   });
 
+  test("a login file with no database row is set aside at start, so no reader serves it, and nothing is deleted", async () => {
+    const home = await fakeHost();
+    const store = new FakeStore();
+    const mirror = new HomeMirror(asStore(store), { home });
+    await mirror.pullAll();
+    expect(await mirror.setAsideUnlistedLogins()).toEqual([LOGIN]);
+    expect(await readFile(join(home, LOGIN), "utf8").catch(() => undefined)).toBeUndefined();
+    expect(await readFile(join(home, `${LOGIN}.unlisted`), "utf8")).toBe(HOST_GRANT);
+    // A file with a row stays.
+    store.seed(LOGIN, DB_GRANT);
+    await mirror.pullAll();
+    expect(await mirror.setAsideUnlistedLogins()).toEqual([]);
+    expect(store.puts).toEqual([]);
+  });
+
   test("a backup row is never written into HOME", async () => {
     const home = await fakeHost();
     const store = new FakeStore();
@@ -128,6 +146,48 @@ describe("the gateway never reads host login files", () => {
     expect(() => credentialStoreFromEnv({ ...env, AIS_GATEWAY_FILE_STORE: "1" })).toThrow("was removed");
     expect(() => credentialStoreFromEnv({ ...env, AIS_GATEWAY_STORE_IMPORT: "1" })).toThrow("was removed");
     expect(() => credentialStoreFromEnv({ AIS_GATEWAY_CREDENTIAL_STORE: "files" })).toThrow("required");
+  });
+});
+
+describe("an empty database is an honest dead login", () => {
+  test("no row and a planted login file: the credential cache answers a login error and never refreshes with the file", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ais-empty-db-"));
+    dirs.push(home);
+    const members = join(home, ".ais", "gateway-members");
+    const registry = join(home, ".claude", "identities.json");
+    const folder = join(home, ".claude", "identities", "m");
+    await mkdir(join(members, "claude", "m"), { recursive: true });
+    await mkdir(folder, { recursive: true });
+    await writeFile(registry, JSON.stringify({ version: 1, identities: [{ name: "m", label: "m", configDir: folder }] }));
+    await writeFile(join(members, "claude", "m", ".credentials.json"), HOST_GRANT);
+    const saved = { reg: CLAUDE_CONFIG.identitiesJsonPath, dir: process.env.AIS_GATEWAY_MEMBERS_DIR, ms: process.env.AIS_GATEWAY_MEMBER_STORE, own: process.env.AIS_GATEWAY_OWNER };
+    (CLAUDE_CONFIG as { identitiesJsonPath: string }).identitiesJsonPath = registry;
+    process.env.AIS_GATEWAY_MEMBERS_DIR = members;
+    process.env.AIS_GATEWAY_MEMBER_STORE = "1";
+    process.env.AIS_GATEWAY_OWNER = "1";
+    try {
+      const mirror = new HomeMirror(asStore(new FakeStore()), { home });
+      await mirror.pullAll();
+      expect((await mirror.setAsideUnlistedLogins()).length).toBe(1);
+      let refreshed = 0;
+      const cache = new CredentialCache({ claudeRegistryPath: registry, refresh: (async () => void (refreshed += 1)) as never });
+      const err = await cache.get("claude", "m").then(() => undefined, (e: unknown) => e);
+      expect(err).toBeInstanceOf(GatewayCredentialError);
+      expect(refreshed).toBe(0);
+    } finally {
+      (CLAUDE_CONFIG as { identitiesJsonPath: string }).identitiesJsonPath = saved.reg;
+      for (const [k, v] of [["AIS_GATEWAY_MEMBERS_DIR", saved.dir], ["AIS_GATEWAY_MEMBER_STORE", saved.ms], ["AIS_GATEWAY_OWNER", saved.own]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});
+
+describe("the gateway server needs the database", () => {
+  test("startGateway rejects the old file mode (no credential store) whoever calls it", async () => {
+    const err = await startGateway({ port: 0, adminPort: 0, databaseUrl: "postgres://unused", adminToken: "t".repeat(40) }, {}).then(() => undefined, (e: Error) => e.message);
+    expect(err).toContain("credential store is required");
   });
 });
 

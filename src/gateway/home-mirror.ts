@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { isGatewayAccessToken } from "../identities/claude-gateway-entry.ts";
@@ -264,6 +264,9 @@ async function registryNamesAt(abs: string, sha: string): Promise<string[] | und
 
 const readLocal = async (abs: string): Promise<Buffer | undefined> => readFile(abs).catch(() => undefined);
 
+/** The login files a member folder can hold (the readers of credentials.ts and the refresh read these). */
+const MEMBER_LOGIN_FILES = [".credentials.json", "auth.json", "crush.json", "api-key.json", "oauth_creds.json"];
+
 export class HomeMirror {
   readonly home: string;
   readonly fileStore: boolean;
@@ -498,6 +501,31 @@ export class HomeMirror {
       if (account) await this.withAccount(account, run);
       else await run();
     }
+  }
+
+  /**
+   * Gateway side, once at start: a login file under the member store that the database has no row for is no login source. It is
+   * renamed to `<file>.unlisted` so no reader serves it and nothing is deleted (the token stays on the pod's scratch disk). Never
+   * run on a file store (the host's real files). Returns the relative paths set aside.
+   */
+  async setAsideUnlistedLogins(): Promise<string[]> {
+    if (this.fileStore) return [];
+    const listed = new Set((await this.store.list(0)).map((m) => m.path));
+    const aside: string[] = [];
+    const root = join(this.home, ".ais", "gateway-members");
+    const dirs = async (d: string): Promise<string[]> => (await readdir(d, { withFileTypes: true }).catch(() => [])).filter((e) => e.isDirectory()).map((e) => join(d, e.name));
+    for (const tool of await dirs(root)) {
+      for (const identity of await dirs(tool)) {
+        for (const name of MEMBER_LOGIN_FILES) {
+          const abs = join(identity, name);
+          const rel = this.rel(abs);
+          if (!rel || listed.has(rel) || !existsSync(abs)) continue;
+          await rename(abs, `${abs}.unlisted`).catch(() => undefined);
+          aside.push(rel);
+        }
+      }
+    }
+    return aside;
   }
 
   /** Pulls one account's rows (and `extraPaths`) now. Call it holding the account's refresh lock. */
