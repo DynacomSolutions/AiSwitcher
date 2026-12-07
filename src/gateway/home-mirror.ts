@@ -48,6 +48,20 @@ export interface MirrorOptions {
    * overwritten from it (outcome "kept"). A failed check counts as true.
    */
   hostOwnsLogin?: (relPath: string) => Promise<boolean>;
+  /**
+   * True when this HOME is the scratch directory the cluster gave the gateway (an emptyDir), the only HOME where the start-up
+   * set-aside may rename login files. Default false: on any other HOME the set-aside refuses and renames nothing.
+   */
+  scratchHome?: boolean;
+}
+
+/**
+ * Whether the process HOME is a gateway scratch HOME: the cluster path sets AIS_GATEWAY_SCRATCH_HOME=1, or the process runs in
+ * a pod (KUBERNETES_SERVICE_HOST). A HOME that holds the host's `.ais/config` is never scratch, whatever the environment says.
+ */
+export function isScratchHome(home: string, env: Record<string, string | undefined> = process.env): boolean {
+  if (existsSync(join(home, ".ais", "config"))) return false;
+  return env.AIS_GATEWAY_SCRATCH_HOME === "1" || Boolean(env.KUBERNETES_SERVICE_HOST?.trim());
 }
 
 export type ReconcileOutcome = "same" | "wrote" | "pushed" | "kept" | "conflict";
@@ -291,6 +305,7 @@ export class HomeMirror {
   private readonly warn: (message: string) => void;
   private readonly onOutcome: ((path: string, outcome: ReconcileOutcome) => void) | undefined;
   private readonly keepHostLogin: ((relPath: string) => Promise<boolean>) | undefined;
+  private readonly scratchHome: boolean;
   private readonly hostOwnsLogin: ((relPath: string) => Promise<boolean>) | undefined;
   /** Time of the last full pass that reached the database (ms). */
   lastSyncAt = 0;
@@ -305,6 +320,7 @@ export class HomeMirror {
     this.onOutcome = opts.onOutcome;
     this.keepHostLogin = opts.keepHostLogin;
     this.hostOwnsLogin = opts.hostOwnsLogin;
+    this.scratchHome = opts.scratchHome === true;
   }
 
   /** HOME-relative form of an absolute path, or undefined outside HOME. */
@@ -547,6 +563,10 @@ export class HomeMirror {
    */
   async setAsideUnlistedLogins(): Promise<string[]> {
     if (this.fileStore) return [];
+    if (!this.scratchHome) {
+      this.warn("the start-up set-aside of unlisted login files did not run: this HOME is not a declared gateway scratch HOME, so no file was renamed (set AIS_GATEWAY_SCRATCH_HOME=1 in the cluster pod only)");
+      return [];
+    }
     const listed = new Set((await this.store.list(0)).map((m) => m.path));
     const aside: string[] = [];
     const setAside = async (abs: string): Promise<void> => {

@@ -6,10 +6,10 @@ import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPaths, GATEWAY_RENEW_FRACTION, KIMI_RENEW_BELOW_S, OAuthRefreshError, type IdentityGrantRefresh, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { ClusterBrowserHub, RELAY_PATH } from "./browser/cluster.ts";
-import { HomeMirror } from "./home-mirror.ts";
+import { HomeMirror, isScratchHome } from "./home-mirror.ts";
 import { STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
@@ -822,7 +822,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // PostgreSQL credential store: this replica's HOME follows the store; refreshes pull and push under the account lock.
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
-  const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}) }) : undefined;
+  const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), scratchHome: isScratchHome(hooks.home ?? homedir()) }) : undefined;
   // The keep-alive pass and the heartbeat follow the leader: a change is part of the refresh story (which replica ran the pass).
   const logLeader = (isLeader: boolean): void => console.info(JSON.stringify({ event: "refresh_leader", leader: isLeader, replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, at: new Date().toISOString() }));
   const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named, onChange: logLeader }) : undefined;

@@ -6,7 +6,7 @@ import { CredentialCache, GatewayCredentialError } from "../../src/gateway/crede
 import { CLAUDE_CONFIG } from "../../src/identities/tool-configs.ts";
 import { startGateway } from "../../src/gateway/serve.ts";
 import { credentialStoreFromEnv, runStoreImport } from "../../src/cli/gateway/dispatch.ts";
-import { HomeMirror } from "../../src/gateway/home-mirror.ts";
+import { HomeMirror, isScratchHome } from "../../src/gateway/home-mirror.ts";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type PgHomeStore, type PutResult } from "../../src/gateway/home-store.ts";
 import { forwardAccount, newAccountState } from "../../src/gateway/account.ts";
 import type { GatewayDeps } from "../../src/gateway/app.ts";
@@ -122,7 +122,7 @@ describe("the gateway never reads host login files", () => {
   test("a login file with no database row is set aside at start, so no reader serves it, and nothing is deleted", async () => {
     const home = await fakeHost();
     const store = new FakeStore();
-    const mirror = new HomeMirror(asStore(store), { home });
+    const mirror = new HomeMirror(asStore(store), { home, scratchHome: true });
     await mirror.pullAll();
     expect(await mirror.setAsideUnlistedLogins()).toEqual([LOGIN]);
     expect(await readFile(join(home, LOGIN), "utf8").catch(() => undefined)).toBeUndefined();
@@ -153,7 +153,7 @@ describe("the gateway never reads host login files", () => {
     await writeFile(join(home, ".kimi-code/identities/k1/notes.json"), "{}");
     const store = new FakeStore();
     store.seed(".grok/identities/gk/auth.json", DB_GRANT); // a row exists for this one: kept
-    const mirror = new HomeMirror(asStore(store), { home, warn: () => undefined });
+    const mirror = new HomeMirror(asStore(store), { home, scratchHome: true, warn: () => undefined });
     const aside = await mirror.setAsideUnlistedLogins();
     expect(aside.sort()).toEqual([LOGIN, ...planted.filter((r) => r !== ".grok/identities/gk/auth.json")].sort());
     for (const rel of aside) expect(await readFile(join(home, `${rel}.unlisted`), "utf8")).toContain("SYNTHETIC_FIXTURE");
@@ -213,6 +213,34 @@ describe("the gateway never reads host login files", () => {
   });
 });
 
+describe("the set-aside only runs on a declared scratch HOME", () => {
+  const WORKSTATION_FILES = [".claude/.credentials.json", ".codex/auth.json", ".pi/agent/auth.json", ".grok/auth.json", ".opencode/data/opencode/auth.json"];
+  test("a workstation HOME is untouched: nothing is renamed and the log says why", async () => {
+    const home = await fakeHost();
+    for (const rel of WORKSTATION_FILES) {
+      await mkdir(dirname(join(home, rel)), { recursive: true });
+      await writeFile(join(home, rel), HOST_GRANT);
+    }
+    const warnings: string[] = [];
+    const mirror = new HomeMirror(asStore(new FakeStore()), { home, warn: (w) => void warnings.push(w) });
+    expect(await mirror.setAsideUnlistedLogins()).toEqual([]);
+    for (const rel of [LOGIN, ...WORKSTATION_FILES]) {
+      expect(await readFile(join(home, rel), "utf8")).toBe(HOST_GRANT);
+      expect(await readFile(join(home, `${rel}.unlisted`), "utf8").catch(() => undefined)).toBeUndefined();
+    }
+    expect(warnings.join("\n")).toContain("not a declared gateway scratch HOME");
+  });
+
+  test("isScratchHome: needs the cluster declaration and never accepts a HOME that holds the host config", async () => {
+    const home = await fakeHost();
+    expect(isScratchHome(home, {})).toBe(false);
+    expect(isScratchHome(home, { AIS_GATEWAY_SCRATCH_HOME: "1" })).toBe(true);
+    expect(isScratchHome(home, { KUBERNETES_SERVICE_HOST: "x" })).toBe(true);
+    await mkdir(join(home, ".ais", "config"), { recursive: true });
+    expect(isScratchHome(home, { AIS_GATEWAY_SCRATCH_HOME: "1", KUBERNETES_SERVICE_HOST: "x" })).toBe(false);
+  });
+});
+
 describe("an empty database is an honest dead login", () => {
   test("no row and a planted login file: the credential cache answers a login error and never refreshes with the file", async () => {
     const home = await mkdtemp(join(tmpdir(), "ais-empty-db-"));
@@ -230,7 +258,7 @@ describe("an empty database is an honest dead login", () => {
     process.env.AIS_GATEWAY_MEMBER_STORE = "1";
     process.env.AIS_GATEWAY_OWNER = "1";
     try {
-      const mirror = new HomeMirror(asStore(new FakeStore()), { home });
+      const mirror = new HomeMirror(asStore(new FakeStore()), { home, scratchHome: true });
       await mirror.pullAll();
       expect((await mirror.setAsideUnlistedLogins()).length).toBe(1);
       let refreshed = 0;

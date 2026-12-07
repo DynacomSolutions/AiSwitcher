@@ -38,7 +38,7 @@ describe("the set-aside covers every file the credential readers open", () => {
         }
       }
       expect(planted.length).toBeGreaterThan(0);
-      const mirror = new HomeMirror(emptyStore, { home, warn: () => undefined });
+      const mirror = new HomeMirror(emptyStore, { home, scratchHome: true, warn: () => undefined });
       await mirror.setAsideUnlistedLogins();
       const left = planted.filter((f) => existsSync(f));
       expect(left.map((f) => f.slice(home.length))).toEqual([]);
