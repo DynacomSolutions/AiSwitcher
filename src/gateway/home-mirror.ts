@@ -103,10 +103,22 @@ export function isPlaceholderLogin(text: string): boolean {
   }
 }
 
+const REFRESH_FIELD = /^refresh_?token$|^refresh$/i;
+
+function losesObjectLogin(n: Record<string, unknown>, p: Record<string, unknown>): boolean {
+  return Object.entries(p).some(([k, v]) => {
+    if (!(k in n) || !isPlainObject(v)) return false;
+    const nv = n[k];
+    if (k === "mcpOAuth" && isPlainObject(nv)) return losesObjectLogin(nv, v);
+    return refreshFingerprints(JSON.stringify(v)).length > 0 && refreshFingerprints(JSON.stringify(nv)).length === 0;
+  });
+}
+
 /**
  * True when writing `next` over `prev` would lose a login the gateway can renew: the file stops being refreshable, or one of its
- * entries (a top-level key: a pi provider, claude's `claudeAiOauth`, codex's `tokens`) that was refreshable is still there but is
- * not any more (a gateway entry put in its place). An entry that is missing is no loss here (a provider removed on purpose).
+ * entries (a top-level key: a pi provider, claude's `claudeAiOauth`, codex's `tokens`, or a server under `mcpOAuth`) that was
+ * refreshable is still there but is not any more (a gateway entry put in its place). An entry that is missing is no loss here (a
+ * provider removed on purpose).
  */
 export function losesLogin(next: string, prev: string): boolean {
   if (!isRefreshableLogin(prev)) return false;
@@ -115,7 +127,7 @@ export function losesLogin(next: string, prev: string): boolean {
     const n = JSON.parse(next) as unknown;
     const p = JSON.parse(prev) as unknown;
     if (!isPlainObject(n) || !isPlainObject(p)) return false;
-    return Object.entries(p).some(([k, v]) => k in n && isPlainObject(v) && refreshFingerprints(JSON.stringify(v)).length > 0 && refreshFingerprints(JSON.stringify(n[k])).length === 0);
+    return losesObjectLogin(n, p);
   } catch {
     return false;
   }
@@ -177,7 +189,7 @@ export function refreshFingerprints(text: string): string[] {
   const walk = (v: unknown, depth: number): void => {
     if (depth > 6 || typeof v !== "object" || v === null) return;
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      if (/^refresh_?token$|^refresh$/i.test(k) && typeof x === "string" && x.trim() && x !== "none") out.push(grantFingerprint({ refresh_token: x, access_token: "" }));
+      if (REFRESH_FIELD.test(k) && typeof x === "string" && x.trim() && x !== "none") out.push(grantFingerprint({ refresh_token: x, access_token: "" }));
       else walk(x, depth + 1);
     }
   };
@@ -189,12 +201,6 @@ export function refreshFingerprints(text: string): string[] {
   return out;
 }
 
-/** True when both files hold a refresh token and share at least one (the same grant lineage). */
-function sharesRefreshToken(a: string, b: string): boolean {
-  const fb = new Set(refreshFingerprints(b));
-  return refreshFingerprints(a).some((f) => fb.has(f));
-}
-
 /** True when `a` is strictly fresher than `b` (a grant with a known expiry beats one without). */
 export const isFresher = (a: string, b: string): boolean => {
   const fa = grantFreshness(a);
@@ -204,33 +210,54 @@ export const isFresher = (a: string, b: string): boolean => {
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * Merges two JSON-object credential files per top-level key (the shared pi auth.json holds one entry per provider): keys on
- * one side only are kept; where both differ the subtree with the greater grantFreshness wins, a tie going to `theirs`
- * (the store). Undefined when either side is not a JSON object.
- */
-export function mergeByKey(mine: string, theirs: string): Buffer | undefined {
-  let a: unknown;
-  let b: unknown;
+function parsePlainObject(text: string): Record<string, unknown> | undefined {
   try {
-    a = JSON.parse(mine);
-    b = JSON.parse(theirs);
+    const parsed = JSON.parse(text) as unknown;
+    return isPlainObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
-  if (!isPlainObject(a) || !isPlainObject(b)) return undefined;
+}
+
+/** True when `v` directly holds a usable refresh-token field (a flat login object such as Kimi or Gemini, not a container of entries). */
+function hasDirectRefreshToken(v: Record<string, unknown>): boolean {
+  return Object.entries(v).some(([k, x]) => REFRESH_FIELD.test(k) && typeof x === "string" && x.trim() !== "" && x !== "none");
+}
+
+function mergeObjects(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...b };
   for (const [k, v] of Object.entries(a)) {
     if (!(k in b)) {
       out[k] = v;
       continue;
     }
-    if (JSON.stringify(v) === JSON.stringify(b[k])) continue;
+    const bv = b[k];
+    if (JSON.stringify(v) === JSON.stringify(bv)) continue;
+    if (k === "mcpOAuth" && isPlainObject(v) && isPlainObject(bv)) {
+      out[k] = mergeObjects(v, bv);
+      continue;
+    }
+    if (k === "mcpOAuth" && isPlainObject(v) && bv === null) {
+      out[k] = v;
+      continue;
+    }
     const fm = grantFreshness(JSON.stringify(v));
-    const fs = grantFreshness(JSON.stringify(b[k]));
+    const fs = grantFreshness(JSON.stringify(bv));
     if (fm !== undefined && (fs === undefined || fm > fs)) out[k] = v;
   }
-  return Buffer.from(`${JSON.stringify(out, null, 2)}\n`);
+  return out;
+}
+
+/**
+ * Merges two JSON-object credential files per top-level key (the shared pi auth.json holds one entry per provider) and per server
+ * key inside Claude `mcpOAuth`: keys on one side only are kept; where both differ the subtree with the greater grantFreshness
+ * wins, a tie going to `theirs` (the store). Undefined when either side is not a JSON object.
+ */
+export function mergeByKey(mine: string, theirs: string): Buffer | undefined {
+  const a = parsePlainObject(mine);
+  const b = parsePlainObject(theirs);
+  if (!a || !b) return undefined;
+  return Buffer.from(`${JSON.stringify(mergeObjects(a, b), null, 2)}\n`);
 }
 
 /** File beside a member-store login that lists the refresh tokens the owner replaced (login-replaced.ts). */
@@ -375,7 +402,7 @@ export class HomeMirror {
     if (row.kind === "backup") return "kept";
     if (this.fileStore && row.kind === "login" && this.hostOwnsLogin && (await this.hostOwnsLogin(row.path).catch(() => true))) return "kept";
     const write = async (): Promise<"wrote" | "kept"> => {
-      if (this.fileStore && row.kind === "login" && this.keepHostLogin && (await this.keepHostLogin(row.path).catch(() => true))) return "kept";
+      if (await this.shouldKeepHostLogin(row)) return "kept";
       await writeAtomic(abs, row.content);
       await this.setBase(row.path, row.version, row.sha256);
       return "wrote";
@@ -424,26 +451,119 @@ export class HomeMirror {
     return write();
   }
 
+  /** True when `keepHostLogin` forbids writing a gateway login row into this host file. */
+  private async shouldKeepHostLogin(row: HomeFileRow): Promise<boolean> {
+    if (!this.fileStore || row.kind !== "login" || !this.keepHostLogin) return false;
+    return this.keepHostLogin(row.path).catch(() => true);
+  }
+
+  /**
+   * True when the store's corresponding entry may replace this host entry: the host entry holds no real refresh token (a
+   * placeholder or blanked login), shares a refresh token with the store's corresponding entry, or the refresh journal proves
+   * this entry's refresh token rotated out for `account`.
+   */
+  private async isEntryProven(localText: string, rowText: string, account: string | null): Promise<boolean> {
+    const localFps = refreshFingerprints(localText);
+    if (localFps.length === 0) return true;
+    const rowFps = new Set(refreshFingerprints(rowText));
+    if (localFps.some((fp) => rowFps.has(fp))) return true;
+    if (!account || !this.journalShowsRotatedOut) return false;
+    return this.journalShowsRotatedOut(account, localFps).catch(() => false);
+  }
+
+  /**
+   * Reconciles a container credential object (Claude, Grok, Codex, Pi) one login entry at a time, recursing into Claude `mcpOAuth`
+   * per server key. Proof is evaluated per entry so a shared sibling entry never proves lineage for another entry.
+   */
+  private async reconcileEntries(
+    localObj: Record<string, unknown>,
+    rowObj: Record<string, unknown>,
+    account: string | null,
+  ): Promise<{ hostOut: Record<string, unknown>; rowOut: Record<string, unknown>; hasUnproven: boolean; hostUpdated: boolean }> {
+    const hostOut: Record<string, unknown> = { ...localObj };
+    const rowOut: Record<string, unknown> = { ...rowObj };
+    let hasUnproven = false;
+    let hostUpdated = false;
+    const keys = new Set([...Object.keys(localObj), ...Object.keys(rowObj)]);
+    for (const k of keys) {
+      const inLocal = Object.hasOwn(localObj, k);
+      const inRow = Object.hasOwn(rowObj, k);
+      if (!inRow) {
+        rowOut[k] = localObj[k];
+        continue;
+      }
+      if (!inLocal) continue;
+      const lv = localObj[k];
+      const rv = rowObj[k];
+      if (JSON.stringify(lv) === JSON.stringify(rv)) continue;
+      if (k === "mcpOAuth" && isPlainObject(lv) && isPlainObject(rv)) {
+        const sub = await this.reconcileEntries(lv, rv, account);
+        hostOut[k] = sub.hostOut;
+        rowOut[k] = sub.rowOut;
+        if (sub.hasUnproven) hasUnproven = true;
+        if (sub.hostUpdated) hostUpdated = true;
+        continue;
+      }
+      if (k === "mcpOAuth" && isPlainObject(lv) && rv === null) {
+        rowOut[k] = lv;
+        continue;
+      }
+      const lStr = JSON.stringify(lv);
+      const rStr = JSON.stringify(rv);
+      if (isFresher(lStr, rStr) && !(isRefreshableLogin(rStr) && !isRefreshableLogin(lStr))) {
+        rowOut[k] = lv;
+        continue;
+      }
+      if (!isRefreshableLogin(lStr)) {
+        if (isRefreshableLogin(rStr)) {
+          hostOut[k] = rv;
+          hostUpdated = true;
+        }
+        continue;
+      }
+      if (await this.isEntryProven(lStr, rStr, account)) {
+        hostOut[k] = rv;
+        hostUpdated = true;
+      } else {
+        hasUnproven = true;
+      }
+    }
+    return { hostOut, rowOut, hasUnproven, hostUpdated };
+  }
+
   /**
    * Host sync, a login file that is not fresher than its row (one rule for every branch: row unchanged, row moved, first pass of a
-   * process, `store sync --once`). The file can be the only copy of an adopted account whose push failed, so it is KEPT, untouched,
-   * with one warning. The row replaces it only when the file holds no real login (a placeholder), the owner replaced its token, or
-   * the file is provably an older copy of the same account: it shares a refresh token with the row or the refresh journal shows its
-   * token rotated out for this account. A file of another account, or without proof, is never overwritten.
+   * process, `store sync --once`). The file can be the only copy of an adopted account whose push failed, so each unproven login
+   * entry is KEPT, untouched, with one warning. The row replaces a host entry only when that entry holds no real login (a
+   * placeholder), the owner replaced the login (checked in reconcileRow), or that entry is provably an older copy of the same
+   * account: it shares a refresh token with the row's corresponding entry or the refresh journal shows its token rotated out for
+   * this account. A shared sibling entry (Claude `mcpOAuth`, another Grok account) never proves lineage for a different entry.
    */
   private async keepOrWrite(row: HomeFileRow, local: Buffer, localSha: string, write: () => Promise<"wrote" | "kept">): Promise<ReconcileOutcome> {
     const l = local.toString("utf8");
-    if (!isRefreshableLogin(l) || (await isReplacedLogin(this.store, row.path, l))) return write();
-    const proven = sharesRefreshToken(l, row.content.toString("utf8")) || (row.account && this.journalShowsRotatedOut ? await this.journalShowsRotatedOut(row.account, refreshFingerprints(l)).catch(() => false) : false);
-    if (proven) {
-      // The same account: the row wins where the file has nothing fresher, but an entry only the file holds (a Claude mcpOAuth
-      // entry, another Grok account) is merged in and pushed, never dropped.
-      const merged = mergeByKey(l, row.content.toString("utf8"));
-      if (!merged || losesLogin(merged.toString("utf8"), row.content.toString("utf8")) || sameJson(merged, row.content)) return write();
-      return this.putMerged(row, merged);
+    if (!isRefreshableLogin(l)) return write();
+    const r = row.content.toString("utf8");
+    const parsedLocal = parsePlainObject(l);
+    const parsedRow = parsePlainObject(r);
+    if (!parsedLocal || !parsedRow || hasDirectRefreshToken(parsedLocal) || hasDirectRefreshToken(parsedRow)) {
+      if (await this.isEntryProven(l, r, row.account)) return write();
+      this.warnKept(row.path, localSha);
+      return "kept";
     }
-    this.warnKept(row.path, localSha);
-    return "kept";
+    const res = await this.reconcileEntries(parsedLocal, parsedRow, row.account);
+    if (res.hasUnproven) {
+      if (res.hostUpdated && !(await this.shouldKeepHostLogin(row))) {
+        const hostBuf = Buffer.from(`${JSON.stringify(res.hostOut, null, 2)}\n`);
+        await writeAtomic(this.abs(row.path), hostBuf);
+        this.warnKept(row.path, sha256Hex(hostBuf));
+        return "kept";
+      }
+      this.warnKept(row.path, localSha);
+      return "kept";
+    }
+    const merged = Buffer.from(`${JSON.stringify(res.rowOut, null, 2)}\n`);
+    if (losesLogin(merged.toString("utf8"), r) || sameJson(merged, row.content)) return write();
+    return this.putMerged(row, merged);
   }
 
   private readonly warnedKept = new Map<string, string>();
@@ -477,10 +597,11 @@ export class HomeMirror {
     return this.putMerged(row, merged);
   }
 
-  /** Pushes `merged` against the row's version and, when accepted, writes it to the host file. */
+  /** Pushes `merged` against the row's version and, when accepted and allowed by `keepHostLogin`, writes it to the host file. */
   private async putMerged(row: HomeFileRow, merged: Buffer): Promise<"pushed" | "conflict"> {
     const r = await this.store.put(row.path, merged, { account: row.account, kind: row.kind, expectedVersion: row.version });
     if (!r.ok) return "conflict";
+    if (await this.shouldKeepHostLogin(row)) return "pushed";
     await writeAtomic(this.abs(row.path), merged);
     await this.setBase(row.path, r.version, sha256Hex(merged));
     return "pushed";
@@ -525,7 +646,7 @@ export class HomeMirror {
    * A shared file (pi's auth.json, one entry per provider) changed on both sides: merge per key, write the merge locally and
    * push it against the row's version, again on a further conflict. Throws when it stays unresolved.
    */
-  private async mergeAndPush(row: HomeFileRow, local: Buffer): Promise<"wrote" | "pushed"> {
+  private async mergeAndPush(row: HomeFileRow, local: Buffer): Promise<"wrote" | "pushed" | "kept"> {
     let cur = row;
     let mine = local;
     for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt += 1) {
@@ -533,14 +654,16 @@ export class HomeMirror {
       if (!merged) throw new Error("gateway store: shared file is no longer a JSON object");
       const sha = sha256Hex(merged);
       if (sha === cur.sha256) {
+        if (await this.shouldKeepHostLogin(cur)) return "kept";
         await writeAtomic(this.abs(cur.path), cur.content);
         await this.setBase(cur.path, cur.version, cur.sha256);
         return "wrote";
       }
-      await writeAtomic(this.abs(cur.path), merged);
+      const keep = await this.shouldKeepHostLogin(cur);
+      if (!keep) await writeAtomic(this.abs(cur.path), merged);
       const r = await this.store.put(cur.path, merged, { account: cur.account, kind: cur.kind, expectedVersion: cur.version });
       if (r.ok) {
-        await this.setBase(cur.path, r.version, sha);
+        if (!keep) await this.setBase(cur.path, r.version, sha);
         return "pushed";
       }
       mine = merged;

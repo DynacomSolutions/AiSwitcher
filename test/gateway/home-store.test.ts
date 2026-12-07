@@ -146,12 +146,25 @@ if (!url && process.env.CI && !optOut) {
       const { store, home } = await fresh();
       const h = await home();
       await put(h, ".claude/identities.json", '{"host":true}');
-      await put(h, LOGIN, grant("r0", 2_000_000_000_000));
+      const oldGrant = grant("r0", 2_000_000_000_000);
+      await put(h, LOGIN, oldGrant);
       await store.put(".claude/identities.json", Buffer.from('{"store":true}'), { account: null, kind: "registry", expectedVersion: null });
       await store.put(LOGIN, Buffer.from(grant("r5", 2_000_000_500_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
       await store.put(".opencode/identities/o1/data/opencode/ais-gateway-key.json", Buffer.from("{}"), { account: "opencode/o1", kind: "derived", expectedVersion: null });
-      const m = new HomeMirror(store, { home: h, fileStore: true, journalShowsRotatedOut: async () => true });
+      const expectedFps = refreshFingerprints(oldGrant);
+      let journalChecked = false;
+      const m = new HomeMirror(store, {
+        home: h,
+        fileStore: true,
+        journalShowsRotatedOut: async (account, fps) => {
+          journalChecked = true;
+          expect(account).toBe("claude/a1");
+          expect(fps).toEqual(expectedFps);
+          return true;
+        },
+      });
       await m.pullAll();
+      expect(journalChecked).toBe(true);
       expect(await readFile(join(h, ".claude/identities.json"), "utf8")).toBe('{"host":true}');
       expect((await store.get([".claude/identities.json"]))[0]!.content.toString()).toBe('{"host":true}');
       expect(await readFile(join(h, LOGIN), "utf8")).toContain("r5");
