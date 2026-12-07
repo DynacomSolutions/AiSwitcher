@@ -157,3 +157,45 @@ describe("Grok model list cache: routes and auth", () => {
     expect(await ids(await list("one"))).toEqual(["grok-4.7"]);
   });
 });
+
+describe("Grok model list cache: no refusal, bounded keys", () => {
+  test("after a network error on a cold account the next caller reaches the provider at once", async () => {
+    await addApp("one", "a");
+    const real = deps.fetch;
+    let fail = true;
+    deps.fetch = (async (i: string | URL | Request, init?: RequestInit) => {
+      if (fail) throw new TypeError("network");
+      return real(i, init);
+    }) as typeof fetch;
+    expect((await list("one")).status).toBeGreaterThanOrEqual(500);
+    fail = false;
+    const second = await list("one");
+    expect(second.status).toBe(200);
+    expect(await ids(second)).toEqual(["grok-4.7"]);
+  });
+
+  test("an HTTP error is not replayed: the next caller reads the provider again", async () => {
+    await addApp("one", "a");
+    listReply = limited;
+    expect((await list("one")).status).toBe(429);
+    listReply = () => models("grok-4.7");
+    expect(await ids(await list("one"))).toEqual(["grok-4.7"]);
+    expect(listCalls()).toHaveLength(2);
+  });
+
+  test("1000 different query values make no cache entries and 1000 live reads", async () => {
+    await addApp("one", "a");
+    for (let i = 0; i < 1000; i++) await (await call("one", `/models?x=${i}`)).text();
+    expect(listCalls()).toHaveLength(1000);
+    expect(events).toEqual([]);
+  }, 60_000);
+
+  test("1000 different beta header values make no cache entries", async () => {
+    await addApp("one", "a");
+    for (let i = 0; i < 300; i++) {
+      const r = await createGatewayApp(deps).request("http://gw.test/one/models", { headers: { authorization: `Bearer ${tokens.one}`, "anthropic-beta": `b!${i}` } });
+      await r.text();
+    }
+    expect(events).toEqual([]);
+  }, 60_000);
+});

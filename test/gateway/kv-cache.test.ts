@@ -440,3 +440,27 @@ describe("gateway integration with HoardDB KV SWR cache", () => {
     await podB.close();
   });
 });
+
+describe("SwrCache bounds", () => {
+  test("L1 stays within maxEntries and drops expired entries first", () => {
+    let t = 1_000;
+    const c = new SwrCache<string>({ prefix: "p:", freshTtlMs: 10, staleTtlMs: 100, now: () => t, maxEntries: 4 });
+    for (let i = 0; i < 100; i++) c.set(`k${i}`, "v");
+    const size = () => (c as unknown as { l1: Map<string, unknown> }).l1.size;
+    expect(size()).toBeLessThanOrEqual(4);
+    t += 1_000;
+    c.set("new", "v");
+    expect(size()).toBeLessThanOrEqual(4);
+    expect(c.peek("new")).toBe("v");
+  });
+
+  test("the KV store gets at most maxKvKeys distinct keys, and a known key still updates", async () => {
+    const kv = createFakeKv();
+    const c = new SwrCache<string>({ prefix: "p:", freshTtlMs: 10, staleTtlMs: 100_000, kv: new HoardKvClient({ baseUrl: KV_BASE, token: KV_TOKEN, fetch: kv.fetch, log: () => {} }), now: () => 5, maxKvKeys: 3 });
+    for (let i = 0; i < 20; i++) c.set(`k${i}`, "v");
+    c.set("k0", "w");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(new Set(kv.ops.filter((o) => o.method === "PUT").map((o) => o.url)).size).toBe(3);
+    expect(c.peek("k19")).toBe("v");
+  });
+});

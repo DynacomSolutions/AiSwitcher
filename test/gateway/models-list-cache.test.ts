@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { HoardKvClient } from "../../src/gateway/kv-cache.ts";
 import { createHash } from "node:crypto";
-import { MODELS_CACHE_EXEMPT, ModelsListCache, CODEX_MODELS_FRESH_MS, CODEX_MODELS_RETRY_MS, listKeyHeaders } from "../../src/gateway/models-cache.ts";
+import { MODELS_CACHE_EXEMPT, ModelsListCache, CODEX_MODELS_FRESH_MS, CODEX_MODELS_RETRY_MS, listKeyHeaders, listCacheRequest } from "../../src/gateway/models-cache.ts";
 
 // The provider list cache on its own: replicas share through the KV layer, and providers never share keys.
 
@@ -222,5 +222,28 @@ describe("ModelsListCache edge cases", () => {
     const c = new ModelsListCache("grok", undefined, (e) => events.push(e), () => {}, () => 1_000_000);
     await c.read("a", "http://up/models", async () => list("m"));
     expect(events).toEqual(["upstream"]);
+  });
+
+  test("header values are sorted and deduplicated into one key part", () => {
+    const a = listKeyHeaders(new Headers({ "anthropic-beta": "b-2, a-1, b-2" }));
+    const b = listKeyHeaders(new Headers({ "anthropic-beta": "a-1,b-2" }));
+    expect(a).toBe(b);
+    expect(listKeyHeaders(new Headers({ "anthropic-beta": "a b c!" }))).toBeUndefined();
+    expect(listKeyHeaders(new Headers({ "anthropic-beta": Array.from({ length: 40 }, (_, i) => `t${i}`).join(",") }))).toBeUndefined();
+  });
+
+  test("a query outside the whitelist is not cacheable; a whitelisted one is sorted", () => {
+    expect(listCacheRequest("http://up/models?x=1", new Headers())).toBeUndefined();
+    expect(listCacheRequest("http://up/models?client_version=1&client_version=2", new Headers())).toBeUndefined();
+    expect(listCacheRequest("http://up/models?limit=5&client_version=1.2", new Headers())?.url).toBe(listCacheRequest("http://up/models?client_version=1.2&limit=5", new Headers())?.url);
+    expect(listCacheRequest("http://up/models", new Headers())?.url).toBe("http://up/models");
+  });
+
+  test("replay drops connection, keep-alive, connection-listed headers and content-encoding", async () => {
+    const { c } = mk();
+    const upstream = () => new Response("no", { status: 429, headers: { connection: "x-hop", "x-hop": "1", "keep-alive": "timeout=5", "content-encoding": "gzip", "retry-after": "3" } });
+    const res = await c.read("a", "http://up/models", async () => upstream());
+    for (const h of ["connection", "x-hop", "keep-alive", "content-encoding"]) expect(res?.headers.has(h)).toBe(false);
+    expect(res?.headers.get("retry-after")).toBe("3");
   });
 });

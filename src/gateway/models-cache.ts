@@ -23,10 +23,47 @@ const MAX_FAILURES = 256;
 export const LIST_KEY_HEADERS: readonly string[] = ["x-grok-client-version", "anthropic-version", "anthropic-beta"];
 const SKIP_REPLAY_HEADERS = new Set(["connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization", "content-encoding", "content-length"]);
 
-/** The list-relevant part of a request's headers, as one key part. */
-export function listKeyHeaders(incoming: Headers | undefined): string {
+const TOKEN = /^[A-Za-z0-9._:-]{1,64}$/;
+const MAX_TOKENS = 16;
+/** Query parameters a cached list read may carry. Any other parameter (paging, filters) makes the read live and uncached. */
+const LIST_QUERY = { client_version: /^[A-Za-z0-9._-]{1,32}$/, limit: /^[0-9]{1,4}$/ } as const;
+
+/** The list-relevant part of a request's headers as one key part: values sorted and deduplicated. Undefined when a value has an odd shape. */
+export function listKeyHeaders(incoming: Headers | undefined): string | undefined {
   if (!incoming) return "";
-  return LIST_KEY_HEADERS.map((h) => `${h}=${incoming.get(h) ?? ""}`).join("\n");
+  const parts: string[] = [];
+  for (const h of LIST_KEY_HEADERS) {
+    const tokens = [...new Set((incoming.get(h) ?? "").split(",").map((v) => v.trim()).filter((v) => v !== ""))].sort();
+    if (tokens.length > MAX_TOKENS || tokens.some((v) => !TOKEN.test(v))) return undefined;
+    parts.push(`${h}=${tokens.join(",")}`);
+  }
+  return parts.join("\n");
+}
+
+/**
+ * The URL (query whitelisted and sorted) and header key of a cacheable list read, or undefined when the read must go live uncached.
+ * This keeps the key space small: a caller cannot create keys with random query values or header values.
+ */
+export function listCacheRequest(url: string, incoming: Headers | undefined): { url: string; headerKey: string } | undefined {
+  const headerKey = listKeyHeaders(incoming);
+  if (headerKey === undefined) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  const pairs: Array<[string, string]> = [];
+  for (const [k, v] of parsed.searchParams) {
+    const rule = (LIST_QUERY as Record<string, RegExp>)[k];
+    if (!rule || !rule.test(v)) return undefined;
+    pairs.push([k, v]);
+  }
+  pairs.sort((x, y) => (x[0] === y[0] ? (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0) : x[0] < y[0] ? -1 : 1));
+  const dedup = pairs.filter((p, i) => i === 0 || p[0] !== pairs[i - 1]![0] || p[1] !== pairs[i - 1]![1]);
+  if (new Set(dedup.map((p) => p[0])).size !== dedup.length) return undefined;
+  parsed.search = new URLSearchParams(dedup).toString();
+  return { url: parsed.toString(), headerKey };
 }
 
 /** Providers without this cache, and why: gemini (its list carries live quota and has its own GeminiState cache of model ids). */
