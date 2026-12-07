@@ -268,6 +268,15 @@ const VENDOR_PRICE_ROWS: ReadonlyArray<Omit<ModelPriceSource, "checked"> & { rat
   { model: "gemini-3.1-flash-image", vendor: "Google", rates: [0.5, 60, 0.05, 0.5], source: "litellm gemini/gemini-3.1-flash-image (input 0.5, image output 60; litellm cites the Google Cloud pricing page)" },
   // Image input token 8 (text input is 5), cached image input 2, image output 30.
   { model: "gpt-image-2", vendor: "OpenAI", rates: [8, 30, 2, 8], source: "litellm gpt-image-2 (image input 8, cached image input 2, image output 30; litellm cites the OpenAI pricing page)" },
+  // Realtime voice models bill primarily audio tokens and the ledger stores aggregate tokens, so audio rates apply.
+  { model: "gpt-realtime-1.5", vendor: "OpenAI", rates: [32, 64, 0.4, 32], source: "https://openai.com/api/pricing/ (audio input 32, audio output 64, cached audio input 0.40)", checked: "2026-12-08" },
+  { model: "gpt-realtime", vendor: "OpenAI", rates: [32, 64, 0.4, 32], source: "https://openai.com/api/pricing/ (audio input 32, audio output 64, cached audio input 0.40)", checked: "2026-12-08" },
+  { model: "gpt-4o-realtime-preview", vendor: "OpenAI", rates: [40, 80, 2.5, 40], source: "https://openai.com/api/pricing/ (audio input 40, audio output 80, cached audio input 2.50)", checked: "2026-12-08" },
+  { model: "gpt-4o-mini-realtime-preview", vendor: "OpenAI", rates: [10, 20, 0.3, 10], source: "https://openai.com/api/pricing/ (audio input 10, audio output 20, cached audio input 0.30)", checked: "2026-12-08" },
+  // Audio transcription models: OpenAI publishes per-token audio input / text output rates for gpt-4o-transcribe families and $0.006/min (~$6/1M audio tokens) for whisper-1.
+  { model: "gpt-4o-transcribe", vendor: "OpenAI", rates: [6, 10, 6, 6], source: "https://openai.com/api/pricing/ (audio input 6, text output 10)", checked: "2026-12-08" },
+  { model: "gpt-4o-mini-transcribe", vendor: "OpenAI", rates: [3, 5, 3, 3], source: "https://openai.com/api/pricing/ (audio input 3, text output 5)", checked: "2026-12-08" },
+  { model: "whisper-1", vendor: "OpenAI", rates: [6, 0, 6, 6], source: "https://openai.com/api/pricing/ ($0.006/min audio input equivalent, 6/1M input)", checked: "2026-12-08" },
 ];
 
 /** Names that clients send but the vendor does not list. Each prices as the target; the owner confirms every one. */
