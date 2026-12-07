@@ -56,7 +56,7 @@ export type Route =
   | { kind: "upstream"; url: string; side: boolean; /** Allow one locked 401 refresh and retry on this side route (e.g. speech-to-text and Grok speech routes). */ refreshOn401?: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
   | { kind: "serve"; name: ServedName }
   | { kind: "account"; op: AccountOp; url: string; /** false: not counted against the daily side limit (telemetry and the like). */ count?: false }
-  | { kind: "deny"; status: 403 | 404; /** A Gemini refusal: the family, slug and reason that the answer body names. */ refusal?: SurfaceRefusal };
+  | { kind: "deny"; status: 403 | 404 | 426; /** A Gemini refusal: the family, slug and reason that the answer body names. */ refusal?: SurfaceRefusal };
 
 /**
  * `account`: an account-feature request (usage, limits, reset credits, profile, plugins and the like). The gateway forwards it
@@ -278,6 +278,10 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
       const list = parseGeminiListPath(orig);
       if (list) return modelsRoute(provider, style, list.id === "" ? "" : `/${list.id}`);
       return { kind: "deny", status: 404, refusal: { status: 404, family: "unknown", slug: "unknown_path", reason: "This path is not part of the Gemini surface that the gateway serves." } };
+    }
+    if (decision.row.kind === "live") {
+      // Live routes require a WebSocket upgrade (handled in prepareRealtime before HTTP routing).
+      return { kind: "deny", status: 426 };
     }
     return undefined;
   }
