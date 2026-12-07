@@ -4,10 +4,13 @@ import type { AuraPalette, VoiceState } from "./model";
 export interface VoiceAuraCanvasProps {
   state: VoiceState;
   palette: AuraPalette;
+  secondaryPalettes?: readonly AuraPalette[];
   inputAnalyser: AnalyserNode | null;
   outputAnalyser: AnalyserNode | null;
   muted: boolean;
 }
+
+const BACKDROP_HEX = "#090a0f";
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -36,13 +39,14 @@ function sampleSpectrum(analyser: AnalyserNode | null, buffer: Uint8Array<ArrayB
 export function VoiceAuraCanvas({
   state,
   palette,
+  secondaryPalettes = [],
   inputAnalyser,
   outputAnalyser,
   muted,
 }: VoiceAuraCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const propsRef = useRef({ state, palette, inputAnalyser, outputAnalyser, muted });
-  propsRef.current = { state, palette, inputAnalyser, outputAnalyser, muted };
+  const propsRef = useRef({ state, palette, secondaryPalettes, inputAnalyser, outputAnalyser, muted });
+  propsRef.current = { state, palette, secondaryPalettes, inputAnalyser, outputAnalyser, muted };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -76,18 +80,28 @@ export function VoiceAuraCanvas({
     let currentSecRgb: [number, number, number] = [...propsRef.current.palette.secondaryRgb];
     let phase = 0;
 
-    const particles = Array.from({ length: 36 }, (_, i) => ({
-      angle: (i / 36) * Math.PI * 2,
-      radiusOffset: 0.92 + (i % 7) * 0.08,
-      speed: (i % 2 === 0 ? 1 : -1) * (0.12 + (i % 5) * 0.045),
-      size: 1.2 + (i % 4) * 0.65,
+    const particles = Array.from({ length: 32 }, (_, i) => ({
+      angle: (i / 32) * Math.PI * 2,
+      radiusOffset: 0.94 + (i % 7) * 0.07,
+      speed: (i % 2 === 0 ? 1 : -1) * (0.11 + (i % 5) * 0.04),
+      size: 1.1 + (i % 4) * 0.55,
       wobble: i * 1.17,
     }));
 
     const draw = (now: number) => {
-      const { state: st, palette: pal, inputAnalyser: inAn, outputAnalyser: outAn, muted: isMuted } = propsRef.current;
-      const targetRgb: [number, number, number] = st === "error" ? [239, 68, 68] : pal.rgb;
-      const targetSecRgb: [number, number, number] = st === "error" ? [153, 27, 27] : pal.secondaryRgb;
+      const {
+        state: st,
+        palette: pal,
+        secondaryPalettes: peers,
+        inputAnalyser: inAn,
+        outputAnalyser: outAn,
+        muted: isMuted,
+      } = propsRef.current;
+
+      // In error state, keep only a subtle crimson accent on the orb itself; never flood the backdrop.
+      const isError = st === "error";
+      const targetRgb: [number, number, number] = isError ? [220, 68, 82] : pal.rgb;
+      const targetSecRgb: [number, number, number] = isError ? [127, 29, 45] : pal.secondaryRgb;
 
       for (let i = 0; i < 3; i++) {
         currentRgb[i] = lerp(currentRgb[i], targetRgb[i], 0.06);
@@ -111,8 +125,8 @@ export function VoiceAuraCanvas({
               ? 0.28
               : st === "connecting"
                 ? 0.2
-                : st === "error"
-                  ? 0.16
+                : isError
+                  ? 0.1
                   : 0.06;
 
       smoothLevel = lerp(smoothLevel, targetEnergy, 0.14);
@@ -131,34 +145,68 @@ export function VoiceAuraCanvas({
       phase += speedFactor;
 
       const cx = width * 0.5;
-      const cy = height * 0.46;
-      const baseRadius = Math.min(width, height) * 0.175;
+      const cy = height * 0.45;
+      const minDim = Math.min(width, height);
+      // Constrain the entire aura well within the viewport so gradients always feather to 0 before any edge
+      const maxSafeRadius = Math.min(cx, width - cx, cy, height - cy) * 0.94;
+      const baseRadius = Math.min(minDim * 0.165, maxSafeRadius * 0.42);
 
-      // Deep dark ambient backdrop
-      const bg = ctx.createRadialGradient(cx, cy, baseRadius * 0.2, cx, cy, Math.max(width, height) * 0.78);
-      bg.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${0.14 + smoothLevel * 0.14})`);
-      bg.addColorStop(0.38, `rgba(${r2}, ${g2}, ${b2}, ${0.06 + smoothLevel * 0.06})`);
-      bg.addColorStop(0.75, "rgba(8, 10, 18, 0.96)");
-      bg.addColorStop(1, "#05060b");
-      ctx.fillStyle = bg;
+      // 1. Deep uniform dark console backdrop (#090a0f) — zero harsh tints or edge clipping
+      ctx.fillStyle = BACKDROP_HEX;
       ctx.fillRect(0, 0, width, height);
 
-      // Soft outer atmospheric bloom
-      const haloRadius = baseRadius * (2.3 + smoothLevel * 0.75);
-      const halo = ctx.createRadialGradient(cx, cy, baseRadius * 0.35, cx, cy, haloRadius);
-      halo.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${0.22 + smoothLevel * 0.2})`);
-      halo.addColorStop(0.45, `rgba(${r2}, ${g2}, ${b2}, ${0.1 + smoothLevel * 0.1})`);
-      halo.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
-      ctx.fill();
+      // 2. Wide, smooth multi-stop atmospheric bloom feathering cleanly to rgba(..., 0)
+      const outerHaloR = Math.min(maxSafeRadius, baseRadius * (2.25 + smoothLevel * 0.35));
+      const ambientIntensity = isError ? 0.35 : 1;
+      const bloom = ctx.createRadialGradient(cx, cy, baseRadius * 0.15, cx, cy, outerHaloR);
+      bloom.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${(0.22 + smoothLevel * 0.16) * ambientIntensity})`);
+      bloom.addColorStop(0.24, `rgba(${r1}, ${g1}, ${b1}, ${(0.13 + smoothLevel * 0.1) * ambientIntensity})`);
+      bloom.addColorStop(0.48, `rgba(${r2}, ${g2}, ${b2}, ${(0.06 + smoothLevel * 0.05) * ambientIntensity})`);
+      bloom.addColorStop(0.74, `rgba(${r2}, ${g2}, ${b2}, ${(0.018 + smoothLevel * 0.015) * ambientIntensity})`);
+      bloom.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0)`);
+      ctx.fillStyle = bloom;
+      ctx.fillRect(0, 0, width, height);
 
-      // State-specific outer kinetic rings
+      // 3. Orbiting secondary colour halos for other joined agents in the multi-agent room
+      if (peers.length > 0 && !isError) {
+        const orbitDist = Math.min(maxSafeRadius * 0.52, baseRadius * (1.38 + smoothLevel * 0.18));
+        for (let idx = 0; idx < peers.length; idx++) {
+          const peer = peers[idx];
+          const [pr, pg, pb] = peer.rgb;
+          const [sr, sg, sb] = peer.secondaryRgb;
+          const angle = phase * 0.45 + (idx / peers.length) * Math.PI * 2 + Math.PI * 0.25;
+          const px = cx + Math.cos(angle) * orbitDist;
+          const py = cy + Math.sin(angle) * orbitDist * 0.78;
+          const peerHaloR = Math.min(baseRadius * 1.05, maxSafeRadius * 0.44);
+
+          const peerGrad = ctx.createRadialGradient(px, py, 2, px, py, peerHaloR);
+          peerGrad.addColorStop(0, `rgba(${pr}, ${pg}, ${pb}, ${0.26 + smoothLevel * 0.12})`);
+          peerGrad.addColorStop(0.32, `rgba(${pr}, ${pg}, ${pb}, ${0.12 + smoothLevel * 0.06})`);
+          peerGrad.addColorStop(0.66, `rgba(${sr}, ${sg}, ${sb}, 0.035)`);
+          peerGrad.addColorStop(1, `rgba(${sr}, ${sg}, ${sb}, 0)`);
+          ctx.fillStyle = peerGrad;
+          ctx.beginPath();
+          ctx.arc(px, py, peerHaloR, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Soft satellite core dot for each peer agent
+          const dotR = Math.max(3, baseRadius * 0.085);
+          const dotGrad = ctx.createRadialGradient(px, py, 0, px, py, dotR * 2.4);
+          dotGrad.addColorStop(0, "rgba(255, 255, 255, 0.75)");
+          dotGrad.addColorStop(0.35, `rgba(${pr}, ${pg}, ${pb}, 0.65)`);
+          dotGrad.addColorStop(1, `rgba(${pr}, ${pg}, ${pb}, 0)`);
+          ctx.fillStyle = dotGrad;
+          ctx.beginPath();
+          ctx.arc(px, py, dotR * 2.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // 4. State-specific outer kinetic arcs (connecting / thinking)
       if (st === "connecting" || st === "thinking") {
         const arcs = st === "thinking" ? 3 : 2;
         for (let a = 0; a < arcs; a++) {
-          const arcR = baseRadius * (1.28 + a * 0.16);
+          const arcR = baseRadius * (1.26 + a * 0.15);
           const start = phase * (a % 2 === 0 ? 1.5 : -1.2) + (a * Math.PI * 2) / arcs;
           const span = st === "thinking" ? Math.PI * 0.65 : Math.PI * 0.45;
           ctx.strokeStyle = `rgba(${a % 2 === 0 ? `${r1},${g1},${b1}` : `${r2},${g2},${b2}`}, ${0.42 - a * 0.1})`;
@@ -169,9 +217,9 @@ export function VoiceAuraCanvas({
         }
       }
 
-      // Audio-reactive harmonic frequency ring
+      // 5. Audio-reactive harmonic frequency ring
       const points = 64;
-      const ringRadius = baseRadius * (1.14 + smoothLevel * 0.22);
+      const ringRadius = baseRadius * (1.12 + smoothLevel * 0.2);
       ctx.save();
       ctx.beginPath();
       for (let i = 0; i <= points; i++) {
@@ -179,9 +227,9 @@ export function VoiceAuraCanvas({
         const theta = (idx / points) * Math.PI * 2;
         const spec = spectrum[idx] ?? 0;
         const wave =
-          Math.sin(theta * 3 + phase * 2.1) * (4 + smoothLevel * 12) +
-          Math.cos(theta * 5 - phase * 1.6) * (3 + smoothLevel * 8) +
-          spec * (st === "speaking" ? 36 : st === "listening" ? 26 : 12);
+          Math.sin(theta * 3 + phase * 2.1) * (3.5 + smoothLevel * 11) +
+          Math.cos(theta * 5 - phase * 1.6) * (2.5 + smoothLevel * 7.5) +
+          spec * (st === "speaking" ? 32 : st === "listening" ? 22 : 10);
         const r = ringRadius + wave;
         const x = cx + Math.cos(theta) * r;
         const y = cy + Math.sin(theta) * r;
@@ -190,17 +238,17 @@ export function VoiceAuraCanvas({
       }
       ctx.closePath();
       const ringGrad = ctx.createLinearGradient(cx - ringRadius, cy - ringRadius, cx + ringRadius, cy + ringRadius);
-      ringGrad.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${0.5 + smoothLevel * 0.4})`);
-      ringGrad.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, ${0.35 + smoothLevel * 0.4})`);
+      ringGrad.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${(0.45 + smoothLevel * 0.38) * (isError ? 0.65 : 1)})`);
+      ringGrad.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, ${(0.3 + smoothLevel * 0.35) * (isError ? 0.55 : 1)})`);
       ctx.strokeStyle = ringGrad;
-      ctx.lineWidth = 1.75 + smoothLevel * 1.5;
+      ctx.lineWidth = 1.6 + smoothLevel * 1.4;
       ctx.stroke();
       ctx.restore();
 
-      // Secondary counter-rotating harmonic petal layer
+      // 6. Counter-rotating organic harmonic petal layers
       for (let layer = 0; layer < 2; layer++) {
         const dir = layer === 0 ? 1 : -1;
-        const layerR = baseRadius * (0.94 + layer * 0.08 + smoothLevel * (0.14 + layer * 0.06));
+        const layerR = baseRadius * (0.92 + layer * 0.08 + smoothLevel * (0.13 + layer * 0.05));
         ctx.save();
         ctx.beginPath();
         for (let i = 0; i <= points; i++) {
@@ -208,9 +256,9 @@ export function VoiceAuraCanvas({
           const theta = (idx / points) * Math.PI * 2;
           const spec = spectrum[(idx * 2) % points] ?? 0;
           const morph =
-            Math.sin(theta * (3 + layer) + phase * 1.7 * dir) * (6 + smoothLevel * 16) +
-            Math.sin(theta * (6 - layer) - phase * 1.2 * dir) * (3 + smoothLevel * 10) +
-            spec * (st === "speaking" ? 28 : 14);
+            Math.sin(theta * (3 + layer) + phase * 1.7 * dir) * (5 + smoothLevel * 14) +
+            Math.sin(theta * (6 - layer) - phase * 1.2 * dir) * (2.5 + smoothLevel * 9) +
+            spec * (st === "speaking" ? 24 : 12);
           const r = layerR + morph;
           const x = cx + Math.cos(theta) * r;
           const y = cy + Math.sin(theta) * r;
@@ -219,54 +267,60 @@ export function VoiceAuraCanvas({
         }
         ctx.closePath();
         const fillGrad = ctx.createRadialGradient(
-          cx - baseRadius * 0.25 * dir,
-          cy - baseRadius * 0.2,
-          baseRadius * 0.08,
+          cx - baseRadius * 0.22 * dir,
+          cy - baseRadius * 0.18,
+          baseRadius * 0.06,
           cx,
           cy,
           layerR * 1.25,
         );
-        fillGrad.addColorStop(0, `rgba(255, 255, 255, ${0.22 + smoothLevel * 0.22})`);
-        fillGrad.addColorStop(0.35, `rgba(${r1}, ${g1}, ${b1}, ${0.42 - layer * 0.14 + smoothLevel * 0.22})`);
-        fillGrad.addColorStop(0.75, `rgba(${r2}, ${g2}, ${b2}, ${0.28 - layer * 0.08 + smoothLevel * 0.16})`);
-        fillGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+        fillGrad.addColorStop(0, `rgba(255, 255, 255, ${(0.2 + smoothLevel * 0.2) * (isError ? 0.6 : 1)})`);
+        fillGrad.addColorStop(0.35, `rgba(${r1}, ${g1}, ${b1}, ${(0.38 - layer * 0.12 + smoothLevel * 0.2) * (isError ? 0.7 : 1)})`);
+        fillGrad.addColorStop(0.72, `rgba(${r2}, ${g2}, ${b2}, ${(0.2 - layer * 0.06 + smoothLevel * 0.12) * (isError ? 0.55 : 1)})`);
+        fillGrad.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0)`);
         ctx.fillStyle = fillGrad;
         ctx.fill();
         ctx.restore();
       }
 
-      // Luminous inner core orb
+      // 7. Luminous inner core orb (feathers cleanly to 0 at edge)
       const breathe = Math.sin(now * 0.0022) * 0.03;
-      const coreR = baseRadius * (0.68 + breathe + smoothLevel * 0.18);
+      const coreR = baseRadius * (0.68 + breathe + smoothLevel * 0.16);
       const core = ctx.createRadialGradient(
-        cx - coreR * 0.22,
-        cy - coreR * 0.25,
-        coreR * 0.06,
+        cx - coreR * 0.2,
+        cy - coreR * 0.22,
+        coreR * 0.05,
         cx,
         cy,
         coreR,
       );
-      core.addColorStop(0, `rgba(255, 255, 255, ${0.88 + smoothLevel * 0.12})`);
-      core.addColorStop(0.28, `rgba(${Math.min(255, r1 + 60)}, ${Math.min(255, g1 + 60)}, ${Math.min(255, b1 + 60)}, 0.85)`);
-      core.addColorStop(0.7, `rgba(${r1}, ${g1}, ${b1}, 0.65)`);
-      core.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0.05)`);
+      core.addColorStop(0, `rgba(255, 255, 255, ${isError ? 0.68 : 0.88 + smoothLevel * 0.12})`);
+      core.addColorStop(
+        0.28,
+        `rgba(${Math.min(255, r1 + 55)}, ${Math.min(255, g1 + 55)}, ${Math.min(255, b1 + 55)}, ${isError ? 0.7 : 0.85})`,
+      );
+      core.addColorStop(0.68, `rgba(${r1}, ${g1}, ${b1}, ${isError ? 0.45 : 0.58})`);
+      core.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0)`);
       ctx.fillStyle = core;
       ctx.beginPath();
       ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle orbiting particles reacting to amplitude
+      // 8. Subtle orbiting particles reacting to amplitude
       for (const p of particles) {
         if (!reducedMotion) {
           p.angle += p.speed * (0.006 + smoothLevel * 0.02);
         }
-        const orbitR = baseRadius * (p.radiusOffset + 0.45 + smoothLevel * 0.32 + Math.sin(phase + p.wobble) * 0.05);
+        const orbitR = Math.min(
+          maxSafeRadius * 0.82,
+          baseRadius * (p.radiusOffset + 0.42 + smoothLevel * 0.28 + Math.sin(phase + p.wobble) * 0.05),
+        );
         const px = cx + Math.cos(p.angle) * orbitR;
         const py = cy + Math.sin(p.angle) * orbitR;
-        const alpha = 0.18 + smoothLevel * 0.42 + Math.sin(phase * 1.5 + p.wobble) * 0.12;
-        ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, ${Math.max(0.05, Math.min(0.85, alpha))})`;
+        const alpha = (0.16 + smoothLevel * 0.38 + Math.sin(phase * 1.5 + p.wobble) * 0.1) * (isError ? 0.45 : 1);
+        ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, ${Math.max(0.04, Math.min(0.8, alpha))})`;
         ctx.beginPath();
-        ctx.arc(px, py, p.size * (0.9 + smoothLevel * 0.5), 0, Math.PI * 2);
+        ctx.arc(px, py, p.size * (0.85 + smoothLevel * 0.45), 0, Math.PI * 2);
         ctx.fill();
       }
 
@@ -284,7 +338,7 @@ export function VoiceAuraCanvas({
     <canvas
       ref={canvasRef}
       aria-label="Live audio-reactive voice aura"
-      className="h-full w-full block select-none"
+      className="block h-full w-full select-none"
     />
   );
 }

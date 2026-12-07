@@ -109,7 +109,7 @@ export function AddAgentDialog({
         <DialogHeader>
           <DialogTitle className="text-zinc-50">Add voice agent</DialogTitle>
           <DialogDescription className="text-zinc-400">
-            Add another model to this thread session. Click any agent pill to switch speaker and hand off context.
+            Add another model to this voice room. Multiple agents can join simultaneously and collaborate in real time.
           </DialogDescription>
         </DialogHeader>
 
