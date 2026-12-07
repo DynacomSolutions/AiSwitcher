@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import http2, { type Http2Server, type IncomingHttpHeaders, type ServerHttp2Stream } from "node:http2";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import {
   decodeClientMessage,
   encodeGrpcFrame,
@@ -454,5 +454,172 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     const end = Date.now() + 2_000;
     while (!grpcCalls[0]?.endedByClient && Date.now() < end) await Bun.sleep(10);
     expect(grpcCalls[0]!.endedByClient).toBe(true);
+  });
+
+  test("raw HTTP upgrade with ONLY credential Sec-WebSocket-Protocol never echoes token in 101 response", async () => {
+    const token = { value: "" };
+    const g = await boot(token);
+
+    const rawUpgrade = (protoHeader: string): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const socket = net.connect(g.port, "127.0.0.1", () => {
+          socket.write(
+            [
+              "GET /gem-live/v1beta/live HTTP/1.1",
+              `Host: 127.0.0.1:${g.port}`,
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              "Sec-WebSocket-Version: 13",
+              `Sec-WebSocket-Key: ${WS_KEY}`,
+              `Sec-WebSocket-Protocol: ${protoHeader}`,
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        let head = "";
+        const timer = setTimeout(() => {
+          socket.destroy();
+          reject(new Error("raw upgrade timed out"));
+        }, 3_000);
+        socket.on("data", (chunk) => {
+          head += chunk.toString("utf8");
+          const end = head.indexOf("\r\n\r\n");
+          if (end >= 0) {
+            clearTimeout(timer);
+            socket.destroy();
+            resolve(head.slice(0, end));
+          }
+        });
+        socket.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+    for (const offered of [`gemini-api-key.${token.value}`, token.value]) {
+      const responseHead = await rawUpgrade(offered);
+      expect(responseHead).toContain("101");
+      expect(responseHead).not.toContain(token.value);
+      expect(responseHead.toLowerCase()).not.toContain("aisg_");
+      expect(responseHead.toLowerCase()).not.toContain("gemini-api-key.");
+    }
+  });
+
+  test("app.models allowlist enforces setup.model (normalising models/ prefix), rejects disallowed or missing with 1008", async () => {
+    const token = { value: "" };
+    const g = await boot(token, {
+      app: { models: ["gemini-2.5-flash-native-audio-preview-12-2025"] },
+    });
+
+    // Disallowed model -> 1008, no upstream gRPC call
+    const wsBad = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const badClose = new Promise<number>((resolve) => {
+      wsBad.onclose = (e) => resolve(e.code);
+    });
+    wsBad.send(JSON.stringify({ setup: { model: "models/gemini-disallowed" } }));
+    expect(await badClose).toBe(1008);
+    expect(grpcCalls).toHaveLength(0);
+
+    // Missing model -> 1008, no upstream gRPC call
+    const wsMissing = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const missingClose = new Promise<number>((resolve) => {
+      wsMissing.onclose = (e) => resolve(e.code);
+    });
+    wsMissing.send(JSON.stringify({ setup: {} }));
+    expect(await missingClose).toBe(1008);
+    expect(grpcCalls).toHaveLength(0);
+
+    // Allowed model with models/ prefix -> succeeds
+    const wsOk = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const setupDone = nextJson(wsOk);
+    wsOk.send(JSON.stringify({ setup: { model: "models/gemini-2.5-flash-native-audio-preview-12-2025" } }));
+    expect(await setupDone).toEqual({ setupComplete: {} });
+    expect(grpcCalls).toHaveLength(1);
+    wsOk.close();
+  });
+
+  test("setupComplete is always delivered before subsequent frames in the same HTTP/2 DATA chunk", async () => {
+    const token = { value: "" };
+    streamHandler = (stream) => {
+      const splitter = new GrpcFrameSplitter();
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const msg = decodeClientMessage(frame.payload);
+          if (msg.setup) {
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+            const f1 = encodeGrpcFrame(encodeServerMessage({ setupComplete: {} }));
+            const f2 = encodeGrpcFrame(
+              encodeServerMessage({
+                serverContent: {
+                  modelTurn: { role: "model", parts: [{ text: "first greeting" }] },
+                  turnComplete: true,
+                },
+              }),
+            );
+            // Send both frames in a single HTTP/2 DATA chunk.
+            stream.write(Buffer.concat([f1, f2]));
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token);
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    const twoReceived = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for two frames")), 3_000);
+      ws.addEventListener("message", (e) => {
+        received.push(JSON.parse(String(e.data)) as Record<string, unknown>);
+        if (received.length === 2) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
+    await twoReceived;
+    expect(received[0]).toEqual({ setupComplete: {} });
+    expect(received[1]).toEqual({
+      serverContent: {
+        modelTurn: { role: "model", parts: [{ text: "first greeting" }] },
+        turnComplete: true,
+      },
+    });
+    ws.close();
+  });
+
+  test("pending client frame buffer cap closes session with 1009 when exceeded while connecting", async () => {
+    const token = { value: "" };
+    // Never respond with setupComplete so session stays in `connecting`.
+    streamHandler = (stream) => {
+      stream.on("data", () => undefined);
+    };
+
+    const g = await boot(token);
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const closeCode = new Promise<number>((resolve) => {
+      ws.onclose = (e) => resolve(e.code);
+    });
+    ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
+    for (let i = 0; i < 35; i++) {
+      ws.send(JSON.stringify({ realtimeInput: { text: `msg-${i}` } }));
+    }
+    expect(await closeCode).toBe(1009);
   });
 });

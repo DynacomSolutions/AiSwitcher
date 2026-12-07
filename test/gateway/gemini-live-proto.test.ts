@@ -8,6 +8,7 @@ import {
   encodeServerMessage,
   GrpcFrameSplitter,
   ProtoWriter,
+  readVarint,
   WireType,
 } from "../../src/gateway/gemini-live-proto.ts";
 
@@ -61,6 +62,17 @@ describe("gemini-live-proto: wire primitives and gRPC framing", () => {
     expect(out[2]).toEqual({ compressed: true, payload: p3 });
   });
 
+  test("readVarint accepts max uint64 (10th byte 0x01) and rejects 10th-byte overflow (> 0x01)", () => {
+    const maxU64 = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+    expect(readVarint(maxU64, 0)).toEqual({ value: 0xffffffffffffffffn, nextOffset: 10 });
+
+    const overflow2 = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+    expect(() => readVarint(overflow2, 0)).toThrow(/varint overflow/);
+
+    const overflowCont = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0x01]);
+    expect(() => readVarint(overflowCont, 0)).toThrow(/varint overflow/);
+  });
+
   test("gRPC splitter rejects oversized frames and invalid compression flags", () => {
     const splitter = new GrpcFrameSplitter(16);
     const big = encodeGrpcFrame(new Uint8Array(32));
@@ -78,16 +90,15 @@ describe("gemini-live-proto: BidiGenerateContentClientMessage round-trip", () =>
         model: "models/gemini-2.5-flash-native-audio-preview-12-2025",
         generationConfig: {
           temperature: 0.75,
+          topK: 40,
+          seed: 42,
+          responseMimeType: "application/json",
+          presencePenalty: 0.25,
+          frequencyPenalty: 0.5,
+          thinkingConfig: { includeThoughts: true, thinkingBudget: 512, thinkingLevel: "HIGH" },
           maxOutputTokens: 1024,
           responseModalities: ["AUDIO", "TEXT"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: "Aoede",
-              },
-            },
-            languageCode: "en-US",
-          },
+          mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
           enableAffectiveDialog: true,
         },
         systemInstruction: {
@@ -146,12 +157,15 @@ describe("gemini-live-proto: BidiGenerateContentClientMessage round-trip", () =>
       model: input.setup.model,
       generationConfig: {
         temperature: 0.75,
+        topK: 40,
+        seed: 42,
+        responseMimeType: "application/json",
+        presencePenalty: 0.25,
+        frequencyPenalty: 0.5,
+        thinkingConfig: { includeThoughts: true, thinkingBudget: 512, thinkingLevel: "HIGH" },
         maxOutputTokens: 1024,
         responseModalities: ["AUDIO", "TEXT"],
-        speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: "Aoede" } },
-          languageCode: "en-US",
-        },
+        mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
         enableAffectiveDialog: true,
       },
       systemInstruction: { role: "user", parts: [{ text: "Be concise." }] },
@@ -232,15 +246,153 @@ describe("gemini-live-proto: BidiGenerateContentClientMessage round-trip", () =>
 
     const cu = encodeClientMessage({
       contextUpdate: {
-        turns: [{ role: "user", parts: [{ text: "context" }] }],
+        asrContext: [{ text: "context", isFinal: true, languageCode: "en-US" }],
       },
     });
     expect(cu.kind).toBe("contextUpdate");
     expect(decodeClientMessage(cu.bytes)).toEqual({
       contextUpdate: {
-        turns: [{ role: "user", parts: [{ text: "context" }] }],
+        asrContext: [{ text: "context", isFinal: true, languageCode: "en-US" }],
       },
     });
+  });
+
+  test("exact wire tag bytes for google.gca.aicode.v1main messages", () => {
+    // Part tags: text=1 (0x0a), inline_data=2 (0x12), file_data=3 (0x1a), function_call=4 (0x22),
+    // function_response=5 (0x2a), executable_code=6 (0x32), code_execution_result=7 (0x3a),
+    // video_metadata=8 (0x42), thought=9 (0x48), thought_signature=10 (0x52).
+    const partClient = encodeClientMessage({
+      clientContent: {
+        turns: [
+          {
+            parts: [
+              { text: "A" },
+              { inlineData: { mimeType: "audio/pcm", data: Buffer.from([1, 2]).toString("base64") } },
+              { fileData: { mimeType: "text/plain", fileUri: "gs://x" } },
+              { functionCall: { name: "f" } },
+              { functionResponse: { name: "f", response: { ok: true, empty: "" } } },
+              { executableCode: { language: "PYTHON", code: "1+1" } },
+              { codeExecutionResult: { outcome: "OUTCOME_OK", output: "2" } },
+              { videoMetadata: { startOffset: "1s", endOffset: "2s", fps: 2 } },
+              { thought: true },
+              { thoughtSignature: Buffer.from([7, 8]).toString("base64") },
+            ],
+          },
+        ],
+      },
+    });
+    const ccBytes = decodeFields(partClient.bytes).find((f) => f.field === 2)!.bytes!;
+    const turnBytes = decodeFields(ccBytes).find((f) => f.field === 1)!.bytes!;
+    const partRawList = decodeFields(turnBytes).filter((f) => f.field === 1).map((f) => f.bytes!);
+    expect(partRawList.map((b) => b[0])).toEqual([0x0a, 0x12, 0x1a, 0x22, 0x2a, 0x32, 0x3a, 0x42, 0x48, 0x52]);
+
+    // GenerationConfig: top_k=7 as Fixed32 (0x3d), seed=8 (0x40), response_mime_type=9 (0x4a),
+    // presence_penalty=12 (0x65), frequency_penalty=13 (0x6d), thinking_config=14 (0x72),
+    // response_modalities=17 (0x88 0x01), media_resolution=18 (0x90 0x01). speechConfig must NOT write field 18.
+    const genMsg = encodeClientMessage({
+      setup: {
+        model: "models/gemini-live",
+        generationConfig: {
+          topK: 40,
+          seed: 7,
+          responseMimeType: "text/plain",
+          presencePenalty: 0.1,
+          frequencyPenalty: 0.2,
+          thinkingConfig: { includeThoughts: true },
+          responseModalities: ["AUDIO"],
+          mediaResolution: "MEDIA_RESOLUTION_HIGH",
+          speechConfig: { languageCode: "en-US" },
+        },
+        realtimeInputConfig: {
+          turnCoverage: "TURN_INCLUDES_ONLY_ACTIVITY",
+          automaticActivityDetection: { disabled: true },
+          activityHandling: "NO_INTERRUPTION",
+        },
+        contextWindowCompression: {
+          triggerTokens: 32000,
+          slidingWindow: { targetTokens: 16000 },
+        },
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: "t",
+                parameters: { type: "OBJECT", title: "MySchema" },
+              },
+            ],
+            googleSearch: {},
+          },
+        ],
+      },
+    });
+    const setupBytes = decodeFields(genMsg.bytes).find((f) => f.field === 1)!.bytes!;
+    const setupFields = decodeFields(setupBytes);
+
+    // GenerationConfig raw bytes
+    const genBytes = setupFields.find((f) => f.field === 2)!.bytes!;
+    expect(genBytes[0]).toBe(0x3d); // top_k = field 7, Fixed32
+    const genFields = decodeFields(genBytes);
+    expect(genFields.map((f) => [f.field, f.wireType])).toEqual([
+      [7, WireType.Fixed32],
+      [8, WireType.Varint],
+      [9, WireType.LengthDelimited],
+      [12, WireType.Fixed32],
+      [13, WireType.Fixed32],
+      [14, WireType.LengthDelimited],
+      [17, WireType.Varint],
+      [18, WireType.Varint],
+    ]);
+    // Verify speechConfig never wrote a LengthDelimited field 18
+    expect(genFields.filter((f) => f.field === 18)).toHaveLength(1);
+    expect(genFields.find((f) => f.field === 18)!.wireType).toBe(WireType.Varint);
+
+    // RealtimeInputConfig: turn_coverage=4 (0x20), automatic_activity_detection=6 (0x32), activity_handling=7 (0x38)
+    const rtBytes = setupFields.find((f) => f.field === 5)!.bytes!;
+    expect(rtBytes[0]).toBe(0x20);
+    expect(decodeFields(rtBytes).map((f) => [f.field, f.wireType])).toEqual([
+      [4, WireType.Varint],
+      [6, WireType.LengthDelimited],
+      [7, WireType.Varint],
+    ]);
+
+    // ContextWindowCompressionConfig: trigger_tokens=1 (0x08), sliding_window=2 (0x12)
+    const cwcBytes = setupFields.find((f) => f.field === 7)!.bytes!;
+    expect(cwcBytes[0]).toBe(0x08);
+    expect(decodeFields(cwcBytes).map((f) => [f.field, f.wireType])).toEqual([
+      [1, WireType.Varint],
+      [2, WireType.LengthDelimited],
+    ]);
+
+    // Tool.google_search=7 (0x3a) and Schema.title=15 (0x7a)
+    const toolBytes = setupFields.find((f) => f.field === 4)!.bytes!;
+    const toolFields = decodeFields(toolBytes);
+    expect(toolFields.some((f) => f.field === 7 && f.wireType === WireType.LengthDelimited)).toBe(true);
+    const declBytes = toolFields.find((f) => f.field === 1)!.bytes!;
+    const schemaBytes = decodeFields(declBytes).find((f) => f.field === 3)!.bytes!;
+    expect(decodeFields(schemaBytes).some((f) => f.field === 15 && f.wireType === WireType.LengthDelimited)).toBe(true);
+
+    // FunctionResponse field 4 is repeated FunctionResponsePart parts (0x22), not bool willContinue
+    const frMsg = encodeClientMessage({
+      toolResponse: {
+        functionResponses: [
+          {
+            name: "f",
+            parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from([1, 2, 3]).toString("base64") } }],
+          },
+        ],
+      },
+    });
+    const trBytes = decodeFields(frMsg.bytes).find((f) => f.field === 4)!.bytes!;
+    const frBytes = decodeFields(trBytes).find((f) => f.field === 1)!.bytes!;
+    expect(decodeFields(frBytes).some((f) => f.field === 4 && f.wireType === WireType.LengthDelimited)).toBe(true);
+
+    // BidiGenerateContentContextUpdate holds repeated AsrContext asr_context=5 (0x2a)
+    const cuMsg = encodeClientMessage({
+      contextUpdate: { asrContext: [{ text: "hi" }] },
+    });
+    const cuBytes = decodeFields(cuMsg.bytes).find((f) => f.field === 6)!.bytes!;
+    expect(cuBytes[0]).toBe(0x2a);
+    expect(decodeFields(cuBytes).map((f) => [f.field, f.wireType])).toEqual([[5, WireType.LengthDelimited]]);
   });
 });
 

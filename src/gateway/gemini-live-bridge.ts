@@ -23,6 +23,10 @@ export const GEMINI_LIVE_GRPC_PATH = "/google.gca.aicode.v1alpha.PredictionServi
 export const GEMINI_LIVE_SETUP_TIMEOUT_MS = 15_000;
 /** Short in-memory hold recorded on gRPC 8 RESOURCE_EXHAUSTED for Gemini Live only. */
 export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
+/** Max buffered client frames while awaiting upstream `setupComplete`. */
+export const GEMINI_LIVE_MAX_PENDING_FRAMES = 32;
+/** Max buffered client frame bytes while awaiting upstream `setupComplete` (4 MiB). */
+export const GEMINI_LIVE_MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 /** gRPC canonical status codes used for pre-setupComplete failover decisions. */
 const GRPC_OK = 0;
@@ -72,6 +76,8 @@ export interface GeminiLiveSession {
   phase: "awaiting-setup" | "connecting" | "open" | "closed";
   /** Client messages received while waiting for `setupComplete`. */
   pendingClientFrames: Uint8Array[];
+  /** Total byte length of buffered client frames while connecting. */
+  pendingClientBytes: number;
   /** True once session summary has been logged. */
   logged: boolean;
   /** Active timeout handle while awaiting `setup` or `setupComplete`. */
@@ -111,6 +117,18 @@ export function closeAllGeminiLive(code = 1012): void {
   for (const s of [...liveSessions]) {
     closeSession(s, code, "service restart", "drained");
   }
+}
+
+function isClosed(s: GeminiLiveSession): boolean {
+  return s.phase === "closed";
+}
+
+function isOpen(s: GeminiLiveSession): boolean {
+  return s.phase === "open";
+}
+
+function isConnecting(s: GeminiLiveSession): boolean {
+  return s.phase === "connecting";
 }
 
 function clearSetupTimer(s: GeminiLiveSession): void {
@@ -177,6 +195,8 @@ function closeSession(
 ): void {
   if (s.phase === "closed") return;
   s.phase = "closed";
+  s.pendingClientFrames.length = 0;
+  s.pendingClientBytes = 0;
   clearSetupTimer(s);
   liveSessions.delete(s);
   teardownUpstream(s);
@@ -191,7 +211,8 @@ function closeSession(
 function parseGrpcStatus(headers: IncomingHttpHeaders): number | undefined {
   const raw = headers["grpc-status"];
   if (raw === undefined) return undefined;
-  const text = Array.isArray(raw) ? raw[0] : String(raw);
+  const text = (Array.isArray(raw) ? raw[0] : String(raw))?.trim() ?? "";
+  if (text === "") return undefined;
   const n = Number(text);
   return Number.isInteger(n) ? n : undefined;
 }
@@ -232,6 +253,7 @@ export function createGeminiLiveSession(
     audioBytesOut: 0,
     phase: "awaiting-setup",
     pendingClientFrames: [],
+    pendingClientBytes: 0,
     logged: false,
   };
 }
@@ -290,14 +312,34 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
       closeSession(s, 1008, "first message must be setup", "missing_setup");
       return;
     }
-    s.model = encoded.model ?? "-";
+    const rawModel = encoded.model?.trim();
+    const bareModel = rawModel ? rawModel.replace(/^models\//, "") : undefined;
+    s.model = rawModel || "-";
+    if (s.app.models && s.app.models.length > 0) {
+      const allowed = new Set(s.app.models.map((m) => m.trim().replace(/^models\//, "")));
+      if (!bareModel || !allowed.has(bareModel)) {
+        s.deps.metrics.rejection(s.app.name, "model");
+        closeSession(s, 1008, "model not allowed for this app", "model_not_allowed");
+        return;
+      }
+    }
     s.phase = "connecting";
-    void connectAndEstablish(s, frame);
+    void connectAndEstablish(s, frame).catch(() => {
+      closeSession(s, 1011, "internal setup error", "internal_error");
+    });
     return;
   }
 
   if (s.phase === "connecting") {
+    if (
+      s.pendingClientFrames.length >= GEMINI_LIVE_MAX_PENDING_FRAMES ||
+      s.pendingClientBytes + frame.byteLength > GEMINI_LIVE_MAX_PENDING_BYTES
+    ) {
+      closeSession(s, 1009, "pending frame buffer exceeded", "buffer_overflow");
+      return;
+    }
     s.pendingClientFrames.push(frame);
+    s.pendingClientBytes += frame.byteLength;
     return;
   }
 
@@ -315,6 +357,8 @@ export function geminiLiveClose(ws: GeminiLiveSocket, _code?: number): void {
   const s = ws.data;
   if (s.phase === "closed") return;
   s.phase = "closed";
+  s.pendingClientFrames.length = 0;
+  s.pendingClientBytes = 0;
   clearSetupTimer(s);
   liveSessions.delete(s);
   teardownUpstream(s);
@@ -324,7 +368,7 @@ export function geminiLiveClose(ws: GeminiLiveSocket, _code?: number): void {
 // --- Upstream HTTP/2 gRPC attempt + pre-setupComplete failover ---------------
 
 type AttemptResult =
-  | { kind: "established"; client: ClientHttp2Session; stream: ClientHttp2Stream; setupCompleteJson: string; extraServerMessages: string[]; splitter: GrpcFrameSplitter }
+  | { kind: "established"; client: ClientHttp2Session; stream: ClientHttp2Stream; splitter: GrpcFrameSplitter }
   | { kind: "grpc-error"; grpcStatus: number; message: string }
   | { kind: "aborted" };
 
@@ -348,26 +392,43 @@ function attemptUpstreamStream(
     let headerHttpStatus: number | undefined;
     let headerMessage = "";
     const extraServerMessages: string[] = [];
-
-    const client = http2.connect(origin);
-    s.h2Client = client;
+    let client: ClientHttp2Session | undefined;
+    let stream: ClientHttp2Stream | undefined;
 
     const finishError = (grpcStatus: number, message: string): void => {
       if (settled) return;
       settled = true;
       clearTimeout(attemptTimer);
-      try {
-        if (!client.closed && !client.destroyed) client.close();
-      } catch {
-        // ignore
+      if (stream) {
+        try {
+          if (!stream.destroyed) stream.close();
+        } catch {
+          // ignore
+        }
+        if (s.h2Stream === stream) s.h2Stream = undefined;
       }
-      if (s.h2Client === client) s.h2Client = undefined;
+      if (client) {
+        try {
+          if (!client.destroyed) client.destroy();
+        } catch {
+          // ignore
+        }
+        if (s.h2Client === client) s.h2Client = undefined;
+      }
       resolve({ kind: "grpc-error", grpcStatus, message });
     };
 
     const attemptTimer = setTimeout(() => {
       finishError(GRPC_UNAVAILABLE, "setupComplete timeout");
     }, remainingTimeoutMs);
+
+    try {
+      client = http2.connect(origin);
+    } catch (err) {
+      finishError(GRPC_UNAVAILABLE, err instanceof Error ? err.message : "upstream connect failed");
+      return;
+    }
+    s.h2Client = client;
 
     client.on("error", (err) => {
       if (!established) {
@@ -377,14 +438,19 @@ function attemptUpstreamStream(
       }
     });
 
-    const stream = client.request({
-      ":method": "POST",
-      ":path": GEMINI_LIVE_GRPC_PATH,
-      "content-type": "application/grpc",
-      te: "trailers",
-      authorization: `Bearer ${accessToken}`,
-      "user-agent": geminiUserAgent("generation"),
-    });
+    try {
+      stream = client.request({
+        ":method": "POST",
+        ":path": GEMINI_LIVE_GRPC_PATH,
+        "content-type": "application/grpc",
+        te: "trailers",
+        authorization: `Bearer ${accessToken}`,
+        "user-agent": geminiUserAgent("generation"),
+      });
+    } catch (err) {
+      finishError(GRPC_UNAVAILABLE, err instanceof Error ? err.message : "upstream request failed");
+      return;
+    }
     s.h2Stream = stream;
 
     stream.on("response", (headers) => {
@@ -395,7 +461,7 @@ function attemptUpstreamStream(
     });
 
     stream.on("data", (chunk: Buffer | Uint8Array) => {
-      if (s.phase === "closed") return;
+      if (s.h2Stream !== stream || isClosed(s)) return;
       let frames;
       try {
         frames = splitter.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
@@ -409,6 +475,7 @@ function attemptUpstreamStream(
       }
 
       for (const frame of frames) {
+        if (s.h2Stream !== stream || isClosed(s)) return;
         if (frame.compressed) {
           if (!established) finishError(2, "compressed gRPC frames are unsupported");
           else closeSession(s, 1011, "compressed frame unsupported", "decode_error");
@@ -431,7 +498,21 @@ function attemptUpstreamStream(
             established = true;
             settled = true;
             clearTimeout(attemptTimer);
-            resolve({ kind: "established", client, stream, setupCompleteJson: jsonText, extraServerMessages, splitter });
+            clearSetupTimer(s);
+            s.phase = "open";
+            s.h2Client = client;
+            s.h2Stream = stream;
+            // Send setupComplete (and any pre-setupComplete messages) synchronously before
+            // forwarding subsequent frames decoded from the same HTTP/2 DATA chunk.
+            try {
+              s.client?.send(jsonText);
+              for (const extra of extraServerMessages) s.client?.send(extra);
+            } catch {
+              closeSession(s, 1011, "client send failed", "client_send_error");
+              resolve({ kind: "aborted" });
+              return;
+            }
+            resolve({ kind: "established", client: client!, stream: stream!, splitter });
           } else {
             extraServerMessages.push(jsonText);
           }
@@ -484,7 +565,11 @@ function attemptUpstreamStream(
     });
 
     // Send the setup frame on the open bidirectional stream without ending it.
-    stream.write(setupFrame);
+    try {
+      stream.write(setupFrame);
+    } catch (err) {
+      finishError(GRPC_UNAVAILABLE, err instanceof Error ? err.message : "upstream write failed");
+    }
   });
 }
 
@@ -494,28 +579,38 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
   const excluded = new Set<string>();
   const nowMs = s.deps.now().getTime();
 
+  let lastGrpcStatus: number | undefined;
+  let lastReason: string | undefined;
+
   // Seed excluded set with members currently under a short live RESOURCE_EXHAUSTED hold (pool apps only).
   if (s.app.target.kind === "pool") {
     for (const [member, until] of liveExhaustedHolds) {
       if (until > nowMs) excluded.add(member);
       else liveExhaustedHolds.delete(member);
     }
+    if (excluded.size > 0) {
+      lastReason = "resource_exhausted";
+    }
   }
 
-  let lastGrpcStatus: number | undefined;
-  let lastReason = "no_login";
-
   while (s.phase === "connecting") {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - s.deps.now().getTime();
     if (remaining <= 0) {
       closeSession(s, 1011, "setup timeout", "setup_timeout");
       return;
     }
 
-    const picked = await pickIdentity(s.app, s.deps, excluded, s.model === "-" ? undefined : s.model);
+    let picked;
+    try {
+      picked = await pickIdentity(s.app, s.deps, excluded, s.model === "-" ? undefined : s.model);
+    } catch {
+      closeSession(s, 1011, "identity selection failed", "selection_error");
+      return;
+    }
     if ("reject" in picked) {
+      const reason = lastReason ?? picked.reject;
       const wsCode = lastGrpcStatus !== undefined ? wsCloseCodeForGrpc(lastGrpcStatus) : 1013;
-      closeSession(s, wsCode, lastReason, lastReason, lastGrpcStatus);
+      closeSession(s, wsCode, reason, reason, lastGrpcStatus);
       return;
     }
 
@@ -536,37 +631,26 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
       continue;
     }
 
-    let result = await attemptUpstreamStream(s, accessToken, setupFrame, deadline - Date.now());
-    if (s.phase !== "connecting") return;
+    let result = await attemptUpstreamStream(s, accessToken, setupFrame, deadline - s.deps.now().getTime());
 
     // gRPC 16 UNAUTHENTICATED: run 1 locked Gemini token refresh and retry once on the same member.
-    if (result.kind === "grpc-error" && result.grpcStatus === GRPC_UNAUTHENTICATED) {
+    if (result.kind === "grpc-error" && result.grpcStatus === GRPC_UNAUTHENTICATED && s.phase === "connecting") {
       try {
         const refreshed = await s.deps.creds.refreshAfter401("gemini", member, accessToken);
         if (s.phase !== "connecting") return;
-        result = await attemptUpstreamStream(s, refreshed.accessToken, setupFrame, deadline - Date.now());
+        result = await attemptUpstreamStream(s, refreshed.accessToken, setupFrame, deadline - s.deps.now().getTime());
       } catch {
         // Refresh failed; fall through to pool failover or close.
       }
-      if (s.phase !== "connecting") return;
     }
 
     if (result.kind === "established") {
-      clearSetupTimer(s);
-      s.phase = "open";
-      s.h2Client = result.client;
-      s.h2Stream = result.stream;
-      try {
-        s.client?.send(result.setupCompleteJson);
-        for (const extra of result.extraServerMessages) s.client?.send(extra);
-      } catch {
-        closeSession(s, 1011, "client send failed", "client_send_error");
-        return;
-      }
+      if (!isOpen(s)) return;
       // Flush any client frames buffered while waiting for setupComplete.
       const queued = s.pendingClientFrames.splice(0);
+      s.pendingClientBytes = 0;
       for (const frame of queued) {
-        if (s.phase !== "open") return;
+        if (!isOpen(s)) return;
         try {
           result.stream.write(frame);
         } catch {
@@ -576,6 +660,8 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
       }
       return;
     }
+
+    if (!isConnecting(s)) return;
 
     if (result.kind === "aborted") {
       closeSession(s, 1011, "setup aborted", "setup_timeout");

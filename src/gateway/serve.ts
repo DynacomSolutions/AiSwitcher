@@ -1851,8 +1851,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
             return markGatewayResponse(retry);
           }
           if (rt.kind === "upgrade") {
-            const protocolHeaders = rt.protocol ? { "sec-websocket-protocol": rt.protocol } : undefined;
-            if (srv.upgrade(req, { data: rt.session, ...(protocolHeaders ? { headers: protocolHeaders } : {}) } as never)) {
+            req.headers.delete("sec-websocket-protocol");
+            if (srv.upgrade(req, { data: rt.session, headers: { "sec-websocket-protocol": rt.protocol ?? "" } } as never)) {
               logRealtimeUpgrade((line) => console.info(line), rt.session, true);
               return undefined as unknown as Response;
             }

@@ -129,6 +129,7 @@ export function readVarint(buf: Uint8Array, offset: number): { value: bigint; ne
   let pos = offset;
   while (pos < buf.byteLength) {
     const byte = buf[pos++]!;
+    if (shift === 63n && byte > 1) throw new Error("protobuf varint overflow");
     result |= BigInt(byte & 0x7f) << shift;
     if ((byte & 0x80) === 0) return { value: result, nextOffset: pos };
     shift += 7n;
@@ -338,6 +339,13 @@ const MEDIA_RESOLUTION_TO_NUM: Record<string, number> = {
   MEDIA_RESOLUTION_HIGH: 3,
 };
 
+const MEDIA_RESOLUTION_FROM_NUM: Record<number, string> = {
+  0: "MEDIA_RESOLUTION_UNSPECIFIED",
+  1: "MEDIA_RESOLUTION_LOW",
+  2: "MEDIA_RESOLUTION_MEDIUM",
+  3: "MEDIA_RESOLUTION_HIGH",
+};
+
 const ACTIVITY_HANDLING_TO_NUM: Record<string, number> = {
   ACTIVITY_HANDLING_UNSPECIFIED: 0,
   START_OF_ACTIVITY_INTERRUPTS: 1,
@@ -407,6 +415,14 @@ const THINKING_LEVEL_TO_NUM: Record<string, number> = {
   MINIMAL: 4,
 };
 
+const THINKING_LEVEL_FROM_NUM: Record<number, string> = {
+  0: "THINKING_LEVEL_UNSPECIFIED",
+  1: "LOW",
+  2: "MEDIUM",
+  3: "HIGH",
+  4: "MINIMAL",
+};
+
 function enumNumber(value: unknown, table: Record<string, number>): number | undefined {
   if (typeof value === "number" && Number.isInteger(value)) return value;
   if (typeof value === "string") {
@@ -425,13 +441,8 @@ function encodeValue(value: unknown): Uint8Array {
   } else if (typeof value === "number") {
     w.writeDouble(2, value);
   } else if (typeof value === "string") {
-    w.writeTag(3, WireType.LengthDelimited);
-    const bytes = textEncoder.encode(value);
-    w.writeRawVarint(bytes.byteLength);
     // Use writeBytes so empty strings are preserved in Struct values.
-    const w2 = new ProtoWriter();
-    w2.writeBytes(3, bytes);
-    return w2.finish();
+    w.writeBytes(3, textEncoder.encode(value));
   } else if (typeof value === "boolean") {
     w.writeBoolExplicit(4, value);
   } else if (Array.isArray(value)) {
@@ -586,13 +597,68 @@ function decodeFunctionCall(buf: Uint8Array): JsonObj {
   return out;
 }
 
+function encodeFunctionResponsePart(obj: JsonObj): Uint8Array {
+  const w = new ProtoWriter();
+  const inlineData = prop(obj, "inlineData", "inline_data");
+  if (isObj(inlineData)) {
+    const bw = new ProtoWriter();
+    const mimeType = prop(inlineData, "mimeType", "mime_type");
+    if (typeof mimeType === "string" && mimeType.length > 0) bw.writeString(1, mimeType);
+    const data = inlineData.data;
+    if (typeof data === "string" && data.length > 0) bw.writeBytes(2, base64ToBytes(data));
+    else if (data instanceof Uint8Array && data.byteLength > 0) bw.writeBytes(2, data);
+    const displayName = prop(inlineData, "displayName", "display_name");
+    if (typeof displayName === "string" && displayName.length > 0) bw.writeString(4, displayName);
+    w.writeMessage(1, bw.finish());
+  }
+  const fileData = prop(obj, "fileData", "file_data");
+  if (isObj(fileData)) {
+    const fw = new ProtoWriter();
+    const fileUri = prop(fileData, "fileUri", "file_uri");
+    if (typeof fileUri === "string" && fileUri.length > 0) fw.writeString(1, fileUri);
+    const mimeType = prop(fileData, "mimeType", "mime_type");
+    if (typeof mimeType === "string" && mimeType.length > 0) fw.writeString(2, mimeType);
+    const displayName = prop(fileData, "displayName", "display_name");
+    if (typeof displayName === "string" && displayName.length > 0) fw.writeString(3, displayName);
+    w.writeMessage(2, fw.finish());
+  }
+  return w.finish();
+}
+
+function decodeFunctionResponsePart(buf: Uint8Array): JsonObj {
+  const out: JsonObj = {};
+  for (const f of decodeFields(buf)) {
+    if (f.field === 1 && f.bytes) {
+      const blob: JsonObj = {};
+      for (const bf of decodeFields(f.bytes)) {
+        if (bf.field === 1 && bf.bytes) blob.mimeType = textDecoder.decode(bf.bytes);
+        else if (bf.field === 2 && bf.bytes) blob.data = bytesToBase64(bf.bytes);
+        else if (bf.field === 4 && bf.bytes) blob.displayName = textDecoder.decode(bf.bytes);
+      }
+      out.inlineData = blob;
+    } else if (f.field === 2 && f.bytes) {
+      const fd: JsonObj = {};
+      for (const ff of decodeFields(f.bytes)) {
+        if (ff.field === 1 && ff.bytes) fd.fileUri = textDecoder.decode(ff.bytes);
+        else if (ff.field === 2 && ff.bytes) fd.mimeType = textDecoder.decode(ff.bytes);
+        else if (ff.field === 3 && ff.bytes) fd.displayName = textDecoder.decode(ff.bytes);
+      }
+      out.fileData = fd;
+    }
+  }
+  return out;
+}
+
 function encodeFunctionResponse(obj: JsonObj): Uint8Array {
   const w = new ProtoWriter();
   if (typeof obj.name === "string") w.writeString(1, obj.name);
   if (isObj(obj.response)) w.writeMessage(2, encodeStruct(obj.response));
   if (typeof obj.id === "string") w.writeString(3, obj.id);
-  const willContinue = prop(obj, "willContinue", "will_continue");
-  if (typeof willContinue === "boolean") w.writeBool(4, willContinue);
+  if (Array.isArray(obj.parts)) {
+    for (const p of obj.parts) {
+      if (isObj(p)) w.writeMessage(4, encodeFunctionResponsePart(p));
+    }
+  }
   const sched = enumNumber(obj.scheduling, SCHEDULING_TO_NUM);
   if (sched !== undefined && sched !== 0) w.writeVarint(5, sched);
   return w.finish();
@@ -600,24 +666,22 @@ function encodeFunctionResponse(obj: JsonObj): Uint8Array {
 
 function decodeFunctionResponse(buf: Uint8Array): JsonObj {
   const out: JsonObj = {};
+  const parts: JsonObj[] = [];
   for (const f of decodeFields(buf)) {
     if (f.field === 1 && f.bytes) out.name = textDecoder.decode(f.bytes);
     else if (f.field === 2 && f.bytes) out.response = decodeStruct(f.bytes);
     else if (f.field === 3 && f.bytes) out.id = textDecoder.decode(f.bytes);
-    else if (f.field === 4 && f.varint !== undefined) out.willContinue = f.varint !== 0n;
+    else if (f.field === 4 && f.bytes) parts.push(decodeFunctionResponsePart(f.bytes));
   }
+  if (parts.length > 0) out.parts = parts;
   return out;
 }
 
 function encodePart(obj: JsonObj): Uint8Array {
   const w = new ProtoWriter();
-  if (typeof obj.text === "string") w.writeBytes(2, textEncoder.encode(obj.text));
+  if (typeof obj.text === "string") w.writeBytes(1, textEncoder.encode(obj.text));
   const inlineData = prop(obj, "inlineData", "inline_data");
-  if (isObj(inlineData)) w.writeMessage(3, encodeBlob(inlineData));
-  const functionCall = prop(obj, "functionCall", "function_call");
-  if (isObj(functionCall)) w.writeMessage(4, encodeFunctionCall(functionCall));
-  const functionResponse = prop(obj, "functionResponse", "function_response");
-  if (isObj(functionResponse)) w.writeMessage(5, encodeFunctionResponse(functionResponse));
+  if (isObj(inlineData)) w.writeMessage(2, encodeBlob(inlineData));
   const fileData = prop(obj, "fileData", "file_data");
   if (isObj(fileData)) {
     const fw = new ProtoWriter();
@@ -625,15 +689,19 @@ function encodePart(obj: JsonObj): Uint8Array {
     const fileUri = prop(fileData, "fileUri", "file_uri");
     if (typeof mimeType === "string") fw.writeString(1, mimeType);
     if (typeof fileUri === "string") fw.writeString(2, fileUri);
-    w.writeMessage(6, fw.finish());
+    w.writeMessage(3, fw.finish());
   }
+  const functionCall = prop(obj, "functionCall", "function_call");
+  if (isObj(functionCall)) w.writeMessage(4, encodeFunctionCall(functionCall));
+  const functionResponse = prop(obj, "functionResponse", "function_response");
+  if (isObj(functionResponse)) w.writeMessage(5, encodeFunctionResponse(functionResponse));
   const executableCode = prop(obj, "executableCode", "executable_code");
   if (isObj(executableCode)) {
     const cw = new ProtoWriter();
     const lang = enumNumber(executableCode.language, CODE_LANG_TO_NUM);
     if (lang !== undefined && lang !== 0) cw.writeVarint(1, lang);
     if (typeof executableCode.code === "string") cw.writeString(2, executableCode.code);
-    w.writeMessage(9, cw.finish());
+    w.writeMessage(6, cw.finish());
   }
   const codeResult = prop(obj, "codeExecutionResult", "code_execution_result");
   if (isObj(codeResult)) {
@@ -641,11 +709,21 @@ function encodePart(obj: JsonObj): Uint8Array {
     const outcome = enumNumber(codeResult.outcome, CODE_OUTCOME_TO_NUM);
     if (outcome !== undefined && outcome !== 0) rw.writeVarint(1, outcome);
     if (typeof codeResult.output === "string") rw.writeString(2, codeResult.output);
-    w.writeMessage(10, rw.finish());
+    w.writeMessage(7, rw.finish());
   }
-  if (typeof obj.thought === "boolean") w.writeBool(11, obj.thought);
+  const videoMetadata = prop(obj, "videoMetadata", "video_metadata");
+  if (isObj(videoMetadata)) {
+    const vw = new ProtoWriter();
+    const startOffset = prop(videoMetadata, "startOffset", "start_offset");
+    if (startOffset !== undefined) vw.writeMessage(1, encodeDuration(startOffset));
+    const endOffset = prop(videoMetadata, "endOffset", "end_offset");
+    if (endOffset !== undefined) vw.writeMessage(2, encodeDuration(endOffset));
+    if (typeof videoMetadata.fps === "number") vw.writeDouble(3, videoMetadata.fps);
+    w.writeMessage(8, vw.finish());
+  }
+  if (typeof obj.thought === "boolean") w.writeBool(9, obj.thought);
   const thoughtSig = prop(obj, "thoughtSignature", "thought_signature");
-  if (typeof thoughtSig === "string" && thoughtSig.length > 0) w.writeBytes(13, base64ToBytes(thoughtSig));
+  if (typeof thoughtSig === "string" && thoughtSig.length > 0) w.writeBytes(10, base64ToBytes(thoughtSig));
   return w.finish();
 }
 
@@ -654,10 +732,10 @@ function decodePart(buf: Uint8Array): { part: JsonObj; audioBytes: number } {
   let audioBytes = 0;
   for (const f of decodeFields(buf)) {
     switch (f.field) {
-      case 2:
+      case 1:
         if (f.bytes) part.text = textDecoder.decode(f.bytes);
         break;
-      case 3:
+      case 2:
         if (f.bytes) {
           const decoded = decodeBlob(f.bytes);
           const blob: JsonObj = {};
@@ -665,6 +743,16 @@ function decodePart(buf: Uint8Array): { part: JsonObj; audioBytes: number } {
           if (decoded.data !== undefined) blob.data = decoded.data;
           part.inlineData = blob;
           if ((decoded.mimeType ?? "").toLowerCase().startsWith("audio/")) audioBytes += decoded.byteLength;
+        }
+        break;
+      case 3:
+        if (f.bytes) {
+          const fd: JsonObj = {};
+          for (const ff of decodeFields(f.bytes)) {
+            if (ff.field === 1 && ff.bytes) fd.mimeType = textDecoder.decode(ff.bytes);
+            else if (ff.field === 2 && ff.bytes) fd.fileUri = textDecoder.decode(ff.bytes);
+          }
+          part.fileData = fd;
         }
         break;
       case 4:
@@ -675,16 +763,6 @@ function decodePart(buf: Uint8Array): { part: JsonObj; audioBytes: number } {
         break;
       case 6:
         if (f.bytes) {
-          const fd: JsonObj = {};
-          for (const ff of decodeFields(f.bytes)) {
-            if (ff.field === 1 && ff.bytes) fd.mimeType = textDecoder.decode(ff.bytes);
-            else if (ff.field === 2 && ff.bytes) fd.fileUri = textDecoder.decode(ff.bytes);
-          }
-          part.fileData = fd;
-        }
-        break;
-      case 9:
-        if (f.bytes) {
           const ec: JsonObj = {};
           for (const ef of decodeFields(f.bytes)) {
             if (ef.field === 1 && ef.varint !== undefined) ec.language = CODE_LANG_FROM_NUM[Number(ef.varint)] ?? Number(ef.varint);
@@ -693,7 +771,7 @@ function decodePart(buf: Uint8Array): { part: JsonObj; audioBytes: number } {
           part.executableCode = ec;
         }
         break;
-      case 10:
+      case 7:
         if (f.bytes) {
           const cr: JsonObj = {};
           for (const cf of decodeFields(f.bytes)) {
@@ -703,10 +781,21 @@ function decodePart(buf: Uint8Array): { part: JsonObj; audioBytes: number } {
           part.codeExecutionResult = cr;
         }
         break;
-      case 11:
+      case 8:
+        if (f.bytes) {
+          const vm: JsonObj = {};
+          for (const vf of decodeFields(f.bytes)) {
+            if (vf.field === 1 && vf.bytes) vm.startOffset = decodeDuration(vf.bytes);
+            else if (vf.field === 2 && vf.bytes) vm.endOffset = decodeDuration(vf.bytes);
+            else if (vf.field === 3 && vf.fixed64) vm.fps = readFloat64(vf.fixed64);
+          }
+          part.videoMetadata = vm;
+        }
+        break;
+      case 9:
         if (f.varint !== undefined) part.thought = f.varint !== 0n;
         break;
-      case 13:
+      case 10:
         if (f.bytes) part.thoughtSignature = bytesToBase64(f.bytes);
         break;
     }
@@ -767,7 +856,7 @@ function encodeSchema(obj: JsonObj): Uint8Array {
   if (Array.isArray(obj.required)) {
     for (const r of obj.required) if (typeof r === "string") w.writeString(8, r);
   }
-  if (typeof obj.title === "string") w.writeString(24, obj.title);
+  if (typeof obj.title === "string") w.writeString(15, obj.title);
   return w.finish();
 }
 
@@ -810,7 +899,7 @@ function decodeSchema(buf: Uint8Array): JsonObj {
       case 8:
         if (f.bytes) required.push(textDecoder.decode(f.bytes));
         break;
-      case 24:
+      case 15:
         if (f.bytes) out.title = textDecoder.decode(f.bytes);
         break;
     }
@@ -842,26 +931,7 @@ function encodeTool(obj: JsonObj): Uint8Array {
   const codeExec = prop(obj, "codeExecution", "code_execution");
   if (isObj(codeExec)) w.writeMessage(3, new Uint8Array(0));
   const googleSearch = prop(obj, "googleSearch", "google_search");
-  if (isObj(googleSearch)) w.writeMessage(4, new Uint8Array(0));
-  return w.finish();
-}
-
-function encodeSpeechConfig(obj: JsonObj): Uint8Array {
-  const w = new ProtoWriter();
-  const voiceConfig = prop(obj, "voiceConfig", "voice_config");
-  if (isObj(voiceConfig)) {
-    const vw = new ProtoWriter();
-    const prebuilt = prop(voiceConfig, "prebuiltVoiceConfig", "prebuilt_voice_config");
-    if (isObj(prebuilt)) {
-      const pw = new ProtoWriter();
-      const voiceName = prop(prebuilt, "voiceName", "voice_name");
-      if (typeof voiceName === "string") pw.writeString(1, voiceName);
-      vw.writeMessage(1, pw.finish());
-    }
-    w.writeMessage(1, vw.finish());
-  }
-  const langCode = prop(obj, "languageCode", "language_code");
-  if (typeof langCode === "string") w.writeString(3, langCode);
+  if (isObj(googleSearch)) w.writeMessage(7, new Uint8Array(0));
   return w.finish();
 }
 
@@ -879,25 +949,14 @@ function encodeGenerationConfig(obj: JsonObj): Uint8Array {
   const topP = prop(obj, "topP", "top_p");
   if (typeof topP === "number") w.writeFloat(6, topP);
   const topK = prop(obj, "topK", "top_k");
-  if (typeof topK === "number") w.writeVarint(7, Math.trunc(topK));
-  if (typeof obj.seed === "number") w.writeVarint(11, Math.trunc(obj.seed));
+  if (typeof topK === "number") w.writeFloat(7, topK);
+  if (typeof obj.seed === "number") w.writeVarint(8, Math.trunc(obj.seed));
   const responseMimeType = prop(obj, "responseMimeType", "response_mime_type");
-  if (typeof responseMimeType === "string") w.writeString(13, responseMimeType);
+  if (typeof responseMimeType === "string") w.writeString(9, responseMimeType);
   const presencePenalty = prop(obj, "presencePenalty", "presence_penalty");
-  if (typeof presencePenalty === "number") w.writeFloat(15, presencePenalty);
+  if (typeof presencePenalty === "number") w.writeFloat(12, presencePenalty);
   const frequencyPenalty = prop(obj, "frequencyPenalty", "frequency_penalty");
-  if (typeof frequencyPenalty === "number") w.writeFloat(16, frequencyPenalty);
-  const modalities = prop(obj, "responseModalities", "response_modalities");
-  if (Array.isArray(modalities)) {
-    for (const m of modalities) {
-      const n = enumNumber(m, MODALITY_TO_NUM);
-      if (n !== undefined) w.writeVarint(17, n);
-    }
-  }
-  const speechConfig = prop(obj, "speechConfig", "speech_config");
-  if (isObj(speechConfig)) w.writeMessage(18, encodeSpeechConfig(speechConfig));
-  const mediaResolution = enumNumber(prop(obj, "mediaResolution", "media_resolution"), MEDIA_RESOLUTION_TO_NUM);
-  if (mediaResolution !== undefined && mediaResolution !== 0) w.writeVarint(20, mediaResolution);
+  if (typeof frequencyPenalty === "number") w.writeFloat(13, frequencyPenalty);
   const thinkingConfig = prop(obj, "thinkingConfig", "thinking_config");
   if (isObj(thinkingConfig)) {
     const tw = new ProtoWriter();
@@ -907,8 +966,17 @@ function encodeGenerationConfig(obj: JsonObj): Uint8Array {
     if (typeof thinkingBudget === "number") tw.writeVarint(2, Math.trunc(thinkingBudget));
     const thinkingLevel = enumNumber(prop(thinkingConfig, "thinkingLevel", "thinking_level"), THINKING_LEVEL_TO_NUM);
     if (thinkingLevel !== undefined && thinkingLevel !== 0) tw.writeVarint(3, thinkingLevel);
-    w.writeMessage(22, tw.finish());
+    w.writeMessage(14, tw.finish());
   }
+  const modalities = prop(obj, "responseModalities", "response_modalities");
+  if (Array.isArray(modalities)) {
+    for (const m of modalities) {
+      const n = enumNumber(m, MODALITY_TO_NUM);
+      if (n !== undefined) w.writeVarint(17, n);
+    }
+  }
+  const mediaResolution = enumNumber(prop(obj, "mediaResolution", "media_resolution"), MEDIA_RESOLUTION_TO_NUM);
+  if (mediaResolution !== undefined && mediaResolution !== 0) w.writeVarint(18, mediaResolution);
   const affective = prop(obj, "enableAffectiveDialog", "enable_affective_dialog");
   if (typeof affective === "boolean") w.writeBool(24, affective);
   return w.finish();
@@ -936,19 +1004,30 @@ function decodeGenerationConfig(buf: Uint8Array): JsonObj {
         if (f.fixed32) out.topP = readFloat32(f.fixed32);
         break;
       case 7:
-        if (f.varint !== undefined) out.topK = toSignedInt32(f.varint);
+        if (f.fixed32) out.topK = readFloat32(f.fixed32);
         break;
-      case 11:
+      case 8:
         if (f.varint !== undefined) out.seed = toSignedInt32(f.varint);
         break;
-      case 13:
+      case 9:
         if (f.bytes) out.responseMimeType = textDecoder.decode(f.bytes);
         break;
-      case 15:
+      case 12:
         if (f.fixed32) out.presencePenalty = readFloat32(f.fixed32);
         break;
-      case 16:
+      case 13:
         if (f.fixed32) out.frequencyPenalty = readFloat32(f.fixed32);
+        break;
+      case 14:
+        if (f.bytes) {
+          const tc: JsonObj = {};
+          for (const tf of decodeFields(f.bytes)) {
+            if (tf.field === 1 && tf.varint !== undefined) tc.includeThoughts = tf.varint !== 0n;
+            else if (tf.field === 2 && tf.varint !== undefined) tc.thinkingBudget = toSignedInt32(tf.varint);
+            else if (tf.field === 3 && tf.varint !== undefined) tc.thinkingLevel = THINKING_LEVEL_FROM_NUM[Number(tf.varint)] ?? Number(tf.varint);
+          }
+          out.thinkingConfig = tc;
+        }
         break;
       case 17:
         if (f.varint !== undefined) {
@@ -960,26 +1039,8 @@ function decodeGenerationConfig(buf: Uint8Array): JsonObj {
         }
         break;
       case 18:
-        if (f.bytes) {
-          const sc: JsonObj = {};
-          for (const sf of decodeFields(f.bytes)) {
-            if (sf.field === 1 && sf.bytes) {
-              const vc: JsonObj = {};
-              for (const vf of decodeFields(sf.bytes)) {
-                if (vf.field === 1 && vf.bytes) {
-                  const p: JsonObj = {};
-                  for (const pf of decodeFields(vf.bytes)) {
-                    if (pf.field === 1 && pf.bytes) p.voiceName = textDecoder.decode(pf.bytes);
-                  }
-                  vc.prebuiltVoiceConfig = p;
-                }
-              }
-              sc.voiceConfig = vc;
-            } else if (sf.field === 3 && sf.bytes) {
-              sc.languageCode = textDecoder.decode(sf.bytes);
-            }
-          }
-          out.speechConfig = sc;
+        if (f.varint !== undefined) {
+          out.mediaResolution = MEDIA_RESOLUTION_FROM_NUM[Number(f.varint)] ?? Number(f.varint);
         }
         break;
       case 24:
@@ -994,6 +1055,8 @@ function decodeGenerationConfig(buf: Uint8Array): JsonObj {
 
 function encodeRealtimeInputConfig(obj: JsonObj): Uint8Array {
   const w = new ProtoWriter();
+  const coverage = enumNumber(prop(obj, "turnCoverage", "turn_coverage"), TURN_COVERAGE_TO_NUM);
+  if (coverage !== undefined && coverage !== 0) w.writeVarint(4, coverage);
   const aad = prop(obj, "automaticActivityDetection", "automatic_activity_detection");
   if (isObj(aad)) {
     const aw = new ProtoWriter();
@@ -1006,12 +1069,10 @@ function encodeRealtimeInputConfig(obj: JsonObj): Uint8Array {
     if (endSens !== undefined && endSens !== 0) aw.writeVarint(4, endSens);
     const silenceMs = prop(aad, "silenceDurationMs", "silence_duration_ms");
     if (typeof silenceMs === "number") aw.writeVarint(5, Math.trunc(silenceMs));
-    w.writeMessage(1, aw.finish());
+    w.writeMessage(6, aw.finish());
   }
   const handling = enumNumber(prop(obj, "activityHandling", "activity_handling"), ACTIVITY_HANDLING_TO_NUM);
-  if (handling !== undefined && handling !== 0) w.writeVarint(2, handling);
-  const coverage = enumNumber(prop(obj, "turnCoverage", "turn_coverage"), TURN_COVERAGE_TO_NUM);
-  if (coverage !== undefined && coverage !== 0) w.writeVarint(3, coverage);
+  if (handling !== undefined && handling !== 0) w.writeVarint(7, handling);
   return w.finish();
 }
 
@@ -1037,15 +1098,15 @@ function encodeSetup(obj: JsonObj): Uint8Array {
   const compression = prop(obj, "contextWindowCompression", "context_window_compression");
   if (isObj(compression)) {
     const cw = new ProtoWriter();
+    const trigger = prop(compression, "triggerTokens", "trigger_tokens");
+    if (typeof trigger === "number" || typeof trigger === "string") cw.writeVarint(1, BigInt(trigger));
     const sw = prop(compression, "slidingWindow", "sliding_window");
     if (isObj(sw)) {
       const sww = new ProtoWriter();
       const target = prop(sw, "targetTokens", "target_tokens");
       if (typeof target === "number" || typeof target === "string") sww.writeVarint(1, BigInt(target));
-      cw.writeMessage(1, sww.finish());
+      cw.writeMessage(2, sww.finish());
     }
-    const trigger = prop(compression, "triggerTokens", "trigger_tokens");
-    if (typeof trigger === "number" || typeof trigger === "string") cw.writeVarint(2, BigInt(trigger));
     w.writeMessage(7, cw.finish());
   }
   const inTrans = prop(obj, "inputAudioTranscription", "input_audio_transcription");
@@ -1088,14 +1149,14 @@ function decodeSetup(buf: Uint8Array): JsonObj {
         if (f.bytes) {
           const cwc: JsonObj = {};
           for (const cf of decodeFields(f.bytes)) {
-            if (cf.field === 1 && cf.bytes) {
+            if (cf.field === 1 && cf.varint !== undefined) {
+              cwc.triggerTokens = Number(cf.varint);
+            } else if (cf.field === 2 && cf.bytes) {
               const sw: JsonObj = {};
               for (const swf of decodeFields(cf.bytes)) {
                 if (swf.field === 1 && swf.varint !== undefined) sw.targetTokens = Number(swf.varint);
               }
               cwc.slidingWindow = sw;
-            } else if (cf.field === 2 && cf.varint !== undefined) {
-              cwc.triggerTokens = Number(cf.varint);
             }
           }
           out.contextWindowCompression = cwc;
@@ -1214,9 +1275,17 @@ export function encodeClientMessage(msg: JsonObj): EncodedClientMessage {
   if (isObj(contextUpdate)) {
     if (kind === "unknown") kind = "contextUpdate";
     const cuw = new ProtoWriter();
-    if (Array.isArray(contextUpdate.turns)) {
-      for (const turn of contextUpdate.turns) {
-        if (isObj(turn)) cuw.writeMessage(1, encodeContent(turn));
+    const asrList = prop(contextUpdate, "asrContext", "asr_context");
+    if (Array.isArray(asrList)) {
+      for (const item of asrList) {
+        if (!isObj(item)) continue;
+        const aw = new ProtoWriter();
+        if (typeof item.text === "string" && item.text.length > 0) aw.writeString(1, item.text);
+        const isFinal = prop(item, "isFinal", "is_final");
+        if (typeof isFinal === "boolean") aw.writeBool(2, isFinal);
+        const languageCode = prop(item, "languageCode", "language_code");
+        if (typeof languageCode === "string" && languageCode.length > 0) aw.writeString(3, languageCode);
+        cuw.writeMessage(5, aw.finish());
       }
     }
     w.writeMessage(6, cuw.finish());
@@ -1282,11 +1351,19 @@ export function decodeClientMessage(buf: Uint8Array): JsonObj {
         break;
       case 6:
         if (f.bytes) {
-          const turns: JsonObj[] = [];
+          const asrContext: JsonObj[] = [];
           for (const cf of decodeFields(f.bytes)) {
-            if (cf.field === 1 && cf.bytes) turns.push(decodeContent(cf.bytes).content);
+            if (cf.field === 5 && cf.bytes) {
+              const item: JsonObj = {};
+              for (const af of decodeFields(cf.bytes)) {
+                if (af.field === 1 && af.bytes) item.text = textDecoder.decode(af.bytes);
+                else if (af.field === 2 && af.varint !== undefined) item.isFinal = af.varint !== 0n;
+                else if (af.field === 3 && af.bytes) item.languageCode = textDecoder.decode(af.bytes);
+              }
+              asrContext.push(item);
+            }
           }
-          out.contextUpdate = turns.length > 0 ? { turns } : {};
+          out.contextUpdate = asrContext.length > 0 ? { asrContext } : {};
         }
         break;
     }
