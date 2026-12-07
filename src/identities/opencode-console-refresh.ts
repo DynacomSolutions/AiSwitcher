@@ -15,7 +15,8 @@ import { grantFingerprint } from "./oauth-reconcile.ts";
  *
  * AIS renews inside the expiry window, well before OpenCode would (it waits for expiry), so the two never spend the same
  * refresh token. The write is a compare-and-swap on the row's value: a row OpenCode changed meanwhile is left alone.
- * The gateway store import then carries the new access token to the gateway (home-import.ts, derived key file).
+ * The console refresher (auth-refresh.ts, makeOpencodeRefresher) then pushes the derived Go key row straight into the gateway
+ * database through the admin path (pushDerivedRow); no host-sync import and no host-file read by the gateway are involved.
  */
 
 export const OPENCODE_CONSOLE_CLIENT_ID = "opencode-cli";

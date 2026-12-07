@@ -2503,7 +2503,10 @@ database first, then that derived file, then `auth.json`.
 The Console login is a 30-day OAuth grant with a rotating refresh token that OpenCode renews only when it runs. The
 console's auth refresh scheduler renews it 72 hours before expiry (`src/identities/opencode-console-refresh.ts`,
 OpenCode's own `POST <server>/auth/device/token` request) and writes it back to opencode.db with a compare-and-swap;
-the next import carries the new token to the gateway. `ais auth refresh <identity> --tool=opencode` renews it now.
+after every pass (renewal or not) the same refresher pushes the derived key row straight into the gateway database through
+the admin path (`pushDerivedRow`, kind `derived`, compare-and-swap, like a kimi login). No host-sync import runs and the gateway
+reads no host file. A failed push is a loud error and is retried on the next pass; with no store config in the process the
+refresher only says so. `ais auth refresh <identity> --tool=opencode` renews it now.
 
 Encryption: AES-256-GCM, key in `AIS_GATEWAY_STORE_KEY` (32 random bytes, base64 or hex; `openssl rand -base64 32`), the
 path as associated data. Losing the key loses the logins (re-run the import from the host files); rotating it means a
@@ -2519,6 +2522,10 @@ unpushed, and the keep-alive stops starting refreshes once the gateway drains. T
 anywhere else. A row that does not decrypt is skipped with a warning naming only its path. Everything for one account in one process runs under an in-process mutex, so a background
 pull never lands between a refresh's write and its push.
 
+Host sync keeps any login entry that is not fresher than its row: a host entry is never overwritten unless that entry holds no real login (a placeholder), shares a refresh token with the row's corresponding entry, holds a token the refresh journal shows rotated out for the same account, or holds a token the owner replaced. A shared sibling entry (Claude `mcpOAuth`, another Grok account) never proves lineage for a different entry. The rule is the same on every branch: row unchanged, row moved, first pass after a restart and `ais gateway store sync --once`. Proven copies merge per entry (including per server key inside Claude `mcpOAuth`) and push while respecting `keepHostLogin`, so a second login in the file is never dropped and a gateway-owned login never lands in a native identity folder. An unproven entry stays untouched, one warning names the path, and a retry (`ais gateway store import` with direct database access, or `ais gateway store sync --once`) pushes it once it is fresher. A shared pi `auth.json` merges per entry instead.
+
+The host never creates rows, with one narrow exception: `pushDerivedRow` (OpenCode renewal) creates the `derived` OpenCode Go key row of an identity through the admin route, compare-and-swap.
+
 Sync rule per file (base = the version and hash this replica last synced): local unchanged and row moved, the row is
 written; local changed and row unchanged, the file is pushed; both changed (or no base yet), a login goes to the fresher
 grant (later expiry, ties to the store), registries and host files keep the host's copy under a file store and take the
@@ -2528,26 +2535,43 @@ settle throws. Every pass lists all row metadata (versions can commit out of ord
 
 Environment (`ais gateway serve`):
 
-- `AIS_GATEWAY_CREDENTIAL_STORE=pg` turns it on; default `files` is the old behaviour.
-- `AIS_GATEWAY_STORE_KEY` (required with `pg`).
-- `AIS_GATEWAY_FILE_STORE=1` only on a replica whose HOME is the host's real files (hostPath): refreshed grants are written
-  back to the files and host changes (a new login) are imported (every 5 s for tracked files, every 5 minutes for new
-  ones). Without it HOME must be a writable pod-local directory (emptyDir) and is overwritten from the store. No replica
-  needs it any more: the host runs the same mirror itself (Host files, below).
-- `AIS_GATEWAY_STORE_IMPORT=1` with a file store: run the import at startup.
+- `AIS_GATEWAY_CREDENTIAL_STORE=pg` is the only mode (owner rule, 7 Dec 2026: the accounts are only logged into the gateway, everything
+  goes through the database, never host files). `files` or unset fails closed at start.
+- `AIS_GATEWAY_STORE_KEY` (required).
+- `AIS_GATEWAY_FILE_STORE` and `AIS_GATEWAY_STORE_IMPORT` are removed. The gateway has no startup import, no timed import and no file
+  store mode: HOME is a writable pod-local directory (emptyDir) and is overwritten from the store. A deployment that still sets
+  either variable fails to start (`credentialStoreFromEnv`). A login file found in a replica HOME is never uploaded: the mirror
+  replaces an older file with the row, and pushes a FRESHER local login again after a container restart (the emptyDir HOME survives a
+  container restart, the in-memory bases do not, so the only copy of a rotated token is never overwritten). A login file with no row at
+  all is renamed to `<file>.unlisted` at start (`HomeMirror.setAsideUnlistedLogins`), so no reader serves it and nothing is deleted.
+  The scan covers every login file name the readers read (`.credentials.json`, `auth.json`, `credentials.json`, `auth.toml`,
+  `crush.json`, `api-key.json`, `oauth_creds.json`, `antigravity.json`, `credentials/kimi-code.json`, the OpenCode `auth.json` and
+  `ais-gateway-key.json`, and the OpenCode `opencode.db` with its `-wal` and `-shm` files) in `.ais/gateway-members` (walked like a tool folder) and in the tool folders (`.claude`, `.codex`, `.grok`,
+  `.kimi-code`, `.pi`, `.opencode`, `.zai`, to depth 6, skipping history and cache folders). Update the list when a reader learns a new login file (`test/gateway/reader-files-set-aside.test.ts` walks `readerLoginFiles` and fails on a name the set-aside misses).
+  The set-aside renames files in real tool folders, so it runs only on a declared scratch HOME: `AIS_GATEWAY_SCRATCH_HOME=1` and nothing else (a pod alone never counts: agent pods hold live logins); a HOME that holds `.ais/config` never counts. On any other HOME it logs why and renames nothing. Rollout order: set `AIS_GATEWAY_SCRATCH_HOME=1` in the `ais-gateway-node` DaemonSet container env in `.cluster` FIRST (harmless to the old image), then release this change. Without the variable the set-aside does not run and the gateway logs it.
+  `startGateway` itself needs `credentialStore` (the old file mode is gone for every caller, not only the CLI).
+  Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
 
-Import: `ais gateway store import [--dry-run]` on the host that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and
-`AIS_GATEWAY_STORE_KEY`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
+Import (the ONLY importer of host login files into the database): `ais gateway store import [--dry-run]` on the host
+that holds the files (needs `AIS_GATEWAY_DATABASE_URL` and `AIS_GATEWAY_STORE_KEY`; nothing in the gateway or console server calls
+it). Every row it replaces is first copied to a `backup` row (`.ais/import-backups/<run>/<path>`, kind `backup`, never written into a
+HOME), and the answer lists paths only, never content (`runStoreImport`). Idempotent: a missing path is added; registries, host files and markers take the host copy; a
 login is replaced only by a strictly fresher grant, under the account's refresh lock, and never by a refresh token the
-journal shows rotated out; the heartbeat is only seeded. The host sync below re-runs it every 5 minutes.
+journal shows rotated out; the heartbeat is only seeded. The host sync below never runs it. The backup row is written BEFORE the
+replace, and a failed backup write aborts the replace. Backup rows have no account, so `ais gateway store prune --backups [--days=<n>]`
+(and `prune --retired`) removes the ones older than 30 days. The admin API never lists, serves or accepts a `backup` row, so a host never
+writes old login content to disk.
 
 Host files (`src/gateway/host-sync.ts`, `ais gateway store sync`): the replicas have no hostPath, so the host that holds the
 real login files keeps them in step itself. It runs the file-store mirror (HomeMirror with `fileStore`, the rule above)
-against the host HOME, plus the import every 5 minutes for new files: a gateway refresh is written into the host file (so
-grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and
-a host file that changed (a new login, a host tool's own refresh) is pushed when its grant is fresher. Newest token wins
-both ways; a login never replaces a fresher one, and the import never uploads a token the journal shows rotated out.
+against the host HOME. It has NO import: no startup import, no timed import (owner rule, 7 Dec 2026: new logins reach the database only
+through a console sign-in or `ais gateway store import`). TRANSITIONAL EXCEPTION, kept on purpose: a gateway refresh is written into the
+host file (so grok, kimi, pi, zai, opencode and anything else reading its own files never holds a refresh token the gateway rotated), and a
+host file that changed (a host tool's own refresh) is still pushed when its grant is fresher. Blocking that push now would fork tokens,
+because those host CLIs refresh their own login: the database would keep a refresh token the host rotated out, and the gateway login
+would die. Follow-up: remove the push (make the host mirror database-authoritative) when no host CLI refreshes its own login.
+Newest token wins both ways; a login never replaces a fresher one, and the admin API refuses a token the journal shows rotated out.
 Freshness is the grant's expiry (`grantFreshness`); a refresh token's own expiry (`refreshTokenExpiresAt`,
 `refresh_token_expires_*`) is ignored, because Claude Code keeps it when it blanks a login after a failed refresh, and
 counting it made a blanked file look fresher than the live grant.
@@ -2571,7 +2595,7 @@ counting it made a blanked file look fresher than the live grant.
   and the key decrypts a row, writes both into `~/.secrets` (backup first, mode 0600) and restarts the daemon.
   The URL must reach the database from the host: the pooler's service address, not an in-cluster DNS name the host
   cannot resolve.
-- `ais gateway store sync --once`: one pass, prints counts only (written, pushed, import added/updated/kept).
+- `ais gateway store sync --once`: one pass, prints counts only (written, pushed).
 - Logs name paths and error class names only, never a token.
 
 Replicas:

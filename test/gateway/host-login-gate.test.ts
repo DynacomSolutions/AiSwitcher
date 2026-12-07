@@ -59,7 +59,7 @@ const login = (tag: string, expiresAt = 2_000_000_000_000): string => JSON.strin
 const registry = (home: string, names: string[], retired: string[] = []): string => JSON.stringify({ version: 1, identities: names.map((n) => ({ name: n, label: n, configDir: join(home, ".claude/identities", n), ...(retired.includes(n) ? { retired: true } : {}) })) });
 const FOLDER = (n: string): string => `.claude/identities/${n}/.credentials.json`;
 const asStore = (s: FakeStore) => s as unknown as PgHomeStore;
-const sync = (home: string, store: FakeStore) => hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend(), importEntries: async () => [] });
+const sync = (home: string, store: FakeStore) => hostSyncOnce(undefined, { home, store: asStore(store), lock: new MemoryRefreshBackend() });
 
 describe("host store sync keeps a host-owned login out of the store", () => {
   test("a login file that is new or that a real CLI keeps rotating is never pushed, and a stale row never lands on it", async () => {

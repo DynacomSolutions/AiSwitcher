@@ -7,7 +7,6 @@ import { ownedPath, recordOwned } from "../identities/gateway-owned.ts";
 import { aisStateDir } from "../shared/ais-home.ts";
 import { STORE_ADMIN_TOKEN_KEY, STORE_ADMIN_URL_KEY, STORE_DATABASE_URL_KEY, STORE_DIRECT_KEY } from "../sync/store-sync-supervisor.ts";
 import { loadGatewayGuard, memberHere } from "../sync/gateway-guard.ts";
-import { importHome, type ImportEntry, type ImportReport } from "./home-import.ts";
 import { HomeMirror } from "./home-mirror.ts";
 import { hostOwnsFolderLogin } from "./host-login-gate.ts";
 import { HttpHomeStore, HttpRefreshBackend } from "./home-store-http.ts";
@@ -17,11 +16,15 @@ import type { RefreshGuardBackend } from "./refresh-guard.ts";
 /**
  * Host side of the PostgreSQL credential store: keeps a host's real login files (~/.claude, ~/.codex, ~/.ais, ...) in step
  * with the store now that no gateway replica mounts them (hostPath). It is the file-store mirror the hostPath replica ran
- * (HomeMirror with `fileStore`), plus the periodic import of new host logins:
+ * (HomeMirror with `fileStore`). It never imports host files into the database (owner rule: the database is the only source;
+ * the explicit `ais gateway store import` is the only importer). TRANSITIONAL EXCEPTION, documented in docs/agents/gateway.md:
+ * the mirror still pushes a host login file that is FRESHER than the row it already has, because host CLIs (grok, kimi, pi, zai,
+ * opencode) refresh their own login, and blocking that push would leave the database with a refresh token the host rotated out
+ * (a fork and a dead gateway login). Remove it when no host CLI refreshes its own login.
  * - a gateway refresh (a row that moved) is written into the host file, so host tools that read their own files (grok,
  *   kimi, pi, zai, opencode, ...) never hold a refresh token the gateway already rotated;
  * - a host file that changed (a new login, a host tool's own refresh) is pushed when its grant is fresher; a login never
- *   replaces a fresher one either way (newest token wins), and the import never uploads a token the journal shows rotated out.
+ *   replaces a fresher one either way (newest token wins), and the admin API refuses a token the journal shows rotated out.
  *
  * Runs as `ais gateway store sync`, supervised by the host profile-sync daemon (profile-sync-daemon.ts) whenever the store
  * is configured: AIS_GATEWAY_STORE_KEY (or AIS_GATEWAY_STORE_KEY_FILE) plus the gateway admin address and token
@@ -36,7 +39,6 @@ import type { RefreshGuardBackend } from "./refresh-guard.ts";
 
 export { STORE_DATABASE_URL_KEY };
 export const STORE_KEY_FILE_KEY = "AIS_GATEWAY_STORE_KEY_FILE";
-export const HOST_SYNC_IMPORT_MS = 5 * 60_000;
 export const HOST_SYNC_POLL_MS = 5_000;
 
 export interface HostStoreConfig {
@@ -76,7 +78,6 @@ export async function hostStoreConfig(env: Record<string, string | undefined> = 
 export const hostSyncLockPath = (): string => join(aisStateDir(), "gateway-store-sync.lock");
 
 export interface HostSyncResult {
-  imported: ImportReport;
   /** Host files written from the store (gateway refreshes, logins made elsewhere). */
   wrote: number;
   /** Host files pushed to the store. */
@@ -89,8 +90,6 @@ export interface HostSyncOptions {
   /** Tests: injected store and lock instead of the ones made from the config. */
   store?: HomeStoreClient;
   lock?: RefreshGuardBackend;
-  /** Tests: the files to import instead of the ones the host registries name. */
-  importEntries?: () => Promise<ImportEntry[]>;
 }
 
 /** A file-store mirror on the host HOME that counts what each pass wrote and pushed. */
@@ -118,12 +117,30 @@ async function recordHeld(home: string, rel: string, warn?: (m: string) => void)
   }
 }
 
-function mirrorFor(store: HomeStoreClient, home: string, warn?: (m: string) => void): CountingMirror {
+/** True when the refresh journal shows one of the fingerprints rotated out for `account` (`tool/identity`): an older token of that account. */
+async function journalShowsRotatedOut(lock: RefreshGuardBackend, account: string, fingerprints: string[]): Promise<boolean> {
+  const [provider, ...rest] = account.split("/");
+  const identity = rest.join("/");
+  if (!provider || !identity) return false;
+  const handle = await lock.acquire({ provider, identity }, 5_000);
+  try {
+    for (const fp of fingerprints) {
+      const rows = await handle.findByOldFp(fp);
+      if (rows.some((r) => r.provider === provider && r.identity === identity && r.outcome === "refreshed" && r.newFp !== undefined && r.newFp !== r.oldFp)) return true;
+    }
+    return false;
+  } finally {
+    await handle.release().catch(() => undefined);
+  }
+}
+
+function mirrorFor(store: HomeStoreClient, home: string, lock: RefreshGuardBackend, warn?: (m: string) => void): CountingMirror {
   const counts = { m: undefined as CountingMirror | undefined };
   const m = new CountingMirror(store, {
     home,
     fileStore: true,
     ...(warn ? { warn } : {}),
+    journalShowsRotatedOut: (account, fps) => journalShowsRotatedOut(lock, account, fps),
     // A row for a login the gateway owns (member copy here, or sticky ownership) never lands in its identity folder.
     keepHostLogin: async (rel) => {
       const guard = await loadGatewayGuard(home);
@@ -149,27 +166,19 @@ function mirrorFor(store: HomeStoreClient, home: string, warn?: (m: string) => v
 
 /** A running host sync: `stop()` ends it after a final push. */
 export interface HostSync {
-  /** The first pass (import, pull, push). */
+  /** The first pass (pull, push). */
   ready: Promise<HostSyncResult>;
   stop(): Promise<void>;
 }
 
-/** One import + full pull + push of changed host files. Connections are the caller's. */
-const runImport = async (store: HomeStoreClient, lock: RefreshGuardBackend, home: string, opts: HostSyncOptions): Promise<ImportReport> =>
-  importHome(store, { home, lock, ...(opts.importEntries ? { entries: await opts.importEntries() } : {}) });
-
-async function pass(mirror: CountingMirror, store: HomeStoreClient, lock: RefreshGuardBackend, home: string, opts: HostSyncOptions, warn?: (m: string) => void): Promise<HostSyncResult> {
-  // A failed import never stops the pull and push, nor the mirror that follows the store afterwards.
-  const imported = await runImport(store, lock, home, opts).catch((err: unknown): ImportReport => {
-    (warn ?? opts.warn ?? ((m: string) => console.warn(`ais gateway store sync: ${m}`)))(`import failed (${(err as Error).name})`);
-    return { added: [], updated: [], unchanged: [], skipped: [] };
-  });
+/** One full pull and push of changed host files. Connections are the caller's. */
+async function pass(mirror: CountingMirror): Promise<HostSyncResult> {
   mirror.wrote = 0;
   mirror.pushed = 0;
   await mirror.pullAll();
   await mirror.pushDirty();
   await Promise.allSettled(mirror.recording);
-  return { imported, wrote: mirror.wrote, pushed: mirror.pushed };
+  return { wrote: mirror.wrote, pushed: mirror.pushed };
 }
 
 const open = async (cfg: HostStoreConfig | undefined, opts: HostSyncOptions, warn?: (m: string) => void): Promise<{ store: HomeStoreClient; lock: RefreshGuardBackend; own: boolean }> => {
@@ -188,9 +197,9 @@ const open = async (cfg: HostStoreConfig | undefined, opts: HostSyncOptions, war
 export async function hostSyncOnce(cfg: HostStoreConfig | undefined, opts: HostSyncOptions = {}): Promise<HostSyncResult> {
   const home = opts.home ?? homedir();
   const { store, lock, own } = await open(cfg, opts, opts.warn);
-  const mirror = mirrorFor(store, home, opts.warn);
+  const mirror = mirrorFor(store, home, lock, opts.warn);
   try {
-    return await pass(mirror, store, lock, home, opts);
+    return await pass(mirror);
   } finally {
     if (own) {
       await store.close().catch(() => undefined);
@@ -201,38 +210,25 @@ export async function hostSyncOnce(cfg: HostStoreConfig | undefined, opts: HostS
 
 /**
  * `ais gateway store sync`: a first pass, then follows the store (a long poll on the gateway, or NOTIFY on the direct path, plus a 5 s poll; host edits are pushed on the same
- * pass) and re-runs the import every 5 minutes for new host files.
+ * pass). It never imports host files: a login reaches the database through the console sign-in or the explicit `ais gateway store import`.
  */
-export function startHostSync(cfg: HostStoreConfig | undefined, opts: HostSyncOptions & { pollMs?: number; importMs?: number } = {}): HostSync {
+export function startHostSync(cfg: HostStoreConfig | undefined, opts: HostSyncOptions & { pollMs?: number } = {}): HostSync {
   const home = opts.home ?? homedir();
   const warn = opts.warn ?? ((m: string) => console.warn(`ais gateway store sync: ${m}`));
-  const opened = open(cfg, opts, warn).then((o) => ({ ...o, mirror: mirrorFor(o.store, home, warn) }));
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let importing: Promise<unknown> | undefined;
+  const opened = open(cfg, opts, warn).then((o) => ({ ...o, mirror: mirrorFor(o.store, home, o.lock, warn) }));
   let stopped = false;
   const ready = (async () => {
-    const { store, lock, mirror } = await opened;
-    const r = await pass(mirror, store, lock, home, opts, warn);
+    const { mirror } = await opened;
+    const r = await pass(mirror);
     if (stopped) return r;
     await mirror.start(opts.pollMs ?? HOST_SYNC_POLL_MS);
-    timer = setInterval(() => {
-      if (stopped || importing) return;
-      importing = runImport(store, lock, home, opts)
-        .catch((err: unknown) => warn(`import failed (${(err as Error).name})`))
-        .finally(() => {
-          importing = undefined;
-        });
-    }, opts.importMs ?? HOST_SYNC_IMPORT_MS);
-    timer.unref?.();
     return r;
   })();
   return {
     ready,
     async stop() {
       stopped = true;
-      if (timer) clearInterval(timer);
       await ready.catch(() => undefined);
-      await importing;
       const o = await opened.catch(() => undefined);
       if (!o) return;
       await o.mirror.stop();
@@ -246,5 +242,5 @@ export function startHostSync(cfg: HostStoreConfig | undefined, opts: HostSyncOp
 
 /** One line for logs and the CLI: counts only, never paths' contents or tokens. */
 export function describeHostSync(r: HostSyncResult): string {
-  return `host store sync: ${r.wrote} written from the store, ${r.pushed} pushed; import ${r.imported.added.length} added, ${r.imported.updated.length} updated, ${r.imported.unchanged.length} unchanged, ${r.imported.skipped.length} kept`;
+  return `host store sync: ${r.wrote} written from the store, ${r.pushed} pushed`;
 }

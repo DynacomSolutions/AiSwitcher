@@ -120,6 +120,22 @@ describe("admin store routes", () => {
     expect((await call("PUT", "/store/files", good)).status).toBe(200);
   });
 
+  test("import backup rows are never listed, read or accepted over the admin API, so a host never writes one to disk", async () => {
+    const { app, server } = setup();
+    const call = (method: string, path: string, body?: unknown) => app.request(`http://admin.test${path}`, { method, headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const bp = ".ais/import-backups/run/x";
+    await server.gatewayWrite(bp, "old", null, "backup");
+    await server.gatewayWrite("a.json", "1", null, "registry");
+    const listed = (await (await call("GET", "/store/files")).json()) as { files: Array<{ path: string }> };
+    expect(listed.files.map((f) => f.path)).toEqual(["a.json"]);
+    const read = (await (await call("POST", "/store/files/read", { paths: [bp, "a.json"] })).json()) as { files: Array<{ path: string }> };
+    expect(read.files.map((f) => f.path)).toEqual(["a.json"]);
+    const put = await call("PUT", "/store/files", { path: "b/x", account: null, kind: "backup", cipher: encryptFile(KEY, "b/x", Buffer.from("x")).toString("base64"), sha256: sha256Hex("x"), expectedVersion: null });
+    expect(put.status).toBe(400);
+    const wait = (await (await call("GET", "/store/wait?since=2&ms=30")).json()) as { changed: boolean };
+    expect(wait.changed).toBe(false);
+  });
+
   test("a long poll answers at once when a row is past the cursor, on a change, and with changed false on timeout", async () => {
     const { app, server } = setup();
     const wait = async (since: number, ms: number) => (await (await app.request(`http://admin.test/store/wait?since=${since}&ms=${ms}`, { headers: { authorization: `Bearer ${ADMIN}` } })).json()) as { changed: boolean };
@@ -403,12 +419,12 @@ describe("host sync over the API", () => {
     await mkdir(dirname(join(home, MEMBER)), { recursive: true });
     const store = new HttpHomeStore({ ...opts, warn: () => undefined });
     const lock = new HttpRefreshBackend(opts);
-    const r = await hostSyncOnce(undefined, { home, store, lock, importEntries: async () => [] });
+    const r = await hostSyncOnce(undefined, { home, store, lock });
     expect(r.wrote).toBe(1);
     expect(await readFile(join(home, MEMBER), "utf8")).toBe(grant("r2", 2_100_000_000_000));
     // The host tool refreshes its own file: the next pass pushes it (newer grant), as a compare-and-swap.
     await writeFile(join(home, MEMBER), grant("r3", 2_200_000_000_000));
-    const again = await hostSyncOnce(undefined, { home, store, lock, importEntries: async () => [] });
+    const again = await hostSyncOnce(undefined, { home, store, lock });
     expect(again.pushed).toBe(1);
     const row = server.rows.get(MEMBER)!;
     expect(decryptFile(KEY, MEMBER, row.cipher).toString("utf8")).toBe(grant("r3", 2_200_000_000_000));
@@ -421,7 +437,7 @@ describe("host sync over the API", () => {
     const realFetch = globalThis.fetch;
     globalThis.fetch = fetchFn;
     try {
-      const r = await hostSyncOnce({ key: KEY, admin: { url: "http://admin.test", token: ADMIN } }, { home, importEntries: async () => [] });
+      const r = await hostSyncOnce({ key: KEY, admin: { url: "http://admin.test", token: ADMIN } }, { home });
       expect(r.wrote).toBe(1);
     } finally {
       globalThis.fetch = realFetch;
@@ -435,7 +451,7 @@ describe("host sync over the API", () => {
     const { server, opts } = setup();
     await server.gatewayWrite(MEMBER, grant("r2", 2_100_000_000_000), "claude/alpha");
     const store = new HttpHomeStore({ ...opts, warn: () => undefined });
-    const sync = startHostSync(undefined, { home, store, lock: new HttpRefreshBackend(opts), importEntries: async () => [], pollMs: 60_000, importMs: 60_000, warn: () => undefined });
+    const sync = startHostSync(undefined, { home, store, lock: new HttpRefreshBackend(opts), pollMs: 60_000, warn: () => undefined });
     try {
       await sync.ready;
       await server.gatewayWrite(MEMBER, grant("r4", 2_300_000_000_000), "claude/alpha");

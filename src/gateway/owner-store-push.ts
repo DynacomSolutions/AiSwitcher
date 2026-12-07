@@ -9,9 +9,9 @@ import { REPLACED_MARKER_FILE } from "./home-mirror.ts";
 
 /**
  * Pushes a member-store login the owner just adopted into the credential store through the gateway admin API, replacing the rows at once so
- * cluster gateways serve the new account without waiting for the host sync. Each row is replaced by compare-and-swap on the
- * version just read (account key `<tool>/<identity>` unchanged). Never throws: the local write stands, and the host store
- * sync (`ais gateway store sync`) is the fallback.
+ * cluster gateways serve the new account at once. Each row is replaced by compare-and-swap on the
+ * version just read (account key `<tool>/<identity>` unchanged). Never throws: the local write stands. A failed push does NOT reach
+ * the database by itself (the host sync never creates a row); the note names the retry commands (RETRY).
  */
 
 export interface OwnerPushOptions {
@@ -26,6 +26,16 @@ export interface OwnerPushOptions {
 }
 
 const ATTEMPTS = 3;
+/**
+ * The host sync never creates a row, so a failed adopt push reaches the database only through a retry. The host file stays as it
+ * is (host sync keeps a login that is not fresher than its row). Both commands skip a grant that is not fresher than the row.
+ */
+const RETRY =
+  "the login is not in the PostgreSQL store yet and the local copy is kept (the sync never overwrites a login that is not fresher than its row): " +
+  "on a host with direct database access run `ais gateway store import` (needs AIS_GATEWAY_DATABASE_URL and AIS_GATEWAY_STORE_KEY set), " +
+  "on a host with only the gateway admin address run `ais gateway store sync --once` (needs AIS_GATEWAY_STORE_KEY plus AIS_GATEWAY_ADMIN_URL and AIS_GATEWAY_ADMIN_TOKEN, " +
+  "set in the environment or ~/.secrets: `ais gateway store setup` writes only AIS_GATEWAY_STORE_DATABASE_URL and AIS_GATEWAY_STORE_KEY); " +
+  "both push it only when its grant is fresher than the row, otherwise sign that account in again";
 
 /** An open store, from the options or the process config. `reason` is set when this process has no usable store. */
 async function openStore(opts: OwnerPushOptions): Promise<{ store?: HomeStoreClient; own: boolean; reason?: string }> {
@@ -41,7 +51,7 @@ async function openStore(opts: OwnerPushOptions): Promise<{ store?: HomeStoreCli
 }
 
 /** Replaces one row by compare-and-swap on the version just read (null when the row is new). False when it kept changing. */
-async function putRow(store: HomeStoreClient, relPath: string, content: Buffer, account: string, kind: "login" | "marker"): Promise<boolean> {
+async function putRow(store: HomeStoreClient, relPath: string, content: Buffer, account: string, kind: "login" | "marker" | "derived"): Promise<boolean> {
   for (let i = 0; i < ATTEMPTS; i++) {
     const [row] = await store.get([relPath]);
     if (row && row.sha256 === sha256Hex(content)) return true;
@@ -102,7 +112,7 @@ export async function pushOwnerLogin(tool: MemberStoreTool, name: string, opts: 
   try {
     if (!store) {
       const cfg = "config" in opts ? opts.config : await hostStoreConfig(opts.env ?? process.env, opts.secretsPath);
-      if (!cfg) return "no store config in this process, so the new login reaches the PostgreSQL store through the host sync (ais gateway store sync)";
+      if (!cfg) return `no store config in this process, so ${RETRY}`;
       if (cfg.databaseUrl) {
         // The direct database path, only with AIS_GATEWAY_STORE_DIRECT=1 (host-sync.ts).
         const { PgHomeStore } = await import("./home-store.ts");
@@ -117,7 +127,7 @@ export async function pushOwnerLogin(tool: MemberStoreTool, name: string, opts: 
     for (const file of files) {
       const abs = join(dir, file);
       const rel = relative(home, abs);
-      if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return "the member store is outside HOME, so the host sync cannot see it; nothing was pushed to the PostgreSQL store";
+      if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return "the member store is outside HOME, so the store row path cannot be formed; nothing was pushed to the PostgreSQL store";
       const content = await readFile(abs).catch(() => undefined);
       if (!content) continue;
       const relPath = rel.split(sep).join("/");
@@ -132,12 +142,12 @@ export async function pushOwnerLogin(tool: MemberStoreTool, name: string, opts: 
         const r = await store.put(relPath, content, { account: `${tool}/${name}`, kind, expectedVersion: row ? row.version : null });
         done = r.ok;
       }
-      if (!done) return `the PostgreSQL store row for ${relPath} kept changing; the host sync will push it`;
+      if (!done) return `the PostgreSQL store row for ${relPath} kept changing; ${RETRY}`;
       pushed.push(relPath);
     }
     return `pushed ${pushed.length} file${pushed.length === 1 ? "" : "s"} to the PostgreSQL store`;
   } catch (err) {
-    return `could not push to the PostgreSQL store (${err instanceof Error ? err.name : "error"}); the host sync will push it`;
+    return `could not push to the PostgreSQL store (${err instanceof Error ? err.name : "error"}); ${RETRY}`;
   } finally {
     if (own) await store?.close().catch(() => undefined);
   }
@@ -160,6 +170,29 @@ export async function pushLoginFile(account: string, abs: string, opts: OwnerPus
     const rel = relative(home, abs);
     if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return { ok: false, note: "the login path is outside HOME, so the store row path cannot be formed" };
     if (!(await putRow(open.store, rel.split(sep).join("/"), content, account, kind))) return { ok: false, note: "the store row kept changing" };
+    return { ok: true, note: "pushed 1 file to the PostgreSQL store" };
+  } catch (err) {
+    return { ok: false, note: `could not reach the store (${err instanceof Error ? err.name : "error"})` };
+  } finally {
+    if (opened.own) await opened.store?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Puts a row whose content the caller made (kind derived, for example the OpenCode Go key built from the renewed Console grant)
+ * into the credential store through the same admin route, by compare-and-swap. `abs` only forms the row path and must lie
+ * under HOME. Nothing is read from the host disk. The note never holds a token.
+ */
+export async function pushDerivedRow(account: string, abs: string, content: Buffer, opts: OwnerPushOptions): Promise<FirstLoginPush> {
+  const home = opts.home ?? homedir();
+  let opened: { store?: HomeStoreClient; own: boolean } = { own: false };
+  try {
+    const open = await openStore(opts);
+    if (!open.store) return { ok: false, note: open.reason ?? "no store" };
+    opened = open;
+    const rel = relative(home, abs);
+    if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return { ok: false, note: "the path is outside HOME, so the store row path cannot be formed" };
+    if (!(await putRow(open.store, rel.split(sep).join("/"), content, account, "derived"))) return { ok: false, note: "the store row kept changing" };
     return { ok: true, note: "pushed 1 file to the PostgreSQL store" };
   } catch (err) {
     return { ok: false, note: `could not reach the store (${err instanceof Error ? err.name : "error"})` };

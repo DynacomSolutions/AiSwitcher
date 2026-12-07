@@ -6,11 +6,11 @@ import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPaths, GATEWAY_RENEW_FRACTION, KIMI_RENEW_BELOW_S, OAuthRefreshError, type IdentityGrantRefresh, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { ClusterBrowserHub, RELAY_PATH } from "./browser/cluster.ts";
-import { HomeMirror } from "./home-mirror.ts";
-import { importHome, STORE_META_PATH } from "./home-import.ts";
+import { HomeMirror, isScratchHome } from "./home-mirror.ts";
+import { STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
 import { usageDayZoneFromEnv } from "./tools-rollup.ts";
@@ -125,9 +125,9 @@ export interface GatewayOptions {
   connect?: { port: number; tlsDir: string; publishCaTo?: string };
   /**
    * Logins in the PostgreSQL credential store (home-store.ts) instead of host files. `key`: AIS_GATEWAY_STORE_KEY.
-   * `fileStore`: this replica's HOME holds the host's real files (write-back and import). `importOnStart`: run the import first.
+   * The database is the only source: HOME is scratch, and the gateway never reads or imports host login files.
    */
-  credentialStore?: { key: Buffer; fileStore?: boolean; importOnStart?: boolean };
+  credentialStore?: { key: Buffer };
   /** This replica's admin base URL for other replicas (browser relay forwarding). Multi-replica relay is on when set. */
   replicaUrl?: string;
   /**
@@ -762,6 +762,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     if (t === opts.adminToken) throw new Error("gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must differ from the admin token");
     if (opts.sessions && t === opts.sessions.token) throw new Error("gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must differ from the ingest token");
   }
+  // The database is the only login source. The old file mode (no credential store: logins read from the process HOME) is gone:
+  // the CLI enforces it, and so does the server, whoever calls it. Only a test that replaces the whole store (openStore) may omit it.
+  if (!opts.credentialStore && !hooks.openStore) throw new Error("gateway: a credential store is required (AIS_GATEWAY_CREDENTIAL_STORE=pg and AIS_GATEWAY_STORE_KEY); the file mode was removed");
   startModelPriceRefresh();
   enableMemberStore(); // read each account's login from the gateway member store, not the local identity folders
   markGatewayOwnerProcess(); // this process alone refreshes gateway-managed logins
@@ -820,7 +823,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // PostgreSQL credential store: this replica's HOME follows the store; refreshes pull and push under the account lock.
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
-  const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), fileStore: pgCreds?.fileStore === true }) : undefined;
+  const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), scratchHome: isScratchHome(hooks.home ?? homedir()) }) : undefined;
   // The keep-alive pass and the heartbeat follow the leader: a change is part of the refresh story (which replica ran the pass).
   const logLeader = (isLeader: boolean): void => console.info(JSON.stringify({ event: "refresh_leader", leader: isLeader, replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, at: new Date().toISOString() }));
   const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named, onChange: logLeader }) : undefined;
@@ -1621,7 +1624,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   metrics.usageWarmup = () => ({ seconds: (usageGate.result()?.durationMs ?? 0) / 1000, timeouts: usageWarmupTimeouts, cold: usageWarmupCold });
   let storeSynced = false;
   let relayStarted = false;
-  let importTimer: ReturnType<typeof setInterval> | undefined;
   /** Last time the database answered the ping (ms); reported by /readyz, never a reason to drop out of the rotation once warm. */
   let dbOkAt = 0;
   let dbDownLogged = false;
@@ -1744,24 +1746,15 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         if (!draining) sessionsEnrich?.enricher.start();
         if (!draining) void heartbeat?.start();
         if (mirror && homeStore && !storeSynced) {
-          if (pgCreds?.importOnStart && pgCreds.fileStore) {
-            stage = "credential store import";
-            const r = await importHome(homeStore, { home: mirror.home, lock: refreshBackend });
-            console.info(`gateway: credential store import: ${r.added.length} added, ${r.updated.length} updated, ${r.unchanged.length} unchanged, ${r.skipped.length} kept`);
-          }
           stage = "credential store";
           await mirror.pullAll();
+          // A login file with no database row (left in HOME by anything but this mirror) is set aside, never read.
+          const aside = await mirror.setAsideUnlistedLogins();
+          if (aside.length > 0) console.warn(`gateway: ${aside.length} login file(s) in HOME had no database row and were set aside (${aside.map((p) => p.split("/").slice(-3, -1).join("/")).join(", ")})`);
           await adoptStoreMeta();
           await seedFromHeartbeat();
           await mirror.start(hooks.storePollMs ?? 5_000);
           leader?.start();
-          if (pgCreds?.fileStore) {
-            // New host files (a login added on the host) are picked up by re-running the import now and then.
-            importTimer = setInterval(() => {
-              if (!draining) void importHome(homeStore, { home: mirror.home, lock: refreshBackend }).catch(() => undefined);
-            }, 5 * 60_000);
-            importTimer.unref?.();
-          }
           storeSynced = true;
         }
         if (relay && !relayStarted) {
@@ -2343,7 +2336,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       clearInterval(pingTimer);
       clearTimeout(connectTimer);
       await connectAttempt?.catch(() => undefined);
-      if (importTimer) clearInterval(importTimer);
       store.stop();
       // Phase 1: serve on while the Service and the routers drop this pod (see drain.ts). Readiness already fails.
       await settle({ startedAt: drainStats.startedAtMs, lastArrivalAt: () => Math.max(lastArrivalAt, connectProxy?.tunnels?.().lastArrivalAt ?? 0), timing: drainCfg });

@@ -7,7 +7,9 @@ import { DEFAULT_POOL_APPS_NAMESPACE } from "../../gateway/instances-token.ts";
 import { localGatewayTlsPort } from "../../gateway/local-tls.ts";
 import { CONNECT_RELAY_DEFAULT_PORT, parseUpstreams, startConnectRelay, type ConnectRelay } from "../../gateway/connect-relay.ts";
 import { installDrainHandlers, LOCAL_GATEWAY_DEFAULT_PORT, startLocalGateway } from "../../gateway/local.ts";
-import { parseStoreKey, STORE_KEY_ENV } from "../../gateway/home-store.ts";
+import { parseStoreKey, STORE_KEY_ENV, type HomeStoreClient } from "../../gateway/home-store.ts";
+import type { ImportEntry, ImportReport } from "../../gateway/home-import.ts";
+import type { RefreshGuardBackend } from "../../gateway/refresh-guard.ts";
 import { GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv } from "../../gateway/pg-routes.ts";
 import { DEFAULT_GATEWAY_ADMIN_PORT, DEFAULT_GATEWAY_CONNECT_PORT, DEFAULT_GATEWAY_PORT, startGateway } from "../../gateway/serve.ts";
 import { SESSIONS_DEFAULT_FLUSH_GAP_SECONDS } from "../../gateway/admin-sessions.ts";
@@ -123,7 +125,7 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     : undefined;
   const credentialStore = credentialStoreFromEnv(process.env);
   const replicaUrl = replicaUrlFromEnv(process.env, adminPort);
-  if (credentialStore) console.info(`gateway: logins from the PostgreSQL credential store${credentialStore.fileStore ? " (this replica's HOME is the host file store: write-back on)" : ""}`);
+  if (credentialStore) console.info(`gateway: logins from the PostgreSQL credential store (the database is the only login source)`);
   const sessions = sessionsFromEnv(process.env);
   const instances = instancesFromEnv(process.env);
   const sessionsRestore = sessionsRestoreFromEnv(process.env);
@@ -198,18 +200,23 @@ async function startConfiguredConnectRelay(): Promise<ConnectRelay | undefined> 
 
 /** Env names of the PostgreSQL credential store (docs/agents/gateway.md, "Credential store and replicas"). */
 export const CREDENTIAL_STORE_ENV = "AIS_GATEWAY_CREDENTIAL_STORE";
-export const FILE_STORE_ENV = "AIS_GATEWAY_FILE_STORE";
-export const STORE_IMPORT_ENV = "AIS_GATEWAY_STORE_IMPORT";
-export const REPLICA_URL_ENV = "AIS_GATEWAY_REPLICA_URL";
-
 const truthy = (v: string | undefined): boolean => v === "1" || v === "true";
 
-/** `AIS_GATEWAY_CREDENTIAL_STORE=pg` turns the store on (default `files`: logins from the host files, as before). */
-export function credentialStoreFromEnv(env: Record<string, string | undefined>): { key: Buffer; fileStore: boolean; importOnStart: boolean } | undefined {
-  const mode = env[CREDENTIAL_STORE_ENV]?.trim() || "files";
-  if (mode === "files") return undefined;
-  if (mode !== "pg") throw new CliUsageError(`${CREDENTIAL_STORE_ENV} must be "pg" or "files", got "${mode}"`);
-  return { key: parseStoreKey(env[STORE_KEY_ENV]), fileStore: truthy(env[FILE_STORE_ENV]), importOnStart: truthy(env[STORE_IMPORT_ENV]) };
+/** Removed switches: the gateway never reads host login files. A deployment that still sets one fails closed. */
+export const REMOVED_STORE_ENVS = ["AIS_GATEWAY_FILE_STORE", "AIS_GATEWAY_STORE_IMPORT"] as const;
+export const REPLICA_URL_ENV = "AIS_GATEWAY_REPLICA_URL";
+
+/**
+ * `AIS_GATEWAY_CREDENTIAL_STORE=pg` is the only mode: the database is the only login source (owner rule). `files` (the old
+ * host-file mode), an unset mode, and the removed host-file switches all fail closed.
+ */
+export function credentialStoreFromEnv(env: Record<string, string | undefined>): { key: Buffer } {
+  const mode = env[CREDENTIAL_STORE_ENV]?.trim();
+  if (mode !== "pg") throw new CliUsageError(`${CREDENTIAL_STORE_ENV}=pg is required: the gateway reads logins from the database only, never from host files`);
+  for (const name of REMOVED_STORE_ENVS) {
+    if (env[name]?.trim()) throw new CliUsageError(`${name} was removed: the gateway never reads or imports host login files. Use \`ais gateway store import\` once, by hand`);
+  }
+  return { key: parseStoreKey(env[STORE_KEY_ENV]) };
 }
 
 /** Env names of the session ingest routes (docs/API.md, "Session ingest"). */
@@ -287,7 +294,7 @@ export async function runReleaseCommand(args: string[], force: boolean, deps: Ga
   deps.out(`gateway release: ${target} released; host refreshers may renew it again`);
 }
 
-const STORE_USAGE = "Usage: ais gateway store import [--dry-run] | sync [--once] | prune [--dry-run] | prune --retired --tool=<tool> [--dry-run] | setup --key-file=<path>  (database URL on stdin)";
+const STORE_USAGE = "Usage: ais gateway store import [--dry-run] | sync [--once] | prune [--dry-run] | prune --retired --tool=<tool> [--dry-run] | prune --backups [--days=<n>] [--dry-run] | setup --key-file=<path>  (database URL on stdin)";
 
 /**
  * `ais gateway store import [--dry-run]`: copies this host's gateway login files into the PostgreSQL store (idempotent).
@@ -306,6 +313,7 @@ async function runStoreCommand(args: string[], flags: ParsedArgs["flags"], deps:
     if (!tool) throw new CliUsageError("Usage: ais gateway store prune --retired --tool=<tool> [--dry-run]  (--tool is required)");
     return runStorePruneRetired(tool, boolFlag(flags, "dry-run"), deps);
   }
+  if (action === "prune" && boolFlag(flags, "backups")) return runStorePruneBackups(stringFlag(flags, "days"), boolFlag(flags, "dry-run"), deps);
   if (action === "prune" && stringFlag(flags, "tool")) throw new CliUsageError("--tool only goes with --retired");
   if (action === "prune") return runStorePrune(boolFlag(flags, "dry-run"), deps);
   if (action !== "import") throw new CliUsageError(STORE_USAGE);
@@ -315,22 +323,38 @@ async function runStoreCommand(args: string[], flags: ParsedArgs["flags"], deps:
   const dryRun = boolFlag(flags, "dry-run");
   const { migrate } = await import("../../gateway/pg-store.ts");
   const { PgHomeStore } = await import("../../gateway/home-store.ts");
-  const { importHome } = await import("../../gateway/home-import.ts");
   const { PgRefreshBackend } = await import("../../gateway/pg-refresh-backend.ts");
   if (!dryRun) await migrate(databaseUrl);
   const store = new PgHomeStore(databaseUrl, key, `import:${process.env.HOSTNAME ?? "host"}:${process.pid}`);
   const lock = new PgRefreshBackend(databaseUrl);
   try {
-    const r = await importHome(store, { dryRun, lock });
-    const verb = dryRun ? "would add" : "added";
-    deps.out(`gateway store import: ${r.added.length} ${verb}, ${r.updated.length} ${dryRun ? "would update" : "updated"}, ${r.unchanged.length} unchanged, ${r.skipped.length} kept`);
-    for (const p of r.added) deps.out(`  + ${p}`);
-    for (const p of r.updated) deps.out(`  ~ ${p}`);
-    for (const k of r.skipped) deps.out(`  = ${k.path} (${k.why})`);
+    await runStoreImport(store, lock, { dryRun }, deps);
   } finally {
     await store.close().catch(() => undefined);
     await lock.close().catch(() => undefined);
   }
+}
+
+/**
+ * The explicit, operator-triggered import: the only path that reads host login files into the database. It runs only from
+ * `ais gateway store import` (needs the database URL and the store key), never from the gateway. Every row it replaces is
+ * first kept as a `backup` row, and the response lists the paths (never the content).
+ */
+export async function runStoreImport(
+  store: Pick<HomeStoreClient, "get" | "put">,
+  lock: RefreshGuardBackend | undefined,
+  opts: { dryRun?: boolean; home?: string; runId?: string; entries?: ImportEntry[] },
+  deps: Pick<GatewayCliDeps, "out">,
+): Promise<ImportReport> {
+  const { importHome } = await import("../../gateway/home-import.ts");
+  const r = await importHome(store, { dryRun: opts.dryRun === true, backup: true, ...(lock ? { lock } : {}), ...(opts.home ? { home: opts.home } : {}), ...(opts.runId ? { runId: opts.runId } : {}), ...(opts.entries ? { entries: opts.entries } : {}) });
+  const dryRun = opts.dryRun === true;
+  deps.out(`gateway store import: ${r.added.length} ${dryRun ? "would add" : "added"}, ${r.updated.length} ${dryRun ? "would update" : "updated"}, ${r.unchanged.length} unchanged, ${r.skipped.length} kept, ${r.backedUp?.length ?? 0} backed up`);
+  for (const p of r.added) deps.out(`  + ${p}`);
+  for (const p of r.updated) deps.out(`  ~ ${p}`);
+  for (const k of r.skipped) deps.out(`  = ${k.path} (${k.why})`);
+  for (const p of r.backedUp ?? []) deps.out(`  > ${p}`);
+  return r;
 }
 
 async function runStoreSync(once: boolean, deps: GatewayCliDeps): Promise<void> {
@@ -395,13 +419,33 @@ async function runStorePrune(dryRun: boolean, deps: GatewayCliDeps): Promise<voi
   }
 }
 
+/** `ais gateway store prune --backups [--days=<n>]`: removes import backup rows older than the retention (30 days by default). */
+async function runStorePruneBackups(daysFlag: string | undefined, dryRun: boolean, deps: GatewayCliDeps): Promise<void> {
+  const days = daysFlag === undefined ? undefined : Number(daysFlag);
+  if (days !== undefined && (!Number.isInteger(days) || days < 0)) throw new CliUsageError("--days must be a non-negative integer");
+  const { hostStoreConfig } = await import("../../gateway/host-sync.ts");
+  const cfg = await hostStoreConfig();
+  if (!cfg) throw new CliUsageError("No credential store configured on this host: run `ais gateway store setup --key-file=<path>` first");
+  if (!cfg.databaseUrl) throw new CliUsageError("`ais gateway store prune` needs direct database access: set AIS_GATEWAY_STORE_DIRECT=1 and AIS_GATEWAY_STORE_DATABASE_URL for this one command");
+  const { PgHomeStore } = await import("../../gateway/home-store.ts");
+  const { pruneImportBackups } = await import("../../gateway/store-prune.ts");
+  const store = new PgHomeStore(cfg.databaseUrl, cfg.key, `prune:${process.env.HOSTNAME ?? "host"}:${process.pid}`);
+  try {
+    const r = await pruneImportBackups(store, { dryRun, ...(days !== undefined ? { days } : {}) });
+    deps.out(`gateway store prune --backups: ${r.removed.length} ${dryRun ? "would be removed" : "removed"}, ${r.kept.length} kept`);
+    for (const p of r.removed) deps.out(`  - ${p}`);
+  } finally {
+    await store.close().catch(() => undefined);
+  }
+}
+
 async function runStorePruneRetired(tool: string, dryRun: boolean, deps: GatewayCliDeps): Promise<void> {
   const { hostStoreConfig } = await import("../../gateway/host-sync.ts");
   const cfg = await hostStoreConfig();
   if (!cfg) throw new CliUsageError("No credential store configured on this host: run `ais gateway store setup --key-file=<path>` first");
   if (!cfg.databaseUrl) throw new CliUsageError("`ais gateway store prune` needs direct database access: set AIS_GATEWAY_STORE_DIRECT=1 and AIS_GATEWAY_STORE_DATABASE_URL for this one command");
   const { PgHomeStore } = await import("../../gateway/home-store.ts");
-  const { pruneRetiredIdentities, PruneRefused } = await import("../../gateway/store-prune.ts");
+  const { pruneRetiredIdentities, pruneImportBackups, IMPORT_BACKUP_RETENTION_DAYS, PruneRefused } = await import("../../gateway/store-prune.ts");
   const { connect } = await import("./apps.ts");
   const { fetchGatewayApps } = await import("../../t3/instances/live.ts");
   const store = new PgHomeStore(cfg.databaseUrl, cfg.key, `prune:${process.env.HOSTNAME ?? "host"}:${process.pid}`);
@@ -429,6 +473,9 @@ async function runStorePruneRetired(tool: string, dryRun: boolean, deps: Gateway
     deps.out(`gateway store prune --retired --tool=${tool}: ${r.removed.length} ${dryRun ? "would be removed" : "removed"}, ${r.kept.length} kept`);
     for (const p of r.removed) deps.out(`  - ${p}`);
     for (const k of r.kept) deps.out(`  = ${k.path} (${k.why})`);
+    // The same run drops the import backup rows past the retention: they hold old logins of identities that may be retired now.
+    const b = await pruneImportBackups(store, { dryRun });
+    deps.out(`gateway store prune --retired: ${b.removed.length} import backup rows ${dryRun ? "would be removed" : "removed"} (older than ${IMPORT_BACKUP_RETENTION_DAYS} days)`);
   } catch (err) {
     if (err instanceof PruneRefused) throw new CliUsageError(`gateway store prune --retired refused, nothing removed: ${err.message}`);
     throw err;
