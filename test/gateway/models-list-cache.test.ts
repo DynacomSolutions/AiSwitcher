@@ -79,15 +79,71 @@ describe("ModelsListCache edge cases", () => {
     });
   }
 
-  test("many distinct failing urls keep the failure maps small, and they expire", async () => {
+  test("many stale keys that fail keep the backoff map small, and it expires", async () => {
     const { c, t } = mk();
-    for (let i = 0; i < 1000; i++) await c.read("a", `http://up/models?n=${i}`, async () => new Response("x".repeat(100), { status: 500 }));
-    const priv = c as unknown as { failures: Map<string, unknown>; retryAt: Map<string, unknown> };
-    expect(priv.failures.size).toBeLessThanOrEqual(256);
+    for (let i = 0; i < 600; i++) await c.read("a", `http://up/models?limit=${i}`, async () => list("good"));
+    t.v += CODEX_MODELS_FRESH_MS + 1;
+    for (let i = 0; i < 600; i++) await c.read("a", `http://up/models?limit=${i}`, async () => new Response("x", { status: 500 }));
+    await flush();
+    const priv = c as unknown as { retryAt: Map<string, unknown> };
     expect(priv.retryAt.size).toBeLessThanOrEqual(256);
     t.v += CODEX_MODELS_RETRY_MS + 1;
-    await c.read("a", "http://up/models?n=again", async () => new Response("x", { status: 500 }));
-    expect(priv.failures.size).toBe(1);
+    await c.read("a", "http://up/models?limit=again", async () => list("good"));
+    t.v += CODEX_MODELS_FRESH_MS + 1;
+    await c.read("a", "http://up/models?limit=again", async () => new Response("x", { status: 500 }));
+    await flush();
+    expect(priv.retryAt.size).toBe(1);
+  });
+
+  test("an account with no list is never refused after a network error: it calls the provider again", async () => {
+    const { c } = mk();
+    let calls = 0;
+    expect(await c.read("a", "http://up/models", async () => (calls++, Promise.reject(new TypeError("network"))))).toBeUndefined();
+    const second = await c.read("a", "http://up/models", async () => (calls++, list("m")));
+    expect(second?.status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  test("a stored HTTP error is never replayed to a later caller", async () => {
+    const { c } = mk();
+    const first = await c.read("a", "http://up/models", async () => new Response("slow down", { status: 429 }));
+    expect(first?.status).toBe(429);
+    let calls = 0;
+    const second = await c.read("a", "http://up/models", async () => (calls++, list("m")));
+    expect(second?.status).toBe(200);
+    expect(calls).toBe(1);
+    const third = await mk().c.read("b", "http://up/models", async () => new Response("no", { status: 403 }));
+    expect(third?.status).toBe(403);
+  });
+
+  test("parallel cold callers share ONE read, and all get its error whole", async () => {
+    const { c } = mk();
+    let calls = 0;
+    const slow = async () => (calls++, await flush(), new Response("slow down", { status: 429, headers: { "retry-after": "7" } }));
+    const all = await Promise.all([c.read("a", "http://up/models", slow), c.read("a", "http://up/models", slow), c.read("a", "http://up/models", slow)]);
+    expect(calls).toBe(1);
+    for (const r of all) {
+      expect(r?.status).toBe(429);
+      expect(r?.headers.get("retry-after")).toBe("7");
+      expect(await r?.text()).toBe("slow down");
+    }
+  });
+
+  test("a stale list in backoff is served without a second provider read", async () => {
+    const { c, t } = mk();
+    await c.read("a", "http://up/models", async () => list("good"));
+    t.v += CODEX_MODELS_FRESH_MS + 1;
+    let calls = 0;
+    const fail = async () => (calls++, new Response("x", { status: 500 }));
+    expect((await c.read("a", "http://up/models", fail))?.status).toBe(200);
+    await flush();
+    expect((await c.read("a", "http://up/models", fail))?.status).toBe(200);
+    await flush();
+    expect(calls).toBe(1);
+    t.v += CODEX_MODELS_RETRY_MS + 1;
+    await c.read("a", "http://up/models", fail);
+    await flush();
+    expect(calls).toBe(2);
   });
 
   test("callers with different list headers never share an error", async () => {
@@ -159,5 +215,12 @@ describe("ModelsListCache edge cases", () => {
     const events: string[] = [];
     await new ModelsListCache("grok", kv, (e) => events.push(e), () => {}, () => t.v).read("a", "http://up/models", async () => list("n"));
     expect(events).toEqual(["hit"]);
+  });
+
+  test("a cold load counts upstream only, not hit", async () => {
+    const events: string[] = [];
+    const c = new ModelsListCache("grok", undefined, (e) => events.push(e), () => {}, () => 1_000_000);
+    await c.read("a", "http://up/models", async () => list("m"));
+    expect(events).toEqual(["upstream"]);
   });
 });
