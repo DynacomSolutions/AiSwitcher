@@ -130,6 +130,33 @@ describe("the gateway never reads host login files", () => {
     expect(store.puts).toEqual([]);
   });
 
+  test("every login file a reader reads is set aside when it has no row: Gemini grant and registry-folder logins too", async () => {
+    const home = await fakeHost();
+    const planted = [
+      ".ais/gateway-members/gemini/g1/antigravity.json",
+      ".kimi-code/identities/k1/credentials/kimi-code.json",
+      ".grok/identities/gk/auth.json",
+      ".zai/identities/z1/crush.json",
+      ".opencode/identities/o1/data/opencode/auth.json",
+      ".opencode/identities/o1/data/opencode/ais-gateway-key.json",
+      ".pi/identities/p1/auth.json",
+    ];
+    for (const rel of planted) {
+      await mkdir(dirname(join(home, rel)), { recursive: true });
+      await writeFile(join(home, rel), `{"k":"SYNTHETIC_FIXTURE-${rel.length}"}`);
+    }
+    // A file that is not a login stays.
+    await writeFile(join(home, ".kimi-code/identities/k1/notes.json"), "{}");
+    const store = new FakeStore();
+    store.seed(".grok/identities/gk/auth.json", DB_GRANT); // a row exists for this one: kept
+    const mirror = new HomeMirror(asStore(store), { home, warn: () => undefined });
+    const aside = await mirror.setAsideUnlistedLogins();
+    expect(aside.sort()).toEqual([LOGIN, ...planted.filter((r) => r !== ".grok/identities/gk/auth.json")].sort());
+    for (const rel of aside) expect(await readFile(join(home, `${rel}.unlisted`), "utf8")).toContain("SYNTHETIC_FIXTURE");
+    expect(await readFile(join(home, ".kimi-code/identities/k1/notes.json"), "utf8")).toBe("{}");
+    expect(await readFile(join(home, ".grok/identities/gk/auth.json"), "utf8")).toContain("SYNTHETIC_FIXTURE");
+  });
+
   test("a backup row is never written into HOME", async () => {
     const home = await fakeHost();
     const store = new FakeStore();

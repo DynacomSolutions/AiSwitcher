@@ -265,7 +265,14 @@ async function registryNamesAt(abs: string, sha: string): Promise<string[] | und
 const readLocal = async (abs: string): Promise<Buffer | undefined> => readFile(abs).catch(() => undefined);
 
 /** The login files a member folder can hold (the readers of credentials.ts and the refresh read these). */
-const MEMBER_LOGIN_FILES = [".credentials.json", "auth.json", "crush.json", "api-key.json", "oauth_creds.json"];
+const MEMBER_LOGIN_FILES = [".credentials.json", "auth.json", "crush.json", "api-key.json", "oauth_creds.json", "antigravity.json"];
+
+/** Login file suffixes (relative to an identity folder) the credential readers read in the tool folders (credential-paths.ts, opencode-go key file). */
+const TOOL_LOGIN_SUFFIXES = [".credentials.json", "auth.json", "credentials.json", "auth.toml", "crush.json", "credentials/kimi-code.json", "opencode/auth.json", "data/opencode/auth.json", "data/opencode/ais-gateway-key.json", "antigravity.json"];
+const TOOL_LOGIN_ROOTS = [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai"];
+const TOOL_SCAN_DEPTH = 6;
+/** Folders that hold history or caches, never logins: the scan skips them. */
+const TOOL_SCAN_SKIP = new Set(["projects", "sessions", "logs", "node_modules", "plugins", "cache", "history"]);
 
 export class HomeMirror {
   readonly home: string;
@@ -512,19 +519,35 @@ export class HomeMirror {
     if (this.fileStore) return [];
     const listed = new Set((await this.store.list(0)).map((m) => m.path));
     const aside: string[] = [];
+    const setAside = async (abs: string): Promise<void> => {
+      const rel = this.rel(abs);
+      if (!rel || listed.has(rel) || aside.includes(rel)) return;
+      await rename(abs, `${abs}.unlisted`).catch(() => undefined);
+      aside.push(rel);
+    };
     const root = join(this.home, ".ais", "gateway-members");
     const dirs = async (d: string): Promise<string[]> => (await readdir(d, { withFileTypes: true }).catch(() => [])).filter((e) => e.isDirectory()).map((e) => join(d, e.name));
     for (const tool of await dirs(root)) {
       for (const identity of await dirs(tool)) {
         for (const name of MEMBER_LOGIN_FILES) {
           const abs = join(identity, name);
-          const rel = this.rel(abs);
-          if (!rel || listed.has(rel) || !existsSync(abs)) continue;
-          await rename(abs, `${abs}.unlisted`).catch(() => undefined);
-          aside.push(rel);
+          if (existsSync(abs)) await setAside(abs);
         }
       }
     }
+    // The tool folders (kimi, grok, zai, opencode, pi, claude, codex): every file whose path ends in a login suffix the readers read.
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+        const abs = join(dir, e.name);
+        if (e.isDirectory()) {
+          if (depth < TOOL_SCAN_DEPTH && !TOOL_SCAN_SKIP.has(e.name)) await walk(abs, depth + 1);
+        } else if (e.isFile()) {
+          const rel = this.rel(abs);
+          if (rel && TOOL_LOGIN_SUFFIXES.some((x) => rel === x || rel.endsWith(`/${x}`))) await setAside(abs);
+        }
+      }
+    };
+    for (const t of TOOL_LOGIN_ROOTS) await walk(join(this.home, t), 0);
     return aside;
   }
 

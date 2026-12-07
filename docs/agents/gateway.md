@@ -2521,6 +2521,10 @@ Environment (`ais gateway serve`):
   replaces an older file with the row, and pushes a FRESHER local login again after a container restart (the emptyDir HOME survives a
   container restart, the in-memory bases do not, so the only copy of a rotated token is never overwritten). A login file with no row at
   all is renamed to `<file>.unlisted` at start (`HomeMirror.setAsideUnlistedLogins`), so no reader serves it and nothing is deleted.
+  The scan covers every login file name the readers read (`.credentials.json`, `auth.json`, `credentials.json`, `auth.toml`,
+  `crush.json`, `api-key.json`, `oauth_creds.json`, `antigravity.json`, `credentials/kimi-code.json`, the OpenCode `auth.json` and
+  `ais-gateway-key.json`) in `.ais/gateway-members/<tool>/<identity>` and in the tool folders (`.claude`, `.codex`, `.grok`,
+  `.kimi-code`, `.pi`, `.opencode`, `.zai`, to depth 6, skipping history and cache folders). Update the list when a reader learns a new login file.
   `startGateway` itself needs `credentialStore` (the old file mode is gone for every caller, not only the CLI).
   Test: `test/gateway/no-host-login-files.test.ts`.
 - `AIS_GATEWAY_REPLICA_URL` (default `http://$POD_IP:<admin port>`): this replica's admin address for the browser relay.
