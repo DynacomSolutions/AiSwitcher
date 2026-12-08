@@ -9,8 +9,12 @@ import {
 } from "../../src/gateway/gemini-live-proto.ts";
 import {
   classifyPermissionDenied,
+  decodeGrpcMessage,
   GEMINI_LIVE_GRPC_PATH,
+  GEMINI_LIVE_GRPC_PATH_V1MAIN,
+  GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS,
   isGeminiLiveHeld,
+  redactGrpcMessage,
   resetGeminiLiveDrain,
 } from "../../src/gateway/gemini-live-bridge.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
@@ -624,7 +628,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(await closeCode).toBe(1009);
   });
 
-  test("sends x-goog-user-project when cred.projectId is present and logs redacted errorCategory on PERMISSION_DENIED", async () => {
+  test("omits x-goog-user-project on primary attempt and logs redacted grpcDetail + errorCategory on percent-encoded PERMISSION_DENIED", async () => {
     const token = { value: "" };
     const logs: string[] = [];
     const infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
@@ -640,7 +644,9 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
               ":status": 200,
               "content-type": "application/grpc",
               "grpc-status": "7",
-              "grpc-message": "Caller project secret-proj-123 lacks oauth scope for user@example.test",
+              "grpc-message": encodeURIComponent(
+                "Caller project secret-proj-123 lacks oauth scope for user@example.test",
+              ),
             },
             { endStream: true },
           );
@@ -672,33 +678,270 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
       expect(await setupDone).toEqual({ setupComplete: {} });
 
+      // Primary attempts must omit x-goog-user-project (managed companion projects reject it).
       expect(grpcCalls).toHaveLength(2);
-      expect(grpcCalls[0]!.headers["x-goog-user-project"]).toBe("proj-m1");
-      expect(grpcCalls[1]!.headers["x-goog-user-project"]).toBe("proj-m2");
+      expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_GRPC_PATH);
+      expect(grpcCalls[0]!.headers["x-goog-user-project"]).toBeUndefined();
+      expect(grpcCalls[1]!.path).toBe(GEMINI_LIVE_GRPC_PATH);
+      expect(grpcCalls[1]!.headers["x-goog-user-project"]).toBeUndefined();
 
-      const deniedLog = logs.map((l) => {
-        try {
-          return JSON.parse(l) as Record<string, unknown>;
-        } catch {
-          return null;
-        }
-      }).find((entry) => entry?.event === "gemini_live_permission_denied");
+      const deniedLog = logs
+        .map((l) => {
+          try {
+            return JSON.parse(l) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .find((entry) => entry?.event === "gemini_live_permission_denied");
       expect(deniedLog).toBeDefined();
       expect(deniedLog?.grpcStatus).toBe(7);
       expect(deniedLog?.errorCategory).toBe("scope");
-      // Must never leak raw message, tokens, project IDs, or email addresses
+      expect(deniedLog?.grpcPath).toBe(GEMINI_LIVE_GRPC_PATH);
+      expect(deniedLog?.sentUserProject).toBe(false);
+      expect(typeof deniedLog?.grpcDetail).toBe("string");
+      expect(String(deniedLog?.grpcDetail)).toContain("lacks oauth scope");
+
+      // Must never leak raw project IDs, email addresses, or tokens.
       const allLogs = logs.join("\n");
       expect(allLogs).not.toContain("secret-proj-123");
+      expect(allLogs).not.toContain("proj-m1");
       expect(allLogs).not.toContain("user@example.test");
       expect(allLogs).not.toContain("SYNTHETIC_FIXTURE");
-
-      expect(classifyPermissionDenied("unsupported model requested")).toBe("model");
-      expect(classifyPermissionDenied("service disabled for project")).toBe("project");
-      expect(classifyPermissionDenied("unknown refusal")).toBe("other");
 
       ws.close();
     } finally {
       infoSpy.mockRestore();
     }
+  });
+
+  test("falls back from v1alpha to v1main on non-scope PERMISSION_DENIED without burning the member", async () => {
+    const token = { value: "" };
+
+    streamHandler = (stream, headers, call) => {
+      if (headers[":path"] === GEMINI_LIVE_GRPC_PATH) {
+        stream.respond(
+          {
+            ":status": 200,
+            "content-type": "application/grpc",
+            "grpc-status": "7",
+            "grpc-message": encodeURIComponent("v1alpha endpoint not enabled for caller"),
+          },
+          { endStream: true },
+        );
+        return;
+      }
+      defaultStreamHandler(stream, headers, call);
+    };
+
+    const g = await boot(token, {
+      members: ["m1", "m2"],
+      creds: {
+        get: async (_p: string, identity: string) => ({
+          identity,
+          accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`,
+          projectId: `proj-${identity}`,
+        }),
+        refreshAfter401: async () => {
+          throw new Error("should not refresh on 7");
+        },
+        markBlocked: async () => undefined,
+        loggedOut: async () => false,
+      } as unknown as GatewayHooks["creds"],
+    });
+
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const setupDone = nextJson(ws);
+    ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
+    expect(await setupDone).toEqual({ setupComplete: {} });
+
+    expect(grpcCalls).toHaveLength(2);
+    expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_GRPC_PATH);
+    expect(grpcCalls[0]!.headers["x-goog-user-project"]).toBeUndefined();
+    expect(grpcCalls[0]!.headers.authorization).toBe("Bearer tok-m1-SYNTHETIC_FIXTURE");
+    expect(grpcCalls[1]!.path).toBe(GEMINI_LIVE_GRPC_PATH_V1MAIN);
+    expect(grpcCalls[1]!.headers["x-goog-user-project"]).toBeUndefined();
+    expect(grpcCalls[1]!.headers.authorization).toBe("Bearer tok-m1-SYNTHETIC_FIXTURE");
+    ws.close();
+  });
+
+  test("falls back to x-goog-user-project on project PERMISSION_DENIED when cred.projectId is set", async () => {
+    const token = { value: "" };
+
+    streamHandler = (stream, headers, call) => {
+      if (!headers["x-goog-user-project"]) {
+        stream.respond(
+          {
+            ":status": 200,
+            "content-type": "application/grpc",
+            "grpc-status": "7",
+            "grpc-message": encodeURIComponent("Your application is authenticating by using local Application Default Credentials. Quota project is required."),
+          },
+          { endStream: true },
+        );
+        return;
+      }
+      defaultStreamHandler(stream, headers, call);
+    };
+
+    const g = await boot(token, {
+      members: ["m1"],
+      creds: {
+        get: async (_p: string, identity: string) => ({
+          identity,
+          accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`,
+          projectId: `proj-${identity}`,
+        }),
+        refreshAfter401: async () => {
+          throw new Error("should not refresh on 7");
+        },
+        markBlocked: async () => undefined,
+        loggedOut: async () => false,
+      } as unknown as GatewayHooks["creds"],
+    });
+
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const setupDone = nextJson(ws);
+    ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
+    expect(await setupDone).toEqual({ setupComplete: {} });
+
+    expect(grpcCalls).toHaveLength(2);
+    expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_GRPC_PATH);
+    expect(grpcCalls[0]!.headers["x-goog-user-project"]).toBeUndefined();
+    expect(grpcCalls[1]!.path).toBe(GEMINI_LIVE_GRPC_PATH);
+    expect(grpcCalls[1]!.headers["x-goog-user-project"]).toBe("proj-m1");
+    ws.close();
+  });
+
+  test("surfaces redacted diagnostic in error frame and WS close reason when all PERMISSION_DENIED attempts fail", async () => {
+    const token = { value: "" };
+    const logs: string[] = [];
+    const infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map((a) => String(a)).join(" "));
+    });
+
+    try {
+      streamHandler = (stream, headers) => {
+        const msg = headers["x-goog-user-project"]
+          ? "Caller does not have required permission to use project proj-m1"
+          : "Access denied for account user@example.test on project companion-proj-99 with trace deadbeef01234567";
+        stream.respond(
+          {
+            ":status": 200,
+            "content-type": "application/grpc",
+            "grpc-status": "7",
+            "grpc-message": encodeURIComponent(msg),
+          },
+          { endStream: true },
+        );
+      };
+
+      const g = await boot(token, {
+        app: { target: { kind: "pin", identity: "m1" } },
+        members: ["m1"],
+        creds: {
+          get: async (_p: string, identity: string) => ({
+            identity,
+            accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`,
+            projectId: `proj-${identity}`,
+          }),
+          refreshAfter401: async () => {
+            throw new Error("should not refresh on 7");
+          },
+          markBlocked: async () => undefined,
+          loggedOut: async () => false,
+        } as unknown as GatewayHooks["creds"],
+      });
+
+      const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+        "x-goog-api-key": token.value,
+      });
+      const errorFramePromise = nextJson(ws);
+      const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
+        ws.onclose = (e) => resolve({ code: e.code, reason: e.reason });
+      });
+
+      ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
+
+      const errorFrame = await errorFramePromise;
+      const closed = await closePromise;
+
+      expect(closed.code).toBe(1008);
+      expect(Buffer.byteLength(closed.reason, "utf8")).toBeLessThanOrEqual(123);
+      expect(closed.reason).toContain("permission_denied (project):");
+      expect(closed.reason).not.toContain("user@example.test");
+      expect(closed.reason).not.toContain("companion-proj-99");
+      expect(closed.reason).not.toContain("deadbeef01234567");
+
+      expect(errorFrame).toMatchObject({
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          category: "project",
+        },
+      });
+      const errMsg = String((errorFrame.error as Record<string, unknown>).message ?? "");
+      expect(errMsg).toContain("<email>");
+      expect(errMsg).toContain("<project>");
+      expect(errMsg).toContain("<id>");
+      expect(errMsg).not.toContain("user@example.test");
+      expect(errMsg).not.toContain("companion-proj-99");
+      expect(errMsg).not.toContain("deadbeef01234567");
+      // Primary v1alpha diagnostic must be preserved rather than masked by fallback x-goog-user-project error.
+      expect(errMsg).toContain("Access denied");
+
+      const summaryLog = logs
+        .map((l) => {
+          try {
+            return JSON.parse(l) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .find((entry) => entry?.event === "gemini_live");
+      expect(summaryLog?.grpcDetail).toBe(errMsg);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  test("decodeGrpcMessage, classifyPermissionDenied, and redactGrpcMessage handle percent-encoding, secrets, and length cap", () => {
+    expect(decodeGrpcMessage("Caller%20does%20not%20have%20permission")).toBe("Caller does not have permission");
+    expect(decodeGrpcMessage("100% failed%20badly")).toBe("100% failed badly");
+
+    expect(
+      classifyPermissionDenied(
+        "Caller%20does%20not%20have%20required%20permission%20to%20use%20project%20my-proj-123",
+      ),
+    ).toBe("project");
+    expect(classifyPermissionDenied("Request%20had%20insufficient%20authentication%20scopes.")).toBe("scope");
+    expect(classifyPermissionDenied("unsupported%20model%20requested")).toBe("model");
+    expect(classifyPermissionDenied("service%20disabled%20for%20project")).toBe("project");
+    expect(classifyPermissionDenied("unknown%20refusal")).toBe("other");
+
+    const raw = encodeURIComponent(
+      "Denied for alice@example.test on projects/secret-proj-42 using Bearer tok-SYNTHETIC_FIXTURE and ya29.abc-SYNTHETIC_FIXTURE trace a1b2c3d4e5f6071890ab id 987654321 uuid 12345678-1234-1234-1234-123456789abc",
+    );
+    const redacted = redactGrpcMessage(raw, "secret-proj-42");
+    expect(redacted).not.toContain("alice@example.test");
+    expect(redacted).not.toContain("secret-proj-42");
+    expect(redacted).not.toContain("SYNTHETIC_FIXTURE");
+    expect(redacted).not.toContain("a1b2c3d4e5f6071890ab");
+    expect(redacted).not.toContain("987654321");
+    expect(redacted).not.toContain("12345678-1234-1234-1234-123456789abc");
+    expect(redacted).toContain("<email>");
+    expect(redacted).toContain("<project>");
+    expect(redacted).toContain("<token>");
+    expect(redacted).toContain("<id>");
+    expect(redacted).toContain("<number>");
+
+    const longInput = "permission denied because ".repeat(20);
+    const capped = redactGrpcMessage(longInput);
+    expect(capped.length).toBeLessThanOrEqual(GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS);
+    expect(capped.endsWith("...")).toBe(true);
   });
 });
