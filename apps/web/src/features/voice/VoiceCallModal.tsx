@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Check, Phone, PhoneOff, Plus, UserPlus, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Loader2, Phone, PhoneOff, Play, Plus, Square, UserPlus, Volume2, X } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import { Button } from "@/components/ui/button";
@@ -13,10 +13,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "@/types/api";
 import {
   AURA_PALETTES,
+  filterVoicesForProvider,
+  normalizeVoiceForProvider,
   paletteById,
   pickNextPalette,
   providerLabel,
@@ -62,8 +65,11 @@ function VoiceCallModalBody({
   const initialProvider = providers[0]?.id ?? "grok";
   const [provider, setProvider] = useState<VoiceProviderId>(initialProvider);
   const spec = providers.find((p) => p.id === provider) ?? providers[0];
+  const validCodexVoices = filterVoicesForProvider("codex", codexVoices, providers);
   const voicesForProvider =
-    provider === "codex" && codexVoices.length > 0 ? codexVoices : spec?.voices ?? [];
+    provider === "codex"
+      ? Array.from(new Set([...(spec?.voices ?? []), ...validCodexVoices]))
+      : spec?.voices ?? [];
   const modelsForProvider = spec?.models ?? [];
   const appsForProvider = apps.filter((a) => a.provider === provider && a.state === "active");
 
@@ -73,13 +79,102 @@ function VoiceCallModalBody({
   const [name, setName] = useState<string>("");
   const [paletteId, setPaletteId] = useState<string>(() => pickNextPalette(agents, initialProvider));
 
+  // Voice preview playback state (real backend audio only; never browser speechSynthesis)
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const [previewStatus, setPreviewStatus] = useState<"idle" | "loading" | "playing">("idle");
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const previewSeqRef = useRef(0);
+
+  const stopPreview = useCallback(() => {
+    previewSeqRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    if (audioRef.current) {
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.pause();
+      audioRef.current.src = "";
+      audioRef.current = null;
+    }
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    setPreviewKey(null);
+    setPreviewStatus("idle");
+  }, []);
+
+  // Clean up any active preview audio or in-flight request when the modal closes.
+  useEffect(() => () => stopPreview(), [stopPreview]);
+
   const effectiveModel = modelsForProvider.includes(model)
     ? model
     : spec?.defaultModel ?? modelsForProvider[0] ?? "";
   const effectiveVoice = voicesForProvider.includes(voice)
     ? voice
-    : spec?.defaultVoice ?? voicesForProvider[0] ?? "";
+    : normalizeVoiceForProvider(provider, voice, providers);
   const effectiveApp = appsForProvider.some((a) => a.name === app) ? app : "";
+
+  const handleTogglePreview = useCallback(
+    async (targetProvider: VoiceProviderId, targetVoice: string) => {
+      const key = `${targetProvider}:${targetVoice}`;
+      if (previewKey === key && (previewStatus === "loading" || previewStatus === "playing")) {
+        stopPreview();
+        setPreviewError(null);
+        return;
+      }
+
+      stopPreview();
+      setPreviewError(null);
+      setPreviewKey(key);
+      setPreviewStatus("loading");
+      const seq = previewSeqRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        const blob = await api.getVoicePreview(
+          {
+            provider: targetProvider,
+            voice: targetVoice,
+            identity: targetProvider === provider && effectiveApp ? effectiveApp : undefined,
+          },
+          controller.signal,
+        );
+        if (previewSeqRef.current !== seq) return;
+        const objectUrl = URL.createObjectURL(blob);
+        objectUrlRef.current = objectUrl;
+        const audio = new Audio(objectUrl);
+        audioRef.current = audio;
+        audio.onended = () => {
+          if (previewSeqRef.current !== seq) return;
+          stopPreview();
+        };
+        audio.onerror = () => {
+          if (previewSeqRef.current !== seq) return;
+          stopPreview();
+          setPreviewError(`Could not play audio preview for ${targetVoice}.`);
+        };
+        setPreviewStatus("playing");
+        await audio.play();
+      } catch (err) {
+        if (previewSeqRef.current !== seq) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        stopPreview();
+        const detail =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : `Voice preview failed for ${targetVoice}.`;
+        setPreviewError(detail);
+      }
+    },
+    [effectiveApp, previewKey, previewStatus, provider, stopPreview],
+  );
 
   // Filter out any selected IDs that are already in call or no longer exist
   const validSelectedIds = selectedIds.filter(
@@ -95,12 +190,16 @@ function VoiceCallModalBody({
   };
 
   const handleProviderChange = (next: VoiceProviderId) => {
+    stopPreview();
+    setPreviewError(null);
     setProvider(next);
     const nextSpec = providers.find((p) => p.id === next);
     if (nextSpec) {
       setModel(nextSpec.defaultModel);
       const nextVoices =
-        next === "codex" && codexVoices.length > 0 ? codexVoices : nextSpec.voices;
+        next === "codex"
+          ? Array.from(new Set([...nextSpec.voices, ...validCodexVoices]))
+          : nextSpec.voices;
       setVoice(nextVoices[0] ?? nextSpec.defaultVoice);
     }
     setApp("");
@@ -125,6 +224,8 @@ function VoiceCallModalBody({
     setSelectedIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
     setName("");
     setPaletteId(pickNextPalette([...agents, created], provider));
+    stopPreview();
+    setPreviewError(null);
     setShowNewAgentForm(false);
   };
 
@@ -171,7 +272,13 @@ function VoiceCallModalBody({
               type="button"
               data-slot="voice-call-new-agent-toggle"
               aria-expanded={showNewAgentForm}
-              onClick={() => setShowNewAgentForm((v) => !v)}
+              onClick={() => {
+                if (showNewAgentForm) {
+                  stopPreview();
+                  setPreviewError(null);
+                }
+                setShowNewAgentForm((v) => !v);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 text-xs font-medium text-zinc-100 transition hover:border-white/30 hover:bg-white/15"
             >
               {showNewAgentForm ? (
@@ -258,7 +365,7 @@ function VoiceCallModalBody({
                       </span>
                       <span className="block truncate text-xs text-zinc-400">
                         {providerLabel(agent.provider)} &middot; {shortModelName(agent.model)} &middot;{" "}
-                        {agent.voice}
+                        {normalizeVoiceForProvider(agent.provider, agent.voice, providers)}
                       </span>
                     </span>
                   </label>
@@ -317,42 +424,159 @@ function VoiceCallModalBody({
               </select>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="call-new-model" className="text-xs text-zinc-300">
-                  Model
+            <div className="space-y-1.5">
+              <Label htmlFor="call-new-model" className="text-xs text-zinc-300">
+                Model
+              </Label>
+              <select
+                id="call-new-model"
+                value={effectiveModel}
+                onChange={(e) => setModel(e.target.value)}
+                className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35"
+              >
+                {modelsForProvider.map((m) => (
+                  <option key={m} value={m}>
+                    {shortModelName(m)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label className="text-xs text-zinc-300">
+                  Voice <span className="font-normal text-zinc-400">({effectiveVoice})</span>
                 </Label>
-                <select
-                  id="call-new-model"
-                  value={effectiveModel}
-                  onChange={(e) => setModel(e.target.value)}
-                  className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35"
-                >
-                  {modelsForProvider.map((m) => (
-                    <option key={m} value={m}>
-                      {shortModelName(m)}
-                    </option>
-                  ))}
-                </select>
+                {(() => {
+                  const selectedPreviewKey = `${provider}:${effectiveVoice}`;
+                  const isSelectedLoading = previewKey === selectedPreviewKey && previewStatus === "loading";
+                  const isSelectedPlaying = previewKey === selectedPreviewKey && previewStatus === "playing";
+                  return (
+                    <button
+                      type="button"
+                      data-slot="voice-preview-selected-btn"
+                      onClick={() => void handleTogglePreview(provider, effectiveVoice)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium transition",
+                        isSelectedPlaying
+                          ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                          : isSelectedLoading
+                            ? "border-sky-400/40 bg-sky-500/15 text-sky-100"
+                            : "border-white/15 bg-white/8 text-zinc-200 hover:border-white/30 hover:bg-white/15",
+                      )}
+                    >
+                      {isSelectedLoading ? (
+                        <>
+                          <Loader2 className="size-3 animate-spin" aria-hidden />
+                          Generating...
+                        </>
+                      ) : isSelectedPlaying ? (
+                        <>
+                          <Square className="size-2.5 fill-current" aria-hidden />
+                          Stop preview
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="size-3" aria-hidden />
+                          Preview {effectiveVoice}
+                        </>
+                      )}
+                    </button>
+                  );
+                })()}
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="call-new-voice" className="text-xs text-zinc-300">
-                  Voice
-                </Label>
-                <select
-                  id="call-new-voice"
-                  value={effectiveVoice}
-                  onChange={(e) => setVoice(e.target.value)}
-                  className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35"
-                >
-                  {voicesForProvider.map((v) => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
+              <div
+                role="radiogroup"
+                aria-label="Voice"
+                data-slot="voice-picker-grid"
+                className="grid grid-cols-2 gap-1.5"
+              >
+                {voicesForProvider.map((v) => {
+                  const isPicked = v === effectiveVoice;
+                  const itemKey = `${provider}:${v}`;
+                  const isLoading = previewKey === itemKey && previewStatus === "loading";
+                  const isPlaying = previewKey === itemKey && previewStatus === "playing";
+                  return (
+                    <div
+                      key={v}
+                      data-slot="voice-picker-option"
+                      data-voice={v}
+                      data-selected={isPicked ? "true" : "false"}
+                      className={cn(
+                        "flex items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 transition",
+                        isPlaying
+                          ? "border-emerald-400/55 bg-emerald-500/15 text-white"
+                          : isPicked
+                            ? "border-white/50 bg-white/12 text-white"
+                            : "border-white/12 bg-zinc-950/80 text-zinc-300 hover:border-white/25 hover:bg-white/[0.06]",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={isPicked}
+                        onClick={() => setVoice(v)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium"
+                      >
+                        <span
+                          aria-hidden
+                          className={cn(
+                            "flex size-3.5 shrink-0 items-center justify-center rounded-full border",
+                            isPicked
+                              ? "border-white bg-white text-zinc-950"
+                              : "border-white/30 bg-transparent text-transparent",
+                          )}
+                        >
+                          <Check className="size-2.5 stroke-[3]" />
+                        </span>
+                        <span className="truncate">{v}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-slot="voice-preview-btn"
+                        data-voice={v}
+                        aria-label={
+                          isLoading
+                            ? `Cancel ${v} preview`
+                            : isPlaying
+                              ? `Stop ${v} preview`
+                              : `Play ${v} preview`
+                        }
+                        title={isPlaying ? `Stop ${v}` : `Preview ${v}`}
+                        onClick={() => void handleTogglePreview(provider, v)}
+                        className={cn(
+                          "inline-flex size-6 shrink-0 items-center justify-center rounded-md border transition",
+                          isPlaying
+                            ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35"
+                            : isLoading
+                              ? "border-sky-400/45 bg-sky-500/20 text-sky-100"
+                              : "border-white/15 bg-white/5 text-zinc-300 hover:border-white/35 hover:bg-white/15 hover:text-white",
+                        )}
+                      >
+                        {isLoading ? (
+                          <Loader2 className="size-3 animate-spin" aria-hidden />
+                        ) : isPlaying ? (
+                          <Square className="size-2.5 fill-current" aria-hidden />
+                        ) : (
+                          <Play className="size-3 fill-current" aria-hidden />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
+
+              {previewError ? (
+                <p
+                  role="alert"
+                  data-slot="voice-preview-error"
+                  className="rounded-md border border-red-400/35 bg-red-500/12 px-2.5 py-1.5 text-xs text-red-200"
+                >
+                  {previewError}
+                </p>
+              ) : null}
             </div>
 
             {appsForProvider.length > 0 ? (
@@ -425,7 +649,11 @@ function VoiceCallModalBody({
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => setShowNewAgentForm(false)}
+                onClick={() => {
+                  stopPreview();
+                  setPreviewError(null);
+                  setShowNewAgentForm(false);
+                }}
                 className="text-zinc-300 hover:bg-white/10 hover:text-white"
               >
                 Cancel
