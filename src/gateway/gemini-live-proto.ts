@@ -1875,6 +1875,10 @@ export interface DecodedStreamVoiceResponse {
     method?: number;
     isCancel?: boolean;
   };
+  event?: {
+    eventName: string;
+    attributes?: Record<string, string>;
+  };
   voiceTranscript?: {
     text: string;
     seq?: number;
@@ -1901,12 +1905,22 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
   const frameTypes: string[] = [];
   const out: DecodedStreamVoiceResponse = { frameTypes };
   for (const rf of decodeFields(buf)) {
-    if (rf.field !== 1 || !rf.bytes) continue;
+    if (rf.field !== 1 || !rf.bytes) {
+      frameTypes.push(`resp_field_${rf.field}`);
+      continue;
+    }
     for (const sf of decodeFields(rf.bytes)) {
       switch (sf.field) {
         case 1:
           if (sf.bytes && sf.bytes.byteLength > 0) {
-            out.voiceAudio = sf.bytes;
+            if (out.voiceAudio) {
+              const merged = new Uint8Array(out.voiceAudio.byteLength + sf.bytes.byteLength);
+              merged.set(out.voiceAudio, 0);
+              merged.set(sf.bytes, out.voiceAudio.byteLength);
+              out.voiceAudio = merged;
+            } else {
+              out.voiceAudio = sf.bytes;
+            }
             frameTypes.push("voice_audio");
           }
           break;
@@ -1956,7 +1970,31 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
           }
           break;
         case 4:
-          frameTypes.push("event");
+          if (sf.bytes) {
+            let eventName = "";
+            let attributes: Record<string, string> | undefined;
+            for (const ef of decodeFields(sf.bytes)) {
+              if (ef.field === 1 && ef.bytes) {
+                eventName = textDecoder.decode(ef.bytes);
+              } else if (ef.field === 2 && ef.bytes) {
+                let k = "";
+                let v = "";
+                for (const af of decodeFields(ef.bytes)) {
+                  if (af.field === 1 && af.bytes) k = textDecoder.decode(af.bytes);
+                  else if (af.field === 2 && af.bytes) v = textDecoder.decode(af.bytes);
+                }
+                if (k) {
+                  attributes ??= {};
+                  attributes[k] = v;
+                }
+              }
+            }
+            out.event = { eventName, ...(attributes ? { attributes } : {}) };
+            const safeName = eventName.replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 48);
+            frameTypes.push(safeName ? `event:${safeName}` : "event");
+          } else {
+            frameTypes.push("event");
+          }
           break;
         case 5:
           frameTypes.push("voice_chat");
@@ -2027,6 +2065,7 @@ export function encodeStreamVoiceResponse(msg: {
   voiceAudio?: Uint8Array;
   status?: { state: number; failureReason?: number; message?: string; attempt?: number; maxAttempts?: number; cascadeId?: string };
   languageServerCall?: { callId: number | bigint; method?: number; isCancel?: boolean };
+  event?: { eventName: string; attributes?: Record<string, string> };
   voiceTranscript?: { text: string; seq?: number; audioMs?: number };
   userSpeech?: { text: string; seq?: number; interim?: boolean };
   clearAudio?: boolean;
@@ -2056,6 +2095,19 @@ export function encodeStreamVoiceResponse(msg: {
       lc.writeMessage(2, startW.finish());
     }
     sw.writeMessage(3, lc.finish());
+  }
+  if (msg.event) {
+    const ev = new ProtoWriter();
+    if (msg.event.eventName) ev.writeString(1, msg.event.eventName);
+    if (msg.event.attributes) {
+      for (const [k, v] of Object.entries(msg.event.attributes)) {
+        const entry = new ProtoWriter();
+        if (k) entry.writeString(1, k);
+        if (v) entry.writeString(2, v);
+        ev.writeMessage(2, entry.finish());
+      }
+    }
+    sw.writeMessage(4, ev.finish());
   }
   if (msg.voiceTranscript) {
     const vt = new ProtoWriter();

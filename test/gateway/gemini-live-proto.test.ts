@@ -544,6 +544,7 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
       voiceAudio: audioOut,
       status: { state: STREAM_VOICE_STATE.LISTENING, cascadeId: "casc-SYNTHETIC_FIXTURE" },
       languageServerCall: { callId: 9, method: STREAM_VOICE_LS_METHOD.GET_CASCADE_MODEL_CONFIG_DATA },
+      event: { eventName: "voice_turn", attributes: { stage: "speaking" } },
       voiceTranscript: { text: "hi back", seq: 1, audioMs: 420 },
       userSpeech: { text: "hello", seq: 1, interim: false },
       clearAudio: true,
@@ -553,6 +554,7 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     const decodedResp = decodeStreamVoiceResponse(respBytes);
     expect(decodedResp.voiceAudio).toEqual(audioOut);
     expect(decodedResp.status).toEqual({ state: STREAM_VOICE_STATE.LISTENING, failureReason: 0, cascadeId: "casc-SYNTHETIC_FIXTURE" });
+    expect(decodedResp.event).toEqual({ eventName: "voice_turn", attributes: { stage: "speaking" } });
     expect(decodedResp.voiceTranscript).toEqual({ text: "hi back", seq: 1, audioMs: 420 });
     expect(decodedResp.userSpeech).toEqual({ text: "hello", seq: 1 });
     expect(decodedResp.clearAudio).toBe(true);
@@ -562,6 +564,7 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
       "voice_audio",
       "status:LISTENING",
       "ls_call:GET_CASCADE_MODEL_CONFIG_DATA",
+      "event:voice_turn",
       "voice_transcript",
       "user_speech",
       "clear_audio",

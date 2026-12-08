@@ -53,6 +53,13 @@ export const GEMINI_LIVE_SETUP_TIMEOUT_MS = 15_000;
  * before emitting `setupComplete` if upstream stays open without sending `LISTENING`.
  */
 export const GEMINI_LIVE_STREAM_VOICE_READY_GRACE_MS = 250;
+/**
+ * Idle settle window after the last `StreamVoice` assistant output chunk
+ * (`voice_audio`, `voice_transcript`, or `audio_timing`) before emitting
+ * `serverContent.turnComplete`. `StreamVoice` has no dedicated turn-complete
+ * wire frame; `AudioTiming` reports per-chunk timing, not turn completion.
+ */
+export const GEMINI_LIVE_STREAM_VOICE_TURN_IDLE_MS = 600;
 /** Short in-memory hold recorded on gRPC 8 RESOURCE_EXHAUSTED for Gemini Live only. */
 export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
 /** Max buffered client frames while awaiting upstream `setupComplete`. */
@@ -80,6 +87,8 @@ export interface GeminiLiveOptions {
   setupTimeoutMs?: number;
   /** Override `StreamVoice` post-200 ready grace window in milliseconds (default 250 ms). */
   streamVoiceReadyGraceMs?: number;
+  /** Override `StreamVoice` assistant turn idle settle window in milliseconds (default 600 ms). */
+  streamVoiceTurnIdleMs?: number;
 }
 
 export interface GeminiLiveSocket {
@@ -132,6 +141,14 @@ export interface GeminiLiveSession {
   logged: boolean;
   /** Active timeout handle while awaiting `setup` or `setupComplete`. */
   setupTimer?: ReturnType<typeof setTimeout>;
+  /** True while a `StreamVoice` assistant turn has streamed output awaiting idle turn completion. */
+  streamVoiceTurnActive: boolean;
+  /** Active `StreamVoice` assistant turn sequence number when reported by upstream. */
+  streamVoiceTurnSeq?: number;
+  /** Active idle settle timer for emitting `turnComplete` on `StreamVoice` turns. */
+  streamVoiceTurnTimer?: ReturnType<typeof setTimeout>;
+  /** Last final `user_speech` emitted on `StreamVoice`, used to deduplicate repeats. */
+  lastStreamVoiceUserSpeech?: { seq?: number; text: string };
 }
 
 const liveSessions = new Set<GeminiLiveSession>();
@@ -185,6 +202,13 @@ function clearSetupTimer(s: GeminiLiveSession): void {
   if (s.setupTimer !== undefined) {
     clearTimeout(s.setupTimer);
     s.setupTimer = undefined;
+  }
+}
+
+function clearStreamVoiceTurnTimer(s: GeminiLiveSession): void {
+  if (s.streamVoiceTurnTimer !== undefined) {
+    clearTimeout(s.streamVoiceTurnTimer);
+    s.streamVoiceTurnTimer = undefined;
   }
 }
 
@@ -510,6 +534,9 @@ function closeSession(
   s.pendingClientFrames.length = 0;
   s.pendingClientBytes = 0;
   clearSetupTimer(s);
+  clearStreamVoiceTurnTimer(s);
+  s.streamVoiceTurnActive = false;
+  s.streamVoiceTurnSeq = undefined;
   liveSessions.delete(s);
   teardownUpstream(s);
   if (errorFrame) {
@@ -578,6 +605,7 @@ export function createGeminiLiveSession(
     receivedFrameTypes: [],
     lsCallMethods: [],
     logged: false,
+    streamVoiceTurnActive: false,
   };
 }
 
@@ -709,6 +737,9 @@ export function geminiLiveClose(ws: GeminiLiveSocket, _code?: number): void {
   s.pendingClientFrames.length = 0;
   s.pendingClientBytes = 0;
   clearSetupTimer(s);
+  clearStreamVoiceTurnTimer(s);
+  s.streamVoiceTurnActive = false;
+  s.streamVoiceTurnSeq = undefined;
   liveSessions.delete(s);
   teardownUpstream(s);
   logSessionMetadata(s, "ok");
@@ -784,6 +815,9 @@ function attemptUpstreamStream(
       settled = true;
       clearTimeout(attemptTimer);
       clearReadyGraceTimer();
+      clearStreamVoiceTurnTimer(s);
+      s.streamVoiceTurnActive = false;
+      s.streamVoiceTurnSeq = undefined;
       if (stream) {
         try {
           if (!stream.destroyed) stream.close();
@@ -826,6 +860,33 @@ function attemptUpstreamStream(
       }
       resolve({ kind: "established", client: client!, stream: stream!, splitter });
       return true;
+    };
+
+    const flushStreamVoiceTurnComplete = (sendNow: boolean): string | undefined => {
+      if (!s.streamVoiceTurnActive) return undefined;
+      clearStreamVoiceTurnTimer(s);
+      s.streamVoiceTurnActive = false;
+      s.streamVoiceTurnSeq = undefined;
+      s.turns += 1;
+      const msg = JSON.stringify({ serverContent: { turnComplete: true } });
+      if (sendNow && established && !isClosed(s)) {
+        try {
+          s.client?.send(msg);
+        } catch {
+          closeSession(s, 1011, "client send failed", "client_send_error");
+        }
+      }
+      return msg;
+    };
+
+    const armStreamVoiceTurnTimer = (): void => {
+      clearStreamVoiceTurnTimer(s);
+      const idleMs = Math.max(0, s.options.streamVoiceTurnIdleMs ?? GEMINI_LIVE_STREAM_VOICE_TURN_IDLE_MS);
+      s.streamVoiceTurnTimer = setTimeout(() => {
+        s.streamVoiceTurnTimer = undefined;
+        if (s.h2Stream !== stream || isClosed(s) || !established) return;
+        flushStreamVoiceTurnComplete(true);
+      }, idleMs);
     };
 
     const attemptTimer = setTimeout(() => {
@@ -970,7 +1031,20 @@ function attemptUpstreamStream(
           }
 
           const outMessages: string[] = [];
+          const incomingSeq = sv.voiceTranscript?.seq ?? sv.audioTiming?.seq;
+          if (
+            s.streamVoiceTurnActive &&
+            incomingSeq !== undefined &&
+            s.streamVoiceTurnSeq !== undefined &&
+            incomingSeq !== s.streamVoiceTurnSeq
+          ) {
+            const completed = flushStreamVoiceTurnComplete(false);
+            if (completed) outMessages.push(completed);
+          }
+
+          let hasAssistantOutput = false;
           if (sv.voiceAudio && sv.voiceAudio.byteLength > 0) {
+            hasAssistantOutput = true;
             s.audioBytesOut += sv.voiceAudio.byteLength;
             outMessages.push(
               JSON.stringify({
@@ -981,7 +1055,11 @@ function attemptUpstreamStream(
                       {
                         inlineData: {
                           mimeType: "audio/pcm;rate=24000",
-                          data: Buffer.from(sv.voiceAudio).toString("base64"),
+                          data: Buffer.from(
+                            sv.voiceAudio.buffer,
+                            sv.voiceAudio.byteOffset,
+                            sv.voiceAudio.byteLength,
+                          ).toString("base64"),
                         },
                       },
                     ],
@@ -991,6 +1069,7 @@ function attemptUpstreamStream(
             );
           }
           if (sv.voiceTranscript?.text) {
+            hasAssistantOutput = true;
             outMessages.push(
               JSON.stringify({
                 serverContent: {
@@ -999,24 +1078,40 @@ function attemptUpstreamStream(
               }),
             );
           }
-          if (sv.userSpeech?.text) {
-            outMessages.push(
-              JSON.stringify({
-                serverContent: {
-                  inputTranscription: {
-                    text: sv.userSpeech.text,
-                    finished: !sv.userSpeech.interim,
+          if (sv.audioTiming && (s.streamVoiceTurnActive || (sv.audioTiming.audioMs ?? 0) > 0)) {
+            // AudioTiming is per-chunk playback timing (not turn completion); extend the idle settle window.
+            hasAssistantOutput = true;
+          }
+          if (sv.userSpeech?.text && !sv.userSpeech.interim) {
+            const trimmedSpeech = sv.userSpeech.text.trim();
+            const isDuplicate =
+              s.lastStreamVoiceUserSpeech !== undefined &&
+              s.lastStreamVoiceUserSpeech.seq === sv.userSpeech.seq &&
+              s.lastStreamVoiceUserSpeech.text === trimmedSpeech;
+            if (trimmedSpeech && !isDuplicate) {
+              s.lastStreamVoiceUserSpeech = { seq: sv.userSpeech.seq, text: trimmedSpeech };
+              outMessages.push(
+                JSON.stringify({
+                  serverContent: {
+                    inputTranscription: {
+                      text: sv.userSpeech.text,
+                      finished: true,
+                    },
                   },
-                },
-              }),
-            );
+                }),
+              );
+            }
           }
           if (sv.clearAudio) {
+            clearStreamVoiceTurnTimer(s);
+            s.streamVoiceTurnActive = false;
+            s.streamVoiceTurnSeq = undefined;
+            hasAssistantOutput = false;
             outMessages.push(JSON.stringify({ serverContent: { interrupted: true } }));
           }
-          if (sv.audioTiming) {
-            s.turns += 1;
-            outMessages.push(JSON.stringify({ serverContent: { turnComplete: true } }));
+          if (hasAssistantOutput) {
+            s.streamVoiceTurnActive = true;
+            if (incomingSeq !== undefined) s.streamVoiceTurnSeq = incomingSeq;
           }
 
           if (!established) {
@@ -1043,6 +1138,7 @@ function attemptUpstreamStream(
               sv.ackMicSeq !== undefined;
             if (ready) {
               if (!markStreamVoiceEstablished(outMessages)) return;
+              if (s.streamVoiceTurnActive) armStreamVoiceTurnTimer();
             } else {
               for (const outMsg of outMessages) extraServerMessages.push(outMsg);
             }
@@ -1054,6 +1150,13 @@ function attemptUpstreamStream(
                 closeSession(s, 1011, "client send failed", "client_send_error");
                 return;
               }
+            }
+            if (hasAssistantOutput && s.streamVoiceTurnActive) {
+              armStreamVoiceTurnTimer();
+            }
+            if (sv.status?.state === STREAM_VOICE_STATE.LISTENING && s.streamVoiceTurnActive) {
+              flushStreamVoiceTurnComplete(true);
+              if (isClosed(s)) return;
             }
             if (sv.status?.state === STREAM_VOICE_STATE.FAILED) {
               const reasonName = STREAM_VOICE_FAILURE_REASON_NAME[sv.status.failureReason] ?? "OTHER";
@@ -1071,6 +1174,8 @@ function attemptUpstreamStream(
               return;
             }
             if (sv.status?.state === STREAM_VOICE_STATE.STOPPING) {
+              flushStreamVoiceTurnComplete(true);
+              if (isClosed(s)) return;
               closeSession(s, 1000, "stream stopped", "ok", GRPC_OK);
               return;
             }
@@ -1149,6 +1254,10 @@ function attemptUpstreamStream(
       } else if (s.h2Stream === stream) {
         const wsCode = wsCloseCodeForGrpc(grpcStatus);
         const status = grpcStatus === undefined || grpcStatus === GRPC_OK ? "ok" : "upstream_error";
+        if (attemptOpts.protocol === "stream-voice" && status === "ok" && s.streamVoiceTurnActive) {
+          flushStreamVoiceTurnComplete(true);
+          if (isClosed(s)) return;
+        }
         closeSession(s, wsCode, status === "ok" ? "stream ended" : "upstream error", status, grpcStatus ?? GRPC_OK);
       }
     });
