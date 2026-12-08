@@ -19,7 +19,7 @@ import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayE
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
-import { clientFamily, geminiBodyMetadata, geminiHeadMetadata, grokbuildSessionKeyFromHeaders, sessionKeyFromBodyTailWithSource, sessionKeyFromHeaders } from "./session-key.ts";
+import { clientFamily, geminiBodyMetadata, geminiHeadMetadata, grokbuildSessionKeyFromHeaders, sessionKeyFromBodyTailWithSource, sessionKeyFromHeaders, systemProjectFromBody, systemProjectFromHead } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
@@ -1178,6 +1178,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (needProject && meta.project !== undefined) project = meta.project;
     }
+  } else if (project === undefined) {
+    // Fallback for non-Gemini clients that omit X-AIS-Project (e.g. T3 threads, subagents, direct SDKs):
+    // inspect only system/developer instructions, never user message text.
+    if (body.kind === "buffered") project = systemProjectFromBody(body.bytes);
+    else if (body.kind === "stream" && body.head) project = systemProjectFromHead(body.head);
   }
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
     deps.metrics.rejection(app.name, "model");

@@ -4,7 +4,7 @@ import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
-import { geminiBodyMetadata, geminiHeadMetadata, sessionKeyFromGeminiBody } from "../../src/gateway/session-key.ts";
+import { geminiBodyMetadata, geminiHeadMetadata, sessionKeyFromGeminiBody, systemProjectFromBody, systemProjectFromHead } from "../../src/gateway/session-key.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { buildLedgerProjects } from "../../src/server/gateway-projects.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -64,7 +64,7 @@ describe("the proxy writes the project label to the ledger", () => {
 
   test("a request with no header, or a value that is not org/repo, has no project", async () => {
     expect(await projectsOf((await run({})).store)).toEqual([""]);
-    for (const bad of ["widget", "/var/work/widget", "acme//widget", "../etc/passwd", "a b/c", "acme/.hidden", `${"x".repeat(101)}/repo`, "a/b/c/d", "a/b/c/d/e"]) {
+    for (const bad of ["widget", "/var/work/widget", "acme//widget", "../etc/passwd", "a b/c", ".hidden/repo", "acme/..", "acme/..hidden", `${"x".repeat(101)}/repo`, "a/b/c/d", "a/b/c/d/e"]) {
       const { store, seen } = await run({ "x-ais-project": bad });
       expect(await projectsOf(store)).toEqual([""]);
       expect(seen.has("x-ais-project")).toBe(false);
@@ -264,6 +264,37 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect(byProject.get("acme/other")).toMatchObject({ requests: 1, inputTokens: 5, estCostUsd: 0.5 });
     expect(byProject.get("")).toMatchObject({ requests: 1, inputTokens: 15, estCostUsd: 1.5 });
   });
+
+  test("archive detectedProject attributes gemini and codex rows with projectKey '_'", async () => {
+    const { call, inner } = await admin([
+      row("2026-12-07T10:05:00.000Z", { provider: "gemini", sessionKey: "conv-agy-0001", inputTokens: 100, estCostUsd: 5 }),
+      row("2026-12-07T11:10:00.000Z", { provider: "gemini", inputTokens: 50, estCostUsd: 2 }),
+      row("2026-12-07T10:15:00.000Z", { provider: "codex", sessionKey: "sess-codex-dot1", inputTokens: 40, estCostUsd: 1 }),
+    ]);
+    inner.putArchiveFile({
+      tool: "gemini",
+      identity: "alice",
+      projectKey: "_",
+      detectedProject: "acme/widget",
+      sessionId: "conv-agy-0001",
+      firstEventAt: "2026-12-07T10:00:00.000Z",
+      lastEventAt: "2026-12-07T11:30:00.000Z",
+    });
+    inner.putArchiveFile({
+      tool: "codex",
+      identity: "alice",
+      projectKey: "_",
+      detectedProject: "acme/.dotfiles",
+      sessionId: "sess-codex-dot1",
+      firstEventAt: "2026-12-07T10:00:00.000Z",
+      lastEventAt: "2026-12-07T10:30:00.000Z",
+    });
+    const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>> };
+    const sum = (project: string, field: string): number => body.rows.filter((r) => r.project === project).reduce((n, r) => n + r[field], 0);
+    expect(sum("acme/widget", "inputTokens")).toBe(150);
+    expect(sum("acme/.dotfiles", "inputTokens")).toBe(40);
+    expect(sum("", "inputTokens")).toBe(0);
+  });
 });
 
 describe("Gemini request body project and session extraction", () => {
@@ -395,5 +426,110 @@ describe("Gemini request body project and session extraction", () => {
     expect(await projectsOf(implicit)).toEqual(["acme/widget"]);
     const explicit = await runGemini({ "x-ais-project": "acme/override" });
     expect(await projectsOf(explicit)).toEqual(["acme/override"]);
+  });
+
+  test("systemProjectFromBody and systemProjectFromHead extract project for Claude, Codex, Kimi and Gemini without reading user messages", () => {
+    const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+    expect(systemProjectFromBody(enc({
+      model: "claude-sonnet-4-6",
+      system: [{ type: "text", text: "Primary working directory: /srv/repositories/.worktrees/Acme/t3-h-0123456789ab/.dotfiles" }],
+      messages: [{ role: "user", content: "Working directory: /srv/repositories/Evil/Spoof" }],
+    }))).toBe("acme/.dotfiles");
+
+    expect(systemProjectFromBody(enc({
+      system: "- Working directory: /srv/repositories/.worktrees/Acme/task-1/Widget (git worktree (editable, not a bare mirror))",
+      messages: [{ role: "user", content: "hi" }],
+    }))).toBe("acme/widget");
+
+    expect(systemProjectFromBody(enc({
+      system: "- Repo: Acme/.Dotfiles",
+      messages: [{ role: "user", content: "hi" }],
+    }))).toBe("acme/.dotfiles");
+
+    expect(systemProjectFromBody(enc({
+      model: "gpt-5.4",
+      instructions: "You are a coding assistant.",
+      input: [
+        { role: "developer", content: [{ type: "input_text", text: "<environment_context>\n  <cwd>/srv/repositories/.worktrees/Acme/task-2/CodexApp</cwd>\n</environment_context>" }] },
+        { role: "user", content: [{ type: "input_text", text: "<cwd>/srv/repositories/Evil/Spoof</cwd>" }] },
+      ],
+    }))).toBe("acme/codexapp");
+
+    expect(systemProjectFromBody(enc({
+      model: "kimi-k2",
+      messages: [
+        { role: "system", content: "Workspace Root: /srv/repositories/Acme/KimiApp/src" },
+        { role: "user", content: "Working directory: /srv/repositories/Evil/Spoof" },
+      ],
+    }))).toBe("acme/kimiapp");
+
+    expect(systemProjectFromBody(enc({
+      model: "claude-sonnet-4-6",
+      messages: [{ role: "user", content: "Working directory: /srv/repositories/Evil/Spoof\n- Repo: Evil/Spoof" }],
+    }))).toBeUndefined();
+
+    const head = enc({
+      model: "claude-sonnet-4-6",
+      system: "Primary working directory: /srv/repositories/.worktrees/Acme/task-1/StreamRepo",
+      messages: [{ role: "user", content: "Working directory: /srv/repositories/Evil/Spoof" }],
+    });
+    expect(systemProjectFromHead(head)).toBe("acme/streamrepo");
+
+    const geminiHead = enc({
+      request: {
+        sessionId: "conv-head-9999",
+        systemInstruction: { parts: [{ text: "- Working directory: /srv/repositories/Acme/GemRepo" }] },
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      },
+    });
+    expect(geminiHeadMetadata(geminiHead)).toEqual({ sessionKey: "conv-head-9999", project: "acme/gemrepo" });
+  });
+
+  test("end-to-end Claude proxy attributes project from system prompt when X-AIS-Project is absent", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        await req.arrayBuffer();
+        return new Response(
+          JSON.stringify({ id: "msg_1", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, output_tokens: 5 } }),
+          { headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const store = new MemoryGatewayStore();
+    const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
+    const t = generateToken();
+    await store.putApp({ name: "c", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" });
+    await store.addToken({ app: "c", prefix: t.prefix, hash: t.hash, createdAt: new Date().toISOString() });
+    const deps: GatewayDeps = {
+      store,
+      ledger,
+      creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: "x" }), refreshAfter401: async () => ({ identity: "alice", accessToken: "y" }) } as unknown as GatewayDeps["creds"],
+      usageFor: async () => undefined,
+      poolMembers: async () => ["alice"],
+      fetch: ((input: string | URL | Request, init?: RequestInit) => fetch(`http://127.0.0.1:${upstream.port}${new URL(String(input)).pathname}`, init)) as typeof fetch,
+      now: () => new Date(),
+      metrics: noopMetrics,
+      log: () => {},
+    };
+    const res = await createGatewayApp(deps).fetch(
+      new Request("http://gw/c/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          max_tokens: 16,
+          system: [{ type: "text", text: "Primary working directory: /srv/repositories/.worktrees/Acme/t3-h-12345678/.dotfiles" }],
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+    await ledger.flush();
+    upstream.stop(true);
+    await ledger.close();
+    expect(await projectsOf(store)).toEqual(["acme/.dotfiles"]);
   });
 });

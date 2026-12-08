@@ -1,5 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { stat, type FileHandle } from "node:fs/promises";
+import { projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
+import { validProjectLabel } from "../../shared/project-label.ts";
+import { metadataFromSystemText } from "../session-key.ts";
 import { partObjectKey, walkTranscripts, type TranscriptFile } from "./classify.ts";
 import type { NodeProgress, PartRecord, TranscriptFileRow, TranscriptIndex } from "./index-store.ts";
 import { ObjectStoreError, type ObjectStore } from "./object-store.ts";
@@ -42,6 +45,8 @@ const HEAD_BYTES = 4096;
 const MAX_LINE_BYTES = MAX_PART_PLAIN_BYTES;
 /** Bytes of a part that the event time scan decodes at each end. */
 const TIME_WINDOW_BYTES = 64 * 1024;
+/** Bytes of a part that the project detector decodes when a file has no detected project yet. */
+const PROJECT_SCAN_BYTES = 128 * 1024;
 /** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */
 const PG_TIMEOUT_MS = 60_000;
 const MAX_RETRY_MS = 15 * 60_000;
@@ -114,12 +119,13 @@ export function safeError(err: unknown): string {
 
 const trackKey = (r: { tool: string; identity: string; projectKey: string; sessionId: string }): string => `${r.tool}\u0000${r.identity}\u0000${r.projectKey}\u0000${r.sessionId}`;
 
-/** The time of the first line that has a `timestamp` (Claude and Codex both write one). */
+/** The time of the first line that has a `timestamp`, `created_at` or `createdAt` (Claude, Codex and Antigravity/Gemini). */
 function eventTimeOf(lines: string[]): number | null {
   for (const line of lines) {
-    if (!line.includes("\"timestamp\"")) continue;
+    if (!line.includes("\"timestamp\"") && !line.includes("\"created_at\"") && !line.includes("\"createdAt\"")) continue;
     try {
-      const t = (JSON.parse(line) as { timestamp?: unknown }).timestamp;
+      const obj = JSON.parse(line) as { timestamp?: unknown; created_at?: unknown; createdAt?: unknown };
+      const t = obj.timestamp ?? obj.created_at ?? obj.createdAt;
       const ms = typeof t === "string" || typeof t === "number" ? new Date(t).getTime() : NaN;
       if (Number.isFinite(ms) && ms > 0 && ms < 4_102_444_800_000) return ms;
     } catch {
@@ -127,6 +133,107 @@ function eventTimeOf(lines: string[]): number | null {
     }
   }
   return null;
+}
+
+const TRANSCRIPT_CWD_KEYS = ["cwd", "workingDirectory", "working_directory", "workdir", "workDir", "workspace", "workspacePath", "projectRoot", "repoRoot"] as const;
+const TRANSCRIPT_NESTED_KEYS = ["payload", "info", "meta", "metadata", "session", "context", "environment"] as const;
+const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory"] as const;
+const CANONICAL_REPO_PATH_RE = /(?:\/[^\s"'<>()`]+)*\/(?:\.worktrees\/[^./\s"'<>()`]+\/[^/\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*|repositories\/[^./\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*)/g;
+
+function unquoteArgValue(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  let v = raw.trim();
+  if (v.length >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+    try {
+      const parsed = JSON.parse(v);
+      if (typeof parsed === "string") v = parsed.trim();
+    } catch {
+      v = v.slice(1, -1).trim();
+    }
+  }
+  return v.startsWith("/") ? v : undefined;
+}
+
+function projectFromStructuredEntry(obj: Record<string, unknown>): string | undefined {
+  for (const key of TRANSCRIPT_CWD_KEYS) {
+    const val = obj[key];
+    if (typeof val !== "string" || !val.startsWith("/")) continue;
+    const p = validProjectLabel(projectFromCwd(val));
+    if (p) return p;
+  }
+  if (typeof obj.project === "string") {
+    const p = obj.project.startsWith("/") ? validProjectLabel(projectFromCwd(obj.project)) : validProjectLabel(obj.project);
+    if (p) return p;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts a lower-case `org/repo` project label from the plaintext bytes of a transcript part, or undefined.
+ * Priority: structured `cwd`/`project` fields, explicit workspace headers (`Working directory:`, `Active Workspaces:`, `<cwd>`),
+ * and for Gemini Antigravity transcripts, canonical repository paths in `tool_calls` args or unambiguous `content` paths.
+ */
+export function detectProjectFromTranscriptBytes(tool: string, plain: Uint8Array): string | undefined {
+  if (plain.byteLength === 0) return undefined;
+  const slice = plain.byteLength <= PROJECT_SCAN_BYTES ? plain : plain.subarray(0, PROJECT_SCAN_BYTES);
+  const lines = new TextDecoder().decode(slice).split("\n");
+  const toolCallCounts = new Map<string, number>();
+  const contentProjects = new Set<string>();
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    let entry: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      entry = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const direct = projectFromStructuredEntry(entry);
+    if (direct) return direct;
+    for (const nk of TRANSCRIPT_NESTED_KEYS) {
+      const nested = entry[nk];
+      if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+      const found = projectFromStructuredEntry(nested as Record<string, unknown>);
+      if (found) return found;
+    }
+    if (typeof entry.content === "string" && entry.content.length > 0) {
+      const fromHeader = metadataFromSystemText(entry.content).project;
+      if (fromHeader) return fromHeader;
+      if (tool === "gemini") {
+        for (const m of entry.content.matchAll(CANONICAL_REPO_PATH_RE)) {
+          const p = validProjectLabel(projectFromCwd(m[0]));
+          if (p) contentProjects.add(p);
+        }
+      }
+    }
+    if (tool === "gemini" && Array.isArray(entry.tool_calls)) {
+      for (const tc of entry.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const args = (tc as { args?: unknown }).args;
+        if (!args || typeof args !== "object" || Array.isArray(args)) continue;
+        const rec = args as Record<string, unknown>;
+        for (const k of TOOL_PATH_ARG_KEYS) {
+          const pth = unquoteArgValue(rec[k]);
+          if (!pth) continue;
+          const p = validProjectLabel(projectFromCwd(pth));
+          if (p) toolCallCounts.set(p, (toolCallCounts.get(p) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  if (toolCallCounts.size === 1) return [...toolCallCounts.keys()][0];
+  if (toolCallCounts.size > 1) {
+    let total = 0;
+    let best: [string, number] = ["", 0];
+    for (const [proj, count] of toolCallCounts) {
+      total += count;
+      if (count > best[1]) best = [proj, count];
+    }
+    if (best[1] * 2 > total) return best[0];
+  }
+  if (contentProjects.size === 1) return [...contentProjects][0];
+  return undefined;
 }
 
 export function eventTimes(text: string): { first: number | null; last: number | null } {
@@ -400,6 +507,7 @@ export class TranscriptShipper {
           const sealed = await sealPart(plain, this.o.recipient);
           await this.st(() => this.o.store.put(objectKey, sealed.stored));
           const times = eventTimesOfBytes(plain);
+          const detectedProject: string | undefined = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, plain) : undefined;
           const tailLen = Math.min(HEAD_BYTES, plain.byteLength);
           const part: PartRecord = {
             startOffset: offset,
@@ -415,6 +523,7 @@ export class TranscriptShipper {
             objectKey,
             firstEventAtMs: times.first,
             lastEventAtMs: times.last,
+            ...(detectedProject ? { detectedProject } : {}),
           };
           const head: { sha256: string; len: number } | null = row.headSha256 === null ? { sha256: sha256(plain.subarray(0, Math.min(HEAD_BYTES, plain.byteLength))), len: Math.min(HEAD_BYTES, plain.byteLength) } : null;
           const ok = await this.pg(() => this.o.index.commitPart(row!.id, part, head));
@@ -436,6 +545,7 @@ export class TranscriptShipper {
             tailLen,
             firstEventAtMs: minNull(row.firstEventAtMs, part.firstEventAtMs),
             lastEventAtMs: maxNull(row.lastEventAtMs, part.lastEventAtMs),
+            detectedProject: row.detectedProject ?? detectedProject ?? null,
             lastShippedAtMs: this.now(),
           };
           this.tracked.set(key, { row });

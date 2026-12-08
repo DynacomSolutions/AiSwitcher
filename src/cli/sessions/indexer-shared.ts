@@ -59,10 +59,11 @@ export function checkChunk(covered: number, chunk: IndexChunk): void {
 /** A label as the tree shows it: one line, at most 72 characters. Empty text gives "". */
 export const label = truncateLabel;
 
-const LABEL_SEGMENT = /^(?!\.)[A-Za-z0-9._-]{1,100}$/;
+const ORG_SEGMENT = /^(?!\.)[A-Za-z0-9._-]{1,100}$/;
+const REPO_SEGMENT = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98})$/;
 
 const validPair = (org: string | undefined, repo: string | undefined): string | null =>
-  org && repo && LABEL_SEGMENT.test(org) && LABEL_SEGMENT.test(repo) ? `${org}/${repo}` : null;
+  org && repo && repo.toLowerCase() !== ".git" && ORG_SEGMENT.test(org) && REPO_SEGMENT.test(repo) ? `${org}/${repo}` : null;
 
 /**
  * `org/repo` from a working folder of the repository layout: a task worktree

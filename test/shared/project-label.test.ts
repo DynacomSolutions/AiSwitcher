@@ -27,8 +27,10 @@ describe("validProjectLabel", () => {
     expect(validProjectLabel("acme/widget")).toBe("acme/widget");
     expect(validProjectLabel(" acme/widget.v2 ")).toBe("acme/widget.v2");
     expect(validProjectLabel("Acme/Widget")).toBe("acme/widget");
+    expect(validProjectLabel("Acme/.Dotfiles")).toBe("acme/.dotfiles");
     expect(validProjectLabel("group/sub/widget")).toBe("group/sub/widget");
-    for (const bad of ["widget", "", "/acme/widget", "acme/widget/", "acme//widget", "../widget", "acme/..", "a/.hidden", "a b/c", "acme/wid:get", "a/b/c/d", `${"x".repeat(101)}/repo`, "https://example.com/acme/widget", "~/work/widget", undefined, 3]) {
+    expect(validProjectLabel("group/sub/.github")).toBe("group/sub/.github");
+    for (const bad of ["widget", "", "/acme/widget", "acme/widget/", "acme//widget", "../widget", "acme/.", "acme/..", "acme/..hidden", ".hidden/repo", "group/.sub/repo", "a b/c", "acme/wid:get", "a/b/c/d", `${"x".repeat(101)}/repo`, `acme/.${"x".repeat(100)}`, "https://example.com/acme/widget", "~/work/widget", undefined, 3]) {
       expect(validProjectLabel(bad as string)).toBeUndefined();
     }
   });

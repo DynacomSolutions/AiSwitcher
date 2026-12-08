@@ -1,5 +1,6 @@
 import { isReportableModel } from "../../shared/model-id.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
+import { metadataFromSystemText } from "../../gateway/session-key.ts";
 import { checkChunk, label, projectFromCwd, type IndexChunk, type SessionIndexFields } from "./indexer-shared.ts";
 import { parseTimestampMs, safeJsonParse, textFromBlocks } from "./shared.ts";
 
@@ -129,11 +130,50 @@ export function cwdFromRelPath(relPath: string): string | undefined {
   }
 }
 
+const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory"] as const;
+
+function unquotePathArg(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  let v = raw.trim();
+  if (v.length >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+    try {
+      const parsed = JSON.parse(v);
+      if (typeof parsed === "string") v = parsed.trim();
+    } catch {
+      v = v.slice(1, -1).trim();
+    }
+  }
+  return validCwd(v);
+}
+
+function extractGeminiAgyCwdAndProject(entry: Record<string, unknown>): { cwd?: string; project?: string } {
+  if (typeof entry.content === "string" && entry.content.length > 0) {
+    const fromHeader = metadataFromSystemText(entry.content).project;
+    if (fromHeader) return { project: fromHeader };
+  }
+  if (Array.isArray(entry.tool_calls)) {
+    for (const tc of entry.tool_calls) {
+      const rec = asObject(asObject(tc)?.args);
+      if (!rec) continue;
+      for (const k of TOOL_PATH_ARG_KEYS) {
+        const pth = unquotePathArg(rec[k]);
+        if (!pth) continue;
+        const proj = validProjectLabel(projectFromCwd(pth));
+        if (proj) return { cwd: pth, project: proj };
+      }
+    }
+  }
+  return {};
+}
+
 function genericRefFromPath(relPath: string): string {
   const parts = relPath.split("/").filter((part) => part !== "");
   const base = parts[parts.length - 1] ?? relPath;
   if (base === "chat_history.jsonl" && parts.length >= 2) return parts[parts.length - 2]!;
   if (base === "wire.jsonl" && parts.length >= 4 && parts[parts.length - 3] === "agents") {
+    return parts[parts.length - 4]!;
+  }
+  if (base === "transcript.jsonl" && parts.length >= 4 && parts[parts.length - 2] === "logs" && parts[parts.length - 3] === ".system_generated") {
     return parts[parts.length - 4]!;
   }
   return base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
@@ -146,7 +186,7 @@ function extractTitle(entry: Record<string, unknown>): string | undefined {
   }
   const msg = asObject(entry.message);
   const role = typeof entry.role === "string" ? entry.role : typeof msg?.role === "string" ? msg.role : undefined;
-  if (role === "user" || entry.type === "turn.prompt") {
+  if (role === "user" || entry.type === "turn.prompt" || entry.type === "USER_INPUT") {
     const raw = entry.type === "turn.prompt" ? entry.input : (msg?.content ?? entry.content);
     const text = typeof raw === "string" ? raw : textFromBlocks(raw);
     if (text && text.trim() !== "") return label(text);
@@ -158,7 +198,7 @@ function isMessageEntry(entry: Record<string, unknown>): boolean {
   const msg = asObject(entry.message);
   const role = typeof entry.role === "string" ? entry.role : typeof msg?.role === "string" ? msg.role : undefined;
   if (role === "user" || role === "assistant") return true;
-  return entry.type === "user" || entry.type === "assistant" || entry.type === "turn.prompt";
+  return entry.type === "user" || entry.type === "assistant" || entry.type === "turn.prompt" || entry.type === "USER_INPUT" || entry.type === "PLANNER_RESPONSE";
 }
 
 function extractModel(entry: Record<string, unknown>): string | undefined {
@@ -212,6 +252,11 @@ export function advanceGenericIndex(
         const derived = s.cwd ? validProjectLabel(projectFromCwd(s.cwd)) : undefined;
         if (derived) s.project = derived;
         else if (found.project) s.project = found.project;
+      }
+      if (kind === "gemini" && s.cwd === undefined && s.project === undefined) {
+        const agy = extractGeminiAgyCwdAndProject(entry);
+        if (agy.cwd) s.cwd = agy.cwd;
+        if (agy.project) s.project = agy.project;
       }
     }
     if (s.title === undefined) {
