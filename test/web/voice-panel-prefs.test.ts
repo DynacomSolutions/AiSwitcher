@@ -60,6 +60,7 @@ describe("voice panel preferences store", () => {
       drawerTab: "t3" as const,
       selectedEnvId: "env-local",
       selectedThreadId: "thread-123",
+      micMode: "ptt" as const,
     };
 
     saveVoicePanelPreferences(prefs, storage);
@@ -79,6 +80,7 @@ describe("voice panel preferences store", () => {
       drawerTab: "t3",
       selectedEnvId: "env-local",
       selectedThreadId: "thread-123",
+      micMode: "ptt",
     });
   });
 
@@ -108,6 +110,7 @@ describe("voice panel preferences store", () => {
       drawerTab: "voice",
       selectedEnvId: "env-a",
       selectedThreadId: "",
+      micMode: DEFAULT_VOICE_PANEL_PREFS.micMode,
     });
   });
 

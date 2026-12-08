@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  ArrowUp,
   ExternalLink,
   Hand,
   MessageSquare,
@@ -11,7 +12,6 @@ import {
   Phone,
   PhoneOff,
   Plus,
-  Radio,
   Send,
   Terminal,
   Trash2,
@@ -21,6 +21,13 @@ import {
 import { toast } from "sonner";
 
 import { AddAgentDialog } from "@/features/voice/AddAgentDialog";
+import {
+  endMicGesture,
+  MIC_SWAP_DRAG_THRESHOLD_PX,
+  moveMicGesture,
+  startMicGesture,
+  type MicGestureSession,
+} from "@/features/voice/mic-gesture";
 import {
   buildThreadContextPrompt,
   computeCaptionHighlight,
@@ -98,9 +105,12 @@ export function VoicePage() {
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
-  const [micMode, setMicMode] = useState<MicMode>("open");
   const [roomMode, setRoomMode] = useState<RoomMode>("round-table");
   const [pttActive, setPttActive] = useState(false);
+  const [micHolding, setMicHolding] = useState(false);
+  const [micDragUpPx, setMicDragUpPx] = useState(0);
+  const micGestureRef = useRef<MicGestureSession | null>(null);
+  const lastMicPointerHandledAtRef = useRef<number>(0);
   const [panelPrefs, setPanelPrefs] = useState<VoicePanelPreferences>(() => loadVoicePanelPreferences());
   const panelPrefsRef = useRef<VoicePanelPreferences>(panelPrefs);
   panelPrefsRef.current = panelPrefs;
@@ -124,6 +134,7 @@ export function VoicePage() {
     drawerTab,
     selectedEnvId,
     selectedThreadId,
+    micMode,
   } = panelPrefs;
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [containerWidth, setContainerWidth] = useState<number>(() =>
@@ -633,6 +644,7 @@ export function VoicePage() {
         setAnalysers({ input, output });
       },
     });
+    engine.setMicMode(panelPrefsRef.current.micMode);
     engineRef.current = engine;
     return () => {
       engine.disconnectAll();
@@ -823,15 +835,20 @@ export function VoicePage() {
     engineRef.current?.setMuted(next);
   };
 
-  const handleToggleMicMode = () => {
-    const next: MicMode = micMode === "open" ? "ptt" : "open";
-    setMicMode(next);
-    setPttActive(false);
-    engineRef.current?.setMicMode(next);
-  };
+  const applyMicModeSwap = useCallback(
+    (next: MicMode) => {
+      updatePanelPrefs({ micMode: next });
+      setPttActive(false);
+      engineRef.current?.setMicMode(next);
+      if (next === "open") {
+        setMuted(false);
+        engineRef.current?.setMuted(false);
+      }
+    },
+    [updatePanelPrefs],
+  );
 
   const handleMicPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (micMode !== "ptt") return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     e.preventDefault();
     try {
@@ -839,12 +856,42 @@ export function VoicePage() {
     } catch {
       // Ignore synthetic events without an active pointer.
     }
-    setPttActive(true);
-    engineRef.current?.setPttPressed(true);
+    micGestureRef.current = startMicGesture(e.pointerId, e.clientY, micMode);
+    setMicHolding(true);
+    setMicDragUpPx(0);
+    if (micMode === "ptt") {
+      setPttActive(true);
+      engineRef.current?.setPttPressed(true);
+    }
   };
 
-  const handleMicPointerRelease = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (micMode !== "ptt" || !pttActive) return;
+  const handleMicPointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const gesture = micGestureRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    const { session: nextGesture, action } = moveMicGesture(gesture, e.clientY);
+    micGestureRef.current = nextGesture;
+    if (action === "swap-to-open") {
+      setMicHolding(false);
+      setMicDragUpPx(0);
+      applyMicModeSwap("open");
+      return;
+    }
+    if (action === "swap-to-ptt") {
+      setMicHolding(false);
+      setMicDragUpPx(0);
+      applyMicModeSwap("ptt");
+      return;
+    }
+    if (!nextGesture.swapped) {
+      setMicDragUpPx(nextGesture.dragUpPx);
+    }
+  };
+
+  const finishMicPointer = (e: ReactPointerEvent<HTMLButtonElement>, cancelled: boolean) => {
+    const gesture = micGestureRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    micGestureRef.current = null;
+    lastMicPointerHandledAtRef.current = Date.now();
     if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -852,8 +899,46 @@ export function VoicePage() {
         // Ignore release errors when capture already ended.
       }
     }
-    setPttActive(false);
-    engineRef.current?.setPttPressed(false);
+    setMicHolding(false);
+    setMicDragUpPx(0);
+    const action = endMicGesture(gesture, cancelled);
+    if (action === "ptt-end") {
+      setPttActive(false);
+      engineRef.current?.setPttPressed(false);
+    } else if (action === "toggle-mute") {
+      handleToggleMute();
+    }
+  };
+
+  const handleMicClick = () => {
+    // Ignore the synthetic click fired immediately after a pointer release we already handled.
+    if (Date.now() - lastMicPointerHandledAtRef.current < 300) return;
+    if (micMode === "open") {
+      handleToggleMute();
+    }
+  };
+
+  const handleMicKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      applyMicModeSwap(micMode === "ptt" ? "open" : "ptt");
+      return;
+    }
+    if (micMode === "ptt" && (e.key === " " || e.key === "Enter")) {
+      e.preventDefault();
+      if (!e.repeat) {
+        setPttActive(true);
+        engineRef.current?.setPttPressed(true);
+      }
+    }
+  };
+
+  const handleMicKeyUp = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (micMode === "ptt" && (e.key === " " || e.key === "Enter")) {
+      e.preventDefault();
+      setPttActive(false);
+      engineRef.current?.setPttPressed(false);
+    }
   };
 
   const handleToggleRoomMode = () => {
@@ -1353,76 +1438,90 @@ export function VoicePage() {
               </button>
             </div>
 
-            {/* Static dead-centre Mic control (Push-to-Talk + Open Mic) */}
+            {/* Static dead-centre single circular Mic control (hold + drag up to swap PTT <-> Open Mic) */}
             <div
               data-slot="voice-mic-control"
-              className="inline-flex items-center gap-0.5 justify-self-center rounded-full border border-white/15 bg-white/[0.06] p-0.5 shadow-inner sm:gap-1 sm:p-1"
+              className="relative flex items-center justify-center justify-self-center"
             >
+              {micHolding ? (
+                <div
+                  data-slot="voice-mic-swap-pill"
+                  aria-live="polite"
+                  className={cn(
+                    "pointer-events-none absolute bottom-full left-1/2 z-30 mb-2.5 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium whitespace-nowrap shadow-xl backdrop-blur-xl transition-all duration-150",
+                    micDragUpPx >= Math.round(MIC_SWAP_DRAG_THRESHOLD_PX * 0.7)
+                      ? "scale-105 border-emerald-400/70 bg-emerald-500/25 text-emerald-100 shadow-[0_0_18px_rgba(16,185,129,0.4)]"
+                      : "border-white/20 bg-zinc-950/90 text-zinc-100",
+                  )}
+                  style={{
+                    transform: `translateY(${-Math.min(12, Math.round(micDragUpPx * 0.22))}px)`,
+                  }}
+                >
+                  <ArrowUp className="size-3.5 shrink-0" aria-hidden />
+                  <span>{micMode === "ptt" ? "Open Mic" : "Push to Talk"}</span>
+                </div>
+              ) : null}
+
               <button
                 type="button"
                 data-slot="voice-mic-button"
+                data-mic-mode={micMode}
+                data-mic-state={
+                  micMode === "ptt"
+                    ? pttActive
+                      ? "ptt-talking"
+                      : "ptt-idle"
+                    : muted
+                      ? "open-muted"
+                      : "open-live"
+                }
                 aria-pressed={micMode === "open" ? !muted : pttActive}
                 aria-label={
                   micMode === "ptt"
                     ? pttActive
-                      ? "Talking (release to send)"
-                      : "Hold to talk"
+                      ? "Push to talk active. Release to send, or drag up for Open Mic"
+                      : "Push to talk. Hold to talk, drag up or press ArrowUp for Open Mic"
                     : muted
-                      ? "Unmute open microphone"
-                      : "Mute open microphone"
+                      ? "Open mic muted. Tap to unmute, hold and drag up or press ArrowUp for Push to Talk"
+                      : "Open mic live. Tap to mute, hold and drag up or press ArrowUp for Push to Talk"
                 }
-                onClick={micMode === "open" ? handleToggleMute : undefined}
+                title={
+                  micMode === "ptt"
+                    ? "Hold to talk. Drag up to switch to Open Mic."
+                    : muted
+                      ? "Muted. Tap to unmute, or hold and drag up for Push to Talk."
+                      : "Open Mic live. Tap to mute, or hold and drag up for Push to Talk."
+                }
+                onClick={handleMicClick}
+                onKeyDown={handleMicKeyDown}
+                onKeyUp={handleMicKeyUp}
                 onPointerDown={handleMicPointerDown}
-                onPointerUp={handleMicPointerRelease}
-                onPointerCancel={handleMicPointerRelease}
-                onLostPointerCapture={handleMicPointerRelease}
+                onPointerMove={handleMicPointerMove}
+                onPointerUp={(e) => finishMicPointer(e, false)}
+                onPointerCancel={(e) => finishMicPointer(e, true)}
+                onLostPointerCapture={(e) => finishMicPointer(e, true)}
                 className={cn(
-                  "inline-flex h-9 min-w-[96px] touch-none items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-semibold whitespace-nowrap transition select-none sm:h-10 sm:min-w-[132px] sm:gap-2 sm:px-4 sm:text-sm",
+                  "relative inline-flex size-12 shrink-0 touch-none items-center justify-center rounded-full border transition select-none outline-none focus-visible:ring-2 focus-visible:ring-white/60 sm:size-14",
                   micMode === "ptt"
                     ? pttActive
-                      ? "bg-emerald-500 text-zinc-950 shadow-[0_0_20px_rgba(16,185,129,0.55)]"
-                      : "bg-white/14 text-white hover:bg-white/20"
+                      ? "scale-105 border-emerald-300/80 bg-emerald-500 text-zinc-950 shadow-[0_0_24px_rgba(16,185,129,0.6)]"
+                      : "border-white/20 bg-white/14 text-white hover:border-white/35 hover:bg-white/20"
                     : muted
-                      ? "bg-red-500/25 text-red-200 hover:bg-red-500/35"
-                      : "bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30",
+                      ? "border-red-400/45 bg-red-500/20 text-red-200 hover:bg-red-500/30"
+                      : "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 ring-2 ring-emerald-400/30 shadow-[0_0_18px_rgba(16,185,129,0.3)] hover:bg-emerald-500/30",
                 )}
               >
                 {micMode === "open" && muted ? (
-                  <MicOff className="size-3.5 shrink-0 sm:size-4" aria-hidden />
+                  <MicOff className="size-5 shrink-0 sm:size-6" aria-hidden />
                 ) : (
-                  <Mic className="size-3.5 shrink-0 sm:size-4" aria-hidden />
+                  <Mic className="size-5 shrink-0 sm:size-6" aria-hidden />
                 )}
-                <span>
-                  {micMode === "ptt"
-                    ? pttActive
-                      ? "Talking..."
-                      : "Hold to talk"
-                    : muted
-                      ? "Muted"
-                      : "Open mic"}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                data-slot="voice-mic-mode-toggle"
-                onClick={handleToggleMicMode}
-                aria-pressed={micMode === "open"}
-                aria-label={micMode === "open" ? "Switch to Push to talk" : "Switch to Open mic"}
-                title={
-                  micMode === "open"
-                    ? "Open mic active. Tap to switch to Push to talk."
-                    : "Push to talk active. Tap to switch to hands-free Open mic."
-                }
-                className={cn(
-                  "inline-flex h-8 min-w-[50px] items-center justify-center gap-1 rounded-full border px-1.5 text-[11px] font-medium whitespace-nowrap transition sm:h-9 sm:min-w-[64px] sm:px-2.5 sm:text-xs",
-                  micMode === "open"
-                    ? "border-white/12 bg-white/8 text-zinc-200 hover:bg-white/15 hover:text-white"
-                    : "border-emerald-400/35 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25",
-                )}
-              >
-                <Radio className="size-3 shrink-0 sm:size-3.5" aria-hidden />
-                <span>{micMode === "open" ? "PTT" : "Open"}</span>
+                {micMode === "open" && !muted ? (
+                  <span
+                    aria-hidden
+                    className="absolute top-1.5 right-1.5 size-2 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"
+                  />
+                ) : null}
               </button>
             </div>
 

@@ -1,3 +1,4 @@
+import type { MicMode } from "./model";
 import {
   DEFAULT_PANEL_WIDTH,
   loadSavedPanelWidth,
@@ -22,6 +23,7 @@ export interface VoicePanelPreferences {
   drawerTab: VoiceDrawerTab;
   selectedEnvId: string;
   selectedThreadId: string;
+  micMode: MicMode;
 }
 
 interface StoredVoicePanelPreferencesV1 extends VoicePanelPreferences {
@@ -36,6 +38,7 @@ export const DEFAULT_VOICE_PANEL_PREFS: Readonly<VoicePanelPreferences> = Object
   drawerTab: "voice",
   selectedEnvId: "",
   selectedThreadId: "",
+  micMode: "open",
 });
 
 function defaultStorage(): StorageLike | null {
@@ -57,6 +60,10 @@ export function clampSavedPanelWidth(value: unknown, fallback: number = DEFAULT_
 
 function normalizeDrawerTab(value: unknown, fallback: VoiceDrawerTab = DEFAULT_VOICE_PANEL_PREFS.drawerTab): VoiceDrawerTab {
   return value === "voice" || value === "t3" ? value : fallback;
+}
+
+function normalizeMicMode(value: unknown, fallback: MicMode = DEFAULT_VOICE_PANEL_PREFS.micMode): MicMode {
+  return value === "ptt" || value === "open" ? value : fallback;
 }
 
 function normalizeSelectionId(value: unknown): string {
@@ -86,6 +93,7 @@ export function sanitizeVoicePanelPreferences(
     selectedEnvId: input.selectedEnvId === undefined ? fallback.selectedEnvId : normalizeSelectionId(input.selectedEnvId),
     selectedThreadId:
       input.selectedThreadId === undefined ? fallback.selectedThreadId : normalizeSelectionId(input.selectedThreadId),
+    micMode: normalizeMicMode(input.micMode, fallback.micMode),
   };
 }
 
