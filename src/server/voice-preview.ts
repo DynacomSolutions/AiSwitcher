@@ -383,8 +383,12 @@ export async function synthesizeVoicePreviewViaGateway(
                 }
               }
             }
-            if (serverContent.turnComplete === true && totalBytes > 0) {
-              finish();
+            if (serverContent.turnComplete === true) {
+              if (totalBytes > 0) {
+                finish();
+              } else {
+                fail(new HttpError(502, "Gemini voice preview produced no audio"));
+              }
             }
           }
           return;

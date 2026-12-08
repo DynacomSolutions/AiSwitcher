@@ -1812,7 +1812,7 @@ export class VoiceRoomEngine {
       ws.send(
         JSON.stringify(
           buildGrokSessionUpdate({
-            voice: normalizeVoiceForProvider("codex", remoteSession.voice),
+            voice: normalizeVoiceForProvider("grok", remoteSession.voice),
             instructions: opts.instructions,
             turnDetection: this.effectiveTurnDetection(),
             includeAudioFormat: true,

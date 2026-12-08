@@ -465,4 +465,38 @@ describe("GET /api/voice/preview", () => {
     ).rejects.toThrow("timed out");
     expect(hungSocket?.closedWith?.code).toBe(1000);
   });
+
+  test("fails immediately when Gemini sends turnComplete with no audio", async () => {
+    let geminiSocket: FakeWebSocket | undefined;
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+    const startedAt = Date.now();
+    await expect(
+      synthesizeVoicePreviewViaGateway(
+        { provider: "gemini", voice: "Zephyr", spec: geminiSpec },
+        {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        },
+        {
+          timeoutMs: 10_000,
+          connectWebSocket: (url, headers) => {
+            geminiSocket = new FakeWebSocket(url, headers);
+            queueMicrotask(() => {
+              geminiSocket!.open();
+              geminiSocket!.emitJson({ setupComplete: {} });
+              geminiSocket!.emitJson({
+                serverContent: {
+                  turnComplete: true,
+                },
+              });
+            });
+            return geminiSocket as unknown as WebSocket;
+          },
+        },
+      ),
+    ).rejects.toThrow("Gemini voice preview produced no audio");
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(geminiSocket?.closedWith?.code).toBe(1000);
+  });
 });
