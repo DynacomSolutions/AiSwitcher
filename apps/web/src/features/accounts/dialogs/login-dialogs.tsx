@@ -151,7 +151,7 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
                 <a
                   href={flow.authUrl}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="flex items-start gap-1.5 break-all rounded-lg border bg-muted/40 p-2.5 font-mono text-xs text-primary underline-offset-2 hover:underline"
                 >
                   {flow.authUrl}

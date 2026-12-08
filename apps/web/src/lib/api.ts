@@ -1,3 +1,4 @@
+import { assertSecureUrl } from "./secure-url";
 import type {
   AutoResetProvider,
   AutoResetResponse,
@@ -109,7 +110,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   // CSRF guard required by the server on every mutating request.
   if (method !== "GET" && method !== "HEAD") headers.set("X-AIS-Console", "1");
 
-  const response = await fetch(path, {
+  const target = assertSecureUrl(path, "API request");
+  const response = await fetch(target, {
     method,
     headers,
     signal: options.signal,
