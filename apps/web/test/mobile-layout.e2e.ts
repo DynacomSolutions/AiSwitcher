@@ -2375,7 +2375,34 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
         this.dispatchEvent(ev);
       }
 
-      send(_data: string) {
+      private geminiReplied = false;
+      send(data: string) {
+        if (this.url.includes("/gemini")) {
+          if (!this.emitted) {
+            this.emitted = true;
+            setTimeout(() => {
+              this.emitJson({ setupComplete: {} });
+            }, 30);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(data) as { clientContent?: { turnComplete?: boolean } };
+            if (parsed.clientContent?.turnComplete && !this.geminiReplied) {
+              this.geminiReplied = true;
+              setTimeout(() => {
+                this.emitJson({
+                  serverContent: {
+                    outputTranscription: { text: "The triangular constellation keeps all three auras crisp and balanced." },
+                    turnComplete: true,
+                  },
+                });
+              }, 160);
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+          return;
+        }
         if (this.emitted) return;
         this.emitted = true;
         const makeSinePcmBase64 = (samples = 9600) => {
@@ -2411,19 +2438,7 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
               type: "response.audio_transcript.done",
               transcript: "Radial bars react to live speech while captions show our provider icons clearly.",
             });
-          }, 1400);
-        } else if (this.url.includes("/gemini")) {
-          setTimeout(() => {
-            this.emitJson({ setupComplete: {} });
-          }, 30);
-          setTimeout(() => {
-            this.emitJson({
-              serverContent: {
-                outputTranscription: { text: "The triangular constellation keeps all three auras crisp and balanced." },
-                turnComplete: true,
-              },
-            });
-          }, 1550);
+          }, 1200);
         }
       }
 
@@ -2439,27 +2454,26 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       onopen: ((ev: Event) => void) | null = null;
       onmessage: ((ev: MessageEvent) => void) | null = null;
       onclose: ((ev: Event) => void) | null = null;
-      private emitted = false;
-      send(_data: string) {
-        if (this.emitted) return;
-        this.emitted = true;
-        setTimeout(() => {
-          const thinkingMsg = new MessageEvent("message", {
-            data: JSON.stringify({ type: "input_audio_buffer.speech_stopped" }),
-          });
-          this.onmessage?.(thinkingMsg);
-          this.dispatchEvent(thinkingMsg);
-        }, 100);
-        setTimeout(() => {
-          const msg = new MessageEvent("message", {
-            data: JSON.stringify({
-              type: "response.output_audio_transcript.done",
-              transcript: "And having Voice chat alongside the T3 thread makes tracking work effortless.",
-            }),
-          });
-          this.onmessage?.(msg);
-          this.dispatchEvent(msg);
-        }, 1650);
+      private replied = false;
+      send(data: string) {
+        try {
+          const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === "response.create" && !this.replied) {
+            this.replied = true;
+            setTimeout(() => {
+              const msg = new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "response.output_audio_transcript.done",
+                  transcript: "And having Voice chat alongside the T3 thread makes tracking work effortless.",
+                }),
+              });
+              this.onmessage?.(msg);
+              this.dispatchEvent(msg);
+            }, 160);
+          }
+        } catch {
+          // ignore
+        }
       }
       close() {
         this.readyState = "closed";
@@ -2527,13 +2541,13 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     await sleep(80);
     await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
 
-    // Wait for active multi-agent orbs (speaking + thinking + listening) and live caption with provider icon
-    await waitFor("active orbs with speaking and thinking states", 5_000, () =>
+    // Wait for active multi-agent orbs (strict single speaker + listening peers) and live caption with provider icon
+    await waitFor("active orbs with speaking state and caption icon", 5_000, () =>
       page.eval<boolean>(`(() => {
         const overlays = [...document.querySelectorAll('[data-slot="voice-orb-overlay"]')];
         const states = overlays.map((el) => el.getAttribute('data-orb-state'));
         const hasCaption = !!document.querySelector('[data-slot="voice-caption-provider-icon"]');
-        return overlays.length === 3 && states.includes('speaking') && states.includes('thinking') && hasCaption;
+        return overlays.length === 3 && states.includes('speaking') && states.includes('listening') && hasCaption;
       })()`),
     );
     await sleep(220);
@@ -2576,12 +2590,49 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     expect(activeOrbCheck.iconCount).toBe(3);
     expect(activeOrbCheck.labelCount).toBe(3);
     expect(activeOrbCheck.states).toContain("speaking");
-    expect(activeOrbCheck.states).toContain("thinking");
+    expect(activeOrbCheck.states).toContain("listening");
+    expect(activeOrbCheck.states.filter((s) => s === "speaking")).toHaveLength(1);
     expect(activeOrbCheck.hasCaptionSpeaker).toBe(true);
     expect(activeOrbCheck.hasCaptionIcon).toBe(true);
     expect(activeOrbCheck.hasEndCall).toBe(true);
     expect(activeOrbCheck.hasAddButton).toBe(true);
     expect(activeOrbCheck.dockOverlap).toBe(false);
+
+    // Live caption read-aloud highlight must change ONLY text color (zero font-weight, font-size, or padding shift).
+    const captionMetrics = await page.eval<{
+      hasActive: boolean;
+      hasUpcoming: boolean;
+      sameTypography: boolean;
+      differentColor: boolean;
+    }>(`(() => {
+      const active = document.querySelector('[data-slot="voice-caption-active"]');
+      const upcoming = document.querySelector('[data-slot="voice-caption-upcoming"]');
+      if (!active || !upcoming) {
+        return { hasActive: !!active, hasUpcoming: !!upcoming, sameTypography: false, differentColor: false };
+      }
+      const a = getComputedStyle(active);
+      const u = getComputedStyle(upcoming);
+      const sameTypography =
+        a.fontWeight === u.fontWeight &&
+        a.fontSize === u.fontSize &&
+        a.paddingLeft === u.paddingLeft &&
+        a.paddingRight === u.paddingRight &&
+        a.paddingTop === u.paddingTop &&
+        a.paddingBottom === u.paddingBottom &&
+        a.marginLeft === u.marginLeft &&
+        a.marginRight === u.marginRight &&
+        a.borderTopWidth === u.borderTopWidth;
+      return {
+        hasActive: true,
+        hasUpcoming: true,
+        sameTypography,
+        differentColor: a.color !== u.color,
+      };
+    })()`);
+    expect(captionMetrics.hasActive).toBe(true);
+    expect(captionMetrics.hasUpcoming).toBe(true);
+    expect(captionMetrics.sameTypography).toBe(true);
+    expect(captionMetrics.differentColor).toBe(true);
 
     if (evidence) {
       await mkdir(evidence, { recursive: true });

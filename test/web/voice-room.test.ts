@@ -6,6 +6,7 @@ import {
   startMicGesture,
 } from "../../apps/web/src/features/voice/mic-gesture.ts";
 import {
+  AUTO_SCROLL_THRESHOLD_PX,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
@@ -15,15 +16,19 @@ import {
   findMentionedAgent,
   isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
+  isNearFeedBottom,
   joinTranscriptChunks,
+  resolveSelectedThreadId,
   ROUND_TABLE_COOLDOWN_MS,
   SEND_TO_THREAD_TOOL,
   truncateTranscriptAtSpokenPosition,
+  upsertUserTranscriptItem,
   VOICE_T3_TOOLS,
   type MicMode,
   type RoomMode,
   type VoiceAgentSlot,
   type VoiceRoomSnapshot,
+  type VoiceTranscriptItem,
 } from "../../apps/web/src/features/voice/model.ts";
 import {
   loadVoicePanelPreferences,
@@ -55,6 +60,8 @@ interface VoiceRoomEngineLike {
   triggerAgent(agentId: string, prompt?: string): void;
   injectContextUpdate(text: string, preferredAgentId?: string): void;
   setPttPressed(pressed: boolean): void;
+  setMuted(muted: boolean): void;
+  isMuted(): boolean;
   resetSpeakers(): void;
   getEnrolledSpeakers(): ReadonlyArray<{ speakerId: string; speakerLabel: string; speakerColor: string }>;
   feedSpeakerAudio(samples16k: Float32Array | Int16Array): void;
@@ -74,7 +81,11 @@ interface VoiceRoomCallbacksLike {
   onError: (agentId: string, agentName: string, message: string) => void;
   onUserTranscript: (
     text: string,
-    speaker?: { speakerId: string; speakerLabel: string; speakerColor: string },
+    meta?: {
+      turnId: string;
+      isFinal: boolean;
+      speaker?: { speakerId: string; speakerLabel: string; speakerColor: string };
+    },
   ) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
   onPlaybackProgress?: (progress: VoicePlaybackProgressLike) => void;
@@ -84,6 +95,7 @@ interface VoiceRoomCallbacksLike {
     spokenCharIndex: number,
     alreadyFinalized: boolean,
   ) => void;
+  onMutedSpeechDetected?: (speakingWhileMuted: boolean) => void;
   onToolSendToThread: (
     agentId: string,
     text: string,
@@ -130,6 +142,10 @@ interface VoiceRoomEngineOptionsLike {
   geminiPttFlushWaitMs?: number;
   geminiKeepaliveMs?: number;
   geminiReconnectDelayMs?: number;
+  userTurnDispatchDelayMs?: number;
+  mutedSpeechSustainMs?: number;
+  mutedSpeechDismissMs?: number;
+  mutedSpeechPollMs?: number;
 }
 
 async function loadVoiceRoomEngineCtor(): Promise<
@@ -353,14 +369,26 @@ class FakeAudioContext {
     this.state = "closed";
   }
 
+  analysers: Array<{
+    fftSize: number;
+    smoothingTimeConstant: number;
+    sampleByte: number;
+    connect: () => void;
+    disconnect: () => void;
+    getByteTimeDomainData: (arr: Uint8Array) => void;
+  }> = [];
+
   createAnalyser(): Record<string, unknown> {
-    return {
+    const node = {
       fftSize: 256,
       smoothingTimeConstant: 0.75,
+      sampleByte: 128,
       connect: () => undefined,
       disconnect: () => undefined,
-      getByteTimeDomainData: (arr: Uint8Array) => arr.fill(128),
+      getByteTimeDomainData: (arr: Uint8Array) => arr.fill(node.sampleByte),
     };
+    this.analysers.push(node);
+    return node;
   }
 
   createGain(): FakeGainNode {
@@ -772,8 +800,11 @@ describe("VoiceRoomEngine", () => {
     const userTranscripts: string[] = [];
     const userTranscriptEvents: Array<{
       text: string;
+      turnId?: string;
+      isFinal?: boolean;
       speaker?: { speakerId: string; speakerLabel: string; speakerColor: string };
     }> = [];
+    const mutedSpeechEvents: boolean[] = [];
     const assistantTranscripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
     const analysersCalls: Array<{ input: unknown; output: unknown }> = [];
     const progressEvents: VoicePlaybackProgressLike[] = [];
@@ -787,14 +818,20 @@ describe("VoiceRoomEngine", () => {
       {
         onSnapshotChange: (snap) => snapshots.push(snap),
         onError: (agentId, agentName, message) => errors.push({ agentId, agentName, message }),
-        onUserTranscript: (text, speaker) => {
+        onUserTranscript: (text, meta) => {
           userTranscripts.push(text);
-          userTranscriptEvents.push({ text, speaker });
+          userTranscriptEvents.push({
+            text,
+            turnId: meta?.turnId,
+            isFinal: meta?.isFinal,
+            speaker: meta?.speaker,
+          });
         },
         onAssistantTranscript: (agentId, text, isFinal) => assistantTranscripts.push({ agentId, text, isFinal }),
         onPlaybackProgress: (progress) => progressEvents.push(progress),
         onAssistantInterrupted: (agentId, truncatedText, spokenCharIndex, alreadyFinalized) =>
           interruptedEvents.push({ agentId, truncatedText, spokenCharIndex, alreadyFinalized }),
+        onMutedSpeechDetected: (active) => mutedSpeechEvents.push(active),
         onToolSendToThread: async () => ({ ok: true }),
         onAnalysersReady: (input, output) => analysersCalls.push({ input, output }),
       },
@@ -807,6 +844,7 @@ describe("VoiceRoomEngine", () => {
       errors,
       userTranscripts,
       userTranscriptEvents,
+      mutedSpeechEvents,
       assistantTranscripts,
       analysersCalls,
       progressEvents,
@@ -2095,8 +2133,348 @@ describe("VoiceRoomEngine", () => {
     expect(source).toContain('data-slot="voice-mic-control"');
     expect(source).toContain('data-slot="voice-mic-button"');
     expect(source).toContain('data-slot="voice-mic-swap-pill"');
+    expect(source).toContain('data-slot="voice-muted-speech-pill"');
+    expect(source).toContain("Mic is muted — tap to unmute");
     expect(source).toContain("data-mic-mode={micMode}");
     expect(source).not.toContain('data-slot="voice-mic-mode-toggle"');
+  });
+
+  test("multi-agent room sets create_response: false on Codex/Grok VAD and sequences Codex -> Grok -> Gemini cleanly without interrupting each other", async () => {
+    installFakeBrowser();
+    const { engine, assistantTranscripts, errors } = await createTestEngine({ userTurnDispatchDelayMs: 40 });
+    const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+    const gem: VoiceAgentSlot = {
+      ...makeAgent("agent-gem", "Gemini Live", "gemini"),
+      model: "models/antigravity-voice",
+      voice: "Zephyr",
+    };
+
+    await engine.joinAgent({ agent: codex, instructions: "Codex", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: grok, instructions: "Grok", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gem, instructions: "Gemini", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const dcCodex = FakeRTCPeerConnection.instances[0]!.dc!;
+    const [wsGrok, wsGem] = FakeWebSocket.instances;
+    dcCodex.emitOpen();
+    wsGrok.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    // Both Codex and Grok must receive create_response: false in turn_detection in a multi-agent room.
+    const codexSessionUpdates = dcCodex.sent.filter((m) => m.type === "session.update");
+    const lastCodexUpdate = codexSessionUpdates[codexSessionUpdates.length - 1] as {
+      session: { audio: { input: { turn_detection: { create_response?: boolean } } } };
+    };
+    expect(lastCodexUpdate.session.audio.input.turn_detection.create_response).toBe(false);
+
+    const grokSessionUpdates = wsGrok.sent.filter((m) => m.type === "session.update");
+    const lastGrokUpdate = grokSessionUpdates[grokSessionUpdates.length - 1] as {
+      session: { turn_detection: { create_response?: boolean } };
+    };
+    expect(lastGrokUpdate.session.turn_detection.create_response).toBe(false);
+
+    // Gemini setup must include configured agentName so StreamVoice knows its name.
+    const gemSetup = wsGem.sent[0] as { setup?: { agentName?: string } };
+    expect(gemSetup.setup?.agentName).toBe("Gemini Live");
+
+    dcCodex.sent = [];
+    wsGrok.sent = [];
+    wsGem.sent = [];
+
+    // User speaks and stops -> coordinator dispatches Speaker 1 (Codex) ONLY.
+    dcCodex.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
+    dcCodex.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsGrok.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    dcCodex.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Everyone, what do you think about shipping today?",
+    });
+
+    // Speaker 1 (Codex) triggered immediately; Grok and Gemini must NOT be triggered yet.
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-codex");
+    expect(dcCodex.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+    expect(wsGrok.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(wsGem.sent.filter((m) => "clientContent" in m)).toHaveLength(0);
+
+    // Unsolicited audio/transcript from Gemini while Codex holds the floor must be suppressed.
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: PCM_SAMPLE_B64 } }],
+        },
+        outputTranscription: { text: "Unsolicited Gemini barge" },
+      },
+    });
+    expect(assistantTranscripts.some((t) => t.agentId === "agent-gem")).toBe(false);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-codex");
+
+    // Codex finishes BOTH transcript and response.done -> hands off cleanly to Speaker 2 (Grok).
+    dcCodex.emitJson({ type: "response.created" });
+    dcCodex.emitJson({ type: "response.output_audio_transcript.done", transcript: "Codex says ship it." });
+    // Still waiting for response.done before advancing!
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-codex");
+    dcCodex.emitJson({ type: "response.done" });
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-grok");
+    expect(wsGrok.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+
+    // Grok finishes -> hands off cleanly to Speaker 3 (Gemini).
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.output_audio_transcript.done", transcript: "Grok agrees." });
+    wsGrok.emitJson({ type: "response.done" });
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-gem");
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("thinking");
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("Thinking watchdog on stalled Speaker 2 resets it to listening and advances queue to Speaker 3", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine({ thinkingTimeoutMs: 150 });
+    const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+
+    await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gem, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: grok, instructions: "R", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const dcCodex = FakeRTCPeerConnection.instances[0]!.dc!;
+    const [wsGem, wsGrok] = FakeWebSocket.instances;
+    dcCodex.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+    wsGrok.emitOpen();
+    wsGrok.sent = [];
+
+    // Speaker 1 (Codex) finishes -> hands off to Speaker 2 (Gemini).
+    dcCodex.emitJson({ type: "response.output_audio_transcript.done", transcript: "Codex done." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 30);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-gem");
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("thinking");
+
+    // Gemini stalls past watchdog -> resets to listening AND schedules Speaker 3 (Grok)!
+    await Bun.sleep(160);
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 30);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-grok");
+    expect(wsGrok.sent.some((m) => m.type === "response.create")).toBe(true);
+
+    engine.disconnectAll();
+  });
+
+  test("buildThreadContextPrompt explicitly instructs every agent to use its configured name and lists peers", () => {
+    const agents = createDefaultAgents();
+    const prompt = buildThreadContextPrompt({
+      activeAgent: agents[1],
+      allAgents: agents,
+      roomMode: "round-table",
+      t3Messages: [],
+      voiceTranscript: [],
+    });
+    expect(prompt).toContain(
+      "Your name in this room is Gemini Live. Always identify yourself as Gemini Live (never call yourself Antigravity, ChatGPT, or another default name).",
+    );
+    expect(prompt).toContain("Other participants in this room:");
+    expect(prompt).toContain("Grok Eve");
+    expect(prompt).toContain("Codex Voice");
+  });
+
+  test("deduplicates 3-provider user transcripts into ONE live streaming You bubble per spoken turn", async () => {
+    installFakeBrowser();
+    const { engine, userTranscriptEvents } = await createTestEngine({ userTurnDispatchDelayMs: 500 });
+    const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gem, instructions: "M", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const dcCodex = FakeRTCPeerConnection.instances[0]!.dc!;
+    const [wsGrok, wsGem] = FakeWebSocket.instances;
+    dcCodex.emitOpen();
+    wsGrok.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    // User starts speaking once -> multiple providers emit speech_started, streaming deltas, and slightly different finals.
+    dcCodex.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
+
+    dcCodex.emitJson({ type: "conversation.item.input_audio_transcription.delta", delta: "How is " });
+    dcCodex.emitJson({ type: "conversation.item.input_audio_transcription.delta", delta: "the build" });
+    wsGem.emitJson({ serverContent: { inputTranscription: { text: "How is the build going" } } });
+    wsGrok.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "How is the build going",
+    });
+    dcCodex.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "How is the build going today?",
+    });
+
+    // Apply all emitted events through upsertUserTranscriptItem just like voice.tsx does.
+    let feed: VoiceTranscriptItem[] = [];
+    for (const ev of userTranscriptEvents) {
+      feed = upsertUserTranscriptItem(feed, ev.turnId!, ev.text, {
+        speakerId: ev.speaker?.speakerId,
+        speakerLabel: ev.speaker?.speakerLabel,
+        speakerColor: ev.speaker?.speakerColor,
+      });
+    }
+
+    // Exactly ONE You bubble with the cleanest/longest transcript, speaker metadata intact, and live interim updates before final.
+    expect(feed).toHaveLength(1);
+    expect(feed[0].role).toBe("user");
+    expect(feed[0].text).toBe("How is the build going today?");
+    expect(feed[0].speakerId).toBe("speaker-1");
+    expect(feed[0].speakerLabel).toBe("You");
+    expect(typeof feed[0].speakerColor).toBe("string");
+    expect(userTranscriptEvents.some((e) => e.isFinal === false)).toBe(true);
+    expect(new Set(userTranscriptEvents.map((e) => e.turnId)).size).toBe(1);
+
+    engine.disconnectAll();
+  });
+
+  test("auto-unmutes when starting a new call from 0 active agents", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+
+    // Simulate user previously muted before starting a new call.
+    engine.setMuted(true);
+    expect(engine.isMuted()).toBe(true);
+
+    // Starting a new call (0 -> 1 agent) must force muted = false.
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: true, roomMode: "direct" });
+    expect(engine.isMuted()).toBe(false);
+
+    // Muting during an active call and adding a 2nd agent preserves mute state.
+    engine.setMuted(true);
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+    await engine.joinAgent({ agent: gem, instructions: "M", micMode: "open", muted: true, roomMode: "round-table" });
+    expect(engine.isMuted()).toBe(true);
+
+    engine.disconnectAll();
+  });
+
+  test("muted-speech detector fires after sustained speech RMS while sending zero audio bytes, and auto-dismisses on unmute or silence", async () => {
+    installFakeBrowser();
+    const { engine, mutedSpeechEvents } = await createTestEngine({
+      mutedSpeechSustainMs: 40,
+      mutedSpeechDismissMs: 80,
+      mutedSpeechPollMs: 15,
+    });
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGrok] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGrok.sent = [];
+
+    // Mute mic in Open Mic mode during active call.
+    engine.setMuted(true);
+    const ctx = createdContexts[0]!;
+    const inputAnalyser = ctx.analysers[0]!;
+
+    // Simulate sustained speech energy above RMS threshold while muted.
+    inputAnalyser.sampleByte = 190;
+    await Bun.sleep(90);
+    expect(mutedSpeechEvents).toContain(true);
+    // Zero audio bytes sent to Grok while muted!
+    expect(wsGrok.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(0);
+
+    // Return to silence -> auto-dismisses after silence threshold.
+    inputAnalyser.sampleByte = 128;
+    await Bun.sleep(130);
+    expect(mutedSpeechEvents[mutedSpeechEvents.length - 1]).toBe(false);
+
+    // Trigger again and immediately unmute -> immediately dismisses.
+    inputAnalyser.sampleByte = 190;
+    await Bun.sleep(90);
+    expect(mutedSpeechEvents[mutedSpeechEvents.length - 1]).toBe(true);
+    engine.setMuted(false);
+    expect(mutedSpeechEvents[mutedSpeechEvents.length - 1]).toBe(false);
+
+    engine.disconnectAll();
+  });
+
+  test("VoiceChatFeed auto-scroll threshold pauses when user scrolls up >80px and resumes near bottom", async () => {
+    expect(AUTO_SCROLL_THRESHOLD_PX).toBe(80);
+    expect(isNearFeedBottom({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 })).toBe(true);
+    expect(isNearFeedBottom({ scrollHeight: 1000, scrollTop: 520, clientHeight: 400 })).toBe(true);
+    expect(isNearFeedBottom({ scrollHeight: 1000, scrollTop: 519, clientHeight: 400 })).toBe(false);
+    expect(isNearFeedBottom({ scrollHeight: 1000, scrollTop: 100, clientHeight: 400 })).toBe(false);
+
+    const feedSrc = await Bun.file(
+      new URL("../../apps/web/src/features/voice/VoiceChatFeed.tsx", import.meta.url),
+    ).text();
+    expect(feedSrc).toContain("isNearFeedBottom");
+    expect(feedSrc).toContain('behavior: "smooth"');
+    expect(feedSrc).toContain("lastItemText");
+  });
+
+  test("live caption highlight uses color-only styling with zero font-weight, size, or padding shifts", async () => {
+    const source = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
+    const spokenMatch = source.match(/data-slot="voice-caption-spoken"[^>]*>/);
+    const activeMatch = source.match(/data-slot="voice-caption-active"[^>]*>/);
+    const upcomingMatch = source.match(/data-slot="voice-caption-upcoming"[^>]*>/);
+    expect(spokenMatch).not.toBeNull();
+    expect(activeMatch).not.toBeNull();
+    expect(upcomingMatch).not.toBeNull();
+    for (const tag of [spokenMatch![0], activeMatch![0], upcomingMatch![0]]) {
+      expect(tag).not.toContain("font-bold");
+      expect(tag).not.toContain("font-semibold");
+      expect(tag).not.toContain("px-");
+      expect(tag).not.toContain("py-");
+      expect(tag).not.toContain("rounded-");
+      expect(tag).not.toContain("border");
+      expect(tag).not.toContain("backgroundColor");
+      expect(tag).not.toContain("boxShadow");
+    }
+    expect(spokenMatch![0]).toContain("text-white");
+    expect(activeMatch![0]).toContain("text-white");
+    expect(upcomingMatch![0]).toContain("text-zinc-400");
+  });
+
+  test("never auto-selects a T3 thread on load and never injects unsolicited T3 polling updates into voice agents", async () => {
+    const sampleThreads = [{ id: "thread-1" }, { id: "thread-2" }];
+    // Default empty selection stays unlinked even when threads load.
+    expect(resolveSelectedThreadId("", sampleThreads)).toBe("");
+    expect(resolveSelectedThreadId(undefined, sampleThreads)).toBe("");
+    // Explicit user choice is honoured when present in the loaded list.
+    expect(resolveSelectedThreadId("thread-2", sampleThreads)).toBe("thread-2");
+    // Stale selection clears back to unlinked rather than falling back to threads[0].
+    expect(resolveSelectedThreadId("deleted-thread", sampleThreads)).toBe("");
+
+    // Without an explicitly linked thread, buildThreadContextPrompt leaks zero T3 thread content.
+    const agents = createDefaultAgents();
+    const unlinkedPrompt = buildThreadContextPrompt({
+      activeAgent: agents[0],
+      allAgents: agents,
+      roomMode: "round-table",
+      thread: null,
+      t3Messages: [],
+      voiceTranscript: [],
+    });
+    expect(unlinkedPrompt).not.toContain("Linked T3 Code thread:");
+    expect(unlinkedPrompt).not.toContain("Recent T3 Code thread messages:");
+
+    // voice.tsx must never auto-select threads[0] or inject unsolicited T3 updates on poll.
+    const source = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
+    expect(source).toContain("resolveSelectedThreadId");
+    expect(source).toContain("No T3 thread linked");
+    expect(source).not.toContain("threads[0]?.id");
+    expect(source).not.toContain("formatT3DeltaUpdate");
+    expect(source).not.toContain("injectContextUpdate");
   });
 
   test("VoiceRoomEngine classifies distinct human speakers per turn and resets clusters on disconnectAll", async () => {

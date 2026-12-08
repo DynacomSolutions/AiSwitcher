@@ -32,12 +32,13 @@ import {
   computeCaptionHighlight,
   createDefaultAgents,
   FALLBACK_PROVIDERS,
-  formatT3DeltaUpdate,
   isAgentActiveInRoom,
   paletteById,
   providerLabel,
+  resolveSelectedThreadId,
   shortModelName,
   stateLabel,
+  upsertUserTranscriptItem,
   type LiveCaptionState,
   type MicMode,
   type RoomMode,
@@ -86,6 +87,7 @@ export function VoicePage() {
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+  const [mutedSpeechAlert, setMutedSpeechAlert] = useState(false);
   const [pttActive, setPttActive] = useState(false);
   const [micHolding, setMicHolding] = useState(false);
   const [micDragUpPx, setMicDragUpPx] = useState(0);
@@ -176,12 +178,9 @@ export function VoicePage() {
   });
 
   const threads = threadsQuery.data?.threads ?? [];
-  const effectiveThreadId =
-    selectedThreadId && (threads.length === 0 || threads.some((th) => th.id === selectedThreadId))
-      ? selectedThreadId
-      : threads[0]?.id || "";
+  const effectiveThreadId = resolveSelectedThreadId(selectedThreadId, threads);
   const activeThreadSummary = useMemo(
-    () => threads.find((t) => t.id === effectiveThreadId) ?? null,
+    () => (effectiveThreadId ? threads.find((t) => t.id === effectiveThreadId) ?? null : null),
     [threads, effectiveThreadId],
   );
   const activeThreadEnvId =
@@ -433,8 +432,6 @@ export function VoicePage() {
   };
 
   const engineRef = useRef<VoiceRoomEngine | null>(null);
-  const seenT3MessageIdsRef = useRef<Set<string>>(new Set());
-  const lastThreadKeyRef = useRef<string>("");
   const latestContextRef = useRef({
     focusedAgent,
     agents,
@@ -483,14 +480,11 @@ export function VoicePage() {
       }
       setSendingToT3(true);
       try {
-        const sent = await api.sendVoiceT3Message(tid, {
+        await api.sendVoiceT3Message(tid, {
           text: clean,
           environmentId: eid || undefined,
           agentName,
         });
-        if (sent.messageId) {
-          seenT3MessageIdsRef.current.add(sent.messageId);
-        }
         setTranscript((prev) => [
           ...prev,
           {
@@ -525,26 +519,27 @@ export function VoicePage() {
       onError: (_agentId, agentName, msg) => {
         setErrorBanner(`${agentName}: ${msg}`);
       },
-      onUserTranscript: (text, speaker) => {
+      onUserTranscript: (text, meta) => {
+        const isFinal = meta?.isFinal ?? true;
+        const turnId = meta?.turnId ?? makeId("user");
+        const speaker = meta?.speaker;
         setLiveCaption({
           speaker: speaker?.speakerLabel ?? "You",
           speakerId: speaker?.speakerId,
           speakerColor: speaker?.speakerColor,
           text,
-          isSpeaking: false,
+          isSpeaking: !isFinal,
         });
-        setTranscript((prev) => [
-          ...prev,
-          {
-            id: makeId("user"),
-            role: "user",
-            text,
-            createdAt: new Date().toISOString(),
+        setTranscript((prev) =>
+          upsertUserTranscriptItem(prev, turnId, text, {
             speakerId: speaker?.speakerId,
             speakerLabel: speaker?.speakerLabel,
             speakerColor: speaker?.speakerColor,
-          },
-        ]);
+          }),
+        );
+      },
+      onMutedSpeechDetected: (active) => {
+        setMutedSpeechAlert(active);
       },
       onAssistantTranscript: (agentId, text, isFinal) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
@@ -681,46 +676,6 @@ export function VoicePage() {
     };
   }, []);
 
-  // Inject new T3 thread turns into all joined voice agents when polling detects updates
-  const loadedThreadId = threadDetailQuery.data?.thread?.id ?? "";
-  useEffect(() => {
-    if (!effectiveThreadId || !threadDetailQuery.data || loadedThreadId !== effectiveThreadId) {
-      return;
-    }
-    const threadKey = `${activeThreadEnvId}:${effectiveThreadId}`;
-    if (lastThreadKeyRef.current !== threadKey) {
-      lastThreadKeyRef.current = threadKey;
-      seenT3MessageIdsRef.current = new Set(t3Messages.map((m) => m.id));
-      return;
-    }
-    const fresh: VoiceT3Message[] = [];
-    for (const msg of t3Messages) {
-      if (!seenT3MessageIdsRef.current.has(msg.id)) {
-        seenT3MessageIdsRef.current.add(msg.id);
-        fresh.push(msg);
-      }
-    }
-    if (fresh.length === 0) return;
-
-    setTranscript((prev) => [
-      ...prev,
-      ...fresh.map((m) => ({
-        id: makeId("t3-in"),
-        role: "t3" as const,
-        text: m.text,
-        createdAt: m.createdAt ?? new Date().toISOString(),
-        agentName: m.author ?? `T3 ${m.role}`,
-      })),
-    ]);
-
-    if (isAnyConnected) {
-      const updatePrompt = formatT3DeltaUpdate(fresh);
-      if (updatePrompt) {
-        engineRef.current?.injectContextUpdate(updatePrompt, latestContextRef.current.focusedAgent?.id);
-      }
-    }
-  }, [t3Messages, threadDetailQuery.data, loadedThreadId, activeThreadEnvId, effectiveThreadId, isAnyConnected]);
-
   // Spacebar shortcut for push-to-talk when connected in PTT mode
   useEffect(() => {
     if (micMode !== "ptt" || !isAnyConnected) return;
@@ -754,7 +709,7 @@ export function VoicePage() {
   const joinAgent = useCallback(
     async (
       agent: VoiceAgentSlot,
-      opts?: { roomModeOverride?: RoomMode; callAgentsOverride?: readonly VoiceAgentSlot[] },
+      opts?: { roomModeOverride?: RoomMode; callAgentsOverride?: readonly VoiceAgentSlot[]; mutedOverride?: boolean },
     ) => {
       setErrorBanner(null);
       setFocusedAgentId(agent.id);
@@ -763,6 +718,7 @@ export function VoicePage() {
         activeThreadSummary: thread,
         t3Messages: msgs,
         transcript: history,
+        effectiveThreadId: linkedThreadId,
         roomMode: currentRoomMode,
         micMode: currentMicMode,
         muted: currentMuted,
@@ -771,13 +727,14 @@ export function VoicePage() {
       const callAgents = opts?.callAgentsOverride ?? (currentJoined.some((a) => a.id === agent.id) ? currentJoined : [...currentJoined, agent]);
       const resolvedRoomMode: RoomMode =
         opts?.roomModeOverride ?? (callAgents.length >= 2 ? "round-table" : currentRoomMode);
+      const resolvedMuted = opts?.mutedOverride ?? currentMuted;
 
       const instructions = buildThreadContextPrompt({
         activeAgent: agent,
         allAgents: callAgents,
         roomMode: resolvedRoomMode,
-        thread,
-        t3Messages: msgs,
+        thread: linkedThreadId ? thread : null,
+        t3Messages: linkedThreadId ? msgs : [],
         voiceTranscript: history,
       });
 
@@ -795,7 +752,7 @@ export function VoicePage() {
         agent,
         instructions,
         micMode: currentMicMode,
-        muted: currentMuted,
+        muted: resolvedMuted,
         roomMode: resolvedRoomMode,
       });
     },
@@ -821,6 +778,7 @@ export function VoicePage() {
   }, []);
 
   const handleEndCall = () => {
+    setMutedSpeechAlert(false);
     engineRef.current?.disconnectAll();
     engineRef.current?.setRoomMode("direct");
   };
@@ -837,6 +795,14 @@ export function VoicePage() {
     const toJoin = selectedAgents.filter((a) => !existingIds.has(a.id));
     if (toJoin.length === 0) return;
 
+    const isStartingNewCall = joinedAgents.length === 0;
+    if (isStartingNewCall) {
+      setMuted(false);
+      setMutedSpeechAlert(false);
+      latestContextRef.current.muted = false;
+      engineRef.current?.setMuted(false);
+    }
+
     const nextCallAgents = [...joinedAgents, ...toJoin];
     const nextMode: RoomMode = nextCallAgents.length >= 2 ? "round-table" : "direct";
     engineRef.current?.setRoomMode(nextMode);
@@ -845,6 +811,7 @@ export function VoicePage() {
         joinAgent(agent, {
           roomModeOverride: nextMode,
           callAgentsOverride: nextCallAgents,
+          mutedOverride: isStartingNewCall ? false : undefined,
         }),
       ),
     );
@@ -853,6 +820,8 @@ export function VoicePage() {
   const handleToggleMute = () => {
     const next = !muted;
     setMuted(next);
+    latestContextRef.current.muted = next;
+    if (!next) setMutedSpeechAlert(false);
     engineRef.current?.setMuted(next);
   };
 
@@ -860,9 +829,11 @@ export function VoicePage() {
     (next: MicMode) => {
       updatePanelPrefs({ micMode: next });
       setPttActive(false);
+      setMutedSpeechAlert(false);
       engineRef.current?.setMicMode(next);
       if (next === "open") {
         setMuted(false);
+        latestContextRef.current.muted = false;
         engineRef.current?.setMuted(false);
       }
     },
@@ -1052,15 +1023,20 @@ export function VoicePage() {
               {threadsQuery.isLoading ? "Loading threads..." : "No threads found"}
             </option>
           ) : (
-            threads.map((th) => {
-              const showEnvPrefix = effectiveEnvId === "all" && th.environmentName;
-              const label = showEnvPrefix ? `[${th.environmentName}] ${th.title}` : th.title;
-              return (
-                <option key={`${th.environmentId ?? ""}:${th.id}`} value={th.id} className="bg-zinc-900">
-                  {label}
-                </option>
-              );
-            })
+            <>
+              <option value="" className="bg-zinc-900">
+                No T3 thread linked
+              </option>
+              {threads.map((th) => {
+                const showEnvPrefix = effectiveEnvId === "all" && th.environmentName;
+                const label = showEnvPrefix ? `[${th.environmentName}] ${th.title}` : th.title;
+                return (
+                  <option key={`${th.environmentId ?? ""}:${th.id}`} value={th.id} className="bg-zinc-900">
+                    {label}
+                  </option>
+                );
+              })}
+            </>
           )}
         </select>
 
@@ -1301,9 +1277,9 @@ export function VoicePage() {
                     ) : null}
                   </div>
                 ) : null}
-                <p className="leading-relaxed text-zinc-50">
+                <p className="leading-relaxed text-white">
                   {captionHighlight.spoken ? (
-                    <span data-slot="voice-caption-spoken" className="text-zinc-100">
+                    <span data-slot="voice-caption-spoken" className="text-white transition-colors">
                       {captionHighlight.spoken}
                     </span>
                   ) : null}
@@ -1311,17 +1287,13 @@ export function VoicePage() {
                     <span
                       ref={activeCaptionSpanRef}
                       data-slot="voice-caption-active"
-                      className="rounded-md px-1.5 py-0.5 font-bold text-white transition-colors"
-                      style={{
-                        backgroundColor: `rgba(${captionPalette.rgb[0]}, ${captionPalette.rgb[1]}, ${captionPalette.rgb[2]}, 0.42)`,
-                        boxShadow: `0 0 14px ${captionPalette.glow}`,
-                      }}
+                      className="text-white transition-colors"
                     >
                       {captionHighlight.active}
                     </span>
                   ) : null}
                   {captionHighlight.upcoming ? (
-                    <span data-slot="voice-caption-upcoming" className="text-zinc-300">
+                    <span data-slot="voice-caption-upcoming" className="text-zinc-400 transition-colors">
                       {captionHighlight.upcoming}
                     </span>
                   ) : null}
@@ -1380,6 +1352,25 @@ export function VoicePage() {
               data-slot="voice-mic-control"
               className="relative flex items-center justify-center justify-self-center"
             >
+              {mutedSpeechAlert && muted && micMode === "open" && isAnyConnected && !micHolding ? (
+                <button
+                  type="button"
+                  data-slot="voice-muted-speech-pill"
+                  role="status"
+                  aria-live="polite"
+                  onClick={() => {
+                    setMuted(false);
+                    setMutedSpeechAlert(false);
+                    latestContextRef.current.muted = false;
+                    engineRef.current?.setMuted(false);
+                  }}
+                  className="absolute bottom-full left-1/2 z-30 mb-2.5 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-amber-400/50 bg-zinc-950/92 px-3 py-1 text-xs font-medium whitespace-nowrap text-amber-100 shadow-xl backdrop-blur-xl transition hover:border-amber-300/80 hover:bg-amber-500/25"
+                >
+                  <MicOff className="size-3.5 shrink-0 text-amber-300" aria-hidden />
+                  <span>Mic is muted — tap to unmute</span>
+                </button>
+              ) : null}
+
               {micHolding ? (
                 <div
                   data-slot="voice-mic-swap-pill"
