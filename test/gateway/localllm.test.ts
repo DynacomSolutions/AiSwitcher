@@ -51,7 +51,8 @@ describe("localllm provider configuration", () => {
     expect(DEFAULT_LOCALLLM_MODELS).toEqual([
       { id: "qwen3.5-9b-abliterated", name: "Qwen 3.5 9B Abliterated", contextLimit: 49152, outputLimit: 8192, multimodal: true },
       { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated", contextLimit: 24576, outputLimit: 8192, multimodal: false },
-      { id: "qwen4-35b-a3b-uncensored", name: "Qwen 4 35B-A3B Uncensored", contextLimit: 32768, outputLimit: 8192, multimodal: true },
+      { id: "qwen4-35b-a3b-uncensored", name: "Qwen 4 35B-A3B Uncensored", contextLimit: 65536, outputLimit: 8192, multimodal: true },
+      { id: "qwen4-35b-a3b-abliterated", name: "Qwen 4 35B-A3B Abliterated", contextLimit: 65536, outputLimit: 8192, multimodal: true },
     ]);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "  " })).toEqual(DEFAULT_LOCALLLM_MODELS);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "model-a=Model A, model-b, model-a=Duplicate" })).toEqual([
@@ -115,6 +116,7 @@ describe("localllm pricing", () => {
     expect(estimateCost(LOCALLLM_PROVIDER, { model: "custom-local-model", inputTokens: 10_000, outputTokens: 5_000, cacheReadTokens: 0, cacheWriteTokens: 0 })).toBe(0);
     expect(estimateChatModelTokenCost(DEFAULT_LOCALLLM_MODEL, 100_000, 50_000, 0, 0)).toBe(0);
     expect(estimateChatModelTokenCost("qwen4-35b-a3b-uncensored", 100_000, 50_000, 0, 0)).toBe(0);
+    expect(estimateChatModelTokenCost("qwen4-35b-a3b-abliterated", 100_000, 50_000, 0, 0)).toBe(0);
     const pricing = buildPricingResponse({ fetchedAt: 0, prices: {} }, [{ provider: LOCALLLM_PROVIDER, model: "custom-local-model" }]);
     const row = pricing.models.find((m) => m.provider === LOCALLLM_PROVIDER && m.model === "custom-local-model");
     expect(row).toMatchObject({
