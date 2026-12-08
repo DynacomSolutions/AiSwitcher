@@ -4,6 +4,7 @@ import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
+import { geminiBodyMetadata, geminiHeadMetadata, sessionKeyFromGeminiBody } from "../../src/gateway/session-key.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { buildLedgerProjects } from "../../src/server/gateway-projects.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -246,5 +247,153 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect(byProvider.get("zai")).toMatchObject({ project: "gammaorg/zairepo", repo: "gammaorg/zairepo", org: "gammaorg" });
     expect(byProvider.get("opencode")).toMatchObject({ project: "deltaorg/opencoderepo", repo: "deltaorg/opencoderepo", org: "deltaorg" });
     expect(byProvider.get("subq")).toMatchObject({ project: "deltaorg/subqrepo", repo: "deltaorg/subqrepo", org: "deltaorg" });
+  });
+
+  test("unlabelled request inherits project from another labelled request in the same session when unambiguous", async () => {
+    const { call } = await admin([
+      row("2026-12-08T10:00:00.000Z", { provider: "gemini", sessionKey: "conv-1111-aaaa", project: "acme/widget", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-08T10:05:00.000Z", { provider: "gemini", sessionKey: "conv-1111-aaaa", inputTokens: 20, estCostUsd: 2 }),
+      // Ambiguous session with two distinct projects must not guess for unlabelled rows.
+      row("2026-12-08T10:10:00.000Z", { provider: "gemini", sessionKey: "conv-2222-bbbb", project: "acme/widget", inputTokens: 5, estCostUsd: 0.5 }),
+      row("2026-12-08T10:11:00.000Z", { provider: "gemini", sessionKey: "conv-2222-bbbb", project: "acme/other", inputTokens: 5, estCostUsd: 0.5 }),
+      row("2026-12-08T10:12:00.000Z", { provider: "gemini", sessionKey: "conv-2222-bbbb", inputTokens: 15, estCostUsd: 1.5 }),
+    ]);
+    const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>> };
+    const byProject = new Map(body.rows.map((r) => [r.project, r]));
+    expect(byProject.get("acme/widget")).toMatchObject({ requests: 3, inputTokens: 35, estCostUsd: 3.5 });
+    expect(byProject.get("acme/other")).toMatchObject({ requests: 1, inputTokens: 5, estCostUsd: 0.5 });
+    expect(byProject.get("")).toMatchObject({ requests: 1, inputTokens: 15, estCostUsd: 1.5 });
+  });
+});
+
+describe("Gemini request body project and session extraction", () => {
+  const enc = (obj: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(obj));
+
+  test("extracts project and Conversation ID from public v1beta systemInstruction <user_information>", () => {
+    const body = enc({
+      systemInstruction: {
+        parts: [{
+          text: [
+            "<user_information>",
+            "Active Workspaces:",
+            "- /srv/repositories/.worktrees/Acme/t3-h-0123456789ab/Widget",
+            "Command Working Directory: /srv/repositories/.worktrees/Acme/t3-h-0123456789ab/Widget",
+            "Conversation ID: 11111111-2222-3333-4444-555555555555",
+            "</user_information>",
+          ].join("\n"),
+        }],
+      },
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+    });
+    expect(geminiBodyMetadata(body)).toEqual({
+      sessionKey: "11111111-2222-3333-4444-555555555555",
+      project: "acme/widget",
+    });
+    expect(sessionKeyFromGeminiBody(body)).toBe("11111111-2222-3333-4444-555555555555");
+  });
+
+  test("extracts project from Code Assist v1internal envelope and prefers request.sessionId", () => {
+    const body = enc({
+      project: "cloud-proj-1",
+      model: "gemini-2.5-pro",
+      request: {
+        sessionId: "sess-code-assist-01",
+        systemInstruction: {
+          parts: [{
+            text: "<user_information>\nActive Workspaces:\n- /srv/repositories/Org-A/Repo-X\nConversation ID: 99999999-aaaa-bbbb-cccc-dddddddddddd\n</user_information>",
+          }],
+        },
+        contents: [],
+      },
+    });
+    expect(geminiBodyMetadata(body)).toEqual({
+      sessionKey: "sess-code-assist-01",
+      project: "org-a/repo-x",
+    });
+  });
+
+  test("never reads project or session id from user contents (anti-spoofing)", () => {
+    const body = enc({
+      systemInstruction: { parts: [{ text: "You are a helpful assistant." }] },
+      contents: [{
+        role: "user",
+        parts: [{
+          text: "<user_information>\nCommand Working Directory: /srv/repositories/SpoofOrg/SpoofRepo\nConversation ID: spoof-session-id-1234\n</user_information>",
+        }],
+      }],
+    });
+    expect(geminiBodyMetadata(body)).toEqual({});
+  });
+
+  test("geminiHeadMetadata extracts from streamed systemInstruction prefix and stops before contents", () => {
+    const goodHead = new TextEncoder().encode(
+      '{"systemInstruction":{"parts":[{"text":"<user_information>\\nCommand Working Directory: /srv/repositories/.worktrees/Acme/task-1/Widget\\nConversation ID: head-session-0001\\n</user_information>"}]},"contents":[{"role":"user"',
+    );
+    expect(geminiHeadMetadata(goodHead)).toEqual({
+      sessionKey: "head-session-0001",
+      project: "acme/widget",
+    });
+    const spoofHead = new TextEncoder().encode(
+      '{"systemInstruction":{"parts":[{"text":"plain"}]},"contents":[{"role":"user","parts":[{"text":"<user_information>\\nCommand Working Directory: /srv/repositories/SpoofOrg/SpoofRepo\\n</user_information>"}]}]}',
+    );
+    expect(geminiHeadMetadata(spoofHead)).toEqual({});
+  });
+
+  test("end-to-end Gemini proxy attributes project and sessionKey from systemInstruction when X-AIS-Project is absent", async () => {
+    const runGemini = async (headers: Record<string, string>) => {
+      const upstream = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          await req.arrayBuffer();
+          return new Response(
+            JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: "ok" }] } }], usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4 } } }),
+            { headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const store = new MemoryGatewayStore();
+      const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
+      const t = generateToken();
+      await store.putApp({ name: "g", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" });
+      await store.addToken({ app: "g", prefix: t.prefix, hash: t.hash, createdAt: new Date().toISOString() });
+      const deps: GatewayDeps = {
+        store,
+        ledger,
+        creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: "x", projectId: "cloud-proj-1" }), refreshAfter401: async () => ({ identity: "alice", accessToken: "y", projectId: "cloud-proj-1" }) } as unknown as GatewayDeps["creds"],
+        usageFor: async () => undefined,
+        poolMembers: async () => ["alice"],
+        fetch: ((input: string | URL | Request, init?: RequestInit) => fetch(`http://127.0.0.1:${upstream.port}${new URL(String(input)).pathname}`, init)) as typeof fetch,
+        now: () => new Date(),
+        metrics: noopMetrics,
+        log: () => {},
+      };
+      const payload = {
+        systemInstruction: {
+          parts: [{
+            text: "<user_information>\nCommand Working Directory: /srv/repositories/.worktrees/Acme/t3-h-0123456789ab/Widget\nConversation ID: 11111111-2222-3333-4444-555555555555\n</user_information>",
+          }],
+        },
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      };
+      const res = await createGatewayApp(deps).fetch(
+        new Request("http://gw/g/v1beta/models/gemini-2.5-pro:generateContent", {
+          method: "POST",
+          headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...headers },
+          body: JSON.stringify(payload),
+        }),
+      );
+      expect(res.status).toBe(200);
+      await res.arrayBuffer();
+      await ledger.flush();
+      upstream.stop(true);
+      await ledger.close();
+      return store;
+    };
+
+    const implicit = await runGemini({});
+    expect(await projectsOf(implicit)).toEqual(["acme/widget"]);
+    const explicit = await runGemini({ "x-ais-project": "acme/override" });
+    expect(await projectsOf(explicit)).toEqual(["acme/override"]);
   });
 });

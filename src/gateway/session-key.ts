@@ -1,3 +1,6 @@
+import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
+
 /**
  * The client's own session id, read from a gateway request, so the ledger can show which accounts one session used.
  * The id is whatever the tool already keeps for its session, so a console can match it to a running agent:
@@ -197,20 +200,114 @@ export function sessionKeyFromBodyTail(bytes: Uint8Array): string | undefined {
   return sessionKeyFromBodyTailWithSource(bytes)?.key;
 }
 
+export interface GeminiBodyMetadata {
+  sessionKey?: string;
+  project?: string;
+}
+
+const USER_INFO_BLOCK = /<user_information>([\s\S]*?)<\/user_information>/u;
+const CMD_WORKING_DIR = /^[ \t]*(?:Command |Current |Primary )?Working Directory:[ \t]*(\/[^\r\n]+)/imu;
+const ACTIVE_WORKSPACE_FIRST = /^[ \t]*Active Workspaces:[ \t]*\r?\n[ \t]*-[ \t]*(\/[^\r\n]+)/imu;
+const CONVERSATION_ID = /^[ \t]*Conversation ID:[ \t]*([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\b/im;
+
+function systemInstructionText(container: unknown): string {
+  if (!container || typeof container !== "object") return "";
+  const obj = container as { parts?: unknown; text?: unknown };
+  if (typeof obj.text === "string") return obj.text;
+  if (!Array.isArray(obj.parts)) return "";
+  const chunks: string[] = [];
+  for (const part of obj.parts) {
+    if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+      chunks.push((part as { text: string }).text);
+    }
+  }
+  return chunks.join("\n");
+}
+
+function metadataFromSystemText(text: string): GeminiBodyMetadata {
+  if (!text) return {};
+  const infoBlock = USER_INFO_BLOCK.exec(text)?.[1];
+  const scope = infoBlock ?? text;
+  let project: string | undefined;
+  const cwdMatch = CMD_WORKING_DIR.exec(scope)?.[1]?.trim();
+  if (cwdMatch) project = validProjectLabel(projectFromCwd(cwdMatch));
+  if (!project && infoBlock) {
+    const wsMatch = ACTIVE_WORKSPACE_FIRST.exec(infoBlock)?.[1]?.trim();
+    if (wsMatch) project = validProjectLabel(projectFromCwd(wsMatch));
+  }
+  let sessionKey: string | undefined;
+  if (infoBlock) {
+    const cid = CONVERSATION_ID.exec(infoBlock)?.[1]?.trim();
+    if (cid && SHAPE.test(cid)) sessionKey = cid;
+  }
+  return { ...(sessionKey ? { sessionKey } : {}), ...(project ? { project } : {}) };
+}
+
 /**
- * The session id of a Code Assist generate body (`request.sessionId` or `request.session_id`), by a parse of the whole buffered body.
+ * Session id and project label from a buffered Gemini request body (both Code Assist `v1internal` envelopes and public `v1beta`
+ * generate payloads). Only `request`/`body` session fields and `systemInstruction` text are read (never user `contents`), so
+ * message text cannot spoof either field. Never throws.
+ */
+export function geminiBodyMetadata(bytes: Uint8Array): GeminiBodyMetadata {
+  if (bytes.length === 0) return {};
+  try {
+    const body = JSON.parse(new TextDecoder().decode(bytes)) as {
+      sessionId?: unknown;
+      session_id?: unknown;
+      systemInstruction?: unknown;
+      system_instruction?: unknown;
+      request?: {
+        sessionId?: unknown;
+        session_id?: unknown;
+        systemInstruction?: unknown;
+        system_instruction?: unknown;
+      };
+    };
+    let sessionKey: string | undefined;
+    for (const v of [body.request?.sessionId, body.request?.session_id, body.sessionId, body.session_id]) {
+      if (typeof v === "string" && SHAPE.test(v)) {
+        sessionKey = v;
+        break;
+      }
+    }
+    const sysText = systemInstructionText(
+      body.request?.systemInstruction ?? body.request?.system_instruction ?? body.systemInstruction ?? body.system_instruction,
+    );
+    const fromSys = metadataFromSystemText(sysText);
+    return {
+      ...(sessionKey ?? fromSys.sessionKey ? { sessionKey: sessionKey ?? fromSys.sessionKey } : {}),
+      ...(fromSys.project ? { project: fromSys.project } : {}),
+    };
+  } catch {
+    // Not JSON: no metadata.
+    return {};
+  }
+}
+
+/**
+ * Best-effort metadata from the leading bytes (`head`) of a streamed Gemini body that exceeded the replay cap.
+ * Reads only the `<user_information>` block inside `systemInstruction` before any `contents` field. Never throws.
+ */
+export function geminiHeadMetadata(head: Uint8Array): GeminiBodyMetadata {
+  if (head.length === 0) return {};
+  const raw = new TextDecoder().decode(head);
+  const sysIdx = raw.search(/"system(?:Instruction|_instruction)"\s*:/);
+  if (sysIdx < 0) return {};
+  const rest = raw.slice(sysIdx);
+  const contentsIdx = rest.search(/"contents"\s*:/);
+  const sysSlice = contentsIdx >= 0 ? rest.slice(0, contentsIdx) : rest;
+  const unescaped = sysSlice.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "\t").replace(/\\\//g, "/").replace(/\\\\/g, "\\");
+  return metadataFromSystemText(unescaped);
+}
+
+/**
+ * The session id of a Gemini generate body (`request.sessionId`, `request.session_id`, top-level `sessionId`/`session_id`,
+ * or `<user_information>` `Conversation ID` inside `systemInstruction`), by a parse of the whole buffered body.
  * Used when the tail holds no id (a long conversation can put the field before the last 4 KiB), and when the tail holds only a quoted or
  * nested one (`quoted: true`). Never throws.
  */
 export function sessionKeyFromGeminiBody(bytes: Uint8Array): string | undefined {
-  if (bytes.length === 0) return undefined;
-  try {
-    const body = JSON.parse(new TextDecoder().decode(bytes)) as { request?: { sessionId?: unknown; session_id?: unknown } };
-    for (const v of [body.request?.sessionId, body.request?.session_id]) if (typeof v === "string" && SHAPE.test(v)) return v;
-  } catch {
-    // Not JSON: no id.
-  }
-  return undefined;
+  return geminiBodyMetadata(bytes).sessionKey;
 }
 
 /** The tool family in a user agent, for example `claude-cli` from `claude-cli/2.1.321 (...)`, lower case, or undefined. */

@@ -560,7 +560,23 @@ export class MemoryGatewayStore implements GatewayStore {
     let last = "";
     let lastTs = "";
     const known = new Set<string>();
-    for (const r of this.usage) if (r.status === "ok" && r.project && r.project !== "") known.add(r.project);
+    const ledgerSessionSets = new Map<string, Set<string>>();
+    for (const r of this.usage) {
+      if (r.status === "ok" && r.project && r.project !== "") {
+        known.add(r.project);
+        if (r.sessionKey) {
+          const sk = `${r.provider}\u0000${r.sessionKey}`;
+          let set = ledgerSessionSets.get(sk);
+          if (!set) {
+            set = new Set<string>();
+            ledgerSessionSets.set(sk, set);
+          }
+          set.add(r.project);
+        }
+      }
+    }
+    const ledgerSessionProjects = new Map<string, string>();
+    for (const [sk, set] of ledgerSessionSets) if (set.size === 1) ledgerSessionProjects.set(sk, [...set][0]!);
     for (const label of this.sessionProjects.values()) known.add(label);
     const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && f.projectKey !== "_");
     const resolvedProject = (r: UsageRow): string | undefined => {
@@ -569,7 +585,9 @@ export class MemoryGatewayStore implements GatewayStore {
         const fromSession = this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
         if (fromSession) return fromSession;
         const file = archive.filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey).sort((x, y) => y.generation - x.generation)[0];
-        return file ? decodeProjectKey(file.projectKey, known) : undefined;
+        const fromArchive = file ? decodeProjectKey(file.projectKey, known) : undefined;
+        if (fromArchive) return fromArchive;
+        return ledgerSessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
       }
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
       const hourStart = Math.floor(Date.parse(r.ts) / 3_600_000) * 3_600_000;
