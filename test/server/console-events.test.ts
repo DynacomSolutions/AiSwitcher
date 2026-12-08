@@ -235,3 +235,35 @@ test("a mutation during a read shares one replacement and no caller receives the
   expect(snapshots).toMatchObject([{ version: 2 }, { version: 2 }, { version: 2 }]);
   expect(calls).toBe(2);
 });
+
+test("usage-projects uses pendingIntervalMs while complete is false and returns to intervalMs once complete", async () => {
+  let now = 1_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const monotonic = spyOn(performance, "now").mockImplementation(() => now);
+  let calls = 0;
+  let complete = false;
+  const unchanged = { load: () => ({}), intervalMs: 60_000 };
+  const events = new ConsoleEvents({
+    limits: unchanged,
+    usage: unchanged,
+    "pools-usage": unchanged,
+    "usage-series": unchanged,
+    "gateway-usage": unchanged,
+    "usage-projects": { load: () => ({ source: "gateway-ledger", complete, call: ++calls }), intervalMs: 120_000, pendingIntervalMs: 5_000 },
+    "usage-breakdown": unchanged,
+    "auto-reset": unchanged,
+  });
+  try {
+    expect(await events.read("usage-projects")).toMatchObject({ complete: false, call: 1 });
+    // After 6s (> 5s pendingIntervalMs, < 120s intervalMs), an incomplete rollup refreshes.
+    now += 6_000;
+    complete = true;
+    expect(await events.read("usage-projects")).toMatchObject({ complete: true, call: 2 });
+    // Once complete is true, 6s later it stays cached for the full 120s intervalMs.
+    now += 6_000;
+    expect(await events.read("usage-projects")).toMatchObject({ complete: true, call: 2 });
+  } finally {
+    clock.mockRestore();
+    monotonic.mockRestore();
+  }
+});
