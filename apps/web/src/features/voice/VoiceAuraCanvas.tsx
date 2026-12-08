@@ -145,11 +145,11 @@ export function VoiceAuraCanvas({
       phase += speedFactor;
 
       const cx = width * 0.5;
-      const cy = height * 0.45;
+      const cy = height < 680 ? height * 0.4 : height * 0.44;
       const minDim = Math.min(width, height);
       // Constrain the entire aura well within the viewport so gradients always feather to 0 before any edge
       const maxSafeRadius = Math.min(cx, width - cx, cy, height - cy) * 0.94;
-      const baseRadius = Math.min(minDim * 0.165, maxSafeRadius * 0.42);
+      const baseRadius = Math.min(minDim * 0.165, maxSafeRadius * 0.42, 130);
 
       // 1. Deep uniform dark console backdrop (#090a0f) — zero harsh tints or edge clipping
       ctx.fillStyle = BACKDROP_HEX;

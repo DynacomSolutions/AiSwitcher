@@ -647,7 +647,10 @@ export function VoicePage() {
     ) : null;
 
   return (
-    <div className="relative flex h-dvh w-full overflow-hidden bg-[#090a0f] text-zinc-100">
+    <div
+      data-slot="voice-stage"
+      className="relative flex h-full min-h-0 w-full flex-1 overflow-hidden bg-[#090a0f] text-zinc-100"
+    >
       {/* Main full-viewport ambient stage */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Audio-reactive canvas background */}
@@ -663,7 +666,7 @@ export function VoicePage() {
         </div>
 
         {/* Top floating glass HUD */}
-        <header className="relative z-10 flex items-center justify-between gap-2 p-3 sm:p-4">
+        <header className="relative z-10 flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-1 sm:p-4">
           <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-white/10 bg-zinc-950/65 px-3 py-2 backdrop-blur-xl">
             <div className="flex shrink-0 items-center gap-2 pr-1">
               <span
@@ -718,8 +721,8 @@ export function VoicePage() {
         </header>
 
         {/* Centre overlay: active status badge, dismissible top error banner, & live caption */}
-        <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 flex-col items-center justify-between px-4 py-3 sm:py-5">
-          <div className="flex w-full max-w-lg flex-col items-center gap-2">
+        <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 flex-col items-center justify-between overflow-hidden px-3 py-2 sm:px-4 sm:py-5">
+          <div className="flex w-full max-w-lg shrink-0 flex-col items-center gap-2">
             <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-white/12 bg-zinc-950/65 px-3.5 py-1 text-xs backdrop-blur-xl">
               <span
                 className={cn(
@@ -752,9 +755,9 @@ export function VoicePage() {
             {errorBanner ? (
               <div
                 role="alert"
-                className="pointer-events-auto flex w-full max-w-md items-start justify-between gap-2 rounded-xl border border-red-500/35 bg-zinc-950/90 px-3 py-2 text-xs text-red-200 shadow-lg backdrop-blur-xl"
+                className="pointer-events-auto flex max-h-24 w-full max-w-md items-start justify-between gap-2 overflow-y-auto rounded-xl border border-red-500/35 bg-zinc-950/90 px-3 py-2 text-xs text-red-200 shadow-lg backdrop-blur-xl"
               >
-                <span className="leading-relaxed break-words">{errorBanner}</span>
+                <span className="min-w-0 flex-1 leading-relaxed break-words">{errorBanner}</span>
                 <button
                   type="button"
                   onClick={() => setErrorBanner(null)}
@@ -768,7 +771,7 @@ export function VoicePage() {
           </div>
 
           {/* Live caption strip + room turn prompt */}
-          <div className="flex w-full max-w-xl flex-col items-center gap-2 text-center">
+          <div className="flex w-full max-w-xl shrink-0 flex-col items-center gap-1.5 text-center sm:gap-2">
             {roomSnapshot.hopsExhausted && roomMode === "round-table" && joinedAgents.length >= 2 ? (
               <button
                 type="button"
@@ -781,7 +784,7 @@ export function VoicePage() {
             ) : null}
 
             {liveCaption ? (
-              <p className="inline-block max-w-full rounded-2xl border border-white/10 bg-zinc-950/70 px-4 py-2 text-sm leading-relaxed text-zinc-100 backdrop-blur-xl">
+              <p className="pointer-events-auto inline-block max-h-24 max-w-full overflow-y-auto rounded-2xl border border-white/10 bg-zinc-950/70 px-4 py-2 text-sm leading-relaxed break-words text-zinc-100 backdrop-blur-xl">
                 {liveCaption.speaker ? (
                   <span className="mr-1.5 font-semibold text-zinc-300">{liveCaption.speaker}:</span>
                 ) : null}
@@ -804,7 +807,7 @@ export function VoicePage() {
         </div>
 
         {/* Bottom floating multi-agent roster + control dock with safe mobile padding */}
-        <footer className="relative z-10 flex shrink-0 flex-col items-center gap-2.5 px-3 pt-1 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:gap-3 sm:px-4">
+        <footer className="relative z-10 flex w-full max-w-full shrink-0 flex-col items-center gap-2 px-3 pt-1 pb-[max(1rem,env(safe-area-inset-bottom))] sm:gap-3 sm:px-4">
           {/* Multi-agent roster pills */}
           <div
             role="list"
@@ -932,12 +935,15 @@ export function VoicePage() {
           </div>
 
           {/* Primary floating glass control dock */}
-          <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/12 bg-zinc-950/75 p-2 shadow-2xl backdrop-blur-2xl sm:gap-2">
+          <div
+            data-slot="voice-control-dock"
+            className="flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/12 bg-zinc-950/75 p-1.5 shadow-2xl backdrop-blur-2xl sm:gap-2 sm:p-2"
+          >
             <button
               type="button"
               onClick={handleToggleConnect}
               className={cn(
-                "inline-flex h-10 items-center gap-2 rounded-xl px-3.5 text-xs font-medium transition sm:px-4 sm:text-sm",
+                "inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition sm:h-10 sm:gap-2 sm:px-4 sm:text-sm",
                 isAnyConnected
                   ? "bg-red-500/90 text-white hover:bg-red-500"
                   : "bg-white text-zinc-950 hover:bg-zinc-200",
@@ -961,14 +967,14 @@ export function VoicePage() {
               onClick={handleToggleMute}
               aria-pressed={muted}
               className={cn(
-                "inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition",
+                "inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition sm:h-10 sm:px-3",
                 muted
                   ? "border-red-500/40 bg-red-500/20 text-red-200"
                   : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
               )}
             >
               {muted ? <MicOff className="size-4" aria-hidden /> : <Mic className="size-4" aria-hidden />}
-              <span className="hidden xs:inline sm:inline">{muted ? "Muted" : "Mic on"}</span>
+              <span className="hidden sm:inline">{muted ? "Muted" : "Mic on"}</span>
             </button>
 
             <button
@@ -980,7 +986,7 @@ export function VoicePage() {
                   : "Direct: all agents listen silently; tap a pill or say a name to trigger"
               }
               className={cn(
-                "inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition",
+                "inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition sm:h-10 sm:px-3",
                 roomMode === "round-table"
                   ? "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
                   : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
@@ -993,7 +999,7 @@ export function VoicePage() {
             <button
               type="button"
               onClick={handleToggleMicMode}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/12 bg-white/6 px-3 text-xs font-medium text-zinc-100 transition hover:bg-white/12"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-white/6 px-2.5 text-xs font-medium text-zinc-100 transition hover:bg-white/12 sm:h-10 sm:px-3"
             >
               <Radio className="size-4" aria-hidden />
               {micMode === "open" ? "Open mic" : "Push to talk"}
@@ -1003,7 +1009,7 @@ export function VoicePage() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.interruptAll()}
-                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-medium text-amber-100 transition hover:bg-amber-500/25"
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-100 transition hover:bg-amber-500/25 sm:h-10 sm:px-3"
               >
                 <Hand className="size-3.5" aria-hidden />
                 Interrupt
@@ -1037,7 +1043,7 @@ export function VoicePage() {
                   engineRef.current?.setPttPressed(false);
                 }}
                 className={cn(
-                  "inline-flex h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition select-none",
+                  "inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition select-none sm:h-10 sm:px-3.5",
                   pttActive
                     ? "border-emerald-400/60 bg-emerald-500/30 text-emerald-100"
                     : "border-white/15 bg-white/10 text-zinc-100 hover:bg-white/15",
@@ -1053,7 +1059,7 @@ export function VoicePage() {
 
       {/* Full-screen mobile side panel (< md) / Docked right activity panel (>= md) */}
       {drawerOpen ? (
-        <aside className="fixed inset-0 z-50 flex h-full w-full flex-col bg-[#090a0f] md:relative md:inset-auto md:z-20 md:w-96 md:shrink-0 md:border-l md:border-white/10 md:bg-zinc-950/90 md:backdrop-blur-2xl">
+        <aside className="fixed inset-0 z-50 flex h-dvh w-full flex-col bg-[#090a0f] md:relative md:inset-auto md:z-20 md:h-full md:w-96 md:shrink-0 md:border-l md:border-white/10 md:bg-zinc-950/90 md:backdrop-blur-2xl">
           <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3 md:px-3 md:py-2.5">
             <div className="inline-flex rounded-lg border border-white/10 bg-white/5 p-0.5 text-xs">
               <button

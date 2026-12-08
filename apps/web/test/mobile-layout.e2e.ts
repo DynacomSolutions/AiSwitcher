@@ -32,7 +32,7 @@ const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 
 const ROUTES = [
   "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway-apps", "/gateway-apps/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
-  "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
+  "/models", "/models/pool.claude", "/pricing", "/sessions", "/voice", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
   // The merged page: the other views, a detail page on a phone, and the old addresses (they redirect).
   "/identities?view=identity", "/identities?view=pools", "/identities/claude/claude-name-1-verylongunbrokentokenverylongunbrokentokenverylongunbrokentokenverylong",
   "/limits/anthropic", "/limits/pools/claude/example?reset=1",
@@ -1654,6 +1654,124 @@ for (const width of [390, 1440]) {
       }
     } finally {
       await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    }
+  }, 40_000);
+}
+
+const VOICE_VIEWPORTS = [
+  { width: 390, height: 844, mobile: true },
+  { width: 375, height: 667, mobile: true },
+  { width: 412, height: 915, mobile: true },
+  { width: 360, height: 740, mobile: true },
+  { width: 1280, height: 800, mobile: false },
+];
+
+for (const vp of VOICE_VIEWPORTS) {
+  test(`/voice fits 100% inside ${vp.width}x${vp.height} with zero overflow and visible Connect dock`, async () => {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: vp.width,
+      height: vp.height,
+      deviceScaleFactor: 1,
+      mobile: vp.mobile,
+    });
+    await open("/voice");
+    await waitFor("voice control dock", 10_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-control-dock"]')`),
+    );
+    await sleep(200);
+
+    const measureVoice = async () =>
+      page.eval<{
+        innerWidth: number;
+        innerHeight: number;
+        scrollWidth: number;
+        clientWidth: number;
+        scrollHeight: number;
+        clientHeight: number;
+        dockTop: number;
+        dockBottom: number;
+        dockLeft: number;
+        dockRight: number;
+        connectBottom: number;
+        clippedControls: string[];
+        hasAlert: boolean;
+        alertBottom: number;
+      }>(`(() => {
+        const de = document.documentElement;
+        const dock = document.querySelector('[data-slot="voice-control-dock"]');
+        const dockRect = dock.getBoundingClientRect();
+        const buttons = [...dock.querySelectorAll('button')];
+        const connectBtn = buttons.find((b) => /connect/i.test(b.textContent || ''));
+        const connectRect = connectBtn ? connectBtn.getBoundingClientRect() : dockRect;
+        const footer = dock.closest('footer');
+        const controls = footer ? [...footer.querySelectorAll('button')] : buttons;
+        const clippedControls = [];
+        for (const c of controls) {
+          const r = c.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.bottom > window.innerHeight + 0.5 || r['top'] < -0.5 || r.left < -0.5 || r.right > window.innerWidth + 0.5) {
+            clippedControls.push((c.textContent || c.getAttribute('aria-label') || '').trim() + ' [' + Math.round(r.left) + ',' + Math.round(r['top']) + ',' + Math.round(r.right) + ',' + Math.round(r.bottom) + ']');
+          }
+        }
+        const alertEl = document.querySelector('main [role="alert"]');
+        const alertRect = alertEl ? alertEl.getBoundingClientRect() : null;
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          scrollWidth: de.scrollWidth,
+          clientWidth: de.clientWidth,
+          scrollHeight: de.scrollHeight,
+          clientHeight: de.clientHeight,
+          dockTop: dockRect['top'],
+          dockBottom: dockRect.bottom,
+          dockLeft: dockRect.left,
+          dockRight: dockRect.right,
+          connectBottom: connectRect.bottom,
+          clippedControls,
+          hasAlert: Boolean(alertEl),
+          alertBottom: alertRect ? alertRect.bottom : 0,
+        };
+      })()`);
+
+    const initial = await measureVoice();
+    const detail = JSON.stringify(initial);
+    expect(initial.scrollWidth, detail).toBeLessThanOrEqual(initial.clientWidth);
+    expect(initial.scrollHeight, detail).toBeLessThanOrEqual(initial.innerHeight);
+    expect(initial.dockTop, detail).toBeGreaterThanOrEqual(0);
+    expect(initial.dockBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
+    expect(initial.connectBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
+    expect(initial.dockLeft, detail).toBeGreaterThanOrEqual(0);
+    expect(initial.dockRight, detail).toBeLessThanOrEqual(initial.innerWidth);
+    expect(initial.clippedControls, detail).toEqual([]);
+
+    if (evidence) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}.png`), await page.screenshot());
+    }
+
+    // Trigger an error banner by clicking Connect (unconfigured gateway in e2e returns an error)
+    // and verify the error banner never pushes the bottom dock off-screen.
+    await page.eval(`(() => {
+      const dock = document.querySelector('[data-slot="voice-control-dock"]');
+      const connectBtn = [...dock.querySelectorAll('button')].find((b) => /connect/i.test(b.textContent || ''));
+      if (connectBtn) connectBtn['click']();
+    })()`);
+    await waitFor("voice error alert", 5_000, () =>
+      page.eval<boolean>(`!!document.querySelector('main [role="alert"]')`),
+    ).catch(() => undefined);
+    await sleep(150);
+
+    const withAlert = await measureVoice();
+    const alertDetail = JSON.stringify(withAlert);
+    expect(withAlert.scrollWidth, alertDetail).toBeLessThanOrEqual(withAlert.clientWidth);
+    expect(withAlert.scrollHeight, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
+    expect(withAlert.dockBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
+    expect(withAlert.connectBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
+    expect(withAlert.clippedControls, alertDetail).toEqual([]);
+
+    if (evidence && withAlert.hasAlert) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-alert.png`), await page.screenshot());
     }
   }, 40_000);
 }
