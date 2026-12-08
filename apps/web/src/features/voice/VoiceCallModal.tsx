@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Loader2, Pencil, Phone, PhoneOff, Play, Plus, Square, Trash2, UserPlus, Volume2, X } from "lucide-react";
+import { Check, Loader2, Pencil, Play, Plus, Square, Trash2, UserPlus, Volume2, X } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,7 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "@/types/api";
 import { startCodexWebRtcPreview } from "./codex-webrtc-preview";
+import { applyRosterToggle, buildVoiceRoomRosterItems } from "./room-roster";
 import {
   AURA_PALETTES,
   filterVoicesForProvider,
@@ -44,10 +45,10 @@ export interface VoiceCallModalProps {
   onUpdateAgent?: (agent: VoiceAgentSlot) => Promise<VoiceAgentSlot> | VoiceAgentSlot;
   /** Optional handler to permanently delete a saved agent. */
   onDeleteAgent?: (agentId: string) => Promise<void> | void;
-  /** Called with ONLY the newly selected agents to connect when Start Call / Add to Call is pressed. */
-  onConfirmCall: (selectedAgents: VoiceAgentSlot[]) => void;
-  /** Optional quick remove for an agent already in the active call. */
-  onRemoveFromCall?: (agentId: string) => void;
+  /** Called when the user ticks an unjoined agent to join and connect immediately. */
+  onJoinAgent: (agent: VoiceAgentSlot) => Promise<void> | void;
+  /** Called when the user unticks a joined agent to disconnect and remove immediately. */
+  onLeaveAgent: (agentId: string) => Promise<void> | void;
 }
 
 function VoiceCallModalBody({
@@ -60,13 +61,12 @@ function VoiceCallModalBody({
   onSaveNewAgent,
   onUpdateAgent,
   onDeleteAgent,
-  onConfirmCall,
-  onRemoveFromCall,
+  onJoinAgent,
+  onLeaveAgent,
 }: Omit<VoiceCallModalProps, "open">) {
   const inCallSet = new Set(inCallAgentIds);
-  const isAddingToActiveCall = inCallSet.size > 0;
 
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [pendingJoinIds, setPendingJoinIds] = useState<string[]>([]);
   const [showNewAgentForm, setShowNewAgentForm] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const editingInCall = Boolean(editingAgentId && inCallSet.has(editingAgentId));
@@ -225,17 +225,24 @@ function VoiceCallModalBody({
     [effectiveApp, effectiveModel, previewKey, previewStatus, provider, providers, stopPreview],
   );
 
-  // Filter out any selected IDs that are already in call or no longer exist
-  const validSelectedIds = selectedIds.filter(
-    (id) => !inCallSet.has(id) && agents.some((a) => a.id === id),
-  );
-  const selectedSet = new Set(validSelectedIds);
+  const pendingJoinSet = new Set(pendingJoinIds);
+  const rosterItems = buildVoiceRoomRosterItems(agents, inCallAgentIds, pendingJoinSet);
 
-  const toggleSelect = (id: string) => {
-    if (inCallSet.has(id)) return;
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
+  const handleToggleAgent = (agent: VoiceAgentSlot) => {
+    applyRosterToggle({
+      agent,
+      inRoomAgentIds: inCallAgentIds,
+      pendingJoinIds: pendingJoinSet,
+      onJoinAgent: async (target) => {
+        setPendingJoinIds((prev) => (prev.includes(target.id) ? prev : [...prev, target.id]));
+        try {
+          await onJoinAgent(target);
+        } finally {
+          setPendingJoinIds((prev) => prev.filter((id) => id !== target.id));
+        }
+      },
+      onLeaveAgent,
+    });
   };
 
   const handleProviderChange = (next: VoiceProviderId) => {
@@ -296,7 +303,6 @@ function VoiceCallModalBody({
     setDeletingAgentId(agent.id);
     try {
       await onDeleteAgent(agent.id);
-      setSelectedIds((prev) => prev.filter((item) => item !== agent.id));
       if (editingAgentId === agent.id) {
         resetForm();
         setShowNewAgentForm(false);
@@ -340,9 +346,6 @@ function VoiceCallModalBody({
         editingAgentId && onUpdateAgent
           ? await onUpdateAgent(payload)
           : await onSaveNewAgent(payload);
-      if (!editingAgentId) {
-        setSelectedIds((prev) => (prev.includes(saved.id) ? prev : [...prev, saved.id]));
-      }
       resetForm(lockedProvider);
       setPaletteId(pickNextPalette([...agents, saved], lockedProvider));
       stopPreview();
@@ -359,35 +362,15 @@ function VoiceCallModalBody({
     }
   };
 
-  const handleConfirm = () => {
-    const chosen = agents.filter((a) => selectedSet.has(a.id));
-    if (chosen.length === 0) return;
-    onConfirmCall(chosen);
-    onOpenChange(false);
-  };
-
-  const totalAfterConfirm = inCallSet.size + validSelectedIds.length;
-  const confirmLabel = isAddingToActiveCall
-    ? validSelectedIds.length > 0
-      ? `Add to Call (${validSelectedIds.length})`
-      : "Add to Call"
-    : validSelectedIds.length > 1
-      ? `Start Call (${validSelectedIds.length})`
-      : "Start Call";
-
   return (
     <DialogContent
       data-slot="voice-call-modal"
       className="flex max-h-[85dvh] flex-col border-white/15 bg-zinc-950/96 text-zinc-100 backdrop-blur-2xl sm:max-w-lg"
     >
       <DialogHeader className="shrink-0">
-        <DialogTitle className="text-zinc-50">
-          {isAddingToActiveCall ? "Add agents to call" : "Start a voice call"}
-        </DialogTitle>
+        <DialogTitle className="text-zinc-50">Voice room</DialogTitle>
         <DialogDescription className="text-zinc-400">
-          {isAddingToActiveCall
-            ? "Select additional saved agents or create a new agent to join the live call."
-            : "Choose one agent for a 1-on-1 call, or pick multiple agents for a group call."}
+          Tick agents to join and connect right away. Untick to disconnect.
         </DialogDescription>
       </DialogHeader>
 
@@ -435,10 +418,8 @@ function VoiceCallModalBody({
             data-slot="voice-call-agent-list"
             className="space-y-1.5"
           >
-            {agents.map((agent) => {
+            {rosterItems.map(({ agent, isInRoom, isPendingJoin, isChecked }) => {
               const pal = paletteById(agent.paletteId);
-              const isInCall = inCallSet.has(agent.id);
-              const isSelected = isInCall || selectedSet.has(agent.id);
 
               return (
                 <div
@@ -446,37 +427,45 @@ function VoiceCallModalBody({
                   role="listitem"
                   data-slot="voice-call-agent-row"
                   data-agent-id={agent.id}
-                  data-in-call={isInCall ? "true" : "false"}
+                  data-in-call={isInRoom ? "true" : "false"}
                   className={cn(
                     "flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition",
-                    isInCall
-                      ? "border-emerald-400/35 bg-emerald-500/10 text-zinc-100"
-                      : isSelected
-                        ? "border-white/40 bg-white/12 text-white"
+                    isInRoom
+                      ? "border-emerald-400/40 bg-emerald-500/12 text-zinc-100 hover:border-emerald-300/60"
+                      : isPendingJoin
+                        ? "border-white/35 bg-white/10 text-white"
                         : "border-white/10 bg-white/[0.03] text-zinc-200 hover:border-white/25 hover:bg-white/[0.06]",
                   )}
                 >
                   <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
                     <input
                       type="checkbox"
-                      checked={isSelected}
-                      disabled={isInCall}
-                      onChange={() => toggleSelect(agent.id)}
-                      aria-label={`Select ${agent.name}`}
+                      checked={isChecked}
+                      disabled={isPendingJoin}
+                      onChange={() => handleToggleAgent(agent)}
+                      aria-label={
+                        isInRoom
+                          ? `Remove ${agent.name} from room`
+                          : `Add ${agent.name} to room`
+                      }
                       className="sr-only"
                     />
                     <span
                       aria-hidden
                       className={cn(
                         "flex size-5 shrink-0 items-center justify-center rounded-md border transition",
-                        isInCall
-                          ? "border-emerald-400/70 bg-emerald-500/30 text-emerald-100"
-                          : isSelected
-                            ? "border-white bg-white text-zinc-950"
+                        isInRoom
+                          ? "border-emerald-400 bg-emerald-500 text-zinc-950"
+                          : isPendingJoin
+                            ? "border-white/60 bg-white/20 text-white"
                             : "border-white/25 bg-zinc-900 text-transparent",
                       )}
                     >
-                      <Check className="size-3.5 stroke-[2.5]" />
+                      {isPendingJoin ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Check className="size-3.5 stroke-[2.5]" />
+                      )}
                     </span>
 
                     <span
@@ -519,22 +508,14 @@ function VoiceCallModalBody({
                         <Pencil className="size-3.5" aria-hidden />
                       </button>
                     ) : null}
-                    {isInCall ? (
-                      <>
-                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
-                          In call
-                        </span>
-                        {onRemoveFromCall ? (
-                          <button
-                            type="button"
-                            onClick={() => onRemoveFromCall(agent.id)}
-                            aria-label={`Remove ${agent.name} from call`}
-                            className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-200"
-                          >
-                            <PhoneOff className="size-3.5" aria-hidden />
-                          </button>
-                        ) : null}
-                      </>
+                    {isInRoom ? (
+                      <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
+                        In room
+                      </span>
+                    ) : isPendingJoin ? (
+                      <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-medium text-zinc-200">
+                        Connecting
+                      </span>
                     ) : onDeleteAgent ? (
                       <button
                         type="button"
@@ -599,7 +580,7 @@ function VoiceCallModalBody({
               </select>
               {editingInCall ? (
                 <p className="text-[11px] text-zinc-400">
-                  Remove this agent from the active call to change its provider.
+                  Untick this agent to disconnect it before changing its provider.
                 </p>
               ) : null}
             </div>
@@ -879,7 +860,7 @@ function VoiceCallModalBody({
                 ) : (
                   <Plus className="mr-1 size-3.5" aria-hidden />
                 )}
-                {editingAgentId ? "Save changes" : "Save & select"}
+                {editingAgentId ? "Save changes" : "Save agent"}
               </Button>
             </div>
           </form>
@@ -888,38 +869,20 @@ function VoiceCallModalBody({
 
       <DialogFooter className="shrink-0 items-center justify-between gap-2 border-t border-white/10 pt-3 sm:justify-between">
         <span className="text-xs text-zinc-400">
-          {validSelectedIds.length === 0
-            ? isAddingToActiveCall
-              ? "Tick agents to add to the call"
-              : "Select one or more agents"
-            : totalAfterConfirm >= 2
-              ? `Group call (${totalAfterConfirm} agents)`
-              : "1-on-1 voice call"}
+          {inCallSet.size === 0
+            ? "Tick any agent to join the voice room"
+            : inCallSet.size === 1
+              ? "1 agent in the room"
+              : `${inCallSet.size} agents in the room`}
         </span>
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            onClick={() => onOpenChange(false)}
-            className="text-zinc-300 hover:bg-white/10 hover:text-white"
-          >
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            data-slot="voice-call-submit"
-            disabled={validSelectedIds.length === 0}
-            onClick={handleConfirm}
-            className="bg-emerald-500 font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
-          >
-            {isAddingToActiveCall ? (
-              <Plus className="mr-1.5 size-4" aria-hidden />
-            ) : (
-              <Phone className="mr-1.5 size-4" aria-hidden />
-            )}
-            {confirmLabel}
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          onClick={() => onOpenChange(false)}
+          className="text-zinc-200 hover:bg-white/10 hover:text-white"
+        >
+          Done
+        </Button>
       </DialogFooter>
     </DialogContent>
   );
@@ -939,8 +902,8 @@ export function VoiceCallModal(props: VoiceCallModalProps) {
           onSaveNewAgent={props.onSaveNewAgent}
           onUpdateAgent={props.onUpdateAgent}
           onDeleteAgent={props.onDeleteAgent}
-          onConfirmCall={props.onConfirmCall}
-          onRemoveFromCall={props.onRemoveFromCall}
+          onJoinAgent={props.onJoinAgent}
+          onLeaveAgent={props.onLeaveAgent}
         />
       ) : null}
     </Dialog>
