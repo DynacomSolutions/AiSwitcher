@@ -21,8 +21,9 @@ import { validProjectLabel } from "../shared/project-label.ts";
 /** Claude Code names a project folder after the working folder, with every character that is not a letter or digit written as `-`. */
 const enc = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]/gu, "-");
 
-const BASE_WORKTREE = /^([a-z0-9][a-z0-9._-]*)--base-([a-z0-9_]+)$/u;
-const T3_WORKTREE = /^([a-z0-9][a-z0-9._-]*)-t3-[a-z0-9]-[0-9a-f]{8,}-([a-z0-9_]+)$/u;
+const BASE_WORKTREE = /^([a-z0-9][a-z0-9._-]*)--base-(-?[a-z0-9_]+)$/u;
+const T3_WORKTREE = /^([a-z0-9][a-z0-9._-]*)-t3-(?:[a-z0-9]-)?[0-9a-f]{8,}-(-?[a-z0-9_]+)$/u;
+const restoreDotPrefix = (repo: string): string => (repo.startsWith("-") ? `.${repo.slice(1)}` : repo);
 
 /**
  * Decodes an archive `project_key` to a lower-case `org/repo` label, or undefined.
@@ -102,9 +103,9 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
   // Unambiguous worktree fallbacks when the repo is not yet in `known`.
   if (layout === "worktree") {
     const base = BASE_WORKTREE.exec(tail);
-    if (base) return validProjectLabel(`${base[1]}/${base[2]}`);
+    if (base) return validProjectLabel(`${base[1]}/${restoreDotPrefix(base[2]!)}`);
     const t3 = T3_WORKTREE.exec(tail);
-    if (t3) return validProjectLabel(`${t3[1]}/${t3[2]}`);
+    if (t3) return validProjectLabel(`${t3[1]}/${restoreDotPrefix(t3[2]!)}`);
   }
 
   return undefined;

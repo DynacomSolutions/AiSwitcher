@@ -54,7 +54,7 @@ const CWD_KEYS = [
 ] as const;
 
 const PROJECT_KEYS = ["project", "repo", "repository", "projectLabel", "project_label"] as const;
-const NESTED_KEYS = ["info", "payload", "meta", "metadata", "session", "context", "environment"] as const;
+const NESTED_KEYS = ["info", "payload", "meta", "metadata", "session", "context", "environment", "event"] as const;
 const MAX_CWD_LENGTH = 1024;
 // Reject ASCII control characters (0x00-0x1F, 0x7F), including newlines and NUL.
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/u;
@@ -101,6 +101,23 @@ function extractCwdAndProject(entry: Record<string, unknown>): { cwd?: string; p
   let cwd = cwdFromObject(entry);
   let project = projectFromObject(entry).project;
   if (!cwd) cwd = projectFromObject(entry).cwd;
+  const agentsMd = asObject(entry.agentsMdFiles);
+  if (agentsMd && (!cwd || !project)) {
+    for (const filePath of Object.keys(agentsMd)) {
+      const valid = validCwd(filePath);
+      if (!valid) continue;
+      const fromPath = validProjectLabel(projectFromCwd(valid));
+      if (fromPath) {
+        if (!cwd) cwd = valid;
+        if (!project) project = fromPath;
+        break;
+      }
+    }
+  }
+  if (!project && typeof entry.systemPrompt === "string" && entry.systemPrompt.length > 0) {
+    const fromHeader = metadataFromSystemText(entry.systemPrompt).project;
+    if (fromHeader) project = fromHeader;
+  }
   if (cwd && project) return { cwd, project };
   for (const nestedKey of NESTED_KEYS) {
     const nested = asObject(entry[nestedKey]);
@@ -215,7 +232,7 @@ function extractModel(entry: Record<string, unknown>): string | undefined {
 }
 
 function extractTs(entry: Record<string, unknown>): number | undefined {
-  for (const key of ["timestamp", "updatedAt", "updated_at", "createdAt", "created_at", "ts"]) {
+  for (const key of ["timestamp", "updatedAt", "updated_at", "createdAt", "created_at", "ts", "time"]) {
     const ms = parseTimestampMs(entry[key]);
     if (ms !== undefined) return ms;
   }

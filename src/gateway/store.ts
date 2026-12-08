@@ -623,12 +623,12 @@ export class MemoryGatewayStore implements GatewayStore {
       known.add(label);
       knownSessions.add(sk);
     }
-    for (const f of this.archiveFiles) {
-      if (f.detectedProject) known.add(f.detectedProject);
-      knownSessions.add(`${f.tool}\u0000${f.sessionId}`);
-    }
     const effectiveArchiveKey = (f: { projectKey: string; detectedProject?: string }): string | undefined =>
       f.detectedProject && f.detectedProject !== "" ? f.detectedProject : f.projectKey !== "_" ? f.projectKey : undefined;
+    for (const f of this.archiveFiles) {
+      if (f.detectedProject) known.add(f.detectedProject);
+      if (effectiveArchiveKey(f) !== undefined) knownSessions.add(`${f.tool}\u0000${f.sessionId}`);
+    }
     const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && effectiveArchiveKey(f) !== undefined);
 
     const activities: WindowActivity[] = [];

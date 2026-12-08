@@ -682,4 +682,34 @@ describe("Gemini request body project and session extraction", () => {
     expect(view.rows.reduce((n, r) => n + r.estCostUsd, 0)).toBe(45);
     expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(5);
   });
+
+  test("an archive file with project_key='_' and no detectedProject does not suppress window attribution", async () => {
+    const inner = new MemoryGatewayStore();
+    await inner.appendUsage([
+      { ts: "2026-12-08T08:15:00.000Z", app: "agents-gemini", provider: "gemini", identity: "gem-1", sessionKey: "conv-unbackfilled", status: "ok", inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, estCostUsd: 12 },
+    ]);
+    // Unbackfilled transcript row exists for conv-unbackfilled (projectKey='_' and no detectedProject).
+    inner.putArchiveFile({
+      tool: "gemini",
+      identity: "pool",
+      projectKey: "_",
+      sessionId: "conv-unbackfilled",
+      firstEventAt: "2026-12-08T08:10:00.000Z",
+      lastEventAt: "2026-12-08T08:20:00.000Z",
+    });
+    // Sibling active transcript on the same hour has a detectedProject.
+    inner.putArchiveFile({
+      tool: "gemini",
+      identity: "pool",
+      projectKey: "_",
+      detectedProject: "acme/mainapp",
+      sessionId: "conv-attributed",
+      firstEventAt: "2026-12-08T08:05:00.000Z",
+      lastEventAt: "2026-12-08T08:25:00.000Z",
+      shippedBytes: 80_000,
+    });
+    const view = (await inner.usageProjectsDaily({}, "UTC"))!;
+    expect(view.rows).toHaveLength(1);
+    expect(view.rows[0]).toMatchObject({ provider: "gemini", project: "acme/mainapp", estCostUsd: 12 });
+  });
 });

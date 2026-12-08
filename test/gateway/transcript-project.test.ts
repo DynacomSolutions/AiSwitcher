@@ -149,4 +149,12 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     );
     expect(res).toEqual([]);
   });
+
+  test("decodeProjectKey handles t3-<hex> worktrees without host prefix and dot-prefixed repos while rejecting .git", () => {
+    expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-dae8f36581b4-mc3")).toBe("acme/mc3");
+    expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-9ccfd3164195--cluster")).toBe("acme/.cluster");
+    expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-h-9ccfd3164195--ais")).toBe("acme/.ais");
+    expect(decodeProjectKey("-srv-repositories--worktrees-Acme--base--cluster")).toBe("acme/.cluster");
+    expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-9ccfd3164195--git")).toBeUndefined();
+  });
 });

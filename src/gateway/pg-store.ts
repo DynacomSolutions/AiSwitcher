@@ -56,6 +56,7 @@ import appConsumerLocalllm0051 from "./migrations/0051_app_consumer_localllm.sql
 import usageProjectsRebackfill14d0052 from "./migrations/0052_usage_projects_rebackfill_14d.sql" with { type: "text" };
 import usageProjectsAttribution99pct0053 from "./migrations/0053_usage_projects_attribution_99pct.sql" with { type: "text" };
 import usageProjectsAllHistoryBackfill0054 from "./migrations/0054_usage_projects_all_history_backfill.sql" with { type: "text" };
+import usageProjectsMetadataBackfill0055 from "./migrations/0055_usage_projects_metadata_backfill.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -126,6 +127,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0052_usage_projects_rebackfill_14d", sql: usageProjectsRebackfill14d0052 },
   { version: "0053_usage_projects_attribution_99pct", sql: usageProjectsAttribution99pct0053 },
   { version: "0054_usage_projects_all_history_backfill", sql: usageProjectsAllHistoryBackfill0054 },
+  { version: "0055_usage_projects_metadata_backfill", sql: usageProjectsMetadataBackfill0055 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
