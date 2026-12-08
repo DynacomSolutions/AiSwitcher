@@ -579,7 +579,11 @@ function toWebSocketUrl(httpBaseUrl: string): string {
 function redactRpcErrorText(raw: string): string {
   return raw
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
-    .replace(/\b(wsTicket|token|api[_-]?key|secret|password)\s*([=:])\s*[^\s&"',;)}\]]+/gi, "$1$2[redacted]")
+    .replace(
+      /(["']?)\b(wsTicket|token|api[_-]?key|secret|password)\1\s*([=:])\s*(?:"[^"]*"|'[^']*'|["']?[^\s&"',;)}\]]+)/gi,
+      "$1$2$1$3[redacted]",
+    )
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]")
     .replace(/\b(?:sk|xai|ghp|gho|glpat|AIza)[A-Za-z0-9._-]{10,}\b/g, "[redacted]")
     .replace(/\b[A-Fa-f0-9]{32,}\b/g, "[redacted]")
     .replace(/\s+/g, " ")
@@ -1448,7 +1452,10 @@ async function resolveModelSelectionForNativeNode(
 
       const providers = Array.isArray(config.providers) ? config.providers : [];
       const ranked = [...providers]
-        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+        .filter(
+          (p): p is Record<string, unknown> =>
+            Boolean(p && typeof p === "object") && (p as Record<string, unknown>).enabled !== false,
+        )
         .sort((a, b) => {
           const score = (p: Record<string, unknown>) =>
             (p.enabled === true ? 4 : 0) + (p.installed === true ? 2 : 0) + (p.status === "ready" ? 1 : 0);
@@ -1496,16 +1503,24 @@ export async function sendT3ThreadMessage(
     throw new HttpError(503, "T3 Code API is not configured");
   }
   if (targets.length > 1) {
+    let foundTarget: NodeDescriptor | undefined;
+    let notFoundCount = 0;
     for (const candidate of targets) {
       try {
         const probe = await fetchThreadFromNode(candidate, threadId, { limit: 1 }, fetchImpl);
         if (probe !== "not_found") {
-          target = candidate;
+          foundTarget = candidate;
           break;
         }
+        notFoundCount += 1;
       } catch {
         // Try next node.
       }
+    }
+    if (foundTarget) {
+      target = foundTarget;
+    } else if (notFoundCount === targets.length) {
+      throw new HttpError(404, "thread not found");
     }
   }
 

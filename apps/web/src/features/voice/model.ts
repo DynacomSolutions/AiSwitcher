@@ -99,7 +99,7 @@ export const CREATE_THREAD_TOOL: VoiceToolDefinition = {
       projectId: {
         type: "string",
         description:
-          'T3 project ID, project name, or org/repo name (for example "AiSwitcher" or "DynacomSolutions/AiSwitcher").',
+          'T3 project ID, project name, or org/repo name (for example "AiSwitcher" or "ExampleOrg/AiSwitcher").',
       },
       title: {
         type: "string",

@@ -2593,6 +2593,103 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
   });
 
+  test("sendUserTextMessage returns false when zero agents are joined or text is empty", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    expect(engine.sendUserTextMessage("Hello anyone?")).toBe(false);
+    expect(engine.sendUserTextMessage("   ")).toBe(false);
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage works on Codex WebRTC and interrupts an active non-selected speaker", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    const grok = makeAgent("agent-grok-floor", "Grok Eve", "grok");
+    const codex = makeAgent("agent-codex-floor", "Codex Voice", "codex");
+
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsGrok] = FakeWebSocket.instances;
+    const [pcCodex] = FakeRTCPeerConnection.instances;
+    wsGrok.emitOpen();
+    pcCodex.dc?.emitOpen();
+    wsGrok.sent = [];
+    if (pcCodex.dc) pcCodex.dc.sent = [];
+
+    // Grok is actively speaking with queued playback and an active response
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(engine.getSnapshot().agents[grok.id]?.state).toBe("speaking");
+    const ctx = createdContexts[0];
+    expect(ctx.bufferSources.length).toBeGreaterThan(0);
+
+    // User sends text message addressing Codex -> interrupts Grok and triggers Codex over WebRTC data channel
+    const sent = engine.sendUserTextMessage("Codex Voice, summarize the diff");
+    expect(sent).toBe(true);
+
+    const snap = engine.getSnapshot();
+    expect(snap.speakingAgentId).toBe(codex.id);
+    expect(snap.agents[codex.id]?.state).toBe("thinking");
+    expect(snap.agents[grok.id]?.state).toBe("listening");
+
+    // Grok received response.cancel and silent context (no response.create), and active audio source was stopped
+    expect(ctx.bufferSources[0].stopped).toBe(true);
+    expect(wsGrok.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(wsGrok.sent.some((m) => m.type === "conversation.item.create")).toBe(true);
+    expect(wsGrok.sent.some((m) => m.type === "response.create")).toBe(false);
+
+    // Codex WebRTC data channel received both conversation.item.create and response.create
+    const codexSent = pcCodex.dc?.sent ?? [];
+    expect(codexSent.some((m) => m.type === "conversation.item.create")).toBe(true);
+    expect(codexSent.some((m) => m.type === "response.create")).toBe(true);
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage resets spokenInCurrentRound so a second consecutive round-table turn advances to peers", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    const agentA = makeAgent("agent-a-rt", "Alpha", "grok");
+    const agentB = makeAgent("agent-b-rt", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Round 1: user texts Alpha -> Alpha finishes -> Beta gets triggered after cooldown -> Beta finishes
+    expect(engine.sendUserTextMessage("First topic", agentA.id)).toBe(true);
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Alpha round 1." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.some((m) => m.type === "response.create")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(agentB.id);
+    wsB.emitJson({ type: "response.output_audio_transcript.done", transcript: "Beta round 1." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+
+    // Round 2: user texts Alpha again -> spokenInCurrentRound must be reset so Beta gets triggered again
+    wsA.sent = [];
+    wsB.sent = [];
+    expect(engine.sendUserTextMessage("Second topic", agentA.id)).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(agentA.id);
+    expect(wsB.sent.some((m) => m.type === "response.create")).toBe(false);
+
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Alpha round 2." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.some((m) => m.type === "response.create")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(agentB.id);
+
+    engine.disconnectAll();
+  });
+
   test("voice tools accept project names via create_thread / create_t3_thread and voice.tsx keeps voice composer independent of T3 thread", async () => {
     installFakeBrowser();
     const VoiceRoomEngine = await loadVoiceRoomEngineCtor();

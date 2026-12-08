@@ -1435,6 +1435,115 @@ describe("voice console API", () => {
     expect(extractT3RpcErrorMessage(defectFrame, "orchestration.dispatchCommand")).toBe(
       "T3 RPC orchestration.dispatchCommand failed: missing required field createdBy",
     );
+
+    // Quoted JSON secrets, quoted key="value" / key='value', and raw JWTs without Bearer prefix
+    const rawJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTWU5USEVUSUNfRklYVFVSRSJ9.SYNTHETIC_FIXTURE_jwt_sig";
+    const quotedFrame = {
+      _tag: "Defect",
+      defect: `Rejected {"token": "SYNTHETIC_FIXTURE_json_tok", "wsTicket": "SYNTHETIC_FIXTURE_json_ticket"} wsTicket="SYNTHETIC_FIXTURE_dq" token='SYNTHETIC_FIXTURE_sq' jwt=${rawJwt}`,
+    };
+    const quotedMsg = extractT3RpcErrorMessage(quotedFrame, "orchestration.dispatchCommand");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_json_tok");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_json_ticket");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_dq");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_sq");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_jwt_sig");
+    expect(quotedMsg).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(quotedMsg).toContain('"token":[redacted]');
+    expect(quotedMsg).toContain('"wsTicket":[redacted]');
+    expect(quotedMsg).toContain("wsTicket=[redacted]");
+    expect(quotedMsg).toContain("token=[redacted]");
+    expect(quotedMsg).toContain("jwt=[redacted]");
+  });
+
+  test("sendT3ThreadMessage returns 404 when every node reports not_found, and thread launch skips disabled providers", async () => {
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/.well-known/t3/environment")) {
+        const isA = url.includes("t3-node-a");
+        return Response.json({
+          environmentId: isA ? "env-a" : "env-b",
+          label: isA ? "node-a" : "node-b",
+          platform: "linux",
+        });
+      }
+      if (url.includes("/api/orchestration/threads/")) {
+        return Response.json({ reason: "thread_not_found" }, { status: 404 });
+      }
+      if (url.includes("/api/orchestration/shell")) {
+        return Response.json({
+          projects: [
+            {
+              id: "proj-only-disabled",
+              title: "DisabledProvProject",
+              workspaceRoot: "/workspace/disabled",
+            },
+          ],
+          threads: [],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      env: {
+        AIS_T3_ENVIRONMENTS: JSON.stringify([
+          {
+            id: "node-a",
+            name: "node-a",
+            apiUrl: "http://t3-node-a.t3-cluster.svc.cluster.local:3773",
+            token: `${T3_TOKEN}-a`,
+          },
+          {
+            id: "node-b",
+            name: "node-b",
+            apiUrl: "http://t3-node-b.t3-cluster.svc.cluster.local:3773",
+            token: `${T3_TOKEN}-b`,
+          },
+        ]),
+      },
+      fetch: mockFetch,
+      t3WsRpcCall: async (_node, tag) => {
+        if (tag === "server.getConfig") {
+          return {
+            providers: [
+              {
+                instanceId: "disabled-provider",
+                enabled: false,
+                installed: true,
+                status: "ready",
+                models: [{ slug: "disabled-model", isDefault: true }],
+              },
+            ],
+          };
+        }
+        throw new Error(`unexpected rpc ${tag}`);
+      },
+    });
+
+    // All nodes return thread_not_found -> HTTP 404 instead of 502 fallback
+    const sendRes = await app.request("/api/voice/t3/threads/thr-missing/messages", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ text: "hello" }),
+    });
+    expect(sendRes.status).toBe(404);
+
+    // Only provider in server.getConfig has enabled: false -> skipped, returns 400 no default model configured
+    const createRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        environmentId: "node-a",
+        projectId: "proj-only-disabled",
+        title: "Disabled provider test",
+      }),
+    });
+    expect(createRes.status).toBe(400);
+    const createBody = (await createRes.json()) as { error: string };
+    expect(createBody.error).toContain("no default model configured");
   });
 
   test("rejects HTML SPA responses instead of silently returning empty environment/thread lists", async () => {

@@ -864,6 +864,9 @@ export class VoiceRoomEngine {
 
     this.clearRoundTableTimer();
     this.clearRoundDispatchTimer();
+    this.spokenInCurrentRound.clear();
+    this.directAddressedTurn = false;
+    this.userSpeaking = false;
     this.agentHopCount = 0;
     this.hopsExhausted = false;
     this.roundUserTranscript = clean;
@@ -899,9 +902,15 @@ export class VoiceRoomEngine {
         this.speakingAgentId = session.agent.id;
         this.enterThinking(session);
       } else {
+        this.clearThinkingTimer(session);
+        this.stopAgentPlayback(session);
+        this.cancelAgentResponse(session);
         session.suppressedTurn = true;
         if (session.outputGain) {
           session.outputGain.gain.value = 0;
+        }
+        if (session.state === "speaking" || session.state === "thinking") {
+          session.state = "listening";
         }
       }
       this.sendTextContext(session, clean, shouldRespond);
