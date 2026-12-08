@@ -8,6 +8,7 @@ import {
   encodeServerMessage,
   encodeStreamVoiceResponse,
   GrpcFrameSplitter,
+  ProtoWriter,
   STREAM_VOICE_STATE,
 } from "../../src/gateway/gemini-live-proto.ts";
 import {
@@ -156,6 +157,7 @@ async function boot(
     members?: string[];
     creds?: GatewayHooks["creds"];
     setupTimeoutMs?: number;
+    streamVoiceReadyGraceMs?: number;
   } = {},
 ) {
   await store.putApp({ ...geminiApp, ...over.app });
@@ -193,6 +195,7 @@ async function boot(
     geminiLive: {
       endpoint: `http://127.0.0.1:${h2Port}`,
       setupTimeoutMs: over.setupTimeoutMs ?? 5_000,
+      ...(over.streamVoiceReadyGraceMs !== undefined ? { streamVoiceReadyGraceMs: over.streamVoiceReadyGraceMs } : {}),
     },
   };
 
@@ -1211,6 +1214,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(grpcCalls).toHaveLength(1);
     expect(grpcCalls[0]!.path).toBe("/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoice");
     expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_STREAM_VOICE_GRPC_PATH);
+    expect(grpcCalls[0]!.headers["x-aicode-account-track"]).toBe("consumer");
     expect(svRequests[0]!.setup?.voice).toBe("Zephyr");
     expect(svRequests[0]!.setup?.sampleRateHertz).toBe(16_000);
     expect(svRequests[0]!.setup?.personaInstructions).toBe("Be helpful.");
@@ -1237,5 +1241,202 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       serverContent: { turnComplete: true },
     });
     ws.close();
+  });
+
+  test("StreamVoice emits setupComplete after HTTP/2 200 headers when upstream stays open without sending LISTENING", async () => {
+    const token = { value: "" };
+    const svRequests: Array<ReturnType<typeof decodeStreamVoiceRequest>> = [];
+    streamHandler = (stream, _headers, _call) => {
+      const splitter = new GrpcFrameSplitter();
+      let responded = false;
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          svRequests.push(req);
+          if (req.setup && !responded) {
+            responded = true;
+            // Upstream returns HTTP/2 200 headers and waits for client audio/text without sending LISTENING.
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+          } else if (req.micAudio) {
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  voiceAudio: new Uint8Array([5, 6, 7, 8]),
+                }),
+              ),
+            );
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  audioTiming: { seq: 1, audioMs: 120, playbackSpeed: 1.0 },
+                }),
+              ),
+            );
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token, {
+      setupTimeoutMs: 5_000,
+      streamVoiceReadyGraceMs: 40,
+    });
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    });
+
+    ws.send(
+      JSON.stringify({
+        setup: {
+          model: GEMINI_LIVE_NATIVE_VOICE_MODEL,
+          generationConfig: { responseModalities: ["AUDIO"] },
+        },
+      }),
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for setupComplete")), 2_000);
+      const check = () => {
+        if (received.some((m) => m.setupComplete !== undefined)) {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          setTimeout(check, 10);
+        }
+      };
+      check();
+    });
+
+    ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: Buffer.from([1, 2, 3, 4]).toString("base64") }],
+        },
+      }),
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for audio reply")), 2_000);
+      const check = () => {
+        if (received.length >= 3) {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          setTimeout(check, 10);
+        }
+      };
+      check();
+    });
+
+    expect(grpcCalls).toHaveLength(1);
+    expect(grpcCalls[0]!.headers["x-aicode-account-track"]).toBe("consumer");
+    expect(svRequests.some((r) => r.micAudio && r.micAudio.byteLength === 4)).toBe(true);
+    expect(received[0]).toEqual({ setupComplete: {} });
+    expect(received[2]).toEqual({ serverContent: { turnComplete: true } });
+    ws.close();
+  });
+
+  test("StreamVoice classifies LOCATION_NOT_ELIGIBLE and 'Voice mode is not available here yet' as category location", async () => {
+    expect(classifyPermissionDenied("Voice mode is not available here yet")).toBe("location");
+    expect(classifyPermissionDenied("denied", ["LOCATION_NOT_ELIGIBLE"])).toBe("location");
+    expect(classifyPermissionDenied("denied", ["ACCESS_TOKEN_SCOPE_INSUFFICIENT"])).toBe("scope");
+
+    const errorInfo = new ProtoWriter();
+    errorInfo.writeString(1, "LOCATION_NOT_ELIGIBLE");
+    const anyMsg = new ProtoWriter();
+    anyMsg.writeString(1, "type.googleapis.com/google.rpc.ErrorInfo");
+    anyMsg.writeBytes(2, errorInfo.finish());
+    const statusMsg = new ProtoWriter();
+    statusMsg.writeVarint(1, 7);
+    statusMsg.writeString(2, "Voice mode is not available here yet");
+    statusMsg.writeMessage(3, anyMsg.finish());
+    const detailsBin = Buffer.from(statusMsg.finish()).toString("base64");
+
+    const token = { value: "" };
+    streamHandler = (stream) => {
+      stream.respond(
+        {
+          ":status": 200,
+          "content-type": "application/grpc",
+          "grpc-status": "7",
+          "grpc-message": encodeURIComponent("Voice mode is not available here yet"),
+          "grpc-status-details-bin": detailsBin,
+        },
+        { endStream: true },
+      );
+    };
+
+    const logs: string[] = [];
+    const logSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map((a) => String(a)).join(" "));
+    });
+    try {
+      const g = await boot(token, {
+        app: { target: { kind: "pin", identity: "alpha" } },
+        creds: {
+          get: async (_p: string, identity: string) => ({
+            identity,
+            accessToken: "tok-alpha-SYNTHETIC_FIXTURE",
+            projectId: "proj-SYNTHETIC_FIXTURE",
+          }),
+          refreshAfter401: async (_p: string, identity: string) => ({
+            identity,
+            accessToken: "tok-alpha-refreshed-SYNTHETIC_FIXTURE",
+          }),
+          markBlocked: async () => undefined,
+          loggedOut: async () => false,
+        } as unknown as GatewayHooks["creds"],
+      });
+
+      const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+        "x-goog-api-key": token.value,
+      });
+      const frames: Array<Record<string, unknown>> = [];
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        ws.addEventListener("message", (ev) => {
+          frames.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+        });
+        ws.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }));
+      });
+
+      ws.send(JSON.stringify({ setup: { model: GEMINI_LIVE_NATIVE_VOICE_MODEL } }));
+      const closeEvent = await closed;
+
+      // Location refusal must not burn a second retry with x-goog-user-project.
+      expect(grpcCalls).toHaveLength(1);
+      expect(grpcCalls[0]!.headers["x-aicode-account-track"]).toBe("consumer");
+      expect(closeEvent.code).toBe(1008);
+      expect(closeEvent.reason).toContain("permission_denied (location)");
+      expect(frames).toEqual([
+        {
+          error: {
+            code: 403,
+            status: "PERMISSION_DENIED",
+            category: "location",
+            message: "Voice mode is not available here yet",
+          },
+        },
+      ]);
+      const permLog = logs
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return undefined;
+          }
+        })
+        .find((entry) => entry?.event === "gemini_live_permission_denied");
+      expect(permLog?.errorCategory).toBe("location");
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

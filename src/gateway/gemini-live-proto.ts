@@ -1939,3 +1939,57 @@ export function encodeStreamVoiceResponse(msg: {
   rw.writeMessage(1, sw.finish());
   return rw.finish();
 }
+
+// --- google.rpc.Status (`grpc-status-details-bin`) ---------------------------
+
+export interface DecodedGrpcStatusDetails {
+  code?: number;
+  message?: string;
+  errorReasons: string[];
+}
+
+/**
+ * Decodes a base64 `grpc-status-details-bin` header (`google.rpc.Status`) and extracts
+ * any `google.rpc.ErrorInfo.reason` strings (e.g. `LOCATION_NOT_ELIGIBLE`,
+ * `ACCESS_TOKEN_SCOPE_INSUFFICIENT`). Never throws on malformed input.
+ */
+export function decodeGrpcStatusDetails(rawBase64: string): DecodedGrpcStatusDetails {
+  const trimmed = rawBase64.trim();
+  if (!trimmed) return { errorReasons: [] };
+  try {
+    const bytes = base64ToBytes(trimmed);
+    if (bytes.byteLength === 0) return { errorReasons: [] };
+    let code: number | undefined;
+    let message: string | undefined;
+    const errorReasons: string[] = [];
+    for (const f of decodeFields(bytes)) {
+      if (f.field === 1 && f.varint !== undefined) {
+        code = toSignedInt32(f.varint);
+      } else if (f.field === 2 && f.bytes) {
+        message = textDecoder.decode(f.bytes);
+      } else if (f.field === 3 && f.bytes) {
+        let typeUrl = "";
+        let value: Uint8Array | undefined;
+        for (const af of decodeFields(f.bytes)) {
+          if (af.field === 1 && af.bytes) typeUrl = textDecoder.decode(af.bytes);
+          else if (af.field === 2 && af.bytes) value = af.bytes;
+        }
+        if (value && (typeUrl.endsWith("/google.rpc.ErrorInfo") || typeUrl === "google.rpc.ErrorInfo")) {
+          for (const ef of decodeFields(value)) {
+            if (ef.field === 1 && ef.bytes) {
+              const reason = textDecoder.decode(ef.bytes).trim();
+              if (reason) errorReasons.push(reason);
+            }
+          }
+        }
+      }
+    }
+    return {
+      ...(code !== undefined ? { code } : {}),
+      ...(message !== undefined ? { message } : {}),
+      errorReasons,
+    };
+  } catch {
+    return { errorReasons: [] };
+  }
+}

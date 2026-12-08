@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   decodeClientMessage,
   decodeFields,
+  decodeGrpcStatusDetails,
   decodeServerMessage,
   decodeStreamVoiceRequest,
   decodeStreamVoiceResponse,
@@ -536,5 +537,28 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     expect(decodedResp.clearAudio).toBe(true);
     expect(decodedResp.audioTiming).toEqual({ seq: 1, audioMs: 420, playbackSpeed: 1.0 });
     expect(decodedResp.ackMicSeq).toBe(7n);
+  });
+
+  test("decodeGrpcStatusDetails extracts google.rpc.ErrorInfo reasons and tolerates malformed input", () => {
+    const errorInfo = new ProtoWriter();
+    errorInfo.writeString(1, "LOCATION_NOT_ELIGIBLE");
+    errorInfo.writeString(2, "aicode.googleapis.com");
+    const anyMsg = new ProtoWriter();
+    anyMsg.writeString(1, "type.googleapis.com/google.rpc.ErrorInfo");
+    anyMsg.writeBytes(2, errorInfo.finish());
+
+    const statusMsg = new ProtoWriter();
+    statusMsg.writeVarint(1, 7);
+    statusMsg.writeString(2, "Voice mode is not available here yet");
+    statusMsg.writeMessage(3, anyMsg.finish());
+
+    const b64 = Buffer.from(statusMsg.finish()).toString("base64").replace(/=+$/, "");
+    expect(decodeGrpcStatusDetails(b64)).toEqual({
+      code: 7,
+      message: "Voice mode is not available here yet",
+      errorReasons: ["LOCATION_NOT_ELIGIBLE"],
+    });
+    expect(decodeGrpcStatusDetails("")).toEqual({ errorReasons: [] });
+    expect(decodeGrpcStatusDetails("%%%not-valid-proto%%%")).toEqual({ errorReasons: [] });
   });
 });
