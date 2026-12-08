@@ -838,14 +838,15 @@ export function VoicePage() {
     } = latestContextRef.current;
     if (currentJoined.some((a) => a.id === updated.id)) {
       const updatedJoined = currentJoined.map((a) => (a.id === updated.id ? updated : a));
+      const hasCanonicalTurns = (engineRef.current?.getCanonicalTranscript().length ?? 0) > 0;
+      // Omit canonicalTurns here because updateAgentSlot -> pushSessionInstructionRefresh appends the live checkpoint block.
       const refreshedInstructions = buildThreadContextPrompt({
         activeAgent: updated,
         allAgents: updatedJoined,
         roomMode: currentRoomMode,
         thread: linkedThreadId ? thread : null,
         t3Messages: linkedThreadId ? msgs : [],
-        voiceTranscript: history,
-        canonicalTurns: engineRef.current?.getCanonicalTranscript(),
+        voiceTranscript: hasCanonicalTurns ? [] : history,
       });
       engineRef.current?.updateAgentSlot(updated, refreshedInstructions);
     }

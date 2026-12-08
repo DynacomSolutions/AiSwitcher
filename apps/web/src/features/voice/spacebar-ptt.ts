@@ -3,16 +3,42 @@ import type { MicMode } from "./model";
 interface ElementLike {
   tagName?: string;
   isContentEditable?: boolean;
+  href?: string;
   getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
   closest?: (selector: string) => unknown;
 }
 
-function isEditableElementLike(node: unknown): boolean {
+const GUARDED_ROLES = new Set([
+  "textbox",
+  "searchbox",
+  "combobox",
+  "button",
+  "switch",
+  "checkbox",
+  "radio",
+  "tab",
+  "menuitem",
+]);
+
+const GUARDED_ANCESTOR_SELECTOR =
+  'input, textarea, select, button, a[href], summary, [contenteditable=""], [contenteditable="true"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"]';
+
+function isEditableOrInteractiveElementLike(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;
   const el = node as ElementLike;
   const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "SUMMARY") {
     return true;
+  }
+  if (tag === "A") {
+    const hasHrefAttr =
+      el.hasAttribute?.("href") === true ||
+      (el.getAttribute?.("href") !== null && el.getAttribute?.("href") !== undefined) ||
+      (typeof el.href === "string" && el.href.length > 0);
+    if (hasHrefAttr) {
+      return true;
+    }
   }
   if (el.isContentEditable === true) {
     return true;
@@ -22,13 +48,11 @@ function isEditableElementLike(node: unknown): boolean {
     return true;
   }
   const roleAttr = el.getAttribute?.("role")?.toLowerCase();
-  if (roleAttr === "textbox" || roleAttr === "searchbox" || roleAttr === "combobox") {
+  if (roleAttr && GUARDED_ROLES.has(roleAttr)) {
     return true;
   }
   if (typeof el.closest === "function") {
-    if (
-      el.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"]')
-    ) {
+    if (el.closest(GUARDED_ANCESTOR_SELECTOR)) {
       return true;
     }
   }
@@ -37,14 +61,15 @@ function isEditableElementLike(node: unknown): boolean {
 
 /**
  * Returns true when a keyboard event originates from or targets an editable field
- * (<input>, <textarea>, <select>, [contenteditable], or modal text input).
+ * or interactive control (<input>, <textarea>, <select>, <button>, <a href>,
+ * <summary>, [contenteditable], or interactive ARIA roles).
  */
 export function isEditableKeyboardTarget(
   target: unknown,
   activeElement?: unknown,
 ): boolean {
-  if (isEditableElementLike(target)) return true;
-  if (activeElement && isEditableElementLike(activeElement)) return true;
+  if (isEditableOrInteractiveElementLike(target)) return true;
+  if (activeElement && isEditableOrInteractiveElementLike(activeElement)) return true;
   return false;
 }
 

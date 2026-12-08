@@ -472,6 +472,115 @@ describe("PR A: One Ear, N Gated Mouths (multi-agent idle-seat mic gating)", () 
 
     engine.disconnectAll();
   });
+
+  test("keeps mic on authoritative ear while non-ear seat speaks and allows ear speech_started to barge in", async () => {
+    installFakeBrowser();
+    const { engine, interrupted } = await createEngineHarness({ userTurnDispatchDelayMs: 25 });
+    const codex = makeAgent("seat-codex", "Codex Voice", "codex");
+    const rex = makeAgent("seat-rex", "Grok Rex", "grok", { voice: "Rex" });
+
+    await engine.joinAgent({ agent: codex, instructions: "Codex", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: rex, instructions: "Rex", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const pcCodex = FakeRTCPeerConnection.instances[0]!;
+    const dcCodex = pcCodex.dc!;
+    const [wsRex] = FakeWebSocket.instances;
+    dcCodex.emitOpen();
+    wsRex.emitOpen();
+
+    expect(engine.getAuthoritativeEarId()).toBe("seat-codex");
+    wsRex.sent = [];
+
+    // User addresses non-ear seat Grok Rex directly.
+    dcCodex.emitJson({ type: "input_audio_buffer.speech_started" });
+    dcCodex.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    dcCodex.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Rex, explain the deployment steps.",
+    });
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-rex");
+
+    // Rex starts playing audio (2s PCM at 24kHz).
+    const twoSecPcm = makePcmBase64(48_000);
+    wsRex.emitJson({ type: "response.created" });
+    wsRex.emitJson({
+      type: "response.output_audio_transcript.delta",
+      item_id: "item-rex-1",
+      delta: "First build the image and then push it to the registry before rolling out.",
+    });
+    wsRex.emitJson({ type: "response.output_audio.delta", item_id: "item-rex-1", delta: twoSecPcm });
+    expect(engine.getSnapshot().agents["seat-rex"]?.state).toBe("speaking");
+
+    // While non-ear Rex is speaking, mic must stay enabled on authoritative ear Codex and NOT forward to Rex.
+    expect(pcCodex.addedTracks[0]?.enabled).toBe(true);
+    wsRex.sent = [];
+    const proc = audioContexts[0]!.scriptProcessors[0]!;
+    proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsRex.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(0);
+
+    // User speaks into authoritative ear Codex -> must barge in and interrupt speaking non-ear Rex.
+    audioContexts[0]!.currentTime = 0.82;
+    dcCodex.emitJson({ type: "input_audio_buffer.speech_started" });
+
+    expect(interrupted).toHaveLength(1);
+    expect(interrupted[0]?.agentId).toBe("seat-rex");
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents["seat-rex"]?.state).toBe("listening");
+    expect(wsRex.sent).toContainEqual({ type: "response.cancel" });
+
+    engine.disconnectAll();
+  });
+
+  test("fatal drop of authoritative ear restores auto-response CALM_SERVER_VAD and mic on sole surviving seat", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createEngineHarness();
+    const codex = makeAgent("seat-codex", "Codex Voice", "codex");
+    const rex = makeAgent("seat-rex", "Grok Rex", "grok", { voice: "Rex" });
+
+    await engine.joinAgent({ agent: codex, instructions: "Codex", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: rex, instructions: "Rex", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const pcCodex = FakeRTCPeerConnection.instances[0]!;
+    const dcCodex = pcCodex.dc!;
+    const [wsRex] = FakeWebSocket.instances;
+    dcCodex.emitOpen();
+    wsRex.emitOpen();
+
+    // Initially Codex is the ear and Rex has turn_detection: null.
+    expect(engine.getAuthoritativeEarId()).toBe("seat-codex");
+    const initialRexUpdates = wsRex.sent.filter((m) => m.type === "session.update") as Array<{
+      session: { turn_detection: unknown };
+    }>;
+    expect(initialRexUpdates[initialRexUpdates.length - 1]?.session.turn_detection).toBeNull();
+
+    // Fatal provider error drops the authoritative ear (Codex) -> room shrinks to 1 agent (Rex).
+    wsRex.sent = [];
+    dcCodex.emitJson({
+      type: "error",
+      error: { code: "session_expired", message: "Fatal upstream error" },
+    });
+
+    expect(errors).toHaveLength(1);
+    expect(engine.getSnapshot().agents["seat-codex"]?.state).toBe("error");
+    expect(engine.getAuthoritativeEarId()).toBe("seat-rex");
+
+    // Surviving Grok Rex immediately receives CALM_SERVER_VAD (with auto-response, no create_response: false).
+    const postDropUpdates = wsRex.sent.filter((m) => m.type === "session.update") as Array<{
+      session: { turn_detection: { type?: string; create_response?: boolean } | null };
+    }>;
+    expect(postDropUpdates.length).toBeGreaterThanOrEqual(1);
+    const survivorVad = postDropUpdates[postDropUpdates.length - 1]?.session.turn_detection;
+    expect(survivorVad?.type).toBe("server_vad");
+    expect(survivorVad?.create_response).toBeUndefined();
+
+    // Surviving Grok Rex now receives mic PCM frames.
+    wsRex.sent = [];
+    const proc = audioContexts[0]!.scriptProcessors[0]!;
+    proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsRex.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
 });
 
 describe("PR A: Playback-aligned canonical transcript & interrupted-turn sync (PACE)", () => {
@@ -544,6 +653,54 @@ describe("PR A: Playback-aligned canonical transcript & interrupted-turn sync (P
 
     engine.disconnectAll();
   });
+
+  test("clears PACE playbackLedger after normal turn completion so Gemini turn 2 interruption reports only turn 2 elapsed playback", async () => {
+    installFakeBrowser();
+    const { engine, interrupted } = await createEngineHarness();
+    const gem = makeAgent("seat-gem", "Gemini Zephyr", "gemini", { voice: "Zephyr" });
+
+    await engine.joinAgent({ agent: gem, instructions: "Gemini", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    // Turn 1: Gemini plays 2.0s of audio (48000 samples at 24kHz) and completes normally.
+    const twoSecPcm = makePcmBase64(48_000);
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: twoSecPcm } }] },
+        outputTranscription: { text: "Turn one completed cleanly." },
+      },
+    });
+    const turn1Source = audioContexts[0]!.bufferSources[0]!;
+    audioContexts[0]!.currentTime = 2.05;
+    wsGem.emitJson({ serverContent: { turnComplete: true } });
+    turn1Source.onended?.();
+    expect(engine.getSnapshot().agents["seat-gem"]?.state).toBe("listening");
+
+    // Turn 2: Gemini starts a fresh 1.0s audio turn (24000 samples at 24kHz) at t=5.0s.
+    audioContexts[0]!.currentTime = 5.0;
+    const oneSecPcm = makePcmBase64(24_000);
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: oneSecPcm } }] },
+        outputTranscription: { text: "Alpha beta gamma delta epsilon zeta." },
+      },
+    });
+
+    // User interrupts 0.4s into turn 2 (5.42s - 5.02s start offset = 400ms).
+    audioContexts[0]!.currentTime = 5.42;
+    wsGem.emitJson({ serverContent: { interrupted: true } });
+
+    expect(interrupted).toHaveLength(1);
+    const canonical = engine.getCanonicalTranscript();
+    expect(canonical).toHaveLength(2);
+    expect(canonical[1]?.status).toBe("interrupted");
+    // Must report ~400ms from turn 2 only, NOT 2000ms+ cumulative samples from turn 1 + turn 2.
+    expect(canonical[1]?.playedAudioMs).toBe(400);
+
+    engine.disconnectAll();
+  });
 });
 
 describe("PR A: Smart addressee routing cascade", () => {
@@ -580,6 +737,7 @@ describe("PR A: Smart addressee routing cascade", () => {
       expect(route.kind).toBe("group");
       expect(route.targetIds).toEqual(["seat-ara", "seat-rex", "seat-gem"]);
       expect(route.directOnly).toBe(false);
+      expect(route.discussionMode).toBeUndefined();
     }
   });
 
@@ -686,6 +844,43 @@ describe("PR A: Bot-to-bot conversation and multi-turn discussion", () => {
     await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
     expect(engine.getSnapshot().speakingAgentId).toBe("seat-rex");
     expect(wsRex.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("Grok Ara saying 'I'm Grok Ara' in a room with Grok Rex does NOT trigger a false ping-pong handoff", async () => {
+    installFakeBrowser();
+    const { engine } = await createEngineHarness({ userTurnDispatchDelayMs: 25 });
+    const ara = makeAgent("seat-ara", "Grok Ara", "grok", { voice: "Ara" });
+    const rex = makeAgent("seat-rex", "Grok Rex", "grok", { voice: "Rex" });
+
+    await engine.joinAgent({ agent: ara, instructions: "Ara", micMode: "open", muted: false, roomMode: "direct" });
+    await engine.joinAgent({ agent: rex, instructions: "Rex", micMode: "open", muted: false, roomMode: "direct" });
+
+    const [wsAra, wsRex] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+    wsRex.emitOpen();
+    wsAra.sent = [];
+    wsRex.sent = [];
+
+    // User addresses Ara directly; Ara introduces herself using the shared provider word "Grok".
+    wsAra.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsAra.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsAra.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Ara, introduce yourself.",
+    });
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
+    wsRex.sent = [];
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Hi! I'm Grok Ara and I'm ready to help.",
+    });
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(wsRex.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
 
     engine.disconnectAll();
   });
@@ -873,6 +1068,56 @@ describe("PR A: Spacebar Push-to-Talk with editable-focus guard and blur release
     );
   });
 
+  test("ignores Space on focused interactive controls (<button>, <a href>, [role='switch'])", () => {
+    const buttonTarget = { tagName: "BUTTON", isContentEditable: false };
+    const linkWithHref = {
+      tagName: "A",
+      isContentEditable: false,
+      getAttribute: (name: string) => (name === "href" ? "/voice" : null),
+    };
+    const linkWithoutHref = {
+      tagName: "A",
+      isContentEditable: false,
+      getAttribute: () => null,
+    };
+    const switchTarget = {
+      tagName: "DIV",
+      isContentEditable: false,
+      getAttribute: (name: string) => (name === "role" ? "switch" : null),
+    };
+
+    expect(isEditableKeyboardTarget(buttonTarget)).toBe(true);
+    expect(isEditableKeyboardTarget(linkWithHref)).toBe(true);
+    expect(isEditableKeyboardTarget(linkWithoutHref)).toBe(false);
+    expect(isEditableKeyboardTarget(switchTarget)).toBe(true);
+
+    let pttActivated = 0;
+    let prevented = 0;
+    const controller = createSpacebarPttController({
+      isConnected: () => true,
+      getMicMode: () => "ptt",
+      isMuted: () => false,
+      onActivatePtt: () => {
+        pttActivated += 1;
+      },
+      onReleasePtt: () => {},
+    });
+
+    for (const target of [buttonTarget, linkWithHref, switchTarget]) {
+      const handled = controller.handleKeyDown({
+        code: "Space",
+        key: " ",
+        target,
+        preventDefault: () => {
+          prevented += 1;
+        },
+      });
+      expect(handled).toBe(false);
+    }
+    expect(pttActivated).toBe(0);
+    expect(prevented).toBe(0);
+  });
+
   test("activates PTT on Space keydown, releases on keyup and window.blur, and respects modal/input guards", () => {
     let pttActive = false;
     let muted = true;
@@ -1057,5 +1302,56 @@ describe("PR A: Automatic WebSocket / WebRTC reconnect with backoff, checkpoint 
     await Bun.sleep(80);
     expect(getCreateSessionCalls()).toBe(callsBeforeDrop);
     expect(Object.keys(engine.getSnapshot().agents)).toHaveLength(0);
+  });
+
+  test("ignores stale transport error/close arriving after a newer reconnect attempt took over", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createEngineHarness({
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 100,
+      reconnectRandom: () => 0.5,
+    });
+    const ara = makeAgent("seat-ara", "Grok Ara", "grok", { voice: "Ara" });
+
+    await engine.joinAgent({
+      agent: ara,
+      instructions: "Grok starting context.",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+
+    const ws1 = FakeWebSocket.instances[0]!;
+    // Capture original handlers before cleanup detaches them, to simulate a queued/in-flight stale callback.
+    const staleOnError = ws1.onerror;
+    const staleOnClose = ws1.onclose;
+    ws1.emitOpen();
+    expect(engine.getSnapshot().agents["seat-ara"]?.state).toBe("listening");
+
+    // Trigger reconnect from ws1 close -> ws1 handlers must be detached immediately.
+    ws1.emitClose(1006, "first drop");
+    expect(ws1.onerror).toBeNull();
+    expect(ws1.onclose).toBeNull();
+    expect(ws1.onmessage).toBeNull();
+    expect(ws1.onopen).toBeNull();
+    expect(engine.getSnapshot().agents["seat-ara"]?.state).toBe("reconnecting");
+
+    // Wait for ws2 to take over and become healthy.
+    await Bun.sleep(50);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.emitOpen();
+    expect(engine.getSnapshot().agents["seat-ara"]?.state).toBe("listening");
+
+    // Even if stale ws1 error/close callbacks fire late, ws2 must stay listening and no ws3 is created.
+    staleOnError?.();
+    staleOnClose?.({ code: 1006, reason: "late stale close" });
+    await Bun.sleep(50);
+
+    expect(engine.getSnapshot().agents["seat-ara"]?.state).toBe("listening");
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
   });
 });

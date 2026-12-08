@@ -1211,57 +1211,45 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
   });
 
-  test("gates WebRTC micTrack during peer playback and restores on source end, triggerAgent, injectContextUpdate, and teardown", async () => {
+  test("keeps authoritative ear WebRTC micTrack open during non-ear peer playback and gates non-ear WebRTC tracks until ear leaves", async () => {
     installFakeBrowser();
     const { engine } = await createTestEngine();
     const grok = makeAgent("agent-grok", "Grok Eve", "grok");
     const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+    const codex2 = makeAgent("agent-codex-2", "Codex Backup", "codex");
 
     await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
     await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: codex2, instructions: "C2", micMode: "open", muted: false, roomMode: "round-table" });
 
     const [wsGrok] = FakeWebSocket.instances;
-    const [pcCodex] = FakeRTCPeerConnection.instances;
+    const [pcCodex, pcCodex2] = FakeRTCPeerConnection.instances;
     wsGrok.emitOpen();
     pcCodex.dc?.emitOpen();
+    pcCodex2.dc?.emitOpen();
 
     const codexTrack = pcCodex.addedTracks[0];
+    const codex2Track = pcCodex2.addedTracks[0];
     expect(codexTrack).toBeDefined();
+    expect(codex2Track).toBeDefined();
+    // Codex 1 is the authoritative ear; Codex 2 is a non-ear WebRTC peer so its micTrack is gated off.
     expect(codexTrack.enabled).toBe(true);
+    expect(codex2Track.enabled).toBe(false);
 
-    const ctx = createdContexts[0];
-
-    // 1. Grok speaks -> Codex WebRTC micTrack is gated off
+    // 1. Non-ear Grok speaks -> authoritative ear Codex 1 micTrack stays enabled for barge-in; non-ear Codex 2 stays gated off
     wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-
-    // Transcript completes while buffer source is still active; when source ends, micTrack must restore
-    ctx.currentTime = 10;
-    wsGrok.emitJson({ type: "response.output_audio_transcript.done", transcript: "Done speaking." });
-    expect(codexTrack.enabled).toBe(false);
-    const firstSource = ctx.bufferSources[0];
-    firstSource.onended?.();
     expect(codexTrack.enabled).toBe(true);
+    expect(codex2Track.enabled).toBe(false);
 
-    // 2. Grok speaks again -> triggerAgent(codex) interrupts Grok and restores Codex micTrack
-    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-    engine.triggerAgent("agent-codex", "Your turn.");
-    expect(codexTrack.enabled).toBe(true);
+    // 2. Authoritative ear Codex 1 leaves -> Codex 2 becomes the new authoritative ear and its micTrack is restored
+    engine.leaveAgent("agent-codex");
+    expect(codex2Track.enabled).toBe(true);
 
-    // 3. Grok's cancelled turn finishes, Grok speaks again -> injectContextUpdate interrupts Grok and restores Codex micTrack
-    wsGrok.emitJson({ type: "response.done" });
-    engine.interruptAll();
-    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-    engine.injectContextUpdate("New T3 update.", "agent-grok");
-    expect(codexTrack.enabled).toBe(true);
-
-    // 4. Grok speaks again -> Grok leaves mid-speech -> teardownSession restores Codex micTrack
-    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-    engine.leaveAgent("agent-grok");
-    expect(codexTrack.enabled).toBe(true);
+    // 3. Muting gates off the remaining ear's micTrack; unmuting restores it
+    engine.setMuted(true);
+    expect(codex2Track.enabled).toBe(false);
+    engine.setMuted(false);
+    expect(codex2Track.enabled).toBe(true);
 
     engine.disconnectAll();
   });

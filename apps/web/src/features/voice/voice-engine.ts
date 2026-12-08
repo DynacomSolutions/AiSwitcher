@@ -338,17 +338,22 @@ export class VoiceRoomEngine {
   updateAgentSlot(updated: VoiceAgentSlot, refreshedInstructions?: string): void {
     const session = this.sessions.get(updated.id);
     if (!session || session.closed) return;
-    session.agent = updated;
+    // Provider cannot be hot-swapped on a live transport without reconnecting; preserve the active provider.
+    const nextAgent: VoiceAgentSlot =
+      updated.provider === session.agent.provider
+        ? updated
+        : { ...updated, provider: session.agent.provider };
+    session.agent = nextAgent;
     if (refreshedInstructions !== undefined) {
       session.lastConnectOpts = {
         ...session.lastConnectOpts,
-        agent: updated,
+        agent: nextAgent,
         instructions: refreshedInstructions,
       };
     } else {
       session.lastConnectOpts = {
         ...session.lastConnectOpts,
-        agent: updated,
+        agent: nextAgent,
       };
     }
     this.pushSessionInstructionRefresh(session);
@@ -617,21 +622,8 @@ export class VoiceRoomEngine {
     if (!this.isMultiAgentRoom()) {
       return true;
     }
-    // Multi-agent room ("One Ear, N Gated Mouths"): never fan raw mic audio to idle seats.
+    // Multi-agent room ("One Ear, N Gated Mouths"): keep mic forwarding strictly on the authoritative ear.
     const ear = this.getAuthoritativeEarSession();
-    if (this.micMode === "ptt" && this.pttPressed) {
-      return Boolean(ear && ear.agent.id === session.agent.id);
-    }
-    const isThisSessionSpeaking =
-      session.agent.id === this.speakingAgentId ||
-      session.state === "speaking" ||
-      session.webrtcSpeaking ||
-      session.activeSources.size > 0;
-    if (this.isAnyAgentSpeaking()) {
-      // During playback, forward mic ONLY to the currently speaking agent for full-duplex barge-in.
-      return isThisSessionSpeaking;
-    }
-    // When idle/listening in a multi-agent room, forward mic ONLY to the single authoritative ear.
     return Boolean(ear && ear.agent.id === session.agent.id);
   }
 
@@ -1479,28 +1471,42 @@ export class VoiceRoomEngine {
       session.remoteAudioMonitorId = null;
     }
     if (session.ws) {
+      const deadWs = session.ws;
+      session.ws = null;
+      deadWs.onopen = null;
+      deadWs.onmessage = null;
+      deadWs.onerror = null;
+      deadWs.onclose = null;
       try {
-        session.ws.close();
+        deadWs.close();
       } catch {
         // ignore
       }
-      session.ws = null;
     }
     if (session.dc) {
+      const deadDc = session.dc;
+      session.dc = null;
+      deadDc.onopen = null;
+      deadDc.onmessage = null;
+      deadDc.onerror = null;
+      deadDc.onclose = null;
       try {
-        session.dc.close();
+        deadDc.close();
       } catch {
         // ignore
       }
-      session.dc = null;
     }
     if (session.pc) {
+      const deadPc = session.pc;
+      session.pc = null;
+      deadPc.ontrack = null;
+      deadPc.onconnectionstatechange = null;
+      deadPc.oniceconnectionstatechange = null;
       try {
-        session.pc.close();
+        deadPc.close();
       } catch {
         // ignore
       }
-      session.pc = null;
     }
     if (session.remoteAudioEl) {
       session.remoteAudioEl.srcObject = null;
@@ -1578,6 +1584,9 @@ export class VoiceRoomEngine {
       session.state = "idle";
       session.error = null;
     }
+    this.syncTurnDetectionForAllSessions();
+    this.syncTrackEnabled();
+    this.syncMutedSpeechMonitor();
     this.maybeCleanupSharedAudio();
     this.emitSnapshot();
   }
@@ -1894,6 +1903,7 @@ export class VoiceRoomEngine {
     this.clearThinkingTimer(session);
     this.stopPlaybackProgressMonitor(session);
     this.emitPlaybackProgress(session, false);
+    session.playbackLedger.clear();
     session.playbackStartAudioTime = null;
     session.webrtcPlaybackStartWallMs = null;
     session.totalQueuedAudioMs = 0;
@@ -1941,9 +1951,13 @@ export class VoiceRoomEngine {
       return;
     }
 
+    this.emitPlaybackProgress(session, false);
+    session.playbackLedger.clear();
+    session.playbackStartAudioTime = null;
+    session.webrtcPlaybackStartWallMs = null;
+    session.totalQueuedAudioMs = 0;
     session.lastFinalizedTranscript = null;
     session.currentAssistantItemId = null;
-    this.emitPlaybackProgress(session, false);
     session.state = "listening";
     if (this.speakingAgentId === session.agent.id) {
       this.lastSpeakerId = session.agent.id;
@@ -2166,7 +2180,8 @@ export class VoiceRoomEngine {
     });
     speaker.lastSyncedSeq = turn.seq;
 
-    const peers = this.getActiveLiveSessions().filter((s) => s.agent.id !== speaker.agent.id);
+    const liveSessions = this.getActiveLiveSessions();
+    const peers = liveSessions.filter((s) => s.agent.id !== speaker.agent.id);
     if (peers.length === 0) {
       this.emitSnapshot();
       return;
@@ -2187,10 +2202,11 @@ export class VoiceRoomEngine {
     }
 
     // Check if the speaking agent explicitly addressed another joined agent by name/alias.
+    // Run over the full active roster first so shared provider words (e.g. "Grok") remain ambiguous.
     const addressedPeers = findMentionedAgents(
       transcript,
-      peers.map((p) => p.agent),
-    );
+      liveSessions.map((s) => s.agent),
+    ).filter((agent) => agent.id !== speaker.agent.id);
     const explicitPeerId = addressedPeers[0]?.id ?? null;
 
     if (explicitPeerId) {
@@ -2562,6 +2578,7 @@ export class VoiceRoomEngine {
     opts: VoiceAgentConnectOptions,
     gen: number,
   ): Promise<void> {
+    if (session.closed || gen !== session.connectGen) return;
     if (!remoteSession.token) {
       throw new Error("Grok voice session did not include an authentication token");
     }
@@ -2570,7 +2587,7 @@ export class VoiceRoomEngine {
     session.ws = ws;
 
     ws.onopen = () => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
       ws.send(
         JSON.stringify(
           buildGrokSessionUpdate({
@@ -2587,7 +2604,7 @@ export class VoiceRoomEngine {
       session.lastSyncedSeq = this.roomTurnSeq;
       session.pcmRate = 24_000;
       session.onPcmChunk = (audio) => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (!session.closed && gen === session.connectGen && session.ws === ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio }));
         }
       };
@@ -2598,7 +2615,7 @@ export class VoiceRoomEngine {
     };
 
     ws.onmessage = (event) => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
       if (typeof event.data !== "string") return;
       let msg: Record<string, unknown>;
       try {
@@ -2607,7 +2624,9 @@ export class VoiceRoomEngine {
         return;
       }
       this.handleRealtimeJsonEvent(session, msg, (payload) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+        if (!session.closed && gen === session.connectGen && session.ws === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
       });
     };
 
@@ -2700,6 +2719,10 @@ export class VoiceRoomEngine {
     if (session.ws) {
       const deadWs = session.ws;
       session.ws = null;
+      deadWs.onopen = null;
+      deadWs.onmessage = null;
+      deadWs.onerror = null;
+      deadWs.onclose = null;
       try {
         deadWs.close();
       } catch {
@@ -2709,6 +2732,10 @@ export class VoiceRoomEngine {
     if (session.dc) {
       const deadDc = session.dc;
       session.dc = null;
+      deadDc.onopen = null;
+      deadDc.onmessage = null;
+      deadDc.onerror = null;
+      deadDc.onclose = null;
       try {
         deadDc.close();
       } catch {
@@ -2718,6 +2745,9 @@ export class VoiceRoomEngine {
     if (session.pc) {
       const deadPc = session.pc;
       session.pc = null;
+      deadPc.ontrack = null;
+      deadPc.onconnectionstatechange = null;
+      deadPc.oniceconnectionstatechange = null;
       try {
         deadPc.close();
       } catch {
@@ -2748,6 +2778,8 @@ export class VoiceRoomEngine {
 
   private scheduleSessionReconnect(session: AgentSession, gen: number, closeDetail?: string): void {
     if (session.closed || gen !== session.connectGen || session.reconnectTimer !== null) return;
+    // Increment generation per reconnect attempt so stale async connects or transport events are ignored.
+    const reconnectGen = ++session.connectGen;
     this.cleanupSessionTransportForReconnect(session);
 
     const wasSpeaking = this.speakingAgentId === session.agent.id;
@@ -2795,7 +2827,7 @@ export class VoiceRoomEngine {
     });
     session.reconnectTimer = window.setTimeout(() => {
       session.reconnectTimer = null;
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || reconnectGen !== session.connectGen) return;
       void (async () => {
         try {
           const { session: remoteSession } = await this.apiClient.createVoiceSession({
@@ -2804,23 +2836,23 @@ export class VoiceRoomEngine {
             voice: normalizeVoiceForProvider(session.agent.provider, session.agent.voice),
             app: session.agent.app,
           });
-          if (session.closed || gen !== session.connectGen) return;
+          if (session.closed || reconnectGen !== session.connectGen) return;
           const checkpointInstructions = this.buildSessionInstructionsWithCheckpoint(session, true);
           const reconnectOpts: VoiceAgentConnectOptions = {
             ...session.lastConnectOpts,
             instructions: checkpointInstructions,
           };
           if (remoteSession.transport === "webrtc") {
-            await this.connectCodexWebRtc(session, remoteSession, reconnectOpts, gen);
+            await this.connectCodexWebRtc(session, remoteSession, reconnectOpts, reconnectGen);
           } else if (remoteSession.provider === "gemini") {
-            await this.connectGeminiWebSocket(session, remoteSession, reconnectOpts, gen);
+            await this.connectGeminiWebSocket(session, remoteSession, reconnectOpts, reconnectGen);
           } else {
-            await this.connectGrokWebSocket(session, remoteSession, reconnectOpts, gen);
+            await this.connectGrokWebSocket(session, remoteSession, reconnectOpts, reconnectGen);
           }
         } catch (err) {
-          if (session.closed || gen !== session.connectGen) return;
+          if (session.closed || reconnectGen !== session.connectGen) return;
           const message = err instanceof Error ? err.message : `Failed to reconnect ${session.agent.name}`;
-          this.scheduleSessionReconnect(session, gen, message);
+          this.scheduleSessionReconnect(session, reconnectGen, message);
         }
       })();
     }, delayMs);
@@ -2832,6 +2864,7 @@ export class VoiceRoomEngine {
     opts: VoiceAgentConnectOptions,
     gen: number,
   ): Promise<void> {
+    if (session.closed || gen !== session.connectGen) return;
     if (!remoteSession.token) {
       throw new Error("Gemini voice session did not include an authentication token");
     }
@@ -2842,7 +2875,7 @@ export class VoiceRoomEngine {
     session.lastWsSendAt = Date.now();
 
     ws.onopen = () => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
       ws.send(
         JSON.stringify({
           setup: {
@@ -2872,9 +2905,9 @@ export class VoiceRoomEngine {
     };
 
     ws.onmessage = async (event) => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
       const text = typeof event.data === "string" ? event.data : await (event.data as Blob).text().catch(() => "");
-      if (!text || session.closed || gen !== session.connectGen) return;
+      if (!text || session.closed || gen !== session.connectGen || session.ws !== ws) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(text) as Record<string, unknown>;
@@ -2902,7 +2935,7 @@ export class VoiceRoomEngine {
         session.lastSyncedSeq = this.roomTurnSeq;
         session.pcmRate = 16_000;
         session.onPcmChunk = (data) => {
-          if (ws.readyState === WebSocket.OPEN) {
+          if (!session.closed && gen === session.connectGen && session.ws === ws && ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
                 realtimeInput: {
@@ -3044,7 +3077,9 @@ export class VoiceRoomEngine {
         for (const call of toolCall.functionCalls) {
           if (!call.name) continue;
           const sendToolReply = (response: Record<string, unknown>) => {
-            if (session.closed || gen !== session.connectGen || ws.readyState !== WebSocket.OPEN) return;
+            if (session.closed || gen !== session.connectGen || session.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+              return;
+            }
             ws.send(
               JSON.stringify({
                 toolResponse: {
@@ -3106,6 +3141,7 @@ export class VoiceRoomEngine {
     opts: VoiceAgentConnectOptions,
     gen: number,
   ): Promise<void> {
+    if (session.closed || gen !== session.connectGen) return;
     const pc = new RTCPeerConnection();
     session.pc = pc;
 
@@ -3122,7 +3158,7 @@ export class VoiceRoomEngine {
     }
 
     pc.ontrack = (ev) => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
       const stream = ev.streams[0];
       if (!stream || !this.audioCtx || !session.outputGain) return;
       const audioEl = new Audio();
@@ -3148,7 +3184,7 @@ export class VoiceRoomEngine {
     session.dc = dc;
 
     dc.onopen = () => {
-      if (session.closed || gen !== session.connectGen || session.dc !== dc) return;
+      if (session.closed || gen !== session.connectGen || session.dc !== dc || session.pc !== pc) return;
       dc.send(
         JSON.stringify(
           buildCodexSessionUpdate({
@@ -3170,14 +3206,22 @@ export class VoiceRoomEngine {
     };
 
     dc.onclose = () => {
-      if (session.closed || gen !== session.connectGen || session.dc !== dc) return;
+      if (session.closed || gen !== session.connectGen || session.dc !== dc || session.pc !== pc) return;
       if (session.setupComplete || session.reconnectAttempts > 0) {
         this.scheduleSessionReconnect(session, gen, "Codex Realtime data channel closed");
       }
     };
 
     dc.onmessage = (ev) => {
-      if (session.closed || gen !== session.connectGen || typeof ev.data !== "string") return;
+      if (
+        session.closed ||
+        gen !== session.connectGen ||
+        session.dc !== dc ||
+        session.pc !== pc ||
+        typeof ev.data !== "string"
+      ) {
+        return;
+      }
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(ev.data) as Record<string, unknown>;
@@ -3185,7 +3229,9 @@ export class VoiceRoomEngine {
         return;
       }
       this.handleRealtimeJsonEvent(session, msg, (payload) => {
-        if (dc.readyState === "open") dc.send(JSON.stringify(payload));
+        if (!session.closed && gen === session.connectGen && session.dc === dc && dc.readyState === "open") {
+          dc.send(JSON.stringify(payload));
+        }
       });
     };
 
@@ -3204,11 +3250,11 @@ export class VoiceRoomEngine {
     };
 
     const offer = await pc.createOffer();
-    if (session.closed || gen !== session.connectGen) return;
+    if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
     await pc.setLocalDescription(offer);
-    if (session.closed || gen !== session.connectGen) return;
+    if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
     await this.waitForIceGathering(pc, 2_000);
-    if (session.closed || gen !== session.connectGen) return;
+    if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
     const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
 
     const answer = await this.apiClient.exchangeVoiceCodexOffer({
@@ -3217,8 +3263,9 @@ export class VoiceRoomEngine {
       voice: normalizeVoiceForProvider("codex", remoteSession.voice),
       app: remoteSession.app,
     });
-    if (session.closed || gen !== session.connectGen) return;
+    if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
     await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
   }
 
   private handleRealtimeJsonEvent(
@@ -3229,10 +3276,13 @@ export class VoiceRoomEngine {
     const type = typeof msg.type === "string" ? msg.type : "";
     const anotherAgentHoldsFloor =
       this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id;
+    const ear = this.getAuthoritativeEarSession();
+    const isAuthoritativeEar = Boolean(ear && ear.agent.id === session.agent.id);
 
     if (type === "input_audio_buffer.speech_started") {
-      // Ignore peer VAD speaker bleed ONLY while another peer is actively playing audio.
-      if (anotherAgentHoldsFloor && this.isAnyAgentSpeaking()) {
+      // Ignore non-ear peer VAD speaker bleed while another peer is actively playing audio.
+      // The authoritative ear must always be allowed to trigger full-duplex barge-in.
+      if (anotherAgentHoldsFloor && this.isAnyAgentSpeaking() && !isAuthoritativeEar) {
         return;
       }
       const startingFreshUserBurst = !this.userSpeaking;
@@ -3277,7 +3327,7 @@ export class VoiceRoomEngine {
       }
       this.emitSnapshot();
     } else if (type === "input_audio_buffer.speech_stopped") {
-      if (anotherAgentHoldsFloor && this.isAnyAgentSpeaking()) {
+      if (anotherAgentHoldsFloor && this.isAnyAgentSpeaking() && !isAuthoritativeEar) {
         return;
       }
       if (this.speakingAgentId === session.agent.id && session.state === "speaking") {
@@ -3303,6 +3353,7 @@ export class VoiceRoomEngine {
       session.hasActiveResponse = true;
       session.currentAssistantItemId = null;
       session.lastFinalizedTranscript = null;
+      session.playbackLedger.clear();
       if (this.pttPressed) {
         this.cancelAgentResponse(session);
         return;

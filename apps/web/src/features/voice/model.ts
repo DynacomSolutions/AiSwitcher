@@ -790,7 +790,7 @@ const GROUP_ADDRESSEE_CUE_RE =
   /\b(everyone|everybody|all of you|all (?:two|three|four|five|six|\d+)|you all|y'all|you guys|guys|folks|team|both of you|you both|all agents|round[\s-]?table|what do you all think)\b/i;
 
 const BOT_DISCUSSION_CUE_RE =
-  /\b(discuss|debate|brainstorm|talk to each other|talk amongst yourselves|talk among yourselves|amongst yourselves|among yourselves|with each other|between yourselves|chat with each other|converse with each other|back and forth|go back and forth|weigh in|play a game|keep talking|keep discussing)\b/i;
+  /\b(discuss|debate|brainstorm|talk to each other|talk amongst yourselves|talk among yourselves|amongst yourselves|among yourselves|with each other|between yourselves|chat with each other|converse with each other|back and forth|go back and forth|play a game|keep talking|keep discussing)\b/i;
 
 export function hasGroupAddresseeCue(transcript: string): boolean {
   return GROUP_ADDRESSEE_CUE_RE.test(transcript);

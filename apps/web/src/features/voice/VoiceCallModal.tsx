@@ -65,6 +65,7 @@ function VoiceCallModalBody({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showNewAgentForm, setShowNewAgentForm] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const editingInCall = Boolean(editingAgentId && inCallSet.has(editingAgentId));
 
   const initialProvider = providers[0]?.id ?? "grok";
   const [provider, setProvider] = useState<VoiceProviderId>(initialProvider);
@@ -195,6 +196,7 @@ function VoiceCallModalBody({
   };
 
   const handleProviderChange = (next: VoiceProviderId) => {
+    if (editingInCall) return;
     stopPreview();
     setPreviewError(null);
     setProvider(next);
@@ -242,10 +244,12 @@ function VoiceCallModalBody({
       `${provider === "grok" ? "Grok" : provider === "gemini" ? "Gemini" : "Codex"} ${effectiveVoice}`;
     const trimmedPrompt = customPrompt.trim();
     if (editingAgentId) {
+      const existing = agents.find((a) => a.id === editingAgentId);
+      const lockedProvider = editingInCall && existing ? existing.provider : provider;
       const updated: VoiceAgentSlot = {
         id: editingAgentId,
         name: displayName,
-        provider,
+        provider: lockedProvider,
         model: effectiveModel,
         voice: effectiveVoice,
         ...(effectiveApp ? { app: effectiveApp } : {}),
@@ -475,8 +479,9 @@ function VoiceCallModalBody({
               <select
                 id="call-new-provider"
                 value={provider}
+                disabled={editingInCall}
                 onChange={(e) => handleProviderChange(e.target.value as VoiceProviderId)}
-                className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35"
+                className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {providers.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -484,6 +489,11 @@ function VoiceCallModalBody({
                   </option>
                 ))}
               </select>
+              {editingInCall ? (
+                <p className="text-[11px] text-zinc-400">
+                  Remove this agent from the active call to change its provider.
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-1.5">
