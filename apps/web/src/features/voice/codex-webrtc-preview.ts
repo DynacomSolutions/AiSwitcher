@@ -15,12 +15,14 @@ export function codexPreviewSampleText(voice: string): string {
 }
 
 export interface PreviewTrack {
+  onunmute?: (() => void) | null;
   stop(): void;
 }
 
 export interface PreviewAudioElement {
   autoplay: boolean;
   srcObject: unknown;
+  onplaying?: (() => void) | null;
   onended: (() => void) | null;
   onerror: (() => void) | null;
   play(): Promise<void> | void;
@@ -58,12 +60,15 @@ export interface CodexWebRtcPreviewOptions {
   voice: string;
   model?: string;
   app?: string;
-  exchangeOffer: (body: {
-    sdp: string;
-    model?: string;
-    voice?: string;
-    app?: string;
-  }) => Promise<{ sdp: string }>;
+  exchangeOffer: (
+    body: {
+      sdp: string;
+      model?: string;
+      voice?: string;
+      app?: string;
+    },
+    signal?: AbortSignal,
+  ) => Promise<{ sdp: string }>;
   onPlaying?: () => void;
   timeoutMs?: number;
   doneGraceMs?: number;
@@ -111,11 +116,17 @@ function extractRealtimeErrorMessage(payload: Record<string, unknown>, fallback:
   return fallback;
 }
 
-function waitForIceGathering(pc: PreviewPeerConnection, timeoutMs: number): Promise<void> {
-  if (pc.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise<void>((resolve) => {
+function waitForIceGathering(
+  pc: PreviewPeerConnection,
+  timeoutMs: number,
+): { promise: Promise<void>; cancel: () => void } {
+  if (pc.iceGatheringState === "complete") {
+    return { promise: Promise.resolve(), cancel: () => undefined };
+  }
+  let finish!: () => void;
+  const promise = new Promise<void>((resolve) => {
     let settled = false;
-    const finish = () => {
+    finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -133,6 +144,19 @@ function waitForIceGathering(pc: PreviewPeerConnection, timeoutMs: number): Prom
     pc.addEventListener("icegatheringstatechange", onStateChange);
     pc.addEventListener("icecandidate", onCandidate);
   });
+  return { promise, cancel: finish };
+}
+
+function disposeAudioElement(el: PreviewAudioElement): void {
+  el.onplaying = null;
+  el.onended = null;
+  el.onerror = null;
+  try {
+    el.pause();
+  } catch {
+    // Ignore pause errors in headless environments.
+  }
+  el.srcObject = null;
 }
 
 /**
@@ -157,6 +181,8 @@ export function startCodexWebRtcPreview(opts: CodexWebRtcPreviewOptions): CodexW
   let remoteTracks: PreviewTrack[] = [];
   let hardTimer: ReturnType<typeof setTimeout> | undefined;
   let doneTimer: ReturnType<typeof setTimeout> | undefined;
+  let cancelIceGathering: (() => void) | null = null;
+  const offerAbortController = new AbortController();
 
   let resolveDone!: () => void;
   let rejectDone!: (err: Error) => void;
@@ -166,6 +192,13 @@ export function startCodexWebRtcPreview(opts: CodexWebRtcPreviewOptions): CodexW
   });
 
   const cleanup = () => {
+    if (cancelIceGathering) {
+      cancelIceGathering();
+      cancelIceGathering = null;
+    }
+    if (!offerAbortController.signal.aborted) {
+      offerAbortController.abort();
+    }
     if (hardTimer !== undefined) {
       clearTimeout(hardTimer);
       hardTimer = undefined;
@@ -187,17 +220,11 @@ export function startCodexWebRtcPreview(opts: CodexWebRtcPreviewOptions): CodexW
       dc = null;
     }
     if (audioEl) {
-      audioEl.onended = null;
-      audioEl.onerror = null;
-      try {
-        audioEl.pause();
-      } catch {
-        // Ignore pause errors in headless environments.
-      }
-      audioEl.srcObject = null;
+      disposeAudioElement(audioEl);
       audioEl = null;
     }
     for (const track of remoteTracks) {
+      track.onunmute = null;
       try {
         track.stop();
       } catch {
@@ -269,35 +296,59 @@ export function startCodexWebRtcPreview(opts: CodexWebRtcPreviewOptions): CodexW
 
       peer.ontrack = (ev) => {
         if (settled) return;
-        if (ev.track) {
-          remoteTracks.push(ev.track);
-        }
-        const stream = ev.streams?.[0] ?? (ev.track ? wrapTrackAsMediaStream(ev.track) : null);
-        if (!stream) return;
-        const audio = opts.createAudioElement ? opts.createAudioElement() : defaultCreateAudioElement();
-        audio.autoplay = true;
-        audio.srcObject = stream;
-        audioEl = audio;
-        markPlaying();
         try {
-          const playResult = audio.play();
-          if (playResult && typeof playResult.catch === "function") {
-            void playResult.catch(() => undefined);
+          if (ev.track) {
+            remoteTracks.push(ev.track);
+            ev.track.onunmute = () => {
+              markPlaying();
+            };
           }
-        } catch {
-          // Ignore autoplay promise failures during teardown.
+          const stream = ev.streams?.[0] ?? (ev.track ? wrapTrackAsMediaStream(ev.track) : null);
+          if (!stream) return;
+          if (audioEl) {
+            if (audioEl.srcObject === stream) return;
+            disposeAudioElement(audioEl);
+            audioEl = null;
+          }
+          const audio = opts.createAudioElement ? opts.createAudioElement() : defaultCreateAudioElement();
+          audio.autoplay = true;
+          audio.srcObject = stream;
+          audio.onplaying = () => {
+            markPlaying();
+          };
+          audioEl = audio;
+          try {
+            const playResult = audio.play();
+            if (playResult && typeof playResult.catch === "function") {
+              void playResult.catch(() => undefined);
+            }
+          } catch {
+            // Ignore autoplay promise failures during teardown.
+          }
+        } catch (err) {
+          finishError(err instanceof Error ? err : new Error(`Codex voice preview track error for ${canonicalVoice}.`));
         }
       };
 
       peer.onconnectionstatechange = () => {
         if (settled) return;
-        if (peer.connectionState === "failed") {
-          finishError(new Error(`Codex voice preview connection failed for ${canonicalVoice}.`));
+        if (peer.connectionState === "failed" || peer.connectionState === "disconnected") {
+          finishError(new Error(`Codex voice preview connection ${peer.connectionState} for ${canonicalVoice}.`));
         }
       };
 
       const channel = peer.createDataChannel("oai-events");
       dc = channel;
+
+      channel.onerror = () => {
+        if (settled) return;
+        finishError(new Error(`Codex voice preview data channel error for ${canonicalVoice}.`));
+      };
+
+      channel.onclose = () => {
+        if (settled) return;
+        finishError(new Error(`Codex voice preview data channel closed unexpectedly for ${canonicalVoice}.`));
+      };
 
       channel.onopen = () => {
         if (settled) return;
@@ -376,7 +427,13 @@ export function startCodexWebRtcPreview(opts: CodexWebRtcPreviewOptions): CodexW
       if (settled) return;
       await peer.setLocalDescription(offer);
       if (settled) return;
-      await waitForIceGathering(peer, iceGatherTimeoutMs);
+      const iceWait = waitForIceGathering(peer, iceGatherTimeoutMs);
+      cancelIceGathering = iceWait.cancel;
+      try {
+        await iceWait.promise;
+      } finally {
+        cancelIceGathering = null;
+      }
       if (settled) return;
 
       const localSdp = peer.localDescription?.sdp ?? offer.sdp ?? "";
@@ -384,12 +441,15 @@ export function startCodexWebRtcPreview(opts: CodexWebRtcPreviewOptions): CodexW
         throw new Error("Could not generate WebRTC offer for Codex voice preview.");
       }
 
-      const answer = await opts.exchangeOffer({
-        sdp: localSdp,
-        model,
-        voice: canonicalVoice,
-        ...(opts.app ? { app: opts.app } : {}),
-      });
+      const answer = await opts.exchangeOffer(
+        {
+          sdp: localSdp,
+          model,
+          voice: canonicalVoice,
+          ...(opts.app ? { app: opts.app } : {}),
+        },
+        offerAbortController.signal,
+      );
       if (settled) return;
       if (!answer?.sdp?.trim()) {
         throw new Error("Gateway returned an empty WebRTC answer for Codex voice preview.");

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { aisVoicePreviewsCacheDir } from "../shared/ais-home.ts";
 import { isClusterInternalHost } from "./t3-client.ts";
@@ -16,8 +17,6 @@ export const GEMINI_PREVIEW_SILENCE_INTERVAL_MS = 100;
 /** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) to advance StreamVoice VAD after speech. */
 export const GEMINI_PREVIEW_SILENCE_100MS_BASE64 = Buffer.from(new Uint8Array(3_200)).toString("base64");
 const GEMINI_PREVIEW_INPUT_SAMPLE_RATE = 16_000;
-const GEMINI_PREVIEW_CHUNK_SAMPLES = 1_600; // 100 ms at 16 kHz
-const GEMINI_PREVIEW_CHUNK_BYTES = GEMINI_PREVIEW_CHUNK_SAMPLES * 2;
 /** Silence ticks (~4 s at 100 ms) before replaying the speech cue once if StreamVoice has not replied yet. */
 const GEMINI_PREVIEW_RETRIGGER_SILENCE_TICKS = 40;
 const MAX_PREVIEW_PCM_BYTES = 4 * 1024 * 1024;
@@ -109,7 +108,6 @@ export function generateGeminiSpeechCueChunks(sampleRate = GEMINI_PREVIEW_INPUT_
 export const GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64: readonly string[] = generateGeminiSpeechCueChunks().map((chunk) =>
   Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("base64"),
 );
-void GEMINI_PREVIEW_CHUNK_BYTES;
 
 type PreviewStage = "connecting" | "awaiting-setup-complete" | "awaiting-audio" | "streaming-audio";
 
@@ -732,6 +730,41 @@ export interface CodexSettingsPreviewAudio {
   contentType: string;
 }
 
+const INTERNAL_PREVIEW_HOST_SUFFIXES = [
+  ".internal",
+  ".home.arpa",
+  ".local",
+  ".cluster.local",
+  ".localhost",
+] as const;
+
+const AUDIO_CONTENT_TYPE_RE = /^audio\/[a-z0-9.+-]+$/;
+
+function parseSafeExternalPreviewUrl(rawUrl: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:") return undefined;
+  if (parsed.username || parsed.password) return undefined;
+  if (parsed.port !== "" && parsed.port !== "443") return undefined;
+
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = rawHost.replace(/\.+$/, "");
+  if (!host) return undefined;
+  if (isIP(rawHost) !== 0 || isIP(host) !== 0) return undefined;
+
+  const labels = host.split(".");
+  if (labels.length < 2 || labels.some((label) => label.length === 0)) return undefined;
+  if (host === "localhost") return undefined;
+  if (INTERNAL_PREVIEW_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) return undefined;
+  if (isClusterInternalHost(host)) return undefined;
+
+  return parsed.toString();
+}
+
 /**
  * Checks whether the gateway's Codex `/settings/voices` metadata includes a direct
  * preview audio URL for `canonicalVoice` and fetches it safely if present.
@@ -784,26 +817,10 @@ export async function fetchCodexSettingsVoicePreview(
           ? rec.previewUrl.trim()
           : "";
     if (!rawUrl) continue;
-    try {
-      const parsed = new URL(rawUrl);
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-      const isLoopback =
-        host === "localhost" ||
-        host.endsWith(".localhost") ||
-        host === "::1" ||
-        /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
-      if (
-        parsed.protocol === "https:" &&
-        !parsed.username &&
-        !parsed.password &&
-        !isLoopback &&
-        !isClusterInternalHost(host)
-      ) {
-        previewUrl = parsed.toString();
-        break;
-      }
-    } catch {
-      // Ignore malformed preview URLs.
+    const safeUrl = parseSafeExternalPreviewUrl(rawUrl);
+    if (safeUrl) {
+      previewUrl = safeUrl;
+      break;
     }
   }
   if (!previewUrl) return undefined;
@@ -817,13 +834,55 @@ export async function fetchCodexSettingsVoicePreview(
   } catch {
     return undefined;
   }
-  if (!audioRes.ok) return undefined;
-  const contentType = audioRes.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!contentType.startsWith("audio/")) return undefined;
+  if (!audioRes.ok) {
+    void audioRes.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
 
-  const buf = new Uint8Array(await audioRes.arrayBuffer());
-  if (buf.byteLength === 0 || buf.byteLength > MAX_SETTINGS_PREVIEW_BYTES) return undefined;
-  return { bytes: buf, contentType };
+  const contentType = audioRes.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!AUDIO_CONTENT_TYPE_RE.test(contentType)) {
+    void audioRes.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+
+  const rawContentLength = audioRes.headers.get("content-length")?.trim();
+  if (rawContentLength) {
+    const declaredBytes = Number(rawContentLength);
+    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_SETTINGS_PREVIEW_BYTES) {
+      void audioRes.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+  }
+
+  if (!audioRes.body) return undefined;
+  const reader = audioRes.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_SETTINGS_PREVIEW_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return undefined;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore releaseLock errors if the reader was already released.
+    }
+  }
+
+  if (totalBytes === 0) return undefined;
+  return { bytes: concatUint8Arrays(chunks), contentType };
 }
 
 export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
