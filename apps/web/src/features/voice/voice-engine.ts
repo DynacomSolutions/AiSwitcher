@@ -8,23 +8,36 @@ import {
 import {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
+  buildRoomCheckpointBlock,
   CALM_SERVER_VAD,
-  findMentionedAgent,
+  computeReconnectDelayMs,
+  DEFAULT_MAX_RECONNECT_ATTEMPTS,
+  DEFAULT_RECONNECT_BASE_DELAY_MS,
+  DEFAULT_RECONNECT_MAX_DELAY_MS,
+  extractHeardPrefix,
+  findMentionedAgents,
+  formatCanonicalTurnLine,
   GEMINI_KEEPALIVE_INTERVAL_MS,
+  hasBotDiscussionCue,
+  hasGroupAddresseeCue,
+  INSTRUCTION_REFRESH_INTERVAL_TURNS,
   isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
   joinTranscriptChunks,
   MAX_AGENT_HOPS,
+  MAX_BOT_TO_BOT_TURNS,
   MUTED_SPEECH_DISMISS_SILENCE_MS,
   MUTED_SPEECH_POLL_MS,
   MUTED_SPEECH_RMS_THRESHOLD,
   MUTED_SPEECH_SUSTAIN_MS,
   normalizeVoiceForProvider,
   ROUND_TABLE_COOLDOWN_MS,
+  routeAddressees,
   THINKING_WATCHDOG_MS,
   truncateTranscriptAtSpokenPosition,
   USER_TURN_DISPATCH_DELAY_MS,
   VOICE_T3_TOOLS,
+  type CanonicalRoomTurn,
   type MicMode,
   type RoomMode,
   type ServerVadConfig,
@@ -37,7 +50,9 @@ export {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   GEMINI_KEEPALIVE_INTERVAL_MS,
+  INSTRUCTION_REFRESH_INTERVAL_TURNS,
   MAX_AGENT_HOPS,
+  MAX_BOT_TO_BOT_TURNS,
   MUTED_SPEECH_DISMISS_SILENCE_MS,
   MUTED_SPEECH_RMS_THRESHOLD,
   MUTED_SPEECH_SUSTAIN_MS,
@@ -46,8 +61,6 @@ export {
   USER_TURN_DISPATCH_DELAY_MS,
 };
 
-const MAX_GEMINI_RECONNECT_ATTEMPTS = 2;
-const DEFAULT_GEMINI_RECONNECT_DELAY_MS = 800;
 // 20ms of 16kHz PCM16 silence (320 samples = 640 zero bytes) for idle Gemini Live keepalive.
 const SILENT_PCM16_20MS_BASE64 = float32ToPcm16Base64(new Float32Array(320));
 
@@ -159,6 +172,14 @@ function downsample(buffer: Float32Array, fromRate: number, toRate: number): Flo
   return result;
 }
 
+interface PlaybackLedgerEntry {
+  itemId: string;
+  sampleRate: number;
+  receivedSamples: number;
+  playedSamples: number;
+  done: boolean;
+}
+
 interface AgentSession {
   agent: VoiceAgentSlot;
   state: VoiceState;
@@ -196,10 +217,12 @@ interface AgentSession {
   webrtcPlaybackStartWallMs: number | null;
   totalQueuedAudioMs: number;
   playbackProgressTimer: number | null;
+  playbackLedger: Map<string, PlaybackLedgerEntry>;
+  lastSyncedSeq: number;
   lastConnectOpts: VoiceAgentConnectOptions;
   geminiKeepaliveTimer: number | null;
-  geminiReconnectTimer: number | null;
-  geminiReconnectAttempts: number;
+  reconnectTimer: number | null;
+  reconnectAttempts: number;
   lastWsSendAt: number;
 }
 
@@ -207,6 +230,12 @@ export interface VoiceRoomEngineOptions {
   thinkingTimeoutMs?: number;
   geminiKeepaliveMs?: number;
   geminiReconnectDelayMs?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  maxReconnectAttempts?: number;
+  reconnectRandom?: () => number;
+  instructionRefreshIntervalTurns?: number;
+  maxBotToBotTurns?: number;
   userTurnDispatchDelayMs?: number;
   mutedSpeechSustainMs?: number;
   mutedSpeechDismissMs?: number;
@@ -233,6 +262,7 @@ export class VoiceRoomEngine {
 
   private speakingAgentId: string | null = null;
   private lastSpeakerId: string | null = null;
+  private openQuestionOwnerId: string | null = null;
   private speakerQueue: string[] = [];
   private spokenInCurrentRound = new Set<string>();
   private directAddressedTurn = false;
@@ -242,17 +272,29 @@ export class VoiceRoomEngine {
   private roundDispatchTimer: number | null = null;
   private agentHopCount = 0;
   private hopsExhausted = false;
+  private botToBotDiscussionActive = false;
+  private consecutiveBotTurns = 0;
+  private maxBotToBotTurns: number;
+
+  private roomTurnSeq = 0;
+  private canonicalLog: CanonicalRoomTurn[] = [];
+  private lastInstructionRefreshTurnCount = 0;
 
   private userTurnSeq = 0;
   private activeUserTurnId: string | null = null;
   private activeUserTurnBestText = "";
   private activeUserTurnHasFinal = false;
+  private activeUserTurnCommittedSeq: number | null = null;
   private activeUserTurnSpeaker: SpeakerIdentity | null = null;
   private activeUserTurnFinalAgents = new Set<string>();
   private roundUserTranscript: string | null = null;
   private thinkingTimeoutMs: number;
   private geminiKeepaliveMs: number;
-  private geminiReconnectDelayMs: number;
+  private reconnectBaseDelayMs: number;
+  private reconnectMaxDelayMs: number;
+  private maxReconnectAttempts: number;
+  private reconnectRandom?: () => number;
+  private instructionRefreshIntervalTurns: number;
   private userTurnDispatchDelayMs: number;
   private mutedSpeechSustainMs: number;
   private mutedSpeechDismissMs: number;
@@ -271,11 +313,45 @@ export class VoiceRoomEngine {
     this.apiClient = apiClient;
     this.thinkingTimeoutMs = options?.thinkingTimeoutMs ?? THINKING_WATCHDOG_MS;
     this.geminiKeepaliveMs = options?.geminiKeepaliveMs ?? GEMINI_KEEPALIVE_INTERVAL_MS;
-    this.geminiReconnectDelayMs = options?.geminiReconnectDelayMs ?? DEFAULT_GEMINI_RECONNECT_DELAY_MS;
+    this.reconnectBaseDelayMs =
+      options?.reconnectBaseDelayMs ?? options?.geminiReconnectDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
+    this.reconnectMaxDelayMs = options?.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS;
+    this.maxReconnectAttempts = options?.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS;
+    this.reconnectRandom = options?.reconnectRandom;
+    this.instructionRefreshIntervalTurns =
+      options?.instructionRefreshIntervalTurns ?? INSTRUCTION_REFRESH_INTERVAL_TURNS;
+    this.maxBotToBotTurns = options?.maxBotToBotTurns ?? MAX_BOT_TO_BOT_TURNS;
     this.userTurnDispatchDelayMs = options?.userTurnDispatchDelayMs ?? USER_TURN_DISPATCH_DELAY_MS;
     this.mutedSpeechSustainMs = options?.mutedSpeechSustainMs ?? MUTED_SPEECH_SUSTAIN_MS;
     this.mutedSpeechDismissMs = options?.mutedSpeechDismissMs ?? MUTED_SPEECH_DISMISS_SILENCE_MS;
     this.mutedSpeechPollMs = options?.mutedSpeechPollMs ?? MUTED_SPEECH_POLL_MS;
+  }
+
+  getCanonicalTranscript(): readonly CanonicalRoomTurn[] {
+    return this.canonicalLog;
+  }
+
+  getAuthoritativeEarId(): string | null {
+    return this.getAuthoritativeEarSession()?.agent.id ?? null;
+  }
+
+  updateAgentSlot(updated: VoiceAgentSlot, refreshedInstructions?: string): void {
+    const session = this.sessions.get(updated.id);
+    if (!session || session.closed) return;
+    session.agent = updated;
+    if (refreshedInstructions !== undefined) {
+      session.lastConnectOpts = {
+        ...session.lastConnectOpts,
+        agent: updated,
+        instructions: refreshedInstructions,
+      };
+    } else {
+      session.lastConnectOpts = {
+        ...session.lastConnectOpts,
+        agent: updated,
+      };
+    }
+    this.pushSessionInstructionRefresh(session);
   }
 
   getSnapshot(): VoiceRoomSnapshot {
@@ -292,7 +368,7 @@ export class VoiceRoomEngine {
       speakingAgentId: this.speakingAgentId,
       roomMode: this.roomMode,
       agentHopCount: this.agentHopCount,
-      maxAgentHops: MAX_AGENT_HOPS,
+      maxAgentHops: this.botToBotDiscussionActive ? this.maxBotToBotTurns : MAX_AGENT_HOPS,
       hopsExhausted: this.hopsExhausted,
     };
   }
@@ -369,6 +445,8 @@ export class VoiceRoomEngine {
     if (this.micMode === "ptt" && wasPressed && !pressed) {
       this.userSpeaking = false;
       this.agentHopCount = 0;
+      this.consecutiveBotTurns = 0;
+      this.botToBotDiscussionActive = false;
       this.hopsExhausted = false;
       this.spokenInCurrentRound.clear();
       this.roundUserTranscript = null;
@@ -388,6 +466,7 @@ export class VoiceRoomEngine {
     this.activeUserTurnId = turnId;
     this.activeUserTurnBestText = "";
     this.activeUserTurnHasFinal = false;
+    this.activeUserTurnCommittedSeq = null;
     this.activeUserTurnSpeaker = null;
     this.activeUserTurnFinalAgents.clear();
     for (const s of this.sessions.values()) {
@@ -412,6 +491,8 @@ export class VoiceRoomEngine {
     this.directAddressedTurn = false;
     this.roundDispatched = false;
     this.agentHopCount = 0;
+    this.consecutiveBotTurns = 0;
+    this.botToBotDiscussionActive = false;
     this.hopsExhausted = false;
     this.speakingAgentId = null;
 
@@ -453,12 +534,35 @@ export class VoiceRoomEngine {
     return this.getJoinedSessions().length >= 2;
   }
 
-  private effectiveTurnDetection(): ServerVadConfig | null {
+  /**
+   * Selects the single authoritative ear session for speech/STT capture in
+   * multi-agent rooms ("One Ear, N Gated Mouths"). Prefers Codex (reliable
+   * `create_response: false` + native transcription), then Grok, then Gemini.
+   */
+  private getAuthoritativeEarSession(): AgentSession | null {
+    const live = this.getActiveLiveSessions();
+    const candidates = live.length > 0 ? live : this.getJoinedSessions().filter((s) => s.state !== "reconnecting");
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+    return (
+      candidates.find((s) => s.agent.provider === "codex") ??
+      candidates.find((s) => s.agent.provider === "grok") ??
+      candidates.find((s) => s.agent.provider === "gemini") ??
+      candidates[0]
+    );
+  }
+
+  private effectiveTurnDetectionForSession(session: AgentSession): ServerVadConfig | null {
     if (this.micMode !== "open") return null;
-    if (this.isMultiAgentRoom()) {
+    if (!this.isMultiAgentRoom()) {
+      return { ...CALM_SERVER_VAD };
+    }
+    const ear = this.getAuthoritativeEarSession();
+    if (ear && ear.agent.id === session.agent.id) {
       return { ...CALM_SERVER_VAD, create_response: false };
     }
-    return { ...CALM_SERVER_VAD };
+    // Idle/non-ear seats in multi-agent rooms disable server VAD completely to eliminate Grok VAD races.
+    return null;
   }
 
   private syncTurnDetectionForAllSessions(): void {
@@ -469,7 +573,7 @@ export class VoiceRoomEngine {
 
   private sendTurnDetectionUpdate(session: AgentSession): void {
     if (session.closed) return;
-    const turnDetection = this.effectiveTurnDetection();
+    const turnDetection = this.effectiveTurnDetectionForSession(session);
     if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
       session.dc.send(
         JSON.stringify(
@@ -509,17 +613,26 @@ export class VoiceRoomEngine {
 
   private shouldForwardMicToSession(session: AgentSession): boolean {
     if (!this.canTransmitMic()) return false;
-    if (this.micMode === "ptt" && this.pttPressed) return true;
+    if (session.state === "reconnecting" || session.state === "connecting") return false;
+    if (!this.isMultiAgentRoom()) {
+      return true;
+    }
+    // Multi-agent room ("One Ear, N Gated Mouths"): never fan raw mic audio to idle seats.
+    const ear = this.getAuthoritativeEarSession();
+    if (this.micMode === "ptt" && this.pttPressed) {
+      return Boolean(ear && ear.agent.id === session.agent.id);
+    }
     const isThisSessionSpeaking =
       session.agent.id === this.speakingAgentId ||
       session.state === "speaking" ||
       session.webrtcSpeaking ||
       session.activeSources.size > 0;
-    if (isThisSessionSpeaking) return true;
     if (this.isAnyAgentSpeaking()) {
-      return false;
+      // During playback, forward mic ONLY to the currently speaking agent for full-duplex barge-in.
+      return isThisSessionSpeaking;
     }
-    return true;
+    // When idle/listening in a multi-agent room, forward mic ONLY to the single authoritative ear.
+    return Boolean(ear && ear.agent.id === session.agent.id);
   }
 
   private syncTrackEnabled(): void {
@@ -657,10 +770,12 @@ export class VoiceRoomEngine {
       webrtcPlaybackStartWallMs: null,
       totalQueuedAudioMs: 0,
       playbackProgressTimer: null,
+      playbackLedger: new Map(),
+      lastSyncedSeq: this.roomTurnSeq,
       lastConnectOpts: opts,
       geminiKeepaliveTimer: null,
-      geminiReconnectTimer: null,
-      geminiReconnectAttempts: 0,
+      reconnectTimer: null,
+      reconnectAttempts: 0,
       lastWsSendAt: Date.now(),
     };
     const gen = session.connectGen;
@@ -720,19 +835,26 @@ export class VoiceRoomEngine {
     this.sessions.clear();
     this.speakingAgentId = null;
     this.lastSpeakerId = null;
+    this.openQuestionOwnerId = null;
     this.speakerQueue = [];
     this.spokenInCurrentRound.clear();
     this.roundUserTranscript = null;
     this.activeUserTurnId = null;
     this.activeUserTurnBestText = "";
     this.activeUserTurnHasFinal = false;
+    this.activeUserTurnCommittedSeq = null;
     this.activeUserTurnSpeaker = null;
     this.activeUserTurnFinalAgents.clear();
     this.directAddressedTurn = false;
     this.roundDispatched = false;
     this.userSpeaking = false;
     this.agentHopCount = 0;
+    this.consecutiveBotTurns = 0;
+    this.botToBotDiscussionActive = false;
     this.hopsExhausted = false;
+    this.roomTurnSeq = 0;
+    this.canonicalLog = [];
+    this.lastInstructionRefreshTurnCount = 0;
     this.speakerDiarizer.reset();
     this.cleanupAudio();
     this.callbacks.onAnalysersReady(null, null);
@@ -761,6 +883,8 @@ export class VoiceRoomEngine {
     this.roundDispatched = false;
     this.userSpeaking = false;
     this.agentHopCount = 0;
+    this.consecutiveBotTurns = 0;
+    this.botToBotDiscussionActive = false;
     this.hopsExhausted = false;
     this.speakingAgentId = null;
 
@@ -785,7 +909,14 @@ export class VoiceRoomEngine {
 
   triggerAgent(agentId: string, prompt?: string): void {
     const target = this.sessions.get(agentId);
-    if (!target || target.closed || target.state === "idle" || target.state === "error" || target.state === "connecting") {
+    if (
+      !target ||
+      target.closed ||
+      target.state === "idle" ||
+      target.state === "error" ||
+      target.state === "connecting" ||
+      target.state === "reconnecting"
+    ) {
       return;
     }
 
@@ -896,15 +1027,21 @@ export class VoiceRoomEngine {
     this.clearRoundDispatchTimer();
     this.speakingAgentId = null;
 
-    const primary = live[0];
+    const ear = this.getAuthoritativeEarSession() ?? live[0];
+    const primary = ear;
     const shouldPrimaryRespond = this.roomMode === "round-table" || live.length === 1;
     if (shouldPrimaryRespond) {
       this.speakingAgentId = primary.agent.id;
       this.roundDispatched = true;
-      this.speakerQueue = this.roomMode === "round-table" ? live.slice(1).map((s) => s.agent.id) : [];
+      this.speakerQueue =
+        this.roomMode === "round-table"
+          ? live.filter((s) => s.agent.id !== primary.agent.id).map((s) => s.agent.id)
+          : [];
     }
 
+    const multiAgent = this.isMultiAgentRoom();
     for (const session of live) {
+      const isEar = session.agent.id === ear.agent.id;
       const shouldRespond = shouldPrimaryRespond && session.agent.id === primary.agent.id;
       if (shouldPrimaryRespond && !shouldRespond) {
         session.suppressedTurn = true;
@@ -912,6 +1049,10 @@ export class VoiceRoomEngine {
       } else {
         session.suppressedTurn = false;
         if (session.outputGain) session.outputGain.gain.value = 1;
+      }
+      // In multi-agent rooms, only the authoritative ear received mic audio; never commit empty buffers on idle seats.
+      if (multiAgent && !isEar) {
+        continue;
       }
       if (shouldRespond && session.hasActiveResponse) {
         this.cancelAgentResponse(session);
@@ -1088,14 +1229,40 @@ export class VoiceRoomEngine {
   }
 
   private getElapsedPlaybackMs(session: AgentSession): number {
+    const activeItemKey = session.currentAssistantItemId ?? "__active__";
+    const ledgerEntry = session.playbackLedger.get(activeItemKey);
+    const maxLedgerMs =
+      ledgerEntry && ledgerEntry.sampleRate > 0
+        ? Math.round((ledgerEntry.receivedSamples / ledgerEntry.sampleRate) * 1000)
+        : null;
+    const confirmedPlayedMs =
+      ledgerEntry && ledgerEntry.sampleRate > 0
+        ? Math.round((Math.min(ledgerEntry.playedSamples, ledgerEntry.receivedSamples) / ledgerEntry.sampleRate) * 1000)
+        : 0;
+
     if (this.audioCtx && session.playbackStartAudioTime !== null) {
-      const elapsed = Math.max(0, Math.round((this.audioCtx.currentTime - session.playbackStartAudioTime) * 1000));
-      if (session.totalQueuedAudioMs > 0) {
-        return Math.min(elapsed, Math.round(session.totalQueuedAudioMs));
+      const rawLatency = (this.audioCtx as { outputLatency?: number }).outputLatency;
+      const outputLatencySec = typeof rawLatency === "number" && Number.isFinite(rawLatency) && rawLatency > 0 ? rawLatency : 0;
+      const elapsed = Math.max(
+        0,
+        Math.round((this.audioCtx.currentTime - session.playbackStartAudioTime - outputLatencySec) * 1000),
+      );
+      const upperBound =
+        maxLedgerMs !== null && session.totalQueuedAudioMs > 0
+          ? Math.min(maxLedgerMs, Math.round(session.totalQueuedAudioMs))
+          : maxLedgerMs !== null
+            ? maxLedgerMs
+            : session.totalQueuedAudioMs > 0
+              ? Math.round(session.totalQueuedAudioMs)
+              : null;
+      const clamped = upperBound !== null ? Math.min(elapsed, upperBound) : elapsed;
+      if (clamped > 0 || confirmedPlayedMs > 0) {
+        return Math.max(clamped, upperBound !== null ? Math.min(confirmedPlayedMs, upperBound) : confirmedPlayedMs);
       }
-      if (elapsed > 0) {
-        return elapsed;
-      }
+      return 0;
+    }
+    if (confirmedPlayedMs > 0) {
+      return confirmedPlayedMs;
     }
     if (session.webrtcPlaybackStartWallMs !== null) {
       return Math.max(0, Date.now() - session.webrtcPlaybackStartWallMs);
@@ -1163,7 +1330,7 @@ export class VoiceRoomEngine {
 
   private handleAgentBargeIn(
     session: AgentSession,
-    opts?: { fromManualInterrupt?: boolean; skipSnapshot?: boolean; serverConfirmed?: boolean },
+    opts?: { fromManualInterrupt?: boolean; skipSnapshot?: boolean; serverConfirmed?: boolean; interruptedBy?: string },
   ): void {
     if (session.closed) return;
     const audioEndMs = this.getElapsedPlaybackMs(session);
@@ -1173,6 +1340,8 @@ export class VoiceRoomEngine {
     const wasAlreadyFinalized =
       !session.assistantDraft && Boolean(session.pendingFinalTranscript || session.lastFinalizedTranscript);
     const wasGenerating = session.hasActiveResponse;
+    const interruptedBy =
+      opts?.interruptedBy?.trim() || this.activeUserTurnSpeaker?.speakerLabel || "You";
 
     this.clearThinkingTimer(session);
     this.stopAgentPlayback(session);
@@ -1202,8 +1371,34 @@ export class VoiceRoomEngine {
     session.currentAssistantItemId = null;
 
     if (draftText.trim()) {
-      const truncated = truncateTranscriptAtSpokenPosition(draftText.trim(), spokenRatio);
+      const cleanDraft = draftText.trim();
+      const heardPrefix = extractHeardPrefix(cleanDraft, spokenRatio);
+      const truncated = truncateTranscriptAtSpokenPosition(cleanDraft, spokenRatio);
       this.callbacks.onAssistantInterrupted?.(session.agent.id, truncated, truncated.length, wasAlreadyFinalized);
+
+      // PACE: Commit only the confirmed heard prefix to the canonical room log and sync it to all peers.
+      const turn = this.appendCanonicalTurn({
+        turnId: `turn-${this.roomTurnSeq + 1}`,
+        speakerType: "agent",
+        speakerId: session.agent.id,
+        speakerName: session.agent.name,
+        status: "interrupted",
+        text: heardPrefix,
+        interruptedBy,
+        playedAudioMs: audioEndMs,
+      });
+      const canonicalLine = formatCanonicalTurnLine(turn);
+      for (const peer of this.getActiveLiveSessions()) {
+        if (peer.agent.id === session.agent.id) continue;
+        this.sendTextContext(peer, canonicalLine, false);
+        peer.lastSyncedSeq = turn.seq;
+      }
+      // Self-grounding repair for Grok (ignores in-flight truncate) and Gemini (no truncate event).
+      if (session.agent.provider === "grok" || session.agent.provider === "gemini") {
+        const groundingNotice = `[Room grounding · Turn #${turn.seq}]: Your previous reply was interrupted by ${interruptedBy}. Only this prefix was heard: "${heardPrefix}". Discard any unspoken tail.`;
+        this.sendTextContext(session, groundingNotice, false);
+      }
+      session.lastSyncedSeq = turn.seq;
     }
 
     this.callbacks.onPlaybackProgress?.({
@@ -1246,6 +1441,7 @@ export class VoiceRoomEngine {
       }
     }
     session.activeSources.clear();
+    session.playbackLedger.clear();
     session.nextPlayTime = 0;
     session.playbackStartAudioTime = null;
     session.webrtcPlaybackStartWallMs = null;
@@ -1265,7 +1461,7 @@ export class VoiceRoomEngine {
     session.setupComplete = false;
     session.hasActiveResponse = false;
     this.clearThinkingTimer(session);
-    this.clearGeminiTimers(session);
+    this.clearSessionTimers(session);
     if (session.micTrack) {
       if (session.ownsMicTrack) {
         try {
@@ -1570,8 +1766,26 @@ export class VoiceRoomEngine {
     source.buffer = audioBuffer;
     source.connect(session.outputGain);
     session.activeSources.add(source);
+
+    const itemKey = session.currentAssistantItemId ?? "__active__";
+    let ledgerEntry = session.playbackLedger.get(itemKey);
+    if (!ledgerEntry || ledgerEntry.sampleRate !== sampleRate) {
+      ledgerEntry = {
+        itemId: itemKey,
+        sampleRate,
+        receivedSamples: 0,
+        playedSamples: 0,
+        done: false,
+      };
+      session.playbackLedger.set(itemKey, ledgerEntry);
+    }
+    ledgerEntry.receivedSamples += samples.length;
+    const chunkSampleCount = samples.length;
+    const entryRef = ledgerEntry;
+
     source.onended = () => {
       session.activeSources.delete(source);
+      entryRef.playedSamples = Math.min(entryRef.receivedSamples, entryRef.playedSamples + chunkSampleCount);
       if (session.activeSources.size === 0) {
         this.syncTrackEnabled();
         const playbackDrained =
@@ -1739,46 +1953,157 @@ export class VoiceRoomEngine {
     this.broadcastAgentReplyAndAdvance(session, clean);
   }
 
-  private scheduleNextSpeakerAfterTurn(finishedAgentId: string): void {
+  private appendCanonicalTurn(
+    turn: Omit<CanonicalRoomTurn, "seq" | "createdAt">,
+  ): CanonicalRoomTurn {
+    this.roomTurnSeq += 1;
+    const entry: CanonicalRoomTurn = {
+      ...turn,
+      seq: this.roomTurnSeq,
+      createdAt: new Date().toISOString(),
+    };
+    this.canonicalLog.push(entry);
+    this.maybeRefreshLongCallInstructions();
+    return entry;
+  }
+
+  private buildSessionInstructionsWithCheckpoint(
+    session: AgentSession,
+    includeCheckpoint: boolean,
+  ): string {
+    const parts: string[] = [];
+    const base = session.lastConnectOpts.instructions.trim();
+    if (base) {
+      parts.push(base);
+    }
+    const customPrompt = session.agent.customPrompt?.trim();
+    if (customPrompt && !base.includes(customPrompt)) {
+      parts.push(`User custom prompt for ${session.agent.name}:\n${customPrompt}`);
+    }
+    if (includeCheckpoint && this.canonicalLog.length > 0) {
+      parts.push(buildRoomCheckpointBlock(this.canonicalLog, 16));
+    }
+    return parts.join("\n\n");
+  }
+
+  private pushSessionInstructionRefresh(session: AgentSession): void {
+    if (session.closed || !session.setupComplete) return;
+    const refreshed = this.buildSessionInstructionsWithCheckpoint(session, true);
+    const turnDetection = this.effectiveTurnDetectionForSession(session);
+    if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
+      session.dc.send(
+        JSON.stringify(
+          buildCodexSessionUpdate({
+            instructions: refreshed,
+            turnDetection,
+          }),
+        ),
+      );
+    } else if (session.agent.provider === "grok" && session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(
+        JSON.stringify(
+          buildGrokSessionUpdate({
+            instructions: refreshed,
+            turnDetection,
+          }),
+        ),
+      );
+    } else if (session.agent.provider === "gemini" && session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [{ role: "user", parts: [{ text: `[Room rules & identity refresh]\n${refreshed}` }] }],
+            turnComplete: false,
+          },
+        }),
+      );
+      session.lastWsSendAt = Date.now();
+    }
+  }
+
+  private maybeRefreshLongCallInstructions(): void {
+    if (this.instructionRefreshIntervalTurns <= 0) return;
+    if (this.canonicalLog.length - this.lastInstructionRefreshTurnCount < this.instructionRefreshIntervalTurns) {
+      return;
+    }
+    this.lastInstructionRefreshTurnCount = this.canonicalLog.length;
+    for (const session of this.getActiveLiveSessions()) {
+      this.pushSessionInstructionRefresh(session);
+    }
+  }
+
+  private scheduleNextSpeakerAfterTurn(
+    finishedAgentId: string,
+    opts?: { explicitTargetId?: string | null; allowRepeat?: boolean },
+  ): void {
     const peers = this.getActiveLiveSessions().filter((s) => s.agent.id !== finishedAgentId);
-    if (peers.length === 0 || this.userSpeaking || this.roomMode !== "round-table" || this.directAddressedTurn) {
+    if (peers.length === 0 || this.userSpeaking) {
+      return;
+    }
+
+    if (this.consecutiveBotTurns >= this.maxBotToBotTurns) {
+      this.hopsExhausted = true;
+      this.botToBotDiscussionActive = false;
+      return;
+    }
+
+    const explicitTargetId = opts?.explicitTargetId ?? null;
+    const allowRepeat = Boolean(opts?.allowRepeat || explicitTargetId || this.botToBotDiscussionActive);
+
+    if (
+      !explicitTargetId &&
+      !this.botToBotDiscussionActive &&
+      this.roomMode !== "round-table" &&
+      this.speakerQueue.length === 0
+    ) {
       return;
     }
 
     this.clearRoundTableTimer();
 
     let nextSpeakerId: string | null = null;
-    while (this.speakerQueue.length > 0 && !nextSpeakerId) {
+    if (explicitTargetId && peers.some((p) => p.agent.id === explicitTargetId)) {
+      nextSpeakerId = explicitTargetId;
+      this.speakerQueue = this.speakerQueue.filter((id) => id !== explicitTargetId);
+    }
+
+    while (!nextSpeakerId && this.speakerQueue.length > 0) {
       const candidate = this.speakerQueue.shift() ?? null;
       if (
         candidate &&
         candidate !== finishedAgentId &&
-        !this.spokenInCurrentRound.has(candidate) &&
+        (allowRepeat || !this.spokenInCurrentRound.has(candidate)) &&
         peers.some((p) => p.agent.id === candidate)
       ) {
         nextSpeakerId = candidate;
       }
     }
-    if (!nextSpeakerId) {
+
+    if (!nextSpeakerId && this.botToBotDiscussionActive) {
+      nextSpeakerId = this.pickNextRoundRobinAgent(finishedAgentId);
+    } else if (!nextSpeakerId && !this.directAddressedTurn && this.roomMode === "round-table") {
       nextSpeakerId = this.pickNextUnspokenAgent(finishedAgentId);
     }
 
     if (!nextSpeakerId) {
-      this.hopsExhausted = true;
+      if (!this.directAddressedTurn && this.roomMode === "round-table") {
+        this.hopsExhausted = true;
+      }
       return;
     }
 
     const scheduledId = nextSpeakerId;
     const scheduledGen = this.sessions.get(scheduledId)?.connectGen ?? null;
+    const wasExplicitOrDiscussion = Boolean(explicitTargetId || this.directAddressedTurn || this.botToBotDiscussionActive);
     if (scheduledGen !== null) {
       this.agentHopCount += 1;
+      this.consecutiveBotTurns += 1;
       this.roundTableTimer = window.setTimeout(() => {
         this.roundTableTimer = null;
         if (
-          this.roomMode !== "round-table" ||
           this.speakingAgentId !== null ||
           this.userSpeaking ||
-          this.directAddressedTurn
+          (!wasExplicitOrDiscussion && (this.roomMode !== "round-table" || this.directAddressedTurn))
         ) {
           return;
         }
@@ -1788,7 +2113,7 @@ export class VoiceRoomEngine {
           !target ||
           target.closed ||
           target.connectGen !== scheduledGen ||
-          this.spokenInCurrentRound.has(target.agent.id) ||
+          (!allowRepeat && this.spokenInCurrentRound.has(target.agent.id)) ||
           (target.state !== "listening" && target.state !== "thinking" && target.state !== "speaking")
         ) {
           return;
@@ -1824,31 +2149,71 @@ export class VoiceRoomEngine {
 
   private broadcastAgentReplyAndAdvance(speaker: AgentSession, transcript: string): void {
     this.spokenInCurrentRound.add(speaker.agent.id);
+    this.lastSpeakerId = speaker.agent.id;
+    if (transcript.trim().endsWith("?")) {
+      this.openQuestionOwnerId = speaker.agent.id;
+    } else if (this.openQuestionOwnerId === speaker.agent.id) {
+      this.openQuestionOwnerId = null;
+    }
+
+    const turn = this.appendCanonicalTurn({
+      turnId: `turn-${this.roomTurnSeq + 1}`,
+      speakerType: "agent",
+      speakerId: speaker.agent.id,
+      speakerName: speaker.agent.name,
+      status: "completed",
+      text: transcript,
+    });
+    speaker.lastSyncedSeq = turn.seq;
+
     const peers = this.getActiveLiveSessions().filter((s) => s.agent.id !== speaker.agent.id);
     if (peers.length === 0) {
       this.emitSnapshot();
       return;
     }
 
-    const formatted = `[${speaker.agent.name}]: ${transcript}`;
+    const formatted = formatCanonicalTurnLine(turn);
 
-    if (this.roomMode === "direct" || this.directAddressedTurn) {
-      // Share context silently with all peers; no auto-reply cross-talk
-      for (const peer of peers) {
-        this.sendTextContext(peer, formatted, false);
-      }
+    // Share canonical turn silently with all peers first so every seat stays in sync.
+    this.clearRoundTableTimer();
+    for (const peer of peers) {
+      this.sendTextContext(peer, formatted, false);
+      peer.lastSyncedSeq = turn.seq;
+    }
+
+    if (this.userSpeaking) {
       this.emitSnapshot();
       return;
     }
 
-    // Round-table mode: share context silently first, then hand off promptly to the next
-    // unspoken peer (at most one full round per user utterance so bots never loop endlessly).
-    this.clearRoundTableTimer();
-    for (const peer of peers) {
-      this.sendTextContext(peer, formatted, false);
+    // Check if the speaking agent explicitly addressed another joined agent by name/alias.
+    const addressedPeers = findMentionedAgents(
+      transcript,
+      peers.map((p) => p.agent),
+    );
+    const explicitPeerId = addressedPeers[0]?.id ?? null;
+
+    if (explicitPeerId) {
+      this.scheduleNextSpeakerAfterTurn(speaker.agent.id, {
+        explicitTargetId: explicitPeerId,
+        allowRepeat: true,
+      });
+      this.emitSnapshot();
+      return;
     }
 
-    if (this.userSpeaking) {
+    if (this.botToBotDiscussionActive) {
+      this.scheduleNextSpeakerAfterTurn(speaker.agent.id, { allowRepeat: true });
+      this.emitSnapshot();
+      return;
+    }
+
+    if (this.roomMode === "direct" && this.speakerQueue.length === 0) {
+      this.emitSnapshot();
+      return;
+    }
+
+    if (this.directAddressedTurn && this.speakerQueue.length === 0) {
       this.emitSnapshot();
       return;
     }
@@ -1872,29 +2237,47 @@ export class VoiceRoomEngine {
     if (live.length === 0) return;
 
     const clean = transcript?.trim() || this.roundUserTranscript?.trim() || "";
-    const mentioned = clean && live.length > 1 ? findMentionedAgent(clean, live.map((s) => s.agent)) : null;
+    const route = routeAddressees({
+      transcript: clean,
+      joinedAgents: live.map((s) => s.agent),
+      lastSpeakerId: this.lastSpeakerId,
+      openQuestionOwnerId: this.openQuestionOwnerId,
+    });
 
-    if (this.roomMode === "direct" && live.length > 1 && !mentioned) {
+    if (
+      this.roomMode === "direct" &&
+      live.length > 1 &&
+      route.kind !== "mention" &&
+      route.kind !== "group"
+    ) {
       return;
     }
 
-    const ordered = mentioned
-      ? [
-          ...live.filter((s) => s.agent.id === mentioned.id),
-          ...live.filter((s) => s.agent.id !== mentioned.id),
-        ]
-      : [...live];
+    const sessionById = new Map(live.map((s) => [s.agent.id, s]));
+    const ordered = route.targetIds
+      .map((id) => sessionById.get(id))
+      .filter((s): s is AgentSession => Boolean(s));
 
     const [first, ...rest] = ordered;
     if (!first) return;
 
+    const nonTargeted = live.filter((s) => s.agent.id !== first.agent.id);
+
     this.roundDispatched = true;
+    this.directAddressedTurn = route.directOnly;
+    this.botToBotDiscussionActive = Boolean(route.discussionMode);
+    this.consecutiveBotTurns = 0;
     this.spokenInCurrentRound.clear();
     this.agentHopCount = 0;
     this.hopsExhausted = false;
-    this.speakerQueue = this.roomMode === "round-table" ? rest.map((s) => s.agent.id) : [];
+    this.speakerQueue =
+      route.directOnly
+        ? rest.map((s) => s.agent.id)
+        : this.roomMode === "round-table" || route.kind === "group"
+          ? rest.map((s) => s.agent.id)
+          : [];
 
-    for (const other of rest) {
+    for (const other of nonTargeted) {
       this.clearThinkingTimer(other);
       this.stopAgentPlayback(other);
       this.cancelAgentResponse(other);
@@ -2007,6 +2390,31 @@ export class VoiceRoomEngine {
       this.activeUserTurnHasFinal = true;
     }
 
+    if (isFinal && this.activeUserTurnCommittedSeq === null) {
+      const committedText = this.activeUserTurnBestText || clean;
+      const speakerName = this.activeUserTurnSpeaker?.speakerLabel ?? "You";
+      const speakerId = this.activeUserTurnSpeaker?.speakerId ?? "user";
+      const turn = this.appendCanonicalTurn({
+        turnId,
+        speakerType: "user",
+        speakerId,
+        speakerName,
+        status: "completed",
+        text: committedText,
+      });
+      this.activeUserTurnCommittedSeq = turn.seq;
+      // Deliver clean ordered speaker-attributed text turn to all joined seats that did NOT capture the raw mic audio.
+      const formattedUserTurn = formatCanonicalTurnLine(turn);
+      for (const peer of this.getActiveLiveSessions()) {
+        if (agentId && peer.agent.id === agentId) {
+          peer.lastSyncedSeq = turn.seq;
+          continue;
+        }
+        this.sendTextContext(peer, formattedUserTurn, false);
+        peer.lastSyncedSeq = turn.seq;
+      }
+    }
+
     // If a multi-agent turn is waiting in the post-speech_stopped grace window, dispatch now
     // with the transcript so an addressed agent is placed first in the queue.
     if (isFinal && this.roundDispatchTimer !== null && !this.userSpeaking && this.speakingAgentId === null) {
@@ -2014,8 +2422,8 @@ export class VoiceRoomEngine {
       return;
     }
 
-    // If the user explicitly named an agent in a multi-agent room and no round/cooldown is active,
-    // route to that agent first (and queue peers in round-table mode).
+    // If the user explicitly named an agent, group cue, or discussion cue in a multi-agent room
+    // and no round/cooldown is active, route deterministically right away.
     const liveAgents = this.getActiveLiveSessions().map((s) => s.agent);
     if (
       isFinal &&
@@ -2025,9 +2433,13 @@ export class VoiceRoomEngine {
       !this.roundDispatched &&
       !this.userSpeaking
     ) {
-      const mentioned = findMentionedAgent(this.activeUserTurnBestText || clean, liveAgents);
-      if (mentioned) {
-        this.dispatchRoundFromUserTurn(this.activeUserTurnBestText || clean);
+      const finalText = this.activeUserTurnBestText || clean;
+      if (
+        findMentionedAgents(finalText, liveAgents).length > 0 ||
+        hasGroupAddresseeCue(finalText) ||
+        hasBotDiscussionCue(finalText)
+      ) {
+        this.dispatchRoundFromUserTurn(finalText);
       }
     }
   }
@@ -2164,13 +2576,15 @@ export class VoiceRoomEngine {
           buildGrokSessionUpdate({
             voice: normalizeVoiceForProvider("grok", remoteSession.voice),
             instructions: opts.instructions,
-            turnDetection: this.effectiveTurnDetection(),
+            turnDetection: this.effectiveTurnDetectionForSession(session),
             includeAudioFormat: true,
             includeTools: true,
           }),
         ),
       );
       session.setupComplete = true;
+      session.reconnectAttempts = 0;
+      session.lastSyncedSeq = this.roomTurnSeq;
       session.pcmRate = 24_000;
       session.onPcmChunk = (audio) => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -2178,6 +2592,8 @@ export class VoiceRoomEngine {
         }
       };
       session.state = "listening";
+      this.syncTurnDetectionForAllSessions();
+      this.syncTrackEnabled();
       this.emitSnapshot();
     };
 
@@ -2196,24 +2612,32 @@ export class VoiceRoomEngine {
     };
 
     ws.onerror = () => {
-      if (session.closed || gen !== session.connectGen) return;
-      this.handleAgentDrop(session, "Grok Realtime WebSocket connection failed");
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, "Grok Realtime WebSocket connection failed");
+      } else {
+        this.handleAgentDrop(session, "Grok Realtime WebSocket connection failed");
+      }
     };
 
     ws.onclose = () => {
-      if (session.closed || gen !== session.connectGen) return;
-      this.handleAgentDrop(session);
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, "Grok Realtime WebSocket closed");
+      } else {
+        this.handleAgentDrop(session);
+      }
     };
   }
 
-  private clearGeminiTimers(session: AgentSession): void {
+  private clearSessionTimers(session: AgentSession): void {
     if (session.geminiKeepaliveTimer !== null) {
       window.clearInterval(session.geminiKeepaliveTimer);
       session.geminiKeepaliveTimer = null;
     }
-    if (session.geminiReconnectTimer !== null) {
-      window.clearTimeout(session.geminiReconnectTimer);
-      session.geminiReconnectTimer = null;
+    if (session.reconnectTimer !== null) {
+      window.clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
     }
   }
 
@@ -2225,7 +2649,10 @@ export class VoiceRoomEngine {
     if (this.geminiKeepaliveMs <= 0) return;
     session.geminiKeepaliveTimer = window.setInterval(() => {
       if (session.closed || gen !== session.connectGen || session.ws !== ws) {
-        this.clearGeminiTimers(session);
+        if (session.geminiKeepaliveTimer !== null) {
+          window.clearInterval(session.geminiKeepaliveTimer);
+          session.geminiKeepaliveTimer = null;
+        }
         return;
       }
       if (!session.setupComplete || ws.readyState !== WebSocket.OPEN) return;
@@ -2241,35 +2668,133 @@ export class VoiceRoomEngine {
     }, this.geminiKeepaliveMs);
   }
 
-  private scheduleGeminiReconnect(session: AgentSession, gen: number, closeDetail?: string): void {
-    if (session.closed || gen !== session.connectGen) return;
-    this.clearGeminiTimers(session);
+  private cleanupSessionTransportForReconnect(session: AgentSession): void {
+    this.clearSessionTimers(session);
     this.clearThinkingTimer(session);
     this.stopAgentPlayback(session);
     session.onPcmChunk = null;
     session.pcmRate = null;
-    session.ws = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
-    if (this.speakingAgentId === session.agent.id) {
+    session.assistantDraft = "";
+    session.pendingFinalTranscript = null;
+    session.pendingAudioOnlyAdvance = false;
+    session.lastFinalizedTranscript = null;
+    session.currentAssistantItemId = null;
+
+    if (session.remoteAudioMonitorId !== null) {
+      window.clearInterval(session.remoteAudioMonitorId);
+      session.remoteAudioMonitorId = null;
+    }
+    if (session.micTrack) {
+      if (session.ownsMicTrack) {
+        try {
+          session.micTrack.stop();
+        } catch {
+          // ignore
+        }
+      }
+      session.micTrack = null;
+      session.ownsMicTrack = false;
+    }
+    if (session.ws) {
+      const deadWs = session.ws;
+      session.ws = null;
+      try {
+        deadWs.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (session.dc) {
+      const deadDc = session.dc;
+      session.dc = null;
+      try {
+        deadDc.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (session.pc) {
+      const deadPc = session.pc;
+      session.pc = null;
+      try {
+        deadPc.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (session.remoteAudioEl) {
+      session.remoteAudioEl.srcObject = null;
+      session.remoteAudioEl = null;
+    }
+    if (session.remoteSource) {
+      try {
+        session.remoteSource.disconnect();
+      } catch {
+        // ignore
+      }
+      session.remoteSource = null;
+    }
+    if (session.remoteAnalyser) {
+      try {
+        session.remoteAnalyser.disconnect();
+      } catch {
+        // ignore
+      }
+      session.remoteAnalyser = null;
+    }
+  }
+
+  private scheduleSessionReconnect(session: AgentSession, gen: number, closeDetail?: string): void {
+    if (session.closed || gen !== session.connectGen || session.reconnectTimer !== null) return;
+    this.cleanupSessionTransportForReconnect(session);
+
+    const wasSpeaking = this.speakingAgentId === session.agent.id;
+    if (wasSpeaking) {
       this.speakingAgentId = null;
     }
 
-    session.geminiReconnectAttempts += 1;
-    const attempt = session.geminiReconnectAttempts;
-    if (attempt > MAX_GEMINI_RECONNECT_ATTEMPTS) {
-      this.handleAgentDrop(session, closeDetail ?? "Gemini Live connection closed");
+    session.reconnectAttempts += 1;
+    const attempt = session.reconnectAttempts;
+    if (attempt > this.maxReconnectAttempts) {
+      this.handleAgentDrop(session, closeDetail ?? `${session.agent.name} connection lost`);
       return;
     }
 
-    session.state = "connecting";
+    session.state = "reconnecting";
     session.error = null;
+    // Re-sync ear election and mic tracks for surviving peers without dropping the room.
+    this.syncTurnDetectionForAllSessions();
     this.syncTrackEnabled();
+
+    if (wasSpeaking && this.speakerQueue.length > 0) {
+      while (this.speakerQueue.length > 0) {
+        const nextId = this.speakerQueue.shift();
+        if (!nextId) continue;
+        const nextSession = this.sessions.get(nextId);
+        if (
+          nextSession &&
+          !nextSession.closed &&
+          (nextSession.state === "listening" || nextSession.state === "thinking" || nextSession.state === "speaking")
+        ) {
+          this.speakingAgentId = nextId;
+          nextSession.suppressedTurn = false;
+          if (nextSession.outputGain) nextSession.outputGain.gain.value = 1;
+          this.sendResponseTrigger(nextSession);
+          break;
+        }
+      }
+    }
     this.emitSnapshot();
 
-    const delayMs = this.geminiReconnectDelayMs * attempt;
-    session.geminiReconnectTimer = window.setTimeout(() => {
-      session.geminiReconnectTimer = null;
+    const delayMs = computeReconnectDelayMs(attempt, {
+      baseDelayMs: this.reconnectBaseDelayMs,
+      maxDelayMs: this.reconnectMaxDelayMs,
+      random: this.reconnectRandom,
+    });
+    session.reconnectTimer = window.setTimeout(() => {
+      session.reconnectTimer = null;
       if (session.closed || gen !== session.connectGen) return;
       void (async () => {
         try {
@@ -2280,11 +2805,22 @@ export class VoiceRoomEngine {
             app: session.agent.app,
           });
           if (session.closed || gen !== session.connectGen) return;
-          await this.connectGeminiWebSocket(session, remoteSession, session.lastConnectOpts, gen);
+          const checkpointInstructions = this.buildSessionInstructionsWithCheckpoint(session, true);
+          const reconnectOpts: VoiceAgentConnectOptions = {
+            ...session.lastConnectOpts,
+            instructions: checkpointInstructions,
+          };
+          if (remoteSession.transport === "webrtc") {
+            await this.connectCodexWebRtc(session, remoteSession, reconnectOpts, gen);
+          } else if (remoteSession.provider === "gemini") {
+            await this.connectGeminiWebSocket(session, remoteSession, reconnectOpts, gen);
+          } else {
+            await this.connectGrokWebSocket(session, remoteSession, reconnectOpts, gen);
+          }
         } catch (err) {
           if (session.closed || gen !== session.connectGen) return;
-          const message = err instanceof Error ? err.message : "Failed to reconnect Gemini Live";
-          this.handleAgentDrop(session, message);
+          const message = err instanceof Error ? err.message : `Failed to reconnect ${session.agent.name}`;
+          this.scheduleSessionReconnect(session, gen, message);
         }
       })();
     }, delayMs);
@@ -2330,8 +2866,8 @@ export class VoiceRoomEngine {
         }),
       );
       session.lastWsSendAt = Date.now();
-      // Stay in "connecting" until upstream confirms setupComplete.
-      session.state = "connecting";
+      // Stay in "connecting" (or "reconnecting") until upstream confirms setupComplete.
+      session.state = session.reconnectAttempts > 0 ? "reconnecting" : "connecting";
       this.emitSnapshot();
     };
 
@@ -2362,7 +2898,8 @@ export class VoiceRoomEngine {
       }
       if (msg.setupComplete !== undefined && !session.setupComplete) {
         session.setupComplete = true;
-        session.geminiReconnectAttempts = 0;
+        session.reconnectAttempts = 0;
+        session.lastSyncedSeq = this.roomTurnSeq;
         session.pcmRate = 16_000;
         session.onPcmChunk = (data) => {
           if (ws.readyState === WebSocket.OPEN) {
@@ -2378,6 +2915,8 @@ export class VoiceRoomEngine {
         };
         session.state = "listening";
         this.startGeminiKeepalive(session, ws, gen);
+        this.syncTurnDetectionForAllSessions();
+        this.syncTrackEnabled();
         this.emitSnapshot();
       }
       const serverContent = msg.serverContent as Record<string, unknown> | undefined;
@@ -2531,18 +3070,22 @@ export class VoiceRoomEngine {
     };
 
     ws.onerror = () => {
-      if (session.closed || gen !== session.connectGen) return;
-      // Wait for onclose when possible so close reason is preserved; if already closed, drop now.
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      // Wait for onclose when possible so close reason is preserved; if already closed, handle now.
       if (ws.readyState === WebSocket.CLOSED) {
-        this.handleAgentDrop(session, "Gemini Live WebSocket connection failed");
+        if (session.setupComplete || session.reconnectAttempts > 0) {
+          this.scheduleSessionReconnect(session, gen, "Gemini Live WebSocket connection failed");
+        } else {
+          this.handleAgentDrop(session, "Gemini Live WebSocket connection failed");
+        }
       }
     };
 
     ws.onclose = (ev) => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
       const reason = typeof ev?.reason === "string" ? ev.reason.trim() : "";
       const code = typeof ev?.code === "number" ? ev.code : 0;
-      if (!session.setupComplete) {
+      if (!session.setupComplete && session.reconnectAttempts === 0) {
         const detail = reason
           ? `Gemini Live setup failed: ${reason}${code ? ` (code ${code})` : ""}`
           : `Gemini Live closed before setup completed${code ? ` (code ${code})` : ""}`;
@@ -2550,10 +3093,10 @@ export class VoiceRoomEngine {
         return;
       }
       if (code && code !== 1000 && code !== 1001 && reason) {
-        this.scheduleGeminiReconnect(session, gen, `Gemini Live closed: ${reason} (code ${code})`);
+        this.scheduleSessionReconnect(session, gen, `Gemini Live closed: ${reason} (code ${code})`);
         return;
       }
-      this.scheduleGeminiReconnect(session, gen);
+      this.scheduleSessionReconnect(session, gen);
     };
   }
 
@@ -2605,21 +3148,32 @@ export class VoiceRoomEngine {
     session.dc = dc;
 
     dc.onopen = () => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.dc !== dc) return;
       dc.send(
         JSON.stringify(
           buildCodexSessionUpdate({
             instructions: opts.instructions,
             voice: normalizeVoiceForProvider("codex", remoteSession.voice),
-            turnDetection: this.effectiveTurnDetection(),
+            turnDetection: this.effectiveTurnDetectionForSession(session),
             includeTranscription: true,
             includeTools: true,
           }),
         ),
       );
       session.setupComplete = true;
+      session.reconnectAttempts = 0;
+      session.lastSyncedSeq = this.roomTurnSeq;
       session.state = "listening";
+      this.syncTurnDetectionForAllSessions();
+      this.syncTrackEnabled();
       this.emitSnapshot();
+    };
+
+    dc.onclose = () => {
+      if (session.closed || gen !== session.connectGen || session.dc !== dc) return;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, "Codex Realtime data channel closed");
+      }
     };
 
     dc.onmessage = (ev) => {
@@ -2636,9 +3190,16 @@ export class VoiceRoomEngine {
     };
 
     pc.onconnectionstatechange = () => {
-      if (session.closed || gen !== session.connectGen) return;
+      if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
       if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        this.handleAgentDrop(session, "Codex Realtime WebRTC connection dropped");
+        this.scheduleSessionReconnect(session, gen, "Codex Realtime WebRTC connection dropped");
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
+      if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
+        this.scheduleSessionReconnect(session, gen, "Codex Realtime WebRTC ICE disconnected");
       }
     };
 
@@ -2703,6 +3264,8 @@ export class VoiceRoomEngine {
       this.directAddressedTurn = false;
       this.roundDispatched = false;
       this.agentHopCount = 0;
+      this.consecutiveBotTurns = 0;
+      this.botToBotDiscussionActive = false;
       this.hopsExhausted = false;
       for (const s of this.getActiveLiveSessions()) {
         s.suppressedTurn = false;
