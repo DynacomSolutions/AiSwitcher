@@ -7,6 +7,7 @@ export const PROVIDER_MONOGRAMS: Record<string, { monogram: string; color: strin
   bedrock: { monogram: "B", color: "#ff9900" },
   "aws-bedrock": { monogram: "B", color: "#ff9900" },
   grokbuild: { monogram: "G", color: "#e4e4e7" },
+  localllm: { monogram: "L", color: "#34d399" },
 };
 
 /** Tool name (as the console and the CLI use it) to the provider whose mark it

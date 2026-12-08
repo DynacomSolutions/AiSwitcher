@@ -171,6 +171,22 @@
         }
       }
     ],
+    "localllm": [
+      {
+        "binary": "opencode",
+        "roles": [
+          "wrapper",
+          "t3"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@opencode/cli"
+        },
+        "podArgs": {
+          "version": "OPENCODE_VERSION"
+        }
+      }
+    ],
     "gemini": [
       {
         "binary": "agy",

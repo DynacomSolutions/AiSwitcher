@@ -52,6 +52,7 @@ import {
   type GrokbuildExchangeOptions,
 } from "../identities/grokbuild-key.ts";
 import { adapterFor } from "./providers/index.ts";
+import { LOCALLLM_CLUSTER_IDENTITY, LOCALLLM_PROVIDER, localLlmBase, localLlmEnabled } from "./providers/localllm.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 
@@ -131,6 +132,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `set the Bedrock API key and region of "${identity}" again on the console Auth page`;
     case "grokbuild":
       return `set the Grok Build API key of "${identity}" again on the console Auth page`;
+    case "localllm":
+      return `set AIS_LOCAL_LLM_URL in the gateway environment`;
   }
 }
 
@@ -155,7 +158,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock" | "grokbuild">, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock" | "grokbuild" | "localllm">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -178,6 +181,13 @@ export async function loadRegistryFor(provider: GatewayProvider, root: string = 
   if (provider === BEDROCK_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisBedrockRegistryPath(), (name, r) => memberDir(BEDROCK_PROVIDER, name, r));
   // Grok Build is registry-governed like Bedrock: the members are the entries of `.ais/grokbuild/identities.json` (retired ones stay listed as retired).
   if (provider === GROKBUILD_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisGrokbuildRegistryPath(), (name, r) => memberDir(GROKBUILD_PROVIDER, name, r));
+  // Local LLM is env-configured: when AIS_LOCAL_LLM_URL is set it exposes one synthetic active identity ("cluster").
+  if (provider === LOCALLLM_PROVIDER) {
+    return {
+      version: 1,
+      identities: localLlmEnabled() ? [{ name: LOCALLLM_CLUSTER_IDENTITY, label: "Cluster", configDir: "" }] : [],
+    };
+  }
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const names = await listGeminiIdentities(root);
   const identities = await Promise.all(
@@ -276,6 +286,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
   if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE), join(dir, GEMINI_BLOCKED_FILE)];
   if (provider === "bedrock") return [join(dir, BEDROCK_KEY_FILE)];
   if (provider === GROKBUILD_PROVIDER) return [join(dir, GROKBUILD_KEY_FILE)];
+  if (provider === LOCALLLM_PROVIDER) return [];
   return [primaryFile(provider, dir)];
 }
 
@@ -286,6 +297,7 @@ const OAUTH_PROVIDERS: ReadonlySet<GatewayProvider> = new Set(["claude", "codex"
  * file whose mtime stays below another watched file's (a pinned or future-dated native store beside a pi copy).
  */
 async function mtimeSignature(provider: GatewayProvider, id: Identity, registry?: string): Promise<string | undefined> {
+  if (provider === LOCALLLM_PROVIDER) return localLlmBase() || undefined;
   const files = OAUTH_PROVIDERS.has(provider)
     ? await effectiveGrantPaths(provider as RefreshableTool, id, { claudeRegistryPath: registry }).catch(() => watchedFiles(provider, id.configDir))
     : watchedFiles(provider, id.configDir);
@@ -299,6 +311,7 @@ async function mtimeSignature(provider: GatewayProvider, id: Identity, registry?
  * The start-up set-aside (home-mirror.ts) must cover each of them; test/gateway/reader-files-set-aside.test.ts walks this list.
  */
 export function readerLoginFiles(provider: GatewayProvider, dir: string): string[] {
+  if (provider === LOCALLLM_PROVIDER) return [];
   return [...new Set([primaryFile(provider, dir), ...watchedFiles(provider, dir)])];
 }
 
@@ -323,6 +336,8 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
       return join(dir, BEDROCK_KEY_FILE);
     case "grokbuild":
       return join(dir, GROKBUILD_KEY_FILE);
+    case "localllm":
+      return "";
   }
 }
 
@@ -390,6 +405,8 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
           : { expiresAtMs: 0 }),
       };
     }
+    case "localllm":
+      return localLlmEnabled() ? { identity, accessToken: "" } : undefined;
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;
       if (nonEmpty(v2)) return { identity, accessToken: v2 };

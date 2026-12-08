@@ -363,6 +363,8 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   // SubQ list prices (SubQ API docs, 3 Dec 2026). Savant reads cached input at $0.01. Snap publishes no cache rate, so cache reads bill at its input rate.
   "subq-savant-1.4": listPrice(0.1, 0.5, 0.01),
   "subq-snap-1.2": listPrice(0.04, 0, 0.04),
+  // Cluster-local LLM runs on local hardware at $0 per token.
+  "qwen3.5-9b-abliterated": listPrice(0, 0, 0, 0),
   ...VENDOR_CHAT_PRICES,
 };
 

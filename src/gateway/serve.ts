@@ -489,7 +489,7 @@ export function poolManagementCheck(
 ): (tool: string, identity: string) => Promise<boolean> {
   return async (tool, identity) => {
     if ((GATEWAY_REFRESH_TOOLS as readonly string[]).includes(tool)) return isManaged ? isManaged(tool, identity) : true;
-    if (tool === "opencode" || tool === "subq" || tool === "bedrock" || tool === "grokbuild") {
+    if (tool === "opencode" || tool === "subq" || tool === "bedrock" || tool === "grokbuild" || tool === "localllm") {
       const dead = creds.loggedOut ? await creds.loggedOut(tool, identity).catch(() => false) : false;
       return !dead;
     }

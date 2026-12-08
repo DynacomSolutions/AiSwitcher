@@ -205,6 +205,8 @@ export const BROWSER_CLIENTS: Record<BrowserTool, BrowserClient[]> = {
   bedrock: [],
   // Grok Build runs through T3's bundled Cursor SDK driver, with no standalone browser MCP client file of its own.
   grokbuild: [],
+  // Local LLM has no browser client of its own (its CLI is OpenCode).
+  localllm: [],
 };
 
 export const fileClients = (tool: BrowserTool): FileClient[] => BROWSER_CLIENTS[tool].filter((c): c is FileClient => c.kind === "file");

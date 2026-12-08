@@ -80,6 +80,8 @@ export const PROVIDER_CLIS: Record<GatewayProvider, readonly ProviderCli[]> = {
   bedrock: [{ binary: "claude", upgradeTool: "claude", roles: ["wrapper"], pin: { kind: "latest", source: "npm:@anthropic-ai/claude-code" }, podArgs: { version: "CLAUDE_CODE_VERSION" } }],
   // Grok Build (`cursor` driver in T3 0.1.14) runs through the @cursor/sdk bundled in T3; the companion CLI binary is grok.
   grokbuild: [{ binary: "grok", upgradeTool: "grok", roles: ["wrapper"], pin: { kind: "latest", source: "xai-stable-channel" }, podArgs: { version: "GROK_VERSION" } }],
+  // Local LLM ships no CLI of its own: OpenCode carries it, and the T3 instance `t3-localllm-<x>` runs OpenCode ACP (role `t3`).
+  localllm: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: { version: "OPENCODE_VERSION" } }],
   // The Gemini CLI is deprecated: the Antigravity CLI (`agy`) is the Gemini client (docs/agents/gateway.md, "Gemini").
   gemini: [
     {
@@ -103,6 +105,7 @@ export const T3_KIND_BINARIES: Record<InstanceKind, readonly string[]> = {
   "acp-gemini": ["agy"],
   antigravity: ["agy"],
   "opencode-subq": ["opencode"],
+  "opencode-localllm": ["opencode"],
 };
 
 /** The shape of `cli-pins.json` (and of `ais upgrade --pins`, which adds `installed` for the `latest` pins). */

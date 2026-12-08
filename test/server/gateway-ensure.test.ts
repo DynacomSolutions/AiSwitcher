@@ -718,9 +718,10 @@ describe("ensureGatewayApps", () => {
     expect(again.existing.map((x) => x.name)).toEqual(["t3-gemini-alice"]);
   });
 
-  test("ENSURE_PROVIDERS names claude, codex, gemini and subq", () => {
-    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["claude", "codex", "gemini", "subq"]);
+  test("ENSURE_PROVIDERS names claude, codex, gemini, localllm and subq", () => {
+    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["claude", "codex", "gemini", "localllm", "subq"]);
     expect(ENSURE_PROVIDERS.subq).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.localllm).toEqual({ style: "openai" });
   });
 
   test("creates t3-subq-<identity> and agents-subq as OpenAI-style apps with the T3 consumers", async () => {
@@ -935,5 +936,25 @@ describe("triggers", () => {
     const done = await m.submit(f.flowId, "code-SYNTHETIC_FIXTURE");
     expect(done.status).toBe("completed");
     expect(signedIn).toEqual([["gemini", "alice"]]);
+  });
+});
+
+describe("localllm ensure", () => {
+  test("ENSURE_PROVIDERS includes localllm with openai style and defaultCandidates follows AIS_LOCAL_LLM_URL", async () => {
+    expect(ENSURE_PROVIDERS.localllm).toEqual({ style: "openai" });
+    expect(await defaultCandidates("localllm", { env: {} })).toEqual({ pins: [], pool: false });
+    expect(await defaultCandidates("localllm", { env: { AIS_LOCAL_LLM_URL: "http://local-llm.example.invalid:8080/v1" } })).toEqual({ pins: [], pool: true });
+  });
+
+  test("ensures agents-localllm pool app when AIS_LOCAL_LLM_URL is set and skips when unset", async () => {
+    const off = await ensurer({ localllm: { pins: [], pool: false } }).run({ provider: "localllm" });
+    expect(off.created).toEqual([]);
+    expect(off.failed).toEqual([]);
+
+    const on = await ensurer({ localllm: { pins: [], pool: true } }).run({ provider: "localllm" });
+    expect(on.created).toEqual([{ name: "agents-localllm", provider: "localllm", target: { kind: "pool" } }]);
+    expect(on.failed).toEqual([]);
+    const created = apps.find((a) => a.name === "agents-localllm");
+    expect(created).toMatchObject({ provider: "localllm", style: "openai", target: { kind: "pool" }, consumer: "agents" });
   });
 });

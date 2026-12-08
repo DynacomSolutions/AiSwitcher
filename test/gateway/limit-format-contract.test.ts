@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { isLimitFailure, resetFromText } from "../../src/acp/limit-snooze.ts";
 import { createGatewayApp, isSubscriptionUsageBody, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
@@ -21,6 +21,15 @@ import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 const GUARANTEED_LIMIT_FORMAT = /^You've hit your .+ limit \(.+; resets .+\)\. Resets at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\.$/;
 
 const NOW_ISO = "2026-12-08T00:00:00.000Z";
+let savedLocalLlmUrl: string | undefined;
+beforeAll(() => {
+  savedLocalLlmUrl = process.env.AIS_LOCAL_LLM_URL;
+  process.env.AIS_LOCAL_LLM_URL = "http://localllm.example.invalid:8080/v1";
+});
+afterAll(() => {
+  if (savedLocalLlmUrl === undefined) delete process.env.AIS_LOCAL_LLM_URL;
+  else process.env.AIS_LOCAL_LLM_URL = savedLocalLlmUrl;
+});
 const NOW_MS = Date.parse(NOW_ISO);
 const WEEK_RESET_ISO = "2026-12-11T03:30:00.000Z";
 const WEEK_RESET_MS = Date.parse(WEEK_RESET_ISO);
@@ -159,6 +168,14 @@ const CONTRACT_CASES: Record<GatewayProvider, ProviderContractCase> = {
     headers: { "x-request-id": "req-contract-SYNTHETIC_FIXTURE" },
     usage: standardUsage,
     rawUpstream429: () => rawJson429({ code: "resource_exhausted", message: KIMI_RAW_WEEKLY_MESSAGE }),
+  },
+  localllm: {
+    style: "openai",
+    path: "/v1/chat/completions",
+    body: JSON.stringify({ model: "qwen3.5-9b-abliterated", messages: [] }),
+    contentType: "application/json",
+    usage: standardUsage,
+    rawUpstream429: () => rawJson429({ error: { type: "rate_limit_error", message: KIMI_RAW_WEEKLY_MESSAGE } }),
   },
 };
 

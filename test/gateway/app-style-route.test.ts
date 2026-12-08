@@ -72,6 +72,7 @@ describe("GET /<app>/ais/app", () => {
     ["subq", "openai"],
     ["gemini", "gemini"],
     ["grokbuild", "cursor"],
+    ["localllm", "openai"],
   ];
   test("the case table covers every gateway provider", () => {
     expect(new Set(CASES.map(([p]) => p))).toEqual(new Set(GATEWAY_PROVIDERS));

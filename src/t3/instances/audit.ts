@@ -10,6 +10,7 @@ import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_
 import { agyProfileReasons, readAgyProfile, type AgyProfile } from "./agy-profile.ts";
 import { isManagedInstanceId, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { SUBQ_PROVIDER_ID } from "./subq.ts";
+import { LOCALLLM_PROVIDER_ID } from "./localllm.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 import { ZCODE_PROVIDER_ID, zcodeProviderFileIssues } from "./zcode.ts";
 
@@ -145,6 +146,11 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
   // SubQ: the one provider of the folder opencode.json (the key there is a `{file:token}` reference) and the token file.
   "opencode-subq": [
     { file: "opencode.json", read: (ev, t) => { const j = parseJson(t); url(ev, at(j, "provider", SUBQ_PROVIDER_ID, "options", "baseURL")); secret(ev, at(j, "provider", SUBQ_PROVIDER_ID, "options", "apiKey")); } },
+    TOKEN_FILE,
+  ],
+  // Local LLM: the one provider of the folder opencode.json (the key there is a `{file:token}` reference) and the token file.
+  "opencode-localllm": [
+    { file: "opencode.json", read: (ev, t) => { const j = parseJson(t); url(ev, at(j, "provider", LOCALLLM_PROVIDER_ID, "options", "baseURL")); secret(ev, at(j, "provider", LOCALLLM_PROVIDER_ID, "options", "apiKey")); } },
     TOKEN_FILE,
   ],
 };
@@ -454,7 +460,7 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       if (t) ev.secrets.push(t);
     }
     const row = judge(p, typeof entry.driver === "string" ? entry.driver : "unknown", ev, gatewayHost);
-    const extra = p.kind === "acp-zai" ? await zcodeReasons(entry, folders[0]!) : p.kind === "opencode-subq" ? subqReasons(entry) : [];
+    const extra = p.kind === "acp-zai" ? await zcodeReasons(entry, folders[0]!) : p.kind === "opencode-subq" || p.kind === "opencode-localllm" ? subqReasons(entry) : [];
     rows.push(withReasons(row, extra));
   }
   // A skipped conversion or removal can leave a managed Gemini entry outside the active plan.
