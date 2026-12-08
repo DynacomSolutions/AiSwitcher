@@ -30,8 +30,19 @@ export const MAX_RESET_MS = 8 * 24 * 3600_000;
 export const RESUME_PROMPT = "The usage limit has reset. Continue the task from where you stopped.";
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 const MCP_TIMEOUT_MS = 20_000;
+/** Maximum characters kept from an MCP tool error detail so structured messages such as OrchestratorMcpFailure are not cut off. */
+const MCP_TOOL_ERROR_MAX = 500;
+/** Maximum characters kept in `ownMessage` stderr logs (covers the prefix plus the full tool error detail). */
+const OWN_MESSAGE_MAX = 560;
+/** Maximum characters kept in a short user-facing snooze failure reason. */
+const SHORT_REASON_MAX = 200;
 /** Maximum time the relay waits for in-flight snooze/resume MCP calls before cancelling a turn or exiting. */
 export const SNOOZE_FLUSH_TIMEOUT_MS = 8_000;
+
+export type SnoozeOutcome =
+  | { status: "snoozed" }
+  | { status: "failed"; reason: string }
+  | { status: "pending" };
 
 export interface McpEndpoint {
   url: string;
@@ -225,7 +236,7 @@ class McpRpcError extends Error {
     readonly code: unknown,
     readonly rpcMessage: string | undefined,
   ) {
-    super(`MCP error ${String(code)}`);
+    super(rpcMessage ? `MCP error ${String(code)}: ${redactText(redactLinks(rpcMessage), MCP_TOOL_ERROR_MAX)}` : `MCP error ${String(code)}`);
   }
 }
 
@@ -271,7 +282,7 @@ export function mcpCaller(fetchImpl: McpFetch = fetch as unknown as McpFetch): M
         const fallback = obj((await request("tools/call", { name: "tool_call", arguments: { name: tool, arguments: args } }))?.result);
         if (fallback?.isError === true) {
           const detail = toolErrorText(fallback);
-          throw new Error(detail ? `tool ${tool} reported an error: ${redactText(redactLinks(detail), 80)}` : `tool ${tool} reported an error`);
+          throw new Error(detail ? `tool ${tool} reported an error: ${redactText(redactLinks(detail), MCP_TOOL_ERROR_MAX)}` : `tool ${tool} reported an error`);
         }
         return toolData(fallback);
       };
@@ -291,7 +302,7 @@ export function mcpCaller(fetchImpl: McpFetch = fetch as unknown as McpFetch): M
         if (tool !== "tool_call" && isDeferredToolError(undefined, detail)) {
           return callViaDeferred();
         }
-        throw new Error(detail ? `tool ${tool} reported an error: ${redactText(redactLinks(detail), 80)}` : `tool ${tool} reported an error`);
+        throw new Error(detail ? `tool ${tool} reported an error: ${redactText(redactLinks(detail), MCP_TOOL_ERROR_MAX)}` : `tool ${tool} reported an error`);
       }
       return toolData(result);
     },
@@ -345,6 +356,8 @@ export class LimitSnoozer {
   private readonly flushTimeoutMs: number;
   /** The active snooze per session so shifted retry delays and exact turn-end resets do not double-snooze. */
   private readonly activeSnooze = new Map<string, ActiveSnooze>();
+  /** The outcome of the latest snooze attempt per session. */
+  private readonly lastOutcome = new Map<string, SnoozeOutcome>();
   /** The resume task of each session, until it runs or a prompt succeeds first. */
   private readonly scheduled = new Map<string, Scheduled>();
   private readonly pending = new Set<Promise<void>>();
@@ -412,6 +425,11 @@ export class LimitSnoozer {
     return this.resolveEndpoint(sessionId);
   }
 
+  /** Outcome of the latest snooze attempt for `sessionId`, or undefined if none started. */
+  lastSnoozeOutcome(sessionId: string): SnoozeOutcome | undefined {
+    return this.lastOutcome.get(sessionId);
+  }
+
   /** Never throws; starts the snooze and resume calls, which the caller can await via `flushSession` / `flush`. */
   onFailure(sessionId: string, failure: LimitFailure): void {
     try {
@@ -427,6 +445,7 @@ export class LimitSnoozer {
       const resetMs = reset.getTime();
       if (this.isDuplicateSnooze(sessionId, resetMs, nowMs)) return;
       this.activeSnooze.set(sessionId, { resetMs, clearOnSuccess: true });
+      this.lastOutcome.set(sessionId, { status: "pending" });
       this.track(sessionId, this.run(sessionId, endpoint, reset, true));
     } catch {
       // never changes the answer
@@ -456,6 +475,7 @@ export class LimitSnoozer {
       const resetMs = reset.getTime();
       if (this.isDuplicateSnooze(sessionId, resetMs, nowMs)) return false;
       this.activeSnooze.set(sessionId, { resetMs, clearOnSuccess: false });
+      this.lastOutcome.set(sessionId, { status: "pending" });
       this.track(sessionId, this.run(sessionId, endpoint, reset, false));
       return true;
     } catch {
@@ -491,8 +511,10 @@ export class LimitSnoozer {
     const resetIso = reset.toISOString();
     try {
       await this.caller.call(endpoint, "t3_thread_organize", { action: "snooze", snoozedUntil: resetIso });
+      this.lastOutcome.set(sessionId, { status: "snoozed" });
     } catch (err) {
       if (this.activeSnooze.get(sessionId)?.resetMs === reset.getTime()) this.activeSnooze.delete(sessionId);
+      this.lastOutcome.set(sessionId, { status: "failed", reason: shortSnoozeReason(err) });
       this.opts.log?.(`acp-relay: snooze failed (t3_thread_organize): ${ownMessage(err)}`);
       return;
     }
@@ -533,5 +555,26 @@ export class LimitSnoozer {
 function ownMessage(err: unknown): string {
   if (!(err instanceof Error)) return "request failed";
   if (err.name === "TimeoutError" || err.name === "AbortError") return "request timed out";
-  return /^(MCP|tool )/.test(err.message) ? redactText(redactLinks(err.message), 120) : "request failed";
+  return /^(MCP|tool )/.test(err.message) ? redactText(redactLinks(err.message), OWN_MESSAGE_MAX) : "request failed";
+}
+
+function parseJsonErrorMessage(detail: string): string | undefined {
+  if (!detail.startsWith("{")) return undefined;
+  try {
+    const parsed = obj(JSON.parse(detail));
+    if (!parsed) return undefined;
+    return str(parsed.message) ?? str(parsed.error) ?? str(obj(parsed.error)?.message);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A short, redacted failure reason for a user-facing notice when `t3_thread_organize` fails. */
+function shortSnoozeReason(err: unknown): string {
+  const own = ownMessage(err);
+  const prefix = /^tool \S+ reported an error:\s*/.exec(own);
+  const raw = prefix ? own.slice(prefix[0].length).trim() : own;
+  const extracted = parseJsonErrorMessage(raw) ?? raw;
+  const trimmed = redactText(redactLinks(extracted), SHORT_REASON_MAX).replace(/\.+$/, "");
+  return trimmed !== "" ? trimmed : "request failed";
 }

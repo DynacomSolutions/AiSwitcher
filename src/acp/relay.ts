@@ -120,8 +120,11 @@ export const EMPTY_TURN_NOTICE = "[No reply: the agent ended this turn without a
 export const BUSY_TURN_NOTICE =
   "[No reply: the agent is busy with a turn it started by itself (for example when background work ended). That turn's output does not reach this thread. Wait until it is done, then send the message again.]";
 
-/** The notice a thread gets when a long usage-limit retry inside an open turn is stopped and the thread is snoozed. */
-export function inTurnLimitNotice(resetIso: string): string {
+/** The notice a thread gets when a long usage-limit retry inside an open turn is stopped. */
+export function inTurnLimitNotice(resetIso: string, snoozeError?: string): string {
+  if (snoozeError !== undefined) {
+    return `[Usage limit reached. The turn was stopped, but auto-snooze failed (${snoozeError}). Resets at ${resetIso}.]`;
+  }
   return `[Usage limit reached. The turn was stopped and this thread is snoozed until the reset. Resets at ${resetIso}.]`;
 }
 /** A permission answer quicker than this came from the client's mode, not from a person. */
@@ -670,9 +673,26 @@ export class AcpRelay {
     for (const p of this.prompts.values()) if (p.sessionId === sessionId) p.cancelled = true;
     await limit.flushSession(sessionId);
     const resetIso = reset.toISOString();
-    this.opts.log?.(`acp-relay: in-turn usage limit, thread snoozed until ${resetIso}, turn cancelled`);
+    const outcome = limit.lastSnoozeOutcome(sessionId);
+    const snoozed = outcome?.status === "snoozed";
+    const failReason = outcome?.status === "failed" ? outcome.reason : "snooze timed out";
+    this.opts.log?.(
+      snoozed
+        ? `acp-relay: in-turn usage limit, thread snoozed until ${resetIso}, turn cancelled`
+        : `acp-relay: in-turn usage limit, auto-snooze failed (${failReason}), turn cancelled`,
+    );
     this.opts.toAgent?.(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
-    return JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: inTurnLimitNotice(resetIso) } } } });
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: inTurnLimitNotice(resetIso, snoozed ? undefined : failReason) },
+        },
+      },
+    });
   }
 
   /**
