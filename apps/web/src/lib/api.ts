@@ -358,6 +358,33 @@ export const api = {
   getVoiceConfig: () => request<VoiceConfigResponse>("/api/voice/config"),
   getVoiceCodexVoices: (app?: string) =>
     request<VoiceCodexVoicesResponse>(withParams("/api/voice/codex/voices", { app })),
+  getVoicePreview: async (
+    params: { provider: VoiceProviderId; voice: string; identity?: string },
+    signal?: AbortSignal,
+  ): Promise<Blob> => {
+    const path = withParams("/api/voice/preview", {
+      provider: params.provider,
+      voice: params.voice,
+      identity: params.identity,
+    });
+    const target = assertSecureUrl(path, "API request");
+    const response = await fetch(target, {
+      method: "GET",
+      headers: consoleHeaders(),
+      signal,
+    });
+    if (!response.ok) {
+      let message = `${response.status} ${response.statusText}`.trim();
+      try {
+        const data = (await response.json()) as { error?: unknown };
+        if (typeof data.error === "string" && data.error.length > 0) message = data.error;
+      } catch {
+        // Non-JSON body: keep the status-based message.
+      }
+      throw new ApiError(response.status, message);
+    }
+    return await response.blob();
+  },
   getVoiceT3Environments: () => request<VoiceT3EnvironmentsResponse>("/api/voice/t3/environments"),
   getVoiceT3Projects: (params: { environmentId?: string } = {}) =>
     request<VoiceT3ProjectsResponse>(

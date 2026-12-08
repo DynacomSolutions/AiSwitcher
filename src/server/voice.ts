@@ -23,6 +23,11 @@ import {
   type VoiceT3ThreadSummary,
 } from "./t3-client.ts";
 import { HttpError } from "./types.ts";
+import {
+  createVoicePreviewService,
+  type ConnectPreviewWebSocket,
+  type VoicePreviewServiceDeps,
+} from "./voice-preview.ts";
 
 export type {
   T3WsRpcCaller,
@@ -93,6 +98,12 @@ export interface VoiceRoutesDeps {
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   secretsPath?: string;
+  preview?: {
+    cacheDir?: string;
+    timeoutMs?: number;
+    connectWebSocket?: ConnectPreviewWebSocket;
+    synthesize?: VoicePreviewServiceDeps["synthesize"];
+  };
 }
 
 export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
@@ -123,7 +134,7 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
     defaultModel: "gpt-realtime-1.5",
     models: ["gpt-realtime-1.5"],
     defaultVoice: "alloy",
-    voices: ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
+    voices: ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"],
     pathSuffix: "/realtime/calls",
     voicesPathSuffix: "/settings/voices",
   },
@@ -132,6 +143,42 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
 const VOICE_PROVIDER_MAP = new Map<VoiceProviderId, VoiceProviderSpec>(
   VOICE_PROVIDERS.map((p) => [p.id, p]),
 );
+
+/** Returns the canonical voice name if `voice` is supported by `provider` (case-insensitive), else undefined. */
+export function canonicalVoiceForProvider(provider: VoiceProviderId, voice: string | undefined): string | undefined {
+  const spec = VOICE_PROVIDER_MAP.get(provider);
+  if (!spec || typeof voice !== "string") return undefined;
+  const trimmed = voice.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  return spec.voices.find((candidate) => candidate.toLowerCase() === lower);
+}
+
+/** Returns true when `voice` is in the valid voice catalog for `provider`. */
+export function isValidVoiceForProvider(provider: VoiceProviderId, voice: string | undefined): boolean {
+  return canonicalVoiceForProvider(provider, voice) !== undefined;
+}
+
+/** Resolves `voice` against `provider`'s valid voice catalog, falling back to `spec.defaultVoice` for legacy/invalid values. */
+export function normalizeVoiceForProvider(provider: VoiceProviderId, voice: string | undefined): string {
+  const spec = VOICE_PROVIDER_MAP.get(provider);
+  if (!spec) return voice?.trim() || "";
+  return canonicalVoiceForProvider(provider, voice) ?? spec.defaultVoice;
+}
+
+/** Filters an arbitrary list of voice names to unique canonical voices supported by `provider`. */
+export function filterVoicesForProvider(provider: VoiceProviderId, voices: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of voices) {
+    const canonical = canonicalVoiceForProvider(provider, raw);
+    if (canonical && !seen.has(canonical)) {
+      seen.add(canonical);
+      out.push(canonical);
+    }
+  }
+  return out;
+}
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_T3_MESSAGE_CHARS = 16_000;
@@ -351,6 +398,21 @@ function pickDefaultApp(apps: readonly VoiceAppSummary[], provider: VoiceProvide
   return matching[0];
 }
 
+function pickPreviewApp(
+  apps: readonly VoiceAppSummary[],
+  provider: VoiceProviderId,
+  identity?: string,
+): VoiceAppSummary | undefined {
+  const matching = apps.filter((a) => a.provider === provider && a.state === "active");
+  if (identity) {
+    const byAppName = matching.find((a) => a.name === identity);
+    if (byAppName) return byAppName;
+    const byPinnedIdentity = matching.find((a) => a.target.kind === "pin" && a.target.identity === identity);
+    if (byPinnedIdentity) return byPinnedIdentity;
+  }
+  return pickDefaultApp(matching, provider);
+}
+
 async function mintInstanceToken(
   admin: { url: string; token: string },
   appName: string,
@@ -392,6 +454,66 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   const fetchImpl = deps.fetch ?? fetch;
   const wsRpcCall = deps.t3WsRpcCall ?? defaultT3WsRpcCall;
   const noStore = { "cache-control": "no-store" };
+
+  const previewService = createVoicePreviewService({
+    cacheDir: deps.preview?.cacheDir,
+    timeoutMs: deps.preview?.timeoutMs,
+    connectWebSocket: deps.preview?.connectWebSocket,
+    synthesize: deps.preview?.synthesize,
+    resolveGateway: async (provider, identity) => {
+      const [admin, proxyUrl] = await Promise.all([
+        (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
+        resolveProxyUrl(deps),
+      ]);
+      if (!admin || !proxyUrl) {
+        throw new HttpError(503, "gateway admin or proxy URL is not configured for voice previews");
+      }
+      const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
+      const chosen = pickPreviewApp(apps, provider, identity);
+      if (!chosen) {
+        throw new HttpError(404, `no active gateway app found for provider "${provider}"`);
+      }
+      const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
+      return { proxyUrl, app: chosen, token };
+    },
+  });
+
+  app.get("/api/voice/preview", async (c) => {
+    const providerRaw = c.req.query("provider")?.trim();
+    if (!isVoiceProvider(providerRaw)) {
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
+    }
+    const spec = VOICE_PROVIDER_MAP.get(providerRaw)!;
+    const voiceRaw = c.req.query("voice")?.trim();
+    if (!voiceRaw) {
+      throw new HttpError(400, '"voice" is required');
+    }
+    const canonicalVoice = canonicalVoiceForProvider(providerRaw, voiceRaw);
+    if (!canonicalVoice) {
+      throw new HttpError(
+        400,
+        `unsupported voice "${voiceRaw}" for ${providerRaw}; supported voices: ${spec.voices.join(", ")}`,
+      );
+    }
+    const identityRaw = c.req.query("identity")?.trim();
+    const identity = identityRaw ? validateSafeIdentifier(identityRaw, "identity") : undefined;
+
+    const { wav, cached } = await previewService.getPreview({
+      provider: providerRaw,
+      voice: canonicalVoice,
+      spec,
+      identity,
+    });
+    return new Response(wav, {
+      status: 200,
+      headers: {
+        "content-type": "audio/wav",
+        "content-length": String(wav.byteLength),
+        "cache-control": "private, max-age=86400",
+        "x-voice-preview-cache": cached ? "hit" : "miss",
+      },
+    });
+  });
 
   app.get("/api/voice/config", async (c) => {
     const [admin, proxyUrl, t3Nodes] = await Promise.all([
@@ -602,7 +724,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         | unknown[]
         | undefined;
       const list = Array.isArray(data) ? data : Array.isArray(data?.voices) ? data.voices : [];
-      const voices = list
+      const rawVoices = list
         .map((entry) => {
           if (typeof entry === "string") return entry.trim();
           if (entry && typeof entry === "object") {
@@ -614,6 +736,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
           return "";
         })
         .filter((v): v is string => v.length > 0);
+      const voices = filterVoicesForProvider("codex", rawVoices);
       return c.json(
         { voices: voices.length > 0 ? voices : [...spec.voices], source: voices.length > 0 ? "gateway" : "default" },
         200,
@@ -634,10 +757,12 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       typeof body.model === "string" && body.model.trim().length > 0
         ? validateModelName(body.model)
         : spec.defaultModel;
-    const voice =
+    const voice = normalizeVoiceForProvider(
+      spec.id,
       typeof body.voice === "string" && body.voice.trim().length > 0
         ? validateSafeIdentifier(body.voice, "voice")
-        : spec.defaultVoice;
+        : spec.defaultVoice,
+    );
     const requestedApp =
       typeof body.app === "string" && body.app.trim().length > 0
         ? validateSafeIdentifier(body.app, "app")
@@ -699,10 +824,12 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       typeof body.model === "string" && body.model.trim()
         ? validateModelName(body.model)
         : spec.defaultModel;
-    const voice =
+    const voice = normalizeVoiceForProvider(
+      "codex",
       typeof body.voice === "string" && body.voice.trim()
         ? validateSafeIdentifier(body.voice, "voice")
-        : spec.defaultVoice;
+        : spec.defaultVoice,
+    );
     const requestedApp =
       typeof body.app === "string" && body.app.trim()
         ? validateSafeIdentifier(body.app, "app")

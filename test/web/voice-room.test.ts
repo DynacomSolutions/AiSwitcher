@@ -2524,4 +2524,33 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
     expect(engine.getEnrolledSpeakers()).toHaveLength(0);
   });
+
+  test("connectGrokWebSocket preserves non-default Grok voices in session.update", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    const grokRex: VoiceAgentSlot = {
+      ...makeAgent("agent-grok-rex", "Grok Rex", "grok"),
+      voice: "Rex",
+    };
+
+    await engine.joinAgent({
+      agent: grokRex,
+      instructions: "Speak as Rex.",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+
+    const [ws] = FakeWebSocket.instances;
+    expect(ws).toBeDefined();
+    ws.emitOpen();
+
+    const sessionUpdate = ws.sent.find((msg) => msg.type === "session.update") as
+      | { type: string; session?: { voice?: string } }
+      | undefined;
+    expect(sessionUpdate?.session?.voice).toBe("Rex");
+
+    engine.disconnectAll();
+  });
 });

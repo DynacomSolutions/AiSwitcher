@@ -118,6 +118,12 @@ export function aisCacheDir(home: string = homedir()): string {
   return join(aisHome(home), "cache");
 }
 
+/** Cached synthesised voice preview WAV clips (`<provider>-<voice>.wav`).
+ * Machine-local derived audio cache, always safe to delete. */
+export function aisVoicePreviewsCacheDir(home: string = homedir()): string {
+  return join(aisCacheDir(home), "voice-previews");
+}
+
 /** Machine-local operational state that is neither a cache (safe to delete)
  * nor config: append-only ledgers and similar history. Currently the
  * claude-swap event ledger. */
