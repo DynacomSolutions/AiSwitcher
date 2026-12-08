@@ -60,6 +60,9 @@ import type {
   VoiceCodexVoicesResponse,
   VoiceConfigResponse,
   VoiceProviderId,
+  VoiceRoomAppendTurnBody,
+  VoiceRoomAppendTurnResponse,
+  VoiceRoomResponse,
   VoiceSessionResponse,
   VoiceT3CreateThreadResponse,
   VoiceT3EnvironmentsResponse,
@@ -441,6 +444,22 @@ export const api = {
     request<VoiceAgentResponse>(`/api/voice/agents/${encodeURIComponent(id)}`, { method: "PUT", body }),
   deleteVoiceAgent: (id: string) =>
     request<{ ok: true; deleted?: boolean }>(`/api/voice/agents/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getVoiceRoom: (roomId: string, params: { afterSeq?: number; limit?: number } = {}) =>
+    request<VoiceRoomResponse>(
+      withParams(`/api/voice/rooms/${encodeURIComponent(roomId)}`, {
+        afterSeq: params.afterSeq !== undefined ? String(params.afterSeq) : undefined,
+        limit: params.limit !== undefined ? String(params.limit) : undefined,
+      }),
+    ),
+  appendVoiceRoomTurn: (roomId: string, body: VoiceRoomAppendTurnBody) =>
+    request<VoiceRoomAppendTurnResponse>(`/api/voice/rooms/${encodeURIComponent(roomId)}/turns`, {
+      method: "POST",
+      body,
+    }),
+  clearVoiceRoom: (roomId: string) =>
+    request<{ ok: true; cleared?: boolean }>(`/api/voice/rooms/${encodeURIComponent(roomId)}`, {
+      method: "DELETE",
+    }),
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */

@@ -20,6 +20,8 @@ import { toast } from "sonner";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
+import { validateA2UISurface } from "@/features/voice/a2ui";
+import type { A2UIActionPayload } from "@/features/voice/A2UISurface";
 import {
   agentDtoToSlot,
   agentSlotToUpsertBody,
@@ -595,6 +597,34 @@ export function VoicePage() {
       onMutedSpeechDetected: (active) => {
         setMutedSpeechAlert(active);
       },
+      onA2UISurface: (agentId, surface) => {
+        const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        const resolvedAgentId = speaker?.id ?? agentId;
+        setTranscript((prev) => {
+          for (let i = prev.length - 1; i >= 0; i--) {
+            if (prev[i].role === "assistant" && prev[i].agentId === resolvedAgentId && !prev[i].uiSurface) {
+              const next = [...prev];
+              next[i] = { ...prev[i], uiSurface: surface };
+              return next;
+            }
+          }
+          return [
+            ...prev,
+            {
+              id: makeId("assistant-ui"),
+              role: "assistant",
+              text: surface.title ? `Shared ${surface.title}` : "Shared interactive card",
+              createdAt: new Date().toISOString(),
+              agentId: resolvedAgentId,
+              agentName: speaker?.name ?? "Voice Agent",
+              provider: speaker?.provider,
+              model: speaker?.model,
+              paletteId: speaker?.paletteId,
+              uiSurface: surface,
+            },
+          ];
+        });
+      },
       onAssistantTranscript: (agentId, text, isFinal) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
         setLiveCaption((prev) => {
@@ -724,6 +754,35 @@ export function VoicePage() {
     });
     engine.setMicMode(panelPrefsRef.current.micMode);
     engineRef.current = engine;
+    void (async () => {
+      const checkpoint = await engine.syncCheckpointFromServer();
+      if (!checkpoint || !Array.isArray(checkpoint.turns) || checkpoint.turns.length === 0) return;
+      const hydratedItems: VoiceTranscriptItem[] = checkpoint.turns.map((turn) => {
+        const matchedAgent = latestContextRef.current.agents.find((a) => a.id === turn.speakerId);
+        const validated = turn.uiSurface ? validateA2UISurface(turn.uiSurface) : null;
+        return {
+          id: turn.turnId || `room-turn-${turn.turnSeq}`,
+          role: turn.speakerType === "user" ? "user" : turn.speakerType === "system" ? "system" : "assistant",
+          text: turn.text,
+          createdAt: turn.createdAt,
+          ...(turn.speakerType === "agent"
+            ? {
+                agentId: turn.speakerId,
+                agentName: turn.speakerName,
+                provider: matchedAgent?.provider,
+                model: matchedAgent?.model,
+                paletteId: matchedAgent?.paletteId,
+              }
+            : {
+                speakerId: turn.speakerId,
+                speakerLabel: turn.speakerName,
+              }),
+          ...(turn.interrupted ? { interrupted: true } : {}),
+          ...(validated?.ok ? { uiSurface: validated.surface } : {}),
+        };
+      });
+      setTranscript((prev) => (prev.length === 0 ? hydratedItems : prev));
+    })();
     return () => {
       engine.disconnectAll();
       engineRef.current = null;
@@ -1536,6 +1595,34 @@ export function VoicePage() {
               data-slot="voice-mic-control"
               className="relative flex items-center justify-center justify-self-center"
             >
+              {roomSnapshot.raisedHand && !micHolding ? (
+                <div
+                  data-slot="voice-raised-hand-pill"
+                  role="status"
+                  aria-live="polite"
+                  className="absolute bottom-full left-1/2 z-30 mb-2.5 flex -translate-x-1/2 items-center gap-2 rounded-full border border-sky-400/45 bg-zinc-950/92 px-3 py-1 text-xs text-sky-100 shadow-xl backdrop-blur-xl"
+                >
+                  <Hand className="size-3.5 shrink-0 text-sky-300" aria-hidden />
+                  <span className="max-w-[220px] truncate">
+                    {roomSnapshot.raisedHand.agentName}: {roomSnapshot.raisedHand.reason}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.acceptRaisedHand()}
+                    className="rounded-full bg-sky-500/25 px-2 py-0.5 text-[11px] font-medium text-sky-100 transition hover:bg-sky-500/40"
+                  >
+                    Let speak
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.dismissRaisedHand(true)}
+                    className="rounded-full px-1.5 py-0.5 text-[11px] text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              ) : null}
+
               {mutedSpeechAlert && muted && micMode === "open" && isAnyConnected && !micHolding ? (
                 <button
                   type="button"
@@ -1713,14 +1800,29 @@ export function VoicePage() {
                 {transcript.length}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => updatePanelPrefs({ voicePanelOpen: false })}
-              aria-label="Close voice chat panel"
-              className="inline-flex items-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/12 hover:text-white"
-            >
-              <PanelRightClose className="size-4" aria-hidden />
-            </button>
+            <div className="flex items-center gap-1">
+              {transcript.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTranscript([]);
+                    void engineRef.current?.clearRoomHistory();
+                  }}
+                  aria-label="Clear room history"
+                  className="rounded-lg px-2 py-1 text-[11px] text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                >
+                  Clear
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => updatePanelPrefs({ voicePanelOpen: false })}
+                aria-label="Close voice chat panel"
+                className="inline-flex items-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/12 hover:text-white"
+              >
+                <PanelRightClose className="size-4" aria-hidden />
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-3">
@@ -1730,6 +1832,9 @@ export function VoicePage() {
               sendingToT3={sendingToT3}
               fallbackAgentName={focusedAgent?.name}
               onSendToT3={(text, agentName) => postToT3Thread(text, agentName)}
+              onA2UIAction={(agentId, action: A2UIActionPayload) => {
+                engineRef.current?.sendUserActionToAgent(agentId, action);
+              }}
             />
           </div>
 
@@ -1977,6 +2082,9 @@ export function VoicePage() {
                 sendingToT3={sendingToT3}
                 fallbackAgentName={focusedAgent?.name}
                 onSendToT3={(text, agentName) => postToT3Thread(text, agentName)}
+                onA2UIAction={(agentId, action: A2UIActionPayload) => {
+                  engineRef.current?.sendUserActionToAgent(agentId, action);
+                }}
               />
             ) : !t3Configured ? (
               <div className="rounded-xl border border-white/10 bg-white/4 p-3 text-xs text-zinc-400">
@@ -2083,6 +2191,8 @@ export function VoicePage() {
         onDeleteAgent={handleDeleteAgent}
         onConfirmCall={handleConfirmCall}
         onRemoveFromCall={handleLeaveAgentById}
+        interjectionsEnabled={roomSnapshot.interjectionsEnabled ?? true}
+        onToggleInterjections={(enabled) => engineRef.current?.setInterjectionsEnabled(enabled)}
       />
     </div>
   );

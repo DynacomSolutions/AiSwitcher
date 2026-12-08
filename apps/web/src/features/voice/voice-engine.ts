@@ -1,6 +1,22 @@
 import { api } from "../../lib/api";
 import { assertSecureUrl } from "../../lib/secure-url";
-import type { VoiceProviderId, VoiceSessionInfo } from "../../types/api";
+import type {
+  VoiceProviderId,
+  VoiceRoomCheckpointDto,
+  VoiceSessionInfo,
+} from "../../types/api";
+import {
+  formatA2UIUserActionMessage,
+  validateA2UISurface,
+  type A2UISurface,
+  type A2UIUserActionEvent,
+} from "./a2ui";
+import {
+  InterjectionGate,
+  isInterjectionUrgency,
+  type InterjectionGateOptions,
+  type RaisedHandState,
+} from "./interjection-gate";
 import {
   type SpeakerIdentity,
   VoiceSpeakerDiarizer,
@@ -36,7 +52,7 @@ import {
   THINKING_WATCHDOG_MS,
   truncateTranscriptAtSpokenPosition,
   USER_TURN_DISPATCH_DELAY_MS,
-  VOICE_T3_TOOLS,
+  VOICE_ROOM_TOOLS,
   type CanonicalRoomTurn,
   type MicMode,
   type RoomMode,
@@ -92,6 +108,8 @@ export interface VoiceRoomCallbacks {
     alreadyFinalized: boolean,
   ) => void;
   onMutedSpeechDetected?: (speakingWhileMuted: boolean) => void;
+  onA2UISurface?: (agentId: string, surface: A2UISurface) => void;
+  onHandRaised?: (hand: RaisedHandState | null) => void;
   onToolSendToThread: (
     agentId: string,
     text: string,
@@ -113,6 +131,9 @@ export interface VoiceRoomApiClient {
   getVoiceT3Thread?: typeof api.getVoiceT3Thread;
   createVoiceT3Thread?: typeof api.createVoiceT3Thread;
   sendVoiceT3Message?: typeof api.sendVoiceT3Message;
+  getVoiceRoom?: typeof api.getVoiceRoom;
+  appendVoiceRoomTurn?: typeof api.appendVoiceRoomTurn;
+  clearVoiceRoom?: typeof api.clearVoiceRoom;
 }
 
 export interface VoiceAgentConnectOptions {
@@ -240,6 +261,9 @@ export interface VoiceRoomEngineOptions {
   mutedSpeechSustainMs?: number;
   mutedSpeechDismissMs?: number;
   mutedSpeechPollMs?: number;
+  roomId?: string;
+  interjectionGate?: InterjectionGateOptions;
+  now?: () => number;
 }
 
 export class VoiceRoomEngine {
@@ -266,6 +290,7 @@ export class VoiceRoomEngine {
   private speakerQueue: string[] = [];
   private spokenInCurrentRound = new Set<string>();
   private directAddressedTurn = false;
+  private queuedGroupTurn = false;
   private roundDispatched = false;
   private userSpeaking = false;
   private roundTableTimer: number | null = null;
@@ -276,9 +301,16 @@ export class VoiceRoomEngine {
   private consecutiveBotTurns = 0;
   private maxBotToBotTurns: number;
 
+  private roomId: string;
   private roomTurnSeq = 0;
   private canonicalLog: CanonicalRoomTurn[] = [];
   private lastInstructionRefreshTurnCount = 0;
+  private readonly interjectionGate: InterjectionGate;
+  private readonly nowFn: () => number;
+  private activeSpeakerStartedAtMs: number | null = null;
+  private activeSpeakerTurnId: string | null = null;
+  private userContinuousSpeechStartMs: number | null = null;
+  private userAgendaDriftCount = 0;
 
   private userTurnSeq = 0;
   private activeUserTurnId: string | null = null;
@@ -325,6 +357,184 @@ export class VoiceRoomEngine {
     this.mutedSpeechSustainMs = options?.mutedSpeechSustainMs ?? MUTED_SPEECH_SUSTAIN_MS;
     this.mutedSpeechDismissMs = options?.mutedSpeechDismissMs ?? MUTED_SPEECH_DISMISS_SILENCE_MS;
     this.mutedSpeechPollMs = options?.mutedSpeechPollMs ?? MUTED_SPEECH_POLL_MS;
+    this.roomId = options?.roomId?.trim() || "default";
+    this.interjectionGate = new InterjectionGate(options?.interjectionGate);
+    this.nowFn = options?.now ?? (() => Date.now());
+  }
+
+  getRoomId(): string {
+    return this.roomId;
+  }
+
+  getInterjectionGate(): InterjectionGate {
+    return this.interjectionGate;
+  }
+
+  setInterjectionsEnabled(enabled: boolean): void {
+    this.interjectionGate.setEnabled(enabled);
+    if (!enabled) {
+      this.callbacks.onHandRaised?.(null);
+    }
+    this.emitSnapshot();
+  }
+
+  isInterjectionsEnabled(): boolean {
+    return this.interjectionGate.isEnabled();
+  }
+
+  getRaisedHand(): RaisedHandState | null {
+    return this.interjectionGate.getRaisedHand();
+  }
+
+  acceptRaisedHand(): boolean {
+    const hand = this.interjectionGate.acceptHandRaise();
+    this.callbacks.onHandRaised?.(null);
+    if (!hand) {
+      this.emitSnapshot();
+      return false;
+    }
+    const target = this.sessions.get(hand.agentId);
+    if (!target || target.closed || target.state === "idle" || target.state === "error") {
+      this.emitSnapshot();
+      return false;
+    }
+    for (const other of this.getActiveLiveSessions()) {
+      if (other.agent.id !== target.agent.id) {
+        other.suppressedTurn = true;
+        if (other.outputGain) other.outputGain.gain.value = 0;
+        if (other.hasActiveResponse) {
+          this.cancelAgentResponse(other);
+        }
+      }
+    }
+    this.speakingAgentId = target.agent.id;
+    this.activeSpeakerStartedAtMs = this.nowFn();
+    this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+    target.suppressedTurn = false;
+    if (target.outputGain) target.outputGain.gain.value = 1;
+    const prompt = `The user paused and acknowledged your raised hand (${hand.reason}). Gently ask once in one brief sentence whether they want to park the side topic and return to the main agenda.`;
+    this.sendResponseTrigger(target, prompt);
+    this.syncTrackEnabled();
+    this.emitSnapshot();
+    return true;
+  }
+
+  dismissRaisedHand(declined = true): void {
+    this.interjectionGate.dismissHandRaise(declined);
+    this.callbacks.onHandRaised?.(null);
+    this.emitSnapshot();
+  }
+
+  hydrateFromCheckpoint(checkpoint: VoiceRoomCheckpointDto): void {
+    if (!checkpoint) return;
+    if (checkpoint.seq > this.roomTurnSeq) {
+      this.roomTurnSeq = checkpoint.seq;
+    }
+    const existingSeqs = new Set(this.canonicalLog.map((t) => t.seq));
+    for (const turn of checkpoint.turns ?? []) {
+      if (existingSeqs.has(turn.turnSeq)) continue;
+      const validatedSurface = turn.uiSurface ? validateA2UISurface(turn.uiSurface) : null;
+      const entry: CanonicalRoomTurn = {
+        seq: turn.turnSeq,
+        turnId: turn.turnId || `turn-${turn.turnSeq}`,
+        speakerType: turn.speakerType === "user" ? "user" : "agent",
+        speakerId: turn.speakerId,
+        speakerName: turn.speakerName,
+        status: turn.interrupted ? "interrupted" : "completed",
+        text: turn.text,
+        ...(turn.interruptedBy ? { interruptedBy: turn.interruptedBy } : {}),
+        ...(turn.playedAudioMs !== undefined ? { playedAudioMs: turn.playedAudioMs } : {}),
+        ...(validatedSurface?.ok ? { uiSurface: validatedSurface.surface } : {}),
+        createdAt: turn.createdAt,
+      };
+      this.canonicalLog.push(entry);
+      existingSeqs.add(turn.turnSeq);
+    }
+    this.canonicalLog.sort((a, b) => a.seq - b.seq);
+    this.lastInstructionRefreshTurnCount = this.canonicalLog.length;
+  }
+
+  async syncCheckpointFromServer(): Promise<VoiceRoomCheckpointDto | null> {
+    if (!this.apiClient.getVoiceRoom) return null;
+    try {
+      const res = await this.apiClient.getVoiceRoom(this.roomId, {
+        afterSeq: this.roomTurnSeq > 0 ? this.roomTurnSeq : undefined,
+        limit: 100,
+      });
+      if (res?.room) {
+        this.hydrateFromCheckpoint(res.room);
+        return res.room;
+      }
+    } catch {
+      // Non-fatal: live media continues even if checkpoint read fails temporarily.
+    }
+    return null;
+  }
+
+  async clearRoomHistory(): Promise<void> {
+    this.roomTurnSeq = 0;
+    this.canonicalLog = [];
+    this.lastInstructionRefreshTurnCount = 0;
+    this.interjectionGate.reset();
+    this.callbacks.onHandRaised?.(null);
+    if (this.apiClient.clearVoiceRoom) {
+      await this.apiClient.clearVoiceRoom(this.roomId).catch(() => undefined);
+    }
+    this.emitSnapshot();
+  }
+
+  sendUserActionToAgent(
+    agentId: string | undefined,
+    action: { surfaceId: string; actionId: string; label: string },
+  ): boolean {
+    const live = this.getActiveLiveSessions();
+    if (live.length === 0) return false;
+    const target =
+      (agentId ? this.sessions.get(agentId) : undefined) ??
+      live.find((s) => s.agent.id === agentId) ??
+      live[0];
+    if (!target || target.closed) return false;
+
+    const event: A2UIUserActionEvent = {
+      type: "a2ui.user_action",
+      surfaceId: action.surfaceId,
+      actionId: action.actionId,
+      label: action.label,
+      agentId: target.agent.id,
+      timestamp: new Date(this.nowFn()).toISOString(),
+    };
+    const formatted = formatA2UIUserActionMessage(event);
+
+    const turn = this.appendCanonicalTurn({
+      turnId: `action-${this.roomTurnSeq + 1}`,
+      speakerType: "user",
+      speakerId: "user",
+      speakerName: "You",
+      status: "completed",
+      text: formatted,
+    });
+
+    for (const peer of live) {
+      if (peer.agent.id !== target.agent.id) {
+        this.sendTextContext(peer, formatted, false);
+        peer.lastSyncedSeq = turn.seq;
+        peer.suppressedTurn = true;
+        if (peer.outputGain) peer.outputGain.gain.value = 0;
+        if (peer.hasActiveResponse) this.cancelAgentResponse(peer);
+      }
+    }
+
+    this.speakingAgentId = target.agent.id;
+    this.activeSpeakerStartedAtMs = this.nowFn();
+    this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+    target.suppressedTurn = false;
+    if (target.outputGain) target.outputGain.gain.value = 1;
+    if (target.hasActiveResponse) this.cancelAgentResponse(target);
+    this.sendTextContext(target, formatted, true);
+    target.lastSyncedSeq = turn.seq;
+    this.syncTrackEnabled();
+    this.emitSnapshot();
+    return true;
   }
 
   getCanonicalTranscript(): readonly CanonicalRoomTurn[] {
@@ -375,6 +585,8 @@ export class VoiceRoomEngine {
       agentHopCount: this.agentHopCount,
       maxAgentHops: this.botToBotDiscussionActive ? this.maxBotToBotTurns : MAX_AGENT_HOPS,
       hopsExhausted: this.hopsExhausted,
+      raisedHand: this.interjectionGate.getRaisedHand(),
+      interjectionsEnabled: this.interjectionGate.isEnabled(),
     };
   }
 
@@ -494,12 +706,18 @@ export class VoiceRoomEngine {
     this.spokenInCurrentRound.clear();
     this.roundUserTranscript = null;
     this.directAddressedTurn = false;
+    this.queuedGroupTurn = false;
     this.roundDispatched = false;
     this.agentHopCount = 0;
     this.consecutiveBotTurns = 0;
     this.botToBotDiscussionActive = false;
     this.hopsExhausted = false;
     this.speakingAgentId = null;
+    this.activeSpeakerStartedAtMs = null;
+    this.activeSpeakerTurnId = null;
+    if (this.userContinuousSpeechStartMs === null) {
+      this.userContinuousSpeechStartMs = this.nowFn();
+    }
 
     for (const session of this.getActiveLiveSessions()) {
       const wasActive =
@@ -842,6 +1060,7 @@ export class VoiceRoomEngine {
     this.activeUserTurnSpeaker = null;
     this.activeUserTurnFinalAgents.clear();
     this.directAddressedTurn = false;
+    this.queuedGroupTurn = false;
     this.roundDispatched = false;
     this.userSpeaking = false;
     this.agentHopCount = 0;
@@ -851,6 +1070,12 @@ export class VoiceRoomEngine {
     this.roomTurnSeq = 0;
     this.canonicalLog = [];
     this.lastInstructionRefreshTurnCount = 0;
+    this.activeSpeakerStartedAtMs = null;
+    this.activeSpeakerTurnId = null;
+    this.userContinuousSpeechStartMs = null;
+    this.userAgendaDriftCount = 0;
+    this.interjectionGate.reset();
+    this.callbacks.onHandRaised?.(null);
     this.speakerDiarizer.reset();
     this.cleanupAudio();
     this.callbacks.onAnalysersReady(null, null);
@@ -2069,10 +2294,32 @@ export class VoiceRoomEngine {
     const entry: CanonicalRoomTurn = {
       ...turn,
       seq: this.roomTurnSeq,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(this.nowFn()).toISOString(),
     };
     this.canonicalLog.push(entry);
     this.maybeRefreshLongCallInstructions();
+    if (this.apiClient.appendVoiceRoomTurn) {
+      const roster = this.getJoinedSessions().map((s) => ({
+        id: s.agent.id,
+        name: s.agent.name,
+        provider: s.agent.provider,
+      }));
+      void this.apiClient
+        .appendVoiceRoomTurn(this.roomId, {
+          turnId: entry.turnId,
+          speakerType: entry.speakerType,
+          speakerId: entry.speakerId,
+          speakerName: entry.speakerName,
+          text: entry.text,
+          interrupted: entry.status === "interrupted",
+          ...(entry.interruptedBy ? { interruptedBy: entry.interruptedBy } : {}),
+          ...(entry.playedAudioMs !== undefined ? { playedAudioMs: entry.playedAudioMs } : {}),
+          ...(entry.uiSurface ? { uiSurface: entry.uiSurface as unknown as Record<string, unknown> } : {}),
+          floorHolderId: this.speakingAgentId,
+          roster,
+        })
+        .catch(() => undefined);
+    }
     return entry;
   }
 
@@ -2171,6 +2418,7 @@ export class VoiceRoomEngine {
     this.clearRoundTableTimer();
 
     let nextSpeakerId: string | null = null;
+    let dequeuedFromQueue = false;
     if (explicitTargetId && peers.some((p) => p.agent.id === explicitTargetId)) {
       nextSpeakerId = explicitTargetId;
       this.speakerQueue = this.speakerQueue.filter((id) => id !== explicitTargetId);
@@ -2185,6 +2433,7 @@ export class VoiceRoomEngine {
         peers.some((p) => p.agent.id === candidate)
       ) {
         nextSpeakerId = candidate;
+        dequeuedFromQueue = true;
       }
     }
 
@@ -2195,6 +2444,7 @@ export class VoiceRoomEngine {
     }
 
     if (!nextSpeakerId) {
+      this.queuedGroupTurn = false;
       if (!this.directAddressedTurn && this.roomMode === "round-table") {
         this.hopsExhausted = true;
       }
@@ -2203,7 +2453,15 @@ export class VoiceRoomEngine {
 
     const scheduledId = nextSpeakerId;
     const scheduledGen = this.sessions.get(scheduledId)?.connectGen ?? null;
-    const wasExplicitOrDiscussion = Boolean(explicitTargetId || this.directAddressedTurn || this.botToBotDiscussionActive);
+    const wasExplicitOrDiscussion = Boolean(
+      explicitTargetId ||
+        this.directAddressedTurn ||
+        this.botToBotDiscussionActive ||
+        (dequeuedFromQueue && this.queuedGroupTurn),
+    );
+    if (this.speakerQueue.length === 0) {
+      this.queuedGroupTurn = false;
+    }
     if (scheduledGen !== null) {
       this.agentHopCount += 1;
       this.consecutiveBotTurns += 1;
@@ -2238,6 +2496,8 @@ export class VoiceRoomEngine {
           }
         }
         this.speakingAgentId = target.agent.id;
+        this.activeSpeakerStartedAtMs = this.nowFn();
+        this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
         target.suppressedTurn = false;
         if (target.outputGain) target.outputGain.gain.value = 1;
         if (target.hasActiveResponse) {
@@ -2376,8 +2636,10 @@ export class VoiceRoomEngine {
 
     this.roundDispatched = true;
     this.directAddressedTurn = route.directOnly;
+    this.queuedGroupTurn = route.kind === "group" && rest.length > 0;
     this.botToBotDiscussionActive = Boolean(route.discussionMode);
     this.consecutiveBotTurns = 0;
+    this.userContinuousSpeechStartMs = null;
     this.spokenInCurrentRound.clear();
     this.agentHopCount = 0;
     this.hopsExhausted = false;
@@ -2400,6 +2662,8 @@ export class VoiceRoomEngine {
     }
 
     this.speakingAgentId = first.agent.id;
+    this.activeSpeakerStartedAtMs = this.nowFn();
+    this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
     first.suppressedTurn = false;
     if (first.outputGain) first.outputGain.gain.value = 1;
     if (first.hasActiveResponse) {
@@ -2667,6 +2931,130 @@ export class VoiceRoomEngine {
         ...(environmentId ? { environmentId } : {}),
       });
       return { ok: res.ok, detail: res.detail ?? (res.ok ? "Sent to T3 thread" : "Failed") };
+    }
+
+    if (toolName === "request_interjection") {
+      const reason = str("reason");
+      const targetSpeaker = str("targetSpeaker") || undefined;
+      const rawUrgency = str("urgency");
+      if (!reason) {
+        return { ok: false, granted: false, detail: 'Missing required "reason" argument' };
+      }
+      if (!isInterjectionUrgency(rawUrgency)) {
+        return {
+          ok: false,
+          granted: false,
+          detail: '"urgency" must be "error_correction" or "redirect_suggestion"',
+        };
+      }
+      const nowMs = this.nowFn();
+      const activeSpeakerType: "user" | "agent" | null = this.userSpeaking
+        ? "user"
+        : this.speakingAgentId
+          ? "agent"
+          : null;
+      const activeSpeakerId = this.userSpeaking ? "user" : this.speakingAgentId;
+      const continuousUserSpeechMs =
+        this.userContinuousSpeechStartMs !== null ? Math.max(0, nowMs - this.userContinuousSpeechStartMs) : 0;
+
+      const decision = this.interjectionGate.evaluate(
+        {
+          agentId: session.agent.id,
+          agentName: session.agent.name,
+          reason,
+          targetSpeaker,
+          urgency: rawUrgency,
+        },
+        {
+          nowMs,
+          activeTurnId: this.activeSpeakerTurnId ?? this.activeUserTurnId,
+          activeSpeakerId,
+          activeSpeakerType,
+          activeSpeakerStartedAtMs:
+            activeSpeakerType === "user"
+              ? this.userContinuousSpeechStartMs
+              : this.activeSpeakerStartedAtMs,
+          continuousUserSpeechMs,
+          agendaDriftCount: this.userAgendaDriftCount,
+        },
+      );
+
+      if (decision.action === "deny") {
+        return {
+          ok: false,
+          granted: false,
+          code: decision.code,
+          detail: decision.detail,
+          ...(decision.retryAfterMs !== undefined ? { retryAfterMs: decision.retryAfterMs } : {}),
+        };
+      }
+
+      if (decision.action === "raise_hand") {
+        this.callbacks.onHandRaised?.(decision.hand);
+        this.emitSnapshot();
+        return {
+          ok: true,
+          granted: false,
+          action: "hand_raised",
+          detail:
+            "Hand raised in the UI. Do not interrupt the user mid-sentence; wait for a natural pause to ask once whether to redirect.",
+        };
+      }
+
+      // Approved error_correction: cut the active agent cleanly with PACE heard-prefix recording and grant one concise corrective turn.
+      const interruptedSession = this.speakingAgentId ? this.sessions.get(this.speakingAgentId) : undefined;
+      if (interruptedSession && interruptedSession.agent.id !== session.agent.id) {
+        this.handleAgentBargeIn(interruptedSession, {
+          fromManualInterrupt: true,
+          skipSnapshot: true,
+          interruptedBy: session.agent.name,
+        });
+      }
+      for (const other of this.getActiveLiveSessions()) {
+        if (other.agent.id !== session.agent.id) {
+          other.suppressedTurn = true;
+          if (other.outputGain) other.outputGain.gain.value = 0;
+          if (other.hasActiveResponse) {
+            this.cancelAgentResponse(other);
+          }
+        }
+      }
+      this.speakingAgentId = session.agent.id;
+      this.activeSpeakerStartedAtMs = nowMs;
+      this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+      session.suppressedTurn = false;
+      if (session.outputGain) session.outputGain.gain.value = 1;
+      this.syncTrackEnabled();
+      this.emitSnapshot();
+      return {
+        ok: true,
+        granted: true,
+        action: "interject_now",
+        detail: `Floor granted for one concise correction: ${decision.reason}. State the correction briefly and yield.`,
+      };
+    }
+
+    if (toolName === "render_ui") {
+      const validated = validateA2UISurface(args);
+      if (!validated.ok) {
+        return { ok: false, detail: validated.error };
+      }
+      const surface = validated.surface;
+      this.callbacks.onA2UISurface?.(session.agent.id, surface);
+      this.appendCanonicalTurn({
+        turnId: `ui-${this.roomTurnSeq + 1}`,
+        speakerType: "agent",
+        speakerId: session.agent.id,
+        speakerName: session.agent.name,
+        status: "completed",
+        text: surface.title ? `[UI Surface: ${surface.title}]` : `[UI Surface: ${surface.surfaceId}]`,
+        uiSurface: surface,
+      });
+      return {
+        ok: true,
+        surfaceId: surface.surfaceId,
+        detail: "Rendered declarative A2UI surface in the room chat feed.",
+      };
     }
 
     return { ok: false, detail: `Unknown tool "${toolName}"` };
@@ -2937,6 +3325,8 @@ export class VoiceRoomEngine {
             app: session.agent.app,
           });
           if (session.closed || reconnectGen !== session.connectGen) return;
+          await this.syncCheckpointFromServer();
+          if (session.closed || reconnectGen !== session.connectGen) return;
           const checkpointInstructions = this.buildSessionInstructionsWithCheckpoint(session, true);
           const reconnectOpts: VoiceAgentConnectOptions = {
             ...session.lastConnectOpts,
@@ -2994,7 +3384,7 @@ export class VoiceRoomEngine {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
-            tools: [{ functionDeclarations: [...VOICE_T3_TOOLS] }],
+            tools: [{ functionDeclarations: [...VOICE_ROOM_TOOLS] }],
           },
         }),
       );

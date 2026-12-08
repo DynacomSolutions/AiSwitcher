@@ -3,6 +3,7 @@ import { ChevronRight, MessageSquare, Send, Terminal } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import type { VoiceProviderId } from "@/types/api";
+import { A2UISurfaceView, type A2UIActionPayload } from "./A2UISurface";
 import {
   AUTO_SCROLL_THRESHOLD_PX,
   defaultPaletteForProvider,
@@ -21,6 +22,7 @@ export interface VoiceChatFeedProps {
   sendingToT3: boolean;
   fallbackAgentName?: string;
   onSendToT3: (text: string, agentName?: string) => void;
+  onA2UIAction?: (agentId: string | undefined, action: A2UIActionPayload) => void;
 }
 
 function formatMessageTime(iso: string): string {
@@ -42,6 +44,7 @@ export function VoiceChatFeed({
   sendingToT3,
   fallbackAgentName,
   onSendToT3,
+  onA2UIAction,
 }: VoiceChatFeedProps) {
   const feedRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -246,6 +249,12 @@ export function VoiceChatFeed({
                     <p data-slot="voice-interrupted-body" className="whitespace-pre-wrap break-words text-zinc-100/90">
                       {item.text}
                     </p>
+                    {item.uiSurface ? (
+                      <A2UISurfaceView
+                        surface={item.uiSurface}
+                        onAction={onA2UIAction ? (action) => onA2UIAction(item.agentId, action) : undefined}
+                      />
+                    ) : null}
                     {canSendToT3 && !item.sentToT3 ? (
                       <div className="mt-1 flex justify-end opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                         <button
@@ -293,6 +302,12 @@ export function VoiceChatFeed({
                 {time ? <span className="ml-auto pl-2 text-[10px] text-zinc-500">{time}</span> : null}
               </div>
               <p className="whitespace-pre-wrap break-words text-zinc-100/95">{item.text}</p>
+              {item.uiSurface ? (
+                <A2UISurfaceView
+                  surface={item.uiSurface}
+                  onAction={onA2UIAction ? (action) => onA2UIAction(item.agentId, action) : undefined}
+                />
+              ) : null}
               {canSendToT3 && !item.sentToT3 ? (
                 <div className="mt-1 flex justify-end opacity-60 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                   <button

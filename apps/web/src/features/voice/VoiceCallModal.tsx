@@ -48,6 +48,9 @@ export interface VoiceCallModalProps {
   onConfirmCall: (selectedAgents: VoiceAgentSlot[]) => void;
   /** Optional quick remove for an agent already in the active call. */
   onRemoveFromCall?: (agentId: string) => void;
+  /** Optional toggle for controlled agent interjections (enabled by default). */
+  interjectionsEnabled?: boolean;
+  onToggleInterjections?: (enabled: boolean) => void;
 }
 
 function VoiceCallModalBody({
@@ -62,6 +65,8 @@ function VoiceCallModalBody({
   onDeleteAgent,
   onConfirmCall,
   onRemoveFromCall,
+  interjectionsEnabled = true,
+  onToggleInterjections,
 }: Omit<VoiceCallModalProps, "open">) {
   const inCallSet = new Set(inCallAgentIds);
   const isAddingToActiveCall = inCallSet.size > 0;
@@ -887,15 +892,33 @@ function VoiceCallModalBody({
       </div>
 
       <DialogFooter className="shrink-0 items-center justify-between gap-2 border-t border-white/10 pt-3 sm:justify-between">
-        <span className="text-xs text-zinc-400">
-          {validSelectedIds.length === 0
-            ? isAddingToActiveCall
-              ? "Tick agents to add to the call"
-              : "Select one or more agents"
-            : totalAfterConfirm >= 2
-              ? `Group call (${totalAfterConfirm} agents)`
-              : "1-on-1 voice call"}
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs text-zinc-400">
+            {validSelectedIds.length === 0
+              ? isAddingToActiveCall
+                ? "Tick agents to add to the call"
+                : "Select one or more agents"
+              : totalAfterConfirm >= 2
+                ? `Group call (${totalAfterConfirm} agents)`
+                : "1-on-1 voice call"}
+          </span>
+          {onToggleInterjections ? (
+            <button
+              type="button"
+              data-slot="voice-interjections-toggle"
+              aria-pressed={interjectionsEnabled}
+              onClick={() => onToggleInterjections(!interjectionsEnabled)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition",
+                interjectionsEnabled
+                  ? "border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                  : "border-white/15 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200",
+              )}
+            >
+              <span>Interjections: {interjectionsEnabled ? "On" : "Off"}</span>
+            </button>
+          ) : null}
+        </div>
         <div className="flex items-center gap-2">
           <Button
             type="button"
@@ -941,6 +964,8 @@ export function VoiceCallModal(props: VoiceCallModalProps) {
           onDeleteAgent={props.onDeleteAgent}
           onConfirmCall={props.onConfirmCall}
           onRemoveFromCall={props.onRemoveFromCall}
+          interjectionsEnabled={props.interjectionsEnabled}
+          onToggleInterjections={props.onToggleInterjections}
         />
       ) : null}
     </Dialog>
