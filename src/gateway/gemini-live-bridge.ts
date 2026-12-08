@@ -12,6 +12,7 @@ import type { GatewayDeps } from "./app.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
 import { scrubGoogleText } from "./gemini-wire.ts";
 import {
+  decodeGrpcStatusDetails,
   decodeServerMessage,
   decodeStreamVoiceResponse,
   encodeClientMessage,
@@ -39,6 +40,11 @@ export const GEMINI_LIVE_NATIVE_VOICE_MODEL = "models/antigravity-voice";
 /** Default model accepted by `aicode.googleapis.com` BidiGenerateContent (`fetchAvailableModels.audioTranscriptionModelIds`). */
 export const GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL = "models/proactive-observer-v10";
 export const GEMINI_LIVE_SETUP_TIMEOUT_MS = 15_000;
+/**
+ * Grace window after `StreamVoice` returns HTTP/2 200 headers (without a gRPC error)
+ * before emitting `setupComplete` if upstream stays open without sending `LISTENING`.
+ */
+export const GEMINI_LIVE_STREAM_VOICE_READY_GRACE_MS = 250;
 /** Short in-memory hold recorded on gRPC 8 RESOURCE_EXHAUSTED for Gemini Live only. */
 export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
 /** Max buffered client frames while awaiting upstream `setupComplete`. */
@@ -64,6 +70,8 @@ export interface GeminiLiveOptions {
   endpoint?: string;
   /** Override setupComplete timeout in milliseconds (default 15 s). */
   setupTimeoutMs?: number;
+  /** Override `StreamVoice` post-200 ready grace window in milliseconds (default 250 ms). */
+  streamVoiceReadyGraceMs?: number;
 }
 
 export interface GeminiLiveSocket {
@@ -284,13 +292,27 @@ function buildPermissionDeniedErrorFrame(category: PermissionDeniedCategory, grp
   });
 }
 
-/** Classifies a gRPC 7 PERMISSION_DENIED message into a safe non-secret category without logging raw text. */
-export function classifyPermissionDenied(message: string): PermissionDeniedCategory {
+/** Classifies a gRPC 7 PERMISSION_DENIED message and ErrorInfo reasons into a safe non-secret category. */
+export function classifyPermissionDenied(
+  message: string,
+  errorReasons: readonly string[] = [],
+): PermissionDeniedCategory {
+  for (const rawReason of errorReasons) {
+    const reason = rawReason.trim();
+    if (!reason) continue;
+    if (/^LOCATION_NOT_ELIGIBLE$|LOCATION|GEO|COUNTRY|REGION/i.test(reason)) return "location";
+    if (/^ACCESS_TOKEN_SCOPE_INSUFFICIENT$|SCOPE/i.test(reason)) return "scope";
+    if (/LICENSE|ENTITLEMENT|SUBSCRIPTION|TIER/i.test(reason)) return "license";
+    if (/PROJECT|SERVICE_DISABLED|BILLING/i.test(reason)) return "project";
+    if (/MODEL/i.test(reason)) return "model";
+  }
   const decoded = decodeGrpcMessage(message);
   if (/\bscope\b|insufficient_scope|missing.*scope|oauth.*scope|authentication scopes/i.test(decoded)) return "scope";
   if (/\bmodel\b|unsupported.*model|invalid.*model|model.*not.*found/i.test(decoded)) return "model";
   if (/\bproject\b|user.?project|serviceusage|billing|service.*disabled|api.*not.*enabled/i.test(decoded)) return "project";
-  if (/\blocation\b|\bregion\b|geo|country/i.test(decoded)) return "location";
+  if (/\blocation\b|\bregion\b|geo|country|location_not_eligible|not available here|voice.*not available/i.test(decoded)) {
+    return "location";
+  }
   if (/\blicense\b|monetization|entitlement|subscription|\btier\b/i.test(decoded)) return "license";
   return "other";
 }
@@ -688,7 +710,7 @@ export function geminiLiveClose(ws: GeminiLiveSocket, _code?: number): void {
 
 type AttemptResult =
   | { kind: "established"; client: ClientHttp2Session; stream: ClientHttp2Stream; splitter: GrpcFrameSplitter }
-  | { kind: "grpc-error"; grpcStatus: number; message: string }
+  | { kind: "grpc-error"; grpcStatus: number; message: string; errorReasons?: string[] }
   | { kind: "aborted" };
 
 interface AttemptOptions {
@@ -717,14 +739,39 @@ function attemptUpstreamStream(
     let headerGrpcStatus: number | undefined;
     let headerHttpStatus: number | undefined;
     let headerMessage = "";
+    const headerErrorReasons: string[] = [];
     const extraServerMessages: string[] = [];
     let client: ClientHttp2Session | undefined;
     let stream: ClientHttp2Stream | undefined;
+    let readyGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const finishError = (grpcStatus: number, message: string): void => {
+    const clearReadyGraceTimer = (): void => {
+      if (readyGraceTimer !== undefined) {
+        clearTimeout(readyGraceTimer);
+        readyGraceTimer = undefined;
+      }
+    };
+
+    const collectStatusDetails = (headers: IncomingHttpHeaders): void => {
+      const rawBin = headers["grpc-status-details-bin"];
+      if (rawBin === undefined) return;
+      const values = Array.isArray(rawBin) ? rawBin : [String(rawBin)];
+      for (const value of values) {
+        const details = decodeGrpcStatusDetails(value);
+        for (const reason of details.errorReasons) {
+          if (!headerErrorReasons.includes(reason)) headerErrorReasons.push(reason);
+        }
+        if (!headerMessage && details.message) {
+          headerMessage = details.message;
+        }
+      }
+    };
+
+    const finishError = (grpcStatus: number, message: string, errorReasons?: string[]): void => {
       if (settled) return;
       settled = true;
       clearTimeout(attemptTimer);
+      clearReadyGraceTimer();
       if (stream) {
         try {
           if (!stream.destroyed) stream.close();
@@ -741,7 +788,32 @@ function attemptUpstreamStream(
         }
         if (s.h2Client === client) s.h2Client = undefined;
       }
-      resolve({ kind: "grpc-error", grpcStatus, message });
+      const reasons = errorReasons && errorReasons.length > 0 ? errorReasons : headerErrorReasons.length > 0 ? [...headerErrorReasons] : undefined;
+      resolve({ kind: "grpc-error", grpcStatus, message, ...(reasons ? { errorReasons: reasons } : {}) });
+    };
+
+    const markStreamVoiceEstablished = (initialOutMessages: string[] = []): boolean => {
+      if (established || settled || isClosed(s) || !stream || s.h2Stream !== stream) return false;
+      established = true;
+      settled = true;
+      clearTimeout(attemptTimer);
+      clearReadyGraceTimer();
+      clearSetupTimer(s);
+      s.phase = "open";
+      s.h2Client = client;
+      s.h2Stream = stream;
+      try {
+        s.client?.send(JSON.stringify({ setupComplete: {} }));
+        for (const extra of extraServerMessages) s.client?.send(extra);
+        extraServerMessages.length = 0;
+        for (const outMsg of initialOutMessages) s.client?.send(outMsg);
+      } catch {
+        closeSession(s, 1011, "client send failed", "client_send_error");
+        resolve({ kind: "aborted" });
+        return false;
+      }
+      resolve({ kind: "established", client: client!, stream: stream!, splitter });
+      return true;
     };
 
     const attemptTimer = setTimeout(() => {
@@ -772,6 +844,7 @@ function attemptUpstreamStream(
         te: "trailers",
         authorization: `Bearer ${accessToken}`,
         "user-agent": geminiUserAgent("generation"),
+        ...(attemptOpts.protocol === "stream-voice" ? { "x-aicode-account-track": "consumer" } : {}),
       };
       const cleanProject = attemptOpts.userProject?.trim();
       if (cleanProject) {
@@ -790,6 +863,24 @@ function attemptUpstreamStream(
       const rawMsg = headers["grpc-message"];
       if (rawMsg !== undefined) {
         headerMessage = decodeGrpcMessage(Array.isArray(rawMsg) ? rawMsg.join("; ") : String(rawMsg));
+      }
+      collectStatusDetails(headers);
+      if (
+        attemptOpts.protocol === "stream-voice" &&
+        !established &&
+        !settled &&
+        headerHttpStatus === 200 &&
+        (headerGrpcStatus === undefined || headerGrpcStatus === GRPC_OK)
+      ) {
+        const graceMs = Math.max(
+          0,
+          Math.min(s.options.streamVoiceReadyGraceMs ?? GEMINI_LIVE_STREAM_VOICE_READY_GRACE_MS, remainingTimeoutMs),
+        );
+        clearReadyGraceTimer();
+        readyGraceTimer = setTimeout(() => {
+          readyGraceTimer = undefined;
+          markStreamVoiceEstablished();
+        }, graceMs);
       }
     });
 
@@ -899,25 +990,11 @@ function attemptUpstreamStream(
             const ready =
               sv.status?.state === STREAM_VOICE_STATE.LISTENING ||
               Boolean(sv.voiceAudio) ||
-              Boolean(sv.voiceTranscript);
+              Boolean(sv.voiceTranscript) ||
+              Boolean(sv.userSpeech) ||
+              sv.ackMicSeq !== undefined;
             if (ready) {
-              established = true;
-              settled = true;
-              clearTimeout(attemptTimer);
-              clearSetupTimer(s);
-              s.phase = "open";
-              s.h2Client = client;
-              s.h2Stream = stream;
-              try {
-                s.client?.send(JSON.stringify({ setupComplete: {} }));
-                for (const extra of extraServerMessages) s.client?.send(extra);
-                for (const outMsg of outMessages) s.client?.send(outMsg);
-              } catch {
-                closeSession(s, 1011, "client send failed", "client_send_error");
-                resolve({ kind: "aborted" });
-                return;
-              }
-              resolve({ kind: "established", client: client!, stream: stream!, splitter });
+              if (!markStreamVoiceEstablished(outMessages)) return;
             } else {
               for (const outMsg of outMessages) extraServerMessages.push(outMsg);
             }
@@ -932,8 +1009,17 @@ function attemptUpstreamStream(
             }
             if (sv.status?.state === STREAM_VOICE_STATE.FAILED) {
               const reasonName = STREAM_VOICE_FAILURE_REASON_NAME[sv.status.failureReason] ?? "OTHER";
-              const detail = redactGrpcMessage(sv.status.message?.trim() || reasonName);
-              closeSession(s, 1011, detail || "stream voice failed", "upstream_error", GRPC_UNAVAILABLE, undefined, detail);
+              const rawDetail = sv.status.message?.trim() || reasonName;
+              const detail = redactGrpcMessage(rawDetail);
+              if (sv.status.failureReason === 5) {
+                const category = classifyPermissionDenied(rawDetail, headerErrorReasons);
+                const wsReason = formatPermissionDeniedCloseReason(category, detail);
+                const errorFrame = buildPermissionDeniedErrorFrame(category, detail);
+                closeSession(s, 1008, wsReason, "permission_denied", GRPC_PERMISSION_DENIED, category, detail, errorFrame);
+                return;
+              }
+              const grpcCode = sv.status.failureReason === 2 ? GRPC_RESOURCE_EXHAUSTED : GRPC_UNAVAILABLE;
+              closeSession(s, wsCloseCodeForGrpc(grpcCode), detail || "stream voice failed", "upstream_error", grpcCode, undefined, detail);
               return;
             }
             if (sv.status?.state === STREAM_VOICE_STATE.STOPPING) {
@@ -997,6 +1083,7 @@ function attemptUpstreamStream(
       if (rawMsg !== undefined) {
         headerMessage = decodeGrpcMessage(Array.isArray(rawMsg) ? rawMsg.join("; ") : String(rawMsg));
       }
+      collectStatusDetails(trailers);
     });
 
     stream.on("error", (err) => {
@@ -1206,8 +1293,8 @@ async function connectAndEstablish(
     // Keep the primary PERMISSION_DENIED result when all fallbacks fail so a secondary
     // managed-project `x-goog-user-project` rejection never masks the root diagnostic.
     if (result.kind === "grpc-error" && result.grpcStatus === GRPC_PERMISSION_DENIED && s.phase === "connecting") {
-      const firstCategory = classifyPermissionDenied(result.message);
-      if (firstCategory !== "scope") {
+      const firstCategory = classifyPermissionDenied(result.message, result.errorReasons);
+      if (firstCategory !== "scope" && firstCategory !== "location") {
         const cleanProject = projectId?.trim();
         const fallbacks: AttemptOptions[] =
           activeAttempt.protocol === "stream-voice"
@@ -1234,7 +1321,10 @@ async function connectAndEstablish(
             result = next;
             break;
           }
-          if (next.grpcStatus === GRPC_PERMISSION_DENIED && classifyPermissionDenied(next.message) === "scope") {
+          if (
+            next.grpcStatus === GRPC_PERMISSION_DENIED &&
+            classifyPermissionDenied(next.message, next.errorReasons) === "scope"
+          ) {
             activeAttempt = fallback;
             result = next;
             break;
@@ -1270,7 +1360,7 @@ async function connectAndEstablish(
     lastGrpcStatus = result.grpcStatus;
     if (result.grpcStatus === GRPC_PERMISSION_DENIED) {
       // Old token lacking `aicode` scope or project refusal: exclude only for this live attempt, never suspend for cloudcode-pa.
-      const errorCategory = classifyPermissionDenied(result.message);
+      const errorCategory = classifyPermissionDenied(result.message, result.errorReasons);
       const grpcDetail = redactGrpcMessage(result.message, projectId);
       lastErrorCategory = errorCategory;
       lastGrpcDetail = grpcDetail;
