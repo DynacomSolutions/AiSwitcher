@@ -57,7 +57,9 @@ import type {
   VoiceConfigResponse,
   VoiceProviderId,
   VoiceSessionResponse,
+  VoiceT3CreateThreadResponse,
   VoiceT3EnvironmentsResponse,
+  VoiceT3ProjectsResponse,
   VoiceT3ThreadDetailResponse,
   VoiceT3ThreadsResponse,
 } from "../types/api";
@@ -355,14 +357,32 @@ export const api = {
   getVoiceCodexVoices: (app?: string) =>
     request<VoiceCodexVoicesResponse>(withParams("/api/voice/codex/voices", { app })),
   getVoiceT3Environments: () => request<VoiceT3EnvironmentsResponse>("/api/voice/t3/environments"),
-  getVoiceT3Threads: (params: { environmentId?: string; q?: string; limit?: number } = {}) =>
+  getVoiceT3Projects: (params: { environmentId?: string } = {}) =>
+    request<VoiceT3ProjectsResponse>(
+      withParams("/api/voice/t3/projects", {
+        environmentId: params.environmentId,
+      }),
+    ),
+  getVoiceT3Threads: (params: { environmentId?: string; projectId?: string; q?: string; limit?: number } = {}) =>
     request<VoiceT3ThreadsResponse>(
       withParams("/api/voice/t3/threads", {
         environmentId: params.environmentId,
+        projectId: params.projectId,
         q: params.q,
         limit: params.limit ? String(params.limit) : undefined,
       }),
     ),
+  createVoiceT3Thread: (body: {
+    projectId: string;
+    title: string;
+    prompt?: string;
+    environmentId?: string;
+    agentName?: string;
+  }) =>
+    request<VoiceT3CreateThreadResponse>("/api/voice/t3/threads", {
+      method: "POST",
+      body,
+    }),
   getVoiceT3Thread: (id: string, params: { environmentId?: string; after?: string; limit?: number } = {}) =>
     request<VoiceT3ThreadDetailResponse>(
       withParams(`/api/voice/t3/threads/${encodeURIComponent(id)}`, {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import http2, { type Http2Server, type IncomingHttpHeaders, type ServerHttp2Stream } from "node:http2";
 import net, { type AddressInfo } from "node:net";
 import {
@@ -8,6 +8,7 @@ import {
   GrpcFrameSplitter,
 } from "../../src/gateway/gemini-live-proto.ts";
 import {
+  classifyPermissionDenied,
   GEMINI_LIVE_GRPC_PATH,
   isGeminiLiveHeld,
   resetGeminiLiveDrain,
@@ -621,5 +622,83 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       ws.send(JSON.stringify({ realtimeInput: { text: `msg-${i}` } }));
     }
     expect(await closeCode).toBe(1009);
+  });
+
+  test("sends x-goog-user-project when cred.projectId is present and logs redacted errorCategory on PERMISSION_DENIED", async () => {
+    const token = { value: "" };
+    const logs: string[] = [];
+    const infoSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map((a) => String(a)).join(" "));
+    });
+
+    try {
+      streamHandler = (stream, headers, call) => {
+        const auth = String(headers.authorization ?? "");
+        if (auth === "Bearer tok-m1-SYNTHETIC_FIXTURE") {
+          stream.respond(
+            {
+              ":status": 200,
+              "content-type": "application/grpc",
+              "grpc-status": "7",
+              "grpc-message": "Caller project secret-proj-123 lacks oauth scope for user@example.test",
+            },
+            { endStream: true },
+          );
+          return;
+        }
+        defaultStreamHandler(stream, headers, call);
+      };
+
+      const g = await boot(token, {
+        members: ["m1", "m2"],
+        creds: {
+          get: async (_p: string, identity: string) => ({
+            identity,
+            accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`,
+            projectId: `proj-${identity}`,
+          }),
+          refreshAfter401: async () => {
+            throw new Error("should not refresh on 7");
+          },
+          markBlocked: async () => undefined,
+          loggedOut: async () => false,
+        } as unknown as GatewayHooks["creds"],
+      });
+
+      const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+        "x-goog-api-key": token.value,
+      });
+      const setupDone = nextJson(ws);
+      ws.send(JSON.stringify({ setup: { model: "models/gemini-live-test" } }));
+      expect(await setupDone).toEqual({ setupComplete: {} });
+
+      expect(grpcCalls).toHaveLength(2);
+      expect(grpcCalls[0]!.headers["x-goog-user-project"]).toBe("proj-m1");
+      expect(grpcCalls[1]!.headers["x-goog-user-project"]).toBe("proj-m2");
+
+      const deniedLog = logs.map((l) => {
+        try {
+          return JSON.parse(l) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      }).find((entry) => entry?.event === "gemini_live_permission_denied");
+      expect(deniedLog).toBeDefined();
+      expect(deniedLog?.grpcStatus).toBe(7);
+      expect(deniedLog?.errorCategory).toBe("scope");
+      // Must never leak raw message, tokens, project IDs, or email addresses
+      const allLogs = logs.join("\n");
+      expect(allLogs).not.toContain("secret-proj-123");
+      expect(allLogs).not.toContain("user@example.test");
+      expect(allLogs).not.toContain("SYNTHETIC_FIXTURE");
+
+      expect(classifyPermissionDenied("unsupported model requested")).toBe("model");
+      expect(classifyPermissionDenied("service disabled for project")).toBe("project");
+      expect(classifyPermissionDenied("unknown refusal")).toBe("other");
+
+      ws.close();
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 });

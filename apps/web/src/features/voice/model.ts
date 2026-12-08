@@ -6,27 +6,145 @@ import type {
 } from "../../types/api";
 
 export const MAX_AGENT_HOPS = 2;
+export const ROUND_TABLE_COOLDOWN_MS = 700;
 
-export const SEND_TO_THREAD_TOOL = {
-  name: "send_to_thread",
-  description:
-    "Send an instruction, prompt, or update to the linked T3 Code thread so the coding agent acts on it immediately.",
+export interface ServerVadConfig {
+  type: "server_vad";
+  silence_duration_ms?: number;
+  interrupt_response?: boolean;
+}
+
+export const CALM_SERVER_VAD: ServerVadConfig = {
+  type: "server_vad",
+  silence_duration_ms: 950,
+  interrupt_response: false,
+};
+
+export interface VoiceToolDefinition {
+  name: string;
+  description: string;
+  parameters: {
+    type: "object";
+    properties: Record<string, { type: string; description: string }>;
+    required?: string[];
+  };
+}
+
+export const LIST_PROJECTS_TOOL: VoiceToolDefinition = {
+  name: "list_projects",
+  description: "List available T3 Code projects. Read-only.",
   parameters: {
     type: "object",
     properties: {
-      text: {
+      environmentId: {
+        type: "string",
+        description: "Optional T3 environment ID to filter projects.",
+      },
+    },
+  },
+};
+
+export const LIST_THREADS_TOOL: VoiceToolDefinition = {
+  name: "list_threads",
+  description: "List T3 Code threads, optionally filtered by projectId or environmentId. Read-only.",
+  parameters: {
+    type: "object",
+    properties: {
+      projectId: {
+        type: "string",
+        description: "Optional T3 project ID to filter threads.",
+      },
+      environmentId: {
+        type: "string",
+        description: "Optional T3 environment ID to filter threads.",
+      },
+    },
+  },
+};
+
+export const READ_THREAD_TOOL: VoiceToolDefinition = {
+  name: "read_thread",
+  description: "Read a T3 Code thread and its recent messages. Read-only.",
+  parameters: {
+    type: "object",
+    properties: {
+      threadId: {
+        type: "string",
+        description: "ID of the T3 Code thread to read.",
+      },
+      environmentId: {
+        type: "string",
+        description: "Optional T3 environment ID.",
+      },
+    },
+    required: ["threadId"],
+  },
+};
+
+export const CREATE_THREAD_TOOL: VoiceToolDefinition = {
+  name: "create_thread",
+  description:
+    "Create a new T3 Code thread in a project. NEVER call this unless the user explicitly asks you to create a thread.",
+  parameters: {
+    type: "object",
+    properties: {
+      projectId: {
+        type: "string",
+        description: "ID of the T3 project to create the thread in.",
+      },
+      title: {
+        type: "string",
+        description: "Short title for the new T3 thread.",
+      },
+      prompt: {
+        type: "string",
+        description: "Optional initial prompt or instructions for the new thread.",
+      },
+      environmentId: {
+        type: "string",
+        description: "Optional T3 environment ID.",
+      },
+    },
+    required: ["projectId", "title"],
+  },
+};
+
+export const SEND_TO_THREAD_TOOL: VoiceToolDefinition = {
+  name: "send_to_thread",
+  description:
+    "Send a message or instruction to a T3 Code thread. NEVER call this unless the user explicitly asks you to send or run it.",
+  parameters: {
+    type: "object",
+    properties: {
+      threadId: {
+        type: "string",
+        description: "Target T3 thread ID (uses the currently linked thread if omitted).",
+      },
+      message: {
         type: "string",
         description: "Clear instruction or message to post to the T3 Code thread.",
       },
+      environmentId: {
+        type: "string",
+        description: "Optional T3 environment ID.",
+      },
     },
-    required: ["text"],
+    required: ["message"],
   },
 };
+
+export const VOICE_T3_TOOLS: readonly VoiceToolDefinition[] = [
+  LIST_PROJECTS_TOOL,
+  LIST_THREADS_TOOL,
+  READ_THREAD_TOOL,
+  CREATE_THREAD_TOOL,
+  SEND_TO_THREAD_TOOL,
+] as const;
 
 export function buildCodexSessionUpdate(opts: {
   instructions?: string;
   voice?: string;
-  turnDetection: { type: "server_vad" } | null;
+  turnDetection: ServerVadConfig | null;
   includeTools?: boolean;
   includeTranscription?: boolean;
 }): Record<string, unknown> {
@@ -50,7 +168,7 @@ export function buildCodexSessionUpdate(opts: {
     session.instructions = opts.instructions;
   }
   if (opts.includeTools) {
-    session.tools = [{ type: "function", ...SEND_TO_THREAD_TOOL }];
+    session.tools = VOICE_T3_TOOLS.map((tool) => ({ type: "function", ...tool }));
   }
   return {
     type: "session.update",
@@ -61,7 +179,7 @@ export function buildCodexSessionUpdate(opts: {
 export function buildGrokSessionUpdate(opts: {
   instructions?: string;
   voice?: string;
-  turnDetection: { type: "server_vad" } | null;
+  turnDetection: ServerVadConfig | null;
   includeTools?: boolean;
   includeAudioFormat?: boolean;
 }): Record<string, unknown> {
@@ -77,7 +195,7 @@ export function buildGrokSessionUpdate(opts: {
     };
   }
   if (opts.includeTools) {
-    session.tools = [{ type: "function", ...SEND_TO_THREAD_TOOL }];
+    session.tools = VOICE_T3_TOOLS.map((tool) => ({ type: "function", ...tool }));
   }
   return {
     type: "session.update",
@@ -347,8 +465,11 @@ export function buildThreadContextPrompt(args: {
 }): string {
   const lines: string[] = [
     `You are "${args.activeAgent.name}", a concise real-time voice collaborator in an AIS Console multi-agent voice room.`,
+    "You are collaborating with the user and other voice agents to discuss ideas, brainstorm, answer questions, and help plan delegation.",
     "Keep spoken replies natural, crisp, and brief unless the user asks for deep detail.",
-    "You have a tool named send_to_thread({ text }) that sends instructions or updates directly to the linked T3 Code thread. Call it whenever the user asks you to send a prompt, command, or instruction to T3 Code.",
+    "NEVER ask another voice agent to execute tasks or take action.",
+    "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
+    "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
   ];
 
   const peers = args.allAgents.filter((a) => a.id !== args.activeAgent.id);

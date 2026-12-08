@@ -164,7 +164,12 @@ function teardownUpstream(s: GeminiLiveSession): void {
   }
 }
 
-function logSessionMetadata(s: GeminiLiveSession, status: string, grpcStatus?: number): void {
+function logSessionMetadata(
+  s: GeminiLiveSession,
+  status: string,
+  grpcStatus?: number,
+  errorCategory?: string,
+): void {
   if (s.logged) return;
   s.logged = true;
   const nowMs = s.deps.now().getTime();
@@ -182,8 +187,21 @@ function logSessionMetadata(s: GeminiLiveSession, status: string, grpcStatus?: n
       audioBytesOut: s.audioBytesOut,
       status,
       ...(grpcStatus !== undefined ? { grpcStatus } : {}),
+      ...(errorCategory ? { errorCategory } : {}),
     }),
   );
+}
+
+export type PermissionDeniedCategory = "scope" | "model" | "project" | "location" | "license" | "other";
+
+/** Classifies a gRPC 7 PERMISSION_DENIED message into a safe non-secret category without logging raw text. */
+export function classifyPermissionDenied(message: string): PermissionDeniedCategory {
+  if (/\bscope\b|insufficient_scope|missing.*scope|oauth.*scope/i.test(message)) return "scope";
+  if (/\bmodel\b|unsupported.*model|invalid.*model|model.*not.*found/i.test(message)) return "model";
+  if (/\bproject\b|user.?project|billing|service.*disabled|api.*not.*enabled/i.test(message)) return "project";
+  if (/\blocation\b|\bregion\b|geo|country/i.test(message)) return "location";
+  if (/\blicense\b|monetization|entitlement|subscription|\btier\b/i.test(message)) return "license";
+  return "other";
 }
 
 function closeSession(
@@ -192,6 +210,7 @@ function closeSession(
   wsReason: string,
   logStatus: string,
   grpcStatus?: number,
+  errorCategory?: string,
 ): void {
   if (s.phase === "closed") return;
   s.phase = "closed";
@@ -205,7 +224,7 @@ function closeSession(
   } catch {
     // client already closed
   }
-  logSessionMetadata(s, logStatus, grpcStatus);
+  logSessionMetadata(s, logStatus, grpcStatus, errorCategory);
 }
 
 function parseGrpcStatus(headers: IncomingHttpHeaders): number | undefined {
@@ -377,6 +396,7 @@ function attemptUpstreamStream(
   accessToken: string,
   setupFrame: Uint8Array,
   remainingTimeoutMs: number,
+  projectId?: string,
 ): Promise<AttemptResult> {
   return new Promise((resolve) => {
     if (s.phase === "closed" || remainingTimeoutMs <= 0) {
@@ -439,14 +459,19 @@ function attemptUpstreamStream(
     });
 
     try {
-      stream = client.request({
+      const reqHeaders: http2.OutgoingHttpHeaders = {
         ":method": "POST",
         ":path": GEMINI_LIVE_GRPC_PATH,
         "content-type": "application/grpc",
         te: "trailers",
         authorization: `Bearer ${accessToken}`,
         "user-agent": geminiUserAgent("generation"),
-      });
+      };
+      const cleanProject = projectId?.trim();
+      if (cleanProject) {
+        reqHeaders["x-goog-user-project"] = cleanProject;
+      }
+      stream = client.request(reqHeaders);
     } catch (err) {
       finishError(GRPC_UNAVAILABLE, err instanceof Error ? err.message : "upstream request failed");
       return;
@@ -581,6 +606,7 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
 
   let lastGrpcStatus: number | undefined;
   let lastReason: string | undefined;
+  let lastErrorCategory: string | undefined;
 
   // Seed excluded set with members currently under a short live RESOURCE_EXHAUSTED hold (pool apps only).
   if (s.app.target.kind === "pool") {
@@ -610,7 +636,7 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
     if ("reject" in picked) {
       const reason = lastReason ?? picked.reject;
       const wsCode = lastGrpcStatus !== undefined ? wsCloseCodeForGrpc(lastGrpcStatus) : 1013;
-      closeSession(s, wsCode, reason, reason, lastGrpcStatus);
+      closeSession(s, wsCode, reason, reason, lastGrpcStatus, lastErrorCategory);
       return;
     }
 
@@ -618,9 +644,11 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
     s.identity = member;
 
     let accessToken: string;
+    let projectId: string | undefined;
     try {
       const cred = await s.deps.creds.get("gemini", member);
       accessToken = cred.accessToken;
+      projectId = cred.projectId;
     } catch {
       excluded.add(member);
       lastReason = "no_login";
@@ -631,14 +659,26 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
       continue;
     }
 
-    let result = await attemptUpstreamStream(s, accessToken, setupFrame, deadline - s.deps.now().getTime());
+    let result = await attemptUpstreamStream(
+      s,
+      accessToken,
+      setupFrame,
+      deadline - s.deps.now().getTime(),
+      projectId,
+    );
 
     // gRPC 16 UNAUTHENTICATED: run 1 locked Gemini token refresh and retry once on the same member.
     if (result.kind === "grpc-error" && result.grpcStatus === GRPC_UNAUTHENTICATED && s.phase === "connecting") {
       try {
         const refreshed = await s.deps.creds.refreshAfter401("gemini", member, accessToken);
         if (s.phase !== "connecting") return;
-        result = await attemptUpstreamStream(s, refreshed.accessToken, setupFrame, deadline - s.deps.now().getTime());
+        result = await attemptUpstreamStream(
+          s,
+          refreshed.accessToken,
+          setupFrame,
+          deadline - s.deps.now().getTime(),
+          refreshed.projectId ?? projectId,
+        );
       } catch {
         // Refresh failed; fall through to pool failover or close.
       }
@@ -671,10 +711,23 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
     lastGrpcStatus = result.grpcStatus;
     if (result.grpcStatus === GRPC_PERMISSION_DENIED) {
       // Old token lacking `aicode` scope: exclude only for this live attempt, never suspend for cloudcode-pa.
+      const errorCategory = classifyPermissionDenied(result.message);
+      lastErrorCategory = errorCategory;
+      s.log(
+        JSON.stringify({
+          event: "gemini_live_permission_denied",
+          app: s.app.name,
+          provider: "gemini",
+          identity: member,
+          model: s.model,
+          grpcStatus: GRPC_PERMISSION_DENIED,
+          errorCategory,
+        }),
+      );
       excluded.add(member);
       lastReason = "permission_denied";
       if (s.app.target.kind === "pin") {
-        closeSession(s, 1008, "permission denied", "permission_denied", GRPC_PERMISSION_DENIED);
+        closeSession(s, 1008, "permission_denied", "permission_denied", GRPC_PERMISSION_DENIED, errorCategory);
         return;
       }
       continue;

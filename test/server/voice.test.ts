@@ -244,6 +244,122 @@ describe("voice console API", () => {
     ]);
   });
 
+  test("T3 projects list and thread creation validate input and enforce X-AIS-Console: 1", async () => {
+    const createdPayloads: Array<{ url: string; body: unknown }> = [];
+    const threadListUrls: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://t3.example.com/api/projects?environmentId=env-1") {
+        return Response.json({
+          projects: [
+            {
+              id: "proj-1",
+              name: "AiSwitcher",
+              environmentId: "env-1",
+              repo: "DynacomSolutions/AiSwitcher",
+              webUrl: "https://t3.example.com/projects/proj-1",
+            },
+          ],
+        });
+      }
+      if (url.startsWith("https://t3.example.com/api/threads?")) {
+        threadListUrls.push(url);
+        return Response.json({ threads: [] });
+      }
+      if (url === "https://t3.example.com/api/threads" && init?.method === "POST") {
+        createdPayloads.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
+        return Response.json({
+          thread: {
+            id: "thr-new",
+            title: "Plan voice tools",
+            projectId: "proj-1",
+            environmentId: "env-1",
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      t3Config: async () => ({
+        apiUrl: "https://t3.example.com",
+        token: T3_TOKEN,
+        webUrl: "https://t3.example.com",
+      }),
+      fetch: mockFetch,
+    });
+
+    const projectsRes = await app.request("/api/voice/t3/projects?environmentId=env-1", { headers: authedHeaders() });
+    expect(projectsRes.status).toBe(200);
+    const projectsBody = (await projectsRes.json()) as {
+      configured: boolean;
+      projects: Array<{ id: string; name: string; repo?: string }>;
+    };
+    expect(projectsBody.configured).toBe(true);
+    expect(projectsBody.projects).toHaveLength(1);
+    expect(projectsBody.projects[0].id).toBe("proj-1");
+    expect(projectsBody.projects[0].name).toBe("AiSwitcher");
+
+    // projectId filter forwards to T3 threads API
+    const filteredThreadsRes = await app.request("/api/voice/t3/threads?environmentId=env-1&projectId=proj-1", {
+      headers: authedHeaders(),
+    });
+    expect(filteredThreadsRes.status).toBe(200);
+    expect(threadListUrls[0]).toContain("projectId=proj-1");
+
+    // Invalid identifiers fail with 400
+    expect((await app.request("/api/voice/t3/projects?environmentId=..%2Fetc", { headers: authedHeaders() })).status).toBe(400);
+    expect((await app.request("/api/voice/t3/threads?projectId=..%2Fbad", { headers: authedHeaders() })).status).toBe(400);
+
+    // Missing CSRF header rejected with 403
+    const noCsrf = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ projectId: "proj-1", title: "Plan voice tools" }),
+    });
+    expect(noCsrf.status).toBe(403);
+
+    // Missing required fields rejected with 400
+    const missingTitle = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ projectId: "proj-1", title: "   " }),
+    });
+    expect(missingTitle.status).toBe(400);
+
+    // Valid thread creation succeeds with 201
+    const createRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "proj-1",
+        title: "Plan voice tools",
+        prompt: "Outline the voice room plan",
+        environmentId: "env-1",
+        agentName: "Codex Voice",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createBody = (await createRes.json()) as { ok: boolean; thread: { id: string; webUrl: string } };
+    expect(createBody.ok).toBe(true);
+    expect(createBody.thread.id).toBe("thr-new");
+    expect(createBody.thread.webUrl).toBe("https://t3.example.com/threads/thr-new?environmentId=env-1");
+    expect(createdPayloads).toEqual([
+      {
+        url: "https://t3.example.com/api/threads",
+        body: {
+          projectId: "proj-1",
+          title: "Plan voice tools",
+          prompt: "Outline the voice room plan",
+          environmentId: "env-1",
+          source: "ais-voice:Codex Voice",
+        },
+      },
+    ]);
+  });
+
   test("Codex voices and WebRTC offer endpoints proxy through gateway with JSON call payload", async () => {
     let offerRequest: { url: string; contentType: string | null; body: unknown } | undefined;
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {

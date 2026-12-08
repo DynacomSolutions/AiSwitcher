@@ -192,6 +192,7 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/voice/config",
   "/api/voice/codex/voices",
   "/api/voice/t3/environments",
+  "/api/voice/t3/projects",
   "/api/voice/t3/threads",
   "/api/voice/t3/threads/:id",
 ] as const;
@@ -210,6 +211,7 @@ export function consoleHaRoute(method: string, path: string): boolean {
       /^\/api\/auth\/(?:zai-key|bedrock-key|kimi-refresh|refresh)$/.test(path) ||
       path === "/api/voice/session" ||
       path === "/api/voice/codex/offer" ||
+      path === "/api/voice/t3/threads" ||
       /^\/api\/voice\/t3\/threads\/[^/]+\/send$/.test(path);
   }
   if (method === "PATCH") return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path);

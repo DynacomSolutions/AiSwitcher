@@ -3,30 +3,47 @@ import type { VoiceProviderId, VoiceSessionInfo } from "../../types/api";
 import {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
+  CALM_SERVER_VAD,
   findMentionedAgent,
   MAX_AGENT_HOPS,
-  SEND_TO_THREAD_TOOL,
+  ROUND_TABLE_COOLDOWN_MS,
+  VOICE_T3_TOOLS,
   type MicMode,
   type RoomMode,
+  type ServerVadConfig,
   type VoiceAgentSlot,
   type VoiceRoomSnapshot,
   type VoiceState,
 } from "./model";
 
-export { buildCodexSessionUpdate, buildGrokSessionUpdate, MAX_AGENT_HOPS };
+export { buildCodexSessionUpdate, buildGrokSessionUpdate, MAX_AGENT_HOPS, ROUND_TABLE_COOLDOWN_MS };
 
 export interface VoiceRoomCallbacks {
   onSnapshotChange: (snapshot: VoiceRoomSnapshot) => void;
   onError: (agentId: string, agentName: string, message: string) => void;
   onUserTranscript: (text: string) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
-  onToolSendToThread: (agentId: string, text: string) => Promise<{ ok: boolean; detail?: string }>;
+  onToolSendToThread: (
+    agentId: string,
+    text: string,
+    opts?: { threadId?: string; environmentId?: string },
+  ) => Promise<{ ok: boolean; detail?: string }>;
+  onToolCreateThread?: (
+    agentId: string,
+    opts: { projectId: string; title: string; prompt?: string; environmentId?: string },
+  ) => Promise<{ ok: boolean; thread?: unknown; detail?: string }>;
+  getDefaultEnvironmentId?: () => string | undefined;
   onAnalysersReady: (input: AnalyserNode | null, output: AnalyserNode | null) => void;
 }
 
 export interface VoiceRoomApiClient {
   createVoiceSession: typeof api.createVoiceSession;
   exchangeVoiceCodexOffer: typeof api.exchangeVoiceCodexOffer;
+  getVoiceT3Projects?: typeof api.getVoiceT3Projects;
+  getVoiceT3Threads?: typeof api.getVoiceT3Threads;
+  getVoiceT3Thread?: typeof api.getVoiceT3Thread;
+  createVoiceT3Thread?: typeof api.createVoiceT3Thread;
+  sendVoiceT3Message?: typeof api.sendVoiceT3Message;
 }
 
 export interface VoiceAgentConnectOptions {
@@ -110,6 +127,9 @@ interface AgentSession {
   pcmRate: number | null;
   onPcmChunk: ((pcm16Base64: string) => void) | null;
   suppressedTurn: boolean;
+  setupComplete: boolean;
+  micTrack: MediaStreamTrack | null;
+  ownsMicTrack: boolean;
 }
 
 export class VoiceRoomEngine {
@@ -132,6 +152,7 @@ export class VoiceRoomEngine {
   private speakingAgentId: string | null = null;
   private lastSpeakerId: string | null = null;
   private speakerQueue: string[] = [];
+  private roundTableTimer: number | null = null;
   private agentHopCount = 0;
   private hopsExhausted = false;
 
@@ -195,6 +216,7 @@ export class VoiceRoomEngine {
     if (this.roomMode === mode) return;
     this.roomMode = mode;
     if (mode === "direct") {
+      this.clearRoundTableTimer();
       this.speakerQueue = [];
       this.agentHopCount = 0;
       this.hopsExhausted = false;
@@ -218,6 +240,9 @@ export class VoiceRoomEngine {
   setPttPressed(pressed: boolean): void {
     const wasPressed = this.pttPressed;
     this.pttPressed = pressed;
+    if (pressed) {
+      this.clearRoundTableTimer();
+    }
     this.syncTrackEnabled();
     if (this.micMode === "ptt" && wasPressed && !pressed) {
       this.agentHopCount = 0;
@@ -226,11 +251,16 @@ export class VoiceRoomEngine {
     }
   }
 
-  private effectiveTurnDetection(): { type: "server_vad" } | null {
+  private clearRoundTableTimer(): void {
+    if (this.roundTableTimer !== null) {
+      window.clearTimeout(this.roundTableTimer);
+      this.roundTableTimer = null;
+    }
+  }
+
+  private effectiveTurnDetection(): ServerVadConfig | null {
     if (this.micMode !== "open") return null;
-    // In Direct mode with multiple joined agents, keep server_vad on only for a single agent
-    // or use server_vad with speaker arbitration so transcripts still flow seamlessly.
-    return { type: "server_vad" };
+    return { ...CALM_SERVER_VAD };
   }
 
   private sendTurnDetectionUpdate(session: AgentSession): void {
@@ -261,12 +291,34 @@ export class VoiceRoomEngine {
     return true;
   }
 
+  private isAnyAgentSpeaking(): boolean {
+    for (const s of this.sessions.values()) {
+      if (!s.closed && (s.state === "speaking" || s.webrtcSpeaking || s.activeSources.size > 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private shouldForwardMicToSession(session: AgentSession): boolean {
+    if (!this.canTransmitMic()) return false;
+    if (this.micMode === "ptt" && this.pttPressed) return true;
+    if (this.isAnyAgentSpeaking() && session.agent.id !== this.speakingAgentId) {
+      return false;
+    }
+    return true;
+  }
+
   private syncTrackEnabled(): void {
     const enabled = this.canTransmitMic();
     if (this.micStream) {
       for (const track of this.micStream.getAudioTracks()) {
         track.enabled = enabled;
       }
+    }
+    for (const s of this.sessions.values()) {
+      if (s.closed || !s.micTrack) continue;
+      s.micTrack.enabled = this.shouldForwardMicToSession(s);
     }
   }
 
@@ -303,6 +355,9 @@ export class VoiceRoomEngine {
       pcmRate: null,
       onPcmChunk: null,
       suppressedTurn: false,
+      setupComplete: false,
+      micTrack: null,
+      ownsMicTrack: false,
     };
     const gen = session.connectGen;
     this.sessions.set(agent.id, session);
@@ -348,6 +403,7 @@ export class VoiceRoomEngine {
   }
 
   disconnectAll(): void {
+    this.clearRoundTableTimer();
     this.speakerQueue = [];
     for (const agentId of Array.from(this.sessions.keys())) {
       this.teardownSession(agentId, false);
@@ -364,6 +420,7 @@ export class VoiceRoomEngine {
   }
 
   interruptAll(): void {
+    this.clearRoundTableTimer();
     this.speakerQueue = [];
     this.agentHopCount = 0;
     this.hopsExhausted = false;
@@ -383,6 +440,7 @@ export class VoiceRoomEngine {
       }
       session.state = "listening";
     }
+    this.syncTrackEnabled();
     this.emitSnapshot();
   }
 
@@ -391,6 +449,8 @@ export class VoiceRoomEngine {
     if (!target || target.closed || target.state === "idle" || target.state === "error" || target.state === "connecting") {
       return;
     }
+
+    this.clearRoundTableTimer();
 
     const targetAlreadyActive =
       this.speakingAgentId === agentId || target.state === "thinking" || target.state === "speaking";
@@ -426,17 +486,20 @@ export class VoiceRoomEngine {
         this.cancelAgentResponse(target);
         this.sendResponseTrigger(target, prompt);
       }
+      this.syncTrackEnabled();
       this.emitSnapshot();
       return;
     }
 
     this.sendResponseTrigger(target, prompt);
+    this.syncTrackEnabled();
     this.emitSnapshot();
   }
 
   continueDiscussion(): void {
     const live = this.getActiveLiveSessions();
     if (live.length < 2) return;
+    this.clearRoundTableTimer();
     this.agentHopCount = 0;
     this.hopsExhausted = false;
 
@@ -458,6 +521,7 @@ export class VoiceRoomEngine {
     if (!clean) return;
     const live = this.getActiveLiveSessions();
     if (live.length === 0) return;
+    this.clearRoundTableTimer();
 
     const speaker =
       (preferredAgentId ? live.find((s) => s.agent.id === preferredAgentId) : undefined) ?? live[0];
@@ -480,6 +544,7 @@ export class VoiceRoomEngine {
       }
       this.sendTextContext(session, clean, shouldRespond);
     }
+    this.syncTrackEnabled();
     this.emitSnapshot();
   }
 
@@ -609,10 +674,23 @@ export class VoiceRoomEngine {
   private teardownSession(agentId: string, removeFromMap: boolean): void {
     const session = this.sessions.get(agentId);
     if (!session) return;
+    this.clearRoundTableTimer();
     session.closed = true;
     session.connectGen += 1;
     session.onPcmChunk = null;
     session.pcmRate = null;
+    session.setupComplete = false;
+    if (session.micTrack) {
+      if (session.ownsMicTrack) {
+        try {
+          session.micTrack.stop();
+        } catch {
+          // ignore
+        }
+      }
+      session.micTrack = null;
+      session.ownsMicTrack = false;
+    }
     this.stopAgentPlayback(session);
     if (session.remoteAudioMonitorId !== null) {
       window.clearInterval(session.remoteAudioMonitorId);
@@ -702,6 +780,7 @@ export class VoiceRoomEngine {
         }
       }
     }
+    this.syncTrackEnabled();
   }
 
   private handleAgentDrop(session: AgentSession, errorMessage?: string): void {
@@ -823,6 +902,7 @@ export class VoiceRoomEngine {
         let pcm24k: string | null = null;
         for (const s of this.sessions.values()) {
           if (s.closed || !s.onPcmChunk || !s.pcmRate) continue;
+          if (!this.shouldForwardMicToSession(s)) continue;
           if (s.pcmRate === 16_000) {
             if (pcm16k === null) pcm16k = float32ToPcm16Base64(downsample(input, sampleRate, 16_000));
             s.onPcmChunk(pcm16k);
@@ -900,6 +980,9 @@ export class VoiceRoomEngine {
     session.activeSources.add(source);
     source.onended = () => {
       session.activeSources.delete(source);
+      if (session.activeSources.size === 0) {
+        this.syncTrackEnabled();
+      }
     };
 
     const now = this.audioCtx.currentTime;
@@ -909,6 +992,7 @@ export class VoiceRoomEngine {
 
     if (session.state !== "speaking") {
       session.state = "speaking";
+      this.syncTrackEnabled();
       this.emitSnapshot();
     }
 
@@ -945,6 +1029,7 @@ export class VoiceRoomEngine {
           if (!this.claimOrQueueFloor(session)) return;
           session.webrtcSpeaking = true;
           session.state = "speaking";
+          this.syncTrackEnabled();
           this.emitSnapshot();
         }
       } else if (session.suppressedTurn) {
@@ -977,6 +1062,7 @@ export class VoiceRoomEngine {
       this.lastSpeakerId = session.agent.id;
       this.speakingAgentId = null;
     }
+    this.syncTrackEnabled();
     const pending = session.pendingFinalTranscript;
     session.pendingFinalTranscript = null;
     if (pending) {
@@ -1004,6 +1090,7 @@ export class VoiceRoomEngine {
       this.lastSpeakerId = session.agent.id;
       this.speakingAgentId = null;
     }
+    this.syncTrackEnabled();
     this.broadcastAgentReplyAndAdvance(session, clean);
   }
 
@@ -1025,7 +1112,13 @@ export class VoiceRoomEngine {
       return;
     }
 
-    // Round-table mode: broadcast to all peers, then trigger at most one next speaker up to MAX_AGENT_HOPS
+    // Round-table mode: share context silently first, then trigger at most one next speaker
+    // after a short cooldown so agents do not cut across each other.
+    this.clearRoundTableTimer();
+    for (const peer of peers) {
+      this.sendTextContext(peer, formatted, false);
+    }
+
     let nextSpeakerId: string | null = null;
     if (this.agentHopCount < MAX_AGENT_HOPS) {
       while (this.speakerQueue.length > 0 && !nextSpeakerId) {
@@ -1041,17 +1134,31 @@ export class VoiceRoomEngine {
       this.hopsExhausted = true;
     }
 
-    for (const peer of peers) {
-      const shouldReply = peer.agent.id === nextSpeakerId;
-      if (shouldReply) {
+    if (nextSpeakerId) {
+      const scheduledId = nextSpeakerId;
+      const scheduledGen = this.sessions.get(scheduledId)?.connectGen ?? null;
+      if (scheduledGen !== null) {
         this.agentHopCount += 1;
-        this.speakingAgentId = peer.agent.id;
-        peer.suppressedTurn = false;
-        if (peer.outputGain) peer.outputGain.gain.value = 1;
-        peer.state = "thinking";
-        this.sendTextContext(peer, formatted, true);
-      } else {
-        this.sendTextContext(peer, formatted, false);
+        this.roundTableTimer = window.setTimeout(() => {
+          this.roundTableTimer = null;
+          if (this.roomMode !== "round-table" || this.speakingAgentId !== null) return;
+          if (this.getActiveLiveSessions().length < 2) return;
+          const target = this.sessions.get(scheduledId);
+          if (
+            !target ||
+            target.closed ||
+            target.connectGen !== scheduledGen ||
+            (target.state !== "listening" && target.state !== "thinking" && target.state !== "speaking")
+          ) {
+            return;
+          }
+          this.speakingAgentId = target.agent.id;
+          target.suppressedTurn = false;
+          if (target.outputGain) target.outputGain.gain.value = 1;
+          this.sendResponseTrigger(target);
+          this.syncTrackEnabled();
+          this.emitSnapshot();
+        }, ROUND_TABLE_COOLDOWN_MS);
       }
     }
     this.emitSnapshot();
@@ -1079,6 +1186,7 @@ export class VoiceRoomEngine {
     }
     this.lastUserTranscript = clean;
     this.lastUserTranscriptAt = now;
+    this.clearRoundTableTimer();
     this.agentHopCount = 0;
     this.hopsExhausted = false;
     if (this.speakingAgentId === null) {
@@ -1125,6 +1233,94 @@ export class VoiceRoomEngine {
     });
   }
 
+  private async executeVoiceTool(
+    session: AgentSession,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const str = (key: string): string => (typeof args[key] === "string" ? (args[key] as string).trim() : "");
+    const defaultEnvId = this.callbacks.getDefaultEnvironmentId?.()?.trim() || undefined;
+    const environmentId = str("environmentId") || defaultEnvId;
+
+    if (toolName === "list_projects") {
+      if (!this.apiClient.getVoiceT3Projects) {
+        return { ok: false, detail: "T3 projects API is unavailable" };
+      }
+      const res = await this.apiClient.getVoiceT3Projects({ environmentId });
+      return { ok: !res.error, configured: res.configured, projects: res.projects, ...(res.error ? { detail: res.error } : {}) };
+    }
+
+    if (toolName === "list_threads") {
+      if (!this.apiClient.getVoiceT3Threads) {
+        return { ok: false, detail: "T3 threads API is unavailable" };
+      }
+      const projectId = str("projectId") || undefined;
+      const res = await this.apiClient.getVoiceT3Threads({ projectId, environmentId, limit: 25 });
+      return { ok: !res.error, configured: res.configured, threads: res.threads, ...(res.error ? { detail: res.error } : {}) };
+    }
+
+    if (toolName === "read_thread") {
+      const threadId = str("threadId");
+      if (!threadId) return { ok: false, detail: 'Missing required "threadId" argument' };
+      if (!this.apiClient.getVoiceT3Thread) {
+        return { ok: false, detail: "T3 thread read API is unavailable" };
+      }
+      const res = await this.apiClient.getVoiceT3Thread(threadId, { environmentId, limit: 20 });
+      return {
+        ok: Boolean(res.thread) && !res.error,
+        configured: res.configured,
+        thread: res.thread,
+        messages: res.messages,
+        ...(res.error ? { detail: res.error } : {}),
+      };
+    }
+
+    if (toolName === "create_thread") {
+      const projectId = str("projectId");
+      const title = str("title");
+      const prompt = str("prompt") || undefined;
+      if (!projectId) return { ok: false, detail: 'Missing required "projectId" argument' };
+      if (!title) return { ok: false, detail: 'Missing required "title" argument' };
+      if (this.callbacks.onToolCreateThread) {
+        const res = await this.callbacks.onToolCreateThread(session.agent.id, {
+          projectId,
+          title,
+          prompt,
+          environmentId,
+        });
+        return {
+          ok: res.ok,
+          ...(res.thread ? { thread: res.thread } : {}),
+          detail: res.detail ?? (res.ok ? "Created T3 thread" : "Failed to create T3 thread"),
+        };
+      }
+      if (!this.apiClient.createVoiceT3Thread) {
+        return { ok: false, detail: "T3 thread creation API is unavailable" };
+      }
+      const created = await this.apiClient.createVoiceT3Thread({
+        projectId,
+        title,
+        prompt,
+        environmentId,
+        agentName: session.agent.name,
+      });
+      return { ok: created.ok, thread: created.thread, detail: `Created T3 thread "${created.thread.title}"` };
+    }
+
+    if (toolName === "send_to_thread") {
+      const message = str("message") || str("text");
+      const threadId = str("threadId") || undefined;
+      if (!message) return { ok: false, detail: 'Missing required "message" argument' };
+      const res = await this.callbacks.onToolSendToThread(session.agent.id, message, {
+        ...(threadId ? { threadId } : {}),
+        ...(environmentId ? { environmentId } : {}),
+      });
+      return { ok: res.ok, detail: res.detail ?? (res.ok ? "Sent to T3 thread" : "Failed") };
+    }
+
+    return { ok: false, detail: `Unknown tool "${toolName}"` };
+  }
+
   private async connectGrokWebSocket(
     session: AgentSession,
     remoteSession: VoiceSessionInfo,
@@ -1150,6 +1346,7 @@ export class VoiceRoomEngine {
           }),
         ),
       );
+      session.setupComplete = true;
       session.pcmRate = 24_000;
       session.onPcmChunk = (audio) => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -1216,23 +1413,12 @@ export class VoiceRoomEngine {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
-            tools: [{ functionDeclarations: [SEND_TO_THREAD_TOOL] }],
+            tools: [{ functionDeclarations: [...VOICE_T3_TOOLS] }],
           },
         }),
       );
-      session.pcmRate = 16_000;
-      session.onPcmChunk = (data) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              realtimeInput: {
-                mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data }],
-              },
-            }),
-          );
-        }
-      };
-      session.state = "listening";
+      // Stay in "connecting" until upstream confirms setupComplete.
+      session.state = "connecting";
       this.emitSnapshot();
     };
 
@@ -1245,6 +1431,23 @@ export class VoiceRoomEngine {
         msg = JSON.parse(text) as Record<string, unknown>;
       } catch {
         return;
+      }
+      if (msg.setupComplete !== undefined && !session.setupComplete) {
+        session.setupComplete = true;
+        session.pcmRate = 16_000;
+        session.onPcmChunk = (data) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                realtimeInput: {
+                  mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data }],
+                },
+              }),
+            );
+          }
+        };
+        session.state = "listening";
+        this.emitSnapshot();
       }
       const serverContent = msg.serverContent as Record<string, unknown> | undefined;
       if (serverContent) {
@@ -1288,49 +1491,56 @@ export class VoiceRoomEngine {
         | undefined;
       if (Array.isArray(toolCall?.functionCalls)) {
         for (const call of toolCall.functionCalls) {
-          if (call.name === "send_to_thread") {
-            const rawText = typeof call.args?.text === "string" ? call.args.text.trim() : "";
-            const sendToolReply = (ok: boolean, detail: string) => {
-              if (session.closed || gen !== session.connectGen || ws.readyState !== WebSocket.OPEN) return;
-              ws.send(
-                JSON.stringify({
-                  toolResponse: {
-                    functionResponses: [
-                      {
-                        id: call.id,
-                        name: call.name,
-                        response: { ok, detail },
-                      },
-                    ],
-                  },
-                }),
-              );
-            };
-            if (!rawText) {
-              sendToolReply(false, 'Missing required "text" argument');
-              continue;
-            }
-            this.callbacks
-              .onToolSendToThread(session.agent.id, rawText)
-              .then((res) => {
-                sendToolReply(res.ok, res.detail ?? (res.ok ? "Sent to T3 thread" : "Failed"));
-              })
-              .catch((err) => {
-                const detail = err instanceof Error ? err.message : "Failed to send to T3 thread";
-                sendToolReply(false, detail);
-              });
-          }
+          if (!call.name) continue;
+          const sendToolReply = (response: Record<string, unknown>) => {
+            if (session.closed || gen !== session.connectGen || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(
+              JSON.stringify({
+                toolResponse: {
+                  functionResponses: [
+                    {
+                      id: call.id,
+                      name: call.name,
+                      response,
+                    },
+                  ],
+                },
+              }),
+            );
+          };
+          this.executeVoiceTool(session, call.name, call.args ?? {})
+            .then((res) => sendToolReply(res))
+            .catch((err) => {
+              const detail = err instanceof Error ? err.message : `Failed to run ${call.name}`;
+              sendToolReply({ ok: false, detail });
+            });
         }
       }
     };
 
     ws.onerror = () => {
       if (session.closed || gen !== session.connectGen) return;
-      this.handleAgentDrop(session, "Gemini Live WebSocket connection failed");
+      // Wait for onclose when possible so close reason is preserved; if already closed, drop now.
+      if (ws.readyState === WebSocket.CLOSED) {
+        this.handleAgentDrop(session, "Gemini Live WebSocket connection failed");
+      }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (session.closed || gen !== session.connectGen) return;
+      const reason = typeof ev?.reason === "string" ? ev.reason.trim() : "";
+      const code = typeof ev?.code === "number" ? ev.code : 0;
+      if (!session.setupComplete) {
+        const detail = reason
+          ? `Gemini Live setup failed: ${reason}${code ? ` (code ${code})` : ""}`
+          : `Gemini Live closed before setup completed${code ? ` (code ${code})` : ""}`;
+        this.handleAgentDrop(session, detail);
+        return;
+      }
+      if (code && code !== 1000 && code !== 1001 && reason) {
+        this.handleAgentDrop(session, `Gemini Live closed: ${reason} (code ${code})`);
+        return;
+      }
       this.handleAgentDrop(session);
     };
   }
@@ -1345,8 +1555,14 @@ export class VoiceRoomEngine {
     session.pc = pc;
 
     if (this.micStream) {
-      for (const track of this.micStream.getAudioTracks()) {
-        pc.addTrack(track, this.micStream);
+      const tracks = this.micStream.getAudioTracks();
+      if (tracks.length > 0) {
+        const baseTrack = tracks[0];
+        const perPeerTrack = typeof baseTrack.clone === "function" ? baseTrack.clone() : baseTrack;
+        session.micTrack = perPeerTrack;
+        session.ownsMicTrack = perPeerTrack !== baseTrack;
+        perPeerTrack.enabled = this.shouldForwardMicToSession(session);
+        pc.addTrack(perPeerTrack, this.micStream);
       }
     }
 
@@ -1389,6 +1605,7 @@ export class VoiceRoomEngine {
           }),
         ),
       );
+      session.setupComplete = true;
       session.state = "listening";
       this.emitSnapshot();
     };
@@ -1438,6 +1655,14 @@ export class VoiceRoomEngine {
   ): void {
     const type = typeof msg.type === "string" ? msg.type : "";
     if (type === "input_audio_buffer.speech_started") {
+      // NEVER cancel/interrupt a currently speaking peer because another peer's VAD fired on speaker bleed.
+      if (this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id) {
+        return;
+      }
+      if (this.speakingAgentId === session.agent.id && session.state === "speaking") {
+        return;
+      }
+      this.clearRoundTableTimer();
       this.agentHopCount = 0;
       this.hopsExhausted = false;
       session.suppressedTurn = false;
@@ -1447,6 +1672,12 @@ export class VoiceRoomEngine {
         this.emitSnapshot();
       }
     } else if (type === "input_audio_buffer.speech_stopped") {
+      if (this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id) {
+        return;
+      }
+      if (this.speakingAgentId === session.agent.id && session.state === "speaking") {
+        return;
+      }
       if (this.roomMode === "round-table" || this.getActiveLiveSessions().length <= 1) {
         session.state = "thinking";
         this.emitSnapshot();
@@ -1497,40 +1728,37 @@ export class VoiceRoomEngine {
       }
     } else if (type === "conversation.item.input_audio_transcription.completed" && typeof msg.transcript === "string") {
       if (msg.transcript.trim()) this.handleUserTranscript(msg.transcript.trim());
-    } else if (type === "response.function_call_arguments.done" && msg.name === "send_to_thread") {
+    } else if (type === "response.function_call_arguments.done" && typeof msg.name === "string") {
       const callId = typeof msg.call_id === "string" ? msg.call_id : "";
-      const sendToolOutput = (ok: boolean, detail: string) => {
+      const toolName = msg.name;
+      const sendToolOutput = (result: Record<string, unknown>) => {
         if (session.closed) return;
         send({
           type: "conversation.item.create",
           item: {
             type: "function_call_output",
             call_id: callId,
-            output: JSON.stringify({ ok, detail }),
+            output: JSON.stringify(result),
           },
         });
         send({ type: "response.create" });
       };
-      let parsedText = "";
+      let parsedArgs: Record<string, unknown> = {};
       try {
-        const parsed = JSON.parse(typeof msg.arguments === "string" ? msg.arguments : "{}") as { text?: unknown };
-        if (typeof parsed.text === "string") parsedText = parsed.text.trim();
+        const raw = JSON.parse(typeof msg.arguments === "string" ? msg.arguments : "{}");
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          parsedArgs = raw as Record<string, unknown>;
+        }
       } catch {
-        // invalid JSON handled below
+        sendToolOutput({ ok: false, detail: `Invalid JSON arguments for "${toolName}"` });
+        return;
       }
-      if (!parsedText) {
-        sendToolOutput(false, 'Missing or invalid "text" argument');
-      } else {
-        this.callbacks
-          .onToolSendToThread(session.agent.id, parsedText)
-          .then((res) => {
-            sendToolOutput(res.ok, res.detail ?? (res.ok ? "Sent to T3 thread" : "Failed"));
-          })
-          .catch((err) => {
-            const detail = err instanceof Error ? err.message : "Failed to send to T3 thread";
-            sendToolOutput(false, detail);
-          });
-      }
+      this.executeVoiceTool(session, toolName, parsedArgs)
+        .then((res) => sendToolOutput(res))
+        .catch((err) => {
+          const detail = err instanceof Error ? err.message : `Failed to run ${toolName}`;
+          sendToolOutput({ ok: false, detail });
+        });
     } else if (type === "error") {
       const errObj = msg.error as { message?: unknown; code?: unknown } | undefined;
       // Ignore benign cancellation or duplicate-response errors during speaker arbitration

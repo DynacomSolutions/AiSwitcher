@@ -3,14 +3,26 @@ import {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
+  CALM_SERVER_VAD,
   createDefaultAgents,
   findMentionedAgent,
+  ROUND_TABLE_COOLDOWN_MS,
+  SEND_TO_THREAD_TOOL,
+  VOICE_T3_TOOLS,
   type MicMode,
   type RoomMode,
   type VoiceAgentSlot,
   type VoiceRoomSnapshot,
 } from "../../apps/web/src/features/voice/model.ts";
-import type { VoiceCodexOfferResponse, VoiceProviderId, VoiceSessionInfo } from "../../apps/web/src/types/api.ts";
+import type {
+  VoiceCodexOfferResponse,
+  VoiceProviderId,
+  VoiceSessionInfo,
+  VoiceT3CreateThreadResponse,
+  VoiceT3ProjectsResponse,
+  VoiceT3ThreadDetailResponse,
+  VoiceT3ThreadsResponse,
+} from "../../apps/web/src/types/api.ts";
 
 interface VoiceRoomEngineLike {
   getSnapshot(): VoiceRoomSnapshot;
@@ -25,6 +37,7 @@ interface VoiceRoomEngineLike {
   disconnectAll(): void;
   interruptAll(): void;
   triggerAgent(agentId: string, prompt?: string): void;
+  injectContextUpdate(text: string, preferredAgentId?: string): void;
   setPttPressed(pressed: boolean): void;
 }
 
@@ -33,7 +46,16 @@ interface VoiceRoomCallbacksLike {
   onError: (agentId: string, agentName: string, message: string) => void;
   onUserTranscript: (text: string) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
-  onToolSendToThread: (agentId: string, text: string) => Promise<{ ok: boolean; detail?: string }>;
+  onToolSendToThread: (
+    agentId: string,
+    text: string,
+    opts?: { threadId?: string; environmentId?: string },
+  ) => Promise<{ ok: boolean; detail?: string }>;
+  onToolCreateThread?: (
+    agentId: string,
+    opts: { projectId: string; title: string; prompt?: string; environmentId?: string },
+  ) => Promise<{ ok: boolean; thread?: unknown; detail?: string }>;
+  getDefaultEnvironmentId?: () => string | undefined;
   onAnalysersReady: (input: unknown, output: unknown) => void;
 }
 
@@ -50,6 +72,16 @@ interface VoiceRoomApiClientLike {
     voice?: string;
     app?: string;
   }) => Promise<VoiceCodexOfferResponse>;
+  getVoiceT3Projects?: (params?: { environmentId?: string }) => Promise<VoiceT3ProjectsResponse>;
+  getVoiceT3Threads?: (params?: { environmentId?: string; projectId?: string; q?: string; limit?: number }) => Promise<VoiceT3ThreadsResponse>;
+  getVoiceT3Thread?: (id: string, params?: { environmentId?: string; after?: string; limit?: number }) => Promise<VoiceT3ThreadDetailResponse>;
+  createVoiceT3Thread?: (body: {
+    projectId: string;
+    title: string;
+    prompt?: string;
+    environmentId?: string;
+    agentName?: string;
+  }) => Promise<VoiceT3CreateThreadResponse>;
 }
 
 const VOICE_ENGINE_MODULE = "../../apps/web/src/features/voice/voice-engine.ts";
@@ -150,6 +182,18 @@ describe("voice room protocol and helpers", () => {
     });
     expect(rtPrompt).toContain("[AgentName]:");
     expect(rtPrompt).toContain("Round-table");
+    expect(rtPrompt).toContain("NEVER ask another voice agent to execute tasks");
+    expect(rtPrompt).toContain("NEVER call send_to_thread or create_thread");
+    expect(VOICE_T3_TOOLS.map((t) => t.name)).toEqual([
+      "list_projects",
+      "list_threads",
+      "read_thread",
+      "create_thread",
+      "send_to_thread",
+    ]);
+    expect(SEND_TO_THREAD_TOOL.parameters.required).toEqual(["message"]);
+    expect(CALM_SERVER_VAD.silence_duration_ms).toBeGreaterThanOrEqual(900);
+    expect(CALM_SERVER_VAD.interrupt_response).toBe(false);
 
     const directPrompt = buildThreadContextPrompt({
       activeAgent: agents[0],
@@ -166,6 +210,8 @@ interface FakeTrack {
   enabled: boolean;
   stopped: boolean;
   stop: () => void;
+  clone: () => FakeTrack;
+  clones: FakeTrack[];
 }
 
 interface FakeGainNode {
@@ -192,6 +238,7 @@ class FakeAudioContext {
   closed = false;
   gains: FakeGainNode[] = [];
   bufferSources: FakeBufferSource[] = [];
+  scriptProcessors: Array<{ onaudioprocess: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null }> = [];
   resumeImpl: () => Promise<void> = async () => {
     this.state = "running";
   };
@@ -233,11 +280,13 @@ class FakeAudioContext {
   }
 
   createScriptProcessor(): Record<string, unknown> {
-    return {
-      onaudioprocess: null,
+    const proc = {
+      onaudioprocess: null as ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null,
       connect: () => undefined,
       disconnect: () => undefined,
     };
+    this.scriptProcessors.push(proc);
+    return proc;
   }
 
   createBuffer(_channels: number, length: number, sampleRate: number): Record<string, unknown> {
@@ -276,7 +325,7 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((ev?: { code?: number; reason?: string }) => void) | null = null;
   url: string;
   protocols?: string | string[];
 
@@ -299,19 +348,107 @@ class FakeWebSocket {
     this.onopen?.();
   }
 
+  emitClose(code = 1000, reason = ""): void {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.({ code, reason });
+  }
+
   emitJson(payload: Record<string, unknown>): void {
     this.onmessage?.({ data: JSON.stringify(payload) });
   }
 }
 
-function makeFakeStream(): { stream: unknown; tracks: FakeTrack[] } {
+class FakeRTCDataChannel {
+  readyState: "connecting" | "open" | "closed" = "open";
+  sent: Array<Record<string, unknown>> = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(): void {
+    this.readyState = "closed";
+  }
+
+  emitOpen(): void {
+    this.readyState = "open";
+    this.onopen?.();
+  }
+
+  emitJson(payload: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+}
+
+class FakeRTCPeerConnection {
+  static instances: FakeRTCPeerConnection[] = [];
+
+  iceGatheringState = "complete";
+  connectionState = "connected";
+  localDescription: { sdp?: string } | null = null;
+  remoteDescription: unknown = null;
+  addedTracks: FakeTrack[] = [];
+  dc: FakeRTCDataChannel | null = null;
+  ontrack: ((ev: { streams: unknown[] }) => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+  closed = false;
+
+  constructor() {
+    FakeRTCPeerConnection.instances.push(this);
+  }
+
+  addTrack(track: FakeTrack): void {
+    this.addedTracks.push(track);
+  }
+
+  createDataChannel(): FakeRTCDataChannel {
+    this.dc = new FakeRTCDataChannel();
+    return this.dc;
+  }
+
+  async createOffer(): Promise<{ type: string; sdp: string }> {
+    return { type: "offer", sdp: "v=0" };
+  }
+
+  async setLocalDescription(desc: { sdp?: string }): Promise<void> {
+    this.localDescription = desc;
+  }
+
+  async setRemoteDescription(desc: unknown): Promise<void> {
+    this.remoteDescription = desc;
+  }
+
+  addEventListener(): void {}
+  removeEventListener(): void {}
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = "closed";
+  }
+}
+
+function makeFakeTrack(): FakeTrack {
   const track: FakeTrack = {
     enabled: true,
     stopped: false,
+    clones: [],
     stop() {
       this.stopped = true;
     },
+    clone() {
+      const copy = makeFakeTrack();
+      copy.enabled = this.enabled;
+      this.clones.push(copy);
+      return copy;
+    },
   };
+  return track;
+}
+
+function makeFakeStream(): { stream: unknown; tracks: FakeTrack[] } {
+  const track = makeFakeTrack();
   const stream = {
     getAudioTracks: () => [track],
     getTracks: () => [track],
@@ -319,13 +456,13 @@ function makeFakeStream(): { stream: unknown; tracks: FakeTrack[] } {
   return { stream, tracks: [track] };
 }
 
-function makeAgent(id: string, name: string, provider: "grok" | "gemini" = "grok"): VoiceAgentSlot {
+function makeAgent(id: string, name: string, provider: "grok" | "gemini" | "codex" = "grok"): VoiceAgentSlot {
   return {
     id,
     name,
     provider,
-    model: provider === "gemini" ? "gemini-2.5-flash" : "grok-voice",
-    voice: provider === "gemini" ? "Hydrogen" : "Eve",
+    model: provider === "gemini" ? "gemini-2.5-flash" : provider === "codex" ? "gpt-realtime-1.5" : "grok-voice",
+    voice: provider === "gemini" ? "Hydrogen" : provider === "codex" ? "alloy" : "Eve",
     app: "test-app",
     paletteId: "sapphire",
   };
@@ -336,7 +473,7 @@ function makeMockApiClient(): VoiceRoomApiClientLike {
     createVoiceSession: async (req) => {
       const session: VoiceSessionInfo = {
         provider: req.provider,
-        transport: "websocket",
+        transport: req.provider === "codex" ? "webrtc" : "websocket",
         url: "wss://voice.example.invalid/ws",
         token: "SYNTHETIC_FIXTURE_TOKEN",
         model: req.model ?? "grok-voice",
@@ -361,6 +498,7 @@ describe("VoiceRoomEngine", () => {
   const origWindow = globalRecord.window;
   const origNavigator = globalRecord.navigator;
   const origWebSocket = globalRecord.WebSocket;
+  const origRTCPeerConnection = globalRecord.RTCPeerConnection;
 
   let createdContexts: FakeAudioContext[] = [];
   let createdStreams: Array<{ stream: unknown; tracks: FakeTrack[] }> = [];
@@ -371,6 +509,7 @@ describe("VoiceRoomEngine", () => {
     createdContexts = [];
     createdStreams = [];
     FakeWebSocket.instances = [];
+    FakeRTCPeerConnection.instances = [];
     nextContextSetup = null;
     getUserMediaImpl = async () => {
       const item = makeFakeStream();
@@ -413,12 +552,22 @@ describe("VoiceRoomEngine", () => {
       configurable: true,
       writable: true,
     });
+    Object.defineProperty(globalThis, "RTCPeerConnection", {
+      value: FakeRTCPeerConnection,
+      configurable: true,
+      writable: true,
+    });
   }
 
   afterEach(() => {
     Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true, writable: true });
     Object.defineProperty(globalThis, "navigator", { value: origNavigator, configurable: true, writable: true });
     Object.defineProperty(globalThis, "WebSocket", { value: origWebSocket, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "RTCPeerConnection", {
+      value: origRTCPeerConnection,
+      configurable: true,
+      writable: true,
+    });
   });
 
   async function createTestEngine() {
@@ -634,5 +783,334 @@ describe("VoiceRoomEngine", () => {
     expect(createdContexts[0].closed).toBe(true);
     // No non-null analysers should have been emitted for the cancelled setup
     expect(analysersCalls.every((c) => c.input === null && c.output === null)).toBe(true);
+  });
+
+  test("Gemini Live stays in connecting until setupComplete and surfaces pre-setup close reason cleanly", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createTestEngine();
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+
+    // Must remain connecting until setupComplete arrives (never flash listening)
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("connecting");
+    const setupFrame = wsGem.sent[0] as { setup: { tools: Array<{ functionDeclarations: Array<{ name: string }> }> } };
+    expect(setupFrame.setup.tools[0].functionDeclarations.map((t) => t.name)).toEqual([
+      "list_projects",
+      "list_threads",
+      "read_thread",
+      "create_thread",
+      "send_to_thread",
+    ]);
+
+    // Mic audio must not stream before setupComplete
+    const proc = createdContexts[0].scriptProcessors[0];
+    proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsGem.sent).toHaveLength(1);
+
+    // Close before setupComplete -> transitions to error with exact close reason
+    wsGem.emitClose(1008, "permission_denied");
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("error");
+    expect(engine.getSnapshot().agents["agent-gem"]?.error).toContain("permission_denied");
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toContain("permission_denied");
+
+    // Rejoin and deliver setupComplete -> transitions to listening and enables mic streaming
+    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+    const wsGem2 = FakeWebSocket.instances[1];
+    wsGem2.emitOpen();
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("connecting");
+    wsGem2.emitJson({ setupComplete: {} });
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+
+    const proc2 = createdContexts[1].scriptProcessors[0];
+    proc2.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsGem2.sent.some((m) => "realtimeInput" in m)).toBe(true);
+
+    engine.disconnectAll();
+  });
+
+  test("gates mic forwarding to non-speaking peers while an agent speaks and ignores peer VAD speaker bleed", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const agentA = makeAgent("agent-a", "Alpha", "grok");
+    const agentB = makeAgent("agent-b", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+
+    // Verify calmer VAD settings were sent
+    const setupA = wsA.sent[0] as { session: { turn_detection: { silence_duration_ms: number; interrupt_response: boolean } } };
+    expect(setupA.session.turn_detection.silence_duration_ms).toBeGreaterThanOrEqual(900);
+    expect(setupA.session.turn_detection.interrupt_response).toBe(false);
+
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Agent A starts speaking audio
+    wsA.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-a");
+    expect(engine.getSnapshot().agents["agent-a"]?.state).toBe("speaking");
+
+    // Mic audio during Agent A's playback must be gated from non-speaking peer B
+    const proc = createdContexts[0].scriptProcessors[0];
+    proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsB.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(0);
+
+    // Speaker bleed causing peer B's VAD speech_started / speech_stopped must NOT interrupt Agent A or flip peer B to thinking
+    wsB.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsB.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-a");
+    expect(engine.getSnapshot().agents["agent-a"]?.state).toBe("speaking");
+    expect(engine.getSnapshot().agents["agent-b"]?.state).toBe("listening");
+    expect(wsA.sent.some((m) => m.type === "response.cancel")).toBe(false);
+
+    // Explicit Interrupt restores mic forwarding to peer B
+    engine.interruptAll();
+    proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsB.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("round-table waits for cooldown before triggering next peer after Agent A finishes", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const agentA = makeAgent("agent-a", "Alpha", "grok");
+    const agentB = makeAgent("agent-b", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Agent A completes a spoken reply (no audio queued so it advances immediately into cooldown)
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Here is my take." });
+
+    // Peer B immediately gets context silently, but NOT response.create yet during cooldown
+    expect(wsB.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // Wait for cooldown to elapse
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.map((m) => m.type)).toEqual(["conversation.item.create", "response.create"]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-b");
+
+    engine.disconnectAll();
+  });
+
+  test("round-table cooldown timer is cancelled on session teardown and PTT press", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const agentA = makeAgent("agent-a", "Alpha", "grok");
+    const agentB = makeAgent("agent-b", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "ptt", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "ptt", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // 1. Agent A finishes -> schedules cooldown for B, then user presses PTT before cooldown fires
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "First point." });
+    expect(wsB.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+    engine.setPttPressed(true);
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // 2. Agent A finishes again -> schedules cooldown for B, then Agent A leaves before cooldown fires
+    wsB.sent = [];
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Second point." });
+    expect(wsB.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+    engine.leaveAgent("agent-a");
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    engine.disconnectAll();
+  });
+
+  test("gates WebRTC micTrack during peer playback and restores on source end, triggerAgent, injectContextUpdate, and teardown", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+    const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsGrok] = FakeWebSocket.instances;
+    const [pcCodex] = FakeRTCPeerConnection.instances;
+    wsGrok.emitOpen();
+    pcCodex.dc?.emitOpen();
+
+    const codexTrack = pcCodex.addedTracks[0];
+    expect(codexTrack).toBeDefined();
+    expect(codexTrack.enabled).toBe(true);
+
+    const ctx = createdContexts[0];
+
+    // 1. Grok speaks -> Codex WebRTC micTrack is gated off
+    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(codexTrack.enabled).toBe(false);
+
+    // Transcript completes while buffer source is still active; when source ends, micTrack must restore
+    ctx.currentTime = 10;
+    wsGrok.emitJson({ type: "response.output_audio_transcript.done", transcript: "Done speaking." });
+    expect(codexTrack.enabled).toBe(false);
+    const firstSource = ctx.bufferSources[0];
+    firstSource.onended?.();
+    expect(codexTrack.enabled).toBe(true);
+
+    // 2. Grok speaks again -> triggerAgent(codex) interrupts Grok and restores Codex micTrack
+    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(codexTrack.enabled).toBe(false);
+    engine.triggerAgent("agent-codex", "Your turn.");
+    expect(codexTrack.enabled).toBe(true);
+
+    // 3. Grok's cancelled turn finishes, Grok speaks again -> injectContextUpdate interrupts Grok and restores Codex micTrack
+    wsGrok.emitJson({ type: "response.done" });
+    engine.interruptAll();
+    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(codexTrack.enabled).toBe(false);
+    engine.injectContextUpdate("New T3 update.", "agent-grok");
+    expect(codexTrack.enabled).toBe(true);
+
+    // 4. Grok speaks again -> Grok leaves mid-speech -> teardownSession restores Codex micTrack
+    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(codexTrack.enabled).toBe(false);
+    engine.leaveAgent("agent-grok");
+    expect(codexTrack.enabled).toBe(true);
+
+    engine.disconnectAll();
+  });
+
+  test("executes all 5 T3 tools for Grok/Codex and Gemini Live with default environmentId fallback", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    const sentCalls: Array<{ agentId: string; text: string; opts?: { threadId?: string; environmentId?: string } }> = [];
+    const seenEnvs: { projects?: string; threads?: string; read: Array<string | undefined> } = { read: [] };
+    const apiClient: VoiceRoomApiClientLike = {
+      ...makeMockApiClient(),
+      getVoiceT3Projects: async (params) => {
+        seenEnvs.projects = params?.environmentId;
+        return {
+          configured: true,
+          projects: [{ id: "proj-1", name: "AiSwitcher" }],
+        };
+      },
+      getVoiceT3Threads: async (params) => {
+        seenEnvs.threads = params?.environmentId;
+        return {
+          configured: true,
+          threads: [{ id: "thr-1", title: "Voice room", projectId: "proj-1" }],
+        };
+      },
+      getVoiceT3Thread: async (id, params) => {
+        seenEnvs.read.push(params?.environmentId);
+        return {
+          configured: true,
+          thread: { id, title: "Voice room", messages: [{ id: "m1", role: "user", text: "hi" }] },
+          messages: [{ id: "m1", role: "user", text: "hi" }],
+        };
+      },
+      createVoiceT3Thread: async (body) => ({
+        ok: true,
+        thread: { id: "thr-2", title: body.title, projectId: body.projectId },
+        createdAt: "2026-12-08T00:00:00Z",
+      }),
+    };
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => undefined,
+        onError: () => undefined,
+        onUserTranscript: () => undefined,
+        onAssistantTranscript: () => undefined,
+        onToolSendToThread: async (agentId, text, opts) => {
+          sentCalls.push({ agentId, text, opts });
+          return { ok: true, detail: "Sent" };
+        },
+        getDefaultEnvironmentId: () => "env-selected",
+        onAnalysersReady: () => undefined,
+      },
+      apiClient,
+    );
+
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "direct" });
+    await engine.joinAgent({ agent: gem, instructions: "M", micMode: "open", muted: false, roomMode: "direct" });
+
+    const [wsGrok, wsGem] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+    wsGrok.sent = [];
+    wsGem.sent = [];
+
+    // Grok calls list_projects and create_thread (omitting environmentId -> defaults to "env-selected")
+    wsGrok.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "c1",
+      name: "list_projects",
+      arguments: JSON.stringify({}),
+    });
+    wsGrok.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "c2",
+      name: "create_thread",
+      arguments: JSON.stringify({ projectId: "proj-1", title: "New task" }),
+    });
+
+    // Gemini calls list_threads (omitting environmentId), read_thread (omitted + explicit), send_to_thread
+    wsGem.emitJson({
+      toolCall: {
+        functionCalls: [
+          { id: "g1", name: "list_threads", args: { projectId: "proj-1" } },
+          { id: "g2", name: "read_thread", args: { threadId: "thr-1" } },
+          { id: "g2b", name: "read_thread", args: { threadId: "thr-1", environmentId: "env-explicit" } },
+          { id: "g3", name: "send_to_thread", args: { threadId: "thr-1", message: "Ship it" } },
+        ],
+      },
+    });
+
+    await Bun.sleep(20);
+
+    const grokOutputs = wsGrok.sent.filter((m) => m.type === "conversation.item.create");
+    expect(grokOutputs).toHaveLength(2);
+    expect(JSON.stringify(grokOutputs[0])).toContain("AiSwitcher");
+    expect(JSON.stringify(grokOutputs[1])).toContain("thr-2");
+
+    const gemReplies = wsGem.sent.filter((m) => "toolResponse" in m);
+    expect(gemReplies).toHaveLength(4);
+    expect(JSON.stringify(gemReplies[0])).toContain("Voice room");
+    expect(JSON.stringify(gemReplies[1])).toContain("hi");
+    expect(seenEnvs).toEqual({
+      projects: "env-selected",
+      threads: "env-selected",
+      read: ["env-selected", "env-explicit"],
+    });
+    expect(sentCalls).toEqual([
+      { agentId: "agent-gem", text: "Ship it", opts: { threadId: "thr-1", environmentId: "env-selected" } },
+    ]);
+
+    engine.disconnectAll();
   });
 });
