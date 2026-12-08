@@ -9,6 +9,7 @@ import {
   isTextOnlyGeminiLiveModel,
   MAX_AGENT_HOPS,
   ROUND_TABLE_COOLDOWN_MS,
+  truncateTranscriptAtSpokenPosition,
   VOICE_T3_TOOLS,
   type MicMode,
   type RoomMode,
@@ -20,11 +21,27 @@ import {
 
 export { buildCodexSessionUpdate, buildGrokSessionUpdate, MAX_AGENT_HOPS, ROUND_TABLE_COOLDOWN_MS };
 
+export interface VoicePlaybackProgress {
+  agentId: string;
+  spokenMs: number;
+  totalAudioMs: number | null;
+  spokenRatio: number;
+  spokenCharIndex?: number;
+  isSpeaking: boolean;
+}
+
 export interface VoiceRoomCallbacks {
   onSnapshotChange: (snapshot: VoiceRoomSnapshot) => void;
   onError: (agentId: string, agentName: string, message: string) => void;
   onUserTranscript: (text: string) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
+  onPlaybackProgress?: (progress: VoicePlaybackProgress) => void;
+  onAssistantInterrupted?: (
+    agentId: string,
+    truncatedText: string,
+    spokenCharIndex: number,
+    alreadyFinalized: boolean,
+  ) => void;
   onToolSendToThread: (
     agentId: string,
     text: string,
@@ -126,12 +143,24 @@ interface AgentSession {
   webrtcSilenceSince: number;
   assistantDraft: string;
   pendingFinalTranscript: string | null;
+  lastFinalizedTranscript: string | null;
   pcmRate: number | null;
   onPcmChunk: ((pcm16Base64: string) => void) | null;
   suppressedTurn: boolean;
   setupComplete: boolean;
   micTrack: MediaStreamTrack | null;
   ownsMicTrack: boolean;
+  hasActiveResponse: boolean;
+  currentAssistantItemId: string | null;
+  playbackStartAudioTime: number | null;
+  webrtcPlaybackStartWallMs: number | null;
+  totalQueuedAudioMs: number;
+  playbackProgressTimer: number | null;
+  ttsUtterance: SpeechSynthesisUtterance | null;
+  ttsSpokenCharIndex: number | undefined;
+  ttsTextLength: number;
+  textOnlyGemini: boolean;
+  audioPlayedForTurn: boolean;
 }
 
 export class VoiceRoomEngine {
@@ -295,7 +324,7 @@ export class VoiceRoomEngine {
 
   private isAnyAgentSpeaking(): boolean {
     for (const s of this.sessions.values()) {
-      if (!s.closed && (s.state === "speaking" || s.webrtcSpeaking || s.activeSources.size > 0)) {
+      if (!s.closed && (s.state === "speaking" || s.webrtcSpeaking || s.activeSources.size > 0 || s.ttsUtterance !== null)) {
         return true;
       }
     }
@@ -305,7 +334,14 @@ export class VoiceRoomEngine {
   private shouldForwardMicToSession(session: AgentSession): boolean {
     if (!this.canTransmitMic()) return false;
     if (this.micMode === "ptt" && this.pttPressed) return true;
-    if (this.isAnyAgentSpeaking() && session.agent.id !== this.speakingAgentId) {
+    const isThisSessionSpeaking =
+      session.agent.id === this.speakingAgentId ||
+      session.state === "speaking" ||
+      session.webrtcSpeaking ||
+      session.activeSources.size > 0 ||
+      session.ttsUtterance !== null;
+    if (isThisSessionSpeaking) return true;
+    if (this.isAnyAgentSpeaking()) {
       return false;
     }
     return true;
@@ -354,12 +390,24 @@ export class VoiceRoomEngine {
       webrtcSilenceSince: 0,
       assistantDraft: "",
       pendingFinalTranscript: null,
+      lastFinalizedTranscript: null,
       pcmRate: null,
       onPcmChunk: null,
       suppressedTurn: false,
       setupComplete: false,
       micTrack: null,
       ownsMicTrack: false,
+      hasActiveResponse: false,
+      currentAssistantItemId: null,
+      playbackStartAudioTime: null,
+      webrtcPlaybackStartWallMs: null,
+      totalQueuedAudioMs: 0,
+      playbackProgressTimer: null,
+      ttsUtterance: null,
+      ttsSpokenCharIndex: undefined,
+      ttsTextLength: 0,
+      textOnlyGemini: false,
+      audioPlayedForTurn: false,
     };
     const gen = session.connectGen;
     this.sessions.set(agent.id, session);
@@ -429,18 +477,19 @@ export class VoiceRoomEngine {
     this.speakingAgentId = null;
 
     for (const session of this.getActiveLiveSessions()) {
-      const wasActive = session.state === "speaking" || session.state === "thinking";
-      this.stopAgentPlayback(session);
-      this.cancelAgentResponse(session);
+      const wasActive =
+        session.state === "speaking" ||
+        session.state === "thinking" ||
+        session.activeSources.size > 0 ||
+        session.webrtcSpeaking ||
+        session.ttsUtterance !== null;
       if (wasActive) {
-        session.suppressedTurn = true;
-        if (session.outputGain) {
-          session.outputGain.gain.value = 0;
-        }
-        session.assistantDraft = "";
-        session.pendingFinalTranscript = null;
+        this.handleAgentBargeIn(session, { fromManualInterrupt: true, skipSnapshot: true });
+      } else {
+        this.stopAgentPlayback(session);
+        this.cancelAgentResponse(session);
+        session.state = "listening";
       }
-      session.state = "listening";
     }
     this.syncTrackEnabled();
     this.emitSnapshot();
@@ -647,11 +696,221 @@ export class VoiceRoomEngine {
   }
 
   private cancelAgentResponse(session: AgentSession): void {
-    if (session.closed) return;
+    if (session.closed || !session.hasActiveResponse) return;
+    session.hasActiveResponse = false;
     if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
       session.dc.send(JSON.stringify({ type: "response.cancel" }));
     } else if (session.agent.provider === "grok" && session.ws?.readyState === WebSocket.OPEN) {
       session.ws.send(JSON.stringify({ type: "response.cancel" }));
+    }
+  }
+
+  private truncateAgentItem(session: AgentSession, itemId: string, audioEndMs: number): void {
+    if (session.closed || !itemId) return;
+    const payload = JSON.stringify({
+      type: "conversation.item.truncate",
+      item_id: itemId,
+      content_index: 0,
+      audio_end_ms: Math.max(0, Math.round(audioEndMs)),
+    });
+    if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
+      session.dc.send(payload);
+    } else if (session.agent.provider === "grok" && session.ws?.readyState === WebSocket.OPEN) {
+      session.ws.send(payload);
+    }
+  }
+
+  private getElapsedPlaybackMs(session: AgentSession): number {
+    if (this.audioCtx && session.playbackStartAudioTime !== null) {
+      const elapsed = Math.max(0, Math.round((this.audioCtx.currentTime - session.playbackStartAudioTime) * 1000));
+      if (session.totalQueuedAudioMs > 0) {
+        return Math.min(elapsed, Math.round(session.totalQueuedAudioMs));
+      }
+      if (elapsed > 0) {
+        return elapsed;
+      }
+    }
+    if (session.webrtcPlaybackStartWallMs !== null) {
+      return Math.max(0, Date.now() - session.webrtcPlaybackStartWallMs);
+    }
+    return 0;
+  }
+
+  private getSpokenRatio(session: AgentSession): number {
+    if (session.ttsSpokenCharIndex !== undefined && session.ttsTextLength > 0) {
+      return Math.max(0, Math.min(1, session.ttsSpokenCharIndex / session.ttsTextLength));
+    }
+    const elapsedMs = this.getElapsedPlaybackMs(session);
+    if (session.totalQueuedAudioMs > 0) {
+      return Math.max(0, Math.min(1, elapsedMs / session.totalQueuedAudioMs));
+    }
+    const textLen = (session.assistantDraft || session.pendingFinalTranscript || session.lastFinalizedTranscript || "").length;
+    if (elapsedMs > 0 && textLen > 0) {
+      // Estimate ~15 characters per second for streaming WebRTC playback without known total duration.
+      const estimatedChars = (elapsedMs / 1000) * 15;
+      return Math.max(0, Math.min(0.95, estimatedChars / textLen));
+    }
+    return 0;
+  }
+
+  private emitPlaybackProgress(session: AgentSession, isSpeaking: boolean): void {
+    if (!this.callbacks.onPlaybackProgress) return;
+    const spokenMs = this.getElapsedPlaybackMs(session);
+    const totalAudioMs = session.totalQueuedAudioMs > 0 ? Math.round(session.totalQueuedAudioMs) : null;
+    const spokenRatio = isSpeaking ? this.getSpokenRatio(session) : 1;
+    const activeText = session.assistantDraft || session.pendingFinalTranscript || session.lastFinalizedTranscript || "";
+    const spokenCharIndex =
+      session.ttsSpokenCharIndex !== undefined
+        ? session.ttsSpokenCharIndex
+        : activeText.length > 0
+          ? Math.round(spokenRatio * activeText.length)
+          : undefined;
+    this.callbacks.onPlaybackProgress({
+      agentId: session.agent.id,
+      spokenMs,
+      totalAudioMs,
+      spokenRatio,
+      spokenCharIndex,
+      isSpeaking,
+    });
+  }
+
+  private startPlaybackProgressMonitor(session: AgentSession): void {
+    if (session.playbackProgressTimer !== null) return;
+    session.playbackProgressTimer = window.setInterval(() => {
+      if (session.closed) {
+        this.stopPlaybackProgressMonitor(session);
+        return;
+      }
+      if (session.state !== "speaking" && !session.webrtcSpeaking && session.activeSources.size === 0 && !session.ttsUtterance) {
+        this.stopPlaybackProgressMonitor(session);
+        return;
+      }
+      this.emitPlaybackProgress(session, true);
+    }, 60);
+  }
+
+  private stopPlaybackProgressMonitor(session: AgentSession): void {
+    if (session.playbackProgressTimer !== null) {
+      window.clearInterval(session.playbackProgressTimer);
+      session.playbackProgressTimer = null;
+    }
+  }
+
+  private speakTextFallback(session: AgentSession, text: string): boolean {
+    if (
+      session.closed ||
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window) ||
+      !window.speechSynthesis ||
+      typeof SpeechSynthesisUtterance === "undefined"
+    ) {
+      return false;
+    }
+    const clean = text.trim();
+    if (!clean) return false;
+    if (!this.claimOrQueueFloor(session)) return false;
+
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore speechSynthesis cancel errors in restricted environments
+    }
+
+    const utterance = new SpeechSynthesisUtterance(clean);
+    session.ttsUtterance = utterance;
+    session.ttsSpokenCharIndex = 0;
+    session.ttsTextLength = clean.length;
+    session.playbackStartAudioTime = this.audioCtx ? this.audioCtx.currentTime : null;
+    session.webrtcPlaybackStartWallMs = Date.now();
+    session.state = "speaking";
+    this.syncTrackEnabled();
+    this.emitSnapshot();
+    this.emitPlaybackProgress(session, true);
+
+    utterance.onboundary = (ev) => {
+      if (session.closed || session.ttsUtterance !== utterance) return;
+      if (typeof ev.charIndex === "number" && Number.isFinite(ev.charIndex)) {
+        session.ttsSpokenCharIndex = Math.max(0, Math.min(clean.length, ev.charIndex));
+        this.emitPlaybackProgress(session, true);
+      }
+    };
+
+    const finishTts = () => {
+      if (session.ttsUtterance !== utterance) return;
+      session.ttsUtterance = null;
+      session.ttsSpokenCharIndex = clean.length;
+      if (!session.closed) {
+        this.emitPlaybackProgress(session, false);
+        this.finishAgentSpeaking(session);
+      }
+    };
+    utterance.onend = finishTts;
+    utterance.onerror = finishTts;
+
+    window.speechSynthesis.speak(utterance);
+    return true;
+  }
+
+  private handleAgentBargeIn(
+    session: AgentSession,
+    opts?: { fromManualInterrupt?: boolean; skipSnapshot?: boolean },
+  ): void {
+    if (session.closed) return;
+    const audioEndMs = this.getElapsedPlaybackMs(session);
+    const spokenRatio = this.getSpokenRatio(session);
+    const spokenCharIndex = session.ttsSpokenCharIndex;
+    const itemId = session.currentAssistantItemId;
+    const draftText = session.assistantDraft || session.pendingFinalTranscript || session.lastFinalizedTranscript || "";
+    const wasAlreadyFinalized =
+      !session.assistantDraft && Boolean(session.pendingFinalTranscript || session.lastFinalizedTranscript);
+    const wasGenerating = session.hasActiveResponse;
+
+    this.stopAgentPlayback(session);
+
+    if (itemId) {
+      this.truncateAgentItem(session, itemId, audioEndMs);
+    }
+    if (wasGenerating) {
+      this.cancelAgentResponse(session);
+    }
+
+    if (opts?.fromManualInterrupt || wasGenerating) {
+      session.suppressedTurn = true;
+      if (session.outputGain) {
+        session.outputGain.gain.value = 0;
+      }
+    }
+
+    session.assistantDraft = "";
+    session.pendingFinalTranscript = null;
+    session.lastFinalizedTranscript = null;
+    session.currentAssistantItemId = null;
+
+    if (draftText.trim()) {
+      const truncated = truncateTranscriptAtSpokenPosition(draftText.trim(), spokenRatio, spokenCharIndex);
+      this.callbacks.onAssistantInterrupted?.(session.agent.id, truncated, truncated.length, wasAlreadyFinalized);
+    }
+
+    this.callbacks.onPlaybackProgress?.({
+      agentId: session.agent.id,
+      spokenMs: audioEndMs,
+      totalAudioMs: null,
+      spokenRatio: 1,
+      isSpeaking: false,
+    });
+
+    session.state = "listening";
+    if (this.speakingAgentId === session.agent.id) {
+      this.speakingAgentId = null;
+    }
+    this.clearRoundTableTimer();
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+
+    if (!opts?.skipSnapshot) {
+      this.syncTrackEnabled();
+      this.emitSnapshot();
     }
   }
 
@@ -660,6 +919,7 @@ export class VoiceRoomEngine {
       window.clearTimeout(session.speakingResetTimer);
       session.speakingResetTimer = null;
     }
+    this.stopPlaybackProgressMonitor(session);
     for (const src of session.activeSources) {
       try {
         src.stop();
@@ -668,7 +928,26 @@ export class VoiceRoomEngine {
       }
     }
     session.activeSources.clear();
+    if (
+      (session.ttsUtterance !== null || session.agent.provider === "gemini") &&
+      typeof window !== "undefined" &&
+      "speechSynthesis" in window &&
+      window.speechSynthesis
+    ) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore speechSynthesis cancel errors
+      }
+    }
+    session.ttsUtterance = null;
+    session.ttsSpokenCharIndex = undefined;
+    session.ttsTextLength = 0;
     session.nextPlayTime = 0;
+    session.playbackStartAudioTime = null;
+    session.webrtcPlaybackStartWallMs = null;
+    session.totalQueuedAudioMs = 0;
+    session.audioPlayedForTurn = false;
     session.webrtcSpeaking = false;
     session.webrtcSilenceSince = 0;
   }
@@ -989,14 +1268,22 @@ export class VoiceRoomEngine {
 
     const now = this.audioCtx.currentTime;
     const startAt = Math.max(now + 0.02, session.nextPlayTime);
+    if (session.playbackStartAudioTime === null) {
+      session.playbackStartAudioTime = startAt;
+      session.totalQueuedAudioMs = 0;
+    }
     source.start(startAt);
     session.nextPlayTime = startAt + audioBuffer.duration;
+    session.totalQueuedAudioMs += audioBuffer.duration * 1000;
+    session.audioPlayedForTurn = true;
 
     if (session.state !== "speaking") {
       session.state = "speaking";
       this.syncTrackEnabled();
       this.emitSnapshot();
     }
+    this.startPlaybackProgressMonitor(session);
+    this.emitPlaybackProgress(session, true);
 
     if (session.speakingResetTimer !== null) window.clearTimeout(session.speakingResetTimer);
     const remainingMs = Math.max(250, Math.round((session.nextPlayTime - now) * 1000) + 180);
@@ -1030,9 +1317,13 @@ export class VoiceRoomEngine {
         if (!session.webrtcSpeaking) {
           if (!this.claimOrQueueFloor(session)) return;
           session.webrtcSpeaking = true;
+          session.playbackStartAudioTime = this.audioCtx ? this.audioCtx.currentTime : null;
+          session.webrtcPlaybackStartWallMs = Date.now();
           session.state = "speaking";
           this.syncTrackEnabled();
           this.emitSnapshot();
+          this.startPlaybackProgressMonitor(session);
+          this.emitPlaybackProgress(session, true);
         }
       } else if (session.suppressedTurn) {
         const now = Date.now();
@@ -1058,6 +1349,14 @@ export class VoiceRoomEngine {
 
   private finishAgentSpeaking(session: AgentSession): void {
     if (session.closed) return;
+    this.stopPlaybackProgressMonitor(session);
+    this.emitPlaybackProgress(session, false);
+    session.playbackStartAudioTime = null;
+    session.webrtcPlaybackStartWallMs = null;
+    session.totalQueuedAudioMs = 0;
+    session.audioPlayedForTurn = false;
+    session.currentAssistantItemId = null;
+    session.lastFinalizedTranscript = null;
     const wasSpeaker = this.speakingAgentId === session.agent.id;
     session.state = "listening";
     if (wasSpeaker) {
@@ -1078,15 +1377,19 @@ export class VoiceRoomEngine {
     const clean = finalText.trim();
     if (!clean || session.suppressedTurn) return;
 
+    session.lastFinalizedTranscript = clean;
     this.callbacks.onAssistantTranscript(session.agent.id, clean, true);
 
     const hasQueuedPcm = Boolean(this.audioCtx && session.nextPlayTime > this.audioCtx.currentTime + 0.08);
-    if (hasQueuedPcm || session.webrtcSpeaking) {
+    if (hasQueuedPcm || session.webrtcSpeaking || session.ttsUtterance !== null) {
       // Wait for audio to finish playing before advancing the speaker queue
       session.pendingFinalTranscript = clean;
       return;
     }
 
+    session.lastFinalizedTranscript = null;
+    session.currentAssistantItemId = null;
+    this.emitPlaybackProgress(session, false);
     session.state = "listening";
     if (this.speakingAgentId === session.agent.id) {
       this.lastSpeakerId = session.agent.id;
@@ -1401,6 +1704,7 @@ export class VoiceRoomEngine {
     ws.onopen = () => {
       if (session.closed || gen !== session.connectGen) return;
       const textOnly = isTextOnlyGeminiLiveModel(remoteSession.model);
+      session.textOnlyGemini = textOnly;
       ws.send(
         JSON.stringify({
           setup: {
@@ -1460,6 +1764,17 @@ export class VoiceRoomEngine {
       }
       const serverContent = msg.serverContent as Record<string, unknown> | undefined;
       if (serverContent) {
+        if (serverContent.interrupted === true) {
+          const isSpeakingOrBusy =
+            this.speakingAgentId === session.agent.id ||
+            session.state === "speaking" ||
+            session.state === "thinking" ||
+            session.activeSources.size > 0 ||
+            session.ttsUtterance !== null;
+          if (isSpeakingOrBusy) {
+            this.handleAgentBargeIn(session);
+          }
+        }
         const modelTurn = serverContent.modelTurn as { parts?: Array<Record<string, unknown>> } | undefined;
         if (Array.isArray(modelTurn?.parts)) {
           for (const part of modelTurn.parts) {
@@ -1480,12 +1795,18 @@ export class VoiceRoomEngine {
         }
         const inputTranscript = (serverContent.inputTranscription as { text?: string } | undefined)?.text;
         if (typeof inputTranscript === "string" && inputTranscript.trim()) {
+          if (session.state === "speaking" || session.ttsUtterance !== null || session.activeSources.size > 0) {
+            this.handleAgentBargeIn(session);
+          }
           this.handleUserTranscript(inputTranscript);
         }
         if (serverContent.turnComplete) {
           const finalText = session.assistantDraft.trim();
           session.assistantDraft = "";
           if (finalText) {
+            if (session.textOnlyGemini && !session.audioPlayedForTurn && !session.suppressedTurn) {
+              this.speakTextFallback(session, finalText);
+            }
             this.onAgentTranscriptFinal(session, finalText);
           }
           if (session.suppressedTurn) {
@@ -1668,7 +1989,16 @@ export class VoiceRoomEngine {
       if (this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id) {
         return;
       }
-      if (this.speakingAgentId === session.agent.id && session.state === "speaking") {
+      const isThisSessionBusy =
+        this.speakingAgentId === session.agent.id ||
+        session.state === "speaking" ||
+        session.state === "thinking" ||
+        session.activeSources.size > 0 ||
+        session.webrtcSpeaking;
+      if (isThisSessionBusy) {
+        // Full-duplex conversational barge-in: immediately cut off local audio, truncate model context,
+        // cancel only if a response is still actively generating, and return cleanly to listening.
+        this.handleAgentBargeIn(session);
         return;
       }
       this.clearRoundTableTimer();
@@ -1687,17 +2017,30 @@ export class VoiceRoomEngine {
       if (this.speakingAgentId === session.agent.id && session.state === "speaking") {
         return;
       }
+      if (session.suppressedTurn && this.speakingAgentId === null) {
+        session.suppressedTurn = false;
+        if (session.outputGain) session.outputGain.gain.value = 1;
+      }
       if (this.roomMode === "round-table" || this.getActiveLiveSessions().length <= 1) {
         session.state = "thinking";
         this.emitSnapshot();
       }
     } else if (type === "response.created") {
+      session.hasActiveResponse = true;
+      session.currentAssistantItemId = null;
+      session.lastFinalizedTranscript = null;
       if (session.suppressedTurn) return;
       if (this.claimOrQueueFloor(session)) {
         session.state = "thinking";
         this.emitSnapshot();
       }
-    } else if (type === "response.done" || type === "response.cancelled") {
+    } else if (type === "response.output_item.added") {
+      const item = msg.item as { id?: unknown; role?: unknown; type?: unknown } | undefined;
+      if (typeof item?.id === "string" && item.id.length > 0 && item.type !== "function_call") {
+        session.currentAssistantItemId = item.id;
+      }
+    } else if (type === "response.done" || type === "response.cancelled" || type === "response.canceled") {
+      session.hasActiveResponse = false;
       if (session.suppressedTurn) {
         session.suppressedTurn = false;
         session.assistantDraft = "";
@@ -1711,16 +2054,25 @@ export class VoiceRoomEngine {
       (type === "response.output_audio.delta" || type === "response.audio.delta") &&
       typeof msg.delta === "string"
     ) {
+      if (typeof msg.item_id === "string" && msg.item_id.length > 0) {
+        session.currentAssistantItemId = msg.item_id;
+      }
       this.playPcm16Chunk(session, msg.delta, 24_000);
     } else if (
       (type === "response.output_audio_transcript.delta" || type === "response.audio_transcript.delta") &&
       typeof msg.delta === "string"
     ) {
+      if (typeof msg.item_id === "string" && msg.item_id.length > 0) {
+        session.currentAssistantItemId = msg.item_id;
+      }
       if (!session.suppressedTurn) {
         session.assistantDraft += msg.delta;
         this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
       }
     } else if (type === "response.output_audio_transcript.done" || type === "response.audio_transcript.done") {
+      if (typeof msg.item_id === "string" && msg.item_id.length > 0) {
+        session.currentAssistantItemId = msg.item_id;
+      }
       const finalText = typeof msg.transcript === "string" ? msg.transcript : session.assistantDraft;
       session.assistantDraft = "";
       if (finalText.trim() && !session.suppressedTurn) {
