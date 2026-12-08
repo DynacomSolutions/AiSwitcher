@@ -25,6 +25,7 @@ import { toast } from "sonner";
 import { AddAgentDialog } from "@/features/voice/AddAgentDialog";
 import {
   buildThreadContextPrompt,
+  computeCaptionHighlight,
   createDefaultAgents,
   FALLBACK_PROVIDERS,
   formatT3DeltaUpdate,
@@ -33,6 +34,7 @@ import {
   roomModeLabel,
   shortModelName,
   stateLabel,
+  type LiveCaptionState,
   type MicMode,
   type RoomMode,
   type VoiceAgentSlot,
@@ -117,7 +119,7 @@ export function VoicePage() {
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
   const [selectedThreadId, setSelectedThreadId] = useState<string>("");
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
-  const [liveCaption, setLiveCaption] = useState<{ speaker?: string; text: string } | null>(null);
+  const [liveCaption, setLiveCaption] = useState<LiveCaptionState | null>(null);
   const [quickSendText, setQuickSendText] = useState<string>("");
   const [sendingToT3, setSendingToT3] = useState(false);
   const [analysers, setAnalysers] = useState<{ input: AnalyserNode | null; output: AnalyserNode | null }>({
@@ -239,6 +241,7 @@ export function VoicePage() {
   const gatewayApps = configQuery.data?.apps ?? [];
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeCaptionSpanRef = useRef<HTMLSpanElement | null>(null);
   const dragStateRef = useRef<{
     panel: DesktopPanelId;
     pointerId: number;
@@ -481,7 +484,7 @@ export function VoicePage() {
         setErrorBanner(`${agentName}: ${msg}`);
       },
       onUserTranscript: (text) => {
-        setLiveCaption({ speaker: "You", text });
+        setLiveCaption({ speaker: "You", text, isSpeaking: false });
         setTranscript((prev) => [
           ...prev,
           {
@@ -494,7 +497,20 @@ export function VoicePage() {
       },
       onAssistantTranscript: (agentId, text, isFinal) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
-        setLiveCaption({ speaker: speaker?.name ?? "Agent", text });
+        setLiveCaption((prev) => {
+          const sameSpeakingTurn = prev?.agentId === agentId && prev.isSpeaking === true;
+          return {
+            speaker: speaker?.name ?? "Agent",
+            agentId,
+            text,
+            isSpeaking: !isFinal ? true : sameSpeakingTurn,
+            isInterrupted: false,
+            spokenRatio: sameSpeakingTurn ? prev.spokenRatio : isFinal ? 1 : 0,
+            spokenCharIndex: sameSpeakingTurn ? prev.spokenCharIndex : isFinal ? text.length : 0,
+            spokenMs: sameSpeakingTurn ? prev.spokenMs : undefined,
+            totalAudioMs: sameSpeakingTurn ? prev.totalAudioMs : undefined,
+          };
+        });
         if (!isFinal) return;
         setTranscript((prev) => [
           ...prev,
@@ -510,6 +526,56 @@ export function VoicePage() {
             paletteId: speaker?.paletteId,
           },
         ]);
+      },
+      onPlaybackProgress: (progress) => {
+        setLiveCaption((prev) => {
+          if (!prev || prev.agentId !== progress.agentId) return prev;
+          return {
+            ...prev,
+            isSpeaking: progress.isSpeaking,
+            spokenRatio: progress.spokenRatio,
+            spokenCharIndex: progress.spokenCharIndex,
+            spokenMs: progress.spokenMs,
+            totalAudioMs: progress.totalAudioMs ?? prev.totalAudioMs,
+          };
+        });
+      },
+      onAssistantInterrupted: (agentId, truncatedText, spokenCharIndex, alreadyFinalized) => {
+        const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        const resolvedAgentId = speaker?.id ?? agentId;
+        setLiveCaption({
+          speaker: speaker?.name ?? "Agent",
+          agentId,
+          text: truncatedText,
+          isSpeaking: false,
+          isInterrupted: true,
+          spokenRatio: 1,
+          spokenCharIndex,
+        });
+        setTranscript((prev) => {
+          if (alreadyFinalized) {
+            for (let i = prev.length - 1; i >= 0; i--) {
+              if (prev[i].role === "assistant" && prev[i].agentId === resolvedAgentId) {
+                const next = [...prev];
+                next[i] = { ...prev[i], text: truncatedText };
+                return next;
+              }
+            }
+          }
+          return [
+            ...prev,
+            {
+              id: makeId("assistant"),
+              role: "assistant",
+              text: truncatedText,
+              createdAt: new Date().toISOString(),
+              agentId: resolvedAgentId,
+              agentName: speaker?.name ?? "Voice Agent",
+              provider: speaker?.provider,
+              paletteId: speaker?.paletteId,
+            },
+          ];
+        });
       },
       onToolSendToThread: async (agentId, text, opts) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
@@ -771,6 +837,25 @@ export function VoicePage() {
     return st === "idle" || st === "error";
   });
 
+  const captionHighlight = useMemo(
+    () =>
+      liveCaption
+        ? computeCaptionHighlight(liveCaption.text, {
+            spokenRatio: liveCaption.spokenRatio,
+            spokenCharIndex: liveCaption.spokenCharIndex,
+            isSpeaking: liveCaption.isSpeaking,
+          })
+        : null,
+    [liveCaption],
+  );
+
+  // Keep the actively spoken caption phrase smoothly scrolled into view inside the caption container
+  useEffect(() => {
+    const el = activeCaptionSpanRef.current;
+    if (!el || !liveCaption?.isSpeaking) return;
+    el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [captionHighlight?.active, captionHighlight?.spokenCharIndex, liveCaption?.isSpeaking]);
+
   const renderT3Selectors = (compact: boolean) =>
     t3Configured ? (
       <div className={cn("flex items-center gap-2", compact ? "flex-wrap" : "flex-col items-stretch gap-2")}>
@@ -1008,7 +1093,7 @@ export function VoicePage() {
           </div>
 
           {/* Live caption strip + room turn prompt */}
-          <div className="flex w-full max-w-xl shrink-0 flex-col items-center gap-1.5 text-center sm:gap-2">
+          <div className="flex w-full max-w-5xl shrink-0 flex-col items-center gap-1.5 sm:gap-2">
             {roomSnapshot.hopsExhausted && roomMode === "round-table" && joinedAgents.length >= 2 ? (
               <button
                 type="button"
@@ -1020,15 +1105,49 @@ export function VoicePage() {
               </button>
             ) : null}
 
-            {liveCaption ? (
-              <p className="pointer-events-auto inline-block max-h-24 max-w-full overflow-y-auto rounded-2xl border border-white/10 bg-zinc-950/70 px-4 py-2 text-sm leading-relaxed break-words text-zinc-100 backdrop-blur-xl">
+            {liveCaption && captionHighlight ? (
+              <div
+                data-slot="voice-live-caption"
+                className="pointer-events-auto w-full max-h-24 overflow-y-auto rounded-2xl border border-white/12 bg-zinc-950/75 px-4 py-2.5 text-left text-sm leading-relaxed break-words text-zinc-100 shadow-lg backdrop-blur-xl sm:max-h-32 sm:px-5 sm:py-3 sm:text-[15px] md:max-h-52 lg:max-h-60"
+              >
                 {liveCaption.speaker ? (
-                  <span className="mr-1.5 font-semibold text-zinc-300">{liveCaption.speaker}:</span>
+                  <span className="mr-2 inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                    {liveCaption.isSpeaking ? (
+                      <span
+                        aria-hidden
+                        className="size-1.5 animate-pulse rounded-full"
+                        style={{ backgroundColor: primaryPalette.primary }}
+                      />
+                    ) : null}
+                    {liveCaption.speaker}:
+                  </span>
                 ) : null}
-                {liveCaption.text}
-              </p>
+                {captionHighlight.spoken ? (
+                  <span data-slot="voice-caption-spoken" className="text-zinc-200">
+                    {captionHighlight.spoken}
+                  </span>
+                ) : null}
+                {captionHighlight.active ? (
+                  <span
+                    ref={activeCaptionSpanRef}
+                    data-slot="voice-caption-active"
+                    className="rounded-md px-1 py-0.5 font-semibold text-white transition-colors"
+                    style={{
+                      backgroundColor: `rgba(${primaryPalette.rgb[0]}, ${primaryPalette.rgb[1]}, ${primaryPalette.rgb[2]}, 0.34)`,
+                      boxShadow: `0 0 12px ${primaryPalette.glow}`,
+                    }}
+                  >
+                    {captionHighlight.active}
+                  </span>
+                ) : null}
+                {captionHighlight.upcoming ? (
+                  <span data-slot="voice-caption-upcoming" className="text-zinc-400/75">
+                    {captionHighlight.upcoming}
+                  </span>
+                ) : null}
+              </div>
             ) : (
-              <p className="text-xs text-zinc-400">
+              <p className="text-center text-xs text-zinc-400">
                 {isAnyConnected
                   ? roomMode === "direct"
                     ? "All joined agents are listening. Tap any agent pill or say its name to speak."

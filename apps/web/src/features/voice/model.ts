@@ -27,7 +27,7 @@ export interface ServerVadConfig {
 export const CALM_SERVER_VAD: ServerVadConfig = {
   type: "server_vad",
   silence_duration_ms: 950,
-  interrupt_response: false,
+  interrupt_response: true,
 };
 
 export interface VoiceToolDefinition {
@@ -263,6 +263,138 @@ export interface VoiceTranscriptItem {
   model?: string;
   paletteId?: string;
   sentToT3?: boolean;
+}
+
+export interface LiveCaptionState {
+  speaker?: string;
+  agentId?: string;
+  text: string;
+  isSpeaking?: boolean;
+  isInterrupted?: boolean;
+  /** Fraction of the current utterance spoken so far in [0, 1]. */
+  spokenRatio?: number;
+  /** Character index in `text` currently being spoken (exact when known, or derived from spokenRatio). */
+  spokenCharIndex?: number;
+  /** Elapsed playback milliseconds for the current speaking turn. */
+  spokenMs?: number;
+  /** Total queued audio milliseconds for the current speaking turn, when known. */
+  totalAudioMs?: number;
+}
+
+export interface CaptionHighlightSegments {
+  spoken: string;
+  active: string;
+  upcoming: string;
+  spokenCharIndex: number;
+}
+
+export function computeCaptionHighlight(
+  text: string,
+  opts: {
+    spokenRatio?: number;
+    spokenCharIndex?: number;
+    isSpeaking?: boolean;
+  } = {},
+): CaptionHighlightSegments {
+  if (!text) {
+    return { spoken: "", active: "", upcoming: "", spokenCharIndex: 0 };
+  }
+
+  const hasExplicitIndex = typeof opts.spokenCharIndex === "number" && Number.isFinite(opts.spokenCharIndex);
+  const hasExplicitRatio = typeof opts.spokenRatio === "number" && Number.isFinite(opts.spokenRatio);
+
+  if (!hasExplicitIndex && !hasExplicitRatio) {
+    return { spoken: text, active: "", upcoming: "", spokenCharIndex: text.length };
+  }
+
+  const clampedIndex = hasExplicitIndex
+    ? Math.max(0, Math.min(text.length, Math.round(opts.spokenCharIndex!)))
+    : Math.max(0, Math.min(text.length, Math.round(Math.max(0, Math.min(1, opts.spokenRatio!)) * text.length)));
+
+  if (!opts.isSpeaking && clampedIndex >= text.length) {
+    return { spoken: text, active: "", upcoming: "", spokenCharIndex: text.length };
+  }
+
+  const words: Array<{ start: number; end: number }> = [];
+  const wordRe = /\S+/g;
+  let match: RegExpExecArray | null = wordRe.exec(text);
+  while (match !== null) {
+    words.push({ start: match.index, end: match.index + match[0].length });
+    match = wordRe.exec(text);
+  }
+
+  if (words.length === 0) {
+    return { spoken: text, active: "", upcoming: "", spokenCharIndex: clampedIndex };
+  }
+
+  let wordIdx = 0;
+  for (let i = 0; i < words.length; i++) {
+    if (clampedIndex >= words[i].start) {
+      wordIdx = i;
+    } else {
+      break;
+    }
+  }
+
+  // Highlight a short 1-3 word phrase starting at the current spoken word, stopping at sentence boundaries.
+  let endWordIdx = wordIdx;
+  const maxPhraseWords = 3;
+  const maxPhraseChars = 28;
+  while (
+    endWordIdx + 1 < words.length &&
+    endWordIdx - wordIdx + 1 < maxPhraseWords &&
+    !/[.!?;:]$/.test(text.slice(words[endWordIdx].start, words[endWordIdx].end)) &&
+    words[endWordIdx + 1].end - words[wordIdx].start <= maxPhraseChars
+  ) {
+    endWordIdx += 1;
+  }
+
+  const activeStart = words[wordIdx].start;
+  const activeEnd = words[endWordIdx].end;
+
+  return {
+    spoken: text.slice(0, activeStart),
+    active: text.slice(activeStart, activeEnd),
+    upcoming: text.slice(activeEnd),
+    spokenCharIndex: clampedIndex,
+  };
+}
+
+export function truncateTranscriptAtSpokenPosition(
+  text: string,
+  spokenRatio?: number,
+  spokenCharIndex?: number,
+): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+
+  const hasIndex = typeof spokenCharIndex === "number" && Number.isFinite(spokenCharIndex);
+  const hasRatio = typeof spokenRatio === "number" && Number.isFinite(spokenRatio);
+  if (!hasIndex && !hasRatio) {
+    return `${trimmed} [interrupted]`;
+  }
+
+  const rawCut = hasIndex
+    ? Math.max(0, Math.min(trimmed.length, Math.round(spokenCharIndex!)))
+    : Math.max(0, Math.min(trimmed.length, Math.round(Math.max(0, Math.min(1, spokenRatio!)) * trimmed.length)));
+
+  if (rawCut >= trimmed.length) {
+    return trimmed;
+  }
+  if (rawCut <= 0) {
+    return "[interrupted]";
+  }
+
+  // Advance to the end of the current word so we never cut mid-word.
+  let cut = rawCut;
+  while (cut < trimmed.length && !/\s/.test(trimmed[cut])) {
+    cut += 1;
+  }
+
+  const spokenPart = trimmed.slice(0, cut).trimEnd();
+  if (!spokenPart) return "[interrupted]";
+  if (cut >= trimmed.length) return spokenPart;
+  return `${spokenPart}... [interrupted]`;
 }
 
 export const AURA_PALETTES: readonly AuraPalette[] = [
