@@ -6,6 +6,7 @@ import { geminiAdapter } from "./gemini.ts";
 import { grokAdapter } from "./grok.ts";
 import { grokbuildAdapter } from "./grokbuild.ts";
 import { kimiAdapter } from "./kimi.ts";
+import { localllmAdapter } from "./localllm.ts";
 import { opencodeAdapter } from "./opencode.ts";
 import type { ProviderAdapter } from "./shared.ts";
 import { subqAdapter } from "./subq.ts";
@@ -24,6 +25,7 @@ const ADAPTERS: Record<GatewayProvider, ProviderAdapter> = {
   subq: subqAdapter,
   bedrock: bedrockAdapter,
   grokbuild: grokbuildAdapter,
+  localllm: localllmAdapter,
 };
 
 export function adapterFor(provider: GatewayProvider): ProviderAdapter {

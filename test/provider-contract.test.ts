@@ -39,7 +39,7 @@ const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits",
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
-const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", subq: "openai", bedrock: "openai", grokbuild: "cursor" };
+const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", subq: "openai", bedrock: "openai", grokbuild: "cursor", localllm: "openai" };
 
 interface Allowed {
   provider: string;
@@ -86,6 +86,12 @@ export const ALLOWLIST: Allowed[] = [
       browser: "Grok Build runs inside T3's bundled Cursor SDK driver with no standalone browser MCP client file",
     }[cap],
   })),
+  // Local LLM (8 Dec 2026): env-configured cluster-internal llama.cpp service (AIS_LOCAL_LLM_URL) with no user login, limits or swap pools.
+  { provider: "localllm", cap: "limits", date: "2026-12-08", reason: "Local LLM runs on cluster hardware with no vendor quota or limits endpoint" },
+  { provider: "localllm", cap: "page-limits", date: "2026-12-08", reason: "Local LLM runs on cluster hardware with no vendor quota or limits endpoint" },
+  { provider: "localllm", cap: "agent-pool", date: "2026-12-08", reason: "no swap pools: a pool app uses the synthetic cluster identity when AIS_LOCAL_LLM_URL is set" },
+  { provider: "localllm", cap: "page-auth", date: "2026-12-08", reason: "cluster-internal service with no user login or API key; configured via AIS_LOCAL_LLM_URL" },
+  { provider: "localllm", cap: "browser", date: "2026-12-08", reason: "no browser MCP client of its own (the CLI is OpenCode)" },
 ];
 
 interface Cell {
@@ -148,6 +154,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       if (p === "subq") return has("src/identities/subq-key.ts", "writeSubqKey") && has("src/server/app.ts", "/api/auth/subq-key") ? yes("key setup (subq-key)") : no("no key setup");
       if (p === "bedrock") return has("src/server/gateway-registry.ts", "gatewayWriteBedrockKey") && has("src/server/app.ts", "/api/auth/bedrock-key") ? yes("key and region setup (bedrock-key)") : no("no key setup");
       if (p === "grokbuild") return has("src/server/gateway-registry.ts", "gatewayWriteGrokbuildKey") && has("src/server/app.ts", "/api/auth/grokbuild-key") ? yes("key setup (grokbuild-key)") : no("no key setup");
+      if (p === "localllm") return has("src/gateway/providers/localllm.ts", "AIS_LOCAL_LLM_URL") ? yes("cluster-internal env (AIS_LOCAL_LLM_URL)") : no("no AIS_LOCAL_LLM_URL configuration");
       if (p === "zai") return has("src/identities/zai-auth.ts", "writeZaiAuthFile") ? yes("key setup (zai-auth)") : no("no key setup");
       if (p === "opencode") return has("src/server/auth.ts", 'credentialPathsForTool("opencode"') && has("src/server/login-specs.ts", "opencode's login prompts") ? yes("terminal handoff, documented") : no("no documented setup");
       return no("no login spec and no key setup");

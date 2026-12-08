@@ -30,6 +30,7 @@ import { memberDir, memberStoreRoot } from "../identities/gateway-members.ts";
 import { BEDROCK_PROVIDER } from "../identities/bedrock-key.ts";
 import { GROKBUILD_PROVIDER } from "../identities/grokbuild-key.ts";
 import { SUBQ_PROVIDER } from "../identities/subq-key.ts";
+import { LOCALLLM_PROVIDER } from "../gateway/providers/localllm.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
 import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
 
@@ -114,6 +115,8 @@ export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
     const root = memberStoreRoot();
     return { path: join(root, GROKBUILD_PROVIDER), file: await loadRegistryFor(GROKBUILD_PROVIDER, root) };
   },
+  // Local LLM: env-configured cluster service; exposes a synthetic "cluster" identity when AIS_LOCAL_LLM_URL is set.
+  localllm: async () => ({ path: "", file: await loadRegistryFor(LOCALLLM_PROVIDER) }),
 };
 
 /** The providers of the gateway list that have no tool config, in gateway order. */

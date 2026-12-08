@@ -14,8 +14,11 @@ const cache = new CredentialCache({ resolveConfigDir: async (provider, identity)
 // Registries point at empty temp files so the cache never reads the real home directory.
 const CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG];
 const saved = CONFIGS.map((c) => c.identitiesJsonPath);
+let savedLocalLlmUrl: string | undefined;
 let isolation = "";
 beforeAll(async () => {
+  savedLocalLlmUrl = process.env.AIS_LOCAL_LLM_URL;
+  process.env.AIS_LOCAL_LLM_URL = "http://localllm.example.invalid:8080/v1";
   isolation = await mkdtemp(join(tmpdir(), "gw-providers-"));
   for (const [i, c] of CONFIGS.entries()) {
     (c as { identitiesJsonPath: string }).identitiesJsonPath = join(isolation, `${i}.json`);
@@ -23,6 +26,8 @@ beforeAll(async () => {
   }
 });
 afterAll(async () => {
+  if (savedLocalLlmUrl === undefined) delete process.env.AIS_LOCAL_LLM_URL;
+  else process.env.AIS_LOCAL_LLM_URL = savedLocalLlmUrl;
   CONFIGS.forEach((c, i) => { (c as { identitiesJsonPath: string }).identitiesJsonPath = saved[i]!; });
   await rm(isolation, { recursive: true, force: true });
 });
@@ -43,6 +48,8 @@ describe("provider adapters", () => {
       bedrock: { authorization: "Bearer SYNTHETIC_FIXTURE-bedrock-key-0001" },
       // Grok Build: ConnectRPC uses the exchanged JWT access token; REST catalog uses the stored API key.
       grokbuild: { authorization: "Bearer SYNTHETIC_FIXTURE-grokbuild-access-0001" },
+      // Local LLM: cluster-internal llama.cpp protected by NetworkPolicy, no upstream auth header.
+      localllm: {},
     };
     for (const provider of Object.keys(expected) as GatewayProvider[]) {
       const cred = await cache.get(provider, "id1");
@@ -51,7 +58,7 @@ describe("provider adapters", () => {
   });
 
   test("gateway token headers are stripped", () => {
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild", "localllm"] as const) {
       const strip = adapterFor(provider).stripRequestHeaders;
       expect(strip).toContain("authorization");
       expect(strip).toContain("x-api-key");
@@ -71,7 +78,7 @@ describe("provider adapters", () => {
     const headers = new Headers({
       Authorization: "x", "X-Api-Key": "x", "API-Key": "x", "X-Goog-Api-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
     });
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild", "localllm"] as const) {
       const copy = new Headers(headers);
       for (const name of adapterFor(provider).stripRequestHeaders) copy.delete(name);
       expect([...copy.keys()]).toEqual(["content-type"]);
@@ -89,6 +96,7 @@ describe("provider adapters", () => {
     expect(adapterFor("gemini").upstreamBase("gemini")).toBe("https://daily-cloudcode-pa.googleapis.com");
     expect(adapterFor("subq").upstreamBase("openai")).toBe("https://api.subq.ai/v1");
     expect(adapterFor("grokbuild").upstreamBase("cursor")).toBe("https://api2.cursor.sh");
+    expect(adapterFor("localllm").upstreamBase("openai")).toBe("http://localllm.example.invalid:8080/v1");
   });
 
   test("unsupported provider and style pairs throw a clear error", () => {
@@ -111,5 +119,9 @@ describe("provider adapters", () => {
     expect(adapterFor("subq").usageStyle("openai", "/chat/completions")).toBe("openai-chat");
     expect(adapterFor("subq").usageStyle("openai", "/systemone")).toBe("openai-responses");
     expect(adapterFor("subq").usageStyle("openai")).toBe("openai-chat");
+    expect(adapterFor("localllm").refreshable).toBe(false);
+    expect(adapterFor("localllm").usageStyle("openai")).toBe("openai-chat");
+    expect(adapterFor("localllm").usageStyle("openai", "/chat/completions")).toBe("openai-chat");
+    expect(adapterFor("localllm").usageStyle("openai", "/v1/responses")).toBe("openai-responses");
   });
 });

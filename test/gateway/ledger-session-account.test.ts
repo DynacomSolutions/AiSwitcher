@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
@@ -15,6 +15,15 @@ import { sessionKeyFromGeminiBody } from "../../src/gateway/session-key.ts";
  */
 const SID = "SYNTHETIC_FIXTURE-session-0001";
 const NOW = new Date("2026-12-05T08:00:00.000Z");
+let savedLocalLlmUrl: string | undefined;
+beforeAll(() => {
+  savedLocalLlmUrl = process.env.AIS_LOCAL_LLM_URL;
+  process.env.AIS_LOCAL_LLM_URL = "http://localllm.example.invalid:8080/v1";
+});
+afterAll(() => {
+  if (savedLocalLlmUrl === undefined) delete process.env.AIS_LOCAL_LLM_URL;
+  else process.env.AIS_LOCAL_LLM_URL = savedLocalLlmUrl;
+});
 const live = (u: number) => ({ status: "live" as const, maxUtilization: u, capturedAt: NOW.toISOString() });
 
 class CapturingStore extends MemoryGatewayStore {
@@ -63,6 +72,7 @@ const CASES: Case[] = [
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", body: geminiEnvelope({ sessionId: SID }), answer: GEMINI_ANSWER },
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", body: geminiEnvelope({ session_id: SID }), answer: GEMINI_ANSWER },
   { provider: "grokbuild", style: "cursor", path: "/agent.v1.AgentService/RunSSE", headers: { "x-request-id": SID }, body: { requestId: SID }, answer: '{"tokenUsage":{"inputTokens":2,"outputTokens":1}}' },
+  { provider: "localllm", style: "openai", path: "/chat/completions", body: { model: "m-synthetic", messages: [], prompt_cache_key: SID }, answer: OPENAI_ANSWER },
 ];
 
 async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ rows: UsageRow[]; logs: Array<Record<string, unknown>> }> {

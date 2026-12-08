@@ -8,6 +8,7 @@
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 //   subq:          `t3-subq-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./subq.ts`); display name `<Identity> (SubQ)`
+//   localllm:      `t3-localllm-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./localllm.ts`); display name `<Identity> (Local LLM)`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 import { GATEWAY_PROVIDERS, type GatewayProvider } from "../../gateway/types.ts";
@@ -30,7 +31,7 @@ export interface GatewayApp {
   models?: readonly string[];
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity" | "opencode-subq";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity" | "opencode-subq" | "opencode-localllm";
 
 /** T3 Code provider driver written into settings.json. */
 export type T3DriverName = "claudeAgent" | "codex" | "antigravity" | "grok" | "opencode" | "acpRegistry";
@@ -165,6 +166,10 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
   },
   bedrock: null,
   grokbuild: null,
+  localllm: {
+    label: "Local LLM",
+    kinds: [{ kind: "opencode-localllm", suffix: "", driver: "acpRegistry" }],
+  },
 };
 
 /** Every gateway provider that has an active T3 provider specification. */

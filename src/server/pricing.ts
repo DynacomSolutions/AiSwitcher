@@ -86,6 +86,7 @@ const CORE_PROVIDERS: readonly string[] = [
   "opencode",
   "subq",
   "bedrock",
+  "localllm",
 ];
 
 const PROVIDER_ALIASES: Record<string, string> = {
@@ -441,6 +442,21 @@ export function buildPricingResponse(
         }
         continue;
       }
+    }
+
+    if (provider === "localllm") {
+      setRow({
+        model,
+        provider: "localllm",
+        inputPer1M: 0,
+        outputPer1M: 0,
+        cacheReadPer1M: 0,
+        cacheWritePer1M: 0,
+        source: "fallback",
+        vendor: "Local LLM",
+        note: "Cluster-local model ($0 per token).",
+      });
+      continue;
     }
 
     const target = resolveChatModelTarget(model, snapshot.prices);

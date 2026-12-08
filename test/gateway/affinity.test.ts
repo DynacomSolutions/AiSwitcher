@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -570,6 +570,15 @@ interface Spec {
 }
 
 const OPENAI_ANSWER = '{"model":"m-synthetic","usage":{"prompt_tokens":3,"completion_tokens":2}}';
+let savedLocalLlmUrl: string | undefined;
+beforeAll(() => {
+  savedLocalLlmUrl = process.env.AIS_LOCAL_LLM_URL;
+  process.env.AIS_LOCAL_LLM_URL = "http://localllm.example.invalid:8080/v1";
+});
+afterAll(() => {
+  if (savedLocalLlmUrl === undefined) delete process.env.AIS_LOCAL_LLM_URL;
+  else process.env.AIS_LOCAL_LLM_URL = savedLocalLlmUrl;
+});
 const ANTHROPIC_ANSWER = '{"model":"m-synthetic","usage":{"input_tokens":3,"output_tokens":2}}';
 const GEMINI_ANSWER = `data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "x" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 }, modelVersion: "m-synthetic" } })}\n\n`;
 const geminiEnvelope = (request: Record<string, unknown>) => ({ project: "SYNTHETIC_FIXTURE-project-x", requestId: "r", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }], ...request }, model: "models/m-synthetic", userAgent: "x", requestType: "agent" });
@@ -592,6 +601,7 @@ const SPECS: Spec[] = [
   { provider: "bedrock", style: "anthropic", path: "/model/m-synthetic/invoke", answer: ANTHROPIC_ANSWER, request: (id) => ({ ...(id ? { headers: { "x-claude-code-session-id": id } } : {}), body: { anthropic_version: "bedrock-2023-05-31", max_tokens: 1 } }) },
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", answer: GEMINI_ANSWER, request: (id) => ({ body: geminiEnvelope(id ? { sessionId: id } : {}) }) },
   { provider: "grokbuild", style: "cursor", path: "/agent.v1.AgentService/RunSSE", answer: '{"tokenUsage":{"inputTokens":2,"outputTokens":1}}', request: (id) => ({ ...(id ? { headers: { "x-request-id": id } } : {}), body: { requestId: id ?? "req" } }) },
+  { provider: "localllm", style: "openai", path: "/chat/completions", answer: OPENAI_ANSWER, request: (id) => ({ ...header("x-session-id")(id), body: { model: "m-synthetic", messages: [] } }) },
 ];
 
 const CLAUDE_QUOTA = (): Response => new Response('{"type":"error","error":{"type":"rate_limit_error","message":"synthetic"}}', { status: 429, headers: { "content-type": "application/json", "retry-after": "3600", "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": "1796461200" } });
