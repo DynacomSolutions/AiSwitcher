@@ -1,4 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { PhoneOff, X } from "lucide-react";
+
+import { ProviderIcon } from "@/components/provider-icon";
+import { cn } from "@/lib/utils";
+import type { VoiceProviderId } from "@/types/api";
 import {
   clampPointToOrbBounds,
   computeAuraLayout,
@@ -10,13 +15,22 @@ import {
   type AuraPhysicsBody,
 } from "./aura-layout";
 import { selectActiveAuraAgents, type AuraPalette, type VoiceState } from "./model";
+import {
+  computeSpeakingVisualiserBars,
+  computeThinkingRipples,
+  orbStateCue,
+  sampleAudioRms,
+} from "./orb-visuals";
 
 export interface VoiceAuraAgent {
   id: string;
   name: string;
+  provider?: VoiceProviderId;
   palette: AuraPalette;
   state: VoiceState;
   isFocused?: boolean;
+  /** Optional explicit live audio level in [0, 1] (combined with live output analyser RMS). */
+  audioLevel?: number;
 }
 
 export interface VoiceAuraCanvasProps {
@@ -27,6 +41,7 @@ export interface VoiceAuraCanvasProps {
   inputAnalyser: AnalyserNode | null;
   outputAnalyser: AnalyserNode | null;
   muted: boolean;
+  onRemoveAgent?: (agentId: string) => void;
 }
 
 interface OrbAnimState {
@@ -39,6 +54,7 @@ interface OrbAnimState {
 }
 
 const BACKDROP_HEX = "#090a0f";
+const LONG_PRESS_MS = 380;
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -65,7 +81,7 @@ function sampleSpectrum(analyser: AnalyserNode | null, buffer: Uint8Array<ArrayB
 }
 
 function targetEnergyForState(st: VoiceState, rawIn: number, rawOut: number): number {
-  if (st === "speaking") return Math.max(0.28, rawOut * 1.4);
+  if (st === "speaking") return Math.max(0.32, rawOut * 1.45);
   if (st === "thinking") return 0.28;
   if (st === "connecting") return 0.2;
   if (st === "listening") return Math.max(0.11, rawIn * 1.25);
@@ -74,10 +90,10 @@ function targetEnergyForState(st: VoiceState, rawIn: number, rawOut: number): nu
 }
 
 function targetScaleForAgent(st: VoiceState, isFocused: boolean, hasSpeaker: boolean): number {
-  if (st === "speaking") return 1.24;
-  if (st === "thinking") return 1.1;
+  if (st === "speaking") return 1.2;
+  if (st === "thinking") return 1.08;
   if (st === "connecting") return 1.04;
-  if (st === "listening") return hasSpeaker ? 0.9 : 0.98;
+  if (st === "listening") return hasSpeaker ? 0.92 : 0.98;
   if (st === "error") return 0.88;
   return isFocused ? 1.02 : 0.92;
 }
@@ -90,13 +106,55 @@ export function VoiceAuraCanvas({
   inputAnalyser,
   outputAnalyser,
   muted,
+  onRemoveAgent,
 }: VoiceAuraCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayLayerRef = useRef<HTMLDivElement | null>(null);
+  const orbOverlayRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const longPressTimerRef = useRef<number | null>(null);
+  const openedByLongPressRef = useRef(false);
+
+  const [selectedOrbId, setSelectedOrbId] = useState<string | null>(null);
+
   const propsRef = useRef({ state, palette, agents, secondaryPalettes, inputAnalyser, outputAnalyser, muted });
   propsRef.current = { state, palette, agents, secondaryPalettes, inputAnalyser, outputAnalyser, muted };
 
   const activeAgents = selectActiveAuraAgents(agents);
   const auraCount = agents !== undefined ? activeAgents.length : 1 + secondaryPalettes.length;
+
+  // Derived popover state: auto-closes if the selected agent leaves the call
+  const openPopoverAgentId =
+    selectedOrbId && activeAgents.some((a) => a.id === selectedOrbId) ? selectedOrbId : null;
+
+  useEffect(() => {
+    if (!openPopoverAgentId) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-slot="voice-orb-popover"]') || target?.closest('[data-slot="voice-orb-hit"]')) {
+        return;
+      }
+      setSelectedOrbId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSelectedOrbId(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openPopoverAgentId]);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -116,6 +174,7 @@ export function VoiceAuraCanvas({
     let simTimeSeconds = 0;
 
     const freqBuffer = new Uint8Array(new ArrayBuffer(128));
+    const timeBuffer = new Uint8Array(new ArrayBuffer(128));
     let smoothLevel = 0;
     let currentRgb: [number, number, number] = [...propsRef.current.palette.rgb];
     let currentSecRgb: [number, number, number] = [...propsRef.current.palette.secondaryRgb];
@@ -160,6 +219,28 @@ export function VoiceAuraCanvas({
       return changed;
     };
 
+    const syncOrbOverlay = (
+      agentId: string,
+      cx: number,
+      cy: number,
+      orbRadius: number,
+      safeBottom: number,
+    ) => {
+      const el = orbOverlayRefs.current.get(agentId);
+      if (!el) return;
+      const clampedLabelOffset = Math.min(
+        Math.max(orbRadius * 1.18 + 14, orbRadius + 18),
+        Math.max(orbRadius + 12, safeBottom - cy - 12),
+      );
+      const iconBadgeSize = Math.round(Math.max(34, Math.min(54, orbRadius * 0.68)));
+      const hitDiameter = Math.round(Math.max(68, orbRadius * 2.1));
+      el.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+      el.style.setProperty("--orb-hit-size", `${hitDiameter}px`);
+      el.style.setProperty("--orb-badge-size", `${iconBadgeSize}px`);
+      el.style.setProperty("--orb-label-offset", `${clampedLabelOffset.toFixed(1)}px`);
+      el.style.opacity = "1";
+    };
+
     const drawSingleOrb = (
       cx: number,
       cy: number,
@@ -180,85 +261,45 @@ export function VoiceAuraCanvas({
       ambientIntensity: number,
     ) => {
       const isError = st === "error";
+      const isSpeaking = st === "speaking";
+      const isThinking = st === "thinking";
+      const isConnecting = st === "connecting";
 
-      // Atmospheric bloom feathering cleanly to rgba(..., 0)
+      // 1. Atmospheric bloom feathering cleanly to rgba(..., 0)
       const edgeLimit = Math.max(baseRadius * 1.15, Math.min(cx, width - cx, cy, height - cy));
-      const outerHaloR = Math.min(maxSafeRadius, edgeLimit, baseRadius * (2.25 + level * 0.35));
+      const calmBreath = !isSpeaking && !isThinking ? Math.sin(now * 0.0018 + localPhase * 0.35) * 0.08 : 0;
+      const outerHaloR = Math.min(
+        maxSafeRadius,
+        edgeLimit,
+        baseRadius * (2.15 + level * 0.32 + calmBreath),
+      );
       const bloom = ctx.createRadialGradient(cx, cy, baseRadius * 0.15, cx, cy, outerHaloR);
       bloom.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${(0.24 + level * 0.16) * ambientIntensity})`);
-      bloom.addColorStop(0.24, `rgba(${r1}, ${g1}, ${b1}, ${(0.14 + level * 0.1) * ambientIntensity})`);
-      bloom.addColorStop(0.48, `rgba(${r2}, ${g2}, ${b2}, ${(0.065 + level * 0.05) * ambientIntensity})`);
-      bloom.addColorStop(0.74, `rgba(${r2}, ${g2}, ${b2}, ${(0.018 + level * 0.015) * ambientIntensity})`);
+      bloom.addColorStop(0.28, `rgba(${r1}, ${g1}, ${b1}, ${(0.14 + level * 0.09) * ambientIntensity})`);
+      bloom.addColorStop(0.54, `rgba(${r2}, ${g2}, ${b2}, ${(0.06 + level * 0.045) * ambientIntensity})`);
+      bloom.addColorStop(0.78, `rgba(${r2}, ${g2}, ${b2}, ${(0.016 + level * 0.012) * ambientIntensity})`);
       bloom.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0)`);
       ctx.fillStyle = bloom;
       ctx.beginPath();
       ctx.arc(cx, cy, outerHaloR, 0, Math.PI * 2);
       ctx.fill();
 
-      // State-specific outer kinetic arcs (connecting / thinking)
-      if (st === "connecting" || st === "thinking") {
-        const arcs = st === "thinking" ? 3 : 2;
-        for (let a = 0; a < arcs; a++) {
-          const arcR = baseRadius * (1.26 + a * 0.15);
-          const start = localPhase * (a % 2 === 0 ? 1.5 : -1.2) + (a * Math.PI * 2) / arcs;
-          const span = st === "thinking" ? Math.PI * 0.65 : Math.PI * 0.45;
-          ctx.strokeStyle = `rgba(${a % 2 === 0 ? `${r1},${g1},${b1}` : `${r2},${g2},${b2}`}, ${0.42 - a * 0.1})`;
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(cx, cy, arcR, start, start + span);
-          ctx.stroke();
-        }
-      }
-
-      // Audio-reactive harmonic frequency ring
-      const ringRadius = baseRadius * (1.12 + level * 0.2);
-      ctx.save();
-      ctx.beginPath();
-      for (let i = 0; i <= ringPoints; i++) {
-        const idx = i % ringPoints;
-        const theta = (idx / ringPoints) * Math.PI * 2;
-        const spec = spectrum[idx % spectrum.length] ?? 0;
-        const waveScale = Math.min(1, baseRadius / 72);
-        const wave =
-          Math.sin(theta * 3 + localPhase * 2.1) * (3.5 + level * 11) * waveScale +
-          Math.cos(theta * 5 - localPhase * 1.6) * (2.5 + level * 7.5) * waveScale +
-          spec * (st === "speaking" ? 28 : st === "listening" ? 18 : 9) * waveScale;
-        const r = ringRadius + wave;
-        const x = cx + Math.cos(theta) * r;
-        const y = cy + Math.sin(theta) * r;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.closePath();
-      const ringGrad = ctx.createLinearGradient(cx - ringRadius, cy - ringRadius, cx + ringRadius, cy + ringRadius);
-      ringGrad.addColorStop(
-        0,
-        `rgba(${r1}, ${g1}, ${b1}, ${(0.45 + level * 0.38) * (isError ? 0.65 : 1) * Math.max(0.7, ambientIntensity)})`,
-      );
-      ringGrad.addColorStop(
-        1,
-        `rgba(${r2}, ${g2}, ${b2}, ${(0.3 + level * 0.35) * (isError ? 0.55 : 1) * Math.max(0.7, ambientIntensity)})`,
-      );
-      ctx.strokeStyle = ringGrad;
-      ctx.lineWidth = 1.4 + level * 1.4;
-      ctx.stroke();
-      ctx.restore();
-
-      // Counter-rotating organic harmonic petal layers
+      // 2. Counter-rotating organic harmonic petal layers (subtle in listening/idle, energized in speaking/thinking)
+      const morphAmp = isSpeaking ? 1 : isThinking ? 0.55 : 0.38;
       for (let layer = 0; layer < 2; layer++) {
         const dir = layer === 0 ? 1 : -1;
-        const layerR = baseRadius * (0.92 + layer * 0.08 + level * (0.13 + layer * 0.05));
-        const waveScale = Math.min(1, baseRadius / 76);
+        const layerR = baseRadius * (0.9 + layer * 0.07 + level * (0.1 + layer * 0.04) + calmBreath * 0.5);
+        const waveScale = Math.min(1, baseRadius / 76) * morphAmp;
         ctx.save();
         ctx.beginPath();
         for (let i = 0; i <= ringPoints; i++) {
           const idx = i % ringPoints;
           const theta = (idx / ringPoints) * Math.PI * 2;
-          const spec = spectrum[(idx * 2) % spectrum.length] ?? 0;
+          const spec = isSpeaking ? (spectrum[(idx * 2) % spectrum.length] ?? 0) : 0;
           const morph =
-            Math.sin(theta * (3 + layer) + localPhase * 1.7 * dir) * (5 + level * 14) * waveScale +
-            Math.sin(theta * (6 - layer) - localPhase * 1.2 * dir) * (2.5 + level * 9) * waveScale +
-            spec * (st === "speaking" ? 22 : 11) * waveScale;
+            Math.sin(theta * (3 + layer) + localPhase * 1.5 * dir) * (4.5 + level * 12) * waveScale +
+            Math.sin(theta * (6 - layer) - localPhase * 1.1 * dir) * (2.2 + level * 7) * waveScale +
+            spec * 18 * waveScale;
           const r = layerR + morph;
           const x = cx + Math.cos(theta) * r;
           const y = cy + Math.sin(theta) * r;
@@ -267,21 +308,21 @@ export function VoiceAuraCanvas({
         }
         ctx.closePath();
         const fillGrad = ctx.createRadialGradient(
-          cx - baseRadius * 0.22 * dir,
-          cy - baseRadius * 0.18,
+          cx - baseRadius * 0.2 * dir,
+          cy - baseRadius * 0.16,
           baseRadius * 0.06,
           cx,
           cy,
-          layerR * 1.25,
+          layerR * 1.22,
         );
-        fillGrad.addColorStop(0, `rgba(255, 255, 255, ${(0.2 + level * 0.2) * (isError ? 0.6 : 1) * ambientIntensity})`);
+        fillGrad.addColorStop(0, `rgba(255, 255, 255, ${(0.18 + level * 0.18) * (isError ? 0.6 : 1) * ambientIntensity})`);
         fillGrad.addColorStop(
-          0.35,
-          `rgba(${r1}, ${g1}, ${b1}, ${(0.38 - layer * 0.12 + level * 0.2) * (isError ? 0.7 : 1) * ambientIntensity})`,
+          0.38,
+          `rgba(${r1}, ${g1}, ${b1}, ${(0.38 - layer * 0.11 + level * 0.18) * (isError ? 0.7 : 1) * ambientIntensity})`,
         );
         fillGrad.addColorStop(
-          0.72,
-          `rgba(${r2}, ${g2}, ${b2}, ${(0.2 - layer * 0.06 + level * 0.12) * (isError ? 0.55 : 1) * ambientIntensity})`,
+          0.74,
+          `rgba(${r2}, ${g2}, ${b2}, ${(0.2 - layer * 0.06 + level * 0.1) * (isError ? 0.55 : 1) * ambientIntensity})`,
         );
         fillGrad.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0)`);
         ctx.fillStyle = fillGrad;
@@ -289,9 +330,9 @@ export function VoiceAuraCanvas({
         ctx.restore();
       }
 
-      // Luminous inner core orb (feathers cleanly to 0 at edge)
-      const breathe = Math.sin(now * 0.0022 + localPhase * 0.4) * 0.03;
-      const coreR = baseRadius * (0.68 + breathe + level * 0.16);
+      // 3. Luminous inner core orb (calm gentle breathing glow)
+      const breathe = Math.sin(now * 0.0022 + localPhase * 0.4) * (isSpeaking ? 0.035 : 0.045);
+      const coreR = baseRadius * (0.72 + breathe + (isSpeaking ? level * 0.12 : level * 0.05));
       const core = ctx.createRadialGradient(
         cx - coreR * 0.2,
         cy - coreR * 0.22,
@@ -300,17 +341,127 @@ export function VoiceAuraCanvas({
         cy,
         coreR,
       );
-      core.addColorStop(0, `rgba(255, 255, 255, ${(isError ? 0.68 : 0.88 + level * 0.12) * Math.max(0.75, ambientIntensity)})`);
+      core.addColorStop(0, `rgba(255, 255, 255, ${(isError ? 0.65 : 0.82 + level * 0.14) * Math.max(0.75, ambientIntensity)})`);
       core.addColorStop(
-        0.28,
-        `rgba(${Math.min(255, r1 + 55)}, ${Math.min(255, g1 + 55)}, ${Math.min(255, b1 + 55)}, ${(isError ? 0.7 : 0.85) * Math.max(0.75, ambientIntensity)})`,
+        0.32,
+        `rgba(${Math.min(255, r1 + 50)}, ${Math.min(255, g1 + 50)}, ${Math.min(255, b1 + 50)}, ${(isError ? 0.68 : 0.82) * Math.max(0.75, ambientIntensity)})`,
       );
-      core.addColorStop(0.68, `rgba(${r1}, ${g1}, ${b1}, ${(isError ? 0.45 : 0.58) * Math.max(0.7, ambientIntensity)})`);
+      core.addColorStop(0.72, `rgba(${r1}, ${g1}, ${b1}, ${(isError ? 0.45 : 0.56) * Math.max(0.7, ambientIntensity)})`);
       core.addColorStop(1, `rgba(${r2}, ${g2}, ${b2}, 0)`);
       ctx.fillStyle = core;
       ctx.beginPath();
       ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
       ctx.fill();
+
+      // 4. STATE-SPECIFIC VISUAL SIGNATURES
+      if (isThinking) {
+        // THINKING STATE: unmistakable animated concentric ripples radiating through & around the orb
+        const ripples = computeThinkingRipples(localPhase, baseRadius, Math.min(maxSafeRadius, edgeLimit), 4);
+        ctx.save();
+        for (let rIdx = 0; rIdx < ripples.length; rIdx++) {
+          const rip = ripples[rIdx];
+          // Soft luminous halo behind each ripple
+          ctx.strokeStyle = `rgba(${r1}, ${g1}, ${b1}, ${(rip.alpha * 0.36).toFixed(3)})`;
+          ctx.lineWidth = rip.lineWidth + 3.5;
+          ctx.beginPath();
+          ctx.arc(cx, cy, rip.radius, 0, Math.PI * 2);
+          ctx.stroke();
+
+          // Crisp bright concentric ripple wave
+          const isInnerBright = rIdx % 2 === 0;
+          ctx.strokeStyle = isInnerBright
+            ? `rgba(255, 255, 255, ${(rip.alpha * 0.85).toFixed(3)})`
+            : `rgba(${Math.min(255, r1 + 65)}, ${Math.min(255, g1 + 65)}, ${Math.min(255, b1 + 65)}, ${(rip.alpha * 0.92).toFixed(3)})`;
+          ctx.lineWidth = rip.lineWidth;
+          ctx.beginPath();
+          ctx.arc(cx, cy, rip.radius, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (isSpeaking) {
+        // SPEAKING STATE: audio-reactive radial visualiser bars extending outward from orb perimeter
+        const barCount = ringPoints >= 60 ? 48 : 36;
+        const bars = computeSpeakingVisualiserBars({
+          barCount,
+          baseRadius,
+          maxSafeRadius: Math.min(maxSafeRadius, edgeLimit),
+          audioLevel: level,
+          spectrum,
+          phase: localPhase,
+        });
+
+        ctx.save();
+        ctx.lineCap = "round";
+        const barWidth = Math.max(2.2, Math.min(3.8, (baseRadius * Math.PI * 2) / (barCount * 2.7)));
+
+        // Subtle crisp perimeter ring anchoring the radial visualiser bars
+        ctx.strokeStyle = `rgba(${r1}, ${g1}, ${b1}, 0.55)`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseRadius * 0.96, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Outer glow pass for radial bars
+        for (const bar of bars) {
+          const cosA = Math.cos(bar.angle);
+          const sinA = Math.sin(bar.angle);
+          const x0 = cx + cosA * bar.innerRadius;
+          const y0 = cy + sinA * bar.innerRadius;
+          const x1 = cx + cosA * bar.outerRadius;
+          const y1 = cy + sinA * bar.outerRadius;
+
+          ctx.strokeStyle = `rgba(${r1}, ${g1}, ${b1}, ${(bar.alpha * 0.34).toFixed(3)})`;
+          ctx.lineWidth = barWidth + 3.2;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+        }
+
+        // Crisp high-contrast radial visualiser bars
+        for (const bar of bars) {
+          const cosA = Math.cos(bar.angle);
+          const sinA = Math.sin(bar.angle);
+          const x0 = cx + cosA * bar.innerRadius;
+          const y0 = cy + sinA * bar.innerRadius;
+          const x1 = cx + cosA * bar.outerRadius;
+          const y1 = cy + sinA * bar.outerRadius;
+
+          const barGrad = ctx.createLinearGradient(x0, y0, x1, y1);
+          barGrad.addColorStop(0, `rgba(${Math.min(255, r1 + 45)}, ${Math.min(255, g1 + 45)}, ${Math.min(255, b1 + 45)}, ${bar.alpha.toFixed(3)})`);
+          barGrad.addColorStop(1, `rgba(255, 255, 255, ${Math.min(1, bar.alpha + 0.12).toFixed(3)})`);
+          ctx.strokeStyle = barGrad;
+          ctx.lineWidth = barWidth;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (isConnecting) {
+        // CONNECTING STATE: gentle rotating dotted arcs
+        ctx.save();
+        for (let a = 0; a < 2; a++) {
+          const arcR = baseRadius * (1.18 + a * 0.14);
+          const start = localPhase * (a === 0 ? 1.4 : -1.1) + a * Math.PI;
+          ctx.strokeStyle = `rgba(${a === 0 ? `${r1},${g1},${b1}` : `${r2},${g2},${b2}`}, ${0.46 - a * 0.12})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(cx, cy, arcR, start, start + Math.PI * 0.45);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else {
+        // LISTENING / IDLE STATE: calm, gentle breathing halo ring (visually distinct from ripples and bars)
+        const calmRingR = baseRadius * (1.06 + calmBreath * 0.65 + level * 0.08);
+        ctx.save();
+        ctx.strokeStyle = `rgba(${r1}, ${g1}, ${b1}, ${((0.28 + level * 0.22) * Math.max(0.65, ambientIntensity)).toFixed(3)})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(cx, cy, calmRingR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
     };
 
     const drawFilament = (
@@ -358,7 +509,6 @@ export function VoiceAuraCanvas({
       grad.addColorStop(1, `rgba(${rgb2[0]}, ${rgb2[1]}, ${rgb2[2]}, ${effectiveStrength * 0.88})`);
 
       ctx.save();
-      // Soft outer glow stroke along the filament
       if (activePulse) {
         ctx.strokeStyle = `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, ${effectiveStrength * 0.26})`;
         ctx.lineWidth = 5.5;
@@ -375,7 +525,6 @@ export function VoiceAuraCanvas({
       ctx.quadraticCurveTo(cpx, cpy, x2, y2);
       ctx.stroke();
 
-      // Soft glowing pulse travelling along the Bezier filament when active
       if (activePulse && !reducedMotion) {
         const t = (simTimeSeconds * 0.28 + (bendDir > 0 ? 0 : 0.5) + shimmerSeed * 0.1) % 1;
         const inv = 1 - t;
@@ -418,25 +567,27 @@ export function VoiceAuraCanvas({
         muted: isMuted,
       } = propsRef.current;
 
-      const rawIn = isMuted ? 0 : sampleLevel(inAn, freqBuffer);
-      const rawOut = sampleLevel(outAn, freqBuffer);
+      const rawIn = isMuted ? 0 : Math.max(sampleLevel(inAn, freqBuffer), sampleAudioRms(inAn, timeBuffer));
+      const rawOutFreq = sampleLevel(outAn, freqBuffer);
+      const rawOutRms = sampleAudioRms(outAn, timeBuffer);
+      const rawOut = Math.max(rawOutFreq, rawOutRms);
       const activeAnalyser = st === "speaking" ? outAn : st === "listening" ? (isMuted ? null : inAn) : outAn ?? inAn;
       const spectrum = sampleSpectrum(activeAnalyser, freqBuffer, 64);
 
       const targetEnergy = targetEnergyForState(st, rawIn, rawOut);
       if (advanceTime) {
-        smoothLevel = lerp(smoothLevel, targetEnergy, 0.14);
+        smoothLevel = lerp(smoothLevel, targetEnergy, 0.16);
         const speedFactor =
           reducedMotion
             ? 0.002
             : st === "speaking"
-              ? 0.028 + smoothLevel * 0.03
+              ? 0.03 + smoothLevel * 0.032
               : st === "thinking"
-                ? 0.032
+                ? 0.034
                 : st === "connecting"
                   ? 0.024
                   : st === "listening"
-                    ? 0.014 + smoothLevel * 0.02
+                    ? 0.014 + smoothLevel * 0.018
                     : 0.007;
         phase += speedFactor;
       }
@@ -479,6 +630,7 @@ export function VoiceAuraCanvas({
           const isError = agent.state === "error";
           const targetRgb: [number, number, number] = isError ? [220, 68, 82] : agent.palette.rgb;
           const targetSecRgb: [number, number, number] = isError ? [127, 29, 45] : agent.palette.secondaryRgb;
+          const effectiveOut = Math.max(rawOut, agent.audioLevel ?? 0);
 
           let anim = orbStates.get(agent.id);
           if (!anim) {
@@ -493,7 +645,7 @@ export function VoiceAuraCanvas({
             anim = {
               body: createAuraPhysicsBody(agent.id, initialClamped.x, initialClamped.y, idx),
               scale: initialScale,
-              energy: targetEnergyForState(agent.state, rawIn, rawOut),
+              energy: targetEnergyForState(agent.state, rawIn, effectiveOut),
               rgb: [...targetRgb],
               secRgb: [...targetSecRgb],
               phaseOffset: idx * 2.09,
@@ -502,11 +654,11 @@ export function VoiceAuraCanvas({
           }
 
           const targetScale = targetScaleForAgent(agent.state, Boolean(agent.isFocused), hasActiveSpeaker);
-          const targetAgentEnergy = targetEnergyForState(agent.state, rawIn, rawOut);
+          const targetAgentEnergy = targetEnergyForState(agent.state, rawIn, effectiveOut);
 
           if (advanceTime) {
             anim.scale = lerp(anim.scale, targetScale, 0.09);
-            anim.energy = lerp(anim.energy, targetAgentEnergy, 0.14);
+            anim.energy = lerp(anim.energy, targetAgentEnergy, 0.16);
             for (let c = 0; c < 3; c++) {
               anim.rgb[c] = lerp(anim.rgb[c], targetRgb[c], 0.08);
               anim.secRgb[c] = lerp(anim.secRgb[c], targetSecRgb[c], 0.08);
@@ -604,7 +756,7 @@ export function VoiceAuraCanvas({
           }
         }
 
-        // Third pass: draw each agent's orb + orbiting particles + subtle colour-coded label
+        // Third pass: draw each agent's orb + orbiting particles + sync interactive DOM overlay
         const particlesPerOrb = Math.max(6, Math.floor(particles.length / resolvedOrbs.length));
         for (let idx = 0; idx < resolvedOrbs.length; idx++) {
           const { agent, slot, anim, orbBaseR, rgb, secRgb } = resolvedOrbs[idx];
@@ -662,37 +814,7 @@ export function VoiceAuraCanvas({
             ctx.fill();
           }
 
-          // Subtle colour-coded label below each orb, clamped inside safe stage bounds
-          if (agent.name) {
-            const labelY = Math.min(safeBounds.bottom - 8, anim.body.y + orbBaseR * 1.46 + 10);
-            ctx.save();
-            ctx.font = `${isSpeaking || agent.isFocused ? "600" : "500"} 11px ui-sans-serif, system-ui, -apple-system, sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            const textW = ctx.measureText(agent.name).width;
-            const dotR = 3;
-            const gap = 6;
-            const totalW = dotR * 2 + gap + textW;
-            const rawStartX = anim.body.x - totalW * 0.5;
-            const startX = Math.max(
-              safeBounds.left + 8,
-              Math.min(safeBounds.right - totalW - 8, rawStartX),
-            );
-
-            ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isSpeaking || agent.isFocused ? 0.95 : 0.7})`;
-            ctx.beginPath();
-            ctx.arc(startX + dotR, labelY, dotR, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.fillStyle =
-              isSpeaking
-                ? "rgba(255, 255, 255, 0.92)"
-                : agent.isFocused
-                  ? "rgba(244, 244, 245, 0.78)"
-                  : "rgba(161, 161, 170, 0.72)";
-            ctx.fillText(agent.name, startX + dotR * 2 + gap + textW * 0.5, labelY);
-            ctx.restore();
-          }
+          syncOrbOverlay(agent.id, anim.body.x, anim.body.y, orbBaseR, safeBounds.bottom);
         }
       } else {
         // Single active agent OR calm standby aura when 0 agents are in the room
@@ -760,6 +882,9 @@ export function VoiceAuraCanvas({
         });
 
         const singleAmbient = isError ? 0.35 : isStandby ? 0.55 : 1;
+        const singleLevel = isStandby
+          ? 0.06
+          : Math.max(smoothLevel, activeAgent?.audioLevel ?? 0);
 
         drawSingleOrb(
           singleBody.x,
@@ -772,7 +897,7 @@ export function VoiceAuraCanvas({
           r2,
           g2,
           b2,
-          isStandby ? 0.06 : smoothLevel,
+          singleLevel,
           singleState,
           isStandby ? [] : spectrum,
           now,
@@ -784,47 +909,25 @@ export function VoiceAuraCanvas({
         // Orbiting particles reacting to amplitude
         for (const p of particles) {
           if (advanceTime && !reducedMotion) {
-            p.angle += p.speed * (0.006 + (isStandby ? 0.002 : smoothLevel * 0.02));
+            p.angle += p.speed * (0.006 + (isStandby ? 0.002 : singleLevel * 0.02));
           }
           const orbitR = Math.min(
             slot.maxSafeRadius * 0.82,
-            slot.baseRadius * (p.radiusOffset + 0.42 + (isStandby ? 0.06 : smoothLevel * 0.28) + Math.sin(phase + p.wobble) * 0.05),
+            slot.baseRadius * (p.radiusOffset + 0.42 + (isStandby ? 0.06 : singleLevel * 0.28) + Math.sin(phase + p.wobble) * 0.05),
           );
           const px = singleBody.x + Math.cos(p.angle) * orbitR;
           const py = singleBody.y + Math.sin(p.angle) * orbitR;
           const alpha =
-            (0.16 + (isStandby ? 0.04 : smoothLevel * 0.38) + Math.sin(phase * 1.5 + p.wobble) * 0.1) *
+            (0.16 + (isStandby ? 0.04 : singleLevel * 0.38) + Math.sin(phase * 1.5 + p.wobble) * 0.1) *
             (isError ? 0.45 : isStandby ? 0.55 : 1);
           ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, ${Math.max(0.04, Math.min(0.8, alpha))})`;
           ctx.beginPath();
-          ctx.arc(px, py, p.size * (0.85 + (isStandby ? 0.05 : smoothLevel * 0.45)), 0, Math.PI * 2);
+          ctx.arc(px, py, p.size * (0.85 + (isStandby ? 0.05 : singleLevel * 0.45)), 0, Math.PI * 2);
           ctx.fill();
         }
 
-        if (singleLabel) {
-          const labelY = Math.min(safeBounds.bottom - 8, singleBody.y + slot.baseRadius * 1.46 + 10);
-          ctx.save();
-          ctx.font = `600 11px ui-sans-serif, system-ui, -apple-system, sans-serif`;
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          const textW = ctx.measureText(singleLabel).width;
-          const dotR = 3;
-          const gap = 6;
-          const totalW = dotR * 2 + gap + textW;
-          const rawStartX = singleBody.x - totalW * 0.5;
-          const startX = Math.max(
-            safeBounds.left + 8,
-            Math.min(safeBounds.right - totalW - 8, rawStartX),
-          );
-
-          ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, 0.92)`;
-          ctx.beginPath();
-          ctx.arc(startX + dotR, labelY, dotR, 0, Math.PI * 2);
-          ctx.fill();
-
-          ctx.fillStyle = "rgba(244, 244, 245, 0.85)";
-          ctx.fillText(singleLabel, startX + dotR * 2 + gap + textW * 0.5, labelY);
-          ctx.restore();
+        if (activeAgent) {
+          syncOrbOverlay(activeAgent.id, singleBody.x, singleBody.y, slot.baseRadius, safeBounds.bottom);
         }
       }
     };
@@ -850,13 +953,212 @@ export function VoiceAuraCanvas({
     };
   }, []);
 
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleOrbPointerDown = (agentId: string) => {
+    clearLongPress();
+    openedByLongPressRef.current = false;
+    longPressTimerRef.current = window.setTimeout(() => {
+      openedByLongPressRef.current = true;
+      setSelectedOrbId(agentId);
+      longPressTimerRef.current = null;
+    }, LONG_PRESS_MS);
+  };
+
+  const handleOrbClick = (agentId: string) => {
+    clearLongPress();
+    if (openedByLongPressRef.current) {
+      openedByLongPressRef.current = false;
+      return;
+    }
+    setSelectedOrbId((prev) => (prev === agentId ? null : agentId));
+  };
+
   return (
-    <canvas
-      ref={canvasRef}
-      data-slot="voice-aura-canvas"
-      data-aura-count={auraCount}
-      aria-label="Live audio-reactive voice aura"
-      className="block h-full w-full select-none"
-    />
+    <div className="relative h-full w-full overflow-hidden">
+      <canvas
+        ref={canvasRef}
+        data-slot="voice-aura-canvas"
+        data-aura-count={auraCount}
+        aria-label="Live audio-reactive voice aura"
+        className="block h-full w-full select-none"
+      />
+
+      {/* Interactive vector icon + high-contrast label + remove popover overlay synced to live orb coordinates */}
+      {activeAgents.length > 0 ? (
+        <div
+          ref={overlayLayerRef}
+          data-slot="voice-orb-overlay-layer"
+          className={cn(
+            "pointer-events-none absolute inset-0",
+            openPopoverAgentId ? "z-20" : "z-[5]",
+          )}
+        >
+          {activeAgents.map((agent) => {
+            const isSpeaking = agent.state === "speaking";
+            const isThinking = agent.state === "thinking";
+            const isActiveHighlight = isSpeaking || isThinking;
+            const isPopoverOpen = openPopoverAgentId === agent.id;
+            const cue = orbStateCue(agent.state);
+
+            return (
+              <div
+                key={agent.id}
+                ref={(node) => {
+                  if (node) {
+                    orbOverlayRefs.current.set(agent.id, node);
+                  } else {
+                    orbOverlayRefs.current.delete(agent.id);
+                  }
+                }}
+                data-slot="voice-orb-overlay"
+                data-agent-id={agent.id}
+                data-provider={agent.provider ?? ""}
+                data-orb-state={agent.state}
+                style={{ opacity: 0 }}
+                className="pointer-events-none absolute top-0 left-0 will-change-transform"
+              >
+                {/* Interactive orb centre target with crisp provider icon */}
+                <button
+                  type="button"
+                  data-slot="voice-orb-hit"
+                  data-agent-id={agent.id}
+                  aria-label={`${agent.name} (${cue}). Click or hold for call options.`}
+                  aria-expanded={isPopoverOpen}
+                  onPointerDown={() => handleOrbPointerDown(agent.id)}
+                  onPointerUp={clearLongPress}
+                  onPointerCancel={clearLongPress}
+                  onPointerLeave={clearLongPress}
+                  onClick={() => handleOrbClick(agent.id)}
+                  style={{
+                    width: "var(--orb-hit-size, 96px)",
+                    height: "var(--orb-hit-size, 96px)",
+                  }}
+                  className="pointer-events-auto flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-transparent outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                >
+                  <span
+                    data-slot="voice-orb-icon"
+                    style={{
+                      width: "var(--orb-badge-size, 44px)",
+                      height: "var(--orb-badge-size, 44px)",
+                      boxShadow: isActiveHighlight
+                        ? `0 0 22px ${agent.palette.glow}, inset 0 0 0 1px rgba(255,255,255,0.28)`
+                        : "0 4px 16px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255,255,255,0.2)",
+                    }}
+                    className={cn(
+                      "flex items-center justify-center rounded-full bg-zinc-950/75 backdrop-blur-md transition-transform duration-200",
+                      isSpeaking ? "scale-105" : isThinking ? "scale-102" : "scale-100",
+                    )}
+                  >
+                    {agent.provider ? (
+                      <ProviderIcon
+                        provider={agent.provider}
+                        bare
+                        size={22}
+                        className="text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      />
+                    ) : (
+                      <span className="text-sm font-bold text-white">
+                        {agent.name.slice(0, 1).toUpperCase()}
+                      </span>
+                    )}
+                  </span>
+                </button>
+
+                {/* Crisp, high-contrast agent name label + subtle state cue directly beneath orb */}
+                <div
+                  data-slot="voice-orb-label"
+                  style={{
+                    top: "var(--orb-label-offset, 74px)",
+                  }}
+                  className="pointer-events-none absolute left-0 flex -translate-x-1/2 flex-col items-center gap-0.5"
+                >
+                  <div
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold whitespace-nowrap shadow-lg backdrop-blur-md transition-colors",
+                      isSpeaking
+                        ? "border-white/45 bg-zinc-950/90 text-white"
+                        : isThinking
+                          ? "border-white/30 bg-zinc-950/85 text-zinc-50"
+                          : "border-white/15 bg-zinc-950/78 text-zinc-100",
+                    )}
+                    style={
+                      isActiveHighlight
+                        ? { boxShadow: `0 0 18px ${agent.palette.glow}` }
+                        : undefined
+                    }
+                  >
+                    <span
+                      aria-hidden
+                      className={cn(
+                        "size-2 shrink-0 rounded-full",
+                        isSpeaking || isThinking || agent.state === "connecting" ? "animate-pulse" : "",
+                      )}
+                      style={{
+                        backgroundColor: agent.palette.primary,
+                        boxShadow: `0 0 8px ${agent.palette.glow}`,
+                      }}
+                    />
+                    <span>{agent.name}</span>
+                    <span
+                      data-slot="voice-orb-state-cue"
+                      className={cn(
+                        "rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                        isSpeaking
+                          ? "bg-white/20 text-white"
+                          : isThinking
+                            ? "bg-white/15 text-zinc-100"
+                            : "bg-white/8 text-zinc-300",
+                      )}
+                    >
+                      {cue}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Compact anchored popover to remove this agent from the call */}
+                {isPopoverOpen && onRemoveAgent ? (
+                  <div
+                    role="dialog"
+                    aria-label={`Manage ${agent.name}`}
+                    data-slot="voice-orb-popover"
+                    style={{
+                      top: "calc(var(--orb-label-offset, 74px) + 34px)",
+                    }}
+                    className="pointer-events-auto absolute left-0 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-xl border border-white/20 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-xl"
+                  >
+                    <button
+                      type="button"
+                      data-slot="voice-orb-remove"
+                      onClick={() => {
+                        setSelectedOrbId(null);
+                        onRemoveAgent(agent.id);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-500/20 px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-red-200 transition hover:bg-red-500/35 hover:text-white"
+                    >
+                      <PhoneOff className="size-3.5" aria-hidden />
+                      Remove from call
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Close orb menu"
+                      onClick={() => setSelectedOrbId(null)}
+                      className="inline-flex items-center justify-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="size-3.5" aria-hidden />
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
   );
 }

@@ -14,13 +14,12 @@ import {
   Radio,
   Send,
   Terminal,
-  Trash2,
-  Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { AddAgentDialog } from "@/features/voice/AddAgentDialog";
+import { ProviderIcon } from "@/components/provider-icon";
+import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
 import {
   buildThreadContextPrompt,
   computeCaptionHighlight,
@@ -30,7 +29,6 @@ import {
   isAgentActiveInRoom,
   paletteById,
   providerLabel,
-  roomModeLabel,
   shortModelName,
   stateLabel,
   type LiveCaptionState,
@@ -75,23 +73,6 @@ const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
   hopsExhausted: false,
 };
 
-function agentStatusBadge(state: VoiceState): string | null {
-  switch (state) {
-    case "connecting":
-      return "joining";
-    case "listening":
-      return "listening";
-    case "thinking":
-      return "thinking";
-    case "speaking":
-      return "speaking";
-    case "error":
-      return "error";
-    default:
-      return null;
-  }
-}
-
 export function VoicePage() {
   const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => createDefaultAgents());
   const [focusedAgentId, setFocusedAgentId] = useState<string>("agent-grok-eve");
@@ -99,7 +80,6 @@ export function VoicePage() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [micMode, setMicMode] = useState<MicMode>("open");
-  const [roomMode, setRoomMode] = useState<RoomMode>("round-table");
   const [pttActive, setPttActive] = useState(false);
   const [panelPrefs, setPanelPrefs] = useState<VoicePanelPreferences>(() => loadVoicePanelPreferences());
   const panelPrefsRef = useRef<VoicePanelPreferences>(panelPrefs);
@@ -130,7 +110,7 @@ export function VoicePage() {
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
   const [resizingPanel, setResizingPanel] = useState<DesktopPanelId | null>(null);
-  const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [callModalOpen, setCallModalOpen] = useState(false);
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
   const [liveCaption, setLiveCaption] = useState<LiveCaptionState | null>(null);
   const [quickSendText, setQuickSendText] = useState<string>("");
@@ -191,6 +171,7 @@ export function VoicePage() {
     [agents, roomSnapshot.agents],
   );
   const isAnyConnected = joinedAgents.length > 0;
+  const effectiveRoomMode: RoomMode = joinedAgents.length >= 2 ? "round-table" : "direct";
 
   const speakingAgent = useMemo(
     () => (roomSnapshot.speakingAgentId ? agents.find((a) => a.id === roomSnapshot.speakingAgentId) ?? null : null),
@@ -231,6 +212,7 @@ export function VoicePage() {
       joinedAgents.map((a) => ({
         id: a.id,
         name: a.name,
+        provider: a.provider,
         palette: paletteById(a.paletteId),
         state: roomSnapshot.agents[a.id]?.state ?? "idle",
         isFocused: a.id === focusedAgent?.id,
@@ -415,26 +397,28 @@ export function VoicePage() {
   const latestContextRef = useRef({
     focusedAgent,
     agents,
+    joinedAgents,
     activeThreadSummary,
     t3Messages,
     transcript,
     effectiveThreadId,
     effectiveEnvId,
     t3Configured,
-    roomMode,
+    roomMode: effectiveRoomMode,
     micMode,
     muted,
   });
   latestContextRef.current = {
     focusedAgent,
     agents,
+    joinedAgents,
     activeThreadSummary,
     t3Messages,
     transcript,
     effectiveThreadId,
     effectiveEnvId,
     t3Configured,
-    roomMode,
+    roomMode: effectiveRoomMode,
     micMode,
     muted,
   };
@@ -519,6 +503,8 @@ export function VoicePage() {
           return {
             speaker: speaker?.name ?? "Agent",
             agentId,
+            provider: speaker?.provider,
+            paletteId: speaker?.paletteId,
             text,
             isSpeaking: !isFinal ? true : sameSpeakingTurn,
             isInterrupted: false,
@@ -563,6 +549,8 @@ export function VoicePage() {
         setLiveCaption({
           speaker: speaker?.name ?? "Agent",
           agentId,
+          provider: speaker?.provider,
+          paletteId: speaker?.paletteId,
           text: truncatedText,
           isSpeaking: false,
           isInterrupted: true,
@@ -710,111 +698,103 @@ export function VoicePage() {
     };
   }, [micMode, isAnyConnected]);
 
-  const joinAgent = useCallback(async (agent: VoiceAgentSlot) => {
-    setErrorBanner(null);
-    setFocusedAgentId(agent.id);
-    const {
-      agents: allAgents,
-      activeThreadSummary: thread,
-      t3Messages: msgs,
-      transcript: history,
-      roomMode: currentRoomMode,
-      micMode: currentMicMode,
-      muted: currentMuted,
-    } = latestContextRef.current;
+  const joinAgent = useCallback(
+    async (
+      agent: VoiceAgentSlot,
+      opts?: { roomModeOverride?: RoomMode; callAgentsOverride?: readonly VoiceAgentSlot[] },
+    ) => {
+      setErrorBanner(null);
+      setFocusedAgentId(agent.id);
+      const {
+        joinedAgents: currentJoined,
+        activeThreadSummary: thread,
+        t3Messages: msgs,
+        transcript: history,
+        roomMode: currentRoomMode,
+        micMode: currentMicMode,
+        muted: currentMuted,
+      } = latestContextRef.current;
 
-    const instructions = buildThreadContextPrompt({
-      activeAgent: agent,
-      allAgents,
-      roomMode: currentRoomMode,
-      thread,
-      t3Messages: msgs,
-      voiceTranscript: history,
-    });
+      const callAgents = opts?.callAgentsOverride ?? (currentJoined.some((a) => a.id === agent.id) ? currentJoined : [...currentJoined, agent]);
+      const resolvedRoomMode: RoomMode =
+        opts?.roomModeOverride ?? (callAgents.length >= 2 ? "round-table" : currentRoomMode);
 
-    setTranscript((prev) => [
-      ...prev,
-      {
-        id: makeId("join"),
-        role: "system",
-        text: `${agent.name} joined the voice room (${providerLabel(agent.provider)}, ${agent.voice})`,
-        createdAt: new Date().toISOString(),
-      },
-    ]);
+      const instructions = buildThreadContextPrompt({
+        activeAgent: agent,
+        allAgents: callAgents,
+        roomMode: resolvedRoomMode,
+        thread,
+        t3Messages: msgs,
+        voiceTranscript: history,
+      });
 
-    await engineRef.current?.joinAgent({
-      agent,
-      instructions,
-      micMode: currentMicMode,
-      muted: currentMuted,
-      roomMode: currentRoomMode,
-    });
+      setTranscript((prev) => [
+        ...prev,
+        {
+          id: makeId("join"),
+          role: "system",
+          text: `${agent.name} joined the voice call (${providerLabel(agent.provider)}, ${agent.voice})`,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+
+      await engineRef.current?.joinAgent({
+        agent,
+        instructions,
+        micMode: currentMicMode,
+        muted: currentMuted,
+        roomMode: resolvedRoomMode,
+      });
+    },
+    [],
+  );
+
+  const handleLeaveAgentById = useCallback((agentId: string) => {
+    const target = latestContextRef.current.agents.find((a) => a.id === agentId);
+    const remainingCount = latestContextRef.current.joinedAgents.filter((a) => a.id !== agentId).length;
+    engineRef.current?.leaveAgent(agentId);
+    engineRef.current?.setRoomMode(remainingCount >= 2 ? "round-table" : "direct");
+    if (target) {
+      setTranscript((prev) => [
+        ...prev,
+        {
+          id: makeId("leave"),
+          role: "system",
+          text: `${target.name} left the voice call`,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    }
   }, []);
 
-  const handleLeaveAgent = (agent: VoiceAgentSlot) => {
-    engineRef.current?.leaveAgent(agent.id);
-    setTranscript((prev) => [
-      ...prev,
-      {
-        id: makeId("leave"),
-        role: "system",
-        text: `${agent.name} left the voice room`,
-        createdAt: new Date().toISOString(),
-      },
-    ]);
+  const handleEndCall = () => {
+    engineRef.current?.disconnectAll();
+    engineRef.current?.setRoomMode("direct");
   };
 
-  const handleToggleConnect = async () => {
-    if (isAnyConnected) {
-      engineRef.current?.disconnectAll();
-      return;
-    }
-    const target = focusedAgent ?? agents[0];
-    if (target) {
-      await joinAgent(target);
-    }
-  };
-
-  const handleJoinAll = async () => {
-    const idleAgents = agents.filter((a) => {
-      const st = roomSnapshot.agents[a.id]?.state ?? "idle";
-      return st === "idle" || st === "error";
-    });
-    await Promise.all(idleAgents.map((a) => joinAgent(a)));
-  };
-
-  const handleAgentPillClick = async (agent: VoiceAgentSlot) => {
-    const st = roomSnapshot.agents[agent.id]?.state ?? "idle";
-    const isJoined = st !== "idle" && st !== "error";
-    if (!isJoined) {
-      await joinAgent(agent);
-      return;
-    }
-    setFocusedAgentId(agent.id);
-    if (st === "listening" || st === "thinking") {
-      engineRef.current?.triggerAgent(agent.id);
-    }
-  };
-
-  const handleRemoveAgent = (id: string) => {
-    if (agents.length <= 1) return;
-    engineRef.current?.leaveAgent(id);
-    const nextList = agents.filter((a) => a.id !== id);
-    setAgents(nextList);
-    latestContextRef.current.agents = nextList;
-    if (focusedAgentId === id) {
-      setFocusedAgentId(nextList[0].id);
-    }
-  };
-
-  const handleAddAgent = (agent: VoiceAgentSlot) => {
+  const handleSaveNewAgent = (agent: VoiceAgentSlot) => {
     const nextList = [...agents, agent];
     setAgents(nextList);
-    setFocusedAgentId(agent.id);
     latestContextRef.current.agents = nextList;
-    if (isAnyConnected) {
-      joinAgent(agent).catch(() => undefined);
-    }
+  };
+
+  const handleConfirmCall = async (selectedAgents: VoiceAgentSlot[]) => {
+    if (selectedAgents.length === 0) return;
+    const existingIds = new Set(joinedAgents.map((a) => a.id));
+    const toJoin = selectedAgents.filter((a) => !existingIds.has(a.id));
+    if (toJoin.length === 0) return;
+
+    const nextCallAgents = [...joinedAgents, ...toJoin];
+    const nextMode: RoomMode = nextCallAgents.length >= 2 ? "round-table" : "direct";
+    engineRef.current?.setRoomMode(nextMode);
+    await Promise.all(
+      toJoin.map((agent) =>
+        joinAgent(agent, {
+          roomModeOverride: nextMode,
+          callAgentsOverride: nextCallAgents,
+        }),
+      ),
+    );
   };
 
   const handleToggleMute = () => {
@@ -856,12 +836,6 @@ export function VoicePage() {
     engineRef.current?.setPttPressed(false);
   };
 
-  const handleToggleRoomMode = () => {
-    const next: RoomMode = roomMode === "round-table" ? "direct" : "round-table";
-    setRoomMode(next);
-    engineRef.current?.setRoomMode(next);
-  };
-
   const handleQuickSendSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = quickSendText.trim();
@@ -875,10 +849,15 @@ export function VoicePage() {
     activeThreadSummary?.webUrl ??
     configQuery.data?.t3.webUrl;
 
-  const hasIdleAgents = agents.some((a) => {
-    const st = roomSnapshot.agents[a.id]?.state ?? "idle";
-    return st === "idle" || st === "error";
-  });
+  const captionAgent = useMemo(
+    () => (liveCaption?.agentId ? agents.find((a) => a.id === liveCaption.agentId) ?? null : null),
+    [agents, liveCaption?.agentId],
+  );
+  const captionProvider = liveCaption?.provider ?? captionAgent?.provider;
+  const captionPalette = useMemo(
+    () => paletteById(liveCaption?.paletteId ?? captionAgent?.paletteId ?? focusedAgent?.paletteId),
+    [liveCaption?.paletteId, captionAgent?.paletteId, focusedAgent?.paletteId],
+  );
 
   const captionHighlight = useMemo(
     () =>
@@ -979,6 +958,7 @@ export function VoicePage() {
             inputAnalyser={analysers.input}
             outputAnalyser={analysers.output}
             muted={muted}
+            onRemoveAgent={handleLeaveAgentById}
           />
         </div>
 
@@ -1139,224 +1119,115 @@ export function VoicePage() {
             {liveCaption && captionHighlight ? (
               <div
                 data-slot="voice-live-caption"
-                className="pointer-events-auto w-full max-h-24 overflow-y-auto rounded-2xl border border-white/12 bg-zinc-950/75 px-4 py-2.5 text-left text-sm leading-relaxed break-words text-zinc-100 shadow-lg backdrop-blur-xl sm:max-h-32 sm:px-5 sm:py-3 sm:text-[15px] md:max-h-52 lg:max-h-60"
+                className="pointer-events-auto w-full max-h-24 overflow-y-auto rounded-2xl border border-white/22 bg-zinc-950/92 px-4 py-3 text-left text-[15px] leading-relaxed font-medium break-words text-white shadow-2xl backdrop-blur-2xl sm:max-h-32 sm:px-5 sm:py-3.5 sm:text-base md:max-h-52 md:text-[17px] lg:max-h-60"
               >
                 {liveCaption.speaker ? (
-                  <span className="mr-2 inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                  <div
+                    data-slot="voice-caption-speaker"
+                    className="mb-1.5 inline-flex items-center gap-2 rounded-full border border-white/18 bg-white/10 px-2.5 py-1 text-xs font-semibold text-white"
+                  >
+                    {captionProvider ? (
+                      <span
+                        data-slot="voice-caption-provider-icon"
+                        className="flex size-5 shrink-0 items-center justify-center rounded-full bg-zinc-900/90 ring-1 ring-white/20"
+                        style={{ boxShadow: `0 0 10px ${captionPalette.glow}` }}
+                      >
+                        <ProviderIcon provider={captionProvider} bare size={13} />
+                      </span>
+                    ) : (
+                      <Mic className="size-3.5 shrink-0 text-emerald-300" aria-hidden />
+                    )}
+                    <span className="tracking-tight text-white">{liveCaption.speaker}</span>
                     {liveCaption.isSpeaking ? (
                       <span
                         aria-hidden
-                        className="size-1.5 animate-pulse rounded-full"
-                        style={{ backgroundColor: primaryPalette.primary }}
+                        className="size-2 shrink-0 animate-pulse rounded-full"
+                        style={{
+                          backgroundColor: captionPalette.primary,
+                          boxShadow: `0 0 8px ${captionPalette.glow}`,
+                        }}
                       />
                     ) : null}
-                    {liveCaption.speaker}:
-                  </span>
+                  </div>
                 ) : null}
-                {captionHighlight.spoken ? (
-                  <span data-slot="voice-caption-spoken" className="text-zinc-200">
-                    {captionHighlight.spoken}
-                  </span>
-                ) : null}
-                {captionHighlight.active ? (
-                  <span
-                    ref={activeCaptionSpanRef}
-                    data-slot="voice-caption-active"
-                    className="rounded-md px-1 py-0.5 font-semibold text-white transition-colors"
-                    style={{
-                      backgroundColor: `rgba(${primaryPalette.rgb[0]}, ${primaryPalette.rgb[1]}, ${primaryPalette.rgb[2]}, 0.34)`,
-                      boxShadow: `0 0 12px ${primaryPalette.glow}`,
-                    }}
-                  >
-                    {captionHighlight.active}
-                  </span>
-                ) : null}
-                {captionHighlight.upcoming ? (
-                  <span data-slot="voice-caption-upcoming" className="text-zinc-400/75">
-                    {captionHighlight.upcoming}
-                  </span>
-                ) : null}
+                <p className="leading-relaxed text-zinc-50">
+                  {captionHighlight.spoken ? (
+                    <span data-slot="voice-caption-spoken" className="text-zinc-100">
+                      {captionHighlight.spoken}
+                    </span>
+                  ) : null}
+                  {captionHighlight.active ? (
+                    <span
+                      ref={activeCaptionSpanRef}
+                      data-slot="voice-caption-active"
+                      className="rounded-md px-1.5 py-0.5 font-bold text-white transition-colors"
+                      style={{
+                        backgroundColor: `rgba(${captionPalette.rgb[0]}, ${captionPalette.rgb[1]}, ${captionPalette.rgb[2]}, 0.42)`,
+                        boxShadow: `0 0 14px ${captionPalette.glow}`,
+                      }}
+                    >
+                      {captionHighlight.active}
+                    </span>
+                  ) : null}
+                  {captionHighlight.upcoming ? (
+                    <span data-slot="voice-caption-upcoming" className="text-zinc-300">
+                      {captionHighlight.upcoming}
+                    </span>
+                  ) : null}
+                </p>
               </div>
             ) : (
-              <p className="text-center text-xs text-zinc-400">
+              <p className="text-center text-xs text-zinc-300/80">
                 {isAnyConnected
-                  ? roomMode === "direct"
-                    ? "All joined agents are listening. Tap any agent pill or say its name to speak."
-                    : micMode === "ptt"
-                      ? "Hold Space or Push to Talk to address the room"
-                      : joinedAgents.length > 1
-                        ? "Round-table active: speak naturally and agents will discuss together"
-                        : "Speak naturally, or tap another agent pill below to join the room"
-                  : "Tap any agent pill or press Connect to start the voice room"}
+                  ? micMode === "ptt"
+                    ? "Hold Space or Push to Talk to speak. Click an orb to remove an agent."
+                    : joinedAgents.length > 1
+                      ? "Group call active. Speak naturally or click any orb to manage."
+                      : "Call active. Speak naturally or press + to add more agents."
+                  : "Press Call to pick one or more agents and start a voice call"}
               </p>
             )}
           </div>
         </div>
 
-        {/* Bottom floating multi-agent roster + control dock with safe mobile padding */}
+        {/* Bottom floating control dock with static bottom-centre Mic control */}
         <footer className="relative z-10 flex w-full max-w-full shrink-0 flex-col items-center gap-2 px-3 pt-1 pb-[max(1rem,env(safe-area-inset-bottom))] sm:gap-3 sm:px-4">
-          {/* Multi-agent roster pills */}
-          <div
-            role="list"
-            aria-label="Session voice agents"
-            className="flex max-w-full flex-wrap items-center justify-center gap-1.5 sm:gap-2"
-          >
-            {agents.map((agent) => {
-              const pal = paletteById(agent.paletteId);
-              const snap = roomSnapshot.agents[agent.id];
-              const st: VoiceState = snap?.state ?? "idle";
-              const isJoined = st !== "idle" && st !== "error";
-              const isSpeaking = st === "speaking";
-              const isError = st === "error";
-              const badge = agentStatusBadge(st);
-
-              return (
-                <div
-                  key={agent.id}
-                  role="listitem"
-                  className={cn(
-                    "group inline-flex items-center gap-1 rounded-full border py-1 pl-2.5 pr-1.5 text-xs backdrop-blur-xl transition sm:pl-3 sm:pr-2",
-                    isSpeaking
-                      ? "border-white/50 bg-white/18 text-white shadow-lg"
-                      : isJoined
-                        ? "border-white/28 bg-white/10 text-zinc-100"
-                        : isError
-                          ? "border-red-500/40 bg-red-950/40 text-red-200 hover:border-red-400/60"
-                          : "border-white/10 bg-zinc-950/65 text-zinc-300 hover:border-white/25 hover:bg-white/8",
-                  )}
-                  style={
-                    isSpeaking
-                      ? { boxShadow: `0 0 24px ${pal.glow}` }
-                      : isJoined
-                        ? { boxShadow: `0 0 12px ${pal.glow}` }
-                        : undefined
-                  }
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleAgentPillClick(agent)}
-                    title={
-                      isJoined
-                        ? `Trigger ${agent.name} to speak (${badge ?? "joined"})`
-                        : `Join ${agent.name} to the voice room`
-                    }
-                    className="flex items-center gap-1.5 text-left outline-none sm:gap-2"
-                  >
-                    <span
-                      aria-hidden
-                      className={cn(
-                        "size-2.5 shrink-0 rounded-full",
-                        isSpeaking || st === "connecting" ? "animate-pulse" : "",
-                      )}
-                      style={{
-                        background: isError
-                          ? "#f87171"
-                          : `linear-gradient(135deg, ${pal.primary}, ${pal.secondary})`,
-                        opacity: isJoined || isError ? 1 : 0.45,
-                      }}
-                    />
-                    <span className="font-medium">{agent.name}</span>
-                    {badge ? (
-                      <span
-                        className={cn(
-                          "rounded-full px-1.5 py-0.5 text-[10px] font-medium capitalize",
-                          isSpeaking
-                            ? "bg-white/20 text-white"
-                            : isError
-                              ? "bg-red-500/25 text-red-200"
-                              : "bg-white/10 text-zinc-300",
-                        )}
-                      >
-                        {badge}
-                      </span>
-                    ) : (
-                      <span className="hidden text-[11px] text-zinc-400 md:inline">
-                        {shortModelName(agent.model)} &middot; {agent.voice}
-                      </span>
-                    )}
-                  </button>
-
-                  {isJoined ? (
-                    <button
-                      type="button"
-                      onClick={() => handleLeaveAgent(agent)}
-                      aria-label={`Disconnect ${agent.name}`}
-                      title={`Leave room (${agent.name})`}
-                      className="ml-0.5 rounded-full p-0.5 text-zinc-300 transition hover:bg-red-500/25 hover:text-red-200"
-                    >
-                      <X className="size-3" aria-hidden />
-                    </button>
-                  ) : agents.length > 1 ? (
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveAgent(agent.id)}
-                      aria-label={`Remove ${agent.name}`}
-                      className="ml-0.5 rounded-full p-0.5 text-zinc-500 opacity-70 transition hover:bg-white/10 hover:text-zinc-200 group-hover:opacity-100"
-                    >
-                      <Trash2 className="size-3" aria-hidden />
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
-
-            {agents.length > 1 && hasIdleAgents ? (
-              <button
-                type="button"
-                onClick={handleJoinAll}
-                className="inline-flex items-center gap-1 rounded-full border border-white/18 bg-white/8 px-2.5 py-1 text-xs font-medium text-zinc-200 backdrop-blur-xl transition hover:border-white/35 hover:bg-white/15 hover:text-white"
-              >
-                <Users className="size-3" aria-hidden />
-                Join all
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              onClick={() => setAddDialogOpen(true)}
-              className="inline-flex items-center gap-1 rounded-full border border-dashed border-white/20 bg-zinc-950/60 px-2.5 py-1 text-xs text-zinc-300 backdrop-blur-xl transition hover:border-white/40 hover:bg-white/10 hover:text-white"
-            >
-              <Plus className="size-3.5" aria-hidden />
-              Add agent
-            </button>
-          </div>
-
           {/* Primary floating glass control dock with static bottom-centre Mic control */}
           <div
             data-slot="voice-control-dock"
-            className="grid w-full max-w-2xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 rounded-2xl border border-white/12 bg-zinc-950/80 p-1.5 shadow-2xl backdrop-blur-2xl sm:gap-3 sm:px-3 sm:py-2"
+            className="@container grid w-full max-w-2xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 rounded-2xl border border-white/12 bg-zinc-950/80 p-1.5 shadow-2xl backdrop-blur-2xl @[540px]:gap-3 @[540px]:px-3 @[540px]:py-2"
           >
-            {/* Left group: Connect / Leave */}
+            {/* Left group: Call (standby) / End Call (active) */}
             <div className="flex min-w-0 items-center justify-self-start">
-              <button
-                type="button"
-                onClick={handleToggleConnect}
-                className={cn(
-                  "inline-flex h-9 items-center gap-1 rounded-xl px-2 text-[11px] font-medium whitespace-nowrap transition sm:h-10 sm:gap-2 sm:px-3.5 sm:text-sm",
-                  isAnyConnected
-                    ? "bg-red-500/90 text-white hover:bg-red-500"
-                    : "bg-white text-zinc-950 hover:bg-zinc-200",
-                )}
-              >
-                {isAnyConnected ? (
-                  <>
-                    <PhoneOff className="size-3.5 sm:size-4" aria-hidden />
-                    <span className="sm:hidden">Leave</span>
-                    <span className="hidden sm:inline">{joinedAgents.length > 1 ? "Leave all" : "Disconnect"}</span>
-                  </>
-                ) : (
-                  <>
-                    <Phone className="size-3.5 sm:size-4" aria-hidden />
-                    <span>Connect</span>
-                  </>
-                )}
-              </button>
+              {isAnyConnected ? (
+                <button
+                  type="button"
+                  data-slot="voice-end-call-button"
+                  aria-label="End Call"
+                  onClick={handleEndCall}
+                  className="inline-flex h-9 items-center gap-1 rounded-xl bg-red-500 px-2.5 text-[11px] font-semibold whitespace-nowrap text-white shadow-lg transition hover:bg-red-400 @[540px]:h-10 @[540px]:gap-2 @[540px]:px-4 @[540px]:text-sm"
+                >
+                  <PhoneOff className="size-3.5 shrink-0 @[540px]:size-4" aria-hidden />
+                  <span className="@[540px]:hidden">End</span>
+                  <span className="hidden @[540px]:inline">End Call</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-slot="voice-call-button"
+                  onClick={() => setCallModalOpen(true)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-[11px] font-semibold whitespace-nowrap text-zinc-950 shadow-lg transition hover:bg-emerald-400 @[540px]:h-10 @[540px]:gap-2 @[540px]:px-4 @[540px]:text-sm"
+                >
+                  <Phone className="size-3.5 shrink-0 @[540px]:size-4" aria-hidden />
+                  <span>Call</span>
+                </button>
+              )}
             </div>
 
             {/* Static dead-centre Mic control (Push-to-Talk + Open Mic) */}
             <div
               data-slot="voice-mic-control"
-              className="inline-flex items-center gap-0.5 justify-self-center rounded-full border border-white/15 bg-white/[0.06] p-0.5 shadow-inner sm:gap-1 sm:p-1"
+              className="inline-flex items-center gap-0.5 justify-self-center rounded-full border border-white/15 bg-white/[0.06] p-0.5 shadow-inner @[540px]:gap-1 @[540px]:p-1"
             >
               <button
                 type="button"
@@ -1377,7 +1248,7 @@ export function VoicePage() {
                 onPointerCancel={handleMicPointerRelease}
                 onLostPointerCapture={handleMicPointerRelease}
                 className={cn(
-                  "inline-flex h-9 min-w-[96px] touch-none items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-semibold whitespace-nowrap transition select-none sm:h-10 sm:min-w-[132px] sm:gap-2 sm:px-4 sm:text-sm",
+                  "inline-flex h-9 min-w-[90px] touch-none items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-semibold whitespace-nowrap transition select-none @[540px]:h-10 @[540px]:min-w-[132px] @[540px]:gap-2 @[540px]:px-4 @[540px]:text-sm",
                   micMode === "ptt"
                     ? pttActive
                       ? "bg-emerald-500 text-zinc-950 shadow-[0_0_20px_rgba(16,185,129,0.55)]"
@@ -1388,9 +1259,9 @@ export function VoicePage() {
                 )}
               >
                 {micMode === "open" && muted ? (
-                  <MicOff className="size-3.5 shrink-0 sm:size-4" aria-hidden />
+                  <MicOff className="size-3.5 shrink-0 @[540px]:size-4" aria-hidden />
                 ) : (
-                  <Mic className="size-3.5 shrink-0 sm:size-4" aria-hidden />
+                  <Mic className="size-3.5 shrink-0 @[540px]:size-4" aria-hidden />
                 )}
                 <span>
                   {micMode === "ptt"
@@ -1415,48 +1286,41 @@ export function VoicePage() {
                     : "Push to talk active. Tap to switch to hands-free Open mic."
                 }
                 className={cn(
-                  "inline-flex h-8 min-w-[50px] items-center justify-center gap-1 rounded-full border px-1.5 text-[11px] font-medium whitespace-nowrap transition sm:h-9 sm:min-w-[64px] sm:px-2.5 sm:text-xs",
+                  "inline-flex h-8 min-w-[46px] items-center justify-center gap-1 rounded-full border px-1.5 text-[11px] font-medium whitespace-nowrap transition @[540px]:h-9 @[540px]:min-w-[64px] @[540px]:px-2.5 @[540px]:text-xs",
                   micMode === "open"
                     ? "border-white/12 bg-white/8 text-zinc-200 hover:bg-white/15 hover:text-white"
                     : "border-emerald-400/35 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25",
                 )}
               >
-                <Radio className="size-3 shrink-0 sm:size-3.5" aria-hidden />
+                <Radio className="size-3 shrink-0 @[540px]:size-3.5" aria-hidden />
                 <span>{micMode === "open" ? "PTT" : "Open"}</span>
               </button>
             </div>
 
-            {/* Right group: Room mode + optional Interrupt */}
-            <div className="flex min-w-0 items-center gap-1.5 justify-self-end">
-              <button
-                type="button"
-                onClick={handleToggleRoomMode}
-                title={
-                  roomMode === "round-table"
-                    ? "Round-table: agents collaborate in one concise round per turn"
-                    : "Direct: all agents listen silently; tap a pill or say a name to trigger"
-                }
-                className={cn(
-                  "inline-flex h-9 items-center gap-1 rounded-xl border px-2 text-[11px] font-medium whitespace-nowrap transition sm:h-10 sm:gap-1.5 sm:px-3 sm:text-xs",
-                  roomMode === "round-table"
-                    ? "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
-                    : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
-                )}
-              >
-                <Users className="size-3.5 shrink-0" aria-hidden />
-                <span className="sm:hidden">{roomMode === "round-table" ? "Group" : "Direct"}</span>
-                <span className="hidden sm:inline">{roomModeLabel(roomMode)}</span>
-              </button>
+            {/* Right group: Add (+) while in call + optional Interrupt */}
+            <div className="flex min-w-0 items-center gap-1 justify-self-end @[540px]:gap-1.5">
+              {isAnyConnected ? (
+                <button
+                  type="button"
+                  data-slot="voice-add-to-call-button"
+                  aria-label="Add agents to call"
+                  onClick={() => setCallModalOpen(true)}
+                  className="inline-flex h-9 w-9 items-center justify-center gap-1 rounded-xl border border-white/18 bg-white/10 text-[11px] font-semibold whitespace-nowrap text-zinc-100 transition hover:border-white/35 hover:bg-white/18 hover:text-white @[540px]:h-10 @[540px]:w-auto @[540px]:gap-1.5 @[540px]:px-3.5 @[540px]:text-xs"
+                >
+                  <Plus className="size-4 shrink-0" aria-hidden />
+                  <span className="hidden @[540px]:inline">Add</span>
+                </button>
+              ) : null}
 
               {isSomeoneBusy ? (
                 <button
                   type="button"
                   onClick={() => engineRef.current?.interruptAll()}
                   aria-label="Interrupt speaking agents"
-                  className="hidden h-9 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-2.5 text-xs font-medium whitespace-nowrap text-amber-100 transition hover:bg-amber-500/25 sm:inline-flex sm:h-10 sm:px-3"
+                  className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 text-xs font-medium whitespace-nowrap text-amber-100 transition hover:bg-amber-500/25 @[580px]:h-10 @[580px]:w-auto @[580px]:px-3"
                 >
                   <Hand className="size-3.5 shrink-0" aria-hidden />
-                  Interrupt
+                  <span className="hidden @[580px]:inline">Interrupt</span>
                 </button>
               ) : null}
             </div>
@@ -1795,14 +1659,17 @@ export function VoicePage() {
         </aside>
       ) : null}
 
-      <AddAgentDialog
-        open={addDialogOpen}
-        onOpenChange={setAddDialogOpen}
+      <VoiceCallModal
+        open={callModalOpen}
+        onOpenChange={setCallModalOpen}
+        agents={agents}
+        inCallAgentIds={joinedAgents.map((a) => a.id)}
         providers={providers}
         codexVoices={codexVoices}
         apps={gatewayApps}
-        existingAgents={agents}
-        onAdd={handleAddAgent}
+        onSaveNewAgent={handleSaveNewAgent}
+        onConfirmCall={handleConfirmCall}
+        onRemoveFromCall={handleLeaveAgentById}
       />
     </div>
   );

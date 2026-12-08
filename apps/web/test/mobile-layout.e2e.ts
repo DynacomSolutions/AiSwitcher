@@ -1668,7 +1668,7 @@ const VOICE_VIEWPORTS = [
 ];
 
 for (const vp of VOICE_VIEWPORTS) {
-  test(`/voice fits 100% inside ${vp.width}x${vp.height} with zero overflow and visible Connect dock`, async () => {
+  test(`/voice fits 100% inside ${vp.width}x${vp.height} with zero overflow and clean Call dock`, async () => {
     await page.send("Emulation.setDeviceMetricsOverride", {
       width: vp.width,
       height: vp.height,
@@ -1693,9 +1693,12 @@ for (const vp of VOICE_VIEWPORTS) {
         dockBottom: number;
         dockLeft: number;
         dockRight: number;
-        connectBottom: number;
+        callBottom: number;
+        hasCallButton: boolean;
         micCenterDelta: number | null;
         hasLetThemContinue: boolean;
+        hasDirectGroupToggle: boolean;
+        hasJoinAll: boolean;
         clippedControls: string[];
         hasAlert: boolean;
         alertBottom: number;
@@ -1708,14 +1711,20 @@ for (const vp of VOICE_VIEWPORTS) {
         const micCenterDelta = micRect
           ? Math.abs((micRect.left + micRect.right) / 2 - (dockRect.left + dockRect.right) / 2)
           : null;
-        const hasLetThemContinue = [...document.querySelectorAll('button')].some((b) =>
+        const allButtons = [...document.querySelectorAll('button')];
+        const hasLetThemContinue = allButtons.some((b) =>
           /let them continue/i.test(b.textContent || ''),
         );
-        const buttons = [...dock.querySelectorAll('button')];
-        const connectBtn = buttons.find((b) => /connect/i.test(b.textContent || ''));
-        const connectRect = connectBtn ? connectBtn.getBoundingClientRect() : dockRect;
+        const hasDirectGroupToggle = allButtons.some((b) =>
+          /^(direct|group|round-table)$/i.test((b.textContent || '').trim()),
+        );
+        const hasJoinAll = allButtons.some((b) =>
+          /(join all|call all)/i.test(b.textContent || ''),
+        );
+        const callBtn = dock.querySelector('[data-slot="voice-call-button"], [data-slot="voice-end-call-button"]');
+        const callRect = callBtn ? callBtn.getBoundingClientRect() : dockRect;
         const footer = dock.closest('footer');
-        const controls = footer ? [...footer.querySelectorAll('button')] : buttons;
+        const controls = footer ? [...footer.querySelectorAll('button')] : [...dock.querySelectorAll('button')];
         const clippedControls = [];
         for (const c of controls) {
           const r = c.getBoundingClientRect();
@@ -1737,9 +1746,12 @@ for (const vp of VOICE_VIEWPORTS) {
           dockBottom: dockRect.bottom,
           dockLeft: dockRect.left,
           dockRight: dockRect.right,
-          connectBottom: connectRect.bottom,
+          callBottom: callRect.bottom,
+          hasCallButton: Boolean(dock.querySelector('[data-slot="voice-call-button"]')),
           micCenterDelta,
           hasLetThemContinue,
+          hasDirectGroupToggle,
+          hasJoinAll,
           clippedControls,
           hasAlert: Boolean(alertEl),
           alertBottom: alertRect ? alertRect.bottom : 0,
@@ -1752,13 +1764,21 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(initial.scrollHeight, detail).toBeLessThanOrEqual(initial.innerHeight);
     expect(initial.dockTop, detail).toBeGreaterThanOrEqual(0);
     expect(initial.dockBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
-    expect(initial.connectBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
+    expect(initial.callBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
+    expect(initial.hasCallButton, detail).toBe(true);
     expect(initial.dockLeft, detail).toBeGreaterThanOrEqual(0);
     expect(initial.dockRight, detail).toBeLessThanOrEqual(initial.innerWidth);
     expect(initial.micCenterDelta, detail).not.toBeNull();
     expect(initial.micCenterDelta!, detail).toBeLessThanOrEqual(2);
     expect(initial.hasLetThemContinue, detail).toBe(false);
+    expect(initial.hasDirectGroupToggle, detail).toBe(false);
+    expect(initial.hasJoinAll, detail).toBe(false);
     expect(initial.clippedControls, detail).toEqual([]);
+
+    if (evidence) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, `voice-standby-${vp.width}x${vp.height}.png`), await page.screenshot());
+    }
 
     // Toggle to Push-to-Talk mode and verify central mic stays centred and unclipped
     await page.eval(`document.querySelector('[data-slot="voice-mic-mode-toggle"]')['click']()`);
@@ -1768,26 +1788,37 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(inPtt.micCenterDelta, pttDetail).not.toBeNull();
     expect(inPtt.micCenterDelta!, pttDetail).toBeLessThanOrEqual(2);
     expect(inPtt.clippedControls, pttDetail).toEqual([]);
-    if (evidence && (vp.width === 390 || vp.width === 1440)) {
-      await mkdir(evidence, { recursive: true });
-      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-ptt.png`), await page.screenshot());
-    }
     // Toggle back to Open Mic
     await page.eval(`document.querySelector('[data-slot="voice-mic-mode-toggle"]')['click']()`);
     await sleep(100);
 
-    if (evidence) {
+    // Open the multi-pick Call modal, inspect New Agent form, select 1 agent, and press Start Call
+    // (unconfigured gateway in e2e returns an error; verify the error banner never pushes the dock off-screen).
+    await page.eval(`document.querySelector('[data-slot="voice-call-button"]')['click']()`);
+    await waitFor("voice call modal", 5_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-modal"]')`),
+    );
+    await sleep(120);
+
+    if (evidence && vp.width === 1440) {
+      await page.eval(`document.querySelector('[data-slot="voice-call-new-agent-toggle"]')['click']()`);
+      await waitFor("new agent form", 3_000, () =>
+        page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-new-agent-form"]')`),
+      );
+      await sleep(120);
       await mkdir(evidence, { recursive: true });
-      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}.png`), await page.screenshot());
+      await writeFile(join(evidence, "voice-call-modal-new-agent.png"), await page.screenshot());
+      await page.eval(`document.querySelector('[data-slot="voice-call-new-agent-toggle"]')['click']()`);
+      await sleep(80);
     }
 
-    // Trigger an error banner by clicking Connect (unconfigured gateway in e2e returns an error)
-    // and verify the error banner never pushes the bottom dock off-screen.
     await page.eval(`(() => {
-      const dock = document.querySelector('[data-slot="voice-control-dock"]');
-      const connectBtn = [...dock.querySelectorAll('button')].find((b) => /connect/i.test(b.textContent || ''));
-      if (connectBtn) connectBtn['click']();
+      const firstCheck = document.querySelector('[data-slot="voice-call-agent-row"] input[type="checkbox"]');
+      if (firstCheck) firstCheck['click']();
     })()`);
+    await sleep(60);
+    await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
+
     await waitFor("voice error alert", 5_000, () =>
       page.eval<boolean>(`!!document.querySelector('main [role="alert"]')`),
     ).catch(() => undefined);
@@ -1798,13 +1829,8 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(withAlert.scrollWidth, alertDetail).toBeLessThanOrEqual(withAlert.clientWidth);
     expect(withAlert.scrollHeight, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
     expect(withAlert.dockBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
-    expect(withAlert.connectBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
+    expect(withAlert.callBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
     expect(withAlert.clippedControls, alertDetail).toEqual([]);
-
-    if (evidence && withAlert.hasAlert) {
-      await mkdir(evidence, { recursive: true });
-      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-alert.png`), await page.screenshot());
-    }
   }, 40_000);
 }
 
@@ -2272,19 +2298,40 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       send(_data: string) {
         if (this.emitted) return;
         this.emitted = true;
+        const makeSinePcmBase64 = (samples = 9600) => {
+          const bytes = new Uint8Array(samples * 2);
+          const view = new DataView(bytes.buffer);
+          for (let i = 0; i < samples; i++) {
+            const val = Math.round(Math.sin((i / 24000) * Math.PI * 2 * 320) * 18000);
+            view.setInt16(i * 2, val, true);
+          }
+          let bin = "";
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          return btoa(bin);
+        };
         if (this.url.includes("/grok")) {
           setTimeout(() => {
             this.emitJson({
               type: "conversation.item.input_audio_transcription.completed",
-              transcript: "Can you all review the new three-panel voice layout?",
+              transcript: "Can you all review the new voice orb visualiser and call flow?",
             });
           }, 80);
           setTimeout(() => {
             this.emitJson({
-              type: "response.audio_transcript.done",
-              transcript: "Looks super smooth! Dragging either divider keeps the aura canvas rock steady.",
+              type: "response.audio_transcript.delta",
+              delta: "Radial bars react to live speech while captions show our provider icons clearly.",
             });
-          }, 160);
+            this.emitJson({
+              type: "response.audio.delta",
+              delta: makeSinePcmBase64(24000),
+            });
+          }, 140);
+          setTimeout(() => {
+            this.emitJson({
+              type: "response.audio_transcript.done",
+              transcript: "Radial bars react to live speech while captions show our provider icons clearly.",
+            });
+          }, 1400);
         } else if (this.url.includes("/gemini")) {
           setTimeout(() => {
             this.emitJson({ setupComplete: {} });
@@ -2296,7 +2343,7 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
                 turnComplete: true,
               },
             });
-          }, 260);
+          }, 1550);
         }
       }
 
@@ -2317,6 +2364,13 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
         if (this.emitted) return;
         this.emitted = true;
         setTimeout(() => {
+          const thinkingMsg = new MessageEvent("message", {
+            data: JSON.stringify({ type: "input_audio_buffer.speech_stopped" }),
+          });
+          this.onmessage?.(thinkingMsg);
+          this.dispatchEvent(thinkingMsg);
+        }, 100);
+        setTimeout(() => {
           const msg = new MessageEvent("message", {
             data: JSON.stringify({
               type: "response.output_audio_transcript.done",
@@ -2325,7 +2379,7 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
           });
           this.onmessage?.(msg);
           this.dispatchEvent(msg);
-        }, 360);
+        }, 1650);
       }
       close() {
         this.readyState = "closed";
@@ -2380,13 +2434,81 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       page.eval<boolean>(`!!document.querySelector('[data-slot="voice-t3-panel"]')`),
     );
 
-    // Click "Join all" to populate system events, user bubble, and Grok / Gemini / Codex bubbles
+    // Click Call, tick all 3 saved agents in the multi-pick modal, and click Start Call
+    await page.eval(`document.querySelector('[data-slot="voice-call-button"]')['click']()`);
+    await waitFor("voice call modal open", 5_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-modal"]')`),
+    );
     await page.eval(`(() => {
-      const btn = [...document.querySelectorAll('button')].find((b) => /join all/i.test(b.textContent || ''));
-      if (btn) btn['click']();
+      for (const cb of document.querySelectorAll('[data-slot="voice-call-agent-row"] input[type="checkbox"]')) {
+        if (!cb.checked) cb['click']();
+      }
+    })()`);
+    await sleep(80);
+    await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
+
+    // Wait for active multi-agent orbs (speaking + thinking + listening) and live caption with provider icon
+    await waitFor("active orbs with speaking and thinking states", 5_000, () =>
+      page.eval<boolean>(`(() => {
+        const overlays = [...document.querySelectorAll('[data-slot="voice-orb-overlay"]')];
+        const states = overlays.map((el) => el.getAttribute('data-orb-state'));
+        const hasCaption = !!document.querySelector('[data-slot="voice-caption-provider-icon"]');
+        return overlays.length === 3 && states.includes('speaking') && states.includes('thinking') && hasCaption;
+      })()`),
+    );
+    await sleep(220);
+
+    const activeOrbCheck = await page.eval<{
+      orbCount: number;
+      iconCount: number;
+      labelCount: number;
+      states: string[];
+      hasCaptionSpeaker: boolean;
+      hasCaptionIcon: boolean;
+      hasEndCall: boolean;
+      hasAddButton: boolean;
+      dockOverlap: boolean;
+    }>(`(() => {
+      const endBtn = document.querySelector('[data-slot="voice-end-call-button"]');
+      const micCtrl = document.querySelector('[data-slot="voice-mic-control"]');
+      const addBtn = document.querySelector('[data-slot="voice-add-to-call-button"]');
+      const endR = endBtn ? endBtn.getBoundingClientRect() : null;
+      const micR = micCtrl ? micCtrl.getBoundingClientRect() : null;
+      const addR = addBtn ? addBtn.getBoundingClientRect() : null;
+      const dockOverlap = Boolean(
+        (endR && micR && endR.right > micR.left + 1) ||
+        (micR && addR && micR.right > addR.left + 1),
+      );
+      return {
+        orbCount: document.querySelectorAll('[data-slot="voice-orb-overlay"]').length,
+        iconCount: document.querySelectorAll('[data-slot="voice-orb-icon"]').length,
+        labelCount: document.querySelectorAll('[data-slot="voice-orb-label"]').length,
+        states: [...document.querySelectorAll('[data-slot="voice-orb-overlay"]')].map((e) => e.getAttribute('data-orb-state') || ''),
+        hasCaptionSpeaker: !!document.querySelector('[data-slot="voice-caption-speaker"]'),
+        hasCaptionIcon: !!document.querySelector('[data-slot="voice-caption-provider-icon"]'),
+        hasEndCall: !!endBtn,
+        hasAddButton: !!addBtn,
+        dockOverlap,
+      };
     })()`);
 
-    await waitFor("all chat bubble roles", 4_000, () =>
+    expect(activeOrbCheck.orbCount).toBe(3);
+    expect(activeOrbCheck.iconCount).toBe(3);
+    expect(activeOrbCheck.labelCount).toBe(3);
+    expect(activeOrbCheck.states).toContain("speaking");
+    expect(activeOrbCheck.states).toContain("thinking");
+    expect(activeOrbCheck.hasCaptionSpeaker).toBe(true);
+    expect(activeOrbCheck.hasCaptionIcon).toBe(true);
+    expect(activeOrbCheck.hasEndCall).toBe(true);
+    expect(activeOrbCheck.hasAddButton).toBe(true);
+    expect(activeOrbCheck.dockOverlap).toBe(false);
+
+    if (evidence) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, "voice-active-call-orbs-captions.png"), await page.screenshot());
+    }
+
+    await waitFor("all chat bubble roles", 5_000, () =>
       page.eval<boolean>(`(() => {
         const panel = document.querySelector('[data-slot="voice-chat-panel"]');
         if (!panel) return false;
@@ -2411,6 +2533,43 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       throw new Error(`${String(err)} | diag=${JSON.stringify(diag)}`);
     });
     await sleep(250);
+
+    // Click an orb to open the remove popover, capture screenshot, then remove that agent from the call
+    await page.eval(`document.querySelector('[data-slot="voice-orb-hit"]')['click']()`);
+    await waitFor("orb remove popover", 3_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-orb-remove"]')`),
+    );
+    await sleep(100);
+    if (evidence) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, "voice-orb-remove-popover.png"), await page.screenshot());
+    }
+    await page.eval(`document.querySelector('[data-slot="voice-orb-remove"]')['click']()`);
+    await waitFor("agent removed from call", 3_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 2`),
+    );
+
+    // Click Add (+) to open the modal while in an active call, create a New Agent, and add it to the live call
+    await page.eval(`document.querySelector('[data-slot="voice-add-to-call-button"]')['click']()`);
+    await waitFor("add-to-call modal", 3_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-call-agent-row"][data-in-call="true"]').length === 2`),
+    );
+    await page.eval(`document.querySelector('[data-slot="voice-call-new-agent-toggle"]')['click']()`);
+    await waitFor("inline new agent form", 3_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-new-agent-form"]')`),
+    );
+    await page.eval(`document.querySelector('[data-slot="voice-call-save-agent"]')['click']()`);
+    await sleep(80);
+    await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
+    await waitFor("new agent joined live call", 4_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 3`),
+    );
+
+    // Click red End Call button and confirm all agents disconnect cleanly back to standby Call button
+    await page.eval(`document.querySelector('[data-slot="voice-end-call-button"]')['click']()`);
+    await waitFor("returned to standby after End Call", 4_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 0 && !!document.querySelector('[data-slot="voice-call-button"]')`),
+    );
 
     const chatCheck = await page.eval<{
       systemCentered: boolean;
