@@ -217,6 +217,17 @@ export type VoiceState = "idle" | "connecting" | "listening" | "thinking" | "spe
 export type MicMode = "open" | "ptt";
 export type RoomMode = "round-table" | "direct";
 
+/** True only while an agent is actively in the voice room (not idle or disconnected/error). */
+export function isAgentActiveInRoom(state: VoiceState | undefined): boolean {
+  return state === "connecting" || state === "listening" || state === "thinking" || state === "speaking";
+}
+
+/** Filters an aura agent list down to agents currently active in the voice room. */
+export function selectActiveAuraAgents<T extends { state: VoiceState }>(agents: readonly T[] | undefined): T[] {
+  if (!agents || agents.length === 0) return [];
+  return agents.filter((agent) => isAgentActiveInRoom(agent.state));
+}
+
 export interface AgentConnectionSnapshot {
   agentId: string;
   state: VoiceState;
