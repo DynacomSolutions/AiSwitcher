@@ -59,6 +59,8 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/Org-A/task-1/Repo-X/src")).toBe("org-a/repo-x");
     expect(projectLabelFromSession("", "/srv/repositories/.worktrees/Org-A/.base/Repo-X")).toBe("org-a/repo-x");
     expect(projectLabelFromSession(undefined, "/srv/repositories/Org-A/Repo-X")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession(undefined, "/workspace/Org-A/Repo-X/src")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession(null, "/srv/projects/Org-A/Repo-X")).toBe("org-a/repo-x");
   });
 
   test("projectLabelFromSession rejects invalid project shapes and non-repository folders", () => {
@@ -75,8 +77,9 @@ describe("session-based project attribution helpers", () => {
   test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes and joins ais_session_file on distinct missing keys", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^/]+/[^/]+/[^/]+'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\2/\\3'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, wp.project, '')");
   });
 });

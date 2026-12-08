@@ -100,6 +100,8 @@ describe("classifyTranscript", () => {
     expect(classifyTranscript("pi/p1/sessions/bucket/2026-03-01_abc.jsonl")).toEqual({ tool: "pi", identity: "p1", projectKey: "bucket", sessionId: "abc" });
     expect(classifyTranscript("grok/g1/sessions/b/sess-1/chat_history.jsonl")).toEqual({ tool: "grok", identity: "g1", projectKey: "b", sessionId: "sess-1" });
     expect(classifyTranscript("kimi/k1/sessions/s1/agents/agent-2/wire.jsonl")?.sessionId).toBe("s1/agent-2");
+    expect(classifyTranscript("gemini/g1/sessions/b/sess-1.jsonl")).toEqual({ tool: "gemini", identity: "g1", projectKey: "b", sessionId: "sess-1" });
+    expect(classifyTranscript("subq/s1/sessions/b/sess-2.jsonl")).toEqual({ tool: "subq", identity: "s1", projectKey: "b", sessionId: "sess-2" });
   });
 
   test("leaves out other files, hidden paths and database tools", () => {

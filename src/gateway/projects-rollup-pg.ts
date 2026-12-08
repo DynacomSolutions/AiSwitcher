@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, uniqueProject } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, uniqueProject } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
@@ -101,10 +101,13 @@ WITH raw_base AS (
       SELECT COALESCE(
         NULLIF(trim(f.project), ''),
         CASE
-          WHEN f.cwd ~ '/\\.worktrees/[^/]+/[^/]+/[^/]+' THEN
-            regexp_replace(f.cwd, '^.*/\\.worktrees/([^/]+)/[^/]+/([^/]+)(/.*)?$', '\\1/\\2')
-          WHEN f.cwd ~ '/repositories/[^./][^/]*/[^/]+' THEN
-            regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/([^/]+)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*' THEN
+            regexp_replace(f.cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/([^./][^/]*)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/repositories/[^./][^/]*/[^./][^/]*' THEN
+            regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/([^./][^/]*)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd !~ '/repositories/\\.' AND f.cwd !~* '/(workspaces?|projects|repos|git|code)/repositories/'
+               AND f.cwd ~* '/(workspaces?|projects|repos|git|code)/[^./][^/]*/[^./][^/]*' THEN
+            regexp_replace(f.cwd, '^.*/(workspaces?|projects|repos|git|code)/([^./][^/]*)/([^./][^/]*)(/.*)?$', '\\2/\\3', 'i')
           ELSE NULL
         END
       ) AS raw_proj
@@ -162,11 +165,15 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     UNION
     SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
     UNION
-    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^/]+)/[^/]+/([^/]+)(/.*)?$', '\\1/\\2')) FROM ais_session_file
-     WHERE cwd ~ '/\\.worktrees/[^/]+/[^/]+/[^/]+' GROUP BY 1
+    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/([^./][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*' GROUP BY 1
     UNION
-    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/([^/]+)(/.*)?$', '\\1/\\2')) FROM ais_session_file
-     WHERE cwd ~ '/repositories/[^./][^/]*/[^/]+' GROUP BY 1`) as Array<{ project: string }>;
+    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/([^./][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/repositories/[^./][^/]*/[^./][^/]*' GROUP BY 1
+    UNION
+    SELECT lower(regexp_replace(cwd, '^.*/(workspaces?|projects|repos|git|code)/([^./][^/]*)/([^./][^/]*)(/.*)?$', '\\2/\\3', 'i')) FROM ais_session_file
+     WHERE cwd !~ '/repositories/\\.' AND cwd !~* '/(workspaces?|projects|repos|git|code)/repositories/'
+       AND cwd ~* '/(workspaces?|projects|repos|git|code)/[^./][^/]*/[^./][^/]*' GROUP BY 1`) as Array<{ project: string }>;
   const known = knownRows.map((r) => Object.values(r)[0] as string);
   const bySessionRows = (await tx`
     WITH k AS (
@@ -182,7 +189,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     ) f ON true`) as ArchiveRow[];
   const bySession: unknown[] = [];
   for (const r of bySessionRows) {
-    const project = decodeClaudeProjectKey(r.project_key, known);
+    const project = decodeProjectKey(r.project_key, known);
     if (project) bySession.push({ provider: r.provider, session_key: r.session_key, project });
   }
   const byHourRows = (await tx`

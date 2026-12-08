@@ -6,7 +6,7 @@ import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, uniqueProject } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, uniqueProject } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -569,7 +569,7 @@ export class MemoryGatewayStore implements GatewayStore {
         const fromSession = this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
         if (fromSession) return fromSession;
         const file = archive.filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey).sort((x, y) => y.generation - x.generation)[0];
-        return file ? decodeClaudeProjectKey(file.projectKey, known) : undefined;
+        return file ? decodeProjectKey(file.projectKey, known) : undefined;
       }
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
       const hourStart = Math.floor(Date.parse(r.ts) / 3_600_000) * 3_600_000;
