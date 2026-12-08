@@ -267,7 +267,6 @@ async function reconcileHistoryPass(
   getLiveCutoffs: () => Promise<Map<string, number>>,
   statementMs: number,
   lockMs: number,
-  forceReconcile = false,
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
   const latest = (await sql`
     SELECT h.source, max(h.generation) AS generation
@@ -279,7 +278,7 @@ async function reconcileHistoryPass(
   const done = (await sql`
     SELECT source, generation FROM gateway_usage_historical_history_state`) as Array<{ source: string; generation: Date | string }>;
   const doneBySource = new Map(done.map((r) => [r.source, toIso(r.generation)]));
-  const needsWork = forceReconcile || latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
+  const needsWork = latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
   if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
@@ -384,7 +383,7 @@ export async function ingestHistoricalUsageBatch(
   };
 
   if (!opts.archive) {
-    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs, false);
+    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs);
     if (historyPass.skipped) {
       return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
     }
@@ -417,7 +416,7 @@ export async function ingestHistoricalUsageBatch(
   let behind = candidates.length > maxFiles;
   const batch = candidates.slice(0, maxFiles);
   if (batch.length === 0) {
-    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs, false);
+    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs);
     if (historyPass.skipped) {
       return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
     }
@@ -577,7 +576,10 @@ export async function ingestHistoricalUsageBatch(
           error = EXCLUDED.error,
           updated_at = now()`;
     }
-    if (inserted > 0 && minTs !== null) await rewindProjectsState(tx, minTs);
+    if (inserted > 0) {
+      if (minTs !== null) await rewindProjectsState(tx, minTs);
+      await tx`DELETE FROM gateway_usage_historical_history_state`;
+    }
     return { skipped: false as const, inserted, minTs };
   });
 
@@ -592,9 +594,13 @@ export async function ingestHistoricalUsageBatch(
     };
   }
 
-  // Reconcile host-history residuals after transcript commit so `tr:` deductions are always exact.
-  // While still catching up on a transcript backlog, defer forced history re-reconciliation until the last batch.
-  const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs, !behind && commit.inserted > 0);
+  // Defer host-history residual reconciliation while catching up on a transcript backlog.
+  // Clearing `gateway_usage_historical_history_state` inside the commit transaction ensures
+  // the final (`!behind`) batch, or a retry after lock contention, reconciles `hh:` against
+  // the complete `tr:` set.
+  const historyPass = behind
+    ? { inserted: 0, minTs: null, skipped: false }
+    : await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs);
   let minInsertedTs: string | null = commit.minTs;
   if (historyPass.minTs !== null && (minInsertedTs === null || historyPass.minTs < minInsertedTs)) {
     minInsertedTs = historyPass.minTs;

@@ -691,9 +691,11 @@ export function extractHistoricalHistoryEvents(
   opts: ExtractHistoricalHistoryOptions = {},
 ): HistoricalUsageEvent[] {
   const byKey = new Map<string, { zone: string; daily: UsageHistoryStored[]; models: UsageHistoryStored[] }>();
+  const provZone = new Map<GatewayProvider, string>();
   for (const r of rows) {
     const provider = canonicalGatewayProvider(r.provider);
     if (!provider) continue;
+    if (!provZone.has(provider)) provZone.set(provider, r.zone || "UTC");
     const key = `${provider}\u0000${r.identity}`;
     let bucket = byKey.get(key);
     if (!bucket) {
@@ -708,6 +710,24 @@ export function extractHistoricalHistoryEvents(
     const ms = opts.liveFirstMsByKey?.get(key);
     if (ms !== undefined && Number.isFinite(ms)) return dayInZoneSafe(ms, zone);
     return liveFirstDayByKey.get(key);
+  };
+
+  const providerCutoffDay = (provider: GatewayProvider): string | undefined => {
+    const prefix = `${provider}\u0000`;
+    if (opts.liveFirstMsByKey) {
+      let minMs: number | undefined;
+      for (const [k, ms] of opts.liveFirstMsByKey) {
+        if (!k.startsWith(prefix) || !Number.isFinite(ms)) continue;
+        if (minMs === undefined || ms < minMs) minMs = ms;
+      }
+      if (minMs !== undefined) return dayInZoneSafe(minMs, provZone.get(provider) ?? "UTC");
+    }
+    let minDay: string | undefined;
+    for (const [k, day] of liveFirstDayByKey) {
+      if (!k.startsWith(prefix)) continue;
+      if (minDay === undefined || day < minDay) minDay = day;
+    }
+    return minDay;
   };
 
   // Index already-ingested transcript (`tr:...`) totals.
@@ -751,7 +771,15 @@ export function extractHistoricalHistoryEvents(
     model: string | null;
   }
 
+  interface PendingModelEvent extends UsageTotals {
+    provider: GatewayProvider;
+    identity: string;
+    model: string | null;
+    effectiveDay: string;
+  }
+
   const dailyByProvDay = new Map<string, PendingDaily[]>();
+  const modelsByProv = new Map<GatewayProvider, PendingModelEvent[]>();
   const out: HistoricalUsageEvent[] = [];
 
   for (const [key, bucket] of byKey) {
@@ -841,31 +869,23 @@ export function extractHistoricalHistoryEvents(
 
     deductProportionally(scaledItems, trByIdPreCutoff.get(key));
 
+    const provModels = modelsByProv.get(provider) ?? [];
     for (const item of scaledItems) {
-      if (item.estCostUsd <= 1e-6 && item.inputTokens + item.outputTokens + item.cacheReadTokens + item.cacheWriteTokens <= 0) {
-        continue;
-      }
       const anchorDay = item.lastDay ?? item.firstDay ?? groupLast ?? groupFirst ?? "2026-11-01";
       const effectiveDay = cutoffDay !== undefined && anchorDay >= cutoffDay ? shiftDay(cutoffDay, -1) : anchorDay;
-      const tsMs = Date.parse(`${effectiveDay}T12:00:00Z`);
-      if (!Number.isFinite(tsMs)) continue;
-      const ev = makeEvent({
-        tsMs,
+      provModels.push({
         provider,
         identity,
         model: item.model,
-        inputTokens: nonNegInt(item.inputTokens),
-        outputTokens: nonNegInt(item.outputTokens),
-        cacheReadTokens: nonNegInt(item.cacheReadTokens),
-        cacheWriteTokens: nonNegInt(item.cacheWriteTokens),
-        sessionKey: null,
-        client: "host-history",
-        project: null,
-        historicalKey: `hh:models:${provider}:${identity}:${effectiveDay}:${item.model ?? ""}`,
-        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : null,
+        effectiveDay,
+        inputTokens: item.inputTokens,
+        outputTokens: item.outputTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        cacheWriteTokens: item.cacheWriteTokens,
+        estCostUsd: item.estCostUsd,
       });
-      if (ev) out.push(ev);
     }
+    modelsByProv.set(provider, provModels);
   }
 
   // Deduct pool-identity transcript totals (`swap`, `pool`, `*-pool`) proportionally per (provider, day).
@@ -890,6 +910,48 @@ export function extractHistoricalHistoryEvents(
         client: "host-history",
         project: null,
         historicalKey: `hh:daily:${item.provider}:${item.identity}:${item.day}:${item.model ?? ""}`,
+        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : null,
+      });
+      if (ev) out.push(ev);
+    }
+  }
+
+  // Deduct remaining pre-cutoff pool-identity transcript totals across `host-snapshot-models` items
+  // when a provider has no daily rows on those days, so pool transcripts never double-count `hh:models:`.
+  const poolTrForModelsByProv = new Map<GatewayProvider, UsageTotals>();
+  for (const [provDayKey, totals] of poolTrByProvDay) {
+    if (dailyByProvDay.has(provDayKey)) continue;
+    const sep = provDayKey.indexOf("\u0000");
+    const provider = provDayKey.slice(0, sep) as GatewayProvider;
+    const day = provDayKey.slice(sep + 1);
+    const provCutoff = providerCutoffDay(provider);
+    if (provCutoff !== undefined && day >= provCutoff) continue;
+    const existing = poolTrForModelsByProv.get(provider) ?? emptyTotals();
+    addTotals(existing, totals);
+    poolTrForModelsByProv.set(provider, existing);
+  }
+
+  for (const [provider, items] of modelsByProv) {
+    deductProportionally(items, poolTrForModelsByProv.get(provider));
+    for (const item of items) {
+      if (item.estCostUsd <= 1e-6 && item.inputTokens + item.outputTokens + item.cacheReadTokens + item.cacheWriteTokens <= 0) {
+        continue;
+      }
+      const tsMs = Date.parse(`${item.effectiveDay}T12:00:00Z`);
+      if (!Number.isFinite(tsMs)) continue;
+      const ev = makeEvent({
+        tsMs,
+        provider: item.provider,
+        identity: item.identity,
+        model: item.model,
+        inputTokens: nonNegInt(item.inputTokens),
+        outputTokens: nonNegInt(item.outputTokens),
+        cacheReadTokens: nonNegInt(item.cacheReadTokens),
+        cacheWriteTokens: nonNegInt(item.cacheWriteTokens),
+        sessionKey: null,
+        client: "host-history",
+        project: null,
+        historicalKey: `hh:models:${item.provider}:${item.identity}:${item.effectiveDay}:${item.model ?? ""}`,
         explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : null,
       });
       if (ev) out.push(ev);
