@@ -366,6 +366,7 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   // Cluster-local LLM runs on local hardware at $0 per token.
   "qwen3-14b-abliterated": listPrice(0, 0, 0, 0),
   "qwen3.5-9b-abliterated": listPrice(0, 0, 0, 0),
+  "qwen4-35b-a3b-uncensored": listPrice(0, 0, 0, 0),
   ...VENDOR_CHAT_PRICES,
 };
 

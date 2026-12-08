@@ -110,6 +110,14 @@ describe("sync and audit: Local LLM", () => {
           modalities: { input: ["text"], output: ["text"] },
           limit: { context: 24576, output: 8192 },
         },
+        "qwen4-35b-a3b-uncensored": {
+          name: "Qwen 4 35B-A3B Uncensored",
+          tool_call: true,
+          reasoning: true,
+          attachment: true,
+          modalities: { input: ["text", "image"], output: ["text"] },
+          limit: { context: 32768, output: 8192 },
+        },
       },
     });
     expect(cfg.enabled_providers).toEqual(["localllm"]);
@@ -172,6 +180,14 @@ describe("localllmOpencodeText", () => {
       attachment: false,
       modalities: { input: ["text"], output: ["text"] },
       limit: { context: 24576, output: 8192 },
+    });
+    expect(cfg.provider.localllm.models["qwen4-35b-a3b-uncensored"]).toEqual({
+      name: "Qwen 4 35B-A3B Uncensored",
+      tool_call: true,
+      reasoning: true,
+      attachment: true,
+      modalities: { input: ["text", "image"], output: ["text"] },
+      limit: { context: 32768, output: 8192 },
     });
     expect(() => localllmOpencodeText("[]", ROOT)).toThrow(/not a JSON object/);
     expect(() => localllmOpencodeText("{bad", ROOT)).toThrow(/not valid JSON/);
