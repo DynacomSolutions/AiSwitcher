@@ -10,6 +10,7 @@ import {
   isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
   MAX_AGENT_HOPS,
+  normalizeVoiceForProvider,
   ROUND_TABLE_COOLDOWN_MS,
   THINKING_WATCHDOG_MS,
   truncateTranscriptAtSpokenPosition,
@@ -518,7 +519,7 @@ export class VoiceRoomEngine {
       const { session: remoteSession } = await this.apiClient.createVoiceSession({
         provider: agent.provider,
         model: agent.model,
-        voice: agent.voice,
+        voice: normalizeVoiceForProvider(agent.provider, agent.voice),
         app: agent.app,
       });
       if (session.closed || session.connectGen !== gen) return;
@@ -1790,7 +1791,7 @@ export class VoiceRoomEngine {
       ws.send(
         JSON.stringify(
           buildGrokSessionUpdate({
-            voice: remoteSession.voice,
+            voice: normalizeVoiceForProvider("codex", remoteSession.voice),
             instructions: opts.instructions,
             turnDetection: this.effectiveTurnDetection(),
             includeAudioFormat: true,
@@ -1904,7 +1905,7 @@ export class VoiceRoomEngine {
           const { session: remoteSession } = await this.apiClient.createVoiceSession({
             provider: session.agent.provider,
             model: session.agent.model,
-            voice: session.agent.voice,
+            voice: normalizeVoiceForProvider(session.agent.provider, session.agent.voice),
             app: session.agent.app,
           });
           if (session.closed || gen !== session.connectGen) return;
@@ -1943,7 +1944,7 @@ export class VoiceRoomEngine {
               responseModalities: ["AUDIO"],
               speechConfig: {
                 voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: remoteSession.voice },
+                  prebuiltVoiceConfig: { voiceName: normalizeVoiceForProvider("gemini", remoteSession.voice) },
                 },
               },
             },
@@ -2192,7 +2193,7 @@ export class VoiceRoomEngine {
         JSON.stringify(
           buildCodexSessionUpdate({
             instructions: opts.instructions,
-            voice: remoteSession.voice,
+            voice: normalizeVoiceForProvider("codex", remoteSession.voice),
             turnDetection: this.effectiveTurnDetection(),
             includeTranscription: true,
             includeTools: true,
@@ -2235,7 +2236,7 @@ export class VoiceRoomEngine {
     const answer = await this.apiClient.exchangeVoiceCodexOffer({
       sdp: localSdp,
       model: remoteSession.model,
-      voice: remoteSession.voice,
+      voice: normalizeVoiceForProvider("codex", remoteSession.voice),
       app: remoteSession.app,
     });
     if (session.closed || gen !== session.connectGen) return;

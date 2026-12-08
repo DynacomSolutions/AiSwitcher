@@ -160,7 +160,7 @@ export function buildCodexSessionUpdate(opts: {
     input: audioInput,
   };
   if (opts.voice) {
-    audio.output = { voice: opts.voice };
+    audio.output = { voice: normalizeVoiceForProvider("codex", opts.voice) };
   }
   const session: Record<string, unknown> = {
     type: "realtime",
@@ -188,7 +188,7 @@ export function buildGrokSessionUpdate(opts: {
   const session: Record<string, unknown> = {
     turn_detection: opts.turnDetection,
   };
-  if (opts.voice) session.voice = opts.voice;
+  if (opts.voice) session.voice = normalizeVoiceForProvider("grok", opts.voice);
   if (opts.instructions !== undefined) session.instructions = opts.instructions;
   if (opts.includeAudioFormat) {
     session.audio = {
@@ -487,11 +487,57 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     defaultModel: "gpt-realtime-1.5",
     models: ["gpt-realtime-1.5"],
     defaultVoice: "alloy",
-    voices: ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
+    voices: ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"],
     pathSuffix: "/realtime/calls",
     voicesPathSuffix: "/settings/voices",
   },
 ];
+
+/**
+ * Resolves a voice against a provider's valid voice catalog (case-insensitive).
+ * Falls back to the provider's default voice when the saved value is missing or
+ * invalid (for example, legacy consumer voices such as "ember").
+ */
+export function normalizeVoiceForProvider(
+  provider: VoiceProviderId,
+  voice: string | undefined,
+  providers: readonly VoiceProviderSpec[] = FALLBACK_PROVIDERS,
+): string {
+  const spec =
+    providers.find((p) => p.id === provider) ??
+    FALLBACK_PROVIDERS.find((p) => p.id === provider);
+  if (!spec) return voice?.trim() || "";
+  const trimmed = voice?.trim();
+  if (trimmed) {
+    const lower = trimmed.toLowerCase();
+    const matched = spec.voices.find((candidate) => candidate.toLowerCase() === lower);
+    if (matched) return matched;
+  }
+  return spec.defaultVoice;
+}
+
+/** Filters an arbitrary voice list down to unique canonical voices valid for `provider`. */
+export function filterVoicesForProvider(
+  provider: VoiceProviderId,
+  voices: readonly string[],
+  providers: readonly VoiceProviderSpec[] = FALLBACK_PROVIDERS,
+): string[] {
+  const spec =
+    providers.find((p) => p.id === provider) ??
+    FALLBACK_PROVIDERS.find((p) => p.id === provider);
+  if (!spec) return [];
+  const byLower = new Map(spec.voices.map((v) => [v.toLowerCase(), v]));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of voices) {
+    const canonical = byLower.get(raw.trim().toLowerCase());
+    if (canonical && !seen.has(canonical)) {
+      seen.add(canonical);
+      out.push(canonical);
+    }
+  }
+  return out;
+}
 
 export function defaultPaletteForProvider(provider: VoiceProviderId): string {
   if (provider === "grok") return "ember";
