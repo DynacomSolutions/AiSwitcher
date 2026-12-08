@@ -477,7 +477,7 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     expect(decodeClientMessage(encoded.bytes)).toEqual(input);
   });
 
-  test("StreamVoiceAICode request and response frames round-trip cleanly", () => {
+  test("StreamVoice request and response frames round-trip cleanly", () => {
     const setupBytes = encodeStreamVoiceSetup({
       cascadeId: "casc-SYNTHETIC_FIXTURE",
       voice: "Zephyr",
