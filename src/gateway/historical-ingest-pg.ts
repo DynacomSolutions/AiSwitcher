@@ -1,5 +1,6 @@
 import type { SQL } from "bun";
 import {
+  canonicalGatewayProvider,
   extractHistoricalHistoryEvents,
   extractHistoricalTranscriptEvents,
   HISTORICAL_INGEST_APP,
@@ -13,8 +14,10 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 /** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
 
-export const HISTORICAL_INGEST_MAX_FILES = 10;
+export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const HISTORICAL_INGEST_MAX_BATCH_BYTES = 64 * 1024 * 1024;
+export const HISTORICAL_INGEST_CONCURRENCY = 4;
 export const HISTORICAL_INGEST_MAX_PARTS_PER_FILE = 256;
 export const HISTORICAL_INGEST_INSERT_BATCH = 500;
 export const HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS = 20_000;
@@ -31,6 +34,8 @@ export interface HistoricalIngestOptions {
   archive?: HistoricalIngestArchive;
   maxFiles?: number;
   maxFileBytes?: number;
+  maxBatchBytes?: number;
+  concurrency?: number;
   statementTimeoutMs?: number;
   lockTimeoutMs?: number;
   objectTimeoutMs?: number;
@@ -54,6 +59,7 @@ interface CandidateFileRow {
   generation: number;
   shipped_bytes: number | string;
   detected_project: string | null;
+  first_event_at?: Date | string | null;
 }
 
 interface PartRow {
@@ -179,13 +185,12 @@ async function readTranscriptText(
 ): Promise<{ text: string } | { miss: string }> {
   if (parts.length === 0) return { miss: "no_parts" };
   if (parts.length > HISTORICAL_INGEST_MAX_PARTS_PER_FILE) return { miss: "too_many_parts" };
-  const signal = AbortSignal.timeout(objectTimeoutMs);
   const chunks: string[] = [];
   let end = 0;
   for (const part of parts) {
     if (Number(part.object_bytes) > MAX_PART_STORED_BYTES) return { miss: "part_too_large" };
     if (Number(part.start_offset) !== end) return { miss: "gap" };
-    const stored = await archive.objects.get(part.object_key, { signal });
+    const stored = await archive.objects.get(part.object_key, { signal: AbortSignal.timeout(objectTimeoutMs) });
     if (!stored || stored.byteLength !== Number(part.object_bytes)) return { miss: "missing_object" };
     const plain = await openPart(
       stored,
@@ -298,6 +303,8 @@ export async function ingestHistoricalUsageBatch(
 ): Promise<HistoricalIngestResult> {
   const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
   const maxFileBytes = Math.max(1024, opts.maxFileBytes ?? HISTORICAL_INGEST_MAX_FILE_BYTES);
+  const maxBatchBytes = Math.max(maxFileBytes, opts.maxBatchBytes ?? HISTORICAL_INGEST_MAX_BATCH_BYTES);
+  const concurrency = Math.max(1, Math.min(8, Math.trunc(opts.concurrency ?? HISTORICAL_INGEST_CONCURRENCY)));
   const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
   const lockMs = opts.lockTimeoutMs ?? HISTORICAL_INGEST_LOCK_TIMEOUT_MS;
   const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
@@ -329,7 +336,7 @@ export async function ingestHistoricalUsageBatch(
 
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   const candidates = (await sql`
-    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.shipped_bytes, f.detected_project
+    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.shipped_bytes, f.detected_project, f.first_event_at
     FROM ais_transcript_file f
     LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
     WHERE f.diverged_at IS NULL
@@ -343,7 +350,7 @@ export async function ingestHistoricalUsageBatch(
     ORDER BY COALESCE(f.first_event_at, f.last_event_at, f.created_at) ASC, f.id ASC
     LIMIT ${maxFiles + 1}`) as CandidateFileRow[];
 
-  const behind = candidates.length > maxFiles;
+  let behind = candidates.length > maxFiles;
   const batch = candidates.slice(0, maxFiles);
   if (batch.length === 0) {
     return {
@@ -356,28 +363,6 @@ export async function ingestHistoricalUsageBatch(
     };
   }
 
-  const fileIds = batch.map((f) => f.id);
-  const [liveCutoffs, knownProjects, sessionCutoffs, allParts] = await Promise.all([
-    getLiveCutoffs(),
-    loadKnownProjects(sql),
-    loadLiveSessionCutoffs(sql, [...new Set(batch.map((f) => f.session_id).filter(Boolean))]),
-    sql`
-      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
-      FROM ais_transcript_part
-      WHERE file_id = ANY(${fileIds}::bigint[])
-      ORDER BY file_id, start_offset` as Promise<PartRow[]>,
-  ]);
-
-  const partsByFile = new Map<string, PartRow[]>();
-  for (const p of allParts) {
-    let list = partsByFile.get(p.file_id);
-    if (!list) {
-      list = [];
-      partsByFile.set(p.file_id, list);
-    }
-    list.push(p);
-  }
-
   interface PreparedFile {
     file: CandidateFileRow;
     shippedBytes: number;
@@ -387,37 +372,106 @@ export async function ingestHistoricalUsageBatch(
     events: HistoricalUsageEvent[];
   }
 
+  const liveCutoffs = await getLiveCutoffs();
   const prepared: PreparedFile[] = [];
+  const toRead: CandidateFileRow[] = [];
+  let batchBytes = 0;
+
   for (const file of batch) {
     const shippedBytes = Number(file.shipped_bytes);
+    if (file.tool !== "pi") {
+      const provider = canonicalGatewayProvider(file.tool);
+      const firstEventMs = toMs(file.first_event_at);
+      const liveCutoff = provider ? liveCutoffs.get(`${provider}\u0000${file.identity}`) : undefined;
+      if (liveCutoff !== undefined && Number.isFinite(firstEventMs) && firstEventMs >= liveCutoff) {
+        prepared.push({ file, shippedBytes, status: "done", error: null, project: file.detected_project, events: [] });
+        continue;
+      }
+    }
     if (shippedBytes > maxFileBytes) {
       prepared.push({ file, shippedBytes, status: "skipped", error: "file_too_large", project: file.detected_project, events: [] });
       continue;
     }
-    const read = await readTranscriptText(partsByFile.get(file.id) ?? [], shippedBytes, opts.archive, objectTimeoutMs);
-    if ("miss" in read) {
-      prepared.push({ file, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
+    if (toRead.length > 0 && batchBytes + shippedBytes > maxBatchBytes) {
+      behind = true;
       continue;
     }
-    const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
-      const idCutoff = liveCutoffs.get(`${provider}\u0000${file.identity}`);
-      const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_id}`);
-      if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
-      return idCutoff ?? sessCutoff;
+    toRead.push(file);
+    batchBytes += shippedBytes;
+  }
+
+  let transientErrors = 0;
+  let lastTransientError: unknown;
+
+  if (toRead.length > 0) {
+    const readFileIds = toRead.map((f) => f.id);
+    const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
+      loadKnownProjects(sql),
+      loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_id).filter(Boolean))]),
+      sql`
+        SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
+        FROM ais_transcript_part
+        WHERE file_id = ANY(${readFileIds}::bigint[])
+        ORDER BY file_id, start_offset` as Promise<PartRow[]>,
+    ]);
+
+    const partsByFile = new Map<string, PartRow[]>();
+    for (const p of allParts) {
+      let list = partsByFile.get(p.file_id);
+      if (!list) {
+        list = [];
+        partsByFile.set(p.file_id, list);
+      }
+      list.push(p);
+    }
+
+    const archive = opts.archive;
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIndex < toRead.length) {
+        const file = toRead[nextIndex++]!;
+        const shippedBytes = Number(file.shipped_bytes);
+        let read: { text: string } | { miss: string };
+        try {
+          read = await readTranscriptText(partsByFile.get(file.id) ?? [], shippedBytes, archive, objectTimeoutMs);
+        } catch (err) {
+          if (err instanceof SealError && err.kind === "decrypt") throw err;
+          transientErrors += 1;
+          lastTransientError = err;
+          behind = true;
+          continue;
+        }
+        if ("miss" in read) {
+          prepared.push({ file, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
+          continue;
+        }
+        const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
+          const idCutoff = liveCutoffs.get(`${provider}\u0000${file.identity}`);
+          const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_id}`);
+          if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
+          return idCutoff ?? sessCutoff;
+        };
+
+        const events = extractHistoricalTranscriptEvents({
+          tool: file.tool,
+          identity: file.identity,
+          sessionId: file.session_id,
+          projectKey: file.project_key,
+          detectedProject: file.detected_project,
+          text: read.text,
+          knownProjects,
+          cutoffForProvider,
+        });
+        const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
+        prepared.push({ file, shippedBytes, status: "done", error: null, project, events });
+      }
     };
 
-    const events = extractHistoricalTranscriptEvents({
-      tool: file.tool,
-      identity: file.identity,
-      sessionId: file.session_id,
-      projectKey: file.project_key,
-      detectedProject: file.detected_project,
-      text: read.text,
-      knownProjects,
-      cutoffForProvider,
-    });
-    const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
-    prepared.push({ file, shippedBytes, status: "done", error: null, project, events });
+    await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
+  }
+
+  if (prepared.length === 0 && transientErrors > 0) {
+    throw lastTransientError;
   }
 
   const commit = await sql.begin(async (tx) => {

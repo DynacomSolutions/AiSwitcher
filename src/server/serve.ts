@@ -23,6 +23,7 @@ import { warmLimitsThenReady } from "./limits-warm.ts";
 import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { ServerLifecycle, stopServerAfterDrain, trackResponseBody } from "./lifecycle.ts";
 import { consoleHaConfig, consoleHaEnabled, consoleHostReceiver } from "./console-ha.ts";
+import { startConsoleHistoricalIngestFromEnv } from "./historical-ingest.ts";
 
 export interface ServeOptions {
   port?: number;
@@ -238,6 +239,8 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     });
   }
 
+  const historicalIngest = options.managed !== false ? startConsoleHistoricalIngestFromEnv(process.env) : undefined;
+
   if (options.managed !== false) {
     if (local) {
       local.startManaged();
@@ -254,6 +257,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     let shutdownStarted = false;
     const finishShutdownWhenDrained = async () => {
       await lifecycle.waitForDrain();
+      await historicalIngest?.stop();
       if (local) {
         await stopScanWorkers();
         await clearServerState();
@@ -265,6 +269,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       shutdownStarted = true;
       lifecycle.beginDrain();
       consoleEvents.abort();
+      void historicalIngest?.stop();
       local?.stop(true);
       void widgetsServer?.stop(false);
       // Keep HA readiness reachable while accepted requests finish.
@@ -292,6 +297,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
 
   return { port: server.port ?? port, token, stop: () => {
     consoleEvents.abort();
+    void historicalIngest?.stop();
     local?.stop(false);
     void widgetsServer?.stop(true);
     server.stop(true);
