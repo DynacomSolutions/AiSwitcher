@@ -5,6 +5,8 @@ import {
   extractHistoricalTranscriptEvents,
   HISTORICAL_INGEST_APP,
   HISTORICAL_TRANSCRIPT_TOOLS,
+  isPoolIdentity,
+  type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
 } from "./historical-ingest.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
@@ -213,11 +215,59 @@ async function readTranscriptText(
   return { text: chunks.join("") };
 }
 
+function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<GatewayProvider, number> {
+  const out = new Map<GatewayProvider, number>();
+  for (const [key, ms] of liveCutoffs) {
+    const provider = key.split("\u0000")[0] as GatewayProvider;
+    const prev = out.get(provider);
+    if (prev === undefined || ms < prev) out.set(provider, ms);
+  }
+  return out;
+}
+
+async function loadTranscriptCoverage(
+  sql: SQL,
+  statementMs: number,
+  zone: string,
+): Promise<HistoricalTranscriptTotal[]> {
+  const rows = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    return (await tx`
+      SELECT provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day,
+        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+        COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd
+      FROM gateway_usage
+      WHERE app = ${HISTORICAL_INGEST_APP}
+        AND historical_key LIKE 'tr:%'
+      GROUP BY provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD')`) as Record<string, unknown>[];
+  });
+  const out: HistoricalTranscriptTotal[] = [];
+  for (const r of rows) {
+    const provider = canonicalGatewayProvider(String(r.provider ?? ""));
+    if (!provider || !r.day) continue;
+    out.push({
+      provider,
+      identity: String(r.identity ?? ""),
+      day: String(r.day),
+      inputTokens: Number(r.input_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      cacheReadTokens: Number(r.cache_read_tokens ?? 0),
+      cacheWriteTokens: Number(r.cache_write_tokens ?? 0),
+      estCostUsd: Number(r.est_cost_usd ?? 0),
+    });
+  }
+  return out;
+}
+
 async function reconcileHistoryPass(
   sql: SQL,
   getLiveCutoffs: () => Promise<Map<string, number>>,
   statementMs: number,
   lockMs: number,
+  forceReconcile = false,
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
   const latest = (await sql`
     SELECT h.source, max(h.generation) AS generation
@@ -229,7 +279,7 @@ async function reconcileHistoryPass(
   const done = (await sql`
     SELECT source, generation FROM gateway_usage_historical_history_state`) as Array<{ source: string; generation: Date | string }>;
   const doneBySource = new Map(done.map((r) => [r.source, toIso(r.generation)]));
-  const needsWork = latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
+  const needsWork = forceReconcile || latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
   if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
@@ -261,23 +311,39 @@ async function reconcileHistoryPass(
     importedAt: toIso(r.imported_at as Date | string),
   }));
 
+  const historyZone = mapped[0]?.zone || "UTC";
+  const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
+
   const liveFirstDayByKey = new Map<string, string>();
   for (const [k, ms] of liveCutoffs) {
     liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
   }
-  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey);
+  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
+    transcriptTotals,
+    liveFirstMsByKey: liveCutoffs,
+  });
 
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
+    const prev = (await tx`
+      SELECT min(ts) AS min_ts
+      FROM gateway_usage
+      WHERE app = ${HISTORICAL_INGEST_APP}
+        AND historical_key LIKE 'hh:%'`) as Array<{ min_ts: Date | string | null }>;
+    const prevMinTs = prev[0]?.min_ts ? toIso(prev[0].min_ts) : null;
+    await tx`
+      DELETE FROM gateway_usage
+      WHERE app = ${HISTORICAL_INGEST_APP}
+        AND historical_key LIKE 'hh:%'`;
     const inserted = await insertEventsInTx(tx, events);
-    let minTs: string | null = null;
+    let minTs: string | null = prevMinTs;
     for (const e of events) {
       if (minTs === null || e.ts < minTs) minTs = e.ts;
     }
-    if (inserted > 0 && minTs !== null) await rewindProjectsState(tx, minTs);
+    if ((inserted > 0 || prevMinTs !== null) && minTs !== null) await rewindProjectsState(tx, minTs);
     for (const r of latest) {
       const genIso = toIso(r.generation);
       await tx`
@@ -317,18 +383,16 @@ export async function ingestHistoricalUsageBatch(
     return cachedLiveCutoffs;
   };
 
-  const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs);
-  if (historyPass.skipped) {
-    return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
-  }
-
-  let minInsertedTs: string | null = historyPass.minTs;
   if (!opts.archive) {
+    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs, false);
+    if (historyPass.skipped) {
+      return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
+    }
     return {
       filesProcessed: 0,
       eventsInserted: 0,
       historyEventsInserted: historyPass.inserted,
-      minInsertedTs,
+      minInsertedTs: historyPass.minTs,
       behind: false,
       skipped: false,
     };
@@ -353,11 +417,15 @@ export async function ingestHistoricalUsageBatch(
   let behind = candidates.length > maxFiles;
   const batch = candidates.slice(0, maxFiles);
   if (batch.length === 0) {
+    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs, false);
+    if (historyPass.skipped) {
+      return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
+    }
     return {
       filesProcessed: 0,
       eventsInserted: 0,
       historyEventsInserted: historyPass.inserted,
-      minInsertedTs,
+      minInsertedTs: historyPass.minTs,
       behind: false,
       skipped: false,
     };
@@ -373,6 +441,13 @@ export async function ingestHistoricalUsageBatch(
   }
 
   const liveCutoffs = await getLiveCutoffs();
+  const providerLiveCutoffs = providerLiveCutoffsFrom(liveCutoffs);
+  const effectiveIdentityCutoff = (provider: GatewayProvider, identity: string): number | undefined => {
+    const direct = liveCutoffs.get(`${provider}\u0000${identity}`);
+    if (direct !== undefined) return direct;
+    if (isPoolIdentity(identity)) return providerLiveCutoffs.get(provider);
+    return undefined;
+  };
   const prepared: PreparedFile[] = [];
   const toRead: CandidateFileRow[] = [];
   let batchBytes = 0;
@@ -382,7 +457,7 @@ export async function ingestHistoricalUsageBatch(
     if (file.tool !== "pi") {
       const provider = canonicalGatewayProvider(file.tool);
       const firstEventMs = toMs(file.first_event_at);
-      const liveCutoff = provider ? liveCutoffs.get(`${provider}\u0000${file.identity}`) : undefined;
+      const liveCutoff = provider ? effectiveIdentityCutoff(provider, file.identity) : undefined;
       if (liveCutoff !== undefined && Number.isFinite(firstEventMs) && firstEventMs >= liveCutoff) {
         prepared.push({ file, shippedBytes, status: "done", error: null, project: file.detected_project, events: [] });
         continue;
@@ -446,7 +521,7 @@ export async function ingestHistoricalUsageBatch(
           continue;
         }
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
-          const idCutoff = liveCutoffs.get(`${provider}\u0000${file.identity}`);
+          const idCutoff = effectiveIdentityCutoff(provider, file.identity);
           const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_id}`);
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
@@ -510,21 +585,26 @@ export async function ingestHistoricalUsageBatch(
     return {
       filesProcessed: 0,
       eventsInserted: 0,
-      historyEventsInserted: historyPass.inserted,
-      minInsertedTs,
+      historyEventsInserted: 0,
+      minInsertedTs: null,
       behind: true,
       skipped: true,
     };
   }
-  if (commit.minTs !== null && (minInsertedTs === null || commit.minTs < minInsertedTs)) {
-    minInsertedTs = commit.minTs;
+
+  // Reconcile host-history residuals after transcript commit so `tr:` deductions are always exact.
+  // While still catching up on a transcript backlog, defer forced history re-reconciliation until the last batch.
+  const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs, !behind && commit.inserted > 0);
+  let minInsertedTs: string | null = commit.minTs;
+  if (historyPass.minTs !== null && (minInsertedTs === null || historyPass.minTs < minInsertedTs)) {
+    minInsertedTs = historyPass.minTs;
   }
   return {
     filesProcessed: prepared.length,
     eventsInserted: commit.inserted,
     historyEventsInserted: historyPass.inserted,
     minInsertedTs,
-    behind,
+    behind: behind || historyPass.skipped,
     skipped: false,
   };
 }
