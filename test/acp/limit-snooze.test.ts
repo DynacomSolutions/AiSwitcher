@@ -437,6 +437,38 @@ describe("mcpCaller", () => {
     expect(logs[0]).not.toContain(EP.url);
     expect(logs[0]).not.toContain("SYNTHETIC_FIXTURE_TOKEN_123456");
   });
+  test("OrchestratorMcpFailure error details are not truncated in logs and expose the extracted failure reason", async () => {
+    const logs: string[] = [];
+    const payload = JSON.stringify({
+      _tag: "OrchestratorMcpFailure",
+      code: "orchestration_error",
+      message: "Thread mcp:launch:SYNTHETIC_FIXTURE_THREAD has a queued run and cannot be snoozed.",
+    });
+    const f = async (_u: string, init: { body: string }) => {
+      const b = JSON.parse(init.body) as { id?: number; method: string };
+      if (b.id === undefined) return new Response("", { status: 202 });
+      if (b.method === "tools/call") {
+        return Response.json({ jsonrpc: "2.0", id: b.id, result: { isError: true, content: [{ type: "text", text: payload }] } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: b.id, result: {} });
+    };
+    const limit = new LimitSnoozer({
+      caller: mcpCaller(f as never),
+      now: () => NOW,
+      log: (l) => logs.push(l),
+    });
+    limit.setEndpoint("s-queued", EP);
+    expect(limit.onInTurnLimit("s-queued", { text: `You've hit your weekly limit (SYNTHETIC_FIXTURE). Resets at ${RESET}.`, status: 429 })).toBe(true);
+    await limit.flushSession("s-queued");
+    expect(logs.length).toBe(1);
+    expect(logs[0]).toContain("acp-relay: snooze failed (t3_thread_organize):");
+    expect(logs[0]).toContain("OrchestratorMcpFailure");
+    expect(logs[0]).toContain("has a queued run and cannot be snoozed.");
+    expect(limit.lastSnoozeOutcome("s-queued")).toEqual({
+      status: "failed",
+      reason: "Thread mcp:launch:SYNTHETIC_FIXTURE_THREAD has a queued run and cannot be snoozed",
+    });
+  });
 });
 
 describe("LimitSnoozer flush and env fallback", () => {

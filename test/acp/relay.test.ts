@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AcpRelay, AUTO_ANSWER_MS, mayBeLimitMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, limitTextAtEnd, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
-import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
+import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
 
 const prompt = (id: number | string, sessionId = "s1") => JSON.stringify({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "SYNTHETIC_FIXTURE prompt" }] } });
@@ -785,6 +785,99 @@ describe("in-turn limit from session/update stream (remote pod without wire.json
       bindToCurrentThread: true,
       schedule: { type: "once", runAt: "2026-12-11T03:32:15.000Z" },
     });
+  });
+
+  test("in-turn snooze success logs thread snoozed and emits the snoozed notice", async () => {
+    const logs: string[] = [];
+    const toAgent: string[] = [];
+    const caller: McpCaller = {
+      async call(_e, tool) {
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: null, creationSource: "web" } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, log: (l) => logs.push(l) });
+    const r = new AcpRelay({ limit, now: () => NOW, log: (l) => logs.push(l), toAgent: (l) => toAgent.push(l) });
+    const server = { name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: [{ name: "T3_ACP_MCP_ENDPOINT", value: EP.url }, { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization }] };
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [server] } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } }));
+    r.fromClient(prompt(1));
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+    });
+    const out = await r.fromAgent(line);
+    expect(out.length).toBe(2);
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(
+      `[Usage limit reached. The turn was stopped and this thread is snoozed until the reset. Resets at ${RESET}.]`,
+    );
+    expect(logs).toContain(`acp-relay: in-turn usage limit, thread snoozed until ${RESET}, turn cancelled`);
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+  });
+
+  test("in-turn snooze failure (OrchestratorMcpFailure queued run) emits honest notice and full error log", async () => {
+    const logs: string[] = [];
+    const toAgent: string[] = [];
+    const errorPayload = JSON.stringify({
+      _tag: "OrchestratorMcpFailure",
+      code: "orchestration_error",
+      message: "Thread mcp:launch:SYNTHETIC_FIXTURE_THREAD has a queued run and cannot be snoozed.",
+    });
+    const fetchStub = async (_u: string, init: { body: string }) => {
+      const b = JSON.parse(init.body) as { id?: number; method: string };
+      if (b.id === undefined) return new Response("", { status: 202 });
+      if (b.method === "tools/call") {
+        return Response.json({ jsonrpc: "2.0", id: b.id, result: { isError: true, content: [{ type: "text", text: errorPayload }] } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: b.id, result: {} });
+    };
+    const limit = new LimitSnoozer({ caller: mcpCaller(fetchStub as never), now: () => NOW, log: (l) => logs.push(l) });
+    const r = new AcpRelay({ limit, now: () => NOW, log: (l) => logs.push(l), toAgent: (l) => toAgent.push(l) });
+    const server = { name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: [{ name: "T3_ACP_MCP_ENDPOINT", value: EP.url }, { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization }] };
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [server] } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } }));
+    r.fromClient(prompt(1));
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+    });
+    const out = await r.fromAgent(line);
+    expect(out.length).toBe(2);
+    const expectedReason = "Thread mcp:launch:SYNTHETIC_FIXTURE_THREAD has a queued run and cannot be snoozed";
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(
+      `[Usage limit reached. The turn was stopped, but auto-snooze failed (${expectedReason}). Resets at ${RESET}.]`,
+    );
+    expect(logs.some((l) => l.startsWith("acp-relay: snooze failed (t3_thread_organize):") && l.includes("has a queued run and cannot be snoozed."))).toBe(true);
+    expect(logs).toContain(`acp-relay: in-turn usage limit, auto-snooze failed (${expectedReason}), turn cancelled`);
+    expect(logs.some((l) => l.includes("thread snoozed until"))).toBe(false);
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+  });
+
+  test("in-turn snooze timeout emits honest auto-snooze failed notice and log", async () => {
+    const logs: string[] = [];
+    const toAgent: string[] = [];
+    const caller: McpCaller = { call: () => new Promise(() => {}) };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, log: (l) => logs.push(l), flushTimeoutMs: 30 });
+    const r = new AcpRelay({ limit, now: () => NOW, log: (l) => logs.push(l), toAgent: (l) => toAgent.push(l) });
+    const server = { name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: [{ name: "T3_ACP_MCP_ENDPOINT", value: EP.url }, { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization }] };
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [server] } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } }));
+    r.fromClient(prompt(1));
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+    });
+    const out = await r.fromAgent(line);
+    expect(out.length).toBe(2);
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(
+      `[Usage limit reached. The turn was stopped, but auto-snooze failed (snooze timed out). Resets at ${RESET}.]`,
+    );
+    expect(logs).toContain("acp-relay: in-turn usage limit, auto-snooze failed (snooze timed out), turn cancelled");
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
   });
 });
 
