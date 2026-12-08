@@ -1,0 +1,214 @@
+import { SQL } from "bun";
+import {
+  HISTORICAL_INGEST_MAX_FILES,
+  ingestHistoricalUsageBatch,
+  type HistoricalIngestArchive,
+  type HistoricalIngestResult,
+} from "../gateway/historical-ingest-pg.ts";
+import { databaseMetrics } from "../gateway/pg-db-metrics.ts";
+import { createRouteGuard, instrumentSql } from "../gateway/pg-instrument.ts";
+import { applicationName, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv, workloadFromEnv } from "../gateway/pg-routes.ts";
+import { readerConfigFromEnv, type ObjectStoreConfig } from "../gateway/transcripts/config.ts";
+import { S3ObjectStore } from "../gateway/transcripts/object-store.ts";
+
+/** Initial delay after console boot so startup and readiness checks stay fast. */
+export const CONSOLE_HISTORICAL_INGEST_FIRST_MS = 10_000;
+/** Catch-up interval while historical transcript or host-history backlog remains. */
+export const CONSOLE_HISTORICAL_INGEST_CATCHUP_MS = 15_000;
+/** Steady-state interval once the backlog is caught up. */
+export const CONSOLE_HISTORICAL_INGEST_IDLE_MS = 300_000;
+/** Default files per tick on the console catch-up loop. */
+export const CONSOLE_HISTORICAL_INGEST_MAX_FILES = HISTORICAL_INGEST_MAX_FILES;
+
+export interface ConsoleHistoricalIngestConfig {
+  databaseUrl: string;
+  store: ObjectStoreConfig;
+  /** Private age identity for decrypting transcript parts. Never logged. */
+  ageIdentity: string;
+}
+
+/**
+ * Resolves the Postgres + S3 transcript archive configuration for console-side historical usage ingestion.
+ * Returns undefined when `AIS_HISTORICAL_INGEST=0` or when any transcript reader setting is missing.
+ */
+export function historicalIngestConfigFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): ConsoleHistoricalIngestConfig | undefined {
+  if (env.AIS_HISTORICAL_INGEST === "0") return undefined;
+  const cfg = readerConfigFromEnv(env);
+  if (!cfg) return undefined;
+  return {
+    // Prefer the writable gateway database URL when both gateway and transcript reader URLs are present.
+    databaseUrl: env.AIS_GATEWAY_DATABASE_URL?.trim() || cfg.databaseUrl,
+    store: cfg.store,
+    ageIdentity: cfg.ageIdentity,
+  };
+}
+
+export interface ConsoleHistoricalIngestOptions {
+  runBatch: () => Promise<HistoricalIngestResult>;
+  close?: () => Promise<void> | void;
+  firstDelayMs?: number;
+  catchUpMs?: number;
+  idleMs?: number;
+  info?: (line: string) => void;
+  warn?: (line: string) => void;
+}
+
+function redactError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/:\/\/[^@\s/]+@/gu, "://***@");
+}
+
+/**
+ * Bounded background catch-up loop that ingests archived pre-gateway transcripts and
+ * `gateway_usage_history` into `gateway_usage` under the shared Postgres advisory lock.
+ */
+export class ConsoleHistoricalIngestLoop {
+  private readonly runBatch: () => Promise<HistoricalIngestResult>;
+  private readonly closeFn?: () => Promise<void> | void;
+  private readonly firstDelayMs: number;
+  private readonly catchUpMs: number;
+  private readonly idleMs: number;
+  private readonly info: (line: string) => void;
+  private readonly warn: (line: string) => void;
+
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private inFlight: Promise<HistoricalIngestResult | undefined> | undefined;
+  private closingPromise: Promise<void> | undefined;
+  private stopped = false;
+  private batches = 0;
+
+  constructor(opts: ConsoleHistoricalIngestOptions) {
+    this.runBatch = opts.runBatch;
+    this.closeFn = opts.close;
+    this.firstDelayMs = Math.max(0, opts.firstDelayMs ?? CONSOLE_HISTORICAL_INGEST_FIRST_MS);
+    this.catchUpMs = Math.max(50, opts.catchUpMs ?? CONSOLE_HISTORICAL_INGEST_CATCHUP_MS);
+    this.idleMs = Math.max(this.catchUpMs, opts.idleMs ?? CONSOLE_HISTORICAL_INGEST_IDLE_MS);
+    this.info = opts.info ?? ((line) => console.info(line));
+    this.warn = opts.warn ?? ((line) => console.warn(line));
+  }
+
+  start(): void {
+    if (this.stopped || this.timer) return;
+    this.schedule(this.firstDelayMs);
+  }
+
+  private schedule(delayMs: number): void {
+    if (this.stopped) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.tick();
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  async tick(): Promise<HistoricalIngestResult | undefined> {
+    if (this.stopped) return undefined;
+    if (this.inFlight) return this.inFlight;
+    const run = this.executeTick().finally(() => {
+      this.inFlight = undefined;
+    });
+    this.inFlight = run;
+    return run;
+  }
+
+  private async executeTick(): Promise<HistoricalIngestResult | undefined> {
+    let nextDelay = this.idleMs;
+    try {
+      const res = await this.runBatch();
+      this.batches += 1;
+      if (res.filesProcessed > 0 || res.eventsInserted > 0 || res.historyEventsInserted > 0) {
+        this.info(
+          `historical-ingest: batch=${this.batches} files=${res.filesProcessed} rows=${res.eventsInserted} history=${res.historyEventsInserted} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
+        );
+      }
+      nextDelay = res.behind || res.skipped ? this.catchUpMs : this.idleMs;
+      return res;
+    } catch (err) {
+      this.warn(`historical-ingest: batch failed, next tick retries (${redactError(err)})`);
+      nextDelay = this.catchUpMs;
+      return undefined;
+    } finally {
+      if (!this.stopped) this.schedule(nextDelay);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.inFlight) {
+      await this.inFlight.catch(() => undefined);
+    }
+    if (!this.closingPromise) {
+      this.closingPromise = Promise.resolve()
+        .then(() => this.closeFn?.())
+        .catch(() => undefined);
+    }
+    await this.closingPromise;
+  }
+}
+
+export interface StartConsoleHistoricalIngestDeps {
+  maxFiles?: number;
+  firstDelayMs?: number;
+  catchUpMs?: number;
+  idleMs?: number;
+  info?: (line: string) => void;
+  warn?: (line: string) => void;
+}
+
+/**
+ * Starts the console historical usage ingest loop when the environment supplies both
+ * Postgres and the S3 transcript archive read credentials. Returns undefined otherwise.
+ */
+export function startConsoleHistoricalIngestFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  deps: StartConsoleHistoricalIngestDeps = {},
+): ConsoleHistoricalIngestLoop | undefined {
+  const cfg = historicalIngestConfigFromEnv(env);
+  if (!cfg) return undefined;
+
+  const workload = workloadFromEnv(env, "console-historical-ingest");
+  const features = dbFeaturesFromEnv(env, sessionUrlFromEnv(env, GATEWAY_SESSION_URL_ENV) !== undefined);
+  const options = {
+    max: 2,
+    idleTimeout: 30,
+    connectionTimeout: 10,
+    ...(features.named ? { connection: { application_name: applicationName(workload, "tx") } } : {}),
+  };
+  const raw = new SQL(cfg.databaseUrl, options);
+  const { startOperation } = databaseMetrics.registerPool("console", options.max, true);
+  const sql = instrumentSql(raw, {
+    workload,
+    route: "tx",
+    metrics: databaseMetrics,
+    statements: features.instrument,
+    guard: features.instrument ? createRouteGuard(databaseMetrics) : undefined,
+    startOperation,
+  });
+
+  const archive: HistoricalIngestArchive = {
+    objects: new S3ObjectStore(cfg.store),
+    ageIdentity: cfg.ageIdentity,
+  };
+  const maxFiles = deps.maxFiles ?? CONSOLE_HISTORICAL_INGEST_MAX_FILES;
+  const info = deps.info ?? ((line) => console.info(line));
+  info("historical-ingest: enabled (console transcript archive -> gateway_usage)");
+
+  const loop = new ConsoleHistoricalIngestLoop({
+    runBatch: () => ingestHistoricalUsageBatch(sql, { archive, maxFiles }),
+    close: () => raw.close(),
+    firstDelayMs: deps.firstDelayMs,
+    catchUpMs: deps.catchUpMs,
+    idleMs: deps.idleMs,
+    info,
+    warn: deps.warn,
+  });
+  loop.start();
+  return loop;
+}

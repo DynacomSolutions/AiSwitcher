@@ -13,6 +13,10 @@ import { rollupSource, planRollupRange } from "../../src/gateway/usage-rollup.ts
 import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
 import { buildLedgerProjects } from "../../src/server/gateway-projects.ts";
 import { mergeGatewayUsageWithHistory } from "../../src/server/gateway-usage.ts";
+import {
+  ConsoleHistoricalIngestLoop,
+  historicalIngestConfigFromEnv,
+} from "../../src/server/historical-ingest.ts";
 import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../../src/gateway/usage-view.ts";
 import type { SQL } from "bun";
 
@@ -704,5 +708,285 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
 
     const unattributedTotal = apiProjects.rows.filter((r) => r.project === "").reduce((s, r) => s + r.cost, 0);
     expect(unattributedTotal).toBe(6_000);
+  });
+
+  test("ingestHistoricalUsageBatch skips S3 reads for post-cutoff non-pi files and bounds maxBatchBytes", async () => {
+    let s3Gets = 0;
+    const objects = {
+      get: async () => {
+        s3Gets += 1;
+        return undefined;
+      },
+    };
+    const markedFiles: Array<{ id: string; status: string }> = [];
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_history")) return [];
+        if (text.includes("FROM ais_transcript_file f")) {
+          return [
+            {
+              id: "301",
+              tool: "claude",
+              identity: "acct-a",
+              project_key: "-srv-repositories-acme-ergon",
+              session_id: "sess-post-cutoff",
+              generation: 0,
+              shipped_bytes: 500_000,
+              detected_project: "acme/ergon",
+              first_event_at: "2026-11-10T00:00:00.000Z",
+            },
+          ];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage_historical_file_state")) {
+          markedFiles.push({ id: String(values[0]), status: String(values[5]) });
+          return [];
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const res = await ingestHistoricalUsageBatch(makeSql(), { archive: { objects, ageIdentity: "SYNTHETIC_FIXTURE_AGE" } });
+    expect(res.filesProcessed).toBe(1);
+    expect(res.eventsInserted).toBe(0);
+    expect(res.behind).toBe(false);
+    expect(s3Gets).toBe(0);
+    expect(markedFiles).toEqual([{ id: "301", status: "done" }]);
+  });
+});
+
+describe("console historical ingest loop", () => {
+  test("historicalIngestConfigFromEnv resolves console S3 + Postgres settings and honours opt-out", () => {
+    expect(historicalIngestConfigFromEnv({})).toBeUndefined();
+
+    const baseEnv: Record<string, string | undefined> = {
+      AIS_TRANSCRIPT_DATABASE_URL: "postgres://reader.example.com/ais",
+      AIS_TRANSCRIPT_STORE_URL: "http://store.example.com",
+      AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_READ_KEY",
+      AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_READ_SECRET",
+      AIS_TRANSCRIPT_AGE_IDENTITY: "AGE-SECRET-KEY-SYNTHETIC_FIXTURE",
+    };
+    const cfgReaderOnly = historicalIngestConfigFromEnv(baseEnv);
+    expect(cfgReaderOnly).toBeDefined();
+    expect(cfgReaderOnly!.databaseUrl).toBe("postgres://reader.example.com/ais");
+    expect(cfgReaderOnly!.store.endpoint).toBe("http://store.example.com");
+
+    const cfgWithGatewayDb = historicalIngestConfigFromEnv({
+      ...baseEnv,
+      AIS_GATEWAY_DATABASE_URL: "postgres://writer.example.com/ais",
+    });
+    expect(cfgWithGatewayDb!.databaseUrl).toBe("postgres://writer.example.com/ais");
+
+    expect(historicalIngestConfigFromEnv({ ...baseEnv, AIS_HISTORICAL_INGEST: "0" })).toBeUndefined();
+  });
+
+  test("ConsoleHistoricalIngestLoop ingests with console S3 client + Postgres store, logs progress without secrets, and stops cleanly", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+    const transcriptText = JSON.stringify({
+      timestamp: "2026-05-12T10:00:00.000Z",
+      cwd: "/srv/repositories/acme/ergon",
+      requestId: "req-console-1",
+      message: {
+        id: "msg-console-1",
+        model: "claude-sonnet-4-5-20250929",
+        usage: { input_tokens: 4_000, output_tokens: 800, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    }) + "\n";
+    const plain = new TextEncoder().encode(transcriptText);
+    const sealed = await sealPart(plain, recipient);
+    const objectKey = "claude/acct-a/proj/sess-console/0-end.jsonl.gz.age";
+    const objects = {
+      get: async (key: string) => (key === objectKey ? sealed.stored : undefined),
+    };
+
+    let processed = false;
+    const insertedKeys = new Set<string>();
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_history")) return [];
+        if (text.includes("FROM ais_transcript_file f")) {
+          if (processed) return [];
+          return [{
+            id: "401",
+            tool: "claude",
+            identity: "acct-a",
+            project_key: "-srv-repositories-acme-ergon",
+            session_id: "sess-console",
+            generation: 0,
+            shipped_bytes: plain.byteLength,
+            detected_project: "acme/ergon",
+            first_event_at: "2026-05-12T10:00:00.000Z",
+          }];
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) return [];
+        if (text.includes("session_key = ANY")) return [];
+        if (text.includes("FROM ais_transcript_part")) {
+          return [{
+            file_id: "401",
+            start_offset: 0,
+            end_offset: plain.byteLength,
+            plain_bytes: plain.byteLength,
+            object_bytes: sealed.stored.byteLength,
+            sha256: sha256Hex(plain),
+            stored_sha256: sealed.storedSha256,
+            encrypted: true,
+            object_key: objectKey,
+          }];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage_historical_file_state")) {
+          processed = true;
+          return [];
+        }
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as Array<{ ts: string; historical_key: string }>;
+          for (const r of rows) insertedKeys.add(`${r.ts}\u0000${r.historical_key}`);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const infos: string[] = [];
+    const warns: string[] = [];
+    let closed = false;
+    const sql = makeSql();
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: () => ingestHistoricalUsageBatch(sql, { archive: { objects, ageIdentity } }),
+      close: () => {
+        closed = true;
+      },
+      firstDelayMs: 60_000,
+      catchUpMs: 60_000,
+      idleMs: 300_000,
+      info: (line) => infos.push(line),
+      warn: (line) => warns.push(line),
+    });
+
+    const first = await loop.tick();
+    expect(first?.filesProcessed).toBe(1);
+    expect(first?.eventsInserted).toBe(1);
+    expect(insertedKeys.size).toBe(1);
+    expect(warns).toHaveLength(0);
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toContain("historical-ingest: batch=1 files=1 rows=1");
+    expect(infos[0]).toContain("behind=false");
+    expect(infos[0]).not.toContain(ageIdentity);
+
+    // Idle tick logs nothing
+    const second = await loop.tick();
+    expect(second?.filesProcessed).toBe(0);
+    expect(infos).toHaveLength(1);
+
+    await loop.stop();
+    expect(closed).toBe(true);
+  });
+
+  test("ConsoleHistoricalIngestLoop redacts URL credentials on failure and retries on catch-up interval", async () => {
+    const warns: string[] = [];
+    let calls = 0;
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("connect failed: postgres://admin:SYNTHETIC_FIXTURE_PW@db.example.com/ais");
+        return {
+          filesProcessed: 0,
+          eventsInserted: 0,
+          historyEventsInserted: 0,
+          minInsertedTs: null,
+          behind: false,
+          skipped: false,
+        };
+      },
+      firstDelayMs: 0,
+      catchUpMs: 50,
+      idleMs: 60_000,
+      info: () => {},
+      warn: (line) => warns.push(line),
+    });
+
+    await loop.tick();
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toContain("postgres://***@db.example.com/ais");
+    expect(warns[0]).not.toContain("SYNTHETIC_FIXTURE_PW");
+
+    await new Promise((r) => setTimeout(r, 90));
+    await loop.stop();
+    expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("ConsoleHistoricalIngestLoop concurrent stop() calls await the same close completion", async () => {
+    let closeCalls = 0;
+    const gate = Promise.withResolvers<void>();
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => ({
+        filesProcessed: 0,
+        eventsInserted: 0,
+        historyEventsInserted: 0,
+        minInsertedTs: null,
+        behind: false,
+        skipped: false,
+      }),
+      close: async () => {
+        closeCalls += 1;
+        await gate.promise;
+      },
+      firstDelayMs: 60_000,
+      catchUpMs: 60_000,
+      idleMs: 300_000,
+      info: () => {},
+      warn: () => {},
+    });
+
+    let firstDone = false;
+    let secondDone = false;
+    const first = loop.stop().then(() => {
+      firstDone = true;
+    });
+    const second = loop.stop().then(() => {
+      secondDone = true;
+    });
+
+    await Bun.sleep(10);
+    expect(closeCalls).toBe(1);
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(closeCalls).toBe(1);
   });
 });
