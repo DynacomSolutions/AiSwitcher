@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { grantFreshness, isFresher, refreshFingerprints } from "../../src/gateway/home-mirror.ts";
 import { PgHomeStore } from "../../src/gateway/home-store.ts";
-import { describeHostSync, hostStoreConfig, hostSyncOnce, startHostSync } from "../../src/gateway/host-sync.ts";
+import { describeHostSync, hostStoreConfig, hostSyncOnce, isGatewayOnlyMemberPath, startHostSync } from "../../src/gateway/host-sync.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 import { createStoreSyncSupervisor, storeSyncConfigured, storeSyncState, type SupervisedChild } from "../../src/sync/store-sync-supervisor.ts";
@@ -192,6 +192,32 @@ describe("store sync supervisor", () => {
   });
 });
 
+describe("isGatewayOnlyMemberPath", () => {
+  test("matches claude and codex gateway-member paths across separators, prefixes, redundant slashes, and nested directories", () => {
+    expect(isGatewayOnlyMemberPath(".ais/gateway-members/claude/a1/.credentials.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais/gateway-members/codex/c1/auth.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais\\gateway-members\\claude\\a1\\.credentials.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais\\gateway-members\\codex\\c1\\auth.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath("./.ais/gateway-members/claude/a1/.credentials.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath("/.ais/gateway-members/codex/c1/auth.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais//gateway-members///claude//a1/.credentials.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais/gateway-members/claude/a1/nested/sub/token.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais\\gateway-members\\codex\\c1\\nested\\sub\\auth.json")).toBe(true);
+    expect(isGatewayOnlyMemberPath(".ais/gateway-members/grok/../claude/a1/.credentials.json")).toBe(true);
+  });
+
+  test("does not skip host-refreshed providers or unrelated paths", () => {
+    for (const provider of ["kimi", "zai", "opencode", "pi", "grok"]) {
+      expect(isGatewayOnlyMemberPath(`.ais/gateway-members/${provider}/a1/auth.json`)).toBe(false);
+      expect(isGatewayOnlyMemberPath(`.ais\\gateway-members\\${provider}\\a1\\nested\\auth.json`)).toBe(false);
+      expect(isGatewayOnlyMemberPath(`./.ais//gateway-members/${provider}/a1/auth.json`)).toBe(false);
+    }
+    expect(isGatewayOnlyMemberPath(".ais/gateway-members/claude/../grok/a1/auth.json")).toBe(false);
+    expect(isGatewayOnlyMemberPath(".claude/identities/a1/.credentials.json")).toBe(false);
+    expect(isGatewayOnlyMemberPath("")).toBe(false);
+  });
+});
+
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
 const optOut = process.env.AIS_GATEWAY_TEST_NO_DATABASE === "1";
 
@@ -222,7 +248,9 @@ if (!url && process.env.CI && !optOut) {
     await mkdir(dirname(join(home, rel)), { recursive: true });
     await writeFile(join(home, rel), text);
   };
-  const MEMBER = ".ais/gateway-members/claude/a1/.credentials.json";
+  const MEMBER = ".ais/gateway-members/grok/a1/auth.json";
+  const CLAUDE_MEMBER = ".ais/gateway-members/claude/a1/.credentials.json";
+  const CODEX_MEMBER = ".ais/gateway-members/codex/c1/auth.json";
   const GROK = ".grok/identities/g1/auth.json";
   const NEW = ".kimi/identities/k1/credentials/kimi-code.json";
   /** Records in the journal that the gateway rotated `oldText`'s refresh token out for the account, as a refresh does. */
@@ -246,12 +274,12 @@ if (!url && process.env.CI && !optOut) {
       // The gateway refreshed a1 and g1 (the store moved past the host files).
       await put(home, MEMBER, grant("old", 2_000_000_000_000));
       await put(home, GROK, blanked);
-      await store.put(MEMBER, Buffer.from(grant("new", 2_000_000_300_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
+      await store.put(MEMBER, Buffer.from(grant("new", 2_000_000_300_000)), { account: "grok/a1", kind: "login", expectedVersion: null });
       await store.put(GROK, Buffer.from(grant("g-live", 2_000_000_300_000)), { account: "grok/g1", kind: "login", expectedVersion: null });
       // A login made on the host only.
       await put(home, NEW, grant("k-host", 2_000_000_100_000));
       const lock = new MemoryRefreshBackend();
-      await rotatedOut(lock, "claude", "a1", grant("old", 2_000_000_000_000), grant("new", 2_000_000_300_000));
+      await rotatedOut(lock, "grok", "a1", grant("old", 2_000_000_000_000), grant("new", 2_000_000_300_000));
       const r = await hostSyncOnce(undefined, { home, store, lock });
       expect(await readFile(join(home, MEMBER), "utf8")).toContain("SYNTHETIC_FIXTURE-new");
       expect(await readFile(join(home, GROK), "utf8")).toContain("SYNTHETIC_FIXTURE-g-live");
@@ -267,7 +295,7 @@ if (!url && process.env.CI && !optOut) {
     test("a host refresh newer than the store is pushed; an older one is overwritten (newest token wins)", async () => {
       const store = await fresh();
       const home = await tmp();
-      await store.put(MEMBER, Buffer.from(grant("s1", 2_000_000_100_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
+      await store.put(MEMBER, Buffer.from(grant("s1", 2_000_000_100_000)), { account: "grok/a1", kind: "login", expectedVersion: null });
       await store.put(GROK, Buffer.from(grant("s2", 2_000_000_500_000)), { account: "grok/g1", kind: "login", expectedVersion: null });
       await put(home, MEMBER, grant("h1", 2_000_000_200_000));
       await put(home, GROK, grant("h2", 2_000_000_400_000));
@@ -283,18 +311,31 @@ if (!url && process.env.CI && !optOut) {
     test("the running sync follows later gateway refreshes and pushes later host edits", async () => {
       const store = await fresh();
       const home = await tmp();
-      await store.put(MEMBER, Buffer.from(grant("v1", 2_000_000_100_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
+      await store.put(MEMBER, Buffer.from(grant("v1", 2_000_000_100_000)), { account: "grok/a1", kind: "login", expectedVersion: null });
       const sync = startHostSync(undefined, { home, store, lock: new MemoryRefreshBackend(), pollMs: 50, warn: () => undefined });
       await sync.ready;
       expect(await readFile(join(home, MEMBER), "utf8")).toContain("v1");
       const [cur] = await store.get([MEMBER]);
-      await store.put(MEMBER, Buffer.from(grant("v2", 2_000_000_200_000)), { account: "claude/a1", kind: "login", expectedVersion: cur!.version });
+      await store.put(MEMBER, Buffer.from(grant("v2", 2_000_000_200_000)), { account: "grok/a1", kind: "login", expectedVersion: cur!.version });
       for (let i = 0; i < 60 && !(await readFile(join(home, MEMBER), "utf8")).includes("v2"); i++) await Bun.sleep(50);
       expect(await readFile(join(home, MEMBER), "utf8")).toContain("v2");
       await put(home, MEMBER, grant("v3", 2_000_000_300_000));
       for (let i = 0; i < 60 && !(await row(store, MEMBER)).includes("v3"); i++) await Bun.sleep(50);
       expect(await row(store, MEMBER)).toContain("v3");
       await sync.stop();
+    });
+
+    test("claude and codex gateway-member paths stay skipped during host sync", async () => {
+      const store = await fresh();
+      const home = await tmp();
+      await store.put(CLAUDE_MEMBER, Buffer.from(grant("c-live", 2_000_000_300_000)), { account: "claude/a1", kind: "login", expectedVersion: null });
+      await store.put(CODEX_MEMBER, Buffer.from(grant("x-live", 2_000_000_300_000)), { account: "codex/c1", kind: "login", expectedVersion: null });
+      await store.put(MEMBER, Buffer.from(grant("g-live", 2_000_000_300_000)), { account: "grok/a1", kind: "login", expectedVersion: null });
+      const r = await hostSyncOnce(undefined, { home, store, lock: new MemoryRefreshBackend() });
+      expect(r.wrote).toBe(1);
+      expect(await readFile(join(home, MEMBER), "utf8")).toContain("SYNTHETIC_FIXTURE-g-live");
+      await expect(readFile(join(home, CLAUDE_MEMBER), "utf8")).rejects.toThrow();
+      await expect(readFile(join(home, CODEX_MEMBER), "utf8")).rejects.toThrow();
     });
   });
 }

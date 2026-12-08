@@ -24,8 +24,10 @@ import { droppedIdentities } from "./registry-sync.ts";
 export interface StoreAdminDeps {
   /** The credential store behind the routes (the gateway's PgHomeStore). */
   homeStore: HomeStoreServer;
-  /** Journal entries of one account for a refresh-token fingerprint, read under the account's refresh lock. */
+  /** Lock-free read of refresh journal entries for one account and refresh-token fingerprint. */
   journal?: (provider: string, identity: string, oldFp: string) => Promise<JournalEntry[]>;
+  /** Structured non-secret audit log sink for `PUT /store/files` (defaults to `console.info`). */
+  log?: (line: string) => void;
 }
 
 /** Longest a long poll may wait. The client asks for less. */
@@ -61,8 +63,16 @@ export function withStoreWaitTimeout<S extends { timeout(req: Request, seconds: 
   };
 }
 
+function parseStoreAccount(account: string | null): { provider: string | null; identity: string | null } {
+  if (!account) return { provider: null, identity: null };
+  const slash = account.indexOf("/");
+  if (slash < 0) return { provider: account, identity: null };
+  return { provider: account.slice(0, slash) || null, identity: account.slice(slash + 1) || null };
+}
+
 export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined, err: Fail): void {
   const missing = (): Response => err(404, "the credential store is not available");
+  const log = deps?.log ?? ((line: string) => console.info(line));
 
   hono.get("/store/files", async (c) => {
     if (!deps) return missing();
@@ -109,15 +119,38 @@ export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined,
     if (!("expectedVersion" in body) || (expectedVersion !== null && !(typeof expectedVersion === "number" && Number.isInteger(expectedVersion) && expectedVersion >= 0))) return err(400, "expectedVersion is required: a row version, or null to create");
     const cipher = b64(body.cipher);
     if (!cipher) return err(400, "cipher must be base64 and not empty");
+    const caller =
+      c.req.header("x-ais-caller")?.trim() ||
+      c.req.header("x-ais-host")?.trim() ||
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+      undefined;
+    const { provider, identity } = parseStoreAccount(account);
+    const audit = (status: 200 | 409 | 422, reason?: string): void => {
+      log(
+        JSON.stringify({
+          event: "store_file_put",
+          status,
+          ...(reason ? { reason } : {}),
+          path,
+          kind,
+          provider,
+          identity,
+          ...(caller ? { caller } : {}),
+        }),
+      );
+    };
     let result;
     try {
       // A login that holds a refresh token the journal shows rotated out is a lagging copy: never stored.
       if (kind === "login" && account && deps.journal) {
-        const [provider, ...rest] = account.split("/");
+        const [acctProvider, ...rest] = account.split("/");
         const text = deps.homeStore.decrypt(path, cipher).toString("utf8");
         for (const fp of refreshFingerprints(text)) {
-          const entries = await deps.journal(provider!, rest.join("/"), fp);
-          if (entries.some((e) => e.outcome === "refreshed" && e.newFp !== undefined && e.newFp !== e.oldFp)) return err(409, "rotated");
+          const entries = await deps.journal(acctProvider!, rest.join("/"), fp);
+          if (entries.some((e) => e.outcome === "refreshed" && e.newFp !== undefined && e.newFp !== e.oldFp)) {
+            audit(409, "rotated");
+            return err(409, "rotated");
+          }
         }
       }
       // A login that is no refreshable login (a gateway placeholder, a blanked file) never replaces a refreshable one, and a registry push
@@ -133,7 +166,11 @@ export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined,
           if (refusal) {
             // A host that sends the capability header throws on the refusal (422). An older host reads any status but 200 and 409 as a
             // failure that stops its whole sync pass, so it gets 200 with the row's own version and nothing is written.
-            if (c.req.header(STORE_REFUSALS_HEADER) === "1") return err(422, refusal);
+            if (c.req.header(STORE_REFUSALS_HEADER) === "1") {
+              audit(422, refusal);
+              return err(422, refusal);
+            }
+            audit(200, `refused-compat:${refusal}`);
             return c.json({ version: cur.version });
           }
         }
@@ -143,7 +180,12 @@ export function registerStoreAdmin(hono: Hono, deps: StoreAdminDeps | undefined,
       // Names no path or content: a row that does not decrypt, or whose checksum differs.
       return err(400, "the row does not decrypt with the store key or does not match its checksum");
     }
-    return result.ok ? c.json({ version: result.version }) : err(409, "the row changed", result.current ? { current: result.current } : {});
+    if (result.ok) {
+      audit(200);
+      return c.json({ version: result.version });
+    }
+    audit(409, "version-conflict");
+    return err(409, "the row changed", result.current ? { current: result.current } : {});
   });
 
   hono.get("/store/wait", async (c) => {

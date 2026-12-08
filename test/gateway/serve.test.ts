@@ -1284,6 +1284,7 @@ describe("idle keep-alive", () => {
       refresh,
       accounts: async () => [{ name: "a", label: "a", configDir: "/x/a" }, { name: "bad", label: "bad", configDir: "/x/bad" }, { name: "b", label: "b", configDir: "/x/b" }],
       metrics: { keepAlive: (p: string, o: string) => { counted.push(`${p}:${o}`); } },
+      sleep: async () => {},
     });
     expect(seen).toEqual(["a", "bad", "b"]);
     expect(counted).toEqual(["claude:refreshed", "claude:failed", "claude:refreshed"]);
@@ -1345,6 +1346,7 @@ describe("idle keep-alive and the refresh guard", () => {
 
   test("a login the gateway does not manage is never refreshed, even when a keep-alive list or a request names it", async () => {
     const sent: string[] = [];
+    const checked: string[] = [];
     const impl = (async (tool: string, id: { name: string }, o?: { beforePost?: (i: { fingerprint: string }) => Promise<void> }) => {
       await o?.beforePost?.({ fingerprint: "aaaa1111" });
       sent.push(`${tool}/${id.name}`);
@@ -1354,11 +1356,16 @@ describe("idle keep-alive and the refresh guard", () => {
     const g = await boot({
       keepAliveMs: 20,
       keepAliveAccounts: async (tool: string) => (tool === "claude" ? [acct, other] : []),
+      keepAliveSleep: async () => {},
       refreshImpl: impl,
-      isManaged: async (_tool: string, name: string) => name === "ka1",
+      isManaged: async (_tool: string, name: string) => {
+        checked.push(name);
+        return name === "ka1";
+      },
     });
-    await waitFor(() => sent.length > 0);
+    await waitFor(() => sent.length > 0 && checked.includes("ka2"));
     await Bun.sleep(100);
+    expect(checked).toContain("ka2");
     expect(sent.every((s) => s === "claude/ka1")).toBe(true);
     expect(sent).not.toContain("claude/ka2");
     await g.stop();

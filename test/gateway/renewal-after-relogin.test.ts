@@ -147,5 +147,30 @@ for (const tool of ["claude", "codex"] as const) {
       expect(row.revoked).toBe(false);
       expect(row.lastError).toMatchObject({ code: "transport" });
     });
+
+    (tool === "claude" ? test : test.skip)("manual re-login after an old dead grant ignores stale lastSuccessAt so nextRefreshAt stays at normal lifetime", async () => {
+      const nowS = Math.floor(Date.now() / 1000);
+      const oldRefreshTs = new Date((nowS - 24 * 3600) * 1000).toISOString();
+      const oldFp = grantFingerprint({ access_token: "x", refresh_token: "rt-old-1" });
+      const oldDeadFp = grantFingerprint({ access_token: "x", refresh_token: "rt-old-2" });
+      const backend = new MemoryRefreshBackend();
+      // Record a 24h-old successful refresh followed by a dead grant for the old token.
+      const lock = await backend.acquire({ provider: "claude", identity: ACCOUNT }, 1000);
+      const okId = await lock.claim(oldFp, "pod-1:1");
+      await lock.resolve(okId, "refreshed", oldDeadFp);
+      const deadId = await lock.claim(oldDeadFp, "pod-1:2");
+      await lock.resolve(deadId, "dead", undefined, "invalid_grant");
+      await lock.release();
+      // Backdate the refreshed row's timestamp by 24 hours.
+      const okEntry = backend.entries.find((e) => e.id === okId)!;
+      okEntry.ts = oldRefreshTs;
+      // Manual re-login mints a brand-new 8h grant with a different refresh token.
+      await writeLogin("claude", "rt-manual-relogin", nowS);
+      const row = await report(backend, new Date(nowS * 1000));
+      expect(row.revoked).toBe(false);
+      expect(row.lastError).toBeNull();
+      // With stale lastSuccessAt ignored, Claude's 8h grant renews at 75% (6h from login, 2h before expiry), not immediately.
+      expect(row.nextRefreshAt).toBe(new Date((nowS + 6 * 3600) * 1000).toISOString());
+    });
   });
 }

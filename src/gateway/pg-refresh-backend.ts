@@ -361,11 +361,25 @@ export class PgRefreshBackend implements RefreshGuardBackend {
         updated_at = now()`;
   }
 
+  /** Lock-free read of journal entries for one account and refresh-token fingerprint (transaction route, no lock). */
+  async findByOldFp(account: RefreshAccount, fp: string): Promise<JournalEntry[]> {
+    const rows = await bounded(
+      this.txSql`
+        SELECT id, ts, provider, identity, holder, old_fp, new_fp, outcome, code, replica, pod_started_at, seq, resolved_replica, resolved_seq, attempt_id
+        FROM gateway_refresh_journal
+        WHERE provider = ${account.provider} AND identity = ${account.identity} AND old_fp = ${fp}
+        ORDER BY id DESC`,
+      this.callMs,
+      "journal read",
+    );
+    return rows.map(toEntry);
+  }
+
   /** Newest `refreshed` row and newest `failed` or `dead` row per account (index scan per account, no lock). */
   async summary(): Promise<RefreshSummaryRow[]> {
     const refreshed = await bounded(
       this.txSql`
-        SELECT DISTINCT ON (provider, identity) provider, identity, id, ts, holder
+        SELECT DISTINCT ON (provider, identity) provider, identity, id, ts, holder, new_fp
         FROM gateway_refresh_journal WHERE outcome = 'refreshed'
         ORDER BY provider, identity, id DESC`,
       10_000,
@@ -395,7 +409,7 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       return found;
     };
     // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
-    for (const r of refreshed as any[]) row(r.provider, r.identity).refreshed = { id: Number(r.id), ts: iso(r.ts), holder: r.holder };
+    for (const r of refreshed as any[]) row(r.provider, r.identity).refreshed = { id: Number(r.id), ts: iso(r.ts), holder: r.holder, ...(r.new_fp !== null && r.new_fp !== undefined ? { newFp: r.new_fp as string } : {}) };
     // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
     for (const r of errors as any[]) row(r.provider, r.identity).error = { id: Number(r.id), ts: iso(r.ts), holder: r.holder, outcome: r.outcome as "failed" | "dead", oldFp: r.old_fp, ...(r.code !== null && r.code !== undefined ? { code: r.code as string } : {}) };
     // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
