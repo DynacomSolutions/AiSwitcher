@@ -786,7 +786,9 @@ export function extractHistoricalHistoryEvents(
     const [provider, identity] = key.split("\u0000") as [GatewayProvider, string];
     const cutoffDay = cutoffFor(key, bucket.zone);
 
-    if (bucket.daily.length > 0) {
+    const dailyHasCost = bucket.daily.some((r) => Number.isFinite(r.estCostUsd) && r.estCostUsd > 0);
+    const modelsHasCost = bucket.models.some((r) => Number.isFinite(r.estCostUsd) && r.estCostUsd > 0);
+    if (bucket.daily.length > 0 && (dailyHasCost || !modelsHasCost)) {
       // Aggregate daily rows by (day, model) in case provider aliases map to the same canonical provider.
       const aggByDay = new Map<string, Map<string, PendingDaily>>();
       for (const r of bucket.daily) {
