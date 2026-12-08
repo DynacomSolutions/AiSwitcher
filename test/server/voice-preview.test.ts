@@ -1,0 +1,468 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp } from "../../src/server/app.ts";
+import {
+  VOICE_PROVIDERS,
+  canonicalVoiceForProvider,
+  filterVoicesForProvider,
+  normalizeVoiceForProvider,
+  type VoiceRoutesDeps,
+} from "../../src/server/voice.ts";
+import {
+  VOICE_PREVIEW_HEADER_BYTES,
+  encodePcm16Wav,
+  isValidWavBuffer,
+  synthesizeVoicePreviewViaGateway,
+  voicePreviewSampleText,
+} from "../../src/server/voice-preview.ts";
+import {
+  FALLBACK_PROVIDERS,
+  buildCodexSessionUpdate,
+  filterVoicesForProvider as filterFrontendVoicesForProvider,
+  normalizeVoiceForProvider as normalizeFrontendVoiceForProvider,
+} from "../../apps/web/src/features/voice/model.ts";
+
+const CONSOLE_TOKEN = "console-test-token-SYNTHETIC_FIXTURE";
+const ADMIN_TOKEN = "admin-test-token-SYNTHETIC_FIXTURE";
+const INSTANCE_TOKEN = "aisg_instance-token-SYNTHETIC_FIXTURE";
+
+const EXPECTED_CODEX_VOICES = [
+  "alloy",
+  "ash",
+  "ballad",
+  "coral",
+  "echo",
+  "sage",
+  "shimmer",
+  "verse",
+  "marin",
+  "cedar",
+] as const;
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+async function makeTempCacheDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "ais-voice-preview-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeApp(voice: VoiceRoutesDeps) {
+  return createApp({
+    token: CONSOLE_TOKEN,
+    port: 47123,
+    startedAt: Date.now(),
+    voice,
+  });
+}
+
+function authedHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Host: "127.0.0.1:47123",
+    Authorization: `Bearer ${CONSOLE_TOKEN}`,
+    ...extra,
+  };
+}
+
+class FakeWebSocket extends EventTarget {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+
+  readyState = FakeWebSocket.CONNECTING;
+  readonly sent: unknown[] = [];
+  closedWith: { code?: number; reason?: string } | null = null;
+  readonly url: string;
+  readonly headers: Record<string, string>;
+
+  constructor(url: string, headers: Record<string, string>) {
+    super();
+    this.url = url;
+    this.headers = headers;
+  }
+
+  open(): void {
+    this.readyState = FakeWebSocket.OPEN;
+    this.dispatchEvent(new Event("open"));
+  }
+
+  emitJson(payload: unknown): void {
+    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close(code?: number, reason?: string): void {
+    if (this.readyState === FakeWebSocket.CLOSED) return;
+    this.readyState = FakeWebSocket.CLOSED;
+    this.closedWith = { code, reason };
+    this.dispatchEvent(new CloseEvent("close", { code: code ?? 1000, reason: reason ?? "" }));
+  }
+}
+
+describe("Voice catalogs and legacy normalisation", () => {
+  test("OpenAI/Codex catalog contains exact 10 valid Realtime voices and excludes ember", () => {
+    const backendCodex = VOICE_PROVIDERS.find((p) => p.id === "codex");
+    const frontendCodex = FALLBACK_PROVIDERS.find((p) => p.id === "codex");
+
+    expect(backendCodex?.voices).toEqual([...EXPECTED_CODEX_VOICES]);
+    expect(frontendCodex?.voices).toEqual([...EXPECTED_CODEX_VOICES]);
+    expect(backendCodex?.voices).not.toContain("ember");
+    expect(frontendCodex?.voices).not.toContain("ember");
+    expect(backendCodex?.voices).toContain("marin");
+    expect(backendCodex?.voices).toContain("cedar");
+  });
+
+  test("Grok and Gemini voice catalogs match between backend and frontend", () => {
+    const backendGrok = VOICE_PROVIDERS.find((p) => p.id === "grok");
+    const frontendGrok = FALLBACK_PROVIDERS.find((p) => p.id === "grok");
+    expect(backendGrok?.voices).toEqual(["Eve", "Ara", "Rex", "Sal", "Leo"]);
+    expect(frontendGrok?.voices).toEqual(["Eve", "Ara", "Rex", "Sal", "Leo"]);
+
+    const backendGemini = VOICE_PROVIDERS.find((p) => p.id === "gemini");
+    const frontendGemini = FALLBACK_PROVIDERS.find((p) => p.id === "gemini");
+    expect(backendGemini?.voices).toEqual(["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"]);
+    expect(frontendGemini?.voices).toEqual(["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"]);
+  });
+
+  test("legacy invalid voice 'ember' falls back cleanly to provider default in backend and frontend", () => {
+    expect(canonicalVoiceForProvider("codex", "ember")).toBeUndefined();
+    expect(canonicalVoiceForProvider("codex", "MARIN")).toBe("marin");
+    expect(normalizeVoiceForProvider("codex", "ember")).toBe("alloy");
+    expect(normalizeVoiceForProvider("codex", "cedar")).toBe("cedar");
+    expect(normalizeVoiceForProvider("grok", "unknown-voice")).toBe("Eve");
+    expect(normalizeVoiceForProvider("gemini", "ember")).toBe("Zephyr");
+
+    expect(filterVoicesForProvider("codex", ["ember", "breeze", "marin", "CEDAR", "marin"])).toEqual([
+      "marin",
+      "cedar",
+    ]);
+
+    expect(normalizeFrontendVoiceForProvider("codex", "ember")).toBe("alloy");
+    expect(normalizeFrontendVoiceForProvider("codex", "marin")).toBe("marin");
+    expect(filterFrontendVoicesForProvider("codex", ["ember", "cedar", "breeze"])).toEqual(["cedar"]);
+
+    const update = buildCodexSessionUpdate({
+      voice: "ember",
+      turnDetection: null,
+    }) as { session: { audio: { output: { voice: string } } } };
+    expect(update.session.audio.output.voice).toBe("alloy");
+  });
+
+  test("GET /api/voice/codex/voices strips legacy consumer voices like 'ember' and falls back to catalog", async () => {
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+        return Response.json({ voices: [{ id: "ember" }, { id: "breeze" }, { id: "cove" }] });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      fetch: mockFetch,
+    });
+
+    const res = await app.request("/api/voice/codex/voices", { headers: authedHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { voices: string[]; source: string };
+    expect(body.source).toBe("default");
+    expect(body.voices).toEqual([...EXPECTED_CODEX_VOICES]);
+    expect(body.voices).not.toContain("ember");
+  });
+
+  test("POST /api/voice/session normalises legacy 'ember' voice to 'alloy'", async () => {
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      fetch: mockFetch,
+    });
+
+    const res = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "codex", voice: "ember" }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { session: { voice: string } };
+    expect(body.session.voice).toBe("alloy");
+  });
+});
+
+describe("WAV header encoding", () => {
+  test("encodePcm16Wav writes valid 44-byte RIFF/WAVE PCM16 mono 24 kHz header", () => {
+    const pcm = new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    const wav = encodePcm16Wav(pcm, 24_000, 1);
+
+    expect(wav.byteLength).toBe(VOICE_PREVIEW_HEADER_BYTES + pcm.byteLength);
+    expect(isValidWavBuffer(wav)).toBe(true);
+
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    expect(new TextDecoder().decode(wav.subarray(0, 4))).toBe("RIFF");
+    expect(view.getUint32(4, true)).toBe(36 + pcm.byteLength);
+    expect(new TextDecoder().decode(wav.subarray(8, 12))).toBe("WAVE");
+    expect(new TextDecoder().decode(wav.subarray(12, 16))).toBe("fmt ");
+    expect(view.getUint32(16, true)).toBe(16);
+    expect(view.getUint16(20, true)).toBe(1); // PCM
+    expect(view.getUint16(22, true)).toBe(1); // mono
+    expect(view.getUint32(24, true)).toBe(24_000); // sampleRate
+    expect(view.getUint32(28, true)).toBe(48_000); // byteRate
+    expect(view.getUint16(32, true)).toBe(2); // blockAlign
+    expect(view.getUint16(34, true)).toBe(16); // bitsPerSample
+    expect(new TextDecoder().decode(wav.subarray(36, 40))).toBe("data");
+    expect(view.getUint32(40, true)).toBe(pcm.byteLength);
+    expect(Array.from(wav.subarray(VOICE_PREVIEW_HEADER_BYTES))).toEqual(Array.from(pcm));
+  });
+
+  test("voicePreviewSampleText formats spoken sample naturally", () => {
+    expect(voicePreviewSampleText("alloy")).toBe("Hi, I'm Alloy. This is how I sound in your voice room.");
+    expect(voicePreviewSampleText("Zephyr")).toBe("Hi, I'm Zephyr. This is how I sound in your voice room.");
+  });
+});
+
+describe("GET /api/voice/preview", () => {
+  test("validates auth, provider, voice catalog, and identity", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const app = makeApp({
+      preview: {
+        cacheDir,
+        synthesize: async () => encodePcm16Wav(new Uint8Array(64)),
+      },
+    });
+
+    const unauth = await app.request("/api/voice/preview?provider=codex&voice=alloy", {
+      headers: { Host: "127.0.0.1:47123" },
+    });
+    expect(unauth.status).toBe(401);
+
+    const badProvider = await app.request("/api/voice/preview?provider=invalid&voice=alloy", {
+      headers: authedHeaders(),
+    });
+    expect(badProvider.status).toBe(400);
+
+    const missingVoice = await app.request("/api/voice/preview?provider=codex", {
+      headers: authedHeaders(),
+    });
+    expect(missingVoice.status).toBe(400);
+
+    const invalidEmber = await app.request("/api/voice/preview?provider=codex&voice=ember", {
+      headers: authedHeaders(),
+    });
+    expect(invalidEmber.status).toBe(400);
+    const emberBody = (await invalidEmber.json()) as { error: string };
+    expect(emberBody.error).toContain("unsupported voice");
+    expect(emberBody.error).toContain("marin");
+    expect(emberBody.error).toContain("cedar");
+
+    const badIdentity = await app.request("/api/voice/preview?provider=codex&voice=alloy&identity=../etc", {
+      headers: authedHeaders(),
+    });
+    expect(badIdentity.status).toBe(400);
+  });
+
+  test("caches generated WAV clips on disk and deduplicates concurrent in-flight requests", async () => {
+    const cacheDir = await makeTempCacheDir();
+    let synthCalls = 0;
+    let releaseSynth!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseSynth = resolve;
+    });
+
+    const app = makeApp({
+      preview: {
+        cacheDir,
+        synthesize: async ({ provider, voice }) => {
+          synthCalls += 1;
+          await gate;
+          const marker = new TextEncoder().encode(`${provider}:${voice}`);
+          return encodePcm16Wav(marker);
+        },
+      },
+    });
+
+    const p1 = app.request("/api/voice/preview?provider=codex&voice=marin", { headers: authedHeaders() });
+    const p2 = app.request("/api/voice/preview?provider=codex&voice=MARIN", { headers: authedHeaders() });
+    releaseSynth();
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(synthCalls).toBe(1);
+    expect(res1.headers.get("content-type")).toBe("audio/wav");
+    expect(res1.headers.get("cache-control")).toBe("private, max-age=86400");
+    expect(res1.headers.get("x-voice-preview-cache")).toBe("miss");
+
+    const bytes1 = new Uint8Array(await res1.arrayBuffer());
+    expect(isValidWavBuffer(bytes1)).toBe(true);
+
+    // Cached file exists at <cacheDir>/codex-marin.wav
+    const info = await stat(join(cacheDir, "codex-marin.wav"));
+    expect(info.size).toBe(bytes1.byteLength);
+
+    // Subsequent request is a disk cache hit with zero additional synthesis calls
+    const res3 = await app.request("/api/voice/preview?provider=codex&voice=marin", { headers: authedHeaders() });
+    expect(res3.status).toBe(200);
+    expect(res3.headers.get("x-voice-preview-cache")).toBe("hit");
+    expect(synthCalls).toBe(1);
+  });
+
+  test("synthesises via Codex, Grok, and Gemini StreamVoice gateway WebSockets and closes cleanly", async () => {
+    const pcmChunk = Buffer.from(new Uint8Array([10, 20, 30, 40])).toString("base64");
+
+    // 1. Codex Realtime WebSocket
+    let codexSocket: FakeWebSocket | undefined;
+    const codexSpec = VOICE_PROVIDERS.find((p) => p.id === "codex")!;
+    const codexPromise = synthesizeVoicePreviewViaGateway(
+      { provider: "codex", voice: "cedar", spec: codexSpec },
+      {
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      },
+      {
+        timeoutMs: 5_000,
+        connectWebSocket: (url, headers) => {
+          codexSocket = new FakeWebSocket(url, headers);
+          queueMicrotask(() => {
+            codexSocket!.open();
+            codexSocket!.emitJson({ type: "response.output_audio.delta", delta: pcmChunk });
+            codexSocket!.emitJson({ type: "response.output_audio.done" });
+          });
+          return codexSocket as unknown as WebSocket;
+        },
+      },
+    );
+    const codexWav = await codexPromise;
+    expect(isValidWavBuffer(codexWav)).toBe(true);
+    expect(codexSocket?.url).toBe("wss://gw.example.com/gateway/agents-codex/v1/realtime?model=gpt-realtime-1.5");
+    expect(codexSocket?.closedWith?.code).toBe(1000);
+    expect(codexSocket?.sent[0]).toMatchObject({
+      type: "session.update",
+      session: { audio: { output: { voice: "cedar" } } },
+    });
+
+    // 2. Grok Realtime WebSocket
+    let grokSocket: FakeWebSocket | undefined;
+    const grokSpec = VOICE_PROVIDERS.find((p) => p.id === "grok")!;
+    const grokWav = await synthesizeVoicePreviewViaGateway(
+      { provider: "grok", voice: "Eve", spec: grokSpec },
+      {
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      },
+      {
+        timeoutMs: 5_000,
+        connectWebSocket: (url, headers) => {
+          grokSocket = new FakeWebSocket(url, headers);
+          queueMicrotask(() => {
+            grokSocket!.open();
+            grokSocket!.emitJson({ type: "response.output_audio.delta", delta: pcmChunk });
+            grokSocket!.emitJson({ type: "response.done", response: { status: "completed" } });
+          });
+          return grokSocket as unknown as WebSocket;
+        },
+      },
+    );
+    expect(isValidWavBuffer(grokWav)).toBe(true);
+    expect(grokSocket?.url).toBe("wss://gw.example.com/gateway/agents-grok/xai/v1/realtime");
+    expect(grokSocket?.closedWith?.code).toBe(1000);
+
+    // 3. Gemini native StreamVoice gRPC bridge WebSocket (no API key)
+    let geminiSocket: FakeWebSocket | undefined;
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+    const geminiWav = await synthesizeVoicePreviewViaGateway(
+      { provider: "gemini", voice: "Zephyr", spec: geminiSpec },
+      {
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      },
+      {
+        timeoutMs: 5_000,
+        connectWebSocket: (url, headers) => {
+          geminiSocket = new FakeWebSocket(url, headers);
+          queueMicrotask(() => {
+            geminiSocket!.open();
+            geminiSocket!.emitJson({ setupComplete: {} });
+            geminiSocket!.emitJson({
+              serverContent: {
+                modelTurn: {
+                  parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: pcmChunk } }],
+                },
+                turnComplete: true,
+              },
+            });
+          });
+          return geminiSocket as unknown as WebSocket;
+        },
+      },
+    );
+    expect(isValidWavBuffer(geminiWav)).toBe(true);
+    expect(geminiSocket?.url).toBe("wss://gw.example.com/gateway/agents-gemini/v1beta/live");
+    expect(geminiSocket?.closedWith?.code).toBe(1000);
+    expect(geminiSocket?.sent[0]).toMatchObject({
+      setup: {
+        model: "models/antigravity-voice",
+        generationConfig: {
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } } },
+        },
+      },
+    });
+  });
+
+  test("enforces bounded timeout and closes upstream WebSocket", async () => {
+    let hungSocket: FakeWebSocket | undefined;
+    const codexSpec = VOICE_PROVIDERS.find((p) => p.id === "codex")!;
+    await expect(
+      synthesizeVoicePreviewViaGateway(
+        { provider: "codex", voice: "alloy", spec: codexSpec },
+        {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        },
+        {
+          timeoutMs: 40,
+          connectWebSocket: (url, headers) => {
+            hungSocket = new FakeWebSocket(url, headers);
+            queueMicrotask(() => hungSocket!.open());
+            return hungSocket as unknown as WebSocket;
+          },
+        },
+      ),
+    ).rejects.toThrow("timed out");
+    expect(hungSocket?.closedWith?.code).toBe(1000);
+  });
+});
