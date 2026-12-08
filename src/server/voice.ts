@@ -123,13 +123,10 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
     id: "gemini",
     label: "Gemini Live",
     transport: "websocket",
-    defaultModel: "models/proactive-observer-v10",
-    models: [
-      "models/proactive-observer-v10",
-      "models/proactive-observer",
-    ],
-    defaultVoice: "Aoede",
-    voices: ["Aoede", "Puck", "Charon", "Kore", "Fenrir"],
+    defaultModel: "models/antigravity-voice",
+    models: ["models/antigravity-voice"],
+    defaultVoice: "Zephyr",
+    voices: ["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"],
     pathSuffix: "/v1beta/live",
   },
   {

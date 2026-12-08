@@ -3,12 +3,21 @@ import {
   decodeClientMessage,
   decodeFields,
   decodeServerMessage,
+  decodeStreamVoiceRequest,
+  decodeStreamVoiceResponse,
   encodeClientMessage,
   encodeGrpcFrame,
   encodeServerMessage,
+  encodeStreamVoiceLanguageServerReply,
+  encodeStreamVoiceMicAudio,
+  encodeStreamVoiceResponse,
+  encodeStreamVoiceSetup,
+  encodeStreamVoiceUserTranscript,
   GrpcFrameSplitter,
   ProtoWriter,
   readVarint,
+  STREAM_VOICE_BACKEND_REMOTE_AICODE,
+  STREAM_VOICE_STATE,
   WireType,
 } from "../../src/gateway/gemini-live-proto.ts";
 
@@ -466,5 +475,66 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     expect(encoded.kind).toBe("setup");
     expect(encoded.model).toBe("models/proactive-observer-v10");
     expect(decodeClientMessage(encoded.bytes)).toEqual(input);
+  });
+
+  test("StreamVoiceAICode request and response frames round-trip cleanly", () => {
+    const setupBytes = encodeStreamVoiceSetup({
+      cascadeId: "casc-SYNTHETIC_FIXTURE",
+      voice: "Zephyr",
+      sampleRateHertz: 16_000,
+      playbackSpeed: 1.0,
+      sendsUserTranscript: false,
+      clientVersion: "1.5.20",
+      languageServerVersion: "1.5.20",
+      backend: STREAM_VOICE_BACKEND_REMOTE_AICODE,
+      callId: "call-SYNTHETIC_FIXTURE",
+      hostedOnProxy: true,
+      agentName: "Gemini Live",
+      personaInstructions: "Be concise.",
+    });
+    const decodedSetup = decodeStreamVoiceRequest(setupBytes);
+    expect(decodedSetup.setup).toEqual({
+      cascadeId: "casc-SYNTHETIC_FIXTURE",
+      voice: "Zephyr",
+      sampleRateHertz: 16_000,
+      playbackSpeed: 1.0,
+      clientVersion: "1.5.20",
+      languageServerVersion: "1.5.20",
+      backend: STREAM_VOICE_BACKEND_REMOTE_AICODE,
+      callId: "call-SYNTHETIC_FIXTURE",
+      hostedOnProxy: true,
+      agentName: "Gemini Live",
+      personaInstructions: "Be concise.",
+    });
+
+    const pcm = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const micDecoded = decodeStreamVoiceRequest(encodeStreamVoiceMicAudio(pcm, 7));
+    expect(micDecoded.micAudio).toEqual(pcm);
+    expect(micDecoded.micSeq).toBe(7);
+
+    const utDecoded = decodeStreamVoiceRequest(encodeStreamVoiceUserTranscript("hello there", true));
+    expect(utDecoded.userTranscript).toEqual({ text: "hello there", isFinal: true });
+
+    const lsDecoded = decodeStreamVoiceRequest(encodeStreamVoiceLanguageServerReply(42, 0));
+    expect(lsDecoded.languageServerReply).toEqual({ callId: 42 });
+
+    const audioOut = new Uint8Array([9, 8, 7, 6]);
+    const respBytes = encodeStreamVoiceResponse({
+      voiceAudio: audioOut,
+      status: { state: STREAM_VOICE_STATE.LISTENING, cascadeId: "casc-SYNTHETIC_FIXTURE" },
+      voiceTranscript: { text: "hi back", seq: 1, audioMs: 420 },
+      userSpeech: { text: "hello", seq: 1, interim: false },
+      clearAudio: true,
+      audioTiming: { seq: 1, audioMs: 420, playbackSpeed: 1.0 },
+      ackMicSeq: 7,
+    });
+    const decodedResp = decodeStreamVoiceResponse(respBytes);
+    expect(decodedResp.voiceAudio).toEqual(audioOut);
+    expect(decodedResp.status).toEqual({ state: STREAM_VOICE_STATE.LISTENING, failureReason: 0, cascadeId: "casc-SYNTHETIC_FIXTURE" });
+    expect(decodedResp.voiceTranscript).toEqual({ text: "hi back", seq: 1, audioMs: 420 });
+    expect(decodedResp.userSpeech).toEqual({ text: "hello", seq: 1 });
+    expect(decodedResp.clearAudio).toBe(true);
+    expect(decodedResp.audioTiming).toEqual({ seq: 1, audioMs: 420, playbackSpeed: 1.0 });
+    expect(decodedResp.ackMicSeq).toBe(7n);
   });
 });

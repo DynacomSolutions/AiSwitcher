@@ -1,13 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  appendGeminiHistoryTurn,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
   CALM_SERVER_VAD,
   computeCaptionHighlight,
   createDefaultAgents,
-  deriveGeminiStreamUrl,
   findMentionedAgent,
   isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
@@ -16,7 +14,6 @@ import {
   SEND_TO_THREAD_TOOL,
   truncateTranscriptAtSpokenPosition,
   VOICE_T3_TOOLS,
-  type GeminiContentTurn,
   type MicMode,
   type RoomMode,
   type VoiceAgentSlot,
@@ -1566,74 +1563,58 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
   });
 
-  test("Gemini proactive-observer-v10 streams real replies via streamGenerateContent and aborts cleanly on interrupt", async () => {
+  test("Gemini Live sends native AUDIO setup and never calls browser speechSynthesis", async () => {
     installFakeBrowser();
-    const fetchedUrls: string[] = [];
-    let abortObserved = false;
-
-    const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      fetchedUrls.push(url);
-      if (fetchedUrls.length === 1) {
-        const sse = [
-          'data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"internal"}]}}]}',
-          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello from "}]}}]}',
-          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini stream!"}]}}]}',
-          "",
-        ].join("\n");
-        return new Response(sse, {
-          status: 200,
-          headers: { "content-type": "text/event-stream" },
-        });
-      }
-      // Second call stays pending until aborted by interruptAll()
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          abortObserved = true;
-          const err = new Error("The operation was aborted.");
-          err.name = "AbortError";
-          reject(err);
-        });
-      });
-    };
-    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
-
     const { engine, errors, assistantTranscripts } = await createTestEngine();
     const gem: VoiceAgentSlot = {
-      ...makeAgent("agent-gem-obs", "Gemini Live", "gemini"),
-      model: "models/proactive-observer-v10",
+      ...makeAgent("agent-gem-native", "Gemini Live", "gemini"),
+      model: "models/antigravity-voice",
+      voice: "Zephyr",
     };
 
     await engine.joinAgent({ agent: gem, instructions: "Be concise.", micMode: "open", muted: false, roomMode: "direct" });
     const [wsGem] = FakeWebSocket.instances;
     wsGem.emitOpen();
+
+    const setupFrame = wsGem.sent[0] as {
+      setup?: {
+        model?: string;
+        generationConfig?: {
+          responseModalities?: string[];
+          speechConfig?: { voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } } };
+        };
+      };
+    };
+    expect(setupFrame.setup?.model).toBe("models/antigravity-voice");
+    expect(setupFrame.setup?.generationConfig?.responseModalities).toEqual(["AUDIO"]);
+    expect(setupFrame.setup?.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName).toBe("Zephyr");
+
     wsGem.emitJson({ setupComplete: {} });
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
+    expect(engine.getSnapshot().agents["agent-gem-native"]?.state).toBe("listening");
 
-    // First turn: streams real reply and exits Thinking cleanly
-    engine.injectContextUpdate("Say hello.", "agent-gem-obs");
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("thinking");
-    await Bun.sleep(20);
+    // Send a user turn over WebSocket (no HTTP fetch fallback)
+    engine.injectContextUpdate("Say hello.", "agent-gem-native");
+    expect(wsGem.sent.some((m) => Boolean((m as { clientContent?: unknown }).clientContent))).toBe(true);
 
-    expect(fetchedUrls[0]).toBe("https://voice.example.invalid/ws/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
-    expect(spokenUtterances).toHaveLength(1);
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("speaking");
-    spokenUtterances[0].onend?.();
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
+    // Receive native 24kHz PCM audio + outputTranscription + turnComplete
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: PCM_SAMPLE_B64 } }],
+        },
+        outputTranscription: { text: "Hello from native Gemini Live!" },
+        turnComplete: true,
+      },
+    });
+
+    const ctx = createdContexts[0];
+    expect(ctx.bufferSources).toHaveLength(1);
+    expect(spokenUtterances).toHaveLength(0);
     expect(
-      assistantTranscripts.some((t) => t.agentId === "agent-gem-obs" && t.isFinal && t.text === "Hello from Gemini stream!"),
+      assistantTranscripts.some(
+        (t) => t.agentId === "agent-gem-native" && t.isFinal && t.text === "Hello from native Gemini Live!",
+      ),
     ).toBe(true);
-    expect(errors).toHaveLength(0);
-
-    // Second turn: interrupted mid-flight -> aborts cleanly with zero errors
-    engine.triggerAgent("agent-gem-obs", "Tell me a long story.");
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("thinking");
-    engine.interruptAll();
-    await Bun.sleep(20);
-
-    expect(abortObserved).toBe(true);
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
-    expect(engine.getSnapshot().agents["agent-gem-obs"]?.error).toBeNull();
     expect(errors).toHaveLength(0);
 
     engine.disconnectAll();
@@ -1664,193 +1645,10 @@ describe("VoiceRoomEngine", () => {
     expect(isAlreadyHasActiveResponseError("conversation_already_has_active_response", "")).toBe(true);
     expect(isAlreadyHasActiveResponseError(undefined, "Conversation already has an active response")).toBe(true);
     expect(isAlreadyHasActiveResponseError("response_cancel_not_active", "")).toBe(false);
-    expect(deriveGeminiStreamUrl("wss://voice.example.invalid/gateway/agents-gemini/v1beta/live")).toBe(
-      "https://voice.example.invalid/gateway/agents-gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
-    );
-
-    engine.disconnectAll();
-  });
-
-  test("Gemini SSE fallback in PTT sends audioStreamEnd, skips empty turns, and submits buffered utterances once", async () => {
-    installFakeBrowser();
-    const postedBodies: Array<{ contents: GeminiContentTurn[] }> = [];
-
-    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { contents: GeminiContentTurn[] };
-      postedBodies.push(body);
-      const sse = 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Got it."}]}}]}\n\n';
-      return new Response(sse, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    };
-    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
-
-    const { engine, userTranscripts } = await createTestEngine({ geminiPttFlushWaitMs: 35 });
-    const gem: VoiceAgentSlot = {
-      ...makeAgent("agent-gem-ptt", "Gemini Live", "gemini"),
-      model: "models/proactive-observer-v10",
-    };
-
-    await engine.joinAgent({ agent: gem, instructions: "Be brief.", micMode: "ptt", muted: false, roomMode: "direct" });
-    const [wsGem] = FakeWebSocket.instances;
-    wsGem.emitOpen();
-    wsGem.emitJson({ setupComplete: {} });
-    wsGem.sent = [];
-
-    // Seed history with a completed user->model turn so geminiHistory ends in "model"
-    engine.injectContextUpdate("Initial context", "agent-gem-ptt");
-    await Bun.sleep(20);
-    expect(postedBodies).toHaveLength(1);
-
-    // Press and release PTT with silence (no new utterance) -> must send audioStreamEnd and NOT post stale history
-    engine.setPttPressed(true);
-    engine.setPttPressed(false);
-    expect(wsGem.sent.some((m) => JSON.stringify(m) === JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))).toBe(true);
-    await Bun.sleep(60);
-    expect(postedBodies).toHaveLength(1);
-
-    // Press PTT, receive incremental inputTranscription chunks across release -> posts once with full utterance
-    wsGem.sent = [];
-    engine.setPttPressed(true);
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "Check" } } });
-    engine.setPttPressed(false);
-    expect(wsGem.sent.some((m) => JSON.stringify(m) === JSON.stringify({ realtimeInput: { audioStreamEnd: true } }))).toBe(true);
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "the build." } } });
-
-    await Bun.sleep(60);
-    expect(postedBodies).toHaveLength(2);
-    expect(userTranscripts).toEqual(["Check the build."]);
-    const lastTurn = postedBodies[1].contents[postedBodies[1].contents.length - 1];
-    expect(lastTurn).toEqual({ role: "user", parts: [{ text: "Check the build." }] });
-
-    engine.disconnectAll();
-  });
-
-  test("Gemini SSE fallback in open-mic debounces incremental inputTranscription and supports SpeechRecognition fallback", async () => {
-    installFakeBrowser({ withSpeechRecognition: true });
-    const postedBodies: Array<{ contents: GeminiContentTurn[] }> = [];
-
-    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { contents: GeminiContentTurn[] };
-      postedBodies.push(body);
-      const sse = 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Acknowledged."}]}}]}\n\n';
-      return new Response(sse, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    };
-    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
-
-    const { engine, userTranscripts } = await createTestEngine({ geminiInputDebounceMs: 45 });
-    const gem: VoiceAgentSlot = {
-      ...makeAgent("agent-gem-open", "Gemini Live", "gemini"),
-      model: "models/proactive-observer-v10",
-    };
-
-    await engine.joinAgent({ agent: gem, instructions: "Be brief.", micMode: "open", muted: false, roomMode: "direct" });
-    const [wsGem] = FakeWebSocket.instances;
-    wsGem.emitOpen();
-    wsGem.emitJson({ setupComplete: {} });
-
-    // SpeechRecognition fallback starts automatically after setupComplete
-    expect(FakeSpeechRecognition.instances).toHaveLength(1);
-    const rec = FakeSpeechRecognition.instances[0];
-    expect(rec.started).toBe(1);
-
-    // SpeechRecognition final result triggers one turn when WS emits no inputTranscription
-    rec.emitFinal("Status report please");
-    await Bun.sleep(20);
-    expect(postedBodies).toHaveLength(1);
-    expect(userTranscripts).toEqual(["Status report please"]);
-
-    // Incremental WS inputTranscription chunks are buffered and debounced into one single turn
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "How" } } });
-    await Bun.sleep(15);
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "are" } } });
-    await Bun.sleep(15);
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "you?" } } });
-    expect(postedBodies).toHaveLength(1);
-
-    await Bun.sleep(70);
-    expect(postedBodies).toHaveLength(2);
-    expect(userTranscripts).toEqual(["Status report please", "How are you?"]);
     expect(joinTranscriptChunks("Hello", "world!")).toBe("Hello world!");
     expect(joinTranscriptChunks("Hello", "!")).toBe("Hello!");
 
     engine.disconnectAll();
-  });
-
-  test("superseded runGeminiStreamTurn catch block does not clobber newer turn active state or Thinking watchdog", async () => {
-    installFakeBrowser();
-    let callCount = 0;
-    let secondAborted = false;
-
-    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      callCount += 1;
-      const myCall = callCount;
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          if (myCall === 2) secondAborted = true;
-          const err = new Error("Aborted");
-          err.name = "AbortError";
-          reject(err);
-        });
-      });
-    };
-    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
-
-    const { engine, errors } = await createTestEngine({ thinkingTimeoutMs: 70 });
-    const gem: VoiceAgentSlot = {
-      ...makeAgent("agent-gem-race", "Gemini Live", "gemini"),
-      model: "models/proactive-observer-v10",
-    };
-
-    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "direct" });
-    const [wsGem] = FakeWebSocket.instances;
-    wsGem.emitOpen();
-    wsGem.emitJson({ setupComplete: {} });
-
-    // Start turn 1, then immediately supersede it with turn 2
-    engine.triggerAgent("agent-gem-race", "First question");
-    engine.triggerAgent("agent-gem-race", "Second question");
-    expect(callCount).toBe(2);
-
-    // Let turn 1's AbortError catch block settle; turn 2 must remain in "thinking"
-    await Bun.sleep(20);
-    expect(engine.getSnapshot().agents["agent-gem-race"]?.state).toBe("thinking");
-    expect(secondAborted).toBe(false);
-
-    // Wait for turn 2's Thinking watchdog to fire (proving turn 1's catch did not clear turn 2's timer)
-    await Bun.sleep(80);
-    expect(secondAborted).toBe(true);
-    expect(engine.getSnapshot().agents["agent-gem-race"]?.state).toBe("listening");
-    expect(errors).toHaveLength(0);
-
-    engine.disconnectAll();
-  });
-
-  test("appendGeminiHistoryTurn coalesces consecutive user turns and trims to a valid leading user text turn", () => {
-    const history: GeminiContentTurn[] = [];
-    appendGeminiHistoryTurn(history, { role: "user", parts: [{ text: "First" }] });
-    appendGeminiHistoryTurn(history, { role: "user", parts: [{ text: "Second" }] });
-    expect(history).toEqual([{ role: "user", parts: [{ text: "First\nSecond" }] }]);
-
-    // Fill past 40 turns including a functionCall/functionResponse pair right at the trim boundary
-    const longHistory: GeminiContentTurn[] = [];
-    appendGeminiHistoryTurn(longHistory, { role: "user", parts: [{ text: "Turn 0" }] });
-    appendGeminiHistoryTurn(longHistory, { role: "model", parts: [{ functionCall: { name: "list_projects", args: {} } }] });
-    appendGeminiHistoryTurn(longHistory, { role: "user", parts: [{ functionResponse: { name: "list_projects", response: { ok: true } } }] });
-    appendGeminiHistoryTurn(longHistory, { role: "model", parts: [{ text: "Projects listed." }] });
-    for (let i = 1; i <= 20; i++) {
-      appendGeminiHistoryTurn(longHistory, { role: "user", parts: [{ text: `User ${i}` }] });
-      appendGeminiHistoryTurn(longHistory, { role: "model", parts: [{ text: `Model ${i}` }] });
-    }
-
-    expect(longHistory.length).toBeLessThanOrEqual(40);
-    expect(longHistory[0].role).toBe("user");
-    expect(longHistory[0].parts.some((p) => "functionResponse" in p)).toBe(false);
-    expect(typeof longHistory[0].parts[0].text).toBe("string");
   });
 
   test("conversation_already_has_active_response keeps hasActiveResponse true so subsequent interrupt sends response.cancel", async () => {
@@ -1876,50 +1674,6 @@ describe("VoiceRoomEngine", () => {
     // Because server confirmed a response IS active, interruptAll must send response.cancel
     engine.interruptAll();
     expect(wsGrok.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
-
-    engine.disconnectAll();
-  });
-
-  test("Gemini Live text-only TTS tracks onboundary charIndex and cancels speechSynthesis on barge-in", async () => {
-    installFakeBrowser();
-    const { engine, progressEvents } = await createTestEngine();
-    const gem: VoiceAgentSlot = {
-      id: "agent-gem-tts",
-      name: "Gemini Observer",
-      provider: "gemini",
-      model: "models/proactive-observer-v10",
-      voice: "Aoede",
-      app: "test-app",
-      paletteId: "sapphire",
-    };
-
-    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
-    const [wsGem] = FakeWebSocket.instances;
-    wsGem.emitOpen();
-    wsGem.emitJson({ setupComplete: {} });
-
-    const replyText = "Checking the deployment status across eu4 and hq0 right now.";
-    wsGem.emitJson({
-      serverContent: {
-        modelTurn: { parts: [{ text: replyText }] },
-        turnComplete: true,
-      },
-    });
-
-    expect(spokenUtterances).toHaveLength(1);
-    expect(spokenUtterances[0].text).toBe(replyText);
-
-    // Fire SpeechSynthesisUtterance.onboundary and verify exact spokenCharIndex is emitted
-    spokenUtterances[0].onboundary?.({ charIndex: 13 });
-    const lastProgress = progressEvents[progressEvents.length - 1];
-    expect(lastProgress?.spokenCharIndex).toBe(13);
-    expect(lastProgress?.isSpeaking).toBe(true);
-
-    // Gemini serverContent.interrupted cancels speechSynthesis immediately and returns to listening
-    const cancelsBefore = speechCancelledCount;
-    wsGem.emitJson({ serverContent: { interrupted: true } });
-    expect(speechCancelledCount).toBeGreaterThan(cancelsBefore);
-    expect(engine.getSnapshot().agents["agent-gem-tts"]?.state).toBe("listening");
 
     engine.disconnectAll();
   });
@@ -1979,86 +1733,6 @@ describe("VoiceRoomEngine", () => {
     expect(
       assistantTranscripts.some(
         (t) => t.agentId === "agent-gem-int" && t.isFinal && t.text === "Fresh reply after barge-in.",
-      ),
-    ).toBe(true);
-    expect(errors).toHaveLength(0);
-
-    engine.disconnectAll();
-  });
-
-  test("Gemini SSE fallback reply after interruptAll emits captions and speaks cleanly", async () => {
-    installFakeBrowser();
-    let fetchCalls = 0;
-    let firstAborted = false;
-
-    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      fetchCalls++;
-      if (fetchCalls === 1) {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
-            firstAborted = true;
-            const err = new Error("The operation was aborted.");
-            err.name = "AbortError";
-            reject(err);
-          });
-        });
-      }
-      const sse = [
-        'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Second "}]}}]}',
-        'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"SSE reply!"}]}}]}',
-        "",
-      ].join("\n");
-      return new Response(sse, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    };
-    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
-
-    const { engine, assistantTranscripts, errors } = await createTestEngine({ geminiInputDebounceMs: 20 });
-    const gem: VoiceAgentSlot = {
-      ...makeAgent("agent-gem-sse-int", "Gemini Live", "gemini"),
-      model: "models/proactive-observer-v10",
-    };
-
-    await engine.joinAgent({ agent: gem, instructions: "Be brief.", micMode: "open", muted: false, roomMode: "direct" });
-    const [wsGem] = FakeWebSocket.instances;
-    wsGem.emitOpen();
-    wsGem.emitJson({ setupComplete: {} });
-
-    const ctx = createdContexts[0];
-    const agentGain = ctx.gains[1];
-    expect(agentGain).toBeDefined();
-
-    // Start first SSE turn via inputTranscription, then manually interrupt mid-flight
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "First question" } } });
-    await Bun.sleep(40);
-    expect(fetchCalls).toBe(1);
-    expect(engine.getSnapshot().agents["agent-gem-sse-int"]?.state).toBe("thinking");
-
-    engine.interruptAll();
-    await Bun.sleep(10);
-    expect(firstAborted).toBe(true);
-    expect(engine.getSnapshot().agents["agent-gem-sse-int"]?.state).toBe("listening");
-    expect(agentGain.gain.value).toBe(0);
-
-    // Fresh user turn via inputTranscription must clear suppression, emit captions, and speak cleanly
-    wsGem.emitJson({ serverContent: { inputTranscription: { text: "Second question" } } });
-    await Bun.sleep(50);
-
-    expect(fetchCalls).toBe(2);
-    expect(agentGain.gain.value).toBe(1);
-    expect(spokenUtterances).toHaveLength(1);
-    expect(spokenUtterances[0].text).toBe("Second SSE reply!");
-    expect(engine.getSnapshot().agents["agent-gem-sse-int"]?.state).toBe("speaking");
-    expect(
-      assistantTranscripts.some(
-        (t) => t.agentId === "agent-gem-sse-int" && !t.isFinal && t.text === "Second SSE reply!",
-      ),
-    ).toBe(true);
-    expect(
-      assistantTranscripts.some(
-        (t) => t.agentId === "agent-gem-sse-int" && t.isFinal && t.text === "Second SSE reply!",
       ),
     ).toBe(true);
     expect(errors).toHaveLength(0);

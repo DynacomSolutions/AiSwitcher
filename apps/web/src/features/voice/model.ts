@@ -8,15 +8,6 @@ import type {
 export const MAX_AGENT_HOPS = 2;
 export const ROUND_TABLE_COOLDOWN_MS = 700;
 export const THINKING_WATCHDOG_MS = 20_000;
-export const GEMINI_CHAT_FALLBACK_MODEL = "gemini-2.5-flash";
-export const GEMINI_INPUT_DEBOUNCE_MS = 700;
-export const GEMINI_PTT_FLUSH_WAIT_MS = 600;
-export const GEMINI_HISTORY_MAX_TURNS = 40;
-
-export interface GeminiContentTurn {
-  role: "user" | "model";
-  parts: Array<Record<string, unknown>>;
-}
 
 export interface ServerVadConfig {
   type: "server_vad";
@@ -469,13 +460,10 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     id: "gemini",
     label: "Gemini Live",
     transport: "websocket",
-    defaultModel: "models/proactive-observer-v10",
-    models: [
-      "models/proactive-observer-v10",
-      "models/proactive-observer",
-    ],
-    defaultVoice: "Aoede",
-    voices: ["Aoede", "Puck", "Charon", "Kore", "Fenrir"],
+    defaultModel: "models/antigravity-voice",
+    models: ["models/antigravity-voice"],
+    defaultVoice: "Zephyr",
+    voices: ["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"],
     pathSuffix: "/v1beta/live",
   },
   {
@@ -523,8 +511,8 @@ export function createDefaultAgents(): VoiceAgentSlot[] {
       id: "agent-gemini-hydrogen",
       name: "Gemini Live",
       provider: "gemini",
-      model: "models/proactive-observer-v10",
-      voice: "Aoede",
+      model: "models/antigravity-voice",
+      voice: "Zephyr",
       paletteId: "sapphire",
     },
     {
@@ -546,11 +534,6 @@ export function providerLabel(provider: VoiceProviderId): string {
 
 export function shortModelName(model: string): string {
   return model.replace(/^models\//, "");
-}
-
-export function isTextOnlyGeminiLiveModel(model: string): boolean {
-  const bare = shortModelName(model.trim()).toLowerCase();
-  return bare === "proactive-observer" || bare.startsWith("proactive-observer-");
 }
 
 /**
@@ -605,78 +588,6 @@ export function joinTranscriptChunks(existing: string, next: string): string {
     return `${existing}${trimmedNext}`;
   }
   return `${existing} ${trimmedNext}`;
-}
-
-function isPureTextTurn(turn: GeminiContentTurn): boolean {
-  return (
-    turn.parts.length === 1 &&
-    typeof turn.parts[0]?.text === "string" &&
-    Object.keys(turn.parts[0]).every((k) => k === "text")
-  );
-}
-
-function isValidLeadingGeminiUserTurn(turn: GeminiContentTurn): boolean {
-  if (turn.role !== "user" || turn.parts.length === 0) return false;
-  const hasFunctionResponse = turn.parts.some((p) => "functionResponse" in p && p.functionResponse !== undefined);
-  if (hasFunctionResponse) return false;
-  return turn.parts.some((p) => typeof p.text === "string" && p.text.trim().length > 0);
-}
-
-/**
- * Appends a turn to Gemini chat history while coalescing consecutive `user`
- * turns and trimming to at most `maxTurns` starting on a valid `user` text turn.
- */
-export function appendGeminiHistoryTurn(
-  history: GeminiContentTurn[],
-  turn: GeminiContentTurn,
-  maxTurns: number = GEMINI_HISTORY_MAX_TURNS,
-): void {
-  const prev = history[history.length - 1];
-  if (prev && prev.role === "user" && turn.role === "user") {
-    if (isPureTextTurn(prev) && isPureTextTurn(turn)) {
-      const prevText = String(prev.parts[0].text);
-      const nextText = String(turn.parts[0].text);
-      prev.parts = [{ text: `${prevText}\n${nextText}` }];
-    } else {
-      prev.parts = [...prev.parts, ...turn.parts];
-    }
-  } else {
-    history.push({ role: turn.role, parts: [...turn.parts] });
-  }
-
-  if (history.length > maxTurns) {
-    history.splice(0, history.length - maxTurns);
-    while (history.length > 0 && !isValidLeadingGeminiUserTurn(history[0])) {
-      history.shift();
-    }
-  }
-}
-
-/**
- * Derives the gateway HTTP `streamGenerateContent?alt=sse` endpoint from a
- * Gemini Live WebSocket URL (for example `wss://host/gateway/app/v1beta/live`).
- */
-export function deriveGeminiStreamUrl(
-  liveWsUrl: string,
-  chatModel: string = GEMINI_CHAT_FALLBACK_MODEL,
-): string {
-  const httpBase = liveWsUrl
-    .replace(/^wss:\/\//i, "https://")
-    .replace(/^ws:\/\//i, "http://")
-    .replace(/[?#].*$/, "")
-    .replace(/\/+$/, "");
-  const cleanModel = shortModelName(chatModel.trim()) || GEMINI_CHAT_FALLBACK_MODEL;
-  const endpointSuffix = `/v1beta/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`;
-  if (/\/v1beta\/live$/i.test(httpBase)) {
-    return httpBase.replace(/\/v1beta\/live$/i, endpointSuffix);
-  }
-  if (/\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent$/i.test(httpBase)) {
-    return httpBase.replace(
-      /\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent$/i,
-      endpointSuffix,
-    );
-  }
-  return `${httpBase}${endpointSuffix}`;
 }
 
 export function stateLabel(state: VoiceState): string {
