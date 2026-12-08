@@ -525,17 +525,24 @@ export const KIMI_RENEW_BELOW_S = KIMI_ACCESS_TOKEN_LIFETIME_S - 30;
  * working. The daily keep-alive stays as the fallback. */
 export function shouldAttemptOAuthRefresh(
   grant: OAuthGrant,
-  options: { force?: boolean; expiryWindowHours?: number; lastSuccessAt?: string | null; nowSeconds?: number; tool?: RefreshableTool; renewFraction?: number; renewBelowSeconds?: number },
+  options: { force?: boolean; expiryWindowHours?: number; lastSuccessAt?: string | null; lastSuccessFingerprint?: string | null; nowSeconds?: number; tool?: RefreshableTool; renewFraction?: number; renewBelowSeconds?: number },
 ): { attempt: boolean; reason: string } {
   const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const storedFp = grant.refresh_token ? grantFingerprint(grant) : undefined;
+  const lastSuccessMatchesGrant =
+    options.lastSuccessFingerprint === undefined ||
+    options.lastSuccessFingerprint === null ||
+    storedFp === undefined ||
+    options.lastSuccessFingerprint === storedFp;
+  const effectiveLastSuccessAt = lastSuccessMatchesGrant ? options.lastSuccessAt : null;
   const toolWindow = options.tool === undefined ? undefined : SHORT_TOKEN_EXPIRY_WINDOW_HOURS[options.tool];
   let windowHours = Math.min(options.expiryWindowHours ?? DEFAULT_EXPIRY_WINDOW_HOURS, toolWindow ?? Infinity);
   // The gateway renews a short-lived token once this share of its lifetime has passed (never closer than the tick allows).
   if (options.renewFraction !== undefined && toolWindow !== undefined && options.tool !== undefined) {
-    const lifetime = accessTokenLifetimeSeconds(grant, options.tool, options.lastSuccessAt);
-    windowHours = Math.max(MIN_RENEW_WINDOW_S, options.renewFraction * lifetime) / 3600;
+    const lifetime = accessTokenLifetimeSeconds(grant, options.tool, effectiveLastSuccessAt);
+    windowHours = Math.max(MIN_RENEW_WINDOW_S, (1 - options.renewFraction) * lifetime) / 3600;
     // Never renew ahead again within the renew share of the last success's lifetime, whatever the stored expiry says.
-    const lastOk = options.lastSuccessAt !== null && options.lastSuccessAt !== undefined ? Date.parse(options.lastSuccessAt) / 1000 : Number.NaN;
+    const lastOk = effectiveLastSuccessAt !== null && effectiveLastSuccessAt !== undefined ? Date.parse(effectiveLastSuccessAt) / 1000 : Number.NaN;
     if (!options.force && Number.isFinite(lastOk) && now >= lastOk && now - lastOk < options.renewFraction * lifetime && (grant.expires_at === undefined || grant.expires_at - now > 0)) {
       return { attempt: false, reason: `refreshed ${Math.round((now - lastOk) / 60)} min ago, inside the renew share of its ${Math.round(lifetime / 60)} min lifetime — nothing to do` };
     }
@@ -559,7 +566,7 @@ export function shouldAttemptOAuthRefresh(
   if (toolWindow !== undefined && grant.expires_at !== undefined) {
     return { attempt: false, reason: `access token expires in ${(secondsLeft / 3600).toFixed(1)}h (window ${windowHours}h) — nothing to do` };
   }
-  const last = options.lastSuccessAt !== null && options.lastSuccessAt !== undefined ? Date.parse(options.lastSuccessAt) : NaN;
+  const last = effectiveLastSuccessAt !== null && effectiveLastSuccessAt !== undefined ? Date.parse(effectiveLastSuccessAt) : NaN;
   // Safety net: kimi has no expiry window, so a recorded success must not hide an expired token for a whole day. An expired
   // grant is renewed once the last success is older than KIMI_EXPIRED_RETRY_S (a ~15 minute token is expired most of the
   // time while idle, so retrying every pass would rotate it 144 times a day).
@@ -590,18 +597,31 @@ export const DEFAULT_EXPIRY_WINDOW_HOURS = 24;
 export const DEFAULT_ACCESS_TOKEN_LIFETIME_S: Partial<Record<RefreshableTool, number>> = { claude: 8 * 3600, grok: 6 * 3600 };
 /** The renew-ahead window never gets shorter than this: it stays above the 10-minute keep-alive tick with margin. */
 export const MIN_RENEW_WINDOW_S = 20 * 60;
-/** Share of the access-token lifetime after which the gateway renews a claude or grok login. */
+/** Share of the access-token lifetime after which the gateway renews a grok login. */
 export const GATEWAY_RENEW_FRACTION = 0.5;
+/** Share of the access-token lifetime after which the gateway renews a claude login (~6h elapsed, ~2h remaining). */
+export const CLAUDE_GATEWAY_RENEW_FRACTION = 0.75;
+/** Gateway renew fraction per renew-ahead tool. */
+export function gatewayRenewFraction(tool: string): number {
+  return tool === "claude" ? CLAUDE_GATEWAY_RENEW_FRACTION : GATEWAY_RENEW_FRACTION;
+}
+/** Cap on the fallback `expires_at - lastSuccessAt` lifetime estimate so a stale timestamp cannot trigger immediate refresh. */
+export const MAX_OBSERVED_LIFETIME_FACTOR = 1.25;
 
 /**
  * Access-token lifetime in seconds. Order: expiry minus mint time; else expiry minus the time of the last successful refresh
- * (the refresh that produced this grant, so the lifetime is observed, not assumed); else the provider default.
+ * (capped at 1.25x the default lifetime so a stale timestamp after manual re-login cannot inflate it); else the provider default.
  */
-export function accessTokenLifetimeSeconds(grant: OAuthGrant, tool: RefreshableTool, lastSuccessAt?: string | null): number {
+export function accessTokenLifetimeSeconds(grant: OAuthGrant, tool: RefreshableTool, lastSuccessAt?: string | null, lastSuccessFingerprint?: string | null): number {
   if (grant.expires_at !== undefined && grant.minted_at !== undefined && grant.expires_at > grant.minted_at) return grant.expires_at - grant.minted_at;
-  const last = lastSuccessAt !== null && lastSuccessAt !== undefined ? Date.parse(lastSuccessAt) / 1000 : Number.NaN;
-  if (grant.expires_at !== undefined && Number.isFinite(last) && grant.expires_at > last) return grant.expires_at - last;
-  return DEFAULT_ACCESS_TOKEN_LIFETIME_S[tool] ?? 8 * 3600;
+  const fallback = DEFAULT_ACCESS_TOKEN_LIFETIME_S[tool] ?? 8 * 3600;
+  const storedFp = grant.refresh_token ? grantFingerprint(grant) : undefined;
+  const matchesGrant = lastSuccessFingerprint === undefined || lastSuccessFingerprint === null || storedFp === undefined || lastSuccessFingerprint === storedFp;
+  const last = matchesGrant && lastSuccessAt !== null && lastSuccessAt !== undefined ? Date.parse(lastSuccessAt) / 1000 : Number.NaN;
+  if (grant.expires_at !== undefined && Number.isFinite(last) && grant.expires_at > last) {
+    return Math.min(grant.expires_at - last, fallback * MAX_OBSERVED_LIFETIME_FACTOR);
+  }
+  return fallback;
 }
 /** Claude access tokens live about eight hours: a mint time is estimated as expiry minus this when the token carries none. */
 const CLAUDE_ACCESS_TOKEN_LIFETIME_S = 8 * 3600;
@@ -867,6 +887,8 @@ export interface OAuthRefreshOptions {
    * call (never loop; a re-login mints a different token and resumes). */
   revokedFingerprint?: string;
   lastSuccessAt?: string | null;
+  /** Refresh-token fingerprint produced by `lastSuccessAt`; ignored when the stored grant has a different fingerprint (manual re-login). */
+  lastSuccessFingerprint?: string | null;
   /** The gateway's idle keep-alive pass: an identity with no OAuth grant (API key or logged out) is skipped quietly, not alerted. */
   keepAlive?: boolean;
   /** Renew a short-lived token (claude, grok) once this share of its lifetime has passed. Set by the gateway keep-alive only. */
@@ -970,6 +992,7 @@ export async function refreshIdentityOAuthGrant(
     const decision = shouldAttemptOAuthRefresh(peek.grant, {
       expiryWindowHours: options.expiryWindowHours,
       lastSuccessAt: options.lastSuccessAt,
+      ...(options.lastSuccessFingerprint !== undefined ? { lastSuccessFingerprint: options.lastSuccessFingerprint } : {}),
       nowSeconds: Math.floor((options.now ?? Date.now)() / 1000),
       tool,
       ...(options.renewFraction !== undefined ? { renewFraction: options.renewFraction } : {}),
@@ -1097,6 +1120,7 @@ async function refreshGrantUnlocked(
     force: options.force,
     expiryWindowHours: options.expiryWindowHours,
     lastSuccessAt: options.lastSuccessAt,
+    ...(options.lastSuccessFingerprint !== undefined ? { lastSuccessFingerprint: options.lastSuccessFingerprint } : {}),
     nowSeconds: nowSeconds(),
     tool,
     ...(options.renewFraction !== undefined ? { renewFraction: options.renewFraction } : {}),

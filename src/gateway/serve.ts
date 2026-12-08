@@ -3,7 +3,7 @@ import { DrainStats, drainTiming, settle, waitIdle, type DrainTiming } from "./d
 import { parseToken, verifyToken } from "./tokens.ts";
 import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
-import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPaths, GATEWAY_RENEW_FRACTION, KIMI_RENEW_BELOW_S, OAuthRefreshError, type IdentityGrantRefresh, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
+import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPaths, gatewayRenewFraction, KIMI_RENEW_BELOW_S, MAX_OBSERVED_LIFETIME_FACTOR, OAuthRefreshError, type IdentityGrantRefresh, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
@@ -594,11 +594,20 @@ const describe = (err: unknown): string => {
  * traffic (AIS's normal expiry window decides; a fresh login is left alone). Counted per outcome; a failure raises the usual alert.
  */
 /** Records the time of every successful refresh per "tool/name", whoever asked (keep-alive, 401 path, ensureUsable). */
-export function stampRefreshSuccess(refresh: RefreshFn, lastSuccess: Map<string, string>, now: () => Date, onSuccess?: (tool: string, identity: string, at: Date, result: IdentityGrantRefresh) => void): RefreshFn {
+export function stampRefreshSuccess(
+  refresh: RefreshFn,
+  lastSuccess: Map<string, string>,
+  now: () => Date,
+  onSuccess?: (tool: string, identity: string, at: Date, result: IdentityGrantRefresh) => void,
+  lastSuccessFp?: Map<string, string>,
+): RefreshFn {
   return (async (tool, identity, opts) => {
     const r = await refresh(tool, identity, opts);
     if (r.outcome === "refreshed") {
-      lastSuccess.set(`${tool}/${identity.name}`, now().toISOString());
+      const key = `${tool}/${identity.name}`;
+      lastSuccess.set(key, now().toISOString());
+      if (r.afterFingerprint) lastSuccessFp?.set(key, r.afterFingerprint);
+      else lastSuccessFp?.delete(key);
       onSuccess?.(tool, identity.name, now(), r);
     }
     return r;
@@ -608,12 +617,14 @@ export function stampRefreshSuccess(refresh: RefreshFn, lastSuccess: Map<string,
 /** Typical access-token lifetimes, used to date a grant that records only its expiry. */
 const ACCESS_TOKEN_LIFETIME_S: Record<string, number> = { kimi: 900, codex: 10 * 86_400 };
 
-/** Access-token lifetime of a stored grant: expiry minus mint time, else the provider's typical lifetime. */
+/** Access-token lifetime of a stored grant: expiry minus mint time, else observed (capped at 1.25x default), else typical. */
 export function grantLifetimeSeconds(tool: string, grant: { expires_at?: number; minted_at?: number; access_token: string }, lastSuccessAt?: string): number | undefined {
   if (grant.expires_at !== undefined && grant.minted_at !== undefined && grant.expires_at > grant.minted_at) return grant.expires_at - grant.minted_at;
-  const last = lastSuccessAt !== undefined ? Date.parse(lastSuccessAt) / 1000 : Number.NaN;
-  if ((tool === "claude" || tool === "grok") && grant.expires_at !== undefined && Number.isFinite(last) && grant.expires_at > last) return grant.expires_at - last;
   const typical = ACCESS_TOKEN_LIFETIME_S[tool] ?? DEFAULT_ACCESS_TOKEN_LIFETIME_S[tool as RefreshableTool];
+  const last = lastSuccessAt !== undefined ? Date.parse(lastSuccessAt) / 1000 : Number.NaN;
+  if ((tool === "claude" || tool === "grok") && grant.expires_at !== undefined && Number.isFinite(last) && grant.expires_at > last) {
+    return typical !== undefined ? Math.min(grant.expires_at - last, typical * MAX_OBSERVED_LIFETIME_FACTOR) : grant.expires_at - last;
+  }
   return typical;
 }
 
@@ -645,8 +656,40 @@ const KEEP_ALIVE_TICK_MS = 600_000;
 /** After a kimi renewal the guard could not take, the next try comes after this long (a 15 minute token cannot wait a full tick). */
 const KIMI_RETRY_MS = 60_000;
 
-/** Short-lived access tokens: the gateway renews these at half their lifetime. */
+/** Short-lived access tokens: the gateway renews these ahead of expiry (claude at 75%, grok at 50%). */
 const RENEW_AHEAD_TOOLS: ReadonlySet<string> = new Set(["claude", "grok"]);
+/** Bounds (ms) for deterministic per-account stagger between consecutive Claude keep-alive refreshes. */
+export const KEEP_ALIVE_STAGGER_MIN_MS = 5_000;
+export const KEEP_ALIVE_STAGGER_MAX_MS = 20_000;
+
+/** Deterministic stagger in [5_000, 20_000] ms derived from tool and account name so accounts do not burst in lockstep. */
+export function keepAliveStaggerMs(tool: string, accountName: string): number {
+  const key = `${tool}/${accountName}`;
+  let hash = 2_166_136_261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16_777_619) >>> 0;
+  }
+  const span = KEEP_ALIVE_STAGGER_MAX_MS - KEEP_ALIVE_STAGGER_MIN_MS + 1;
+  return KEEP_ALIVE_STAGGER_MIN_MS + (hash % span);
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const defaultSleep = (ms: number): Promise<void> => abortableSleep(ms);
 
 export async function keepAliveOnce(deps: {
   refresh: RefreshFn;
@@ -657,6 +700,8 @@ export async function keepAliveOnce(deps: {
   tools?: readonly string[];
   /** "tool/name" to the ISO time of its last successful refresh; survives passes so codex and kimi rotate about daily, not per pass. */
   lastSuccess?: Map<string, string>;
+  /** "tool/name" to the refresh-token fingerprint produced by `lastSuccess`, so a manual re-login ignores stale timestamps. */
+  lastSuccessFp?: Map<string, string>;
   now?: () => Date;
   /** Seconds when the login's stored grant was last minted, if known: a grant minted recently counts as just refreshed (cold start, host handoff). */
   mintedAt?: (tool: string, account: Identity) => Promise<number | undefined>;
@@ -664,19 +709,29 @@ export async function keepAliveOnce(deps: {
   onPass?: (held: Record<string, { lastSuccessAt?: string }>, at: Date) => Promise<void>;
   /** Checked before each account: true ends the pass (the gateway is stopping and its stores are about to close). */
   shouldStop?: () => boolean;
-  /** Renew claude and grok logins at this share of the access-token lifetime (default 0.5). Codex and kimi keep their own rules. */
+  /** Renew claude and grok logins at this share of the access-token lifetime (default 0.75 for claude, 0.5 for grok). Codex and kimi keep their own rules. */
   renewFraction?: number;
+  /** Delay helper used for per-account stagger between consecutive Claude refreshes (injectable in tests). */
+  sleep?: (ms: number) => Promise<void>;
 }): Promise<{ retryTools: string[] }> {
   // A grant diagnosed revoked is remembered by fingerprint and not POSTed again until a re-login mints a different one.
   const revoked = deps.revoked ?? new Map<string, string>();
   const lastSuccess = deps.lastSuccess ?? new Map<string, string>();
+  const lastSuccessFp = deps.lastSuccessFp;
   const now = deps.now ?? (() => new Date());
+  const sleep = deps.sleep ?? defaultSleep;
   const held: Record<string, { lastSuccessAt?: string }> = {};
   /** Tools whose renewal the guard could not take now (database or lock busy): the caller may run them again soon. */
   const retryTools = new Set<string>();
   for (const tool of deps.tools ?? ["claude"]) {
+    let staggerNext = false;
     for (const account of await deps.accounts(tool).catch(() => [] as Identity[])) {
       if (deps.shouldStop?.()) break;
+      if (staggerNext && tool === "claude") {
+        await sleep(keepAliveStaggerMs(tool, account.name));
+        if (deps.shouldStop?.()) break;
+        staggerNext = false;
+      }
       const key = `${tool}/${account.name}`;
       held[key] = {};
       try {
@@ -691,20 +746,27 @@ export async function keepAliveOnce(deps: {
           const have = lastSuccess.get(key);
           if (!have || have < iso) lastSuccess.set(key, iso);
         }
+        const fp = lastSuccessFp?.get(key);
         const r = await deps.refresh(tool as RefreshableTool, account, {
           keepAlive: true,
           lastSuccessAt: lastSuccess.get(key) ?? null,
+          ...(fp !== undefined ? { lastSuccessFingerprint: fp } : {}),
           ...(known ? { revokedFingerprint: known } : {}),
-          ...(RENEW_AHEAD_TOOLS.has(tool) ? { renewFraction: deps.renewFraction ?? GATEWAY_RENEW_FRACTION } : {}),
+          ...(RENEW_AHEAD_TOOLS.has(tool) ? { renewFraction: deps.renewFraction ?? gatewayRenewFraction(tool) } : {}),
           // kimi: renew on every tick, so the stored token (and the pool copies) never expires between two ticks.
           ...(tool === "kimi" ? { renewBelowSeconds: KIMI_RENEW_BELOW_S } : {}),
         });
         if (r.outcome === "skipped-revoked" && r.beforeFingerprint) revoked.set(key, r.beforeFingerprint);
         else revoked.delete(key);
-        if (r.outcome === "refreshed") lastSuccess.set(key, now().toISOString());
+        if (r.outcome === "refreshed") {
+          lastSuccess.set(key, now().toISOString());
+          if (r.afterFingerprint) lastSuccessFp?.set(key, r.afterFingerprint);
+          staggerNext = true;
+        }
         deps.metrics.keepAlive(tool, r.outcome);
       } catch (err) {
         if (err instanceof RefreshGuardRetryable) retryTools.add(tool);
+        if (!(err instanceof RefreshRefused)) staggerNext = true;
         // Only a dead-grant OAuth code proves the login is gone; any other 400/401 is not enough (as in credentials.ts).
         if (err instanceof OAuthRefreshError && err.revoked && err.refreshFingerprint && err.oauthCode !== undefined && DEAD_REFRESH_CODES.has(err.oauthCode)) revoked.set(key, err.refreshFingerprint);
         deps.metrics.keepAlive(tool, err instanceof RefreshRefused && err.kind === "dead" ? "refused-dead" : err instanceof RefreshRefused && err.kind === "at-risk" ? "refused-ambiguous" : "failed");
@@ -935,10 +997,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   /** The one guarded refresh: the credential cache and the keep-alive both go through it, and stop() waits for it. */
   /** Last successful refresh per "tool/name", stamped for every gateway refresh (keep-alive, 401 path, ensureUsable). */
   const lastSuccessAt = new Map<string, string>();
+  /** Refresh-token fingerprint produced by `lastSuccessAt`, per "tool/name", so a manual re-login ignores stale timestamps. */
+  const lastSuccessFp = new Map<string, string>();
   const stamped = stampRefreshSuccess(instrumented, lastSuccessAt, now, (tool, name, at, result) => {
     metrics.refreshSucceededAt(tool, name, Math.floor(at.getTime() / 1000));
     if (result.expiresAt !== undefined) metrics.loginState(tool, name, { expiresAtSeconds: result.expiresAt, lifetimeSeconds: Math.max(0, result.expiresAt - Math.floor(at.getTime() / 1000)), revoked: false });
-  });
+  }, lastSuccessFp);
   const managementCheck = hooks.isManaged ?? (pgCreds ? createManagementCheck() : undefined);
   /**
    * undefined: no gate (no credential store). true: managed, or the registry could not be read (only a successful read may mark a
@@ -1514,6 +1578,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           storeAdmin: {
             homeStore,
             journal: async (provider: string, identity: string, oldFp: string) => {
+              // Lock-free read-only query (txSql) avoids taking the exclusive refresh lock on follower pods.
+              if (refreshBackend.findByOldFp) return await refreshBackend.findByOldFp({ provider, identity }, oldFp);
               const lock = await refreshBackend.acquire({ provider, identity }, 5_000);
               try {
                 return await lock.findByOldFp(oldFp);
@@ -1953,7 +2019,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           // The observed lifetime of the stored grant and the daily rules of codex and kimi use the cluster's last refresh.
           const iso = new Date(Math.min(Date.parse(row.refreshed.ts), now().getTime())).toISOString();
           const have = lastSuccessAt.get(key);
-          if (!have || have < iso) lastSuccessAt.set(key, iso);
+          if (!have || have <= iso) {
+            lastSuccessAt.set(key, iso);
+            if (row.refreshed.newFp) lastSuccessFp.set(key, row.refreshed.newFp);
+          }
         }
         if (row.error?.outcome === "dead" && (!row.refreshed || row.error.id > row.refreshed.id)) dead.set(key, row.error.oldFp);
         if (row.atRisk && (!row.refreshed || row.atRisk.id > row.refreshed.id)) risk.set(key, row.atRisk.oldFp);
@@ -1988,7 +2057,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     const nowDead = deadLogins.get(key)?.fingerprint ?? journalDead.get(key);
     const nowAtRisk = atRiskLogins.get(key)?.fingerprint ?? journalAtRisk.get(key);
     metrics.loginAtRisk(tool, account.name, nowAtRisk !== undefined && fingerprint !== undefined && nowAtRisk === fingerprint);
-    const lifetime = grantLifetimeSeconds(tool, grant, lastSuccessAt.get(key));
+    const expectedFp = lastSuccessFp.get(key);
+    const effectiveLastSuccess = expectedFp !== undefined && fingerprint !== undefined && expectedFp !== fingerprint ? undefined : lastSuccessAt.get(key);
+    const lifetime = grantLifetimeSeconds(tool, grant, effectiveLastSuccess);
     metrics.loginState(tool, account.name, {
       ...(grant.expires_at !== undefined ? { expiresAtSeconds: grant.expires_at } : {}),
       ...(lifetime !== undefined ? { lifetimeSeconds: lifetime } : {}),
@@ -2044,9 +2115,11 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     accounts: hooks.keepAliveAccounts ?? ((tool: string) => listGatewayManagedAccounts(undefined, tool)),
     tools,
     lastSuccess: lastSuccessAt,
+    lastSuccessFp,
     now,
     mintedAt: grantMintedAt,
     shouldStop: () => draining,
+    sleep: (ms: number) => abortableSleep(ms, drainCtrl.signal),
     metrics,
     revoked: revokedGrants,
   });

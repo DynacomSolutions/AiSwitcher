@@ -1284,6 +1284,7 @@ describe("idle keep-alive", () => {
       refresh,
       accounts: async () => [{ name: "a", label: "a", configDir: "/x/a" }, { name: "bad", label: "bad", configDir: "/x/bad" }, { name: "b", label: "b", configDir: "/x/b" }],
       metrics: { keepAlive: (p: string, o: string) => { counted.push(`${p}:${o}`); } },
+      sleep: async () => {},
     });
     expect(seen).toEqual(["a", "bad", "b"]);
     expect(counted).toEqual(["claude:refreshed", "claude:failed", "claude:refreshed"]);

@@ -1,5 +1,5 @@
 import { grantFingerprint } from "../identities/oauth-reconcile.ts";
-import { accessTokenLifetimeSeconds, DEFAULT_EXPIRY_WINDOW_HOURS, GATEWAY_RENEW_FRACTION, MIN_RENEW_WINDOW_S, readEffectiveGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
+import { accessTokenLifetimeSeconds, DEFAULT_EXPIRY_WINDOW_HOURS, gatewayRenewFraction, MIN_RENEW_WINDOW_S, readEffectiveGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import type { Identity } from "../identities/types.ts";
 import type { RefreshSummaryRow } from "./refresh-guard.ts";
 
@@ -27,7 +27,7 @@ export function nextRefreshSeconds(tool: string, grant: { expires_at?: number; m
   if (tool === "claude" || tool === "grok") {
     if (grant.expires_at === undefined) return undefined;
     const lifetime = accessTokenLifetimeSeconds({ access_token: "", ...grant }, tool, lastRefreshSeconds === undefined ? undefined : new Date(lastRefreshSeconds * 1000).toISOString());
-    return grant.expires_at - Math.max(MIN_RENEW_WINDOW_S, GATEWAY_RENEW_FRACTION * lifetime);
+    return grant.expires_at - Math.max(MIN_RENEW_WINDOW_S, (1 - gatewayRenewFraction(tool)) * lifetime);
   }
   const byExpiry = tool === "codex" && grant.expires_at !== undefined ? grant.expires_at - DEFAULT_EXPIRY_WINDOW_HOURS * 3600 : undefined;
   const candidates = [daily, byExpiry].filter((v): v is number => v !== undefined);
@@ -66,9 +66,14 @@ export async function buildRenewalReport(deps: {
       const fingerprint = grant?.refresh_token ? grantFingerprint(grant) : undefined;
       const journalRefreshS = row?.refreshed ? Math.floor(Date.parse(row.refreshed.ts) / 1000) : undefined;
       const lastS = journalRefreshS ?? grant?.minted_at;
+      // Ignore the journal's last refresh timestamp for lifetime math when the stored grant is a different refresh token (manual re-login).
+      const refreshMatchesGrant =
+        row?.refreshed !== undefined &&
+        (fingerprint === undefined || row.refreshed.newFp === undefined || row.refreshed.newFp === fingerprint);
+      const lastSForNext = (refreshMatchesGrant ? journalRefreshS : undefined) ?? grant?.minted_at;
       const newerError = row?.error && (!row.refreshed || row.error.id > row.refreshed.id) && !errorBelongsToOldLogin(row.error, fingerprint, grant?.minted_at) ? row.error : undefined;
       const revoked = (newerError?.outcome === "dead" && fingerprint !== undefined && newerError.oldFp === fingerprint) || deps.isRevoked?.(tool, account.name, fingerprint) === true;
-      const next = grant ? nextRefreshSeconds(tool, grant, lastS) : undefined;
+      const next = grant ? nextRefreshSeconds(tool, grant, lastSForNext) : undefined;
       out.push({
         provider: tool,
         identity: account.name,

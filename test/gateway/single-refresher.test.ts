@@ -8,10 +8,10 @@ import { CredentialCache, GatewayCredentialError } from "../../src/gateway/crede
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { guardRefresh, MemoryRefreshBackend, RefreshGuardRetryable, type RefreshGuardBackend } from "../../src/gateway/refresh-guard.ts";
 import { buildRenewalReport } from "../../src/gateway/renewal.ts";
-import { instrumentRefresh, keepAliveOnce } from "../../src/gateway/serve.ts";
+import { grantLifetimeSeconds, instrumentRefresh, KEEP_ALIVE_STAGGER_MAX_MS, KEEP_ALIVE_STAGGER_MIN_MS, keepAliveOnce, keepAliveStaggerMs } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { grantFingerprint, type OAuthGrant } from "../../src/identities/oauth-reconcile.ts";
-import { ANTHROPIC_TOKEN_URL, OAuthRefreshError, refreshIdentityOAuthGrant, shouldAttemptOAuthRefresh, type IdentityGrantRefresh } from "../../src/identities/oauth-refresh.ts";
+import { accessTokenLifetimeSeconds, ANTHROPIC_TOKEN_URL, CLAUDE_GATEWAY_RENEW_FRACTION, OAuthRefreshError, refreshIdentityOAuthGrant, shouldAttemptOAuthRefresh, type IdentityGrantRefresh } from "../../src/identities/oauth-refresh.ts";
 import type { Identity } from "../../src/identities/types.ts";
 
 /**
@@ -307,7 +307,73 @@ describe("renew at half the access-token lifetime", () => {
     }) as never;
     const acct = { name: "a", label: "a", configDir: "/x" };
     await keepAliveOnce({ refresh, accounts: async () => [acct], metrics: { keepAlive() {} }, tools: ["claude", "grok", "codex", "kimi"] });
-    expect(seen).toEqual({ claude: 0.5, grok: 0.5, codex: undefined, kimi: undefined });
+    expect(seen).toEqual({ claude: CLAUDE_GATEWAY_RENEW_FRACTION, grok: 0.5, codex: undefined, kimi: undefined });
+  });
+
+  test("claude at 75% renew threshold renews at ~6h elapsed (~2h remaining) and skips at 5h elapsed", () => {
+    expect(decide("claude", at(3 * 3600), { renewFraction: 0.75, lastSuccessAt: null }).attempt).toBe(false);
+    expect(decide("claude", at(2 * 3600 + 60), { renewFraction: 0.75, lastSuccessAt: null }).attempt).toBe(false);
+    expect(decide("claude", at(2 * 3600 - 60), { renewFraction: 0.75, lastSuccessAt: null }).attempt).toBe(true);
+  });
+
+  test("manual re-login with stale lastSuccessAt does not trigger immediate refresh", () => {
+    const oldFp = grantFingerprint({ access_token: "a", refresh_token: "r-old" });
+    const newGrant: OAuthGrant = { access_token: "a-new", refresh_token: "r-new", expires_at: NOW + 8 * 3600 - 8 * 60 };
+    const staleLastSuccess = ago(24 * 3600);
+    // Mismatched fingerprint ignores stale lastSuccessAt completely.
+    expect(accessTokenLifetimeSeconds(newGrant, "claude", staleLastSuccess, oldFp)).toBe(8 * 3600);
+    expect(shouldAttemptOAuthRefresh(newGrant, { tool: "claude", nowSeconds: NOW, renewFraction: 0.75, lastSuccessAt: staleLastSuccess, lastSuccessFingerprint: oldFp }).attempt).toBe(false);
+    // Even without a fingerprint, fallback expires_at - lastSuccessAt is capped at 1.25x default lifetime (10h for Claude).
+    expect(accessTokenLifetimeSeconds(newGrant, "claude", staleLastSuccess)).toBe(10 * 3600);
+    expect(grantLifetimeSeconds("claude", newGrant, staleLastSuccess)).toBe(10 * 3600);
+    expect(shouldAttemptOAuthRefresh(newGrant, { tool: "claude", nowSeconds: NOW, renewFraction: 0.75, lastSuccessAt: staleLastSuccess }).attempt).toBe(false);
+  });
+
+  test("keepAliveOnce staggers consecutive Claude refreshes deterministically without sleeping on skipped-fresh", async () => {
+    const sleeps: number[] = [];
+    const accounts = ["acct-a", "acct-b", "acct-c"].map((name) => ({ name, label: name, configDir: `/x/${name}` }));
+    const refresh = (async (tool: string, id: { name: string }) => ({
+      tool,
+      identity: id.name,
+      outcome: "refreshed",
+      detail: "",
+      written: [],
+      writeFailures: [],
+    })) as never;
+    await keepAliveOnce({
+      refresh,
+      accounts: async () => accounts,
+      metrics: { keepAlive() {} },
+      tools: ["claude"],
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    expect(sleeps).toEqual([keepAliveStaggerMs("claude", "acct-b"), keepAliveStaggerMs("claude", "acct-c")]);
+    for (const ms of sleeps) {
+      expect(ms).toBeGreaterThanOrEqual(KEEP_ALIVE_STAGGER_MIN_MS);
+      expect(ms).toBeLessThanOrEqual(KEEP_ALIVE_STAGGER_MAX_MS);
+    }
+    // No sleep when accounts are skipped-fresh.
+    const freshSleeps: number[] = [];
+    const skipRefresh = (async (tool: string, id: { name: string }) => ({
+      tool,
+      identity: id.name,
+      outcome: "skipped-fresh",
+      detail: "",
+      written: [],
+      writeFailures: [],
+    })) as never;
+    await keepAliveOnce({
+      refresh: skipRefresh,
+      accounts: async () => accounts,
+      metrics: { keepAlive() {} },
+      tools: ["claude"],
+      sleep: async (ms) => {
+        freshSleeps.push(ms);
+      },
+    });
+    expect(freshSleeps).toEqual([]);
   });
 });
 
@@ -391,8 +457,8 @@ describe("renewal metrics and the admin route", () => {
     const row = report[0]!;
     expect(row).toMatchObject({ provider: "claude", identity: "acct-a", renewedBy: "gateway", lastRefreshReplica: "pod-2", lastError: null, revoked: false });
     expect(row.expiresAt).toBe(new Date((NOW + 8 * 3600) * 1000).toISOString());
-    // 8 h default lifetime, renewed at half of it.
-    expect(row.nextRefreshAt).toBe(new Date((NOW + 4 * 3600) * 1000).toISOString());
+    // 8 h default lifetime, renewed at 75% elapsed (~6h from mint, ~2h remaining).
+    expect(row.nextRefreshAt).toBe(new Date((NOW + 6 * 3600) * 1000).toISOString());
 
     // A dead answer for the stored login's refresh token, newer than the last success, shows as revoked with its code.
     const lock2 = await backend.acquire({ provider: "claude", identity: "acct-a" }, 1000);
