@@ -27,26 +27,8 @@ import { runLaunchGate } from "../spend/gate.ts";
 import { consumeOfflineWarned, shimOfflineNotice } from "./connectivity.ts";
 import { launchWithSession, runSessionSidecar, takeSidecarSpec } from "./session-sidecar.ts";
 import { addClaudeAccountPreload, CLAUDE_ACCOUNT_PRELOAD_MARKER, installClaudeAccountPreload } from "../identities/claude-account-preload.ts";
-import { GATEWAY_TOKEN_PREFIX, isGatewayAccessToken, isGatewayRoutedDir, storedAccessToken } from "../identities/claude-gateway-entry.ts";
+import { isGatewayAccessToken, isGatewayRoutedDir, storedAccessToken } from "../identities/claude-gateway-entry.ts";
 import { CLAUDE_PROXY_ENV_KEYS } from "../identities/claude-usage-proxy.ts";
-
-const OTHER_TOOL_GATEWAY_FILES: Record<string, readonly string[]> = {
-  grok: ["token", "config.json"],
-  kimi: ["config.toml"],
-  zai: ["crush.json"],
-  opencode: ["opencode.json"],
-  pi: ["auth.json", "models.json"],
-};
-
-async function isOtherToolGatewayRouted(toolName: string, configDir: string): Promise<boolean> {
-  const files = OTHER_TOOL_GATEWAY_FILES[toolName];
-  if (!files) return false;
-  for (const name of files) {
-    const text = await readFile(join(configDir, name), "utf8").catch(() => undefined);
-    if (text && text.includes(GATEWAY_TOKEN_PREFIX)) return true;
-  }
-  return false;
-}
 
 export async function runWrapper(
   cfg: ToolConfig,
@@ -175,16 +157,10 @@ export async function runWrapper(
     );
     // The project label (`org/repo` of the git remote) rides on gateway traffic only, never to a provider directly. See project-label.ts.
     const projectLabel = projectLabelForLaunch(process.cwd());
-    const toolGatewayRouted = cfg.toolName === "claude"
-      ? await isGatewayRoutedDir(resolved.configDirValue)
-      : cfg.toolName === "codex"
-        ? false
-        : await isOtherToolGatewayRouted(cfg.toolName, resolved.configDirValue);
     const project = projectLaunchAdditions({
       tool: cfg.toolName,
       label: projectLabel,
-      claudeRouted: cfg.toolName === "claude" ? toolGatewayRouted : false,
-      gatewayRouted: toolGatewayRouted,
+      claudeRouted: cfg.toolName === "claude" ? await isGatewayRoutedDir(resolved.configDirValue) : false,
       codexConfig: cfg.toolName === "codex" && projectLabel !== undefined ? await readFile(join(resolved.configDirValue, "config.toml"), "utf8").catch(() => undefined) : undefined,
     });
     const platformArgs = cfg.toolName === "codex"

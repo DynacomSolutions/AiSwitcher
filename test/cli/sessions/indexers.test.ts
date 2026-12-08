@@ -330,14 +330,58 @@ describe("paths and projects", () => {
     expect(projectFromCwd("/srv/repositories/.worktrees/org-a/task-1/repo-x/src/deep")).toBe("org-a/repo-x");
     expect(projectFromCwd("/srv/repositories/.worktrees/org-a/.base/repo-x")).toBe("org-a/repo-x");
     expect(projectFromCwd("/srv/repositories/org-a/repo-x")).toBe("org-a/repo-x");
-    expect(projectFromCwd("/workspace/org-a/repo-x/src")).toBe("org-a/repo-x");
-    expect(projectFromCwd("/srv/projects/org-a/repo-x")).toBe("org-a/repo-x");
-    expect(projectFromCwd("/srv/repos/org-a/repo-x")).toBe("org-a/repo-x");
+    expect(projectFromCwd("/srv/Projects/repositories/org-a/repo-x/src")).toBe("org-a/repo-x");
+    // Non-canonical generic folders must not be misattributed as <org>/<repo>.
+    expect(projectFromCwd("/workspace/org-a/repo-x/src")).toBeNull();
+    expect(projectFromCwd("/home/user/workspace/my-app")).toBeNull();
+    expect(projectFromCwd("/home/user/projects/foo/src")).toBeNull();
+    expect(projectFromCwd("/srv/repos/org-a/repo-x")).toBeNull();
     expect(projectFromCwd("/srv/repositories/.data/org-a/repo-x")).toBeNull();
     expect(projectFromCwd("/srv/Projects/repositories/.data/org-a/repo-x")).toBeNull();
     expect(projectFromCwd("/srv/repositories/.worktrees/org-a/task-1")).toBeNull();
     expect(projectFromCwd("/tmp/scratch")).toBeNull();
     expect(projectFromCwd(undefined)).toBeNull();
+  });
+
+  test("generic indexer: late tool-call params.repo cannot override earlier cwd and overly long cwd is rejected", () => {
+    const lines = jsonl([
+      { timestamp: "2026-12-07T10:00:00Z", type: "session", cwd: "/srv/repositories/.worktrees/acme/task-1/my-app" },
+      { timestamp: "2026-12-07T10:01:00Z", type: "tool_call", params: { repo: "other/hijack" }, data: { project: "evil/repo" } },
+      { timestamp: "2026-12-07T10:02:00Z", type: "message", project: "late/override" },
+    ]);
+    const res = feed({ name: "generic-late", kind: "gemini", relPath: "sessions/g1.jsonl", lines }, []);
+    expect(res.fields.cwd).toBe("/srv/repositories/.worktrees/acme/task-1/my-app");
+    expect(res.fields.project).toBe("acme/my-app");
+
+    // Non-repo session cwd is still locked in: later tool calls must not inject a project.
+    const nonRepoLines = jsonl([
+      { timestamp: "2026-12-07T10:00:00Z", type: "session", cwd: "/tmp/scratch" },
+      { timestamp: "2026-12-07T10:01:00Z", type: "tool_call", params: { repo: "other/hijack" }, data: { project: "evil/repo" } },
+      { timestamp: "2026-12-07T10:02:00Z", type: "message", project: "late/override" },
+    ]);
+    const nonRepo = feed({ name: "generic-non-repo", kind: "gemini", relPath: "sessions/g2.jsonl", lines: nonRepoLines }, []);
+    expect(nonRepo.fields.cwd).toBe("/tmp/scratch");
+    expect(nonRepo.fields.project).toBeNull();
+
+    // Tool-call params/data/request are never read even when no earlier cwd exists.
+    const toolOnlyLines = jsonl([
+      { timestamp: "2026-12-07T10:00:00Z", type: "tool_call", params: { repo: "other/hijack", cwd: "/srv/repositories/other/hijack" } },
+      { timestamp: "2026-12-07T10:01:00Z", type: "tool_call", data: { project: "other/hijack" }, request: { project: "other/hijack" } },
+    ]);
+    const toolOnly = feed({ name: "generic-tool-only", kind: "gemini", relPath: "sessions/g3.jsonl", lines: toolOnlyLines }, []);
+    expect(toolOnly.fields.cwd).toBeNull();
+    expect(toolOnly.fields.project).toBeNull();
+
+    // Overly long cwd (> 1024 chars) and cwd with control chars are rejected.
+    const longCwd = `/srv/repositories/acme/widget/${"a".repeat(1025)}`;
+    const ctrlCwd = "/srv/repositories/acme/widget\n/injected";
+    const badCwdLines = jsonl([
+      { timestamp: "2026-12-07T10:00:00Z", cwd: longCwd },
+      { timestamp: "2026-12-07T10:01:00Z", cwd: ctrlCwd },
+    ]);
+    const badCwd = feed({ name: "generic-bad-cwd", kind: "gemini", relPath: "sessions/g4.jsonl", lines: badCwdLines }, []);
+    expect(badCwd.fields.cwd).toBeNull();
+    expect(badCwd.fields.project).toBeNull();
   });
 
   test("refs from the path alone", () => {
