@@ -53,13 +53,34 @@ function entryFor(provider: string): { key: string; entry: IconEntry | undefined
   return resolveProviderEntry(provider, PROVIDER_ICONS);
 }
 
-export function ProviderIcon({ provider, size = 14, className }: { provider: string; size?: number; className?: string }) {
+export function ProviderIcon({
+  provider,
+  size = 14,
+  className,
+  bare = false,
+}: {
+  provider: string;
+  size?: number;
+  className?: string;
+  bare?: boolean;
+}) {
   const { key, entry } = entryFor(provider);
   const path = entry?.icon?.path ?? entry?.path;
   const color = entry?.color ?? MONOGRAM_COLOR;
 
   if (!path) {
     const letter = (entry?.monogram ?? key.charAt(0) ?? "?").toUpperCase();
+    if (bare) {
+      return (
+        <span
+          className={`inline-flex shrink-0 items-center justify-center font-bold leading-none ${className ?? ""}`}
+          style={{ width: size, height: size, fontSize: Math.round(size * 0.85), color }}
+          title={provider}
+        >
+          {letter}
+        </span>
+      );
+    }
     return (
       <span
         className={`inline-flex shrink-0 items-center justify-center rounded-full border border-border/60 font-semibold text-muted-foreground ${className ?? ""}`}

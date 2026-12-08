@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { computeAuraLayout } from "../../apps/web/src/features/voice/aura-layout";
+import { isAgentActiveInRoom, selectActiveAuraAgents } from "../../apps/web/src/features/voice/model";
 
 const repoRoot = join(import.meta.dir, "../..");
 const voicePagePath = join(repoRoot, "apps/web/src/pages/voice.tsx");
@@ -100,19 +101,61 @@ describe("multi-agent voice aura spatial layout and flash-free resize contract",
   });
 });
 
-describe("voice chat feed modern bubble layout contract", () => {
+describe("active-only voice aura orb filtering", () => {
+  const voiceSource = readFileSync(voicePagePath, "utf8");
+  const auraSource = readFileSync(voiceAuraPath, "utf8");
+
+  test("excludes idle and error agents from the canvas orb list while keeping active room agents", () => {
+    expect(isAgentActiveInRoom("idle")).toBe(false);
+    expect(isAgentActiveInRoom("error")).toBe(false);
+    expect(isAgentActiveInRoom(undefined)).toBe(false);
+    expect(isAgentActiveInRoom("connecting")).toBe(true);
+    expect(isAgentActiveInRoom("listening")).toBe(true);
+    expect(isAgentActiveInRoom("thinking")).toBe(true);
+    expect(isAgentActiveInRoom("speaking")).toBe(true);
+
+    const mixed = [
+      { id: "grok", name: "Grok Eve", state: "listening" as const },
+      { id: "gemini", name: "Gemini Live", state: "idle" as const },
+      { id: "codex", name: "Codex Voice", state: "speaking" as const },
+      { id: "broken", name: "Errored", state: "error" as const },
+    ];
+    expect(selectActiveAuraAgents(mixed).map((a) => a.id)).toEqual(["grok", "codex"]);
+
+    // 0 active agents -> empty list so canvas renders a single calm standby orb
+    const allIdle = [
+      { id: "grok", name: "Grok Eve", state: "idle" as const },
+      { id: "gemini", name: "Gemini Live", state: "idle" as const },
+      { id: "codex", name: "Codex Voice", state: "idle" as const },
+    ];
+    expect(selectActiveAuraAgents(allIdle)).toEqual([]);
+  });
+
+  test("VoicePage maps only joinedAgents into VoiceAuraCanvas and VoiceAuraCanvas filters via selectActiveAuraAgents", () => {
+    expect(voiceSource).not.toContain("joinedAgents.length > 0 ? joinedAgents : agents");
+    expect(voiceSource).toContain("joinedAgents.map((a) => ({");
+    expect(auraSource).toContain("selectActiveAuraAgents");
+  });
+});
+
+describe("voice chat feed flat minimal layout contract", () => {
   const feedSource = readFileSync(voiceChatFeedPath, "utf8");
 
-  test("renders right-aligned user bubbles, left-aligned provider-tinted agent bubbles, and centred muted system pills", () => {
+  test("renders borderless right-aligned user text, flat borderless agent surfaces with un-outlined icons and muted model text, and flat centred system text", () => {
     expect(feedSource).toContain('data-chat-role="user"');
-    expect(feedSource).toContain("flex flex-col items-end");
-    expect(feedSource).toContain("rounded-2xl rounded-br-md");
+    expect(feedSource).toContain("items-end");
+    expect(feedSource).not.toContain("rounded-2xl rounded-br-md");
+    expect(feedSource).not.toContain("border-sky-");
+    expect(feedSource).not.toContain("bg-sky-");
     expect(feedSource).toContain('data-chat-role="assistant"');
-    expect(feedSource).toContain("flex flex-col items-start");
-    expect(feedSource).toContain("rounded-2xl rounded-bl-md");
+    expect(feedSource).toContain("items-start");
+    expect(feedSource).not.toContain("borderColor:");
+    expect(feedSource).not.toContain("rounded-full border");
     expect(feedSource).toContain("<ProviderIcon");
+    expect(feedSource).toContain("bare");
+    expect(feedSource).toContain('className="h-5 w-5"');
     expect(feedSource).toContain('data-chat-role="system"');
     expect(feedSource).toContain("flex justify-center");
-    expect(feedSource).toContain("rounded-full border border-white/8");
+    expect(feedSource).not.toContain("rounded-full border border-white/8");
   });
 });

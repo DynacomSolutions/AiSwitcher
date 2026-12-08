@@ -29,6 +29,7 @@ import {
   createDefaultAgents,
   FALLBACK_PROVIDERS,
   formatT3DeltaUpdate,
+  isAgentActiveInRoom,
   paletteById,
   providerLabel,
   roomModeLabel,
@@ -168,11 +169,7 @@ export function VoicePage() {
 
   // Derived room states (computed directly during render, no redundant effects)
   const joinedAgents = useMemo(
-    () =>
-      agents.filter((a) => {
-        const st = roomSnapshot.agents[a.id]?.state ?? "idle";
-        return st !== "idle" && st !== "error";
-      }),
+    () => agents.filter((a) => isAgentActiveInRoom(roomSnapshot.agents[a.id]?.state)),
     [agents, roomSnapshot.agents],
   );
   const isAnyConnected = joinedAgents.length > 0;
@@ -211,16 +208,17 @@ export function VoicePage() {
     [joinedAgents, focusedAgent?.id],
   );
 
-  const auraAgents: VoiceAuraAgent[] = useMemo(() => {
-    const source = joinedAgents.length > 0 ? joinedAgents : agents;
-    return source.map((a) => ({
-      id: a.id,
-      name: a.name,
-      palette: paletteById(a.paletteId),
-      state: roomSnapshot.agents[a.id]?.state ?? "idle",
-      isFocused: a.id === focusedAgent?.id,
-    }));
-  }, [joinedAgents, agents, roomSnapshot.agents, focusedAgent?.id]);
+  const auraAgents: VoiceAuraAgent[] = useMemo(
+    () =>
+      joinedAgents.map((a) => ({
+        id: a.id,
+        name: a.name,
+        palette: paletteById(a.paletteId),
+        state: roomSnapshot.agents[a.id]?.state ?? "idle",
+        isFocused: a.id === focusedAgent?.id,
+      })),
+    [joinedAgents, roomSnapshot.agents, focusedAgent?.id],
+  );
 
   const isSomeoneBusy = overallVoiceState === "speaking" || overallVoiceState === "thinking";
 
