@@ -9,6 +9,7 @@
 import http2, { type ClientHttp2Session, type ClientHttp2Stream, type IncomingHttpHeaders } from "node:http2";
 import type { GatewayDeps } from "./app.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
+import { scrubGoogleText } from "./gemini-wire.ts";
 import {
   decodeServerMessage,
   encodeClientMessage,
@@ -20,6 +21,7 @@ import type { GatewayApp } from "./types.ts";
 
 export const GEMINI_LIVE_UPSTREAM_ORIGIN = "https://aicode.googleapis.com";
 export const GEMINI_LIVE_GRPC_PATH = "/google.gca.aicode.v1alpha.PredictionService/BidiGenerateContent";
+export const GEMINI_LIVE_GRPC_PATH_V1MAIN = "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent";
 export const GEMINI_LIVE_SETUP_TIMEOUT_MS = 15_000;
 /** Short in-memory hold recorded on gRPC 8 RESOURCE_EXHAUSTED for Gemini Live only. */
 export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
@@ -27,6 +29,11 @@ export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
 export const GEMINI_LIVE_MAX_PENDING_FRAMES = 32;
 /** Max buffered client frame bytes while awaiting upstream `setupComplete` (4 MiB). */
 export const GEMINI_LIVE_MAX_PENDING_BYTES = 4 * 1024 * 1024;
+/** Max character length of redacted gRPC diagnostic messages in logs and error frames. */
+export const GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS = 180;
+/** RFC 6455 WebSocket close reason payload limit in UTF-8 bytes. */
+const WS_CLOSE_REASON_MAX_BYTES = 123;
+const utf8Encoder = new TextEncoder();
 
 /** gRPC canonical status codes used for pre-setupComplete failover decisions. */
 const GRPC_OK = 0;
@@ -169,6 +176,7 @@ function logSessionMetadata(
   status: string,
   grpcStatus?: number,
   errorCategory?: string,
+  grpcDetail?: string,
 ): void {
   if (s.logged) return;
   s.logged = true;
@@ -188,19 +196,81 @@ function logSessionMetadata(
       status,
       ...(grpcStatus !== undefined ? { grpcStatus } : {}),
       ...(errorCategory ? { errorCategory } : {}),
+      ...(grpcDetail ? { grpcDetail } : {}),
     }),
   );
 }
 
 export type PermissionDeniedCategory = "scope" | "model" | "project" | "location" | "license" | "other";
 
+/** Percent-decodes a gRPC `grpc-message` header value without throwing on malformed escapes. */
+export function decodeGrpcMessage(raw: string): string {
+  if (!raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+  }
+}
+
+/**
+ * Redacts a gRPC error message for safe logging and client diagnostics:
+ * percent-decodes, strips URLs, emails, project IDs, bearer/OAuth tokens,
+ * UUIDs, long hex IDs, and long numeric IDs, and caps length at 180 chars.
+ */
+export function redactGrpcMessage(message: string, projectId?: string): string {
+  const preScrubbed = decodeGrpcMessage(message)
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>")
+    .replace(/\b[0-9a-f]{16,}\b/gi, "<id>")
+    .replace(/\baisg_[\w.-]+/gi, "<token>");
+  let out = scrubGoogleText(preScrubbed, projectId).replace(/\s+/g, " ").trim();
+  if (out.length > GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS) {
+    out = `${out.slice(0, GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS - 3).trimEnd()}...`;
+  }
+  return out;
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (utf8Encoder.encode(text).byteLength <= maxBytes) return text;
+  let end = text.length;
+  while (end > 0) {
+    const candidate = `${text.slice(0, end).trimEnd()}...`;
+    if (utf8Encoder.encode(candidate).byteLength <= maxBytes) return candidate;
+    end -= 1;
+  }
+  return "";
+}
+
+function formatPermissionDeniedCloseReason(category: PermissionDeniedCategory, grpcDetail: string): string {
+  const base = grpcDetail ? `permission_denied (${category}): ${grpcDetail}` : `permission_denied (${category})`;
+  return truncateUtf8(base, WS_CLOSE_REASON_MAX_BYTES);
+}
+
+function buildPermissionDeniedErrorFrame(category: PermissionDeniedCategory, grpcDetail: string): string {
+  return JSON.stringify({
+    error: {
+      code: 403,
+      status: "PERMISSION_DENIED",
+      category,
+      message: grpcDetail || "permission_denied",
+    },
+  });
+}
+
 /** Classifies a gRPC 7 PERMISSION_DENIED message into a safe non-secret category without logging raw text. */
 export function classifyPermissionDenied(message: string): PermissionDeniedCategory {
-  if (/\bscope\b|insufficient_scope|missing.*scope|oauth.*scope/i.test(message)) return "scope";
-  if (/\bmodel\b|unsupported.*model|invalid.*model|model.*not.*found/i.test(message)) return "model";
-  if (/\bproject\b|user.?project|billing|service.*disabled|api.*not.*enabled/i.test(message)) return "project";
-  if (/\blocation\b|\bregion\b|geo|country/i.test(message)) return "location";
-  if (/\blicense\b|monetization|entitlement|subscription|\btier\b/i.test(message)) return "license";
+  const decoded = decodeGrpcMessage(message);
+  if (/\bscope\b|insufficient_scope|missing.*scope|oauth.*scope|authentication scopes/i.test(decoded)) return "scope";
+  if (/\bmodel\b|unsupported.*model|invalid.*model|model.*not.*found/i.test(decoded)) return "model";
+  if (/\bproject\b|user.?project|serviceusage|billing|service.*disabled|api.*not.*enabled/i.test(decoded)) return "project";
+  if (/\blocation\b|\bregion\b|geo|country/i.test(decoded)) return "location";
+  if (/\blicense\b|monetization|entitlement|subscription|\btier\b/i.test(decoded)) return "license";
   return "other";
 }
 
@@ -211,6 +281,8 @@ function closeSession(
   logStatus: string,
   grpcStatus?: number,
   errorCategory?: string,
+  grpcDetail?: string,
+  errorFrame?: string,
 ): void {
   if (s.phase === "closed") return;
   s.phase = "closed";
@@ -219,12 +291,19 @@ function closeSession(
   clearSetupTimer(s);
   liveSessions.delete(s);
   teardownUpstream(s);
+  if (errorFrame) {
+    try {
+      s.client?.send(errorFrame);
+    } catch {
+      // client already closed
+    }
+  }
   try {
-    s.client?.close(wsCode, wsReason);
+    s.client?.close(wsCode, truncateUtf8(wsReason, WS_CLOSE_REASON_MAX_BYTES));
   } catch {
     // client already closed
   }
-  logSessionMetadata(s, logStatus, grpcStatus, errorCategory);
+  logSessionMetadata(s, logStatus, grpcStatus, errorCategory, grpcDetail);
 }
 
 function parseGrpcStatus(headers: IncomingHttpHeaders): number | undefined {
@@ -391,12 +470,17 @@ type AttemptResult =
   | { kind: "grpc-error"; grpcStatus: number; message: string }
   | { kind: "aborted" };
 
+interface AttemptOptions {
+  grpcPath: string;
+  userProject?: string;
+}
+
 function attemptUpstreamStream(
   s: GeminiLiveSession,
   accessToken: string,
   setupFrame: Uint8Array,
   remainingTimeoutMs: number,
-  projectId?: string,
+  attemptOpts: AttemptOptions,
 ): Promise<AttemptResult> {
   return new Promise((resolve) => {
     if (s.phase === "closed" || remainingTimeoutMs <= 0) {
@@ -461,13 +545,13 @@ function attemptUpstreamStream(
     try {
       const reqHeaders: http2.OutgoingHttpHeaders = {
         ":method": "POST",
-        ":path": GEMINI_LIVE_GRPC_PATH,
+        ":path": attemptOpts.grpcPath,
         "content-type": "application/grpc",
         te: "trailers",
         authorization: `Bearer ${accessToken}`,
         "user-agent": geminiUserAgent("generation"),
       };
-      const cleanProject = projectId?.trim();
+      const cleanProject = attemptOpts.userProject?.trim();
       if (cleanProject) {
         reqHeaders["x-goog-user-project"] = cleanProject;
       }
@@ -482,7 +566,9 @@ function attemptUpstreamStream(
       headerHttpStatus = typeof headers[":status"] === "number" ? headers[":status"] : Number(headers[":status"]);
       headerGrpcStatus = parseGrpcStatus(headers);
       const rawMsg = headers["grpc-message"];
-      if (rawMsg !== undefined) headerMessage = Array.isArray(rawMsg) ? rawMsg.join("; ") : String(rawMsg);
+      if (rawMsg !== undefined) {
+        headerMessage = decodeGrpcMessage(Array.isArray(rawMsg) ? rawMsg.join("; ") : String(rawMsg));
+      }
     });
 
     stream.on("data", (chunk: Buffer | Uint8Array) => {
@@ -556,7 +642,9 @@ function attemptUpstreamStream(
     stream.on("trailers", (trailers) => {
       trailerGrpcStatus = parseGrpcStatus(trailers);
       const rawMsg = trailers["grpc-message"];
-      if (rawMsg !== undefined) headerMessage = Array.isArray(rawMsg) ? rawMsg.join("; ") : String(rawMsg);
+      if (rawMsg !== undefined) {
+        headerMessage = decodeGrpcMessage(Array.isArray(rawMsg) ? rawMsg.join("; ") : String(rawMsg));
+      }
     });
 
     stream.on("error", (err) => {
@@ -606,7 +694,8 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
 
   let lastGrpcStatus: number | undefined;
   let lastReason: string | undefined;
-  let lastErrorCategory: string | undefined;
+  let lastErrorCategory: PermissionDeniedCategory | undefined;
+  let lastGrpcDetail: string | undefined;
 
   // Seed excluded set with members currently under a short live RESOURCE_EXHAUSTED hold (pool apps only).
   if (s.app.target.kind === "pool") {
@@ -636,7 +725,15 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
     if ("reject" in picked) {
       const reason = lastReason ?? picked.reject;
       const wsCode = lastGrpcStatus !== undefined ? wsCloseCodeForGrpc(lastGrpcStatus) : 1013;
-      closeSession(s, wsCode, reason, reason, lastGrpcStatus, lastErrorCategory);
+      const wsReason =
+        lastGrpcStatus === GRPC_PERMISSION_DENIED && lastErrorCategory
+          ? formatPermissionDeniedCloseReason(lastErrorCategory, lastGrpcDetail ?? "")
+          : reason;
+      const errorFrame =
+        lastGrpcStatus === GRPC_PERMISSION_DENIED && lastErrorCategory
+          ? buildPermissionDeniedErrorFrame(lastErrorCategory, lastGrpcDetail ?? "")
+          : undefined;
+      closeSession(s, wsCode, wsReason, reason, lastGrpcStatus, lastErrorCategory, lastGrpcDetail, errorFrame);
       return;
     }
 
@@ -659,12 +756,15 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
       continue;
     }
 
+    // Consumer Antigravity companion projects reject `x-goog-user-project` with
+    // PERMISSION_DENIED (no `serviceusage.services.use` grant), so omit it first.
+    let activeAttempt: AttemptOptions = { grpcPath: GEMINI_LIVE_GRPC_PATH };
     let result = await attemptUpstreamStream(
       s,
       accessToken,
       setupFrame,
       deadline - s.deps.now().getTime(),
-      projectId,
+      activeAttempt,
     );
 
     // gRPC 16 UNAUTHENTICATED: run 1 locked Gemini token refresh and retry once on the same member.
@@ -672,15 +772,55 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
       try {
         const refreshed = await s.deps.creds.refreshAfter401("gemini", member, accessToken);
         if (s.phase !== "connecting") return;
+        accessToken = refreshed.accessToken;
+        projectId = refreshed.projectId ?? projectId;
         result = await attemptUpstreamStream(
           s,
-          refreshed.accessToken,
+          accessToken,
           setupFrame,
           deadline - s.deps.now().getTime(),
-          refreshed.projectId ?? projectId,
+          activeAttempt,
         );
       } catch {
         // Refresh failed; fall through to pool failover or close.
+      }
+    }
+
+    // gRPC 7 PERMISSION_DENIED (non-scope): try alternate gRPC path (v1main) and, if the
+    // account carries a projectId, `x-goog-user-project` before burning the member.
+    // Keep the primary PERMISSION_DENIED result when all fallbacks fail so a secondary
+    // managed-project `x-goog-user-project` rejection never masks the root diagnostic.
+    if (result.kind === "grpc-error" && result.grpcStatus === GRPC_PERMISSION_DENIED && s.phase === "connecting") {
+      const firstCategory = classifyPermissionDenied(result.message);
+      if (firstCategory !== "scope") {
+        const cleanProject = projectId?.trim();
+        const fallbacks: AttemptOptions[] =
+          firstCategory === "project" && cleanProject
+            ? [
+                { grpcPath: GEMINI_LIVE_GRPC_PATH, userProject: cleanProject },
+                { grpcPath: GEMINI_LIVE_GRPC_PATH_V1MAIN },
+              ]
+            : [
+                { grpcPath: GEMINI_LIVE_GRPC_PATH_V1MAIN },
+                ...(cleanProject ? [{ grpcPath: GEMINI_LIVE_GRPC_PATH, userProject: cleanProject }] : []),
+              ];
+
+        for (const fallback of fallbacks) {
+          if (!isConnecting(s)) break;
+          const rem = deadline - s.deps.now().getTime();
+          if (rem <= 0) break;
+          const next = await attemptUpstreamStream(s, accessToken, setupFrame, rem, fallback);
+          if (next.kind === "established" || next.kind === "aborted") {
+            activeAttempt = fallback;
+            result = next;
+            break;
+          }
+          if (next.grpcStatus === GRPC_PERMISSION_DENIED && classifyPermissionDenied(next.message) === "scope") {
+            activeAttempt = fallback;
+            result = next;
+            break;
+          }
+        }
       }
     }
 
@@ -710,9 +850,11 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
 
     lastGrpcStatus = result.grpcStatus;
     if (result.grpcStatus === GRPC_PERMISSION_DENIED) {
-      // Old token lacking `aicode` scope: exclude only for this live attempt, never suspend for cloudcode-pa.
+      // Old token lacking `aicode` scope or project refusal: exclude only for this live attempt, never suspend for cloudcode-pa.
       const errorCategory = classifyPermissionDenied(result.message);
+      const grpcDetail = redactGrpcMessage(result.message, projectId);
       lastErrorCategory = errorCategory;
+      lastGrpcDetail = grpcDetail;
       s.log(
         JSON.stringify({
           event: "gemini_live_permission_denied",
@@ -722,12 +864,26 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
           model: s.model,
           grpcStatus: GRPC_PERMISSION_DENIED,
           errorCategory,
+          grpcDetail,
+          grpcPath: activeAttempt.grpcPath,
+          sentUserProject: Boolean(activeAttempt.userProject?.trim()),
         }),
       );
       excluded.add(member);
       lastReason = "permission_denied";
       if (s.app.target.kind === "pin") {
-        closeSession(s, 1008, "permission_denied", "permission_denied", GRPC_PERMISSION_DENIED, errorCategory);
+        const wsReason = formatPermissionDeniedCloseReason(errorCategory, grpcDetail);
+        const errorFrame = buildPermissionDeniedErrorFrame(errorCategory, grpcDetail);
+        closeSession(
+          s,
+          1008,
+          wsReason,
+          "permission_denied",
+          GRPC_PERMISSION_DENIED,
+          errorCategory,
+          grpcDetail,
+          errorFrame,
+        );
         return;
       }
       continue;
@@ -755,7 +911,11 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
     }
 
     // Other pre-setupComplete errors do not failover silently across unrelated members.
-    closeSession(s, wsCloseCodeForGrpc(result.grpcStatus), "upstream error", "upstream_error", result.grpcStatus);
+    const grpcDetail = redactGrpcMessage(result.message, projectId);
+    const wsReason = grpcDetail
+      ? truncateUtf8(`upstream error (grpc ${result.grpcStatus}): ${grpcDetail}`, WS_CLOSE_REASON_MAX_BYTES)
+      : "upstream error";
+    closeSession(s, wsCloseCodeForGrpc(result.grpcStatus), wsReason, "upstream_error", result.grpcStatus, undefined, grpcDetail);
     return;
   }
 }
