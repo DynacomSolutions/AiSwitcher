@@ -1776,7 +1776,7 @@ for (const vp of VOICE_VIEWPORTS) {
   }, 40_000);
 }
 
-test("/voice desktop panel drag-to-resize persists width, enforces min widths, and survives hide/re-open", async () => {
+test("/voice desktop 3-panel layout, independent drag-resize, and flash-free multi-agent auras", async () => {
   const setDesktopViewport = async (width: number, height: number) => {
     await page.send("Emulation.setDeviceMetricsOverride", {
       width,
@@ -1786,173 +1786,602 @@ test("/voice desktop panel drag-to-resize persists width, enforces min widths, a
     });
   };
 
-  const measurePanel = () =>
+  type HandleInfo = {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    role: string | null;
+    orientation: string | null;
+    label: string | null;
+    valueMin: number;
+    valueMax: number;
+    valueNow: number;
+  };
+
+  const measurePanels = () =>
     page.eval<{
       containerWidth: number;
       stageWidth: number;
-      panelWidth: number | null;
-      handle: {
-        left: number;
-        top: number;
-        width: number;
-        height: number;
-        role: string | null;
-        orientation: string | null;
-        label: string | null;
-        valueMin: number;
-        valueMax: number;
-        valueNow: number;
-      } | null;
-      storedWidth: string | null;
+      voiceWidth: number | null;
+      t3Width: number | null;
+      voiceHandle: HandleInfo | null;
+      t3Handle: HandleInfo | null;
+      storedVoiceWidth: string | null;
+      storedT3Width: string | null;
       scrollWidth: number;
       clientWidth: number;
+      auraCount: number;
+      canvasWidth: number;
+      canvasHeight: number;
+      litRegions: number;
+      nonBackdropPixels: number;
     }>(`(() => {
+      const readHandle = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return {
+          left: r.left,
+          top: r['top'],
+          width: r.width,
+          height: r.height,
+          role: el.getAttribute('role'),
+          orientation: el.getAttribute('aria-orientation'),
+          label: el.getAttribute('aria-label'),
+          valueMin: Number(el.getAttribute('aria-valuemin')),
+          valueMax: Number(el.getAttribute('aria-valuemax')),
+          valueNow: Number(el.getAttribute('aria-valuenow')),
+        };
+      };
       const container = document.querySelector('[data-slot="voice-stage"]');
       const stage = document.querySelector('[data-slot="voice-main-stage"]');
-      const panel = document.querySelector('[data-slot="voice-activity-panel"]');
-      const handle = document.querySelector('[data-slot="voice-panel-resize-handle"]');
-      const handleRect = handle ? handle.getBoundingClientRect() : null;
+      const voicePanel = document.querySelector('[data-slot="voice-chat-panel"]');
+      const t3Panel = document.querySelector('[data-slot="voice-t3-panel"]');
+      const canvas = document.querySelector('[data-slot="voice-aura-canvas"]');
+      let litRegions = 0;
+      let nonBackdropPixels = 0;
+      if (canvas && canvas.width > 0 && canvas.height > 0) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          const regions = new Set();
+          const stride = 6;
+          for (let y = 0; y < canvas.height; y += stride) {
+            for (let x = 0; x < canvas.width; x += stride) {
+              const i = (y * canvas.width + x) * 4;
+              const r = data[i], g = data[i + 1], b = data[i + 2];
+              if (Math.abs(r - 9) + Math.abs(g - 10) + Math.abs(b - 15) > 28) {
+                nonBackdropPixels++;
+                const qx = x < canvas.width / 2 ? 0 : 1;
+                const qy = y < canvas.height / 2 ? 0 : 1;
+                regions.add(qx + ',' + qy);
+              }
+            }
+          }
+          litRegions = regions.size;
+        }
+      }
       return {
         containerWidth: container ? Math.round(container.getBoundingClientRect().width) : 0,
         stageWidth: stage ? Math.round(stage.getBoundingClientRect().width) : 0,
-        panelWidth: panel ? Math.round(panel.getBoundingClientRect().width) : null,
-        handle: handle && handleRect ? {
-          left: handleRect.left,
-          top: handleRect['top'],
-          width: handleRect.width,
-          height: handleRect.height,
-          role: handle.getAttribute('role'),
-          orientation: handle.getAttribute('aria-orientation'),
-          label: handle.getAttribute('aria-label'),
-          valueMin: Number(handle.getAttribute('aria-valuemin')),
-          valueMax: Number(handle.getAttribute('aria-valuemax')),
-          valueNow: Number(handle.getAttribute('aria-valuenow')),
-        } : null,
-        storedWidth: window.localStorage.getItem('ais.voice.panelWidth'),
+        voiceWidth: voicePanel ? Math.round(voicePanel.getBoundingClientRect().width) : null,
+        t3Width: t3Panel ? Math.round(t3Panel.getBoundingClientRect().width) : null,
+        voiceHandle: readHandle('[data-slot="voice-chat-resize-handle"]'),
+        t3Handle: readHandle('[data-slot="voice-t3-resize-handle"]'),
+        storedVoiceWidth: window.localStorage.getItem('ais.voice.panelWidth'),
+        storedT3Width: window.localStorage.getItem('ais.voice.t3PanelWidth'),
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        auraCount: canvas ? Number(canvas.getAttribute('data-aura-count') || '0') : 0,
+        canvasWidth: canvas ? canvas.width : 0,
+        canvasHeight: canvas ? canvas.height : 0,
+        litRegions,
+        nonBackdropPixels,
+      };
+    })()`);
+
+  const dragHandleTo = async (which: "voice" | "t3", targetX: number): Promise<number[]> => {
+    const before = await measurePanels();
+    const handle = which === "voice" ? before.voiceHandle : before.t3Handle;
+    if (!handle) throw new Error(`${which} resize handle not found`);
+    const startX = handle.left + handle.width / 2;
+    const y = handle.top + Math.min(200, handle.height / 2);
+    const midFramePixels: number[] = [];
+    await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: startX, y, buttons: 0 });
+    await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x: startX, y, button: "left", clickCount: 1, buttons: 1 });
+    const steps = 6;
+    for (let i = 1; i <= steps; i++) {
+      const x = startX + ((targetX - startX) * i) / steps;
+      await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+      // Verify the canvas never flashes blank mid-drag
+      const mid = await page.eval<number>(`(() => {
+        const c = document.querySelector('[data-slot="voice-aura-canvas"]');
+        if (!c || c.width === 0 || c.height === 0) return 0;
+        const ctx = c.getContext('2d');
+        if (!ctx) return 0;
+        const d = ctx.getImageData(0, 0, c.width, c.height).data;
+        let lit = 0;
+        for (let i = 0; i < d.length; i += 40) {
+          if (Math.abs(d[i] - 9) + Math.abs(d[i + 1] - 10) + Math.abs(d[i + 2] - 15) > 28) lit++;
+        }
+        return lit;
+      })()`);
+      midFramePixels.push(mid);
+    }
+    await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: targetX, y, button: "left", clickCount: 1, buttons: 0 });
+    await sleep(100);
+    return midFramePixels;
+  };
+
+  await setDesktopViewport(1440, 900);
+  await open("/voice");
+  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth'); window.localStorage.removeItem('ais.voice.t3PanelWidth');`);
+  await open("/voice");
+  await waitFor("voice chat resize handle", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-resize-handle"]')`),
+  );
+  await sleep(200);
+
+  // Default desktop state: Stage + Voice chat open, T3 thread closed, 3 multi-agent auras rendered
+  const initial = await measurePanels();
+  expect(initial.voiceWidth).toBe(384);
+  expect(initial.t3Width).toBeNull();
+  expect(initial.stageWidth).toBe(initial.containerWidth - 384);
+  expect(initial.voiceHandle?.role).toBe("separator");
+  expect(initial.voiceHandle?.orientation).toBe("vertical");
+  expect(initial.voiceHandle?.label).toBe("Resize voice chat panel");
+  expect(initial.auraCount).toBe(3);
+  expect(initial.litRegions).toBeGreaterThanOrEqual(3);
+  expect(initial.nonBackdropPixels).toBeGreaterThan(200);
+  expect(initial.scrollWidth).toBeLessThanOrEqual(initial.clientWidth);
+
+  // Open T3 thread panel alongside Voice chat -> all 3 panels open simultaneously!
+  await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']()`);
+  await waitFor("t3 panel open", 5_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(200);
+
+  const allThree = await measurePanels();
+  expect(allThree.voiceWidth).toBe(384);
+  expect(allThree.t3Width).toBe(384);
+  expect(allThree.stageWidth).toBe(allThree.containerWidth - 768);
+  expect(allThree.stageWidth).toBeGreaterThanOrEqual(360);
+  expect(allThree.t3Handle?.role).toBe("separator");
+  expect(allThree.t3Handle?.orientation).toBe("vertical");
+  expect(allThree.t3Handle?.label).toBe("Resize T3 thread panel");
+  expect(allThree.litRegions).toBeGreaterThanOrEqual(3);
+  expect(allThree.scrollWidth).toBeLessThanOrEqual(allThree.clientWidth);
+
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-3panel-all-open.png"), await page.screenshot());
+  }
+
+  // Drag T3 thread panel wider by 48px (within MIN_STAGE_WIDTH headroom) and verify zero blank canvas frames during drag
+  const t3StartX = allThree.t3Handle!.left + allThree.t3Handle!.width / 2;
+  const t3DragPixels = await dragHandleTo("t3", t3StartX - 48);
+  expect(t3DragPixels.every((px) => px > 40), `canvas flashed blank during T3 drag: ${JSON.stringify(t3DragPixels)}`).toBe(true);
+
+  const afterT3Drag = await measurePanels();
+  expect(afterT3Drag.t3Width).toBeGreaterThanOrEqual(424);
+  expect(afterT3Drag.t3Width).toBeLessThanOrEqual(440);
+  expect(afterT3Drag.voiceWidth).toBe(384);
+  expect(afterT3Drag.stageWidth).toBeGreaterThanOrEqual(360);
+  expect(Number(afterT3Drag.storedT3Width)).toBe(afterT3Drag.t3Width);
+
+  // Drag Voice chat panel narrower to 340px and verify zero blank canvas frames during drag
+  const voiceStartX = afterT3Drag.voiceHandle!.left + afterT3Drag.voiceHandle!.width / 2;
+  const voiceDragPixels = await dragHandleTo("voice", voiceStartX + 44);
+  expect(voiceDragPixels.every((px) => px > 40), `canvas flashed blank during voice drag: ${JSON.stringify(voiceDragPixels)}`).toBe(true);
+
+  const afterBothDrags = await measurePanels();
+  expect(afterBothDrags.voiceWidth).toBeGreaterThanOrEqual(332);
+  expect(afterBothDrags.voiceWidth).toBeLessThanOrEqual(348);
+  expect(afterBothDrags.t3Width).toBe(afterT3Drag.t3Width);
+  expect(Number(afterBothDrags.storedVoiceWidth)).toBe(afterBothDrags.voiceWidth);
+  expect(afterBothDrags.scrollWidth).toBeLessThanOrEqual(afterBothDrags.clientWidth);
+
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-3panel-resized.png"), await page.screenshot());
+  }
+
+  // Reload and re-open T3 thread to verify BOTH panel widths persisted in localStorage
+  await open("/voice");
+  await waitFor("reloaded voice chat panel", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]')`),
+  );
+  await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']()`);
+  await waitFor("reloaded t3 panel", 5_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(150);
+
+  const reloaded = await measurePanels();
+  expect(reloaded.voiceWidth).toBe(afterBothDrags.voiceWidth);
+  expect(reloaded.t3Width).toBe(afterBothDrags.t3Width);
+
+  // Toggle Voice chat off -> Stage + T3 thread only
+  await page.eval(`document.querySelector('[data-slot="voice-chat-toggle"]')['click']()`);
+  await waitFor("voice chat hidden", 5_000, () =>
+    page.eval<boolean>(`!document.querySelector('[data-slot="voice-chat-panel"]')`),
+  );
+  await sleep(120);
+  const t3Only = await measurePanels();
+  expect(t3Only.voiceWidth).toBeNull();
+  expect(t3Only.t3Width).toBe(afterBothDrags.t3Width);
+  expect(t3Only.stageWidth).toBe(t3Only.containerWidth - t3Only.t3Width!);
+
+  // Toggle T3 thread off -> Voice stage only (both panels hidden)
+  await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']()`);
+  await waitFor("t3 panel hidden", 5_000, () =>
+    page.eval<boolean>(`!document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(150);
+  const stageOnly = await measurePanels();
+  expect(stageOnly.voiceWidth).toBeNull();
+  expect(stageOnly.t3Width).toBeNull();
+  expect(stageOnly.stageWidth).toBe(stageOnly.containerWidth);
+  expect(stageOnly.litRegions).toBeGreaterThanOrEqual(3);
+
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-stage-only-multi-aura.png"), await page.screenshot());
+  }
+
+  // Re-open both panels at 1280x800 and verify clamping + zero horizontal overflow
+  await setDesktopViewport(1280, 800);
+  await page.eval(`document.querySelector('[data-slot="voice-chat-toggle"]')['click'](); document.querySelector('[data-slot="t3-thread-toggle"]')['click']();`);
+  await waitFor("both panels reopened", 5_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]') && !!document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(200);
+  const at1280 = await measurePanels();
+  expect(at1280.stageWidth).toBeGreaterThanOrEqual(360);
+  expect(at1280.voiceWidth).toBeGreaterThanOrEqual(320);
+  expect(at1280.t3Width).toBeGreaterThanOrEqual(320);
+  expect(at1280.scrollWidth).toBeLessThanOrEqual(at1280.clientWidth);
+
+  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth'); window.localStorage.removeItem('ais.voice.t3PanelWidth');`);
+}, 60_000);
+
+test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned provider-tinted agent bubbles, and centred system pills", async () => {
+  await page.send("Emulation.setDeviceMetricsOverride", {
+    width: 1440,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+
+  const voiceChatStub = () => {
+    const realFetch = window.fetch.bind(window);
+    const stubFetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const u = new URL(raw, location.href);
+      if (u.origin === location.origin) {
+        if (u.pathname === "/api/voice/config") {
+          return Promise.resolve(
+            Response.json({
+              gatewayConfigured: true,
+              providers: [
+                {
+                  id: "grok",
+                  label: "Grok Realtime",
+                  transport: "websocket",
+                  defaultModel: "grok-voice-realtime",
+                  models: ["grok-voice-realtime"],
+                  defaultVoice: "Eve",
+                  voices: ["Eve"],
+                  pathSuffix: "/xai/v1/realtime",
+                },
+                {
+                  id: "gemini",
+                  label: "Gemini Live",
+                  transport: "websocket",
+                  defaultModel: "models/proactive-observer-v10",
+                  models: ["models/proactive-observer-v10"],
+                  defaultVoice: "Aoede",
+                  voices: ["Aoede"],
+                  pathSuffix: "/v1beta/live",
+                },
+                {
+                  id: "codex",
+                  label: "ChatGPT / Codex Realtime",
+                  transport: "webrtc",
+                  defaultModel: "gpt-realtime-1.5",
+                  models: ["gpt-realtime-1.5"],
+                  defaultVoice: "alloy",
+                  voices: ["alloy"],
+                  pathSuffix: "/realtime/calls",
+                },
+              ],
+              apps: [],
+              t3: { configured: true },
+            }),
+          );
+        }
+        if (u.pathname === "/api/voice/codex/voices") {
+          return Promise.resolve(Response.json({ voices: ["alloy", "sage"] }));
+        }
+        if (u.pathname === "/api/voice/t3/environments") {
+          return Promise.resolve(Response.json({ environments: [{ id: "env-local", name: "Local T3" }] }));
+        }
+        if (u.pathname === "/api/voice/t3/threads") {
+          return Promise.resolve(
+            Response.json({
+              threads: [{ id: "thread-voice-demo", title: "Voice 3-panel UX polish" }],
+            }),
+          );
+        }
+        if (u.pathname === "/api/voice/t3/threads/thread-voice-demo") {
+          return Promise.resolve(
+            Response.json({
+              thread: { id: "thread-voice-demo", title: "Voice 3-panel UX polish" },
+              messages: [
+                { id: "m1", role: "user", author: "User", text: "Keep Voice chat and T3 thread open side-by-side." },
+                { id: "m2", role: "assistant", author: "Coordinator", text: "Three-panel layout and multi-agent auras are active." },
+              ],
+            }),
+          );
+        }
+        if (u.pathname === "/api/voice/session") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { provider?: string; model?: string; voice?: string };
+          const provider = body.provider ?? "grok";
+          const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+          return Promise.resolve(
+            Response.json({
+              session: {
+                provider,
+                transport: provider === "codex" ? "webrtc" : "websocket",
+                url: `${wsProto}//${location.host}/synthetic-voice/${provider}`,
+                token: "SYNTHETIC_FIXTURE_TOKEN",
+                model: body.model ?? "grok-voice-realtime",
+                voice: body.voice ?? "Eve",
+              },
+            }),
+          );
+        }
+        if (u.pathname === "/api/voice/codex/offer") {
+          return Promise.resolve(Response.json({ sdp: "v=0\r\n" }));
+        }
+      }
+      return realFetch(input, init);
+    };
+    window.fetch = Object.assign(stubFetch, { preconnect: window.fetch.preconnect });
+
+    // Synthetic silent microphone stream + auto-resuming AudioContext for headless Chromium
+    if (typeof AudioContext !== "undefined") {
+      AudioContext.prototype.resume = async () => {};
+    }
+    if (!navigator.mediaDevices) {
+      Object.defineProperty(navigator, "mediaDevices", { value: {}, configurable: true });
+    }
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ctx = new AudioContext();
+      return ctx.createMediaStreamDestination().stream;
+    };
+
+    // Synthetic WebSocket for Grok and Gemini Live turns
+    class FakeVoiceWebSocket extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = 0;
+      url: string;
+      onopen: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      private emitted = false;
+
+      constructor(url: string) {
+        super();
+        this.url = String(url);
+        setTimeout(() => {
+          this.readyState = 1;
+          const ev = new Event("open");
+          this.onopen?.(ev);
+          this.dispatchEvent(ev);
+        }, 20);
+      }
+
+      emitJson(payload: unknown) {
+        const ev = new MessageEvent("message", { data: JSON.stringify(payload) });
+        this.onmessage?.(ev);
+        this.dispatchEvent(ev);
+      }
+
+      send(_data: string) {
+        if (this.emitted) return;
+        this.emitted = true;
+        if (this.url.includes("/grok")) {
+          setTimeout(() => {
+            this.emitJson({
+              type: "conversation.item.input_audio_transcription.completed",
+              transcript: "Can you all review the new three-panel voice layout?",
+            });
+          }, 80);
+          setTimeout(() => {
+            this.emitJson({
+              type: "response.audio_transcript.done",
+              transcript: "Looks super smooth! Dragging either divider keeps the aura canvas rock steady.",
+            });
+          }, 160);
+        } else if (this.url.includes("/gemini")) {
+          setTimeout(() => {
+            this.emitJson({ setupComplete: {} });
+          }, 30);
+          setTimeout(() => {
+            this.emitJson({
+              serverContent: {
+                outputTranscription: { text: "The triangular constellation keeps all three auras crisp and balanced." },
+                turnComplete: true,
+              },
+            });
+          }, 260);
+        }
+      }
+
+      close() {
+        this.readyState = 3;
+      }
+    }
+    Object.assign(window, { WebSocket: FakeVoiceWebSocket });
+
+    // Synthetic RTCPeerConnection for Codex Realtime turns
+    class FakeRTCDataChannel extends EventTarget {
+      readyState = "open";
+      onopen: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: ((ev: Event) => void) | null = null;
+      private emitted = false;
+      send(_data: string) {
+        if (this.emitted) return;
+        this.emitted = true;
+        setTimeout(() => {
+          const msg = new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "response.output_audio_transcript.done",
+              transcript: "And having Voice chat alongside the T3 thread makes tracking work effortless.",
+            }),
+          });
+          this.onmessage?.(msg);
+          this.dispatchEvent(msg);
+        }, 360);
+      }
+      close() {
+        this.readyState = "closed";
+      }
+    }
+    class FakeRTCPeerConnection extends EventTarget {
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: ((ev: Event) => void) | null = null;
+      connectionState = "connected";
+      iceGatheringState = "complete";
+      localDescription: { type: string; sdp: string } | null = { type: "offer", sdp: "v=0\r\n" };
+      private dc = new FakeRTCDataChannel();
+      addTrack() {
+        return {};
+      }
+      addTransceiver() {
+        return {};
+      }
+      createDataChannel() {
+        setTimeout(() => {
+          const ev = new Event("open");
+          this.dc.onopen?.(ev);
+          this.dc.dispatchEvent(ev);
+        }, 40);
+        return this.dc;
+      }
+      async createOffer() {
+        return { type: "offer", sdp: "v=0\r\n" };
+      }
+      async setLocalDescription(desc?: { type: string; sdp: string }) {
+        if (desc) this.localDescription = desc;
+      }
+      async setRemoteDescription() {}
+      close() {
+        this.connectionState = "closed";
+      }
+    }
+    Object.assign(window, { RTCPeerConnection: FakeRTCPeerConnection });
+  };
+
+  const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${voiceChatStub.toString()})()`,
+  });
+
+  try {
+    await open("/voice");
+    await waitFor("voice chat panel", 10_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]')`),
+    );
+    await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']()`);
+    await waitFor("t3 thread panel", 5_000, () =>
+      page.eval<boolean>(`!!document.querySelector('[data-slot="voice-t3-panel"]')`),
+    );
+
+    // Click "Join all" to populate system events, user bubble, and Grok / Gemini / Codex bubbles
+    await page.eval(`(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) => /join all/i.test(b.textContent || ''));
+      if (btn) btn['click']();
+    })()`);
+
+    await waitFor("all chat bubble roles", 4_000, () =>
+      page.eval<boolean>(`(() => {
+        const panel = document.querySelector('[data-slot="voice-chat-panel"]');
+        if (!panel) return false;
+        return (
+          panel.querySelectorAll('[data-chat-role="system"]').length >= 3 &&
+          panel.querySelectorAll('[data-chat-role="user"]').length >= 1 &&
+          panel.querySelectorAll('[data-chat-role="assistant"]').length >= 3
+        );
+      })()`),
+    ).catch(async (err) => {
+      const diag = await page.eval<unknown>(`(() => {
+        const panel = document.querySelector('[data-slot="voice-chat-panel"]');
+        const alertEl = document.querySelector('main [role="alert"]');
+        return {
+          alert: alertEl?.textContent ?? null,
+          sys: panel?.querySelectorAll('[data-chat-role="system"]').length ?? 0,
+          usr: panel?.querySelectorAll('[data-chat-role="user"]').length ?? 0,
+          asst: [...(panel?.querySelectorAll('[data-chat-role="assistant"]') ?? [])].map((e) => e.getAttribute('data-provider')),
+          text: panel?.innerText?.slice(0, 500) ?? '',
+        };
+      })()`);
+      throw new Error(`${String(err)} | diag=${JSON.stringify(diag)}`);
+    });
+    await sleep(250);
+
+    const chatCheck = await page.eval<{
+      systemCentered: boolean;
+      userRightAligned: boolean;
+      agentsLeftAligned: boolean;
+      providers: string[];
+      scrollWidth: number;
+      clientWidth: number;
+    }>(`(() => {
+      const panel = document.querySelector('[data-slot="voice-chat-panel"]');
+      const pr = panel.getBoundingClientRect();
+      const sys = panel.querySelector('[data-chat-role="system"] span');
+      const usr = panel.querySelector('[data-chat-role="user"] > div');
+      const agents = [...panel.querySelectorAll('[data-chat-role="assistant"]')];
+      const sr = sys.getBoundingClientRect();
+      const ur = usr.getBoundingClientRect();
+      const sysCenterDiff = Math.abs((sr.left + sr.right) / 2 - (pr.left + pr.right) / 2);
+      const userLeftGap = ur.left - pr.left;
+      const userRightGap = pr.right - ur.right;
+      const agentsLeftAligned = agents.every((el) => {
+        const br = el.firstElementChild.getBoundingClientRect();
+        return (br.left - pr.left) < (pr.right - br.right);
+      });
+      return {
+        systemCentered: sysCenterDiff < 20,
+        userRightAligned: userLeftGap > userRightGap + 12,
+        agentsLeftAligned,
+        providers: agents.map((el) => el.getAttribute('data-provider') || ''),
         scrollWidth: document.documentElement.scrollWidth,
         clientWidth: document.documentElement.clientWidth,
       };
     })()`);
 
-  const dragHandleTo = async (targetX: number) => {
-    const before = await measurePanel();
-    if (!before.handle) throw new Error("resize handle not found");
-    const startX = before.handle.left + before.handle.width / 2;
-    const y = before.handle.top + Math.min(200, before.handle.height / 2);
-    await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: startX, y, buttons: 0 });
-    await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x: startX, y, button: "left", clickCount: 1, buttons: 1 });
-    const steps = 8;
-    for (let i = 1; i <= steps; i++) {
-      const x = startX + ((targetX - startX) * i) / steps;
-      await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+    expect(chatCheck.systemCentered).toBe(true);
+    expect(chatCheck.userRightAligned).toBe(true);
+    expect(chatCheck.agentsLeftAligned).toBe(true);
+    expect(chatCheck.providers).toContain("grok");
+    expect(chatCheck.providers).toContain("gemini");
+    expect(chatCheck.providers).toContain("codex");
+    expect(chatCheck.scrollWidth).toBeLessThanOrEqual(chatCheck.clientWidth);
+
+    if (evidence) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, "voice-3panel-chat-bubbles.png"), await page.screenshot());
     }
-    await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: targetX, y, button: "left", clickCount: 1, buttons: 0 });
-    await sleep(100);
-  };
-
-  await setDesktopViewport(1280, 800);
-  await open("/voice");
-  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth')`);
-  await open("/voice");
-  await waitFor("voice panel resize handle", 10_000, () =>
-    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-panel-resize-handle"]')`),
-  );
-  await sleep(150);
-
-  const initial = await measurePanel();
-  expect(initial.panelWidth).toBe(384);
-  expect(initial.stageWidth).toBe(initial.containerWidth - 384);
-  expect(initial.handle?.role).toBe("separator");
-  expect(initial.handle?.orientation).toBe("vertical");
-  expect(initial.handle?.label).toBe("Resize thread panel");
-  expect(initial.handle?.valueMin).toBe(320);
-  expect(initial.handle?.valueMax).toBe(initial.containerWidth - 360);
-  expect(initial.handle?.valueNow).toBe(384);
-  expect(initial.scrollWidth).toBeLessThanOrEqual(initial.clientWidth);
-
-  if (evidence) {
-    await mkdir(evidence, { recursive: true });
-    await writeFile(join(evidence, "voice-panel-default.png"), await page.screenshot());
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
   }
-
-  // Drag handle 160px to the left to widen the panel.
-  const startHandleCenterX = initial.handle!.left + initial.handle!.width / 2;
-  await dragHandleTo(startHandleCenterX - 160);
-  const widened = await measurePanel();
-  expect(widened.panelWidth).toBeGreaterThanOrEqual(536);
-  expect(widened.panelWidth).toBeLessThanOrEqual(552);
-  expect(widened.stageWidth).toBe(widened.containerWidth - widened.panelWidth!);
-  expect(Number(widened.storedWidth)).toBe(widened.panelWidth);
-
-  // Reload the page and confirm the dragged width persists across reloads.
-  await open("/voice");
-  await waitFor("persisted voice panel", 10_000, () =>
-    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-panel-resize-handle"]')`),
-  );
-  await sleep(150);
-  const reloaded = await measurePanel();
-  expect(reloaded.panelWidth).toBe(widened.panelWidth);
-  expect(reloaded.handle?.valueNow).toBe(widened.panelWidth);
-
-  if (evidence) {
-    await mkdir(evidence, { recursive: true });
-    await writeFile(join(evidence, "voice-panel-resized-reloaded.png"), await page.screenshot());
-  }
-
-  // Drag far left and verify the main voice stage respects MIN_STAGE_WIDTH (360px).
-  await dragHandleTo(50);
-  const maxClamped = await measurePanel();
-  expect(maxClamped.stageWidth).toBeGreaterThanOrEqual(360);
-  expect(maxClamped.panelWidth).toBe(maxClamped.containerWidth - 360);
-  expect(maxClamped.scrollWidth).toBeLessThanOrEqual(maxClamped.clientWidth);
-
-  // Drag far right and verify the activity panel respects MIN_PANEL_WIDTH (320px).
-  await dragHandleTo(1270);
-  const minClamped = await measurePanel();
-  expect(minClamped.panelWidth).toBe(320);
-  expect(minClamped.stageWidth).toBe(minClamped.containerWidth - 320);
-
-  // Resize wider again, then hide and re-open the panel to verify full expansion and width restoration.
-  const narrowHandleCenterX = minClamped.handle!.left + minClamped.handle!.width / 2;
-  await dragHandleTo(narrowHandleCenterX - 200);
-  const remembered = await measurePanel();
-  expect(remembered.panelWidth).toBeGreaterThanOrEqual(512);
-  expect(remembered.panelWidth).toBeLessThanOrEqual(528);
-
-  await page.eval(`document.querySelector('button[aria-label="Hide activity panel"]')['click']()`);
-  await waitFor("hidden activity panel", 5_000, () =>
-    page.eval<boolean>(`!document.querySelector('[data-slot="voice-activity-panel"]')`),
-  );
-  await sleep(150);
-  const hidden = await measurePanel();
-  expect(hidden.panelWidth).toBeNull();
-  expect(hidden.stageWidth).toBe(hidden.containerWidth);
-
-  if (evidence) {
-    await mkdir(evidence, { recursive: true });
-    await writeFile(join(evidence, "voice-panel-hidden.png"), await page.screenshot());
-  }
-
-  await page.eval(`document.querySelector('button[aria-label="Show activity panel"]')['click']()`);
-  await waitFor("re-opened activity panel", 5_000, () =>
-    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-activity-panel"]')`),
-  );
-  await sleep(150);
-  const reopened = await measurePanel();
-  expect(reopened.panelWidth).toBe(remembered.panelWidth);
-
-  // Narrow viewport dynamically clamps both panels, then widening restores the user's preferred width.
-  await setDesktopViewport(960, 800);
-  await sleep(200);
-  const narrowed = await measurePanel();
-  expect(narrowed.stageWidth).toBeGreaterThanOrEqual(360);
-  expect(narrowed.panelWidth).toBeGreaterThanOrEqual(320);
-  expect(narrowed.scrollWidth).toBeLessThanOrEqual(narrowed.clientWidth);
-
-  await setDesktopViewport(1280, 800);
-  await sleep(200);
-  const restoredAfterResize = await measurePanel();
-  expect(restoredAfterResize.panelWidth).toBe(remembered.panelWidth);
-
-  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth')`);
 }, 60_000);

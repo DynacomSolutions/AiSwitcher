@@ -260,6 +260,7 @@ export interface VoiceTranscriptItem {
   agentId?: string;
   agentName?: string;
   provider?: VoiceProviderId;
+  model?: string;
   paletteId?: string;
   sentToT3?: boolean;
 }

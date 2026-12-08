@@ -15,6 +15,7 @@ import {
   Radio,
   Send,
   Sparkles,
+  Terminal,
   Trash2,
   Users,
   X,
@@ -40,14 +41,20 @@ import {
   type VoiceTranscriptItem,
 } from "@/features/voice/model";
 import {
-  clampPanelWidth,
+  clampWidthToBounds,
   DEFAULT_PANEL_WIDTH,
-  getPanelWidthBounds,
   loadSavedPanelWidth,
-  nextPanelWidthForKey,
+  nextPanelWidthForKeyInBounds,
+  resolveDesktopPanelWidths,
   savePanelWidth,
+  storageKeyForPanel,
+  T3_PANEL_WIDTH_STORAGE_KEY,
+  VOICE_PANEL_WIDTH_STORAGE_KEY,
+  type DesktopPanelId,
+  type PanelWidthBounds,
 } from "@/features/voice/panel-resize";
-import { VoiceAuraCanvas } from "@/features/voice/VoiceAuraCanvas";
+import { VoiceAuraCanvas, type VoiceAuraAgent } from "@/features/voice/VoiceAuraCanvas";
+import { VoiceChatFeed } from "@/features/voice/VoiceChatFeed";
 import { MAX_AGENT_HOPS, VoiceRoomEngine } from "@/features/voice/voice-engine";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -92,14 +99,19 @@ export function VoicePage() {
   const [micMode, setMicMode] = useState<MicMode>("open");
   const [roomMode, setRoomMode] = useState<RoomMode>("round-table");
   const [pttActive, setPttActive] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 768 : true,
+  const [voicePanelOpen, setVoicePanelOpen] = useState(true);
+  const [t3PanelOpen, setT3PanelOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [preferredVoiceWidth, setPreferredVoiceWidth] = useState<number>(() =>
+    loadSavedPanelWidth(undefined, VOICE_PANEL_WIDTH_STORAGE_KEY),
   );
-  const [preferredPanelWidth, setPreferredPanelWidth] = useState<number>(() => loadSavedPanelWidth());
+  const [preferredT3Width, setPreferredT3Width] = useState<number>(() =>
+    loadSavedPanelWidth(undefined, T3_PANEL_WIDTH_STORAGE_KEY),
+  );
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
-  const [isResizing, setIsResizing] = useState(false);
+  const [resizingPanel, setResizingPanel] = useState<DesktopPanelId | null>(null);
   const [drawerTab, setDrawerTab] = useState<"voice" | "t3">("voice");
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
@@ -197,6 +209,17 @@ export function VoicePage() {
     [joinedAgents, focusedAgent?.id],
   );
 
+  const auraAgents: VoiceAuraAgent[] = useMemo(() => {
+    const source = joinedAgents.length > 0 ? joinedAgents : agents;
+    return source.map((a) => ({
+      id: a.id,
+      name: a.name,
+      palette: paletteById(a.paletteId),
+      state: roomSnapshot.agents[a.id]?.state ?? "idle",
+      isFocused: a.id === focusedAgent?.id,
+    }));
+  }, [joinedAgents, agents, roomSnapshot.agents, focusedAgent?.id]);
+
   const isSomeoneBusy = overallVoiceState === "speaking" || overallVoiceState === "thinking";
 
   const threadDetailQuery = useQuery({
@@ -217,15 +240,27 @@ export function VoicePage() {
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{
+    panel: DesktopPanelId;
     pointerId: number;
     startX: number;
     startWidth: number;
     latestWidth: number;
+    bounds: PanelWidthBounds;
   } | null>(null);
   const bodyDragStyleRef = useRef<{ userSelect: string; cursor: string } | null>(null);
 
-  const panelBounds = getPanelWidthBounds(containerWidth);
-  const effectivePanelWidth = clampPanelWidth(preferredPanelWidth, containerWidth);
+  const panelLayout = resolveDesktopPanelWidths({
+    containerWidth,
+    voiceOpen: voicePanelOpen,
+    t3Open: t3PanelOpen,
+    preferredVoiceWidth,
+    preferredT3Width,
+  });
+
+  const setPreferredWidthForPanel = (panel: DesktopPanelId, width: number) => {
+    if (panel === "voice") setPreferredVoiceWidth(width);
+    else setPreferredT3Width(width);
+  };
 
   const restoreBodyDragStyle = useCallback(() => {
     if (!bodyDragStyleRef.current || typeof document === "undefined") return;
@@ -259,7 +294,7 @@ export function VoicePage() {
     };
   }, [restoreBodyDragStyle]);
 
-  const handleResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleResizePointerDown = (panel: DesktopPanelId, e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     e.preventDefault();
     try {
@@ -268,12 +303,22 @@ export function VoicePage() {
       // Ignore synthetic events without an active pointer.
     }
     const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
-    const startWidth = clampPanelWidth(preferredPanelWidth, measured);
+    const liveLayout = resolveDesktopPanelWidths({
+      containerWidth: measured,
+      voiceOpen: voicePanelOpen,
+      t3Open: t3PanelOpen,
+      preferredVoiceWidth,
+      preferredT3Width,
+    });
+    const startWidth = panel === "voice" ? liveLayout.voiceWidth : liveLayout.t3Width;
+    const bounds = panel === "voice" ? liveLayout.voiceBounds : liveLayout.t3Bounds;
     dragStateRef.current = {
+      panel,
       pointerId: e.pointerId,
       startX: e.clientX,
       startWidth,
       latestWidth: startWidth,
+      bounds,
     };
     if (typeof document !== "undefined" && !bodyDragStyleRef.current) {
       bodyDragStyleRef.current = {
@@ -283,17 +328,16 @@ export function VoicePage() {
       document.body.style.userSelect = "none";
       document.body.style.cursor = "col-resize";
     }
-    setIsResizing(true);
+    setResizingPanel(panel);
   };
 
   const handleResizePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
     const deltaX = drag.startX - e.clientX;
-    const nextWidth = clampPanelWidth(drag.startWidth + deltaX, measured);
+    const nextWidth = clampWidthToBounds(drag.startWidth + deltaX, drag.bounds);
     drag.latestWidth = nextWidth;
-    setPreferredPanelWidth(nextWidth);
+    setPreferredWidthForPanel(drag.panel, nextWidth);
   };
 
   const finishResizeDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -308,24 +352,41 @@ export function VoicePage() {
       }
     }
     restoreBodyDragStyle();
-    setIsResizing(false);
-    savePanelWidth(drag.latestWidth);
+    setResizingPanel(null);
+    savePanelWidth(drag.latestWidth, undefined, storageKeyForPanel(drag.panel));
   };
 
-  const handleResizeKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleResizeKeyDown = (panel: DesktopPanelId, e: ReactKeyboardEvent<HTMLDivElement>) => {
     const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
-    const nextWidth = nextPanelWidthForKey(e.key, effectivePanelWidth, measured, e.shiftKey);
+    const liveLayout = resolveDesktopPanelWidths({
+      containerWidth: measured,
+      voiceOpen: voicePanelOpen,
+      t3Open: t3PanelOpen,
+      preferredVoiceWidth,
+      preferredT3Width,
+    });
+    const currentWidth = panel === "voice" ? liveLayout.voiceWidth : liveLayout.t3Width;
+    const bounds = panel === "voice" ? liveLayout.voiceBounds : liveLayout.t3Bounds;
+    const nextWidth = nextPanelWidthForKeyInBounds(e.key, currentWidth, bounds, e.shiftKey);
     if (nextWidth === null) return;
     e.preventDefault();
-    setPreferredPanelWidth(nextWidth);
-    savePanelWidth(nextWidth);
+    setPreferredWidthForPanel(panel, nextWidth);
+    savePanelWidth(nextWidth, undefined, storageKeyForPanel(panel));
   };
 
-  const handleResizeDoubleClick = () => {
+  const handleResizeDoubleClick = (panel: DesktopPanelId) => {
     const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
-    const nextWidth = clampPanelWidth(DEFAULT_PANEL_WIDTH, measured);
-    setPreferredPanelWidth(nextWidth);
-    savePanelWidth(nextWidth);
+    const liveLayout = resolveDesktopPanelWidths({
+      containerWidth: measured,
+      voiceOpen: voicePanelOpen,
+      t3Open: t3PanelOpen,
+      preferredVoiceWidth,
+      preferredT3Width,
+    });
+    const bounds = panel === "voice" ? liveLayout.voiceBounds : liveLayout.t3Bounds;
+    const nextWidth = clampWidthToBounds(DEFAULT_PANEL_WIDTH, bounds);
+    setPreferredWidthForPanel(panel, nextWidth);
+    savePanelWidth(nextWidth, undefined, storageKeyForPanel(panel));
   };
 
   const engineRef = useRef<VoiceRoomEngine | null>(null);
@@ -445,6 +506,7 @@ export function VoicePage() {
             agentId: speaker?.id ?? agentId,
             agentName: speaker?.name ?? "Voice Agent",
             provider: speaker?.provider,
+            model: speaker?.model,
             paletteId: speaker?.paletteId,
           },
         ]);
@@ -785,6 +847,7 @@ export function VoicePage() {
           <VoiceAuraCanvas
             state={overallVoiceState}
             palette={primaryPalette}
+            agents={auraAgents}
             secondaryPalettes={secondaryPalettes}
             inputAnalyser={analysers.input}
             outputAnalyser={analysers.output}
@@ -835,13 +898,60 @@ export function VoicePage() {
                 Gateway proxy not configured
               </div>
             ) : null}
+            {/* Desktop independent panel toggles */}
+            <div className="hidden items-center gap-1.5 md:flex">
+              <button
+                type="button"
+                data-slot="voice-chat-toggle"
+                onClick={() => setVoicePanelOpen((v) => !v)}
+                aria-pressed={voicePanelOpen}
+                aria-label={voicePanelOpen ? "Hide voice chat panel" : "Show voice chat panel"}
+                className={cn(
+                  "inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium backdrop-blur-xl transition",
+                  voicePanelOpen
+                    ? "border-white/25 bg-white/14 text-white hover:bg-white/20"
+                    : "border-white/10 bg-zinc-950/65 text-zinc-300 hover:bg-white/10 hover:text-white",
+                )}
+              >
+                <MessageSquare className="size-3.5" aria-hidden />
+                <span>Voice chat</span>
+                {transcript.length > 0 ? (
+                  <span className="rounded-full bg-white/12 px-1.5 py-0.5 text-[10px] leading-none text-zinc-200">
+                    {transcript.length}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                data-slot="t3-thread-toggle"
+                onClick={() => setT3PanelOpen((v) => !v)}
+                aria-pressed={t3PanelOpen}
+                aria-label={t3PanelOpen ? "Hide T3 thread panel" : "Show T3 thread panel"}
+                className={cn(
+                  "inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium backdrop-blur-xl transition",
+                  t3PanelOpen
+                    ? "border-white/25 bg-white/14 text-white hover:bg-white/20"
+                    : "border-white/10 bg-zinc-950/65 text-zinc-300 hover:bg-white/10 hover:text-white",
+                )}
+              >
+                <Terminal className="size-3.5" aria-hidden />
+                <span>T3 thread</span>
+                {t3Messages.length > 0 ? (
+                  <span className="rounded-full bg-white/12 px-1.5 py-0.5 text-[10px] leading-none text-zinc-200">
+                    {t3Messages.length}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+
+            {/* Mobile single Activity drawer toggle */}
             <button
               type="button"
-              onClick={() => setDrawerOpen((v) => !v)}
-              aria-label={drawerOpen ? "Hide activity panel" : "Show activity panel"}
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-950/65 px-3 text-xs font-medium text-zinc-200 backdrop-blur-xl transition hover:bg-white/10"
+              onClick={() => setMobileDrawerOpen((v) => !v)}
+              aria-label={mobileDrawerOpen ? "Hide activity panel" : "Show activity panel"}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-950/65 px-3 text-xs font-medium text-zinc-200 backdrop-blur-xl transition hover:bg-white/10 md:hidden"
             >
-              {drawerOpen ? <PanelRightClose className="size-4" aria-hidden /> : <PanelRightOpen className="size-4" aria-hidden />}
+              {mobileDrawerOpen ? <PanelRightClose className="size-4" aria-hidden /> : <PanelRightOpen className="size-4" aria-hidden />}
               <span>Activity</span>
             </button>
           </div>
@@ -1184,49 +1294,229 @@ export function VoicePage() {
         </footer>
       </div>
 
-      {/* Full-screen mobile side panel (< md) / Docked right activity panel (>= md) */}
-      {drawerOpen ? (
+      {/* Independent desktop Voice chat panel (>= md) */}
+      {voicePanelOpen ? (
         <aside
-          data-slot="voice-activity-panel"
-          style={{ "--voice-panel-width": `${effectivePanelWidth}px` } as CSSProperties}
-          className="fixed inset-0 z-50 flex h-dvh w-full flex-col bg-[#090a0f] md:relative md:inset-auto md:z-20 md:h-full md:w-[var(--voice-panel-width)] md:shrink-0 md:border-l md:border-white/10 md:bg-zinc-950/90 md:backdrop-blur-2xl"
+          data-slot="voice-chat-panel"
+          style={{ "--voice-panel-width": `${panelLayout.voiceWidth}px` } as CSSProperties}
+          className="relative z-20 hidden h-full shrink-0 flex-col border-l border-white/10 bg-zinc-950/90 backdrop-blur-2xl md:flex md:w-[var(--voice-panel-width)]"
         >
           <div
             role="separator"
             aria-orientation="vertical"
-            aria-label="Resize thread panel"
-            aria-valuemin={panelBounds.min}
-            aria-valuemax={panelBounds.max}
-            aria-valuenow={effectivePanelWidth}
+            aria-label="Resize voice chat panel"
+            aria-valuemin={panelLayout.voiceBounds.min}
+            aria-valuemax={panelLayout.voiceBounds.max}
+            aria-valuenow={panelLayout.voiceWidth}
             tabIndex={0}
-            title="Drag to resize panel (double-click to reset)"
-            data-slot="voice-panel-resize-handle"
-            onPointerDown={handleResizePointerDown}
+            title="Drag to resize voice chat panel (double-click to reset)"
+            data-slot="voice-chat-resize-handle"
+            onPointerDown={(e) => handleResizePointerDown("voice", e)}
             onPointerMove={handleResizePointerMove}
             onPointerUp={finishResizeDrag}
             onPointerCancel={finishResizeDrag}
             onLostPointerCapture={finishResizeDrag}
-            onKeyDown={handleResizeKeyDown}
-            onDoubleClick={handleResizeDoubleClick}
-            className="group absolute inset-y-0 -left-1.5 z-30 hidden w-3 cursor-col-resize touch-none items-center justify-center outline-none md:flex"
+            onKeyDown={(e) => handleResizeKeyDown("voice", e)}
+            onDoubleClick={() => handleResizeDoubleClick("voice")}
+            className="group absolute inset-y-0 -left-1.5 z-30 flex w-3 cursor-col-resize touch-none items-center justify-center outline-none"
           >
             <span
               aria-hidden
               className={cn(
                 "h-full w-0.5 transition-colors",
-                isResizing
+                resizingPanel === "voice"
                   ? "bg-sky-400/80 shadow-[0_0_8px_rgba(56,189,248,0.6)]"
                   : "bg-transparent group-hover:bg-white/30 group-focus-visible:bg-sky-400/80",
               )}
             />
           </div>
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3 md:px-3 md:py-2.5">
+
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+              <MessageSquare className="size-3.5 text-zinc-400" aria-hidden />
+              <span>Voice chat</span>
+              <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                {transcript.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVoicePanelOpen(false)}
+              aria-label="Close voice chat panel"
+              className="inline-flex items-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/12 hover:text-white"
+            >
+              <PanelRightClose className="size-4" aria-hidden />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3">
+            <VoiceChatFeed
+              items={transcript}
+              canSendToT3={Boolean(t3Configured && effectiveThreadId)}
+              sendingToT3={sendingToT3}
+              fallbackAgentName={focusedAgent?.name}
+              onSendToT3={(text, agentName) => postToT3Thread(text, agentName)}
+            />
+          </div>
+
+          {!t3PanelOpen ? (
+            <form onSubmit={handleQuickSendSubmit} className="border-t border-white/10 p-3">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={quickSendText}
+                  onChange={(e) => setQuickSendText(e.target.value)}
+                  disabled={!t3Configured || !effectiveThreadId || sendingToT3}
+                  placeholder={
+                    t3Configured && effectiveThreadId
+                      ? "Send instruction to T3 thread..."
+                      : "Link a T3 thread to send..."
+                  }
+                  className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
+                  aria-label="Send to T3 thread"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                >
+                  <Send className="size-3.5" aria-hidden />
+                </button>
+              </div>
+            </form>
+          ) : null}
+        </aside>
+      ) : null}
+
+      {/* Independent desktop T3 thread panel (>= md) */}
+      {t3PanelOpen ? (
+        <aside
+          data-slot="voice-t3-panel"
+          style={{ "--t3-panel-width": `${panelLayout.t3Width}px` } as CSSProperties}
+          className="relative z-20 hidden h-full shrink-0 flex-col border-l border-white/10 bg-zinc-950/90 backdrop-blur-2xl md:flex md:w-[var(--t3-panel-width)]"
+        >
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize T3 thread panel"
+            aria-valuemin={panelLayout.t3Bounds.min}
+            aria-valuemax={panelLayout.t3Bounds.max}
+            aria-valuenow={panelLayout.t3Width}
+            tabIndex={0}
+            title="Drag to resize T3 thread panel (double-click to reset)"
+            data-slot="voice-t3-resize-handle"
+            onPointerDown={(e) => handleResizePointerDown("t3", e)}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={finishResizeDrag}
+            onPointerCancel={finishResizeDrag}
+            onLostPointerCapture={finishResizeDrag}
+            onKeyDown={(e) => handleResizeKeyDown("t3", e)}
+            onDoubleClick={() => handleResizeDoubleClick("t3")}
+            className="group absolute inset-y-0 -left-1.5 z-30 flex w-3 cursor-col-resize touch-none items-center justify-center outline-none"
+          >
+            <span
+              aria-hidden
+              className={cn(
+                "h-full w-0.5 transition-colors",
+                resizingPanel === "t3"
+                  ? "bg-sky-400/80 shadow-[0_0_8px_rgba(56,189,248,0.6)]"
+                  : "bg-transparent group-hover:bg-white/30 group-focus-visible:bg-sky-400/80",
+              )}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+              <Terminal className="size-3.5 text-zinc-400" aria-hidden />
+              <span>T3 thread</span>
+              <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                {t3Messages.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setT3PanelOpen(false)}
+              aria-label="Close T3 thread panel"
+              className="inline-flex items-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/12 hover:text-white"
+            >
+              <PanelRightClose className="size-4" aria-hidden />
+            </button>
+          </div>
+
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+            {!t3Configured ? (
+              <div className="rounded-xl border border-white/10 bg-white/4 p-3 text-xs text-zinc-400">
+                <p className="font-medium text-zinc-200">T3 Code sync is not configured</p>
+                <p className="mt-1 leading-relaxed">
+                  {configQuery.data?.t3.note ??
+                    "Set AIS_T3_API_URL in the console environment to browse machines, link threads, and sync turns."}
+                </p>
+              </div>
+            ) : t3Messages.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-zinc-500">
+                <MessageSquare className="size-6 opacity-40" aria-hidden />
+                <p>{effectiveThreadId ? "No messages in this T3 thread yet." : "Select a T3 thread above."}</p>
+              </div>
+            ) : (
+              t3Messages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={cn(
+                    "rounded-xl border p-2.5 text-xs leading-relaxed",
+                    msg.role === "user"
+                      ? "border-white/15 bg-white/8 text-zinc-100"
+                      : "border-white/10 bg-zinc-900/70 text-zinc-300",
+                  )}
+                >
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                    <span className="font-medium uppercase tracking-wide">{msg.author ?? msg.role}</span>
+                  </div>
+                  <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                </div>
+              ))
+            )}
+          </div>
+
+          <form onSubmit={handleQuickSendSubmit} className="border-t border-white/10 p-3">
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={quickSendText}
+                onChange={(e) => setQuickSendText(e.target.value)}
+                disabled={!t3Configured || !effectiveThreadId || sendingToT3}
+                placeholder={
+                  t3Configured && effectiveThreadId
+                    ? "Send instruction to T3 thread..."
+                    : "Link a T3 thread to send..."
+                }
+                className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
+                aria-label="Send to T3 thread"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+              >
+                <Send className="size-3.5" aria-hidden />
+              </button>
+            </div>
+          </form>
+        </aside>
+      ) : null}
+
+      {/* Full-screen mobile overlay drawer (< md) */}
+      {mobileDrawerOpen ? (
+        <aside
+          data-slot="voice-activity-panel"
+          className="fixed inset-0 z-50 flex h-dvh w-full flex-col bg-[#090a0f] md:hidden"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
             <div className="inline-flex rounded-lg border border-white/10 bg-white/5 p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => setDrawerTab("voice")}
                 className={cn(
-                  "rounded-md px-2.5 py-1.5 font-medium transition md:py-1",
+                  "rounded-md px-2.5 py-1.5 font-medium transition",
                   drawerTab === "voice" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
                 )}
               >
@@ -1236,7 +1526,7 @@ export function VoicePage() {
                 type="button"
                 onClick={() => setDrawerTab("t3")}
                 className={cn(
-                  "rounded-md px-2.5 py-1.5 font-medium transition md:py-1",
+                  "rounded-md px-2.5 py-1.5 font-medium transition",
                   drawerTab === "t3" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
                 )}
               >
@@ -1245,80 +1535,32 @@ export function VoicePage() {
             </div>
             <button
               type="button"
-              onClick={() => setDrawerOpen(false)}
+              onClick={() => setMobileDrawerOpen(false)}
               aria-label="Close activity panel"
-              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/12 hover:text-white md:border-0 md:bg-transparent md:p-1.5 md:text-zinc-400"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/12 hover:text-white"
             >
-              <X className="size-4 md:hidden" aria-hidden />
-              <span className="md:hidden">Close</span>
-              <PanelRightClose className="hidden size-4 md:block" aria-hidden />
+              <X className="size-4" aria-hidden />
+              <span>Close</span>
             </button>
           </div>
 
           {/* Mobile-accessible T3 thread selectors inside the full-screen drawer */}
           {t3Configured ? (
-            <div className="border-b border-white/10 px-4 py-3 md:hidden">
+            <div className="border-b border-white/10 px-4 py-3">
               <p className="mb-2 text-[11px] font-medium tracking-wide text-zinc-400 uppercase">Linked T3 thread</p>
               {renderT3Selectors(false)}
             </div>
           ) : null}
 
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-4 md:p-3">
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
             {drawerTab === "voice" ? (
-              transcript.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-zinc-500">
-                  <MessageSquare className="size-6 opacity-40" aria-hidden />
-                  <p>Live multi-agent voice turns appear here.</p>
-                </div>
-              ) : (
-                transcript.map((item) => {
-                  const pal = item.paletteId ? paletteById(item.paletteId) : null;
-                  return (
-                    <div
-                      key={item.id}
-                      className={cn(
-                        "rounded-xl border p-2.5 text-xs leading-relaxed",
-                        item.role === "user"
-                          ? "border-white/15 bg-white/8 text-zinc-100"
-                          : item.role === "system"
-                            ? "border-white/8 bg-white/3 text-zinc-400"
-                            : item.role === "t3"
-                              ? "border-sky-500/25 bg-sky-950/35 text-sky-100"
-                              : "border-white/10 bg-zinc-900/75 text-zinc-200",
-                      )}
-                    >
-                      <div className="mb-1 flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 font-medium text-zinc-300">
-                          {pal ? (
-                            <span
-                              aria-hidden
-                              className="size-2 rounded-full"
-                              style={{ backgroundColor: pal.primary }}
-                            />
-                          ) : null}
-                          {item.role === "user"
-                            ? "You"
-                            : item.role === "system"
-                              ? "Room"
-                              : item.agentName ?? "Voice Agent"}
-                        </span>
-                        {t3Configured && effectiveThreadId && item.role !== "system" && !item.sentToT3 ? (
-                          <button
-                            type="button"
-                            disabled={sendingToT3}
-                            onClick={() => postToT3Thread(item.text, item.agentName ?? focusedAgent?.name)}
-                            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[11px] text-zinc-300 transition hover:bg-white/15 hover:text-white"
-                          >
-                            <Send className="size-2.5" aria-hidden />
-                            Send to T3
-                          </button>
-                        ) : null}
-                      </div>
-                      <p className="whitespace-pre-wrap break-words">{item.text}</p>
-                    </div>
-                  );
-                })
-              )
+              <VoiceChatFeed
+                items={transcript}
+                canSendToT3={Boolean(t3Configured && effectiveThreadId)}
+                sendingToT3={sendingToT3}
+                fallbackAgentName={focusedAgent?.name}
+                onSendToT3={(text, agentName) => postToT3Thread(text, agentName)}
+              />
             ) : !t3Configured ? (
               <div className="rounded-xl border border-white/10 bg-white/4 p-3 text-xs text-zinc-400">
                 <p className="font-medium text-zinc-200">T3 Code sync is not configured</p>
@@ -1368,13 +1610,13 @@ export function VoicePage() {
                     ? "Send instruction to T3 thread..."
                     : "Link a T3 thread to send..."
                 }
-                className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50 md:h-9"
+                className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
               />
               <button
                 type="submit"
                 disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
                 aria-label="Send to T3 thread"
-                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40 md:h-9 md:w-9"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
               >
                 <Send className="size-3.5" aria-hidden />
               </button>
