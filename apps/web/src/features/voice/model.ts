@@ -129,7 +129,7 @@ export const SEND_TO_THREAD_TOOL: VoiceToolDefinition = {
         description: "Optional T3 environment ID.",
       },
     },
-    required: ["threadId", "message"],
+    required: ["message"],
   },
 };
 

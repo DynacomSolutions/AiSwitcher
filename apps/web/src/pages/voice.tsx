@@ -357,6 +357,7 @@ export function VoicePage() {
           return { ok: false, detail };
         }
       },
+      getDefaultEnvironmentId: () => latestContextRef.current.effectiveEnvId || undefined,
       onAnalysersReady: (input, output) => {
         setAnalysers({ input, output });
       },

@@ -32,6 +32,7 @@ export interface VoiceRoomCallbacks {
     agentId: string,
     opts: { projectId: string; title: string; prompt?: string; environmentId?: string },
   ) => Promise<{ ok: boolean; thread?: unknown; detail?: string }>;
+  getDefaultEnvironmentId?: () => string | undefined;
   onAnalysersReady: (input: AnalyserNode | null, output: AnalyserNode | null) => void;
 }
 
@@ -239,6 +240,9 @@ export class VoiceRoomEngine {
   setPttPressed(pressed: boolean): void {
     const wasPressed = this.pttPressed;
     this.pttPressed = pressed;
+    if (pressed) {
+      this.clearRoundTableTimer();
+    }
     this.syncTrackEnabled();
     if (this.micMode === "ptt" && wasPressed && !pressed) {
       this.agentHopCount = 0;
@@ -482,11 +486,13 @@ export class VoiceRoomEngine {
         this.cancelAgentResponse(target);
         this.sendResponseTrigger(target, prompt);
       }
+      this.syncTrackEnabled();
       this.emitSnapshot();
       return;
     }
 
     this.sendResponseTrigger(target, prompt);
+    this.syncTrackEnabled();
     this.emitSnapshot();
   }
 
@@ -538,6 +544,7 @@ export class VoiceRoomEngine {
       }
       this.sendTextContext(session, clean, shouldRespond);
     }
+    this.syncTrackEnabled();
     this.emitSnapshot();
   }
 
@@ -667,6 +674,7 @@ export class VoiceRoomEngine {
   private teardownSession(agentId: string, removeFromMap: boolean): void {
     const session = this.sessions.get(agentId);
     if (!session) return;
+    this.clearRoundTableTimer();
     session.closed = true;
     session.connectGen += 1;
     session.onPcmChunk = null;
@@ -772,6 +780,7 @@ export class VoiceRoomEngine {
         }
       }
     }
+    this.syncTrackEnabled();
   }
 
   private handleAgentDrop(session: AgentSession, errorMessage?: string): void {
@@ -971,6 +980,9 @@ export class VoiceRoomEngine {
     session.activeSources.add(source);
     source.onended = () => {
       session.activeSources.delete(source);
+      if (session.activeSources.size === 0) {
+        this.syncTrackEnabled();
+      }
     };
 
     const now = this.audioCtx.currentTime;
@@ -1124,24 +1136,30 @@ export class VoiceRoomEngine {
 
     if (nextSpeakerId) {
       const scheduledId = nextSpeakerId;
-      this.agentHopCount += 1;
-      this.roundTableTimer = window.setTimeout(() => {
-        this.roundTableTimer = null;
-        if (this.roomMode !== "round-table" || this.speakingAgentId !== null) return;
-        const target = this.sessions.get(scheduledId);
-        if (
-          !target ||
-          target.closed ||
-          (target.state !== "listening" && target.state !== "thinking" && target.state !== "speaking")
-        ) {
-          return;
-        }
-        this.speakingAgentId = target.agent.id;
-        target.suppressedTurn = false;
-        if (target.outputGain) target.outputGain.gain.value = 1;
-        this.sendResponseTrigger(target);
-        this.emitSnapshot();
-      }, ROUND_TABLE_COOLDOWN_MS);
+      const scheduledGen = this.sessions.get(scheduledId)?.connectGen ?? null;
+      if (scheduledGen !== null) {
+        this.agentHopCount += 1;
+        this.roundTableTimer = window.setTimeout(() => {
+          this.roundTableTimer = null;
+          if (this.roomMode !== "round-table" || this.speakingAgentId !== null) return;
+          if (this.getActiveLiveSessions().length < 2) return;
+          const target = this.sessions.get(scheduledId);
+          if (
+            !target ||
+            target.closed ||
+            target.connectGen !== scheduledGen ||
+            (target.state !== "listening" && target.state !== "thinking" && target.state !== "speaking")
+          ) {
+            return;
+          }
+          this.speakingAgentId = target.agent.id;
+          target.suppressedTurn = false;
+          if (target.outputGain) target.outputGain.gain.value = 1;
+          this.sendResponseTrigger(target);
+          this.syncTrackEnabled();
+          this.emitSnapshot();
+        }, ROUND_TABLE_COOLDOWN_MS);
+      }
     }
     this.emitSnapshot();
   }
@@ -1221,7 +1239,8 @@ export class VoiceRoomEngine {
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const str = (key: string): string => (typeof args[key] === "string" ? (args[key] as string).trim() : "");
-    const environmentId = str("environmentId") || undefined;
+    const defaultEnvId = this.callbacks.getDefaultEnvironmentId?.()?.trim() || undefined;
+    const environmentId = str("environmentId") || defaultEnvId;
 
     if (toolName === "list_projects") {
       if (!this.apiClient.getVoiceT3Projects) {
@@ -1653,6 +1672,12 @@ export class VoiceRoomEngine {
         this.emitSnapshot();
       }
     } else if (type === "input_audio_buffer.speech_stopped") {
+      if (this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id) {
+        return;
+      }
+      if (this.speakingAgentId === session.agent.id && session.state === "speaking") {
+        return;
+      }
       if (this.roomMode === "round-table" || this.getActiveLiveSessions().length <= 1) {
         session.state = "thinking";
         this.emitSnapshot();
