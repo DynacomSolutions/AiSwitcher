@@ -5,7 +5,9 @@ import {
   buildThreadContextPrompt,
   CALM_SERVER_VAD,
   createDefaultAgents,
+  deriveGeminiStreamUrl,
   findMentionedAgent,
+  isBenignCancelRaceError,
   ROUND_TABLE_COOLDOWN_MS,
   SEND_TO_THREAD_TOOL,
   VOICE_T3_TOOLS,
@@ -87,12 +89,17 @@ interface VoiceRoomApiClientLike {
 const VOICE_ENGINE_MODULE = "../../apps/web/src/features/voice/voice-engine.ts";
 
 async function loadVoiceRoomEngineCtor(): Promise<
-  new (callbacks: VoiceRoomCallbacksLike, apiClient?: VoiceRoomApiClientLike) => VoiceRoomEngineLike
+  new (
+    callbacks: VoiceRoomCallbacksLike,
+    apiClient?: VoiceRoomApiClientLike,
+    options?: { thinkingTimeoutMs?: number },
+  ) => VoiceRoomEngineLike
 > {
   const mod = (await import(VOICE_ENGINE_MODULE)) as {
     VoiceRoomEngine: new (
       callbacks: VoiceRoomCallbacksLike,
       apiClient?: VoiceRoomApiClientLike,
+      options?: { thinkingTimeoutMs?: number },
     ) => VoiceRoomEngineLike;
   };
   return mod.VoiceRoomEngine;
@@ -499,6 +506,7 @@ describe("VoiceRoomEngine", () => {
   const origNavigator = globalRecord.navigator;
   const origWebSocket = globalRecord.WebSocket;
   const origRTCPeerConnection = globalRecord.RTCPeerConnection;
+  const origFetch = globalRecord.fetch;
 
   let createdContexts: FakeAudioContext[] = [];
   let createdStreams: Array<{ stream: unknown; tracks: FakeTrack[] }> = [];
@@ -568,25 +576,32 @@ describe("VoiceRoomEngine", () => {
       configurable: true,
       writable: true,
     });
+    Object.defineProperty(globalThis, "fetch", {
+      value: origFetch,
+      configurable: true,
+      writable: true,
+    });
   });
 
-  async function createTestEngine() {
+  async function createTestEngine(options?: { thinkingTimeoutMs?: number }) {
     const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
     const snapshots: VoiceRoomSnapshot[] = [];
     const errors: Array<{ agentId: string; agentName: string; message: string }> = [];
+    const assistantTranscripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
     const analysersCalls: Array<{ input: unknown; output: unknown }> = [];
     const engine = new VoiceRoomEngine(
       {
         onSnapshotChange: (snap) => snapshots.push(snap),
         onError: (agentId, agentName, message) => errors.push({ agentId, agentName, message }),
         onUserTranscript: () => undefined,
-        onAssistantTranscript: () => undefined,
+        onAssistantTranscript: (agentId, text, isFinal) => assistantTranscripts.push({ agentId, text, isFinal }),
         onToolSendToThread: async () => ({ ok: true }),
         onAnalysersReady: (input, output) => analysersCalls.push({ input, output }),
       },
       makeMockApiClient(),
+      options,
     );
-    return { engine, snapshots, errors, analysersCalls };
+    return { engine, snapshots, errors, assistantTranscripts, analysersCalls };
   }
 
   test("floor arbitration queues concurrent peer and triggerAgent keeps active turn without forced prompt", async () => {
@@ -1110,6 +1125,228 @@ describe("VoiceRoomEngine", () => {
     expect(sentCalls).toEqual([
       { agentId: "agent-gem", text: "Ship it", opts: { threadId: "thr-1", environmentId: "env-selected" } },
     ]);
+
+    engine.disconnectAll();
+  });
+
+  test("Grok Realtime only sends response.cancel when a response is active and treats cancel-race errors as non-fatal", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createTestEngine();
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+
+    await engine.joinAgent({ agent: grok, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+    const [wsGrok] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGrok.sent = [];
+
+    // No active response -> interruptAll must NOT send response.cancel
+    engine.interruptAll();
+    expect(wsGrok.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+
+    // response.created marks response active -> interruptAll sends exactly one response.cancel
+    wsGrok.emitJson({ type: "response.created" });
+    engine.interruptAll();
+    expect(wsGrok.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
+
+    // Second interruptAll sends zero additional cancels
+    engine.interruptAll();
+    expect(wsGrok.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
+
+    // response.created followed by response.done clears active flag -> interruptAll sends no cancel
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.done" });
+    wsGrok.sent = [];
+    engine.interruptAll();
+    expect(wsGrok.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+
+    // Benign cancel-race error (message-only, no code) must never drop Grok into Error
+    wsGrok.emitJson({
+      type: "error",
+      error: { message: "Cancellation failed: no active response found" },
+    });
+    expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("listening");
+    expect(engine.getSnapshot().agents["agent-grok"]?.error).toBeNull();
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("Codex Realtime WebRTC only sends response.cancel when a response is active and ignores cancel-race errors", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createTestEngine();
+    const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+
+    await engine.joinAgent({ agent: codex, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+    const [pc] = FakeRTCPeerConnection.instances;
+    const dc = pc.dc!;
+    dc.emitOpen();
+    dc.sent = [];
+
+    // No active response -> interruptAll must NOT send response.cancel over data channel
+    engine.interruptAll();
+    expect(dc.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+
+    // response.created -> active -> interruptAll sends exactly one response.cancel
+    dc.emitJson({ type: "response.created" });
+    engine.interruptAll();
+    expect(dc.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
+
+    // response.cancelled clears active flag -> no extra cancel
+    dc.emitJson({ type: "response.created" });
+    dc.emitJson({ type: "response.cancelled" });
+    dc.sent = [];
+    engine.interruptAll();
+    expect(dc.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+
+    // Benign cancel-race errors (both coded and message-only) never drop Codex into Error
+    dc.emitJson({
+      type: "error",
+      error: { code: "response_cancel_not_active", message: "Cancellation failed: no active response found" },
+    });
+    dc.emitJson({
+      type: "error",
+      error: { message: "Cancellation failed: no active response found" },
+    });
+    expect(engine.getSnapshot().agents["agent-codex"]?.state).toBe("listening");
+    expect(engine.getSnapshot().agents["agent-codex"]?.error).toBeNull();
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("Gemini Live completes full round-trip on native WS and handles benign cancel-race errors without Error state", async () => {
+    installFakeBrowser();
+    const { engine, errors, assistantTranscripts } = await createTestEngine();
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: gem, instructions: "Be brief.", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+
+    // User turn -> enters thinking -> receives modelTurn + turnComplete -> exits thinking to listening
+    engine.injectContextUpdate("Say hello in five words.", "agent-gem");
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("thinking");
+
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: { parts: [{ text: "Hello from Gemini Live today." }] },
+        turnComplete: true,
+      },
+    });
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+    expect(assistantTranscripts.some((t) => t.agentId === "agent-gem" && t.isFinal && t.text.includes("Hello from Gemini Live"))).toBe(true);
+
+    // Benign cancel-race error and interrupted frame must never flip Gemini into Error
+    wsGem.emitJson({
+      error: { status: "CANCELLED", message: "Cancellation failed: no active response found" },
+    });
+    wsGem.emitJson({
+      serverContent: { interrupted: true },
+    });
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+    expect(engine.getSnapshot().agents["agent-gem"]?.error).toBeNull();
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("Gemini proactive-observer-v10 streams real replies via streamGenerateContent and aborts cleanly on interrupt", async () => {
+    installFakeBrowser();
+    const fetchedUrls: string[] = [];
+    let abortObserved = false;
+
+    const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (fetchedUrls.length === 1) {
+        const sse = [
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"internal"}]}}]}',
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello from "}]}}]}',
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini stream!"}]}}]}',
+          "",
+        ].join("\n");
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      // Second call stays pending until aborted by interruptAll()
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          abortObserved = true;
+          const err = new Error("The operation was aborted.");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    };
+    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
+
+    const { engine, errors, assistantTranscripts } = await createTestEngine();
+    const gem: VoiceAgentSlot = {
+      ...makeAgent("agent-gem-obs", "Gemini Live", "gemini"),
+      model: "models/proactive-observer-v10",
+    };
+
+    await engine.joinAgent({ agent: gem, instructions: "Be concise.", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
+
+    // First turn: streams real reply and exits Thinking cleanly
+    engine.injectContextUpdate("Say hello.", "agent-gem-obs");
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("thinking");
+    await Bun.sleep(20);
+
+    expect(fetchedUrls[0]).toBe("https://voice.example.invalid/ws/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
+    expect(
+      assistantTranscripts.some((t) => t.agentId === "agent-gem-obs" && t.isFinal && t.text === "Hello from Gemini stream!"),
+    ).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    // Second turn: interrupted mid-flight -> aborts cleanly with zero errors
+    engine.triggerAgent("agent-gem-obs", "Tell me a long story.");
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("thinking");
+    engine.interruptAll();
+    await Bun.sleep(20);
+
+    expect(abortObserved).toBe(true);
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.error).toBeNull();
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("bounded Thinking watchdog exits Thinking cleanly if a provider never responds", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createTestEngine({ thinkingTimeoutMs: 40 });
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    engine.triggerAgent("agent-gem", "Hello?");
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("thinking");
+
+    await Bun.sleep(70);
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(errors).toHaveLength(0);
+
+    // Also verify helper functions directly
+    expect(isBenignCancelRaceError("response_cancel_not_active", "")).toBe(true);
+    expect(isBenignCancelRaceError(undefined, "Cancellation failed: no active response found")).toBe(true);
+    expect(isBenignCancelRaceError("server_error", "Internal server error")).toBe(false);
+    expect(deriveGeminiStreamUrl("wss://voice.example.invalid/gateway/agents-gemini/v1beta/live")).toBe(
+      "https://voice.example.invalid/gateway/agents-gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    );
 
     engine.disconnectAll();
   });

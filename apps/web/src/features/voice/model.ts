@@ -7,6 +7,8 @@ import type {
 
 export const MAX_AGENT_HOPS = 2;
 export const ROUND_TABLE_COOLDOWN_MS = 700;
+export const THINKING_WATCHDOG_MS = 20_000;
+export const GEMINI_CHAT_FALLBACK_MODEL = "gemini-2.5-flash";
 
 export interface ServerVadConfig {
   type: "server_vad";
@@ -408,6 +410,58 @@ export function shortModelName(model: string): string {
 export function isTextOnlyGeminiLiveModel(model: string): boolean {
   const bare = shortModelName(model.trim()).toLowerCase();
   return bare === "proactive-observer" || bare.startsWith("proactive-observer-");
+}
+
+/**
+ * Returns true when a realtime voice provider error is a benign cancellation or
+ * duplicate-response race during turn-taking or interruption.
+ */
+export function isBenignCancelRaceError(code: unknown, message: unknown): boolean {
+  const normalizedCode = typeof code === "string" ? code.trim().toLowerCase() : "";
+  if (
+    normalizedCode === "response_cancel_not_active" ||
+    normalizedCode === "conversation_already_has_active_response" ||
+    normalizedCode === "cancelled" ||
+    normalizedCode === "canceled" ||
+    normalizedCode === "aborted"
+  ) {
+    return true;
+  }
+  const normalizedMessage = typeof message === "string" ? message.trim().toLowerCase() : "";
+  if (!normalizedMessage) return false;
+  return (
+    normalizedMessage.includes("cancellation failed: no active response") ||
+    normalizedMessage.includes("no active response") ||
+    normalizedMessage.includes("response_cancel_not_active") ||
+    normalizedMessage.includes("already has an active response")
+  );
+}
+
+/**
+ * Derives the gateway HTTP `streamGenerateContent?alt=sse` endpoint from a
+ * Gemini Live WebSocket URL (for example `wss://host/gateway/app/v1beta/live`).
+ */
+export function deriveGeminiStreamUrl(
+  liveWsUrl: string,
+  chatModel: string = GEMINI_CHAT_FALLBACK_MODEL,
+): string {
+  const httpBase = liveWsUrl
+    .replace(/^wss:\/\//i, "https://")
+    .replace(/^ws:\/\//i, "http://")
+    .replace(/[?#].*$/, "")
+    .replace(/\/+$/, "");
+  const cleanModel = shortModelName(chatModel.trim()) || GEMINI_CHAT_FALLBACK_MODEL;
+  const endpointSuffix = `/v1beta/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`;
+  if (/\/v1beta\/live$/i.test(httpBase)) {
+    return httpBase.replace(/\/v1beta\/live$/i, endpointSuffix);
+  }
+  if (/\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent$/i.test(httpBase)) {
+    return httpBase.replace(
+      /\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent$/i,
+      endpointSuffix,
+    );
+  }
+  return `${httpBase}${endpointSuffix}`;
 }
 
 export function stateLabel(state: VoiceState): string {
