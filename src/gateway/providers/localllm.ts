@@ -17,10 +17,30 @@ export interface LocalLlmModel {
 }
 
 export const DEFAULT_LOCALLLM_MODELS: readonly LocalLlmModel[] = [
-  { id: "qwen3.5-9b-abliterated", name: "Qwen 3.5 9B Abliterated" },
+  { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated" },
 ];
 
 export const DEFAULT_LOCALLLM_MODEL = DEFAULT_LOCALLLM_MODELS[0]!.id;
+
+export const DEFAULT_LOCAL_LLM_CONTEXT_LIMIT = 49152;
+export const DEFAULT_LOCAL_LLM_OUTPUT_LIMIT = 8192;
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const trimmed = (raw ?? "").trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/** Context window limit from `AIS_LOCAL_LLM_CTX_SIZE` (positive integer), falling back to `DEFAULT_LOCAL_LLM_CONTEXT_LIMIT`. */
+export function localLlmContextLimit(env: Record<string, string | undefined> = process.env): number {
+  return parsePositiveInt(env.AIS_LOCAL_LLM_CTX_SIZE, DEFAULT_LOCAL_LLM_CONTEXT_LIMIT);
+}
+
+/** Max output token limit from `AIS_LOCAL_LLM_OUTPUT_LIMIT` (positive integer), falling back to `DEFAULT_LOCAL_LLM_OUTPUT_LIMIT`. */
+export function localLlmOutputLimit(env: Record<string, string | undefined> = process.env): number {
+  return parsePositiveInt(env.AIS_LOCAL_LLM_OUTPUT_LIMIT, DEFAULT_LOCAL_LLM_OUTPUT_LIMIT);
+}
 
 /** Trimmed upstream base URL from `AIS_LOCAL_LLM_URL`, or empty string when unset. */
 export function localLlmBase(env: Record<string, string | undefined> = process.env): string {

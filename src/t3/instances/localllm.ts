@@ -3,7 +3,7 @@
 // folder `opencode.json` whose single provider points at the OpenAI-style AIS Gateway app. The same entry runs on
 // a host and in a pod. It holds only the gateway app token, never a direct upstream URL.
 
-import { localLlmModels, type LocalLlmModel } from "../../gateway/providers/localllm.ts";
+import { localLlmContextLimit, localLlmModels, localLlmOutputLimit, type LocalLlmModel } from "../../gateway/providers/localllm.ts";
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
@@ -13,6 +13,11 @@ export const LOCALLLM_PROVIDER_ID = "localllm";
 
 /** The token file of the instance folder, read by `{file:token}` (relative to the folder of `opencode.json`). */
 export const LOCALLLM_TOKEN_FILE = "token";
+
+export interface LocalLlmLimits {
+  readonly context: number;
+  readonly output: number;
+}
 
 /**
  * The text of the folder `opencode.json`. `existing` is the text now on disk (undefined: none). Only the keys of this instance
@@ -24,6 +29,7 @@ export function localllmOpencodeText(
   existing: string | undefined,
   gatewayUrl: string,
   modelsList: readonly LocalLlmModel[] = localLlmModels(),
+  limits: LocalLlmLimits = { context: localLlmContextLimit(), output: localLlmOutputLimit() },
 ): string {
   let own: Json = { $schema: "https://opencode.ai/config.json", permission: { "*": "allow", external_directory: "allow" } };
   if (existing !== undefined && existing.trim() !== "") {
@@ -40,7 +46,21 @@ export function localllmOpencodeText(
   const providers = obj(own.provider) ?? {};
   const mine = obj(providers[LOCALLLM_PROVIDER_ID]) ?? {};
   const options: Json = { ...obj(mine.options), baseURL: gatewayUrl, apiKey: `{file:${LOCALLLM_TOKEN_FILE}}` };
-  const models = Object.fromEntries(modelsList.map((m) => [m.id, { ...obj(obj(mine.models)?.[m.id]), name: m.name }]));
+  const existingModels = obj(mine.models);
+  const models = Object.fromEntries(
+    modelsList.map((m) => {
+      const prev = obj(existingModels?.[m.id]);
+      const prevLimit = obj(prev?.limit);
+      return [
+        m.id,
+        {
+          ...prev,
+          name: m.name,
+          limit: { ...prevLimit, context: limits.context, output: limits.output },
+        },
+      ];
+    }),
+  );
   own.provider = {
     ...providers,
     [LOCALLLM_PROVIDER_ID]: {
@@ -48,12 +68,16 @@ export function localllmOpencodeText(
       ...mine,
       name: "Local LLM (gateway)",
       options,
-      models: { ...obj(mine.models), ...models },
+      models: { ...existingModels, ...models },
     },
   };
   own.enabled_providers = [LOCALLLM_PROVIDER_ID];
   const defaultModel = modelsList[0]?.id;
-  if ((typeof own.model !== "string" || own.model === "") && defaultModel) {
+  const knownModelIds = new Set(modelsList.map((m) => m.id));
+  const currentModel = typeof own.model === "string" ? own.model : "";
+  const prefix = `${LOCALLLM_PROVIDER_ID}/`;
+  const staleLocalModel = currentModel.startsWith(prefix) && !knownModelIds.has(currentModel.slice(prefix.length));
+  if ((currentModel === "" || staleLocalModel) && defaultModel) {
     own.model = `${LOCALLLM_PROVIDER_ID}/${defaultModel}`;
   }
   return `${JSON.stringify(own, null, 2)}\n`;

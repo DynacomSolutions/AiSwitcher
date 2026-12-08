@@ -93,16 +93,30 @@ describe("sync and audit: Local LLM", () => {
       npm: "@ai-sdk/openai-compatible",
       name: "Local LLM (gateway)",
       options: { baseURL: `${ROOT}/agents-localllm`, apiKey: "{file:token}" },
-      models: { "qwen3.5-9b-abliterated": { name: "Qwen 3.5 9B Abliterated" } },
+      models: {
+        "qwen3-14b-abliterated": {
+          name: "Qwen 3 14B Abliterated",
+          limit: { context: 49152, output: 8192 },
+        },
+      },
     });
     expect(cfg.enabled_providers).toEqual(["localllm"]);
-    expect(cfg.model).toBe("localllm/qwen3.5-9b-abliterated");
+    expect(cfg.model).toBe("localllm/qwen3-14b-abliterated");
     expect((await readFile(join(folder("t3-localllm-pool"), "token"), "utf8")).trim()).toBe(TOKEN);
     expect((await stat(join(folder("t3-localllm-pool"), "token"))).mode & 0o777).toBe(0o600);
 
-    await run({ env: { AIS_LOCAL_LLM_MODELS: "qwen3.5-9b-abliterated=Qwen 3.5,llama-3-8b=Llama 3 8B" } });
+    await run({
+      env: {
+        AIS_LOCAL_LLM_MODELS: "qwen3-14b-abliterated=Qwen 3 14B,llama-3-8b=Llama 3 8B",
+        AIS_LOCAL_LLM_CTX_SIZE: "65536",
+        AIS_LOCAL_LLM_OUTPUT_LIMIT: "12288",
+      },
+    });
     const updated = JSON.parse(await readFile(join(folder("t3-localllm-pool"), "opencode.json"), "utf8"));
-    expect(updated.provider.localllm.models["llama-3-8b"]).toEqual({ name: "Llama 3 8B" });
+    expect(updated.provider.localllm.models["llama-3-8b"]).toEqual({
+      name: "Llama 3 8B",
+      limit: { context: 65536, output: 12288 },
+    });
   });
 
   test("audit passes synced instances and fails if baseURL bypasses the gateway", async () => {
@@ -127,7 +141,45 @@ describe("localllmOpencodeText", () => {
     expect(cfg.model).toBe("other/x");
     expect(cfg.provider.other).toEqual({ name: "O" });
     expect(cfg.provider.localllm.options.baseURL).toBe(`${ROOT}/agents-localllm`);
+    expect(cfg.provider.localllm.models["qwen3-14b-abliterated"]).toEqual({
+      name: "Qwen 3 14B Abliterated",
+      limit: { context: 49152, output: 8192 },
+    });
     expect(() => localllmOpencodeText("[]", ROOT)).toThrow(/not a JSON object/);
     expect(() => localllmOpencodeText("{bad", ROOT)).toThrow(/not valid JSON/);
+  });
+
+  test("preserves existing model fields while updating limit and replaces stale localllm default model", () => {
+    const existing = JSON.stringify({
+      model: "localllm/qwen3.5-9b-abliterated",
+      provider: {
+        localllm: {
+          models: {
+            "qwen3-14b-abliterated": {
+              name: "Old Name",
+              reasoning: true,
+              limit: { context: 32768, output: 4096, input: 28672 },
+            },
+          },
+        },
+      },
+    });
+    const cfg = JSON.parse(localllmOpencodeText(existing, `${ROOT}/agents-localllm`));
+    expect(cfg.model).toBe("localllm/qwen3-14b-abliterated");
+    expect(cfg.provider.localllm.models["qwen3-14b-abliterated"]).toEqual({
+      name: "Qwen 3 14B Abliterated",
+      reasoning: true,
+      limit: { context: 49152, output: 8192, input: 28672 },
+    });
+  });
+
+  test("keeps chosen localllm model when it is still present in modelsList", () => {
+    const existing = JSON.stringify({ model: "localllm/llama-3-8b" });
+    const models = [
+      { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated" },
+      { id: "llama-3-8b", name: "Llama 3 8B" },
+    ];
+    const cfg = JSON.parse(localllmOpencodeText(existing, `${ROOT}/agents-localllm`, models));
+    expect(cfg.model).toBe("localllm/llama-3-8b");
   });
 });

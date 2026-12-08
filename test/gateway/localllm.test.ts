@@ -5,13 +5,17 @@ import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { adapterFor } from "../../src/gateway/providers/index.ts";
 import {
+  DEFAULT_LOCAL_LLM_CONTEXT_LIMIT,
+  DEFAULT_LOCAL_LLM_OUTPUT_LIMIT,
   DEFAULT_LOCALLLM_MODEL,
   DEFAULT_LOCALLLM_MODELS,
   LOCALLLM_CLUSTER_IDENTITY,
   LOCALLLM_PROVIDER,
   localLlmBase,
+  localLlmContextLimit,
   localLlmEnabled,
   localLlmModels,
+  localLlmOutputLimit,
 } from "../../src/gateway/providers/localllm.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -43,12 +47,26 @@ describe("localllm provider configuration", () => {
 
   test("localLlmModels falls back to default and parses comma-separated id and id=Label entries", () => {
     expect(localLlmModels({})).toEqual(DEFAULT_LOCALLLM_MODELS);
-    expect(DEFAULT_LOCALLLM_MODEL).toBe("qwen3.5-9b-abliterated");
+    expect(DEFAULT_LOCALLLM_MODEL).toBe("qwen3-14b-abliterated");
+    expect(DEFAULT_LOCALLLM_MODELS).toEqual([{ id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated" }]);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "  " })).toEqual(DEFAULT_LOCALLLM_MODELS);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "model-a=Model A, model-b, model-a=Duplicate" })).toEqual([
       { id: "model-a", name: "Model A" },
       { id: "model-b", name: "model-b" },
     ]);
+  });
+
+  test("localLlmContextLimit and localLlmOutputLimit default and honour positive integer env overrides", () => {
+    expect(DEFAULT_LOCAL_LLM_CONTEXT_LIMIT).toBe(49152);
+    expect(DEFAULT_LOCAL_LLM_OUTPUT_LIMIT).toBe(8192);
+    expect(localLlmContextLimit({})).toBe(49152);
+    expect(localLlmOutputLimit({})).toBe(8192);
+    expect(localLlmContextLimit({ AIS_LOCAL_LLM_CTX_SIZE: " 65536 " })).toBe(65536);
+    expect(localLlmOutputLimit({ AIS_LOCAL_LLM_OUTPUT_LIMIT: "16384" })).toBe(16384);
+    for (const bad of ["", "  ", "0", "-100", "4096.5", "32k", "abc"]) {
+      expect(localLlmContextLimit({ AIS_LOCAL_LLM_CTX_SIZE: bad })).toBe(49152);
+      expect(localLlmOutputLimit({ AIS_LOCAL_LLM_OUTPUT_LIMIT: bad })).toBe(8192);
+    }
   });
 
   test("adapter is OpenAI-compatible, sends no upstream auth headers, and is not refreshable", () => {

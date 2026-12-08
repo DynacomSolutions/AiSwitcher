@@ -172,7 +172,7 @@ const CONTRACT_CASES: Record<GatewayProvider, ProviderContractCase> = {
   localllm: {
     style: "openai",
     path: "/v1/chat/completions",
-    body: JSON.stringify({ model: "qwen3.5-9b-abliterated", messages: [] }),
+    body: JSON.stringify({ model: "qwen3-14b-abliterated", messages: [] }),
     contentType: "application/json",
     usage: standardUsage,
     rawUpstream429: () => rawJson429({ error: { type: "rate_limit_error", message: KIMI_RAW_WEEKLY_MESSAGE } }),
