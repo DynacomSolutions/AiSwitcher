@@ -1775,3 +1775,184 @@ for (const vp of VOICE_VIEWPORTS) {
     }
   }, 40_000);
 }
+
+test("/voice desktop panel drag-to-resize persists width, enforces min widths, and survives hide/re-open", async () => {
+  const setDesktopViewport = async (width: number, height: number) => {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  };
+
+  const measurePanel = () =>
+    page.eval<{
+      containerWidth: number;
+      stageWidth: number;
+      panelWidth: number | null;
+      handle: {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+        role: string | null;
+        orientation: string | null;
+        label: string | null;
+        valueMin: number;
+        valueMax: number;
+        valueNow: number;
+      } | null;
+      storedWidth: string | null;
+      scrollWidth: number;
+      clientWidth: number;
+    }>(`(() => {
+      const container = document.querySelector('[data-slot="voice-stage"]');
+      const stage = document.querySelector('[data-slot="voice-main-stage"]');
+      const panel = document.querySelector('[data-slot="voice-activity-panel"]');
+      const handle = document.querySelector('[data-slot="voice-panel-resize-handle"]');
+      const handleRect = handle ? handle.getBoundingClientRect() : null;
+      return {
+        containerWidth: container ? Math.round(container.getBoundingClientRect().width) : 0,
+        stageWidth: stage ? Math.round(stage.getBoundingClientRect().width) : 0,
+        panelWidth: panel ? Math.round(panel.getBoundingClientRect().width) : null,
+        handle: handle && handleRect ? {
+          left: handleRect.left,
+          top: handleRect['top'],
+          width: handleRect.width,
+          height: handleRect.height,
+          role: handle.getAttribute('role'),
+          orientation: handle.getAttribute('aria-orientation'),
+          label: handle.getAttribute('aria-label'),
+          valueMin: Number(handle.getAttribute('aria-valuemin')),
+          valueMax: Number(handle.getAttribute('aria-valuemax')),
+          valueNow: Number(handle.getAttribute('aria-valuenow')),
+        } : null,
+        storedWidth: window.localStorage.getItem('ais.voice.panelWidth'),
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      };
+    })()`);
+
+  const dragHandleTo = async (targetX: number) => {
+    const before = await measurePanel();
+    if (!before.handle) throw new Error("resize handle not found");
+    const startX = before.handle.left + before.handle.width / 2;
+    const y = before.handle.top + Math.min(200, before.handle.height / 2);
+    await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: startX, y, buttons: 0 });
+    await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x: startX, y, button: "left", clickCount: 1, buttons: 1 });
+    const steps = 8;
+    for (let i = 1; i <= steps; i++) {
+      const x = startX + ((targetX - startX) * i) / steps;
+      await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+    }
+    await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: targetX, y, button: "left", clickCount: 1, buttons: 0 });
+    await sleep(100);
+  };
+
+  await setDesktopViewport(1280, 800);
+  await open("/voice");
+  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth')`);
+  await open("/voice");
+  await waitFor("voice panel resize handle", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-panel-resize-handle"]')`),
+  );
+  await sleep(150);
+
+  const initial = await measurePanel();
+  expect(initial.panelWidth).toBe(384);
+  expect(initial.stageWidth).toBe(initial.containerWidth - 384);
+  expect(initial.handle?.role).toBe("separator");
+  expect(initial.handle?.orientation).toBe("vertical");
+  expect(initial.handle?.label).toBe("Resize thread panel");
+  expect(initial.handle?.valueMin).toBe(320);
+  expect(initial.handle?.valueMax).toBe(initial.containerWidth - 360);
+  expect(initial.handle?.valueNow).toBe(384);
+  expect(initial.scrollWidth).toBeLessThanOrEqual(initial.clientWidth);
+
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-panel-default.png"), await page.screenshot());
+  }
+
+  // Drag handle 160px to the left to widen the panel.
+  const startHandleCenterX = initial.handle!.left + initial.handle!.width / 2;
+  await dragHandleTo(startHandleCenterX - 160);
+  const widened = await measurePanel();
+  expect(widened.panelWidth).toBeGreaterThanOrEqual(536);
+  expect(widened.panelWidth).toBeLessThanOrEqual(552);
+  expect(widened.stageWidth).toBe(widened.containerWidth - widened.panelWidth!);
+  expect(Number(widened.storedWidth)).toBe(widened.panelWidth);
+
+  // Reload the page and confirm the dragged width persists across reloads.
+  await open("/voice");
+  await waitFor("persisted voice panel", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-panel-resize-handle"]')`),
+  );
+  await sleep(150);
+  const reloaded = await measurePanel();
+  expect(reloaded.panelWidth).toBe(widened.panelWidth);
+  expect(reloaded.handle?.valueNow).toBe(widened.panelWidth);
+
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-panel-resized-reloaded.png"), await page.screenshot());
+  }
+
+  // Drag far left and verify the main voice stage respects MIN_STAGE_WIDTH (360px).
+  await dragHandleTo(50);
+  const maxClamped = await measurePanel();
+  expect(maxClamped.stageWidth).toBeGreaterThanOrEqual(360);
+  expect(maxClamped.panelWidth).toBe(maxClamped.containerWidth - 360);
+  expect(maxClamped.scrollWidth).toBeLessThanOrEqual(maxClamped.clientWidth);
+
+  // Drag far right and verify the activity panel respects MIN_PANEL_WIDTH (320px).
+  await dragHandleTo(1270);
+  const minClamped = await measurePanel();
+  expect(minClamped.panelWidth).toBe(320);
+  expect(minClamped.stageWidth).toBe(minClamped.containerWidth - 320);
+
+  // Resize wider again, then hide and re-open the panel to verify full expansion and width restoration.
+  const narrowHandleCenterX = minClamped.handle!.left + minClamped.handle!.width / 2;
+  await dragHandleTo(narrowHandleCenterX - 200);
+  const remembered = await measurePanel();
+  expect(remembered.panelWidth).toBeGreaterThanOrEqual(512);
+  expect(remembered.panelWidth).toBeLessThanOrEqual(528);
+
+  await page.eval(`document.querySelector('button[aria-label="Hide activity panel"]')['click']()`);
+  await waitFor("hidden activity panel", 5_000, () =>
+    page.eval<boolean>(`!document.querySelector('[data-slot="voice-activity-panel"]')`),
+  );
+  await sleep(150);
+  const hidden = await measurePanel();
+  expect(hidden.panelWidth).toBeNull();
+  expect(hidden.stageWidth).toBe(hidden.containerWidth);
+
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-panel-hidden.png"), await page.screenshot());
+  }
+
+  await page.eval(`document.querySelector('button[aria-label="Show activity panel"]')['click']()`);
+  await waitFor("re-opened activity panel", 5_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-activity-panel"]')`),
+  );
+  await sleep(150);
+  const reopened = await measurePanel();
+  expect(reopened.panelWidth).toBe(remembered.panelWidth);
+
+  // Narrow viewport dynamically clamps both panels, then widening restores the user's preferred width.
+  await setDesktopViewport(960, 800);
+  await sleep(200);
+  const narrowed = await measurePanel();
+  expect(narrowed.stageWidth).toBeGreaterThanOrEqual(360);
+  expect(narrowed.panelWidth).toBeGreaterThanOrEqual(320);
+  expect(narrowed.scrollWidth).toBeLessThanOrEqual(narrowed.clientWidth);
+
+  await setDesktopViewport(1280, 800);
+  await sleep(200);
+  const restoredAfterResize = await measurePanel();
+  expect(restoredAfterResize.panelWidth).toBe(remembered.panelWidth);
+
+  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth')`);
+}, 60_000);
