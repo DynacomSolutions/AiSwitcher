@@ -1178,8 +1178,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (needProject && meta.project !== undefined) project = meta.project;
     }
-  } else if (project === undefined) {
-    // Fallback for non-Gemini clients that omit X-AIS-Project (e.g. T3 threads, subagents, direct SDKs):
+  }
+  if (project === undefined) {
+    // Fallback for clients that omit X-AIS-Project (e.g. T3 threads, subagents, OpenAI-compatible SDKs):
     // inspect only system/developer instructions, never user message text.
     if (body.kind === "buffered") project = systemProjectFromBody(body.bytes);
     else if (body.kind === "stream" && body.head) project = systemProjectFromHead(body.head);
