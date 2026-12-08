@@ -6,7 +6,10 @@ import {
   HISTORICAL_INGEST_APP,
   isPoolIdentity,
 } from "../../src/gateway/historical-ingest.ts";
-import { ingestHistoricalUsageBatch } from "../../src/gateway/historical-ingest-pg.ts";
+import {
+  HISTORICAL_HISTORY_RECONCILE_VERSION,
+  ingestHistoricalUsageBatch,
+} from "../../src/gateway/historical-ingest-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
@@ -1320,7 +1323,9 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     };
 
     const doneFiles = new Set<string>();
-    const historyState = new Map<string, string>([["host-snapshot-daily", "2026-11-10T00:00:00.000Z"]]);
+    const historyState = new Map<string, { generation: string; reconcileVersion: number }>([
+      ["host-snapshot-daily", { generation: "2026-11-10T00:00:00.000Z", reconcileVersion: HISTORICAL_HISTORY_RECONCILE_VERSION }],
+    ]);
     let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     let historyStateClearedInTx = false;
@@ -1349,8 +1354,12 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
         }
-        if (text.includes("SELECT source, generation FROM gateway_usage_historical_history_state")) {
-          return [...historyState.entries()].map(([source, generation]) => ({ source, generation }));
+        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+          return [...historyState.entries()].map(([source, entry]) => ({
+            source,
+            generation: entry.generation,
+            reconcile_version: entry.reconcileVersion,
+          }));
         }
         if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
           if (inTx) historyStateClearedInTx = true;
@@ -1358,7 +1367,10 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return [];
         }
         if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
-          historyState.set(String(values[0]), String(values[1]));
+          historyState.set(String(values[0]), {
+            generation: String(values[1]),
+            reconcileVersion: Number(values[2]),
+          });
           return [];
         }
         if (text.includes("FROM gateway_usage_history h")) {
@@ -1498,7 +1510,10 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(batch3.eventsInserted).toBe(0);
     expect(batch3.historyEventsInserted).toBe(1);
     expect(batch3.behind).toBe(false);
-    expect(historyState.get("host-snapshot-daily")).toBe("2026-11-10T00:00:00.000Z");
+    expect(historyState.get("host-snapshot-daily")).toEqual({
+      generation: "2026-11-10T00:00:00.000Z",
+      reconcileVersion: HISTORICAL_HISTORY_RECONCILE_VERSION,
+    });
 
     const totalCost = [...trRows, ...historyRows].reduce((s, r) => s + (r.est_cost_usd ?? 0), 0);
     expect(totalCost).toBeCloseTo(500, 4);
@@ -1718,7 +1733,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     ];
 
     const fileState = new Map<string, { generation: number; shipped_bytes: number; status: string; error: string | null }>();
-    const historyState = new Map<string, string>();
+    const historyState = new Map<string, { generation: string; reconcileVersion: number }>();
     const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     let bulkUpsertCalls = 0;
@@ -1794,11 +1809,18 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           historyState.clear();
           return [];
         }
-        if (text.includes("SELECT source, generation FROM gateway_usage_historical_history_state")) {
-          return [...historyState.entries()].map(([source, generation]) => ({ source, generation }));
+        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+          return [...historyState.entries()].map(([source, entry]) => ({
+            source,
+            generation: entry.generation,
+            reconcile_version: entry.reconcileVersion,
+          }));
         }
         if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
-          historyState.set(String(values[0]), String(values[1]));
+          historyState.set(String(values[0]), {
+            generation: String(values[1]),
+            reconcileVersion: Number(values[2]),
+          });
           return [];
         }
         if (text.includes("SELECT h.source, max(h.generation)")) {
@@ -1914,5 +1936,333 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(historyRows.some((r) => r.ts.startsWith("2026-04-20"))).toBe(true);
     const totalCost = [...trRows, ...historyRows].reduce((s, r) => s + (r.est_cost_usd ?? 0), 0);
     expect(totalCost).toBeCloseTo(1500, 4);
+  });
+
+  test("reconcileHistoryPass re-runs pre-July full-provider ingestion when history state has latest generation at reconcile_version=1", async () => {
+    // Reproduces the rolling-update race where an older pod (reconcile_version=1) wrote the latest
+    // generation into gateway_usage_historical_history_state right after migration 0057 ran, leaving
+    // only HISTORY_ONLY_PROVIDERS ingested and skipping pre-July claude, codex, and kimi history.
+    const latestGen = "2026-11-10T00:00:00.000Z";
+    const historyState = new Map<string, { generation: string; reconcileVersion: number }>([
+      ["host-snapshot-daily", { generation: latestGen, reconcileVersion: 1 }],
+      ["host-snapshot-models", { generation: latestGen, reconcileVersion: 1 }],
+    ]);
+    let historyRows: Array<{
+      ts: string;
+      provider: string;
+      identity: string;
+      est_cost_usd: number | null;
+      historical_key: string;
+    }> = [
+      {
+        ts: "2026-07-13T12:00:00.000Z",
+        provider: "grok",
+        identity: "acct-a",
+        est_cost_usd: 100,
+        historical_key: "hh:daily:grok:acct-a:2026-07-13:",
+      },
+    ];
+    let rewoundMinTs: string | null = null;
+    let reconcileExecutions = 0;
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM ais_transcript_file f")) return [];
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [
+            { source: "host-snapshot-daily", generation: latestGen },
+            { source: "host-snapshot-models", generation: latestGen },
+          ];
+        }
+        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+          return [...historyState.entries()].map(([source, entry]) => ({
+            source,
+            generation: entry.generation,
+            reconcile_version: entry.reconcileVersion,
+          }));
+        }
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [
+            { provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" },
+            { provider: "codex", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" },
+            { provider: "kimi", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" },
+            { provider: "grok", identity: "acct-a", first_ts: "2026-11-11T00:00:00.000Z" },
+          ];
+        }
+        if (text.includes("FROM gateway_usage_history h")) {
+          reconcileExecutions += 1;
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: latestGen,
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-04-20",
+              model: null,
+              input_tokens: 100_000,
+              output_tokens: 10_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 12,
+              est_cost_usd: 1250,
+              first_day: "2026-04-20",
+              last_day: "2026-11-01",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+            {
+              source: "host-snapshot-models",
+              generation: latestGen,
+              provider: "openai",
+              identity: "acct-a",
+              day: null,
+              model: "gpt-5.6-sol",
+              input_tokens: 500_000,
+              output_tokens: 50_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 40,
+              est_cost_usd: 4200,
+              first_day: "2026-04-24",
+              last_day: "2026-04-24",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+            {
+              source: "host-snapshot-daily",
+              generation: latestGen,
+              provider: "kimi",
+              identity: "acct-a",
+              day: "2026-04-24",
+              model: null,
+              input_tokens: 80_000,
+              output_tokens: 8_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 6,
+              est_cost_usd: 320,
+              first_day: "2026-04-24",
+              last_day: "2026-11-01",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+            {
+              source: "host-snapshot-daily",
+              generation: latestGen,
+              provider: "xai",
+              identity: "acct-a",
+              day: "2026-07-13",
+              model: null,
+              input_tokens: 20_000,
+              output_tokens: 2_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 2,
+              est_cost_usd: 100,
+              first_day: "2026-07-13",
+              last_day: "2026-11-10",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+          ];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) return [];
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("SELECT min(ts) AS min_ts")) {
+          const min = historyRows.map((r) => r.ts).sort()[0] ?? null;
+          return [{ min_ts: min }];
+        }
+        if (text.includes("DELETE FROM gateway_usage") && text.includes("historical_key LIKE 'hh:%'")) {
+          historyRows = [];
+          return [];
+        }
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as typeof historyRows;
+          historyRows.push(...rows);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        if (text.includes("UPDATE gateway_usage_projects_state")) {
+          rewoundMinTs = String(values[0]);
+          return [];
+        }
+        if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
+          historyState.set(String(values[0]), {
+            generation: String(values[1]),
+            reconcileVersion: Number(values[2]),
+          });
+          return [];
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const sql = makeSql();
+    const first = await ingestHistoricalUsageBatch(sql);
+    expect(first.behind).toBe(false);
+    expect(first.skipped).toBe(false);
+    expect(first.historyEventsInserted).toBe(4);
+    expect(first.minInsertedTs).toBe("2026-04-20T12:00:00.000Z");
+    expect(rewoundMinTs as string | null).toBe("2026-04-20T12:00:00.000Z");
+    expect(reconcileExecutions).toBe(1);
+    expect(historyRows.map((r) => `${r.provider}:${r.ts.slice(0, 10)}`).sort()).toEqual([
+      "claude:2026-04-20",
+      "codex:2026-04-24",
+      "grok:2026-07-13",
+      "kimi:2026-04-24",
+    ]);
+    expect(historyState.get("host-snapshot-daily")?.reconcileVersion).toBe(HISTORICAL_HISTORY_RECONCILE_VERSION);
+    expect(historyState.get("host-snapshot-models")?.reconcileVersion).toBe(HISTORICAL_HISTORY_RECONCILE_VERSION);
+
+    // Next tick is a clean no-op once reconcile_version matches HISTORICAL_HISTORY_RECONCILE_VERSION.
+    const second = await ingestHistoricalUsageBatch(sql);
+    expect(second.historyEventsInserted).toBe(0);
+    expect(second.behind).toBe(false);
+    expect(reconcileExecutions).toBe(1);
+  });
+
+  test("extractHistoricalHistoryEvents falls back to host-snapshot-models when host-snapshot-daily carries zero cost", () => {
+    const rows: UsageHistoryStored[] = [
+      {
+        source: "host-snapshot-daily",
+        generation: "2026-11-10T00:00:00.000Z",
+        provider: "openai",
+        identity: "acct-a",
+        day: "2026-05-01",
+        model: null,
+        inputTokens: 1000,
+        outputTokens: 100,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 1,
+        estCostUsd: 0,
+        firstDay: "2026-05-01",
+        lastDay: "2026-05-01",
+        zone: "UTC",
+        importedAt: "2026-11-10T00:00:00.000Z",
+      },
+      {
+        source: "host-snapshot-models",
+        generation: "2026-11-10T00:00:00.000Z",
+        provider: "openai",
+        identity: "acct-a",
+        day: null,
+        model: "gpt-5.6-sol",
+        inputTokens: 500_000,
+        outputTokens: 50_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 20,
+        estCostUsd: 2500,
+        firstDay: "2026-04-24",
+        lastDay: "2026-06-30",
+        zone: "UTC",
+        importedAt: "2026-11-10T00:00:00.000Z",
+      },
+    ];
+    const events = extractHistoricalHistoryEvents(rows, new Map([["codex\u0000acct-a", "2026-11-03"]]));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.historicalKey).toStartWith("hh:models:codex:acct-a:2026-06-30:");
+    expect(events[0]!.estCostUsd).toBeCloseTo(2500, 4);
+  });
+
+  test("migration 0058 adds reconcile_version default 1 without deleting existing state rows", async () => {
+    const sql = await Bun.file(
+      new URL("../../src/gateway/migrations/0058_usage_historical_reconcile_version.sql", import.meta.url),
+    ).text();
+    expect(sql).toContain("ALTER TABLE gateway_usage_historical_history_state");
+    expect(sql).toContain("ADD COLUMN IF NOT EXISTS reconcile_version integer NOT NULL DEFAULT 1");
+    expect(sql).not.toContain("DELETE FROM gateway_usage_historical_history_state");
+  });
+
+  test("loadTranscriptCoverage uses positional GROUP BY without duplicate bound timezone parameters", async () => {
+    const latestGen = "2026-11-10T00:00:00.000Z";
+    const capturedCoverageQueries: Array<{ sql: string; values: unknown[] }> = [];
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [{ source: "host-snapshot-daily", generation: latestGen }];
+        }
+        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+          return [];
+        }
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_history h")) {
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: latestGen,
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-04-20",
+              model: null,
+              input_tokens: 100_000,
+              output_tokens: 10_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 12,
+              est_cost_usd: 1250,
+              first_day: "2026-04-20",
+              last_day: "2026-11-01",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+          ];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) {
+          capturedCoverageQueries.push({ sql: text, values });
+          return [];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as unknown[];
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    await ingestHistoricalUsageBatch(makeSql());
+
+    expect(capturedCoverageQueries).toHaveLength(1);
+    const query = capturedCoverageQueries[0]!;
+    expect(query.sql).toContain("GROUP BY 1, 2, 3");
+    expect(query.sql).not.toMatch(/GROUP BY[\s\S]*AT TIME ZONE/i);
+    // Bound values must be [zone, HISTORICAL_INGEST_APP] only (never binding zone twice).
+    expect(query.values).toEqual(["Asia/Bangkok", HISTORICAL_INGEST_APP]);
+
+    // Guard against any future GROUP BY clause in historical-ingest-pg.ts interpolating parameters.
+    const source = await Bun.file(new URL("../../src/gateway/historical-ingest-pg.ts", import.meta.url)).text();
+    const groupByClauses = source.match(/GROUP BY[^\n`)]+/gi) ?? [];
+    expect(groupByClauses.length).toBeGreaterThan(0);
+    for (const clause of groupByClauses) {
+      expect(clause).not.toContain("${");
+    }
   });
 });

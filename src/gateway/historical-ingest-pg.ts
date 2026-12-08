@@ -15,6 +15,13 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 /** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
+/**
+ * Monotonic version of the host-history reconciliation algorithm stored in
+ * `gateway_usage_historical_history_state.reconcile_version`. Bump this whenever
+ * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
+ * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
+ */
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 2;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -243,7 +250,7 @@ async function loadTranscriptCoverage(
       FROM gateway_usage
       WHERE app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
-      GROUP BY provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD')`) as Record<string, unknown>[];
+      GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   });
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
@@ -277,9 +284,28 @@ async function reconcileHistoryPass(
   if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
 
   const done = (await sql`
-    SELECT source, generation FROM gateway_usage_historical_history_state`) as Array<{ source: string; generation: Date | string }>;
-  const doneBySource = new Map(done.map((r) => [r.source, toIso(r.generation)]));
-  const needsWork = latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
+    SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state`) as Array<{
+    source: string;
+    generation: Date | string;
+    reconcile_version?: number | string | null;
+  }>;
+  const doneBySource = new Map(
+    done.map((r) => [
+      r.source,
+      {
+        generation: toIso(r.generation),
+        reconcileVersion: Number(r.reconcile_version ?? 1),
+      },
+    ]),
+  );
+  const needsWork = latest.some((r) => {
+    const prev = doneBySource.get(r.source);
+    return (
+      !prev ||
+      prev.generation !== toIso(r.generation) ||
+      prev.reconcileVersion < HISTORICAL_HISTORY_RECONCILE_VERSION
+    );
+  });
   if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
@@ -347,10 +373,11 @@ async function reconcileHistoryPass(
     for (const r of latest) {
       const genIso = toIso(r.generation);
       await tx`
-        INSERT INTO gateway_usage_historical_history_state (source, generation, events_ingested, updated_at)
-        VALUES (${r.source}, ${genIso}::timestamptz, ${inserted}, now())
+        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, events_ingested, updated_at)
+        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${inserted}, now())
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
+          reconcile_version = EXCLUDED.reconcile_version,
           events_ingested = EXCLUDED.events_ingested,
           updated_at = now()`;
     }

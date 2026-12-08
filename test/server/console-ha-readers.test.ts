@@ -703,3 +703,51 @@ test("HA Console admits voice read and write routes", async () => {
   expect(sessionRes.status).toBe(503);
   expect(await sessionRes.json()).toEqual({ error: "gateway admin or proxy URL is not configured for voice sessions" });
 });
+
+test("HA Console admits /api/voice/agents CRUD routes and fails closed with 503 without Postgres URL", async () => {
+  expect(consoleHaRoute("GET", "/api/voice/agents")).toBe(true);
+  expect(consoleHaRoute("POST", "/api/voice/agents")).toBe(true);
+  expect(consoleHaRoute("PUT", "/api/voice/agents/agent-1")).toBe(true);
+  expect(consoleHaRoute("DELETE", "/api/voice/agents/agent-1")).toBe(true);
+  expect(consoleHaRoute("PUT", "/api/voice/agents")).toBe(false);
+  expect(consoleHaRoute("DELETE", "/api/voice/agents")).toBe(false);
+
+  const server = app({
+    ha: shared,
+    env: { AIS_CONSOLE_HA: "1" },
+  });
+
+  const validBody = JSON.stringify({
+    name: "HA Voice Agent",
+    provider: "grok",
+    model: "grok-voice-realtime",
+    voice: "Eve",
+  });
+
+  const getRes = await server.request("/api/voice/agents", { headers });
+  expect(getRes.status).toBe(503);
+  expect(await getRes.json()).toEqual({ error: "the console shared source is unavailable" });
+
+  const postRes = await server.request("/api/voice/agents", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json", "X-AIS-Console": "1" },
+    body: validBody,
+  });
+  expect(postRes.status).toBe(503);
+  expect(await postRes.json()).toEqual({ error: "voice agents database URL is required in console HA mode" });
+
+  const putRes = await server.request("/api/voice/agents/agent-1", {
+    method: "PUT",
+    headers: { ...headers, "content-type": "application/json", "X-AIS-Console": "1" },
+    body: validBody,
+  });
+  expect(putRes.status).toBe(503);
+  expect(await putRes.json()).toEqual({ error: "voice agents database URL is required in console HA mode" });
+
+  const delRes = await server.request("/api/voice/agents/agent-1", {
+    method: "DELETE",
+    headers: { ...headers, "X-AIS-Console": "1" },
+  });
+  expect(delRes.status).toBe(503);
+  expect(await delRes.json()).toEqual({ error: "voice agents database URL is required in console HA mode" });
+});

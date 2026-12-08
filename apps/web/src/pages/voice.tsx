@@ -21,6 +21,14 @@ import { toast } from "sonner";
 import { ProviderIcon } from "@/components/provider-icon";
 import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
 import {
+  agentDtoToSlot,
+  agentSlotToUpsertBody,
+  hasVoiceAgentsCache,
+  initializeVoiceAgents,
+  readVoiceAgentsCache,
+  writeVoiceAgentsCache,
+} from "@/features/voice/agents-storage";
+import {
   endMicGesture,
   MIC_SWAP_DRAG_THRESHOLD_PX,
   moveMicGesture,
@@ -30,6 +38,7 @@ import {
 import {
   buildThreadContextPrompt,
   computeCaptionHighlight,
+  createDefaultAgents,
   FALLBACK_PROVIDERS,
   isAgentActiveInRoom,
   paletteById,
@@ -47,10 +56,8 @@ import {
   type VoiceTranscriptItem,
 } from "@/features/voice/model";
 import {
-  loadSavedVoiceAgents,
   loadVoicePanelPreferences,
   sanitizeVoicePanelPreferences,
-  saveVoiceAgents,
   saveVoicePanelPreferences,
   type VoicePanelPreferences,
 } from "@/features/voice/panel-prefs";
@@ -84,7 +91,10 @@ const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
 };
 
 export function VoicePage() {
-  const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => loadSavedVoiceAgents());
+  const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => {
+    if (hasVoiceAgentsCache()) return readVoiceAgentsCache();
+    return createDefaultAgents();
+  });
   const [focusedAgentId, setFocusedAgentId] = useState<string>("agent-grok-eve");
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -128,6 +138,7 @@ export function VoicePage() {
   const [callModalOpen, setCallModalOpen] = useState(false);
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
   const [liveCaption, setLiveCaption] = useState<LiveCaptionState | null>(null);
+  const [voiceChatText, setVoiceChatText] = useState<string>("");
   const [quickSendText, setQuickSendText] = useState<string>("");
   const [sendingToT3, setSendingToT3] = useState(false);
   const [analysers, setAnalysers] = useState<{ input: AnalyserNode | null; output: AnalyserNode | null }>({
@@ -140,6 +151,46 @@ export function VoicePage() {
     queryFn: () => api.getVoiceConfig(),
     staleTime: 30_000,
   });
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.getVoiceAgents();
+        if (cancelled) return;
+        const remote = res.agents.map(agentDtoToSlot);
+        const init = await initializeVoiceAgents({
+          remoteAgents: remote,
+          remoteSeeded: res.seeded === true,
+          defaultAgents: createDefaultAgents(),
+          createAgent: async (body) => (await api.createVoiceAgent(body)).agent,
+        });
+        if (cancelled) return;
+        setAgents(init.agents);
+        latestContextRef.current.agents = init.agents;
+        if (init.migratedCount > 0) {
+          toast.success(
+            `Migrated ${init.migratedCount} saved voice ${init.migratedCount === 1 ? "agent" : "agents"} to the database`,
+          );
+        }
+        if (init.failedIds.length > 0) {
+          setErrorBanner(
+            `Could not save ${init.failedIds.length} voice ${init.failedIds.length === 1 ? "agent" : "agents"} to the database. Reload to retry.`,
+          );
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const detail =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : "Failed to load saved voice agents from the server.";
+        setErrorBanner(detail);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const codexVoicesQuery = useQuery({
     queryKey: ["voice-codex-voices"],
@@ -761,14 +812,15 @@ export function VoicePage() {
         opts?.roomModeOverride ?? (callAgents.length >= 2 ? "round-table" : currentRoomMode);
       const resolvedMuted = opts?.mutedOverride ?? currentMuted;
 
+      const hasCanonicalTurns = (engineRef.current?.getCanonicalTranscript().length ?? 0) > 0;
+      // Omit canonicalTurns here because VoiceRoomEngine.joinAgent / reconnect / refresh appends the live checkpoint block.
       const instructions = buildThreadContextPrompt({
         activeAgent: agent,
         allAgents: callAgents,
         roomMode: resolvedRoomMode,
         thread: linkedThreadId ? thread : null,
         t3Messages: linkedThreadId ? msgs : [],
-        voiceTranscript: history,
-        canonicalTurns: engineRef.current?.getCanonicalTranscript(),
+        voiceTranscript: hasCanonicalTurns ? [] : history,
       });
 
       setTranscript((prev) => [
@@ -816,39 +868,91 @@ export function VoicePage() {
     engineRef.current?.setRoomMode("direct");
   };
 
-  const handleSaveNewAgent = (agent: VoiceAgentSlot) => {
-    const nextList = [...agents, agent];
-    setAgents(nextList);
-    latestContextRef.current.agents = nextList;
-    saveVoiceAgents(nextList);
+  const handleSaveNewAgent = async (agent: VoiceAgentSlot): Promise<VoiceAgentSlot> => {
+    try {
+      const { agent: savedDto } = await api.createVoiceAgent(agentSlotToUpsertBody(agent));
+      const saved = agentDtoToSlot(savedDto);
+      setAgents((prev) => {
+        const idx = prev.findIndex((a) => a.id === saved.id);
+        const nextList = idx >= 0 ? prev.map((a) => (a.id === saved.id ? saved : a)) : [...prev, saved];
+        latestContextRef.current.agents = nextList;
+        writeVoiceAgentsCache(nextList);
+        return nextList;
+      });
+      toast.success(`Saved voice agent "${saved.name}"`);
+      return saved;
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : `Failed to save voice agent "${agent.name}".`;
+      toast.error(detail);
+      throw err instanceof Error ? err : new Error(detail);
+    }
   };
 
-  const handleUpdateAgent = (updated: VoiceAgentSlot) => {
-    const nextList = agents.map((a) => (a.id === updated.id ? updated : a));
-    setAgents(nextList);
-    latestContextRef.current.agents = nextList;
-    saveVoiceAgents(nextList);
-    const {
-      joinedAgents: currentJoined,
-      activeThreadSummary: thread,
-      t3Messages: msgs,
-      transcript: history,
-      effectiveThreadId: linkedThreadId,
-      roomMode: currentRoomMode,
-    } = latestContextRef.current;
-    if (currentJoined.some((a) => a.id === updated.id)) {
-      const updatedJoined = currentJoined.map((a) => (a.id === updated.id ? updated : a));
-      const hasCanonicalTurns = (engineRef.current?.getCanonicalTranscript().length ?? 0) > 0;
-      // Omit canonicalTurns here because updateAgentSlot -> pushSessionInstructionRefresh appends the live checkpoint block.
-      const refreshedInstructions = buildThreadContextPrompt({
-        activeAgent: updated,
-        allAgents: updatedJoined,
-        roomMode: currentRoomMode,
-        thread: linkedThreadId ? thread : null,
-        t3Messages: linkedThreadId ? msgs : [],
-        voiceTranscript: hasCanonicalTurns ? [] : history,
+  const handleUpdateAgent = async (agent: VoiceAgentSlot): Promise<VoiceAgentSlot> => {
+    try {
+      const { agent: savedDto } = await api.updateVoiceAgent(agent.id, agentSlotToUpsertBody(agent));
+      const saved = agentDtoToSlot(savedDto);
+      setAgents((prev) => {
+        const idx = prev.findIndex((a) => a.id === saved.id);
+        const nextList = idx >= 0 ? prev.map((a) => (a.id === saved.id ? saved : a)) : [...prev, saved];
+        latestContextRef.current.agents = nextList;
+        writeVoiceAgentsCache(nextList);
+        return nextList;
       });
-      engineRef.current?.updateAgentSlot(updated, refreshedInstructions);
+      const {
+        joinedAgents: currentJoined,
+        activeThreadSummary: thread,
+        t3Messages: msgs,
+        transcript: history,
+        effectiveThreadId: linkedThreadId,
+        roomMode: currentRoomMode,
+      } = latestContextRef.current;
+      if (currentJoined.some((a) => a.id === saved.id)) {
+        const updatedJoined = currentJoined.map((a) => (a.id === saved.id ? saved : a));
+        const hasCanonicalTurns = (engineRef.current?.getCanonicalTranscript().length ?? 0) > 0;
+        // Omit canonicalTurns here because updateAgentSlot -> pushSessionInstructionRefresh appends the live checkpoint block.
+        const refreshedInstructions = buildThreadContextPrompt({
+          activeAgent: saved,
+          allAgents: updatedJoined,
+          roomMode: currentRoomMode,
+          thread: linkedThreadId ? thread : null,
+          t3Messages: linkedThreadId ? msgs : [],
+          voiceTranscript: hasCanonicalTurns ? [] : history,
+        });
+        engineRef.current?.updateAgentSlot(saved, refreshedInstructions);
+      }
+      toast.success(`Updated voice agent "${saved.name}"`);
+      return saved;
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : `Failed to update voice agent "${agent.name}".`;
+      toast.error(detail);
+      throw err instanceof Error ? err : new Error(detail);
+    }
+  };
+
+  const handleDeleteAgent = async (agentId: string): Promise<void> => {
+    try {
+      await api.deleteVoiceAgent(agentId);
+      setAgents((prev) => {
+        const nextList = prev.filter((a) => a.id !== agentId);
+        latestContextRef.current.agents = nextList;
+        writeVoiceAgentsCache(nextList);
+        return nextList;
+      });
+      toast.success("Deleted voice agent");
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : "Failed to delete voice agent.";
+      toast.error(detail);
+      throw err instanceof Error ? err : new Error(detail);
     }
   };
 
@@ -994,6 +1098,23 @@ export function VoicePage() {
       setPttActive(false);
       engineRef.current?.setPttPressed(false);
     }
+  };
+
+  const handleVoiceChatSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = voiceChatText.trim();
+    if (!text) return;
+    setTranscript((prev) => [
+      ...prev,
+      {
+        id: makeId("user"),
+        role: "user",
+        text,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    engineRef.current?.sendUserTextMessage(text, focusedAgent?.id);
+    setVoiceChatText("");
   };
 
   const handleQuickSendSubmit = async (e: React.FormEvent) => {
@@ -1612,32 +1733,28 @@ export function VoicePage() {
             />
           </div>
 
-          {!t3PanelOpen ? (
-            <form onSubmit={handleQuickSendSubmit} className="border-t border-white/10 p-3">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={quickSendText}
-                  onChange={(e) => setQuickSendText(e.target.value)}
-                  disabled={!t3Configured || !effectiveThreadId || sendingToT3}
-                  placeholder={
-                    t3Configured && effectiveThreadId
-                      ? "Send instruction to T3 thread..."
-                      : "Link a T3 thread to send..."
-                  }
-                  className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
-                />
-                <button
-                  type="submit"
-                  disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
-                  aria-label="Send to T3 thread"
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
-                >
-                  <Send className="size-3.5" aria-hidden />
-                </button>
-              </div>
-            </form>
-          ) : null}
+          <form onSubmit={handleVoiceChatSubmit} className="border-t border-white/10 p-3">
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={voiceChatText}
+                onChange={(e) => setVoiceChatText(e.target.value)}
+                placeholder={
+                  isAnyConnected ? "Message voice agents..." : "Type a message into voice chat..."
+                }
+                aria-label="Message voice room"
+                className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30"
+              />
+              <button
+                type="submit"
+                disabled={!voiceChatText.trim()}
+                aria-label="Send message to voice room"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+              >
+                <Send className="size-3.5" aria-hidden />
+              </button>
+            </div>
+          </form>
         </aside>
       ) : null}
 
@@ -1894,34 +2011,62 @@ export function VoicePage() {
             )}
           </div>
 
-          {/* Quick send to T3 thread composer with safe bottom padding on mobile */}
-          <form
-            onSubmit={handleQuickSendSubmit}
-            className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
-          >
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={quickSendText}
-                onChange={(e) => setQuickSendText(e.target.value)}
-                disabled={!t3Configured || !effectiveThreadId || sendingToT3}
-                placeholder={
-                  t3Configured && effectiveThreadId
-                    ? "Send instruction to T3 thread..."
-                    : "Link a T3 thread to send..."
-                }
-                className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
-              />
-              <button
-                type="submit"
-                disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
-                aria-label="Send to T3 thread"
-                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
-              >
-                <Send className="size-3.5" aria-hidden />
-              </button>
-            </div>
-          </form>
+          {/* Voice room composer (voice tab) or T3 thread composer (t3 tab) with safe bottom padding on mobile */}
+          {drawerTab === "voice" ? (
+            <form
+              onSubmit={handleVoiceChatSubmit}
+              className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={voiceChatText}
+                  onChange={(e) => setVoiceChatText(e.target.value)}
+                  placeholder={
+                    isAnyConnected ? "Message voice agents..." : "Type a message into voice chat..."
+                  }
+                  aria-label="Message voice room"
+                  className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30"
+                />
+                <button
+                  type="submit"
+                  disabled={!voiceChatText.trim()}
+                  aria-label="Send message to voice room"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                >
+                  <Send className="size-3.5" aria-hidden />
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form
+              onSubmit={handleQuickSendSubmit}
+              className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={quickSendText}
+                  onChange={(e) => setQuickSendText(e.target.value)}
+                  disabled={!t3Configured || !effectiveThreadId || sendingToT3}
+                  placeholder={
+                    t3Configured && effectiveThreadId
+                      ? "Send instruction to T3 thread..."
+                      : "Link a T3 thread to send..."
+                  }
+                  className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
+                  aria-label="Send to T3 thread"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                >
+                  <Send className="size-3.5" aria-hidden />
+                </button>
+              </div>
+            </form>
+          )}
         </aside>
       ) : null}
 
@@ -1935,6 +2080,7 @@ export function VoicePage() {
         apps={gatewayApps}
         onSaveNewAgent={handleSaveNewAgent}
         onUpdateAgent={handleUpdateAgent}
+        onDeleteAgent={handleDeleteAgent}
         onConfirmCall={handleConfirmCall}
         onRemoveFromCall={handleLeaveAgentById}
       />

@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import { createApp } from "../../src/server/app.ts";
+import { extractT3RpcErrorMessage } from "../../src/server/t3-client.ts";
 import { HttpError } from "../../src/server/types.ts";
-import { registerVoiceRoutes, type VoiceRoutesDeps } from "../../src/server/voice.ts";
+import { registerVoiceRoutes, type VoiceAgentRecord, type VoiceAgentsStore, type VoiceRoutesDeps } from "../../src/server/voice.ts";
 
 const CONSOLE_TOKEN = "console-SYNTHETIC_FIXTURE-token";
 const ADMIN_TOKEN = "admin-SYNTHETIC_FIXTURE-secret";
@@ -988,7 +992,15 @@ describe("voice console API", () => {
         expect(headers.get("x-t3-orchestration-protocol")).toBe("2");
         expect(headers.get("authorization")).toBe(`Bearer ${T3_TOKEN}-b`);
         return Response.json({
-          projects: [{ id: "proj-b1", title: "BetaRepo" }],
+          projects: [
+            {
+              id: "proj-b1",
+              title: "BetaRepo",
+              workspaceRoot: "/workspace/beta",
+              repositoryIdentity: { owner: "ExampleOrg", name: "BetaRepo", canonicalKey: "ExampleOrg/BetaRepo" },
+              defaultModelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+          ],
           threads: [
             {
               id: "thr-b1",
@@ -996,6 +1008,7 @@ describe("voice console API", () => {
               title: "Beta newest thread",
               status: "running",
               latestRunStartedAt: "2026-12-08T10:30:00.000Z",
+              modelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
             },
           ],
         });
@@ -1165,6 +1178,8 @@ describe("voice console API", () => {
     expect(rpcCalls[0].nodeId).toBe("node-b");
     expect(rpcCalls[0].tag).toBe("orchestration.dispatchCommand");
     expect((rpcCalls[0].payload as Record<string, unknown>).type).toBe("message.dispatch");
+    expect((rpcCalls[0].payload as Record<string, unknown>).createdBy).toBe("user");
+    expect((rpcCalls[0].payload as Record<string, unknown>).creationSource).toBe("web");
     expect((rpcCalls[0].payload as Record<string, unknown>).threadId).toBe("thr-b1");
     expect((rpcCalls[0].payload as Record<string, unknown>).text).toBe("Ship the fix");
 
@@ -1182,13 +1197,356 @@ describe("voice console API", () => {
     expect(createRes.status).toBe(201);
     const createBody = (await createRes.json()) as {
       ok: boolean;
-      thread: { id: string; environmentId: string; environmentName: string; webUrl?: string };
+      thread: { id: string; environmentId: string; environmentName: string; projectName?: string; webUrl?: string };
     };
     expect(createBody.ok).toBe(true);
     expect(createBody.thread.id).toBe("thr-b-new");
     expect(createBody.thread.environmentId).toBe("env-node-b");
     expect(createBody.thread.environmentName).toBe("node-b");
+    expect(createBody.thread.projectName).toBe("BetaRepo");
     expect(createBody.thread.webUrl).toBe("https://t3-b.example.com/threads/thr-b-new?environmentId=env-node-b");
+    expect(rpcCalls).toHaveLength(2);
+    expect(rpcCalls[1].tag).toBe("orchestration.launchThread");
+    const launchPayload = rpcCalls[1].payload as Record<string, unknown>;
+    expect(launchPayload.creationSource).toBe("web");
+    expect(launchPayload.projectId).toBe("proj-b1");
+    expect(launchPayload.modelSelection).toEqual({ instanceId: "claude-pool", model: "claude-sonnet-4-6" });
+    expect(launchPayload.workspaceStrategy).toEqual({ type: "root" });
+    expect((launchPayload.initialMessage as Record<string, unknown>)?.text).toBe("Inspect logs");
+  });
+
+  test("resolves project by name or org/repo across environments, falls back to server.getConfig, and returns 400 with available projects when missing", async () => {
+    const rpcCalls: Array<{ nodeId: string; tag: string; payload: unknown }> = [];
+
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/.well-known/t3/environment") {
+        return Response.json({ environmentId: "env-node-a", label: "node-a", platform: "linux" });
+      }
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/api/orchestration/shell") {
+        return Response.json({
+          projects: [
+            {
+              id: "proj-a1",
+              title: "AlphaRepo",
+              workspaceRoot: "/workspace/alpha",
+              repositoryIdentity: { owner: "ExampleOrg", name: "AlphaRepo", canonicalKey: "ExampleOrg/AlphaRepo" },
+              defaultModelSelection: null,
+            },
+            {
+              id: "proj-shared-a",
+              title: "SharedName",
+              workspaceRoot: "/workspace/shared",
+              defaultModelSelection: { instanceId: "codex-pool", model: "gpt-5" },
+            },
+          ],
+          threads: [],
+        });
+      }
+      if (url === "http://t3-node-b.t3-cluster.svc.cluster.local:3773/.well-known/t3/environment") {
+        return Response.json({ environmentId: "env-node-b", label: "node-b", platform: "linux" });
+      }
+      if (url === "http://t3-node-b.t3-cluster.svc.cluster.local:3773/api/orchestration/shell") {
+        return Response.json({
+          projects: [
+            {
+              id: "proj-b1",
+              title: "AiSwitcher",
+              workspaceRoot: "/workspace/AiSwitcher",
+              repositoryIdentity: { owner: "ExampleOrg", name: "AiSwitcher", canonicalKey: "ExampleOrg/AiSwitcher" },
+              defaultModelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+            {
+              id: "proj-shared-b",
+              title: "SharedName",
+              workspaceRoot: "/workspace/shared",
+              defaultModelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+          ],
+          threads: [],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      env: {
+        AIS_T3_ENVIRONMENTS: JSON.stringify([
+          {
+            id: "node-a",
+            name: "node-a",
+            apiUrl: "http://t3-node-a.t3-cluster.svc.cluster.local:3773",
+            webUrl: "https://t3-a.example.com",
+            token: `${T3_TOKEN}-a`,
+          },
+          {
+            id: "node-b",
+            name: "node-b",
+            apiUrl: "http://t3-node-b.t3-cluster.svc.cluster.local:3773",
+            webUrl: "https://t3-b.example.com",
+            token: `${T3_TOKEN}-b`,
+          },
+        ]),
+      },
+      fetch: mockFetch,
+      t3WsRpcCall: async (node, tag, payload) => {
+        rpcCalls.push({ nodeId: node.id, tag, payload });
+        if (tag === "server.getConfig") {
+          return {
+            providers: [
+              {
+                instanceId: "codex-pool",
+                enabled: true,
+                installed: true,
+                status: "ready",
+                models: [
+                  { slug: "gpt-5-mini", name: "GPT-5 Mini", isCustom: false },
+                  { slug: "gpt-5", name: "GPT-5", isCustom: false, isDefault: true },
+                ],
+              },
+            ],
+          };
+        }
+        if (tag === "orchestration.launchThread") {
+          return { threadId: `thr-${node.id}-new` };
+        }
+        return { ok: true };
+      },
+    });
+
+    // 1. Resolve by org/repo name across environments WITHOUT passing environmentId -> auto-routes to node-b
+    const byRepoRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "ExampleOrg/AiSwitcher",
+        title: "Fix voice thread launch",
+      }),
+    });
+    expect(byRepoRes.status).toBe(201);
+    const byRepoBody = (await byRepoRes.json()) as {
+      ok: boolean;
+      thread: { id: string; projectId: string; projectName: string; environmentId: string };
+    };
+    expect(byRepoBody.thread.id).toBe("thr-node-b-new");
+    expect(byRepoBody.thread.projectId).toBe("proj-b1");
+    expect(byRepoBody.thread.projectName).toBe("AiSwitcher");
+    expect(byRepoBody.thread.environmentId).toBe("env-node-b");
+
+    // 2. Resolve by project name where defaultModelSelection is null -> falls back to server.getConfig default model
+    const byNameRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        project: "AlphaRepo",
+        title: "Investigate alpha",
+      }),
+    });
+    expect(byNameRes.status).toBe(201);
+    const alphaLaunch = rpcCalls.find((c) => c.nodeId === "node-a" && c.tag === "orchestration.launchThread");
+    expect(alphaLaunch).toBeDefined();
+    expect((alphaLaunch?.payload as Record<string, unknown>).projectId).toBe("proj-a1");
+    expect((alphaLaunch?.payload as Record<string, unknown>).modelSelection).toEqual({
+      instanceId: "codex-pool",
+      model: "gpt-5",
+    });
+
+    // 3. Unknown project fails with clear 400 listing available projects
+    const unknownRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "DoesNotExist",
+        title: "Missing project",
+      }),
+    });
+    expect(unknownRes.status).toBe(400);
+    const unknownBody = (await unknownRes.json()) as { error: string };
+    expect(unknownBody.error).toContain("DoesNotExist");
+    expect(unknownBody.error).toContain("Available projects:");
+    expect(unknownBody.error).toContain("AiSwitcher (proj-b1, node-b)");
+
+    // 4. Ambiguous project name across environments fails with 400 listing both matches
+    const ambiguousRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "SharedName",
+        title: "Ambiguous project",
+      }),
+    });
+    expect(ambiguousRes.status).toBe(400);
+    const ambiguousBody = (await ambiguousRes.json()) as { error: string };
+    expect(ambiguousBody.error).toContain("matched multiple projects");
+    expect(ambiguousBody.error).toContain("proj-shared-a");
+    expect(ambiguousBody.error).toContain("proj-shared-b");
+  });
+
+  test("extractT3RpcErrorMessage surfaces nested Effect-TS Exit.Failure/Defect causes and redacts secrets", () => {
+    // Effect v4 Cause with failures array
+    const v4Frame = {
+      _tag: "Exit",
+      requestId: "1",
+      exit: {
+        _tag: "Failure",
+        cause: {
+          failures: [
+            {
+              _tag: "Fail",
+              error: {
+                _tag: "ParseError",
+                message: 'Expected "root", got "project_root" for workspaceStrategy.type',
+              },
+            },
+          ],
+        },
+      },
+    };
+    expect(extractT3RpcErrorMessage(v4Frame, "orchestration.launchThread")).toBe(
+      'T3 RPC orchestration.launchThread failed: Expected "root", got "project_root" for workspaceStrategy.type',
+    );
+
+    // Effect Die defect with bearer token and wsTicket that must be redacted
+    const dieFrame = {
+      _tag: "Exit",
+      requestId: "1",
+      exit: {
+        _tag: "Failure",
+        cause: {
+          _tag: "Die",
+          defect: {
+            message:
+              "Upstream rejected Bearer SYNTHETIC_FIXTURE_secret_token and wsTicket=SYNTHETIC_FIXTURE_ticket_123",
+          },
+        },
+      },
+    };
+    const dieMsg = extractT3RpcErrorMessage(dieFrame, "orchestration.dispatchCommand");
+    expect(dieMsg).toContain("T3 RPC orchestration.dispatchCommand failed:");
+    expect(dieMsg).toContain("Bearer [redacted]");
+    expect(dieMsg).toContain("wsTicket=[redacted]");
+    expect(dieMsg).not.toContain("SYNTHETIC_FIXTURE_secret_token");
+    expect(dieMsg).not.toContain("SYNTHETIC_FIXTURE_ticket_123");
+
+    // Top-level Defect frame
+    const defectFrame = {
+      _tag: "Defect",
+      defect: "missing required field createdBy",
+    };
+    expect(extractT3RpcErrorMessage(defectFrame, "orchestration.dispatchCommand")).toBe(
+      "T3 RPC orchestration.dispatchCommand failed: missing required field createdBy",
+    );
+
+    // Quoted JSON secrets, quoted key="value" / key='value', and raw JWTs without Bearer prefix
+    const rawJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTWU5USEVUSUNfRklYVFVSRSJ9.SYNTHETIC_FIXTURE_jwt_sig";
+    const quotedFrame = {
+      _tag: "Defect",
+      defect: `Rejected {"token": "SYNTHETIC_FIXTURE_json_tok", "wsTicket": "SYNTHETIC_FIXTURE_json_ticket"} wsTicket="SYNTHETIC_FIXTURE_dq" token='SYNTHETIC_FIXTURE_sq' jwt=${rawJwt}`,
+    };
+    const quotedMsg = extractT3RpcErrorMessage(quotedFrame, "orchestration.dispatchCommand");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_json_tok");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_json_ticket");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_dq");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_sq");
+    expect(quotedMsg).not.toContain("SYNTHETIC_FIXTURE_jwt_sig");
+    expect(quotedMsg).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(quotedMsg).toContain('"token":[redacted]');
+    expect(quotedMsg).toContain('"wsTicket":[redacted]');
+    expect(quotedMsg).toContain("wsTicket=[redacted]");
+    expect(quotedMsg).toContain("token=[redacted]");
+    expect(quotedMsg).toContain("jwt=[redacted]");
+  });
+
+  test("sendT3ThreadMessage returns 404 when every node reports not_found, and thread launch skips disabled providers", async () => {
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/.well-known/t3/environment")) {
+        const isA = url.includes("t3-node-a");
+        return Response.json({
+          environmentId: isA ? "env-a" : "env-b",
+          label: isA ? "node-a" : "node-b",
+          platform: "linux",
+        });
+      }
+      if (url.includes("/api/orchestration/threads/")) {
+        return Response.json({ reason: "thread_not_found" }, { status: 404 });
+      }
+      if (url.includes("/api/orchestration/shell")) {
+        return Response.json({
+          projects: [
+            {
+              id: "proj-only-disabled",
+              title: "DisabledProvProject",
+              workspaceRoot: "/workspace/disabled",
+            },
+          ],
+          threads: [],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      env: {
+        AIS_T3_ENVIRONMENTS: JSON.stringify([
+          {
+            id: "node-a",
+            name: "node-a",
+            apiUrl: "http://t3-node-a.t3-cluster.svc.cluster.local:3773",
+            token: `${T3_TOKEN}-a`,
+          },
+          {
+            id: "node-b",
+            name: "node-b",
+            apiUrl: "http://t3-node-b.t3-cluster.svc.cluster.local:3773",
+            token: `${T3_TOKEN}-b`,
+          },
+        ]),
+      },
+      fetch: mockFetch,
+      t3WsRpcCall: async (_node, tag) => {
+        if (tag === "server.getConfig") {
+          return {
+            providers: [
+              {
+                instanceId: "disabled-provider",
+                enabled: false,
+                installed: true,
+                status: "ready",
+                models: [{ slug: "disabled-model", isDefault: true }],
+              },
+            ],
+          };
+        }
+        throw new Error(`unexpected rpc ${tag}`);
+      },
+    });
+
+    // All nodes return thread_not_found -> HTTP 404 instead of 502 fallback
+    const sendRes = await app.request("/api/voice/t3/threads/thr-missing/messages", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ text: "hello" }),
+    });
+    expect(sendRes.status).toBe(404);
+
+    // Only provider in server.getConfig has enabled: false -> skipped, returns 400 no default model configured
+    const createRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        environmentId: "node-a",
+        projectId: "proj-only-disabled",
+        title: "Disabled provider test",
+      }),
+    });
+    expect(createRes.status).toBe(400);
+    const createBody = (await createRes.json()) as { error: string };
+    expect(createBody.error).toContain("no default model configured");
   });
 
   test("rejects HTML SPA responses instead of silently returning empty environment/thread lists", async () => {
@@ -1219,5 +1577,223 @@ describe("voice console API", () => {
     const threadsBody = (await threadsRes.json()) as { threads: unknown[]; error?: string };
     expect(threadsBody.threads).toEqual([]);
     expect(threadsBody.error).toContain("non-JSON");
+  });
+
+  test("GET/POST/PUT/DELETE /api/voice/agents enforces X-AIS-Console: 1 and persists all fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-api-agents-"));
+    try {
+      const app = makeApp({
+        agentsFilePath: join(dir, "agents.json"),
+      });
+
+      // Initially empty and unseeded
+      const initialRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      expect(initialRes.status).toBe(200);
+      const initialBody = (await initialRes.json()) as {
+        agents: VoiceAgentRecord[];
+        seeded: boolean;
+        backend: string;
+      };
+      expect(initialBody.agents).toEqual([]);
+      expect(initialBody.seeded).toBe(false);
+      expect(initialBody.backend).toBe("file");
+
+      // Missing CSRF header on POST -> 403
+      const csrfPost = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          name: "Grok Reviewer",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Eve",
+        }),
+      });
+      expect(csrfPost.status).toBe(403);
+
+      // Valid POST creates agent with customPrompt and optional fields
+      const createRes = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-grok-reviewer",
+          name: "Grok Reviewer",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Eve",
+          app: "agents-grok",
+          paletteId: "ember",
+          customPrompt: "Keep answers crisp and technical.",
+          systemPrompt: "Prioritize safety.",
+          color: "#f97316",
+          t3EnvironmentId: "env-1",
+          t3ThreadId: "thr-1",
+          sortOrder: 3,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = ((await createRes.json()) as { agent: VoiceAgentRecord }).agent;
+      expect(created.id).toBe("agent-grok-reviewer");
+      expect(created.customPrompt).toBe("Keep answers crisp and technical.");
+      expect(created.systemPrompt).toBe("Prioritize safety.");
+      expect(created.app).toBe("agents-grok");
+      expect(created.t3ThreadId).toBe("thr-1");
+      expect(created.sortOrder).toBe(3);
+
+      // Missing CSRF header on PUT -> 403
+      const csrfPut = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          name: "Renamed",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Ara",
+        }),
+      });
+      expect(csrfPut.status).toBe(403);
+
+      // Valid PUT updates agent using path id
+      const updateRes = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          name: "Grok Reviewer v2",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Ara",
+          paletteId: "ember",
+          customPrompt: "Updated custom instructions.",
+          sortOrder: 1,
+        }),
+      });
+      expect(updateRes.status).toBe(200);
+      const updated = ((await updateRes.json()) as { agent: VoiceAgentRecord }).agent;
+      expect(updated.id).toBe("agent-grok-reviewer");
+      expect(updated.name).toBe("Grok Reviewer v2");
+      expect(updated.voice).toBe("Ara");
+      expect(updated.customPrompt).toBe("Updated custom instructions.");
+
+      // GET reflects updated agent
+      const listRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as { agents: VoiceAgentRecord[] };
+      expect(listBody.agents).toHaveLength(1);
+      expect(listBody.agents[0].name).toBe("Grok Reviewer v2");
+
+      // Missing CSRF header on DELETE -> 403
+      const csrfDel = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "DELETE",
+        headers: authedHeaders(),
+      });
+      expect(csrfDel.status).toBe(403);
+
+      // Valid DELETE removes agent
+      const delRes = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "DELETE",
+        headers: authedHeaders({ "X-AIS-Console": "1" }),
+      });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toEqual({ ok: true, deleted: true });
+
+      const afterDelRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      const afterDelBody = (await afterDelRes.json()) as { agents: VoiceAgentRecord[]; seeded: boolean };
+      expect(afterDelBody.agents).toEqual([]);
+      expect(afterDelBody.seeded).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("POST and PUT /api/voice/agents reject invalid payloads and boundary inputs with HTTP 400", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-api-validation-"));
+    try {
+      const app = makeApp({
+        agentsFilePath: join(dir, "agents.json"),
+      });
+      const valid = {
+        id: "agent-valid",
+        name: "Valid Agent",
+        provider: "grok",
+        model: "grok-voice-realtime",
+        voice: "Eve",
+      };
+      const post = (payload: unknown) =>
+        app.request("/api/voice/agents", {
+          method: "POST",
+          headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+          body: JSON.stringify(payload),
+        });
+
+      // Prompt > 16,000 chars
+      expect((await post({ ...valid, customPrompt: "x".repeat(16_001) })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: "y".repeat(16_001) })).status).toBe(400);
+
+      // Invalid id in body and in PUT path
+      expect((await post({ ...valid, id: "../bad" })).status).toBe(400);
+      const badPut = await app.request("/api/voice/agents/..%2Fbad", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify(valid),
+      });
+      expect(badPut.status).toBe(400);
+
+      // NUL bytes in name, customPrompt, systemPrompt
+      expect((await post({ ...valid, name: "Bad\x00Name" })).status).toBe(400);
+      expect((await post({ ...valid, customPrompt: "Bad\x00Prompt" })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: "Bad\x00System" })).status).toBe(400);
+
+      // Invalid provider
+      expect((await post({ ...valid, provider: "anthropic" })).status).toBe(400);
+      expect((await post({ ...valid, provider: 123 })).status).toBe(400);
+
+      // Non-string / non-number optional fields must fail with 400 instead of being silently dropped
+      expect((await post({ ...valid, app: 123 })).status).toBe(400);
+      expect((await post({ ...valid, paletteId: ["ember"] })).status).toBe(400);
+      expect((await post({ ...valid, customPrompt: { text: "nope" } })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: 42 })).status).toBe(400);
+      expect((await post({ ...valid, color: 999 })).status).toBe(400);
+      expect((await post({ ...valid, t3EnvironmentId: true })).status).toBe(400);
+      expect((await post({ ...valid, t3ThreadId: [] })).status).toBe(400);
+      expect((await post({ ...valid, sortOrder: "first" })).status).toBe(400);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("GET/POST /api/voice/agents returns 503 without leaking connection details when Postgres fails", async () => {
+    const failingStore: VoiceAgentsStore = {
+      backend: "postgres",
+      listVoiceAgents: async () => {
+        throw new Error("postgres://user:SYNTHETIC_FIXTURE@localhost:5432/db connection refused");
+      },
+      upsertVoiceAgent: async () => {
+        throw new Error("postgres://user:SYNTHETIC_FIXTURE@localhost:5432/db timeout");
+      },
+      deleteVoiceAgent: async () => {
+        throw new Error("postgres://user:SYNTHETIC_FIXTURE@localhost:5432/db timeout");
+      },
+    };
+    const app = makeApp({ agentsStore: failingStore });
+
+    const getRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+    expect(getRes.status).toBe(503);
+    const getBody = (await getRes.json()) as { error: string };
+    expect(getBody.error).toBe("voice agents store unavailable");
+    expect(getBody.error).not.toContain("SYNTHETIC_FIXTURE");
+
+    const postRes = await app.request("/api/voice/agents", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        name: "Will Fail",
+        provider: "codex",
+        model: "gpt-realtime-1.5",
+        voice: "alloy",
+      }),
+    });
+    expect(postRes.status).toBe(503);
+    const postBody = (await postRes.json()) as { error: string };
+    expect(postBody.error).toBe("voice agents store unavailable");
   });
 });

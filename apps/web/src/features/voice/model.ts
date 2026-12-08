@@ -97,13 +97,14 @@ export const READ_THREAD_TOOL: VoiceToolDefinition = {
 export const CREATE_THREAD_TOOL: VoiceToolDefinition = {
   name: "create_thread",
   description:
-    "Create a new T3 Code thread in a project. NEVER call this unless the user explicitly asks you to create a thread.",
+    "Create a new T3 Code thread in a project. Accepts a project ID, project name, or org/repo name (or call list_projects first if unsure; never ask the user for a raw project ID). NEVER call this unless the user explicitly asks you to create a thread.",
   parameters: {
     type: "object",
     properties: {
       projectId: {
         type: "string",
-        description: "ID of the T3 project to create the thread in.",
+        description:
+          'T3 project ID, project name, or org/repo name (for example "AiSwitcher" or "ExampleOrg/AiSwitcher").',
       },
       title: {
         type: "string",
@@ -271,6 +272,13 @@ export interface VoiceAgentSlot {
   app?: string;
   paletteId: string;
   customPrompt?: string;
+  systemPrompt?: string;
+  color?: string;
+  t3EnvironmentId?: string;
+  t3ThreadId?: string;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface CanonicalRoomTurn {
@@ -1065,7 +1073,13 @@ export function buildThreadContextPrompt(args: {
     "Keep spoken replies crisp, natural, and concise so everyone in the call can interject freely unless the user asks for deep detail.",
     "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
     "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
+    "When creating a T3 thread, pass the project or repo name directly to create_thread or call list_projects first; never ask the user for a raw project ID.",
   ];
+
+  const systemPrompt = args.activeAgent.systemPrompt?.trim();
+  if (systemPrompt) {
+    lines.push(`Agent system instructions:\n${systemPrompt}`);
+  }
 
   if (peers.length > 0) {
     lines.push(`Other named agents currently in this same room: ${peerNames.join(", ")}.`);

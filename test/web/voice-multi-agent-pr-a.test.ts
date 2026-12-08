@@ -43,6 +43,8 @@ interface VoiceRoomEngineLike {
   disconnectAll(): void;
   interruptAll(): void;
   setPttPressed(pressed: boolean): void;
+  sendUserTextMessage(text: string, preferredAgentId?: string): boolean;
+  triggerAgent(agentId: string, prompt?: string): void;
 }
 
 interface VoiceRoomEngineOptionsLike {
@@ -1351,6 +1353,155 @@ describe("PR A: Automatic WebSocket / WebRTC reconnect with backoff, checkpoint 
     expect(engine.getSnapshot().agents["seat-ara"]?.state).toBe("listening");
     expect(FakeWebSocket.instances).toHaveLength(2);
     expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage uses smart routing, records canonical turns, and recovers after exhausted bot-to-bot discussion", async () => {
+    installFakeBrowser();
+    const { engine } = await createEngineHarness({ userTurnDispatchDelayMs: 25, maxBotToBotTurns: 1 });
+    const ara = makeAgent("seat-ara", "Grok Ara", "grok", { voice: "Ara" });
+    const rex = makeAgent("seat-rex", "Grok Rex", "grok", { voice: "Rex" });
+
+    await engine.joinAgent({ agent: ara, instructions: "Ara", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: rex, instructions: "Rex", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsAra, wsRex] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+    wsRex.emitOpen();
+    wsAra.sent = [];
+    wsRex.sent = [];
+
+    // 1. Multi-mention routes in mention order (Rex first, then Ara) and records canonical turn.
+    expect(engine.sendUserTextMessage("Rex and Ara, compare Redis vs Postgres")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-rex");
+    const canonicalAfterFirst = engine.getCanonicalTranscript();
+    expect(canonicalAfterFirst).toHaveLength(1);
+    expect(canonicalAfterFirst[0]?.text).toBe("Rex and Ara, compare Redis vs Postgres");
+    expect(
+      wsAra.sent.some(
+        (m) =>
+          m.type === "conversation.item.create" &&
+          JSON.stringify(m).includes("[Turn #1 · You]: Rex and Ara, compare Redis vs Postgres"),
+      ),
+    ).toBe(true);
+
+    wsRex.emitJson({ type: "response.output_audio_transcript.done", transcript: "Redis is fast in memory." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    wsAra.emitJson({ type: "response.output_audio_transcript.done", transcript: "Postgres gives durability." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+
+    // 2. Unaddressed follow-up defaults to lastSpeakerId (Ara) without letting Rex jump in.
+    wsAra.sent = [];
+    wsRex.sent = [];
+    expect(engine.sendUserTextMessage("Tell me more about durability.", rex.id)).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    expect(wsRex.sent.some((m) => m.type === "response.create")).toBe(false);
+    wsAra.emitJson({ type: "response.output_audio_transcript.done", transcript: "WAL keeps writes durable." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsRex.sent.some((m) => m.type === "response.create")).toBe(false);
+
+    // 3. Exhaust bot-to-bot discussion (maxBotToBotTurns: 1), then recover cleanly via a typed discussion cue.
+    wsAra.sent = [];
+    wsRex.sent = [];
+    expect(engine.sendUserTextMessage("Discuss this with each other.")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    wsAra.emitJson({ type: "response.output_audio_transcript.done", transcript: "Ara turn 1." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-rex");
+    wsRex.emitJson({ type: "response.output_audio_transcript.done", transcript: "Rex turn 1." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().hopsExhausted).toBe(true);
+
+    // A new typed message resets consecutiveBotTurns / hopsExhausted and starts a fresh discussion.
+    wsAra.sent = [];
+    wsRex.sent = [];
+    expect(engine.sendUserTextMessage("Brainstorm next steps together.")).toBe(true);
+    expect(engine.getSnapshot().hopsExhausted).toBe(false);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
+    engine.disconnectAll();
+  });
+
+  test("authoritative Gemini ear inputTranscription triggers barge-in in a Gemini-only multi-agent room", async () => {
+    installFakeBrowser();
+    const { engine } = await createEngineHarness();
+    const gemA = makeAgent("seat-gem-a", "Gemini Zephyr", "gemini", { voice: "Zephyr" });
+    const gemB = makeAgent("seat-gem-b", "Gemini Puck", "gemini", { voice: "Puck" });
+
+    await engine.joinAgent({ agent: gemA, instructions: "Gem A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gemB, instructions: "Gem B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.emitJson({ setupComplete: {} });
+    wsB.emitJson({ setupComplete: {} });
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Gem B holds the floor and is actively speaking.
+    engine.triggerAgent(gemB.id, "Speak now.");
+    wsB.emitJson({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: makePcmBase64(2400) } }] },
+        outputTranscription: { text: "Here is a long explanation from Puck." },
+      },
+    });
+    expect(engine.getSnapshot().speakingAgentId).toBe(gemB.id);
+    expect(engine.getSnapshot().agents[gemB.id]?.state).toBe("speaking");
+
+    // Authoritative Gemini ear (Gem A) hears user speech -> must barge in and stop Gem B!
+    wsA.emitJson({
+      serverContent: {
+        inputTranscription: { text: "Hold on a second" },
+      },
+    });
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents[gemB.id]?.state).toBe("listening");
+
+    engine.disconnectAll();
+  });
+
+  test("mid-call joinAgent appends canonical checkpoint once on connect and never duplicates it on reconnect", async () => {
+    installFakeBrowser();
+    const { engine } = await createEngineHarness({
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 100,
+      reconnectRandom: () => 0.5,
+    });
+    const ara = makeAgent("seat-ara", "Grok Ara", "grok", { voice: "Ara" });
+    const rex = makeAgent("seat-rex", "Grok Rex", "grok", { voice: "Rex" });
+
+    await engine.joinAgent({ agent: ara, instructions: "Ara base.", micMode: "open", muted: false, roomMode: "round-table" });
+    const wsAra = FakeWebSocket.instances[0]!;
+    wsAra.emitOpen();
+    engine.sendUserTextMessage("First canonical turn.");
+
+    // Mid-call joiner Rex joins with base instructions (no pre-baked canonicalTurns).
+    await engine.joinAgent({ agent: rex, instructions: "Rex base.", micMode: "open", muted: false, roomMode: "round-table" });
+    const wsRex1 = FakeWebSocket.instances[1]!;
+    wsRex1.emitOpen();
+    const initialUpdate = wsRex1.sent.find((m) => m.type === "session.update") as {
+      session: { instructions: string };
+    };
+    const initialCheckpointMatches =
+      initialUpdate.session.instructions.match(/Canonical ordered room transcript \(latest turns\):/g) ?? [];
+    expect(initialCheckpointMatches).toHaveLength(1);
+    expect(initialUpdate.session.instructions).toContain("First canonical turn.");
+
+    // Trigger reconnect for Rex -> must still contain exactly one checkpoint block.
+    wsRex1.emitClose(1006, "drop");
+    await Bun.sleep(60);
+    const wsRex2 = FakeWebSocket.instances[2]!;
+    wsRex2.emitOpen();
+    const reconnectUpdate = wsRex2.sent.find((m) => m.type === "session.update") as {
+      session: { instructions: string };
+    };
+    const reconnectCheckpointMatches =
+      reconnectUpdate.session.instructions.match(/Canonical ordered room transcript \(latest turns\):/g) ?? [];
+    expect(reconnectCheckpointMatches).toHaveLength(1);
 
     engine.disconnectAll();
   });

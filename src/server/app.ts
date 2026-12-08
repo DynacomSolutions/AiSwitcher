@@ -937,6 +937,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   registerVoiceRoutes(app, {
     ...deps.voice,
     env: deps.voice?.env ?? deps.env,
+    ha: deps.voice?.ha ?? Boolean(ha),
     ...(portable && !deps.voice?.adminConfig ? { adminConfig: portable.adminConfig } : {}),
   });
   registerGatewayPoolReset(app, portable?.adminDeps ?? deps.gatewayAutoReset, (status) => {

@@ -1625,3 +1625,47 @@ export interface VoiceCodexOfferResponse {
   model: string;
   voice: string;
 }
+
+export interface VoiceAgentDto {
+  id: string;
+  name: string;
+  provider: VoiceProviderId;
+  model: string;
+  voice: string;
+  app?: string;
+  paletteId: string;
+  customPrompt: string;
+  systemPrompt: string;
+  color?: string;
+  t3EnvironmentId?: string;
+  t3ThreadId?: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceAgentUpsertBody {
+  id?: string;
+  name: string;
+  provider: VoiceProviderId;
+  model: string;
+  voice: string;
+  app?: string;
+  paletteId?: string;
+  customPrompt?: string;
+  systemPrompt?: string;
+  color?: string;
+  t3EnvironmentId?: string;
+  t3ThreadId?: string;
+  sortOrder?: number;
+}
+
+export interface VoiceAgentsResponse {
+  agents: VoiceAgentDto[];
+  seeded?: boolean;
+  backend?: "postgres" | "file";
+}
+
+export interface VoiceAgentResponse {
+  agent: VoiceAgentDto;
+}

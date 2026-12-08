@@ -124,6 +124,16 @@ export function aisVoicePreviewsCacheDir(home: string = homedir()): string {
   return join(aisCacheDir(home), "voice-previews");
 }
 
+/** Persistent local voice data directory (`~/.ais/voice`), used when Postgres is not configured. */
+export function aisVoiceDir(home: string = homedir()): string {
+  return join(aisHome(home), "voice");
+}
+
+/** Persistent local JSON store for saved `/voice` agents when Postgres is not configured. */
+export function aisVoiceAgentsPath(home: string = homedir()): string {
+  return join(aisVoiceDir(home), "agents.json");
+}
+
 /** Machine-local operational state that is neither a cache (safe to delete)
  * nor config: append-only ledgers and similar history. Currently the
  * claude-swap event ledger. */

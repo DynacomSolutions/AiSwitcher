@@ -59,6 +59,7 @@ import usageProjectsAllHistoryBackfill0054 from "./migrations/0054_usage_project
 import usageProjectsMetadataBackfill0055 from "./migrations/0055_usage_projects_metadata_backfill.sql" with { type: "text" };
 import usageHistoricalIngest0056 from "./migrations/0056_usage_historical_ingest.sql" with { type: "text" };
 import usageHistoricalFullGapReconcile0057 from "./migrations/0057_usage_historical_full_gap_reconcile.sql" with { type: "text" };
+import usageHistoricalReconcileVersion0058 from "./migrations/0058_usage_historical_reconcile_version.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -133,6 +134,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0055_usage_projects_metadata_backfill", sql: usageProjectsMetadataBackfill0055 },
   { version: "0056_usage_historical_ingest", sql: usageHistoricalIngest0056 },
   { version: "0057_usage_historical_full_gap_reconcile", sql: usageHistoricalFullGapReconcile0057 },
+  { version: "0058_usage_historical_reconcile_version", sql: usageHistoricalReconcileVersion0058 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
