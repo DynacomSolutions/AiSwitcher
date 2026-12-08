@@ -5,6 +5,7 @@ import {
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
   CALM_SERVER_VAD,
+  computeCaptionHighlight,
   createDefaultAgents,
   deriveGeminiStreamUrl,
   findMentionedAgent,
@@ -13,6 +14,7 @@ import {
   joinTranscriptChunks,
   ROUND_TABLE_COOLDOWN_MS,
   SEND_TO_THREAD_TOOL,
+  truncateTranscriptAtSpokenPosition,
   VOICE_T3_TOOLS,
   type GeminiContentTurn,
   type MicMode,
@@ -47,11 +49,27 @@ interface VoiceRoomEngineLike {
   setPttPressed(pressed: boolean): void;
 }
 
+interface VoicePlaybackProgressLike {
+  agentId: string;
+  spokenMs: number;
+  totalAudioMs: number | null;
+  spokenRatio: number;
+  spokenCharIndex?: number;
+  isSpeaking: boolean;
+}
+
 interface VoiceRoomCallbacksLike {
   onSnapshotChange: (snapshot: VoiceRoomSnapshot) => void;
   onError: (agentId: string, agentName: string, message: string) => void;
   onUserTranscript: (text: string) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
+  onPlaybackProgress?: (progress: VoicePlaybackProgressLike) => void;
+  onAssistantInterrupted?: (
+    agentId: string,
+    truncatedText: string,
+    spokenCharIndex: number,
+    alreadyFinalized: boolean,
+  ) => void;
   onToolSendToThread: (
     agentId: string,
     text: string,
@@ -210,7 +228,7 @@ describe("voice room protocol and helpers", () => {
     ]);
     expect(SEND_TO_THREAD_TOOL.parameters.required).toEqual(["message"]);
     expect(CALM_SERVER_VAD.silence_duration_ms).toBeGreaterThanOrEqual(900);
-    expect(CALM_SERVER_VAD.interrupt_response).toBe(false);
+    expect(CALM_SERVER_VAD.interrupt_response).toBe(true);
 
     const directPrompt = buildThreadContextPrompt({
       activeAgent: agents[0],
@@ -220,6 +238,50 @@ describe("voice room protocol and helpers", () => {
       voiceTranscript: [],
     });
     expect(directPrompt).toContain("Room mode is Direct");
+  });
+
+  test("computeCaptionHighlight splits spoken, active phrase, and upcoming text cleanly on word boundaries", () => {
+    const text = "Here are the fifteen projects currently tracked across your workspace today.";
+
+    // Without ratio or index, renders as fully spoken text without dimming.
+    expect(computeCaptionHighlight(text)).toEqual({
+      spoken: text,
+      active: "",
+      upcoming: "",
+      spokenCharIndex: text.length,
+    });
+
+    // Mid-utterance via spokenRatio highlights a natural phrase without splitting words.
+    const mid = computeCaptionHighlight(text, { spokenRatio: 0.4, isSpeaking: true });
+    expect(mid.spoken + mid.active + mid.upcoming).toBe(text);
+    expect(mid.active.length).toBeGreaterThan(0);
+    expect(mid.spoken.length).toBeGreaterThan(0);
+    expect(mid.upcoming.length).toBeGreaterThan(0);
+    expect(mid.active.trim()).toBe(mid.active);
+
+    // Explicit spokenCharIndex (e.g. SpeechSynthesisUtterance.onboundary) snaps cleanly to the word at that index.
+    const idx = text.indexOf("projects");
+    const exact = computeCaptionHighlight(text, { spokenCharIndex: idx, isSpeaking: true });
+    expect(exact.spoken + exact.active + exact.upcoming).toBe(text);
+    expect(exact.active.startsWith("projects")).toBe(true);
+    expect(exact.spokenCharIndex).toBe(idx);
+
+    // Completed utterance (isSpeaking: false, ratio 1) shows all text as spoken.
+    expect(computeCaptionHighlight(text, { spokenRatio: 1, isSpeaking: false })).toEqual({
+      spoken: text,
+      active: "",
+      upcoming: "",
+      spokenCharIndex: text.length,
+    });
+  });
+
+  test("truncateTranscriptAtSpokenPosition trims unspoken tail on word boundary and marks interruption", () => {
+    const text = "First project is AiSwitcher, second is CloudWarden, third is FileDeck.";
+    const cut = truncateTranscriptAtSpokenPosition(text, 0.35);
+    expect(cut.endsWith("... [interrupted]")).toBe(true);
+    expect(cut).toContain("AiSwitcher");
+    expect(cut).not.toContain("FileDeck");
+    expect(truncateTranscriptAtSpokenPosition(text, 1)).toBe(text);
   });
 });
 
@@ -558,15 +620,27 @@ describe("VoiceRoomEngine", () => {
   const origWebSocket = globalRecord.WebSocket;
   const origRTCPeerConnection = globalRecord.RTCPeerConnection;
   const origFetch = globalRecord.fetch;
+  const origSpeechSynthesisUtterance = globalRecord.SpeechSynthesisUtterance;
 
   let createdContexts: FakeAudioContext[] = [];
   let createdStreams: Array<{ stream: unknown; tracks: FakeTrack[] }> = [];
+  let getUserMediaConstraints: unknown[] = [];
   let getUserMediaImpl: () => Promise<unknown>;
   let nextContextSetup: ((ctx: FakeAudioContext) => void) | null = null;
+  let speechCancelledCount = 0;
+  let spokenUtterances: Array<{
+    text: string;
+    onboundary: ((ev: { charIndex: number }) => void) | null;
+    onend: (() => void) | null;
+    onerror: (() => void) | null;
+  }> = [];
 
   function installFakeBrowser(opts?: { withSpeechRecognition?: boolean }): void {
     createdContexts = [];
     createdStreams = [];
+    getUserMediaConstraints = [];
+    speechCancelledCount = 0;
+    spokenUtterances = [];
     FakeWebSocket.instances = [];
     FakeRTCPeerConnection.instances = [];
     FakeSpeechRecognition.instances = [];
@@ -585,8 +659,26 @@ describe("VoiceRoomEngine", () => {
       }
     }
 
+    class FakeSpeechSynthesisUtterance {
+      text: string;
+      onboundary: ((ev: { charIndex: number }) => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+
     const fakeWindow: Record<string, unknown> = {
       AudioContext: TrackedAudioContext,
+      speechSynthesis: {
+        cancel: () => {
+          speechCancelledCount += 1;
+        },
+        speak: (utt: FakeSpeechSynthesisUtterance) => {
+          spokenUtterances.push(utt);
+        },
+      },
       setTimeout: globalThis.setTimeout.bind(globalThis),
       clearTimeout: globalThis.clearTimeout.bind(globalThis),
       setInterval: globalThis.setInterval.bind(globalThis),
@@ -601,10 +693,18 @@ describe("VoiceRoomEngine", () => {
       configurable: true,
       writable: true,
     });
+    Object.defineProperty(globalThis, "SpeechSynthesisUtterance", {
+      value: FakeSpeechSynthesisUtterance,
+      configurable: true,
+      writable: true,
+    });
     Object.defineProperty(globalThis, "navigator", {
       value: {
         mediaDevices: {
-          getUserMedia: () => getUserMediaImpl(),
+          getUserMedia: (constraints: unknown) => {
+            getUserMediaConstraints.push(constraints);
+            return getUserMediaImpl();
+          },
         },
       },
       configurable: true,
@@ -636,6 +736,11 @@ describe("VoiceRoomEngine", () => {
       configurable: true,
       writable: true,
     });
+    Object.defineProperty(globalThis, "SpeechSynthesisUtterance", {
+      value: origSpeechSynthesisUtterance,
+      configurable: true,
+      writable: true,
+    });
   });
 
   async function createTestEngine(options?: VoiceRoomEngineOptionsLike) {
@@ -645,19 +750,38 @@ describe("VoiceRoomEngine", () => {
     const userTranscripts: string[] = [];
     const assistantTranscripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
     const analysersCalls: Array<{ input: unknown; output: unknown }> = [];
+    const progressEvents: VoicePlaybackProgressLike[] = [];
+    const interruptedEvents: Array<{
+      agentId: string;
+      truncatedText: string;
+      spokenCharIndex: number;
+      alreadyFinalized: boolean;
+    }> = [];
     const engine = new VoiceRoomEngine(
       {
         onSnapshotChange: (snap) => snapshots.push(snap),
         onError: (agentId, agentName, message) => errors.push({ agentId, agentName, message }),
         onUserTranscript: (text) => userTranscripts.push(text),
         onAssistantTranscript: (agentId, text, isFinal) => assistantTranscripts.push({ agentId, text, isFinal }),
+        onPlaybackProgress: (progress) => progressEvents.push(progress),
+        onAssistantInterrupted: (agentId, truncatedText, spokenCharIndex, alreadyFinalized) =>
+          interruptedEvents.push({ agentId, truncatedText, spokenCharIndex, alreadyFinalized }),
         onToolSendToThread: async () => ({ ok: true }),
         onAnalysersReady: (input, output) => analysersCalls.push({ input, output }),
       },
       makeMockApiClient(),
       options,
     );
-    return { engine, snapshots, errors, userTranscripts, assistantTranscripts, analysersCalls };
+    return {
+      engine,
+      snapshots,
+      errors,
+      userTranscripts,
+      assistantTranscripts,
+      analysersCalls,
+      progressEvents,
+      interruptedEvents,
+    };
   }
 
   test("floor arbitration queues concurrent peer and triggerAgent keeps active turn without forced prompt", async () => {
@@ -916,10 +1040,10 @@ describe("VoiceRoomEngine", () => {
     wsA.emitOpen();
     wsB.emitOpen();
 
-    // Verify calmer VAD settings were sent
+    // Verify calmer VAD settings with barge-in enabled were sent
     const setupA = wsA.sent[0] as { session: { turn_detection: { silence_duration_ms: number; interrupt_response: boolean } } };
     expect(setupA.session.turn_detection.silence_duration_ms).toBeGreaterThanOrEqual(900);
-    expect(setupA.session.turn_detection.interrupt_response).toBe(false);
+    expect(setupA.session.turn_detection.interrupt_response).toBe(true);
 
     wsA.sent = [];
     wsB.sent = [];
@@ -1227,6 +1351,140 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
   });
 
+  test("streams full-duplex mic audio to the speaking agent during playback in open-mic mode with AEC enabled", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    const [wsGrok] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGrok.sent = [];
+
+    // Verify AEC, noise suppression, and AGC constraints were requested
+    expect(getUserMediaConstraints[0]).toEqual({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+
+    // Grok starts speaking audio
+    wsGrok.emitJson({ type: "response.output_audio.delta", item_id: "item-1", delta: PCM_SAMPLE_B64 });
+    expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("speaking");
+
+    // Mic frames MUST continue streaming to the speaking agent in open-mic mode for barge-in
+    const proc = createdContexts[0].scriptProcessors[0];
+    proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
+    expect(wsGrok.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("barge-in on speech_started flushes audio, sends conversation.item.truncate with accurate audio_end_ms, and guards response.cancel", async () => {
+    installFakeBrowser();
+    const { engine, interruptedEvents } = await createTestEngine();
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    const [wsGrok] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGrok.sent = [];
+
+    const ctx = createdContexts[0];
+    // Create a 2-second PCM16 buffer at 24kHz (48,000 samples = 96,000 bytes)
+    const twoSecBytes = new Uint8Array(96_000);
+    let binary = "";
+    for (let i = 0; i < twoSecBytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...twoSecBytes.subarray(i, i + 0x8000));
+    }
+    const twoSecPcmB64 = btoa(binary);
+
+    // Case 1: Barge-in while response is STILL actively generating (hasActiveResponse === true)
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.output_item.added", item: { id: "item-active-1", type: "message", role: "assistant" } });
+    wsGrok.emitJson({
+      type: "response.output_audio_transcript.delta",
+      item_id: "item-active-1",
+      delta: "Here are fifteen projects in your workspace: Alpha, Beta, Gamma, Delta, Epsilon.",
+    });
+    wsGrok.emitJson({ type: "response.output_audio.delta", item_id: "item-active-1", delta: twoSecPcmB64 });
+    expect(ctx.bufferSources).toHaveLength(1);
+    expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("speaking");
+
+    // Advance playback clock by 720ms (first chunk started at 0.02s -> 0.72s = 700ms elapsed)
+    ctx.currentTime = 0.72;
+    wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
+
+    // Immediate local playback cutoff + truncate + response.cancel
+    expect(ctx.bufferSources[0].stopped).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("listening");
+    expect(wsGrok.sent).toEqual([
+      {
+        type: "conversation.item.truncate",
+        item_id: "item-active-1",
+        content_index: 0,
+        audio_end_ms: 700,
+      },
+      { type: "response.cancel" },
+    ]);
+    expect(interruptedEvents).toHaveLength(1);
+    expect(interruptedEvents[0].truncatedText).toContain("[interrupted]");
+
+    // Cancelled response completes -> ready for next turn
+    wsGrok.emitJson({ type: "response.done" });
+    wsGrok.sent = [];
+
+    // Case 2: Barge-in AFTER response.done arrived while queued audio is still playing (hasActiveResponse === false)
+    ctx.currentTime = 5.0;
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.output_item.added", item: { id: "item-queued-2", type: "message", role: "assistant" } });
+    wsGrok.emitJson({ type: "response.output_audio.delta", item_id: "item-queued-2", delta: twoSecPcmB64 });
+    wsGrok.emitJson({
+      type: "response.output_audio_transcript.done",
+      item_id: "item-queued-2",
+      transcript: "Listing project one, project two, project three, project four.",
+    });
+    wsGrok.emitJson({ type: "response.done" });
+
+    // Advance 450ms into playback (started at 5.02s -> 5.47s = 450ms elapsed)
+    ctx.currentTime = 5.47;
+    wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
+
+    // Must send conversation.item.truncate WITHOUT response.cancel (since response.done already arrived)
+    expect(ctx.bufferSources[1].stopped).toBe(true);
+    expect(wsGrok.sent).toEqual([
+      {
+        type: "conversation.item.truncate",
+        item_id: "item-queued-2",
+        content_index: 0,
+        audio_end_ms: 450,
+      },
+    ]);
+    expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("listening");
+
+    // Case 3: Manual interruptAll also sends conversation.item.truncate with accurate audio_end_ms
+    wsGrok.sent = [];
+    ctx.currentTime = 10.0;
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.output_audio.delta", item_id: "item-manual-3", delta: twoSecPcmB64 });
+    ctx.currentTime = 10.52;
+    engine.interruptAll();
+    expect(wsGrok.sent).toEqual([
+      {
+        type: "conversation.item.truncate",
+        item_id: "item-manual-3",
+        content_index: 0,
+        audio_end_ms: 500,
+      },
+      { type: "response.cancel" },
+    ]);
+
+    engine.disconnectAll();
+  });
+
   test("Codex Realtime WebRTC only sends response.cancel when a response is active and ignores cancel-race errors", async () => {
     installFakeBrowser();
     const { engine, errors } = await createTestEngine();
@@ -1358,6 +1616,9 @@ describe("VoiceRoomEngine", () => {
     await Bun.sleep(20);
 
     expect(fetchedUrls[0]).toBe("https://voice.example.invalid/ws/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+    expect(spokenUtterances).toHaveLength(1);
+    expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("speaking");
+    spokenUtterances[0].onend?.();
     expect(engine.getSnapshot().agents["agent-gem-obs"]?.state).toBe("listening");
     expect(
       assistantTranscripts.some((t) => t.agentId === "agent-gem-obs" && t.isFinal && t.text === "Hello from Gemini stream!"),
@@ -1615,6 +1876,50 @@ describe("VoiceRoomEngine", () => {
     // Because server confirmed a response IS active, interruptAll must send response.cancel
     engine.interruptAll();
     expect(wsGrok.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("Gemini Live text-only TTS tracks onboundary charIndex and cancels speechSynthesis on barge-in", async () => {
+    installFakeBrowser();
+    const { engine, progressEvents } = await createTestEngine();
+    const gem: VoiceAgentSlot = {
+      id: "agent-gem-tts",
+      name: "Gemini Observer",
+      provider: "gemini",
+      model: "models/proactive-observer-v10",
+      voice: "Aoede",
+      app: "test-app",
+      paletteId: "sapphire",
+    };
+
+    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    const replyText = "Checking the deployment status across eu4 and hq0 right now.";
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: { parts: [{ text: replyText }] },
+        turnComplete: true,
+      },
+    });
+
+    expect(spokenUtterances).toHaveLength(1);
+    expect(spokenUtterances[0].text).toBe(replyText);
+
+    // Fire SpeechSynthesisUtterance.onboundary and verify exact spokenCharIndex is emitted
+    spokenUtterances[0].onboundary?.({ charIndex: 13 });
+    const lastProgress = progressEvents[progressEvents.length - 1];
+    expect(lastProgress?.spokenCharIndex).toBe(13);
+    expect(lastProgress?.isSpeaking).toBe(true);
+
+    // Gemini serverContent.interrupted cancels speechSynthesis immediately and returns to listening
+    const cancelsBefore = speechCancelledCount;
+    wsGem.emitJson({ serverContent: { interrupted: true } });
+    expect(speechCancelledCount).toBeGreaterThan(cancelsBefore);
+    expect(engine.getSnapshot().agents["agent-gem-tts"]?.state).toBe("listening");
 
     engine.disconnectAll();
   });
