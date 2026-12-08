@@ -271,6 +271,8 @@ export interface VoiceTranscriptItem {
 export interface LiveCaptionState {
   speaker?: string;
   agentId?: string;
+  provider?: VoiceProviderId;
+  paletteId?: string;
   text: string;
   isSpeaking?: boolean;
   isInterrupted?: boolean;

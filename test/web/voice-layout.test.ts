@@ -4,10 +4,17 @@ import { join } from "node:path";
 
 import { computeAuraLayout } from "../../apps/web/src/features/voice/aura-layout";
 import { isAgentActiveInRoom, selectActiveAuraAgents } from "../../apps/web/src/features/voice/model";
+import {
+  computeSpeakingVisualiserBars,
+  computeThinkingRipples,
+  orbStateCue,
+  sampleAudioRms,
+} from "../../apps/web/src/features/voice/orb-visuals";
 
 const repoRoot = join(import.meta.dir, "../..");
 const voicePagePath = join(repoRoot, "apps/web/src/pages/voice.tsx");
 const voiceAuraPath = join(repoRoot, "apps/web/src/features/voice/VoiceAuraCanvas.tsx");
+const voiceCallModalPath = join(repoRoot, "apps/web/src/features/voice/VoiceCallModal.tsx");
 const voiceChatFeedPath = join(repoRoot, "apps/web/src/features/voice/VoiceChatFeed.tsx");
 const appShellPath = join(repoRoot, "apps/web/src/components/layout/app-shell.tsx");
 
@@ -158,5 +165,133 @@ describe("voice chat feed flat minimal layout contract", () => {
     expect(feedSource).toContain('data-chat-role="system"');
     expect(feedSource).toContain("flex justify-center");
     expect(feedSource).not.toContain("rounded-full border border-white/8");
+  });
+});
+
+describe("voice call-app flow and Direct/Group removal contract", () => {
+  const voiceSource = readFileSync(voicePagePath, "utf8");
+  const modalSource = readFileSync(voiceCallModalPath, "utf8");
+
+  test("removes Direct/Group toggle, static bottom roster strip, and Call All / Join all", () => {
+    expect(voiceSource).not.toContain("handleToggleRoomMode");
+    expect(voiceSource).not.toContain("roomModeLabel");
+    expect(voiceSource).not.toContain("Join all");
+    expect(voiceSource).not.toContain("Call All");
+    expect(voiceSource).not.toContain('aria-label="Session voice agents"');
+    // Automatic 1-on-1 vs group call derivation from live agent count
+    expect(voiceSource).toContain('joinedAgents.length >= 2 ? "round-table" : "direct"');
+  });
+
+  test("exposes Call, Add (+), and red End Call controls alongside the static centred mic dock", () => {
+    expect(voiceSource).toContain('data-slot="voice-call-button"');
+    expect(voiceSource).toContain('data-slot="voice-end-call-button"');
+    expect(voiceSource).toContain('data-slot="voice-add-to-call-button"');
+    expect(voiceSource).toContain('data-slot="voice-mic-control"');
+    expect(voiceSource).toContain("<VoiceCallModal");
+  });
+
+  test("multi-pick VoiceCallModal supports saved agent selection, inline New Agent form, active-call add, and remove", () => {
+    expect(modalSource).toContain('data-slot="voice-call-modal"');
+    expect(modalSource).toContain('data-slot="voice-call-agent-list"');
+    expect(modalSource).toContain('type="checkbox"');
+    expect(modalSource).toContain('data-slot="voice-call-new-agent-toggle"');
+    expect(modalSource).toContain('data-slot="voice-call-new-agent-form"');
+    expect(modalSource).toContain('data-slot="voice-call-save-agent"');
+    expect(modalSource).toContain('data-slot="voice-call-submit"');
+    expect(modalSource).toContain("Start Call");
+    expect(modalSource).toContain("Add to Call");
+    expect(modalSource).toContain("In call");
+    expect(modalSource).toContain("onRemoveFromCall");
+  });
+
+  test("live captions include prominent provider icon and speaker badge with high-contrast text", () => {
+    expect(voiceSource).toContain('data-slot="voice-caption-speaker"');
+    expect(voiceSource).toContain('data-slot="voice-caption-provider-icon"');
+    expect(voiceSource).toContain("<ProviderIcon provider={captionProvider}");
+  });
+});
+
+describe("voice orb visual states, provider icon, label, and interactive remove", () => {
+  const auraSource = readFileSync(voiceAuraPath, "utf8");
+
+  test("computeThinkingRipples produces concentric ripples radiating outward within safe bounds", () => {
+    const t0 = computeThinkingRipples(0.2, 64, 150, 4);
+    const t1 = computeThinkingRipples(0.9, 64, 150, 4);
+    expect(t0).toHaveLength(4);
+    for (const r of t0) {
+      expect(r.radius).toBeGreaterThanOrEqual(64 * 0.42);
+      expect(r.radius).toBeLessThanOrEqual(150 * 0.96);
+      expect(r.alpha).toBeGreaterThan(0);
+      expect(r.lineWidth).toBeGreaterThan(1);
+    }
+    // Radii advance over phase
+    expect(t0[0].radius).not.toBeCloseTo(t1[0].radius, 3);
+  });
+
+  test("computeSpeakingVisualiserBars produces audio-reactive radial bars extending outward from orb perimeter", () => {
+    const quiet = computeSpeakingVisualiserBars({
+      barCount: 36,
+      baseRadius: 64,
+      maxSafeRadius: 150,
+      audioLevel: 0.05,
+      spectrum: new Array(36).fill(0.05),
+      phase: 1.0,
+    });
+    const loud = computeSpeakingVisualiserBars({
+      barCount: 36,
+      baseRadius: 64,
+      maxSafeRadius: 150,
+      audioLevel: 0.85,
+      spectrum: new Array(36).fill(0.75),
+      phase: 1.0,
+    });
+
+    expect(quiet).toHaveLength(36);
+    expect(loud).toHaveLength(36);
+
+    const avgQuiet = quiet.reduce((s, b) => s + b.length, 0) / quiet.length;
+    const avgLoud = loud.reduce((s, b) => s + b.length, 0) / loud.length;
+    expect(avgLoud).toBeGreaterThan(avgQuiet * 1.8);
+
+    for (const bar of loud) {
+      expect(bar.outerRadius).toBeGreaterThan(bar.innerRadius);
+      expect(bar.outerRadius).toBeLessThanOrEqual(150);
+    }
+  });
+
+  test("sampleAudioRms returns 0 on silence and scales up on active audio waveforms", () => {
+    const buf = new Uint8Array(new ArrayBuffer(64));
+    const silentAnalyser = {
+      getByteTimeDomainData(arr: Uint8Array) {
+        arr.fill(128);
+      },
+    };
+    const loudAnalyser = {
+      getByteTimeDomainData(arr: Uint8Array) {
+        for (let i = 0; i < arr.length; i++) {
+          arr[i] = i % 2 === 0 ? 196 : 60;
+        }
+      },
+    };
+
+    expect(sampleAudioRms(null, buf)).toBe(0);
+    expect(sampleAudioRms(silentAnalyser, buf)).toBe(0);
+    expect(sampleAudioRms(loudAnalyser, buf)).toBeGreaterThan(0.5);
+  });
+
+  test("VoiceAuraCanvas wires thinking ripples, speaking radial bars, provider icon, clear label, and remove popover", () => {
+    expect(auraSource).toContain("computeThinkingRipples");
+    expect(auraSource).toContain("computeSpeakingVisualiserBars");
+    expect(auraSource).toContain("sampleAudioRms");
+    expect(auraSource).toContain('data-slot="voice-orb-icon"');
+    expect(auraSource).toContain("<ProviderIcon");
+    expect(auraSource).toContain('data-slot="voice-orb-label"');
+    expect(auraSource).toContain('data-slot="voice-orb-state-cue"');
+    expect(auraSource).toContain('data-slot="voice-orb-popover"');
+    expect(auraSource).toContain('data-slot="voice-orb-remove"');
+    expect(auraSource).toContain("Remove from call");
+    expect(orbStateCue("thinking")).toBe("Thinking");
+    expect(orbStateCue("speaking")).toBe("Speaking");
+    expect(orbStateCue("listening")).toBe("Listening");
   });
 });
