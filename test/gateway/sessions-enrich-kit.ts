@@ -3,7 +3,7 @@ import { Encrypter, generateIdentity, identityToRecipient } from "age-encryption
 import { advanceSessionIndex, type IndexedKind } from "../../src/cli/sessions/indexer.ts";
 import { linesOfText } from "../../src/cli/sessions/lines.ts";
 import { PartReadError, type PartSource } from "../../src/gateway/sessions/part-reader.ts";
-import type { EnrichBacklog, EnrichCandidate, EnrichWrite, SessionPartRow } from "../../src/gateway/sessions/session-store.ts";
+import { ENRICH_KINDS, type EnrichBacklog, type EnrichCandidate, type EnrichWrite, type SessionPartRow } from "../../src/gateway/sessions/session-store.ts";
 import type { EnrichMetrics, EnrichStore, EnrichErrorKind } from "../../src/gateway/sessions/enrich.ts";
 
 /** Helpers for the session enrichment tests. All data is synthetic. */
@@ -120,15 +120,15 @@ export class FakeStore implements EnrichStore {
     this.calls += 1;
     this.take("enrichQueue");
     return [...this.files.values()]
-      .filter((f) => this.committed(f) > f.indexedBytes && ["claude", "codex"].includes(f.kind) && !skipIds.includes(f.fileId))
-      .sort((a, b) => a.lastIngestAt - b.lastIngestAt || a.fileId - b.fileId)
+      .filter((f) => this.committed(f) > f.indexedBytes && (ENRICH_KINDS as readonly string[]).includes(f.kind) && !skipIds.includes(f.fileId))
+      .sort((a, b) => b.lastIngestAt - a.lastIngestAt || b.fileId - a.fileId)
       .slice(0, limit)
       .map((f) => ({ fileId: f.fileId, generation: f.generation, kind: f.kind, relPath: f.relPath, committedBytes: this.committed(f), indexedBytes: f.indexedBytes, scanState: structuredClone(f.scanState), lastIngestAt: f.lastIngestAt }));
   }
 
   async enrichBacklog(): Promise<EnrichBacklog> {
     this.take("enrichBacklog");
-    const open = [...this.files.values()].filter((f) => this.committed(f) > f.indexedBytes && ["claude", "codex"].includes(f.kind));
+    const open = [...this.files.values()].filter((f) => this.committed(f) > f.indexedBytes && (ENRICH_KINDS as readonly string[]).includes(f.kind));
     return { files: open.length, bytes: open.reduce((n, f) => n + this.committed(f) - f.indexedBytes, 0), oldestIngestAt: open.length ? Math.min(...open.map((f) => f.lastIngestAt)) : null };
   }
 

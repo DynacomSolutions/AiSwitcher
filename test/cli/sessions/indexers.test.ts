@@ -330,7 +330,11 @@ describe("paths and projects", () => {
     expect(projectFromCwd("/srv/repositories/.worktrees/org-a/task-1/repo-x/src/deep")).toBe("org-a/repo-x");
     expect(projectFromCwd("/srv/repositories/.worktrees/org-a/.base/repo-x")).toBe("org-a/repo-x");
     expect(projectFromCwd("/srv/repositories/org-a/repo-x")).toBe("org-a/repo-x");
+    expect(projectFromCwd("/workspace/org-a/repo-x/src")).toBe("org-a/repo-x");
+    expect(projectFromCwd("/srv/projects/org-a/repo-x")).toBe("org-a/repo-x");
+    expect(projectFromCwd("/srv/repos/org-a/repo-x")).toBe("org-a/repo-x");
     expect(projectFromCwd("/srv/repositories/.data/org-a/repo-x")).toBeNull();
+    expect(projectFromCwd("/srv/Projects/repositories/.data/org-a/repo-x")).toBeNull();
     expect(projectFromCwd("/srv/repositories/.worktrees/org-a/task-1")).toBeNull();
     expect(projectFromCwd("/tmp/scratch")).toBeNull();
     expect(projectFromCwd(undefined)).toBeNull();

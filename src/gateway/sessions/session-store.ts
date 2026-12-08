@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { SQL } from "bun";
-import type { SessionIndexFields } from "../../cli/sessions/indexer-shared.ts";
+import { INDEXED_KINDS, type SessionIndexFields } from "../../cli/sessions/indexer.ts";
 
 /**
  * Index of stored session transcripts in Postgres (tables from migration 0014_sessions).
@@ -266,7 +266,7 @@ export interface EnrichWrite {
 }
 
 /** Kinds that have an incremental indexer. Other files stay out of the enrichment queue. */
-export const ENRICH_KINDS = ["claude", "codex"] as const;
+export const ENRICH_KINDS = INDEXED_KINDS;
 
 export interface SessionStoreHooks {
   /** Test seam. Runs inside the ingest transaction after part `index` was inserted. */
@@ -694,8 +694,9 @@ export class SessionStore {
   }
 
   /**
-   * Files with unread bytes (`indexed_bytes < committed_bytes`), oldest ingest first. Only the newest generation of a session counts: readers take that one. `skipIds` leaves out files the
-   * caller backs off from. Only kinds with an indexer are listed.
+   * Files with unread bytes (`indexed_bytes < committed_bytes`), newest ingest first so active sessions are enriched
+   * ahead of historical backlog. Only the newest generation of a session counts: readers take that one. `skipIds`
+   * leaves out files the caller backs off from. Only kinds with an indexer are listed.
    */
   async enrichQueue(limit: number, skipIds: number[] = []): Promise<EnrichCandidate[]> {
     const rows = await this.sql.unsafe(
@@ -703,7 +704,7 @@ export class SessionStore {
          FROM ais_session_file
         WHERE indexed_bytes < committed_bytes AND kind = ANY($1::text[]) AND id <> ALL($2::bigint[])
           AND NOT EXISTS (SELECT 1 FROM ais_session_file n WHERE n.kind = ais_session_file.kind AND n.session_ref = ais_session_file.session_ref AND n.generation > ais_session_file.generation)
-        ORDER BY last_ingest_at, id
+        ORDER BY last_ingest_at DESC, id DESC
         LIMIT $3`,
       [[...ENRICH_KINDS], skipIds, Math.min(Math.max(Math.trunc(limit), 1), 500)],
     );

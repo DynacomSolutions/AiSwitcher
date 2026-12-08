@@ -75,7 +75,7 @@ if (!url && process.env.CI && !optOut) {
       const objects = new FakeObjects();
       const lines = claudeLines(8);
       await ingestLines(store, objects, REL, "f1", lines, 2);
-      await ingestLines(store, objects, "x/other.jsonl", "f2", claudeLines(2), 2, 0, 0, { kind: "grok", sessionRef: "g1" });
+      await ingestLines(store, objects, "x/other.jsonl", "f2", claudeLines(2), 2, 0, 0, { kind: "unknown-tool", sessionRef: "u1" });
 
       const queue = await store.enrichQueue(10);
       expect(queue.map((c) => [c.relPath, c.kind, c.indexedBytes])).toEqual([[REL, "claude", 0]]);
