@@ -161,6 +161,7 @@ async function boot(
     creds?: GatewayHooks["creds"];
     setupTimeoutMs?: number;
     streamVoiceReadyGraceMs?: number;
+    streamVoiceTurnIdleMs?: number;
   } = {},
 ) {
   await store.putApp({ ...geminiApp, ...over.app });
@@ -199,6 +200,7 @@ async function boot(
       endpoint: `http://127.0.0.1:${h2Port}`,
       setupTimeoutMs: over.setupTimeoutMs ?? 5_000,
       ...(over.streamVoiceReadyGraceMs !== undefined ? { streamVoiceReadyGraceMs: over.streamVoiceReadyGraceMs } : {}),
+      ...(over.streamVoiceTurnIdleMs !== undefined ? { streamVoiceTurnIdleMs: over.streamVoiceTurnIdleMs } : {}),
     },
   };
 
@@ -1172,7 +1174,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
     };
 
-    const g = await boot(token);
+    const g = await boot(token, { streamVoiceTurnIdleMs: 30 });
     const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
       "x-goog-api-key": token.value,
     });
@@ -1317,6 +1319,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     const g = await boot(token, {
       setupTimeoutMs: 5_000,
       streamVoiceReadyGraceMs: 40,
+      streamVoiceTurnIdleMs: 30,
     });
     const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
       "x-goog-api-key": token.value,
@@ -1542,5 +1545,134 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     } finally {
       logSpy.mockRestore();
     }
+  });
+
+  test("StreamVoice does not fire turnComplete on per-chunk audio_timing, deduplicates user_speech, and cancels turnComplete on clear_audio", async () => {
+    const token = { value: "" };
+    streamHandler = (stream) => {
+      const splitter = new GrpcFrameSplitter();
+      let sentListening = false;
+      let turnIndex = 0;
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          if (req.setup && !sentListening) {
+            sentListening = true;
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+          } else if (req.micAudio) {
+            turnIndex += 1;
+            if (turnIndex === 1) {
+              // Interim + final + duplicate final user_speech: only one final inputTranscription should be emitted.
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ userSpeech: { text: "Hello", seq: 1, interim: true } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ userSpeech: { text: "Hello there.", seq: 1, interim: false } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ userSpeech: { text: "Hello there.", seq: 1, interim: false } })));
+              // Multi-chunk assistant reply with 5 audio_timing frames and 2 voice_audio chunks.
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceTranscript: { text: "Hello to ", seq: 1, audioMs: 120 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ audioTiming: { seq: 1, audioMs: 120, playbackSpeed: 1.0 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ audioTiming: { seq: 1, audioMs: 240, playbackSpeed: 1.0 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceAudio: new Uint8Array([1, 2, 3, 4]) })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ audioTiming: { seq: 1, audioMs: 360, playbackSpeed: 1.0 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceTranscript: { text: "you!", seq: 1, audioMs: 480 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceAudio: new Uint8Array([5, 6, 7, 8]) })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ audioTiming: { seq: 1, audioMs: 480, playbackSpeed: 1.0 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ audioTiming: { seq: 1, audioMs: 520, playbackSpeed: 1.0 } })));
+            } else {
+              // Second turn is interrupted by clear_audio before idle settle: must emit interrupted, not turnComplete.
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceTranscript: { text: "Wait...", seq: 2, audioMs: 80 } })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceAudio: new Uint8Array([9, 10]) })));
+              stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ clearAudio: true })));
+            }
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token, { streamVoiceTurnIdleMs: 50 });
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    });
+
+    ws.send(JSON.stringify({ setup: { model: GEMINI_LIVE_NATIVE_VOICE_MODEL } }));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("setupComplete timeout")), 2_000);
+      const check = () => {
+        if (received.some((m) => m.setupComplete !== undefined)) {
+          clearTimeout(timer);
+          resolve();
+        } else setTimeout(check, 10);
+      };
+      check();
+    });
+
+    ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: Buffer.from([1, 2, 3, 4]).toString("base64") }],
+        },
+      }),
+    );
+
+    // Wait for the single idle-settled turnComplete after all chunks arrive.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("turnComplete timeout")), 2_000);
+      const check = () => {
+        if (received.some((m) => (m.serverContent as Record<string, unknown> | undefined)?.turnComplete === true)) {
+          clearTimeout(timer);
+          resolve();
+        } else setTimeout(check, 10);
+      };
+      check();
+    });
+
+    const inputTrans = received.filter(
+      (m) => (m.serverContent as Record<string, unknown> | undefined)?.inputTranscription !== undefined,
+    );
+    expect(inputTrans).toEqual([
+      { serverContent: { inputTranscription: { text: "Hello there.", finished: true } } },
+    ]);
+
+    const outputTrans = received.filter(
+      (m) => (m.serverContent as Record<string, unknown> | undefined)?.outputTranscription !== undefined,
+    );
+    expect(outputTrans).toEqual([
+      { serverContent: { outputTranscription: { text: "Hello to " } } },
+      { serverContent: { outputTranscription: { text: "you!" } } },
+    ]);
+
+    const audioTurns = received.filter(
+      (m) => (m.serverContent as Record<string, unknown> | undefined)?.modelTurn !== undefined,
+    );
+    expect(audioTurns).toHaveLength(2);
+
+    const turnCompletes = received.filter(
+      (m) => (m.serverContent as Record<string, unknown> | undefined)?.turnComplete === true,
+    );
+    expect(turnCompletes).toHaveLength(1);
+    // turnComplete must arrive AFTER both audio chunks and both transcript chunks.
+    expect(received.at(-1)).toEqual({ serverContent: { turnComplete: true } });
+
+    // Trigger second turn that gets barged in via clear_audio.
+    const beforeSecond = received.length;
+    ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: Buffer.from([5, 6, 7, 8]).toString("base64") }],
+        },
+      }),
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    const secondFrames = received.slice(beforeSecond);
+    expect(secondFrames.some((m) => (m.serverContent as Record<string, unknown> | undefined)?.interrupted === true)).toBe(true);
+    expect(secondFrames.some((m) => (m.serverContent as Record<string, unknown> | undefined)?.turnComplete === true)).toBe(false);
+    ws.close();
   });
 });
