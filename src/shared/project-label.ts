@@ -97,37 +97,53 @@ export function codexProjectArgs(configText: string | undefined, provider = "ais
   return ["-c", `model_providers.${provider}.env_http_headers={"${PROJECT_HEADER}"="${PROJECT_SENT_ENV}"}`];
 }
 
+/** Tools whose SDKs read `ANTHROPIC_CUSTOM_HEADERS` when routed through the AIS gateway. */
+const ANTHROPIC_HEADER_TOOLS = new Set(["claude", "pi", "opencode", "kimi", "zai"]);
+/** Non-Claude/Codex wrapped CLIs that carry `AIS_PROJECT_HEADER_VALUE` when routed through the AIS gateway. */
+const GATEWAY_HEADER_ENV_TOOLS = new Set(["grok", "kimi", "zai", "opencode", "pi"]);
+
 /**
  * What a launch adds so gateway traffic carries the label, and removes so a provider never sees it. The label goes to the gateway only:
- * Claude needs a gateway-routed folder, Codex needs the gateway provider in the folder's `config.toml`. On EVERY Claude launch the wrapper's own
- * header line is first removed from the inherited `ANTHROPIC_CUSTOM_HEADERS` (a parent's label never leaks to a provider or to another
- * repository), then added again only for a routed launch with a label. An env value of undefined unsets the variable.
+ * Claude needs a gateway-routed folder (`claudeRouted` or `gatewayRouted`), Codex needs the gateway provider in the folder's `config.toml`,
+ * and other wrapped CLIs (`grok`, `kimi`, `zai`, `opencode`, `pi`) need `gatewayRouted`. On EVERY launch the wrapper's own header line is
+ * first removed from the inherited `ANTHROPIC_CUSTOM_HEADERS` (a parent's label never leaks to a provider or to another repository), then
+ * added again only for a gateway-routed launch with a label. An env value of undefined unsets the variable.
  */
 export function projectLaunchAdditions(input: {
   tool: string;
   label: string | undefined;
   /** Claude: the folder sends its traffic to the AIS gateway. */
   claudeRouted?: boolean;
+  /** Non-Claude/Codex wrapped CLIs (`grok`, `kimi`, `zai`, `opencode`, `pi`): the folder sends its traffic to the AIS gateway. */
+  gatewayRouted?: boolean;
   /** Codex: the text of the folder's `config.toml`, when it could be read. */
   codexConfig?: string | undefined;
   env?: Record<string, string | undefined>;
 }): { env: Record<string, string | undefined>; args: string[] } {
+  const env = input.env ?? process.env;
   if (input.tool === "claude") {
-    const inherited = (input.env ?? process.env).ANTHROPIC_CUSTOM_HEADERS;
-    const merged = claudeProjectHeaders(input.claudeRouted === true ? input.label : undefined, inherited);
+    const inherited = env.ANTHROPIC_CUSTOM_HEADERS;
+    const routed = input.claudeRouted === true || input.gatewayRouted === true;
+    const merged = claudeProjectHeaders(routed ? input.label : undefined, inherited);
     return { env: merged === inherited ? {} : { ANTHROPIC_CUSTOM_HEADERS: merged }, args: [] };
   }
-  // Every other tool: a Claude parent left its label in the inherited value, and the pi bundle (an Anthropic SDK client) sends each line of
-  // it as a request header, to a provider when the login is direct. So the wrapper's own line is removed here too, and the variable is
-  // unset when no line remains. The caller's other lines stay.
-  const env = input.env ?? process.env;
   const out: Record<string, string | undefined> = {};
   const headers = env.ANTHROPIC_CUSTOM_HEADERS;
-  const cleaned = claudeProjectHeaders(undefined, headers);
-  if (cleaned !== headers) out.ANTHROPIC_CUSTOM_HEADERS = cleaned;
-  // The Codex header variable of a parent is never passed on: only a Codex launch that sets the `-c` override gets one, with its own label.
-  const args = input.tool === "codex" && input.label !== undefined ? codexProjectArgs(input.codexConfig) : [];
-  if (args.length > 0) out[PROJECT_SENT_ENV] = input.label;
+  if (input.tool === "codex") {
+    const cleaned = claudeProjectHeaders(undefined, headers);
+    if (cleaned !== headers) out.ANTHROPIC_CUSTOM_HEADERS = cleaned;
+    // The Codex header variable of a parent is never passed on: only a Codex launch that sets the `-c` override gets one, with its own label.
+    const args = input.label !== undefined ? codexProjectArgs(input.codexConfig) : [];
+    if (args.length > 0) out[PROJECT_SENT_ENV] = input.label;
+    else if (env[PROJECT_SENT_ENV] !== undefined) out[PROJECT_SENT_ENV] = undefined;
+    return { env: out, args };
+  }
+  const routed = input.gatewayRouted === true && input.label !== undefined;
+  const nextHeaders = routed && ANTHROPIC_HEADER_TOOLS.has(input.tool)
+    ? claudeProjectHeaders(input.label, headers)
+    : claudeProjectHeaders(undefined, headers);
+  if (nextHeaders !== headers) out.ANTHROPIC_CUSTOM_HEADERS = nextHeaders;
+  if (routed && GATEWAY_HEADER_ENV_TOOLS.has(input.tool)) out[PROJECT_SENT_ENV] = input.label;
   else if (env[PROJECT_SENT_ENV] !== undefined) out[PROJECT_SENT_ENV] = undefined;
-  return { env: out, args };
+  return { env: out, args: [] };
 }

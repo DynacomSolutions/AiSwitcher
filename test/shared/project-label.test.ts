@@ -183,3 +183,35 @@ describe("a parent's label never reaches a provider through another tool", () =>
     expect(got.env.AIS_PROJECT_HEADER_VALUE).toBe("acme/widget");
   });
 });
+
+describe("gateway-routed non-Claude/Codex wrapped CLIs inject X-AIS-Project", () => {
+  for (const tool of ["pi", "opencode", "kimi", "zai"]) {
+    test(`${tool}: injects ANTHROPIC_CUSTOM_HEADERS and AIS_PROJECT_HEADER_VALUE when gatewayRouted is true`, () => {
+      const got = projectLaunchAdditions({
+        tool,
+        label: "acme/widget",
+        gatewayRouted: true,
+        env: { ANTHROPIC_CUSTOM_HEADERS: "X-Own: 1\nX-AIS-Project: outer/repo" },
+      });
+      expect(got.env).toEqual({
+        ANTHROPIC_CUSTOM_HEADERS: "X-Own: 1\nX-AIS-Project: acme/widget",
+        AIS_PROJECT_HEADER_VALUE: "acme/widget",
+      });
+      expect(got.args).toEqual([]);
+    });
+  }
+
+  test("grok: sets AIS_PROJECT_HEADER_VALUE when gatewayRouted is true and strips leaked Anthropic header", () => {
+    const got = projectLaunchAdditions({
+      tool: "grok",
+      label: "acme/widget",
+      gatewayRouted: true,
+      env: { ANTHROPIC_CUSTOM_HEADERS: "X-Own: 1\nX-AIS-Project: outer/repo" },
+    });
+    expect(got.env).toEqual({
+      ANTHROPIC_CUSTOM_HEADERS: "X-Own: 1",
+      AIS_PROJECT_HEADER_VALUE: "acme/widget",
+    });
+    expect(got.args).toEqual([]);
+  });
+});
