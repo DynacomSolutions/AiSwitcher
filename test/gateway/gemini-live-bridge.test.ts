@@ -9,6 +9,7 @@ import {
   encodeStreamVoiceResponse,
   GrpcFrameSplitter,
   ProtoWriter,
+  STREAM_VOICE_BACKEND_LOCAL,
   STREAM_VOICE_STATE,
 } from "../../src/gateway/gemini-live-proto.ts";
 import {
@@ -20,6 +21,8 @@ import {
   GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS,
   GEMINI_LIVE_NATIVE_VOICE_MODEL,
   GEMINI_LIVE_STREAM_VOICE_GRPC_PATH,
+  GEMINI_LIVE_STREAM_VOICE_USER_AGENT,
+  GEMINI_LIVE_STREAM_VOICE_VERSION,
   isGeminiLiveHeld,
   isGeminiLiveInvalidModelError,
   isGeminiLiveTextOnlyModelError,
@@ -1214,11 +1217,19 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(grpcCalls).toHaveLength(1);
     expect(grpcCalls[0]!.path).toBe("/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoice");
     expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_STREAM_VOICE_GRPC_PATH);
+    expect(grpcCalls[0]!.headers["user-agent"]).toBe(GEMINI_LIVE_STREAM_VOICE_USER_AGENT);
+    expect(grpcCalls[0]!.headers["user-agent"]).toBe(
+      "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer) grpc-go/1.87.0-dev",
+    );
     expect(grpcCalls[0]!.headers["x-aicode-account-track"]).toBe("consumer");
     expect(svRequests[0]!.setup?.voice).toBe("Zephyr");
     expect(svRequests[0]!.setup?.sampleRateHertz).toBe(16_000);
+    expect(svRequests[0]!.setup?.clientVersion).toBe(GEMINI_LIVE_STREAM_VOICE_VERSION);
+    expect(svRequests[0]!.setup?.clientVersion).toBe("2.39.0");
+    expect(svRequests[0]!.setup?.languageServerVersion).toBe("2.39.0");
+    expect(svRequests[0]!.setup?.backend).toBe(STREAM_VOICE_BACKEND_LOCAL);
     expect(svRequests[0]!.setup?.personaInstructions).toBe("Be helpful.");
-    expect(svRequests[0]!.setup?.hostedOnProxy).toBe(true);
+    expect(svRequests[0]!.setup?.hostedOnProxy).toBeUndefined();
     expect(svRequests.some((r) => r.languageServerReply?.callId === 99)).toBe(true);
     expect(svRequests.some((r) => r.micAudio && r.micAudio.byteLength === 4 && r.micSeq === 1)).toBe(true);
 

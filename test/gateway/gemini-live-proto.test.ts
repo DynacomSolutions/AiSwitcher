@@ -17,6 +17,7 @@ import {
   GrpcFrameSplitter,
   ProtoWriter,
   readVarint,
+  STREAM_VOICE_BACKEND_LOCAL,
   STREAM_VOICE_BACKEND_REMOTE_AICODE,
   STREAM_VOICE_STATE,
   WireType,
@@ -479,17 +480,19 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
   });
 
   test("StreamVoice request and response frames round-trip cleanly", () => {
+    expect(STREAM_VOICE_BACKEND_LOCAL).toBe(1);
+    expect(STREAM_VOICE_BACKEND_REMOTE_AICODE).toBe(2);
+
     const setupBytes = encodeStreamVoiceSetup({
       cascadeId: "casc-SYNTHETIC_FIXTURE",
       voice: "Zephyr",
       sampleRateHertz: 16_000,
       playbackSpeed: 1.0,
       sendsUserTranscript: false,
-      clientVersion: "1.5.20",
-      languageServerVersion: "1.5.20",
-      backend: STREAM_VOICE_BACKEND_REMOTE_AICODE,
+      clientVersion: "2.39.0",
+      languageServerVersion: "2.39.0",
+      backend: STREAM_VOICE_BACKEND_LOCAL,
       callId: "call-SYNTHETIC_FIXTURE",
-      hostedOnProxy: true,
       agentName: "Gemini Live",
       personaInstructions: "Be concise.",
     });
@@ -499,14 +502,14 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
       voice: "Zephyr",
       sampleRateHertz: 16_000,
       playbackSpeed: 1.0,
-      clientVersion: "1.5.20",
-      languageServerVersion: "1.5.20",
-      backend: STREAM_VOICE_BACKEND_REMOTE_AICODE,
+      clientVersion: "2.39.0",
+      languageServerVersion: "2.39.0",
+      backend: STREAM_VOICE_BACKEND_LOCAL,
       callId: "call-SYNTHETIC_FIXTURE",
-      hostedOnProxy: true,
       agentName: "Gemini Live",
       personaInstructions: "Be concise.",
     });
+    expect(decodedSetup.setup?.hostedOnProxy).toBeUndefined();
 
     const pcm = new Uint8Array([1, 2, 3, 4, 5, 6]);
     const micDecoded = decodeStreamVoiceRequest(encodeStreamVoiceMicAudio(pcm, 7));
