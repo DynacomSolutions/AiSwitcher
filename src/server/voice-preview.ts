@@ -9,8 +9,20 @@ export const VOICE_PREVIEW_SAMPLE_RATE = 24_000;
 export const VOICE_PREVIEW_CHANNELS = 1;
 export const VOICE_PREVIEW_BITS_PER_SAMPLE = 16;
 export const VOICE_PREVIEW_HEADER_BYTES = 44;
-export const VOICE_PREVIEW_DEFAULT_TIMEOUT_MS = 12_000;
+export const VOICE_PREVIEW_DEFAULT_TIMEOUT_MS = 20_000;
+export const GEMINI_PREVIEW_SILENCE_INTERVAL_MS = 200;
+/** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) to keep StreamVoice audio-clocked turns advancing. */
+export const GEMINI_PREVIEW_SILENCE_100MS_BASE64 = Buffer.from(new Uint8Array(3_200)).toString("base64");
 const MAX_PREVIEW_PCM_BYTES = 4 * 1024 * 1024;
+
+type PreviewStage = "connecting" | "awaiting-setup-complete" | "awaiting-audio" | "streaming-audio";
+
+interface VoicePreviewAttempt {
+  url: string;
+  headers: Record<string, string>;
+  protocols?: string[];
+  codexWire?: "ga" | "beta-v1";
+}
 
 const PREVIEW_SYSTEM_INSTRUCTION =
   "You are recording a short voice sample. Say the requested sentence naturally, verbatim, and nothing else.";
@@ -181,40 +193,94 @@ function extractErrorMessage(payload: Record<string, unknown>, fallback: string)
   return fallback;
 }
 
-/**
- * Synthesises a preview clip through the real gateway WebSocket realtime/live endpoint
- * for Codex, Grok, or Gemini (Antigravity native StreamVoice gRPC bridge).
- */
-export async function synthesizeVoicePreviewViaGateway(
+function extractWsErrorDetail(event: Event): string | undefined {
+  const e = event as { message?: unknown; error?: { message?: unknown } };
+  const raw =
+    typeof e.message === "string" && e.message.trim()
+      ? e.message.trim()
+      : typeof e.error?.message === "string" && e.error.message.trim()
+        ? e.error.message.trim()
+        : undefined;
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/((?:wss?|https?):\/\/[^\s'"?]+)\?[^\s'"]*/gi, "$1")
+    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
+    .replace(/\baisg_[\w.-]+/gi, "<token>")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned ? cleaned.slice(0, 180) : undefined;
+}
+
+function buildPreviewAttempts(
   req: VoicePreviewSynthesizeRequest,
   gateway: VoicePreviewGatewayContext,
-  opts: { timeoutMs?: number; connectWebSocket?: ConnectPreviewWebSocket } = {},
-): Promise<Uint8Array> {
-  const timeoutMs = opts.timeoutMs ?? VOICE_PREVIEW_DEFAULT_TIMEOUT_MS;
-  const connectWs = opts.connectWebSocket ?? defaultConnectWebSocket;
-  const sampleText = voicePreviewSampleText(req.voice);
+): VoicePreviewAttempt[] {
   const wsBase = toWebSocketBase(gateway.proxyUrl);
   const appSegment = encodeURIComponent(gateway.app.name);
+  const authHeader = { authorization: `Bearer ${gateway.token}` };
 
-  let wsUrl: string;
   if (req.provider === "codex") {
-    wsUrl = `${wsBase}/${appSegment}/v1/realtime?model=${encodeURIComponent(req.spec.defaultModel)}`;
-  } else if (req.provider === "grok") {
-    wsUrl = `${wsBase}/${appSegment}/xai/v1/realtime`;
-  } else {
-    wsUrl = `${wsBase}/${appSegment}/v1beta/live`;
+    const modelQuery = `model=${encodeURIComponent(req.spec.defaultModel)}`;
+    return [
+      {
+        // ChatGPT Codex backend strips /v1 (matching POST /backend-api/codex/realtime/calls).
+        url: `${wsBase}/${appSegment}/realtime?${modelQuery}`,
+        headers: authHeader,
+        codexWire: "ga",
+      },
+      {
+        url: `${wsBase}/${appSegment}/realtime?${modelQuery}`,
+        headers: { ...authHeader, "openai-beta": "realtime=v1" },
+        codexWire: "beta-v1",
+      },
+      {
+        url: `${wsBase}/${appSegment}/v1/realtime?${modelQuery}`,
+        headers: { ...authHeader, "openai-beta": "realtime=v1" },
+        codexWire: "beta-v1",
+      },
+    ];
   }
+  if (req.provider === "grok") {
+    return [{ url: `${wsBase}/${appSegment}/xai/v1/realtime`, headers: authHeader }];
+  }
+  return [{ url: `${wsBase}/${appSegment}/v1beta/live`, headers: authHeader }];
+}
 
-  return await new Promise<Uint8Array>((resolve, reject) => {
+interface SingleAttemptOutcome {
+  wav?: Uint8Array;
+  error?: Error;
+  retryableHandshake?: boolean;
+}
+
+function runPreviewAttempt(
+  req: VoicePreviewSynthesizeRequest,
+  attempt: VoicePreviewAttempt,
+  sampleText: string,
+  connectWs: ConnectPreviewWebSocket,
+  timeoutMs: number,
+  geminiSilenceIntervalMs: number,
+): Promise<SingleAttemptOutcome> {
+  return new Promise<SingleAttemptOutcome>((resolve) => {
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
     let sampleRate = VOICE_PREVIEW_SAMPLE_RATE;
     let settled = false;
+    let opened = false;
     let turnSent = false;
+    let stage: PreviewStage = "connecting";
+    let silenceTimer: ReturnType<typeof setInterval> | undefined;
     let ws: WebSocket;
+
+    const stopSilencePulses = () => {
+      if (silenceTimer !== undefined) {
+        clearInterval(silenceTimer);
+        silenceTimer = undefined;
+      }
+    };
 
     const cleanup = (closeReason?: string) => {
       clearTimeout(timer);
+      stopSilencePulses();
       if (ws) {
         try {
           if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -226,11 +292,11 @@ export async function synthesizeVoicePreviewViaGateway(
       }
     };
 
-    const fail = (err: Error) => {
+    const fail = (err: Error, retryableHandshake = false) => {
       if (settled) return;
       settled = true;
       cleanup("error");
-      reject(err);
+      resolve({ error: err, retryableHandshake });
     };
 
     const finish = () => {
@@ -238,20 +304,24 @@ export async function synthesizeVoicePreviewViaGateway(
       settled = true;
       cleanup("done");
       if (chunks.length === 0 || totalBytes === 0) {
-        reject(new HttpError(502, `voice preview produced no audio for ${req.provider} ${req.voice}`));
+        resolve({ error: new HttpError(502, `voice preview produced no audio for ${req.provider} ${req.voice}`) });
         return;
       }
-      resolve(encodePcm16Wav(concatUint8Arrays(chunks), sampleRate, VOICE_PREVIEW_CHANNELS));
+      resolve({ wav: encodePcm16Wav(concatUint8Arrays(chunks), sampleRate, VOICE_PREVIEW_CHANNELS) });
     };
 
     const timer = setTimeout(() => {
-      fail(new HttpError(504, `voice preview timed out after ${Math.round(timeoutMs / 1000)}s`));
+      if (totalBytes > 0) {
+        finish();
+        return;
+      }
+      fail(new HttpError(504, `voice preview timed out after ${Math.round(timeoutMs / 1000)}s (${req.provider}, stage=${stage})`));
     }, timeoutMs);
 
     try {
-      ws = connectWs(wsUrl, { authorization: `Bearer ${gateway.token}` });
+      ws = connectWs(attempt.url, attempt.headers, attempt.protocols);
     } catch (err) {
-      fail(new HttpError(502, err instanceof Error ? err.message : "failed to open voice preview socket"));
+      fail(new HttpError(502, err instanceof Error ? err.message : "failed to open voice preview socket"), true);
       return;
     }
 
@@ -263,9 +333,31 @@ export async function synthesizeVoicePreviewViaGateway(
       }
     };
 
+    const startGeminiSilencePulses = () => {
+      if (geminiSilenceIntervalMs <= 0 || silenceTimer !== undefined) return;
+      silenceTimer = setInterval(() => {
+        if (settled || totalBytes > 0 || ws.readyState !== WebSocket.OPEN) {
+          stopSilencePulses();
+          return;
+        }
+        sendJson({
+          realtimeInput: {
+            mediaChunks: [
+              {
+                mimeType: "audio/pcm;rate=16000",
+                data: GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+              },
+            ],
+          },
+        });
+      }, geminiSilenceIntervalMs);
+    };
+
     const appendPcm = (b64: string) => {
       const bytes = decodeBase64(b64);
       if (bytes.byteLength === 0) return;
+      stage = "streaming-audio";
+      stopSilencePulses();
       if (totalBytes + bytes.byteLength > MAX_PREVIEW_PCM_BYTES) {
         finish();
         return;
@@ -276,10 +368,13 @@ export async function synthesizeVoicePreviewViaGateway(
 
     ws.addEventListener("open", () => {
       if (settled) return;
+      opened = true;
       if (req.provider === "gemini") {
+        stage = "awaiting-setup-complete";
         sendJson({
           setup: {
             model: req.spec.defaultModel,
+            agentName: req.voice,
             generationConfig: {
               responseModalities: ["AUDIO"],
               speechConfig: {
@@ -296,21 +391,36 @@ export async function synthesizeVoicePreviewViaGateway(
         return;
       }
 
+      stage = "awaiting-audio";
       if (req.provider === "codex") {
-        sendJson({
-          type: "session.update",
-          session: {
-            type: "realtime",
-            instructions: PREVIEW_SYSTEM_INSTRUCTION,
-            audio: {
-              input: { turn_detection: null },
-              output: {
-                voice: req.voice,
-                format: { type: "audio/pcm", rate: VOICE_PREVIEW_SAMPLE_RATE },
+        if (attempt.codexWire === "beta-v1") {
+          sendJson({
+            type: "session.update",
+            session: {
+              voice: req.voice,
+              modalities: ["audio", "text"],
+              instructions: PREVIEW_SYSTEM_INSTRUCTION,
+              input_audio_format: "pcm16",
+              output_audio_format: "pcm16",
+              turn_detection: null,
+            },
+          });
+        } else {
+          sendJson({
+            type: "session.update",
+            session: {
+              type: "realtime",
+              instructions: PREVIEW_SYSTEM_INSTRUCTION,
+              audio: {
+                input: { turn_detection: null },
+                output: {
+                  voice: req.voice,
+                  format: { type: "audio/pcm", rate: VOICE_PREVIEW_SAMPLE_RATE },
+                },
               },
             },
-          },
-        });
+          });
+        }
       } else {
         sendJson({
           type: "session.update",
@@ -334,7 +444,11 @@ export async function synthesizeVoicePreviewViaGateway(
           content: [{ type: "input_text", text: `Please say exactly: "${sampleText}"` }],
         },
       });
-      sendJson({ type: "response.create" });
+      sendJson(
+        req.provider === "codex" && attempt.codexWire === "beta-v1"
+          ? { type: "response.create", response: { modalities: ["audio", "text"] } }
+          : { type: "response.create" },
+      );
       turnSent = true;
     });
 
@@ -356,6 +470,7 @@ export async function synthesizeVoicePreviewViaGateway(
           }
           if (msg.setupComplete !== undefined && !turnSent) {
             turnSent = true;
+            stage = "awaiting-audio";
             sendJson({
               clientContent: {
                 turns: [
@@ -367,6 +482,8 @@ export async function synthesizeVoicePreviewViaGateway(
                 turnComplete: true,
               },
             });
+            // Keep StreamVoice's audio-clocked stream ticking with silence frames until audio starts.
+            startGeminiSilencePulses();
             return;
           }
           const serverContent = msg.serverContent as Record<string, unknown> | undefined;
@@ -425,8 +542,10 @@ export async function synthesizeVoicePreviewViaGateway(
       });
     });
 
-    ws.addEventListener("error", () => {
-      fail(new HttpError(502, `${req.provider} voice preview connection error`));
+    ws.addEventListener("error", (event) => {
+      const detail = extractWsErrorDetail(event);
+      const suffix = detail ? `: ${detail}` : "";
+      fail(new HttpError(502, `${req.provider} voice preview connection error (stage=${stage})${suffix}`), !opened);
     });
 
     ws.addEventListener("close", (event) => {
@@ -435,10 +554,50 @@ export async function synthesizeVoicePreviewViaGateway(
         finish();
       } else {
         const reason = typeof event.reason === "string" && event.reason.trim() ? `: ${event.reason.trim()}` : "";
-        fail(new HttpError(502, `${req.provider} voice preview closed without audio (${event.code})${reason}`));
+        fail(
+          new HttpError(502, `${req.provider} voice preview closed without audio (stage=${stage}, code=${event.code})${reason}`),
+          !opened,
+        );
       }
     });
   });
+}
+
+/**
+ * Synthesises a preview clip through the real gateway WebSocket realtime/live endpoint
+ * for Codex, Grok, or Gemini (Antigravity native StreamVoice gRPC bridge).
+ */
+export async function synthesizeVoicePreviewViaGateway(
+  req: VoicePreviewSynthesizeRequest,
+  gateway: VoicePreviewGatewayContext,
+  opts: { timeoutMs?: number; connectWebSocket?: ConnectPreviewWebSocket; geminiSilenceIntervalMs?: number } = {},
+): Promise<Uint8Array> {
+  const timeoutMs = opts.timeoutMs ?? VOICE_PREVIEW_DEFAULT_TIMEOUT_MS;
+  const connectWs = opts.connectWebSocket ?? defaultConnectWebSocket;
+  const geminiSilenceIntervalMs = opts.geminiSilenceIntervalMs ?? GEMINI_PREVIEW_SILENCE_INTERVAL_MS;
+  const sampleText = voicePreviewSampleText(req.voice);
+  const attempts = buildPreviewAttempts(req, gateway);
+  const deadline = Date.now() + timeoutMs;
+
+  let lastError: Error | undefined;
+  for (let i = 0; i < attempts.length; i++) {
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const outcome = await runPreviewAttempt(
+      req,
+      attempts[i]!,
+      sampleText,
+      connectWs,
+      remainingMs,
+      geminiSilenceIntervalMs,
+    );
+    if (outcome.wav) return outcome.wav;
+    lastError = outcome.error ?? new HttpError(502, `${req.provider} voice preview failed`);
+    const hasNext = i + 1 < attempts.length;
+    if (!outcome.retryableHandshake || !hasNext || Date.now() >= deadline) {
+      throw lastError;
+    }
+  }
+  throw lastError ?? new HttpError(502, `${req.provider} voice preview failed`);
 }
 
 export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
