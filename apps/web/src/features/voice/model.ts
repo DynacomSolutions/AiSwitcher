@@ -259,6 +259,14 @@ export interface VoiceAgentSlot {
   voice: string;
   app?: string;
   paletteId: string;
+  customPrompt?: string;
+  systemPrompt?: string;
+  color?: string;
+  t3EnvironmentId?: string;
+  t3ThreadId?: string;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface VoiceTranscriptItem {
@@ -814,6 +822,15 @@ export function buildThreadContextPrompt(args: {
     "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
     "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
   ];
+
+  const systemPrompt = args.activeAgent.systemPrompt?.trim();
+  if (systemPrompt) {
+    lines.push(`Agent system instructions:\n${systemPrompt}`);
+  }
+  const customPrompt = args.activeAgent.customPrompt?.trim();
+  if (customPrompt) {
+    lines.push(`Agent custom instructions:\n${customPrompt}`);
+  }
 
   if (peers.length > 0) {
     lines.push(`Other named agents currently in this same room: ${peerNames.join(", ")}.`);
