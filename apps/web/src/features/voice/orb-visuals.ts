@@ -128,6 +128,8 @@ export function orbStateCue(state: VoiceState): string {
       return "Thinking";
     case "connecting":
       return "Connecting";
+    case "reconnecting":
+      return "Reconnecting…";
     case "listening":
       return "Listening";
     case "error":

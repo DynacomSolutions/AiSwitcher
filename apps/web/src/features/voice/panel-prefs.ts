@@ -1,4 +1,10 @@
-import type { MicMode } from "./model";
+import {
+  createDefaultAgents,
+  defaultPaletteForProvider,
+  normalizeVoiceForProvider,
+  type MicMode,
+  type VoiceAgentSlot,
+} from "./model";
 import {
   DEFAULT_PANEL_WIDTH,
   loadSavedPanelWidth,
@@ -184,4 +190,88 @@ export function saveVoicePanelPreferences(
   }
   savePanelWidth(sanitized.voicePanelWidth, target, VOICE_PANEL_WIDTH_STORAGE_KEY);
   savePanelWidth(sanitized.t3PanelWidth, target, T3_PANEL_WIDTH_STORAGE_KEY);
+}
+
+export const VOICE_SAVED_AGENTS_STORAGE_KEY = "ais.voice.savedAgents";
+export const VOICE_SAVED_AGENTS_VERSION = 1;
+
+function isVoiceProviderId(value: unknown): value is VoiceAgentSlot["provider"] {
+  return value === "grok" || value === "gemini" || value === "codex";
+}
+
+export function sanitizeSavedVoiceAgents(raw: unknown): VoiceAgentSlot[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: VoiceAgentSlot[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    if (!id || !name || seenIds.has(id) || !isVoiceProviderId(rec.provider)) continue;
+    const model = typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : "";
+    if (!model) continue;
+    const voice = normalizeVoiceForProvider(
+      rec.provider,
+      typeof rec.voice === "string" ? rec.voice : undefined,
+    );
+    const paletteId =
+      typeof rec.paletteId === "string" && rec.paletteId.trim()
+        ? rec.paletteId.trim()
+        : defaultPaletteForProvider(rec.provider);
+    const app = typeof rec.app === "string" && rec.app.trim() ? rec.app.trim() : undefined;
+    const customPrompt =
+      typeof rec.customPrompt === "string" && rec.customPrompt.trim()
+        ? rec.customPrompt.trim()
+        : undefined;
+    seenIds.add(id);
+    out.push({
+      id,
+      name,
+      provider: rec.provider,
+      model,
+      voice,
+      paletteId,
+      ...(app ? { app } : {}),
+      ...(customPrompt ? { customPrompt } : {}),
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+export function loadSavedVoiceAgents(
+  storage?: Pick<StorageLike, "getItem"> | null,
+): VoiceAgentSlot[] {
+  const target = storage === undefined ? defaultStorage() : storage;
+  if (!target) return createDefaultAgents();
+  try {
+    const raw = target.getItem(VOICE_SAVED_AGENTS_STORAGE_KEY);
+    if (!raw) return createDefaultAgents();
+    const parsed: unknown = JSON.parse(raw);
+    const list =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as { agents?: unknown }).agents
+        : parsed;
+    return sanitizeSavedVoiceAgents(list) ?? createDefaultAgents();
+  } catch {
+    return createDefaultAgents();
+  }
+}
+
+export function saveVoiceAgents(
+  agents: readonly VoiceAgentSlot[],
+  storage?: Pick<StorageLike, "setItem"> | null,
+): void {
+  const target = storage === undefined ? defaultStorage() : storage;
+  if (!target) return;
+  const sanitized = sanitizeSavedVoiceAgents(agents);
+  if (!sanitized) return;
+  try {
+    target.setItem(
+      VOICE_SAVED_AGENTS_STORAGE_KEY,
+      JSON.stringify({ version: VOICE_SAVED_AGENTS_VERSION, agents: sanitized }),
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
 }

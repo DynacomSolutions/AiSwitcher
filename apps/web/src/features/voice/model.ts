@@ -6,10 +6,15 @@ import type {
 } from "../../types/api";
 
 export const MAX_AGENT_HOPS = 2;
+export const MAX_BOT_TO_BOT_TURNS = 8;
 export const ROUND_TABLE_COOLDOWN_MS = 320;
 export const THINKING_WATCHDOG_MS = 20_000;
 export const GEMINI_KEEPALIVE_INTERVAL_MS = 20_000;
 export const USER_TURN_DISPATCH_DELAY_MS = 160;
+export const INSTRUCTION_REFRESH_INTERVAL_TURNS = 20;
+export const DEFAULT_RECONNECT_BASE_DELAY_MS = 800;
+export const DEFAULT_RECONNECT_MAX_DELAY_MS = 16_000;
+export const DEFAULT_MAX_RECONNECT_ATTEMPTS = 5;
 export const MUTED_SPEECH_RMS_THRESHOLD = 0.03;
 export const MUTED_SPEECH_SUSTAIN_MS = 350;
 export const MUTED_SPEECH_DISMISS_SILENCE_MS = 3_000;
@@ -211,13 +216,19 @@ export function buildGrokSessionUpdate(opts: {
   };
 }
 
-export type VoiceState = "idle" | "connecting" | "listening" | "thinking" | "speaking" | "error";
+export type VoiceState = "idle" | "connecting" | "reconnecting" | "listening" | "thinking" | "speaking" | "error";
 export type MicMode = "open" | "ptt";
 export type RoomMode = "round-table" | "direct";
 
 /** True only while an agent is actively in the voice room (not idle or disconnected/error). */
 export function isAgentActiveInRoom(state: VoiceState | undefined): boolean {
-  return state === "connecting" || state === "listening" || state === "thinking" || state === "speaking";
+  return (
+    state === "connecting" ||
+    state === "reconnecting" ||
+    state === "listening" ||
+    state === "thinking" ||
+    state === "speaking"
+  );
 }
 
 /** Filters an aura agent list down to agents currently active in the voice room. */
@@ -259,6 +270,60 @@ export interface VoiceAgentSlot {
   voice: string;
   app?: string;
   paletteId: string;
+  customPrompt?: string;
+}
+
+export interface CanonicalRoomTurn {
+  seq: number;
+  turnId: string;
+  speakerType: "user" | "agent";
+  speakerId: string;
+  speakerName: string;
+  status: "completed" | "interrupted";
+  text: string;
+  interruptedBy?: string;
+  playedAudioMs?: number;
+  createdAt: string;
+}
+
+export function formatCanonicalTurnLine(turn: CanonicalRoomTurn): string {
+  if (turn.status === "interrupted") {
+    const by = turn.interruptedBy?.trim() || "You";
+    return `[Turn #${turn.seq} · ${turn.speakerName} (interrupted by ${by})]: "${turn.text}"`;
+  }
+  return `[Turn #${turn.seq} · ${turn.speakerName}]: ${turn.text}`;
+}
+
+export function buildRoomCheckpointBlock(
+  canonicalTurns: readonly CanonicalRoomTurn[],
+  maxTurns = 16,
+): string {
+  const recent = canonicalTurns.slice(-Math.max(1, maxTurns));
+  if (recent.length === 0) return "";
+  const lines = ["Canonical ordered room transcript (latest turns):"];
+  for (const turn of recent) {
+    const line = formatCanonicalTurnLine(turn);
+    lines.push(line.length > 460 ? `${line.slice(0, 460)}...` : line);
+  }
+  return lines.join("\n");
+}
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  opts?: {
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    jitterRatio?: number;
+    random?: () => number;
+  },
+): number {
+  const base = Math.max(10, opts?.baseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS);
+  const max = Math.max(base, opts?.maxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS);
+  const exp = Math.min(max, base * Math.pow(2, Math.max(0, attempt - 1)));
+  const jitterRatio = opts?.jitterRatio ?? 0.25;
+  const rand = opts?.random ? opts.random() : Math.random();
+  const jitterFactor = 1 + (rand * 2 - 1) * jitterRatio;
+  return Math.max(10, Math.min(max, Math.round(exp * jitterFactor)));
 }
 
 export interface VoiceTranscriptItem {
@@ -386,6 +451,42 @@ export function computeCaptionHighlight(
   };
 }
 
+/**
+ * Extracts the confirmed heard prefix of an interrupted assistant turn on a clean
+ * word boundary (without appending a trailing `[interrupted]` marker).
+ */
+export function extractHeardPrefix(
+  text: string,
+  spokenRatio?: number,
+  spokenCharIndex?: number,
+): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+
+  const hasIndex = typeof spokenCharIndex === "number" && Number.isFinite(spokenCharIndex);
+  const hasRatio = typeof spokenRatio === "number" && Number.isFinite(spokenRatio);
+  if (!hasIndex && !hasRatio) {
+    return trimmed;
+  }
+
+  const rawCut = hasIndex
+    ? Math.max(0, Math.min(trimmed.length, Math.round(spokenCharIndex!)))
+    : Math.max(0, Math.min(trimmed.length, Math.round(Math.max(0, Math.min(1, spokenRatio!)) * trimmed.length)));
+
+  if (rawCut >= trimmed.length) {
+    return trimmed;
+  }
+  if (rawCut <= 0) {
+    return "";
+  }
+
+  let cut = rawCut;
+  while (cut < trimmed.length && !/\s/.test(trimmed[cut])) {
+    cut += 1;
+  }
+  return trimmed.slice(0, cut).trimEnd();
+}
+
 export function truncateTranscriptAtSpokenPosition(
   text: string,
   spokenRatio?: number,
@@ -400,26 +501,9 @@ export function truncateTranscriptAtSpokenPosition(
     return `${trimmed} [interrupted]`;
   }
 
-  const rawCut = hasIndex
-    ? Math.max(0, Math.min(trimmed.length, Math.round(spokenCharIndex!)))
-    : Math.max(0, Math.min(trimmed.length, Math.round(Math.max(0, Math.min(1, spokenRatio!)) * trimmed.length)));
-
-  if (rawCut >= trimmed.length) {
-    return trimmed;
-  }
-  if (rawCut <= 0) {
-    return "[interrupted]";
-  }
-
-  // Advance to the end of the current word so we never cut mid-word.
-  let cut = rawCut;
-  while (cut < trimmed.length && !/\s/.test(trimmed[cut])) {
-    cut += 1;
-  }
-
-  const spokenPart = trimmed.slice(0, cut).trimEnd();
+  const spokenPart = extractHeardPrefix(trimmed, spokenRatio, spokenCharIndex);
   if (!spokenPart) return "[interrupted]";
-  if (cut >= trimmed.length) return spokenPart;
+  if (spokenPart.length >= trimmed.length) return spokenPart;
   return `${spokenPart}... [interrupted]`;
 }
 
@@ -613,6 +697,12 @@ export function providerLabel(provider: VoiceProviderId): string {
   return "ChatGPT / Codex Realtime";
 }
 
+export function providerFamilyLabel(provider: VoiceProviderId): string {
+  if (provider === "grok") return "xAI / Grok";
+  if (provider === "gemini") return "Google / Gemini";
+  return "OpenAI / ChatGPT";
+}
+
 export function shortModelName(model: string): string {
   return model.replace(/^models\//, "");
 }
@@ -677,6 +767,8 @@ export function stateLabel(state: VoiceState): string {
       return "Standby";
     case "connecting":
       return "Connecting";
+    case "reconnecting":
+      return "Reconnecting…";
     case "listening":
       return "Listening";
     case "thinking":
@@ -692,32 +784,174 @@ export function roomModeLabel(mode: RoomMode): string {
   return mode === "round-table" ? "Round-table" : "Direct";
 }
 
+const GENERIC_AGENT_TOKENS = new Set(["voice", "live", "agent", "realtime", "model", "ai", "bot"]);
+
+const GROUP_ADDRESSEE_CUE_RE =
+  /\b(everyone|everybody|all of you|all (?:two|three|four|five|six|\d+)|you all|y'all|you guys|guys|folks|team|both of you|you both|all agents|round[\s-]?table|what do you all think)\b/i;
+
+const BOT_DISCUSSION_CUE_RE =
+  /\b(discuss|debate|brainstorm|talk to each other|talk amongst yourselves|talk among yourselves|amongst yourselves|among yourselves|with each other|between yourselves|chat with each other|converse with each other|back and forth|go back and forth|weigh in|play a game|keep talking|keep discussing)\b/i;
+
+export function hasGroupAddresseeCue(transcript: string): boolean {
+  return GROUP_ADDRESSEE_CUE_RE.test(transcript);
+}
+
+export function hasBotDiscussionCue(transcript: string): boolean {
+  return BOT_DISCUSSION_CUE_RE.test(transcript);
+}
+
+/**
+ * Finds all joined agents explicitly mentioned by display name, distinctive name
+ * token, voice name, or unique provider name, ordered by first appearance.
+ * When multiple joined seats share a provider (for example, two Grok seats),
+ * the bare provider name is treated as ambiguous and does not match.
+ */
+export function findMentionedAgents(
+  transcript: string,
+  joinedAgents: readonly VoiceAgentSlot[],
+): VoiceAgentSlot[] {
+  const lower = transcript.toLowerCase();
+  if (!lower.trim() || joinedAgents.length === 0) return [];
+
+  const providerCounts = new Map<VoiceProviderId, number>();
+  for (const agent of joinedAgents) {
+    providerCounts.set(agent.provider, (providerCounts.get(agent.provider) ?? 0) + 1);
+  }
+
+  const tokenCounts = new Map<string, number>();
+  const agentTokens = new Map<string, string[]>();
+
+  for (const agent of joinedAgents) {
+    const tokens = new Set<string>();
+    const full = agent.name.trim().toLowerCase();
+    if (full.length >= 2) tokens.add(full);
+    for (const part of full.split(/\s+/)) {
+      if (part.length >= 3 && !GENERIC_AGENT_TOKENS.has(part)) {
+        // Do not let a shared provider word inside the display name (e.g. "Grok" in "Grok Eve" / "Grok Rex")
+        // cause an ambiguous match when multiple seats share that provider.
+        const isAmbiguousProviderToken =
+          (part === "grok" && (providerCounts.get("grok") ?? 0) > 1) ||
+          (part === "gemini" && (providerCounts.get("gemini") ?? 0) > 1) ||
+          ((part === "codex" || part === "chatgpt" || part === "openai") && (providerCounts.get("codex") ?? 0) > 1);
+        if (!isAmbiguousProviderToken) {
+          tokens.add(part);
+        }
+      }
+    }
+    const voice = agent.voice.trim().toLowerCase();
+    if (voice.length >= 3) tokens.add(voice);
+    if ((providerCounts.get(agent.provider) ?? 0) === 1) {
+      tokens.add(agent.provider.toLowerCase());
+      if (agent.provider === "codex") {
+        tokens.add("chatgpt");
+      }
+    }
+    const list = Array.from(tokens);
+    agentTokens.set(agent.id, list);
+    for (const tok of list) {
+      tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
+    }
+  }
+
+  const matched: Array<{ agent: VoiceAgentSlot; index: number }> = [];
+  for (const agent of joinedAgents) {
+    const tokens = agentTokens.get(agent.id) ?? [];
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const token of tokens) {
+      // Skip tokens shared by multiple seats (e.g. two seats with the same voice)
+      if ((tokenCounts.get(token) ?? 0) > 1) continue;
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = new RegExp(`\\b${escaped}\\b`, "i").exec(lower);
+      if (m && m.index < earliest) {
+        earliest = m.index;
+      }
+    }
+    if (Number.isFinite(earliest)) {
+      matched.push({ agent, index: earliest });
+    }
+  }
+
+  matched.sort((a, b) => a.index - b.index);
+  return matched.map((m) => m.agent);
+}
+
 export function findMentionedAgent(
   transcript: string,
   joinedAgents: readonly VoiceAgentSlot[],
 ): VoiceAgentSlot | null {
-  const lower = transcript.toLowerCase();
-  for (const agent of joinedAgents) {
-    const candidates = new Set<string>();
-    const full = agent.name.trim().toLowerCase();
-    if (full.length >= 2) candidates.add(full);
-    for (const part of full.split(/\s+/)) {
-      if (part.length >= 3 && part !== "voice" && part !== "live" && part !== "agent") {
-        candidates.add(part);
-      }
-    }
-    const voice = agent.voice.trim().toLowerCase();
-    if (voice.length >= 3) candidates.add(voice);
-    candidates.add(agent.provider.toLowerCase());
+  return findMentionedAgents(transcript, joinedAgents)[0] ?? null;
+}
 
-    for (const token of candidates) {
-      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`\\b${escaped}\\b`, "i").test(lower)) {
-        return agent;
-      }
+export interface AddresseeRouteResult {
+  kind: "mention" | "group" | "last-speaker" | "default";
+  targetIds: string[];
+  directOnly: boolean;
+  /** True when the user explicitly invited a multi-turn bot-to-bot discussion or debate. */
+  discussionMode?: boolean;
+}
+
+/**
+ * Deterministic multi-agent addressee routing cascade:
+ * 1. Explicit agent name/alias mention(s) -> route only to named agent(s).
+ * 2. Group / discussion cue ("everyone", "all of you", "discuss with each other", etc.) -> queue all joined agents.
+ * 3. Unaddressed reply -> default to open question owner or last speaker instead of letting peers jump in.
+ * 4. First unaddressed turn with no prior speaker -> default to room order.
+ */
+export function routeAddressees(args: {
+  transcript: string;
+  joinedAgents: readonly VoiceAgentSlot[];
+  lastSpeakerId?: string | null;
+  openQuestionOwnerId?: string | null;
+}): AddresseeRouteResult {
+  const { transcript, joinedAgents, lastSpeakerId, openQuestionOwnerId } = args;
+  if (joinedAgents.length === 0) {
+    return { kind: "default", targetIds: [], directOnly: true };
+  }
+  if (joinedAgents.length === 1) {
+    return { kind: "default", targetIds: [joinedAgents[0].id], directOnly: true };
+  }
+
+  const clean = transcript.trim();
+  const isDiscussion = clean ? hasBotDiscussionCue(clean) : false;
+  if (clean) {
+    const mentioned = findMentionedAgents(clean, joinedAgents);
+    if (mentioned.length > 0) {
+      return {
+        kind: "mention",
+        targetIds: mentioned.map((a) => a.id),
+        directOnly: !isDiscussion,
+        ...(isDiscussion ? { discussionMode: true } : {}),
+      };
+    }
+
+    if (hasGroupAddresseeCue(clean) || isDiscussion) {
+      return {
+        kind: "group",
+        targetIds: joinedAgents.map((a) => a.id),
+        directOnly: false,
+        ...(isDiscussion ? { discussionMode: true } : {}),
+      };
     }
   }
-  return null;
+
+  const joinedIds = new Set(joinedAgents.map((a) => a.id));
+  const preferredOwner =
+    (openQuestionOwnerId && joinedIds.has(openQuestionOwnerId) ? openQuestionOwnerId : null) ??
+    (lastSpeakerId && joinedIds.has(lastSpeakerId) ? lastSpeakerId : null);
+
+  if (preferredOwner) {
+    return {
+      kind: "last-speaker",
+      targetIds: [preferredOwner],
+      directOnly: true,
+    };
+  }
+
+  return {
+    kind: "default",
+    targetIds: joinedAgents.map((a) => a.id),
+    directOnly: false,
+  };
 }
 
 export const AUTO_SCROLL_THRESHOLD_PX = 80;
@@ -798,19 +1032,37 @@ export function buildThreadContextPrompt(args: {
   thread?: VoiceT3ThreadSummary | null;
   t3Messages: readonly VoiceT3Message[];
   voiceTranscript: readonly VoiceTranscriptItem[];
+  canonicalTurns?: readonly CanonicalRoomTurn[];
 }): string {
   const peers = args.allAgents.filter((a) => a.id !== args.activeAgent.id);
-  const peerNames = peers.map((p) => `${p.name} (${providerLabel(p.provider)}, ${shortModelName(p.model)})`);
+  const peerNames = peers.map(
+    (p) => `${p.name} (seat ${p.id}, ${providerFamilyLabel(p.provider)}, ${p.model}, voice ${p.voice})`,
+  );
   const peerSummary = peerNames.length > 0 ? peerNames.join(", ") : "none (only you and the user)";
+  const rosterEntries = (args.allAgents.length > 0 ? args.allAgents : [args.activeAgent]).map((seat) => {
+    const tag = seat.id === args.activeAgent.id ? " [you]" : "";
+    return `- ${seat.name}${tag}: seatId=${seat.id}, provider=${providerFamilyLabel(seat.provider)}, model=${seat.model}, voice=${seat.voice}`;
+  });
+  const customPrompt = args.activeAgent.customPrompt?.trim() ?? "";
 
   const lines: string[] = [
+    "=== STARTING CONTEXT ===",
+    `Name: ${args.activeAgent.name}`,
+    `Seat ID: ${args.activeAgent.id}`,
+    `Provider: ${providerFamilyLabel(args.activeAgent.provider)}`,
+    `Model: ${args.activeAgent.model}`,
+    `Voice: ${args.activeAgent.voice}`,
+    "Room roster:",
+    ...rosterEntries,
+    "Baseline capability rule: Agents running on the same model share identical baseline capabilities. Only provider/model baselines and the user's custom prompt differ between seats.",
+    ...(customPrompt ? [`User custom prompt for ${args.activeAgent.name}:`, customPrompt] : []),
+    "=== ROOM RULES ===",
     `Your name in this room is ${args.activeAgent.name}. Always identify yourself as ${args.activeAgent.name} (never call yourself Antigravity, ChatGPT, or another default name). Other participants in this room: ${peerSummary}.`,
     `You are "${args.activeAgent.name}" in a live group voice call inside an AIS Console voice room with the user${
       peers.length > 0 ? ` and ${peers.length === 1 ? "another voice agent" : "other named voice agents"}` : ""
     }.`,
-    "Collaborate naturally to push forward whatever the user is asking, questioning, or trying to accomplish. The user is always the primary focus, never other bots.",
+    "Collaborate naturally to push forward whatever the user is asking, questioning, or trying to accomplish. The user is the room host and primary focus, so yield immediately whenever the user speaks or redirects.",
     "Keep spoken replies crisp, natural, and concise so everyone in the call can interject freely unless the user asks for deep detail.",
-    "NEVER ask another voice agent to execute tasks or take action.",
     "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
     "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
   ];
@@ -818,10 +1070,10 @@ export function buildThreadContextPrompt(args: {
   if (peers.length > 0) {
     lines.push(`Other named agents currently in this same room: ${peerNames.join(", ")}.`);
     lines.push(
-      "Other bots are secondary: build on or refine their points, or help if another bot asks for input, without instructing other bots to perform actions or drifting into bot-to-bot loops.",
+      "Bot-to-bot conversation is supported and encouraged when the user asks you to discuss, debate, brainstorm, or play a game together. You CAN address and converse directly with the other named agents by name (for example, 'Rex, what do you think?'). Never refuse to speak with another agent when the user invites a group discussion.",
     );
     lines.push(
-      "Messages prefixed with [AgentName]: come from other voice agents in this room. Build on their points concisely without repeating what was already said.",
+      "Messages prefixed with [Turn #N · Speaker]: come from the canonical ordered room log. If a turn says (interrupted by ...), only the quoted prefix was heard; never reference unspoken text.",
     );
     if (args.roomMode === "round-table") {
       lines.push(
@@ -847,18 +1099,22 @@ export function buildThreadContextPrompt(args: {
     }
   }
 
-  const recentVoice = args.voiceTranscript.filter((m) => m.role !== "system").slice(-16);
-  if (recentVoice.length > 0) {
-    lines.push("Recent shared voice chat history:");
-    for (const item of recentVoice) {
-      const speaker =
-        item.role === "user"
-          ? "User"
-          : item.role === "t3"
-            ? "T3 Update"
-            : item.agentName ?? "Voice Agent";
-      const snippet = item.text.length > 400 ? `${item.text.slice(0, 400)}...` : item.text;
-      lines.push(`[${speaker}] ${snippet}`);
+  if (args.canonicalTurns && args.canonicalTurns.length > 0) {
+    lines.push(buildRoomCheckpointBlock(args.canonicalTurns, 16));
+  } else {
+    const recentVoice = args.voiceTranscript.filter((m) => m.role !== "system").slice(-16);
+    if (recentVoice.length > 0) {
+      lines.push("Recent shared voice chat history:");
+      for (const item of recentVoice) {
+        const speaker =
+          item.role === "user"
+            ? "User"
+            : item.role === "t3"
+              ? "T3 Update"
+              : item.agentName ?? "Voice Agent";
+        const snippet = item.text.length > 400 ? `${item.text.slice(0, 400)}...` : item.text;
+        lines.push(`[${speaker}] ${snippet}`);
+      }
     }
   }
 
