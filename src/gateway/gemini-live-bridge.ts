@@ -861,6 +861,7 @@ function attemptUpstreamStream(
       clearStreamVoiceTurnTimer(s);
       s.streamVoiceTurnActive = false;
       s.streamVoiceTurnSeq = undefined;
+      s.pendingStreamVoiceContext.length = 0;
       if (stream) {
         try {
           if (!stream.destroyed) stream.close();
@@ -910,6 +911,7 @@ function attemptUpstreamStream(
       clearStreamVoiceTurnTimer(s);
       s.streamVoiceTurnActive = false;
       s.streamVoiceTurnSeq = undefined;
+      s.pendingStreamVoiceContext.length = 0;
       s.turns += 1;
       const msg = JSON.stringify({ serverContent: { turnComplete: true } });
       if (sendNow && established && !isClosed(s)) {
@@ -1149,6 +1151,7 @@ function attemptUpstreamStream(
             clearStreamVoiceTurnTimer(s);
             s.streamVoiceTurnActive = false;
             s.streamVoiceTurnSeq = undefined;
+            s.pendingStreamVoiceContext.length = 0;
             hasAssistantOutput = false;
             outMessages.push(JSON.stringify({ serverContent: { interrupted: true } }));
           }
