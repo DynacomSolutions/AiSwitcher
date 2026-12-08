@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ExternalLink,
@@ -39,6 +39,14 @@ import {
   type VoiceState,
   type VoiceTranscriptItem,
 } from "@/features/voice/model";
+import {
+  clampPanelWidth,
+  DEFAULT_PANEL_WIDTH,
+  getPanelWidthBounds,
+  loadSavedPanelWidth,
+  nextPanelWidthForKey,
+  savePanelWidth,
+} from "@/features/voice/panel-resize";
 import { VoiceAuraCanvas } from "@/features/voice/VoiceAuraCanvas";
 import { MAX_AGENT_HOPS, VoiceRoomEngine } from "@/features/voice/voice-engine";
 import { api } from "@/lib/api";
@@ -87,6 +95,11 @@ export function VoicePage() {
   const [drawerOpen, setDrawerOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 768 : true,
   );
+  const [preferredPanelWidth, setPreferredPanelWidth] = useState<number>(() => loadSavedPanelWidth());
+  const [containerWidth, setContainerWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const [isResizing, setIsResizing] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"voice" | "t3">("voice");
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
@@ -201,6 +214,119 @@ export function VoicePage() {
   const providers = configQuery.data?.providers ?? FALLBACK_PROVIDERS;
   const codexVoices = codexVoicesQuery.data?.voices ?? [];
   const gatewayApps = configQuery.data?.apps ?? [];
+
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+    latestWidth: number;
+  } | null>(null);
+  const bodyDragStyleRef = useRef<{ userSelect: string; cursor: string } | null>(null);
+
+  const panelBounds = getPanelWidthBounds(containerWidth);
+  const effectivePanelWidth = clampPanelWidth(preferredPanelWidth, containerWidth);
+
+  const restoreBodyDragStyle = useCallback(() => {
+    if (!bodyDragStyleRef.current || typeof document === "undefined") return;
+    document.body.style.userSelect = bodyDragStyleRef.current.userSelect;
+    document.body.style.cursor = bodyDragStyleRef.current.cursor;
+    bodyDragStyleRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const el = stageContainerRef.current;
+    const measure = () => {
+      const next = el ? el.getBoundingClientRect().width : window.innerWidth;
+      if (next > 0) {
+        setContainerWidth(Math.round(next));
+      }
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    if (typeof ResizeObserver !== "undefined" && el) {
+      const observer = new ResizeObserver(measure);
+      observer.observe(el);
+      return () => {
+        observer.disconnect();
+        window.removeEventListener("resize", measure);
+        restoreBodyDragStyle();
+      };
+    }
+    return () => {
+      window.removeEventListener("resize", measure);
+      restoreBodyDragStyle();
+    };
+  }, [restoreBodyDragStyle]);
+
+  const handleResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer.
+    }
+    const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
+    const startWidth = clampPanelWidth(preferredPanelWidth, measured);
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth,
+      latestWidth: startWidth,
+    };
+    if (typeof document !== "undefined" && !bodyDragStyleRef.current) {
+      bodyDragStyleRef.current = {
+        userSelect: document.body.style.userSelect,
+        cursor: document.body.style.cursor,
+      };
+      document.body.style.userSelect = "none";
+      document.body.style.cursor = "col-resize";
+    }
+    setIsResizing(true);
+  };
+
+  const handleResizePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
+    const deltaX = drag.startX - e.clientX;
+    const nextWidth = clampPanelWidth(drag.startWidth + deltaX, measured);
+    drag.latestWidth = nextWidth;
+    setPreferredPanelWidth(nextWidth);
+  };
+
+  const finishResizeDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragStateRef.current = null;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release errors when pointer capture already ended.
+      }
+    }
+    restoreBodyDragStyle();
+    setIsResizing(false);
+    savePanelWidth(drag.latestWidth);
+  };
+
+  const handleResizeKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
+    const nextWidth = nextPanelWidthForKey(e.key, effectivePanelWidth, measured, e.shiftKey);
+    if (nextWidth === null) return;
+    e.preventDefault();
+    setPreferredPanelWidth(nextWidth);
+    savePanelWidth(nextWidth);
+  };
+
+  const handleResizeDoubleClick = () => {
+    const measured = stageContainerRef.current?.getBoundingClientRect().width ?? containerWidth;
+    const nextWidth = clampPanelWidth(DEFAULT_PANEL_WIDTH, measured);
+    setPreferredPanelWidth(nextWidth);
+    savePanelWidth(nextWidth);
+  };
 
   const engineRef = useRef<VoiceRoomEngine | null>(null);
   const seenT3MessageIdsRef = useRef<Set<string>>(new Set());
@@ -648,11 +774,12 @@ export function VoicePage() {
 
   return (
     <div
+      ref={stageContainerRef}
       data-slot="voice-stage"
       className="relative flex h-full min-h-0 w-full flex-1 overflow-hidden bg-[#090a0f] text-zinc-100"
     >
       {/* Main full-viewport ambient stage */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div data-slot="voice-main-stage" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Audio-reactive canvas background */}
         <div className="absolute inset-0">
           <VoiceAuraCanvas
@@ -666,8 +793,8 @@ export function VoicePage() {
         </div>
 
         {/* Top floating glass HUD */}
-        <header className="relative z-10 flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-1 sm:p-4">
-          <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-white/10 bg-zinc-950/65 px-3 py-2 backdrop-blur-xl">
+        <header className="relative z-10 flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 pt-2.5 pb-1 sm:p-4">
+          <div className="flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-2xl border border-white/10 bg-zinc-950/65 px-3 py-2 backdrop-blur-xl">
             <div className="flex shrink-0 items-center gap-2 pr-1">
               <span
                 className="size-2 rounded-full"
@@ -690,10 +817,10 @@ export function VoicePage() {
                 {renderT3Selectors(true)}
               </div>
             ) : (
-              <div className="hidden items-center gap-2 sm:flex">
-                <span aria-hidden className="h-4 w-px bg-white/12" />
+              <div className="hidden min-w-0 items-center gap-2 sm:flex">
+                <span aria-hidden className="h-4 w-px shrink-0 bg-white/12" />
                 <span
-                  className="text-xs text-zinc-400"
+                  className="truncate text-xs text-zinc-400"
                   title={configQuery.data?.t3.note ?? "Set AIS_T3_API_URL to link T3 threads"}
                 >
                   Standalone mode
@@ -1059,7 +1186,40 @@ export function VoicePage() {
 
       {/* Full-screen mobile side panel (< md) / Docked right activity panel (>= md) */}
       {drawerOpen ? (
-        <aside className="fixed inset-0 z-50 flex h-dvh w-full flex-col bg-[#090a0f] md:relative md:inset-auto md:z-20 md:h-full md:w-96 md:shrink-0 md:border-l md:border-white/10 md:bg-zinc-950/90 md:backdrop-blur-2xl">
+        <aside
+          data-slot="voice-activity-panel"
+          style={{ "--voice-panel-width": `${effectivePanelWidth}px` } as CSSProperties}
+          className="fixed inset-0 z-50 flex h-dvh w-full flex-col bg-[#090a0f] md:relative md:inset-auto md:z-20 md:h-full md:w-[var(--voice-panel-width)] md:shrink-0 md:border-l md:border-white/10 md:bg-zinc-950/90 md:backdrop-blur-2xl"
+        >
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize thread panel"
+            aria-valuemin={panelBounds.min}
+            aria-valuemax={panelBounds.max}
+            aria-valuenow={effectivePanelWidth}
+            tabIndex={0}
+            title="Drag to resize panel (double-click to reset)"
+            data-slot="voice-panel-resize-handle"
+            onPointerDown={handleResizePointerDown}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={finishResizeDrag}
+            onPointerCancel={finishResizeDrag}
+            onLostPointerCapture={finishResizeDrag}
+            onKeyDown={handleResizeKeyDown}
+            onDoubleClick={handleResizeDoubleClick}
+            className="group absolute inset-y-0 -left-1.5 z-30 hidden w-3 cursor-col-resize touch-none items-center justify-center outline-none md:flex"
+          >
+            <span
+              aria-hidden
+              className={cn(
+                "h-full w-0.5 transition-colors",
+                isResizing
+                  ? "bg-sky-400/80 shadow-[0_0_8px_rgba(56,189,248,0.6)]"
+                  : "bg-transparent group-hover:bg-white/30 group-focus-visible:bg-sky-400/80",
+              )}
+            />
+          </div>
           <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3 md:px-3 md:py-2.5">
             <div className="inline-flex rounded-lg border border-white/10 bg-white/5 p-0.5 text-xs">
               <button
