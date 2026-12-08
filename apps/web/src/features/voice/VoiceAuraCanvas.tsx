@@ -83,7 +83,7 @@ function sampleSpectrum(analyser: AnalyserNode | null, buffer: Uint8Array<ArrayB
 function targetEnergyForState(st: VoiceState, rawIn: number, rawOut: number): number {
   if (st === "speaking") return Math.max(0.32, rawOut * 1.45);
   if (st === "thinking") return 0.28;
-  if (st === "connecting") return 0.2;
+  if (st === "connecting" || st === "reconnecting") return 0.2;
   if (st === "listening") return Math.max(0.11, rawIn * 1.25);
   if (st === "error") return 0.1;
   return 0.06;
@@ -92,7 +92,7 @@ function targetEnergyForState(st: VoiceState, rawIn: number, rawOut: number): nu
 function targetScaleForAgent(st: VoiceState, isFocused: boolean, hasSpeaker: boolean): number {
   if (st === "speaking") return 1.2;
   if (st === "thinking") return 1.08;
-  if (st === "connecting") return 1.04;
+  if (st === "connecting" || st === "reconnecting") return 1.04;
   if (st === "listening") return hasSpeaker ? 0.92 : 0.98;
   if (st === "error") return 0.88;
   return isFocused ? 1.02 : 0.92;
@@ -263,7 +263,7 @@ export function VoiceAuraCanvas({
       const isError = st === "error";
       const isSpeaking = st === "speaking";
       const isThinking = st === "thinking";
-      const isConnecting = st === "connecting";
+      const isConnecting = st === "connecting" || st === "reconnecting";
 
       // 1. Atmospheric bloom feathering cleanly to rgba(..., 0)
       const edgeLimit = Math.max(baseRadius * 1.15, Math.min(cx, width - cx, cy, height - cy));
@@ -584,7 +584,7 @@ export function VoiceAuraCanvas({
               ? 0.03 + smoothLevel * 0.032
               : st === "thinking"
                 ? 0.034
-                : st === "connecting"
+                : st === "connecting" || st === "reconnecting"
                   ? 0.024
                   : st === "listening"
                     ? 0.014 + smoothLevel * 0.018
@@ -1097,11 +1097,16 @@ export function VoiceAuraCanvas({
                       aria-hidden
                       className={cn(
                         "size-2 shrink-0 rounded-full",
-                        isSpeaking || isThinking || agent.state === "connecting" ? "animate-pulse" : "",
+                        isSpeaking || isThinking || agent.state === "connecting" || agent.state === "reconnecting"
+                          ? "animate-pulse"
+                          : "",
                       )}
                       style={{
-                        backgroundColor: agent.palette.primary,
-                        boxShadow: `0 0 8px ${agent.palette.glow}`,
+                        backgroundColor: agent.state === "reconnecting" ? "#fbbf24" : agent.palette.primary,
+                        boxShadow:
+                          agent.state === "reconnecting"
+                            ? "0 0 8px rgba(251, 191, 36, 0.7)"
+                            : `0 0 8px ${agent.palette.glow}`,
                       }}
                     />
                     <span>{agent.name}</span>
@@ -1113,7 +1118,9 @@ export function VoiceAuraCanvas({
                           ? "bg-white/20 text-white"
                           : isThinking
                             ? "bg-white/15 text-zinc-100"
-                            : "bg-white/8 text-zinc-300",
+                            : agent.state === "reconnecting"
+                              ? "bg-amber-500/25 text-amber-200"
+                              : "bg-white/8 text-zinc-300",
                       )}
                     >
                       {cue}

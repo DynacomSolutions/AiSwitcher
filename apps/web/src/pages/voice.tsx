@@ -30,7 +30,6 @@ import {
 import {
   buildThreadContextPrompt,
   computeCaptionHighlight,
-  createDefaultAgents,
   FALLBACK_PROVIDERS,
   isAgentActiveInRoom,
   paletteById,
@@ -48,11 +47,14 @@ import {
   type VoiceTranscriptItem,
 } from "@/features/voice/model";
 import {
+  loadSavedVoiceAgents,
   loadVoicePanelPreferences,
   sanitizeVoicePanelPreferences,
+  saveVoiceAgents,
   saveVoicePanelPreferences,
   type VoicePanelPreferences,
 } from "@/features/voice/panel-prefs";
+import { createSpacebarPttController } from "@/features/voice/spacebar-ptt";
 import {
   clampWidthToBounds,
   DEFAULT_PANEL_WIDTH,
@@ -82,7 +84,7 @@ const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
 };
 
 export function VoicePage() {
-  const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => createDefaultAgents());
+  const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => loadSavedVoiceAgents());
   const [focusedAgentId, setFocusedAgentId] = useState<string>("agent-grok-eve");
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -227,6 +229,7 @@ export function VoicePage() {
     if (states.includes("speaking")) return "speaking";
     if (states.includes("thinking")) return "thinking";
     if (states.includes("connecting")) return "connecting";
+    if (states.includes("reconnecting")) return "reconnecting";
     if (states.includes("listening")) return "listening";
     if (states.includes("error")) return "error";
     return "idle";
@@ -676,35 +679,64 @@ export function VoicePage() {
     };
   }, []);
 
-  // Spacebar shortcut for push-to-talk when connected in PTT mode
+  // Spacebar push-to-talk shortcut (works in PTT mode or temporarily unmutes in Open Mic mode;
+  // releases cleanly on keyup or window blur; strictly ignored in editable inputs or open modals).
   useEffect(() => {
-    if (micMode !== "ptt" || !isAnyConnected) return;
-    const isEditable = (target: EventTarget | null) => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !e.repeat && !isEditable(e.target)) {
-        e.preventDefault();
+    if (!isAnyConnected) return;
+    const controller = createSpacebarPttController({
+      isConnected: () => latestContextRef.current.joinedAgents.length > 0,
+      isModalOpen: () => callModalOpen,
+      getMicMode: () => latestContextRef.current.micMode,
+      isMuted: () => latestContextRef.current.muted,
+      getActiveElement: () => (typeof document !== "undefined" ? document.activeElement : null),
+      onActivatePtt: () => {
         setPttActive(true);
         engineRef.current?.setPttPressed(true);
-      }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !isEditable(e.target)) {
-        e.preventDefault();
+      },
+      onReleasePtt: () => {
         setPttActive(false);
         engineRef.current?.setPttPressed(false);
+      },
+      onTempUnmuteStart: () => {
+        setMuted(false);
+        setMutedSpeechAlert(false);
+        setPttActive(true);
+        latestContextRef.current.muted = false;
+        engineRef.current?.setMuted(false);
+      },
+      onTempUnmuteEnd: () => {
+        setPttActive(false);
+        setMuted(true);
+        latestContextRef.current.muted = true;
+        engineRef.current?.setMuted(true);
+      },
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      controller.handleKeyDown(e);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      controller.handleKeyUp(e);
+    };
+    const onBlur = () => {
+      controller.handleBlur();
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        controller.handleBlur();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      controller.handleBlur();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [micMode, isAnyConnected]);
+  }, [isAnyConnected, callModalOpen]);
 
   const joinAgent = useCallback(
     async (
@@ -736,6 +768,7 @@ export function VoicePage() {
         thread: linkedThreadId ? thread : null,
         t3Messages: linkedThreadId ? msgs : [],
         voiceTranscript: history,
+        canonicalTurns: engineRef.current?.getCanonicalTranscript(),
       });
 
       setTranscript((prev) => [
@@ -787,6 +820,35 @@ export function VoicePage() {
     const nextList = [...agents, agent];
     setAgents(nextList);
     latestContextRef.current.agents = nextList;
+    saveVoiceAgents(nextList);
+  };
+
+  const handleUpdateAgent = (updated: VoiceAgentSlot) => {
+    const nextList = agents.map((a) => (a.id === updated.id ? updated : a));
+    setAgents(nextList);
+    latestContextRef.current.agents = nextList;
+    saveVoiceAgents(nextList);
+    const {
+      joinedAgents: currentJoined,
+      activeThreadSummary: thread,
+      t3Messages: msgs,
+      transcript: history,
+      effectiveThreadId: linkedThreadId,
+      roomMode: currentRoomMode,
+    } = latestContextRef.current;
+    if (currentJoined.some((a) => a.id === updated.id)) {
+      const updatedJoined = currentJoined.map((a) => (a.id === updated.id ? updated : a));
+      const refreshedInstructions = buildThreadContextPrompt({
+        activeAgent: updated,
+        allAgents: updatedJoined,
+        roomMode: currentRoomMode,
+        thread: linkedThreadId ? thread : null,
+        t3Messages: linkedThreadId ? msgs : [],
+        voiceTranscript: history,
+        canonicalTurns: engineRef.current?.getCanonicalTranscript(),
+      });
+      engineRef.current?.updateAgentSlot(updated, refreshedInstructions);
+    }
   };
 
   const handleConfirmCall = async (selectedAgents: VoiceAgentSlot[]) => {
@@ -1871,6 +1933,7 @@ export function VoicePage() {
         codexVoices={codexVoices}
         apps={gatewayApps}
         onSaveNewAgent={handleSaveNewAgent}
+        onUpdateAgent={handleUpdateAgent}
         onConfirmCall={handleConfirmCall}
         onRemoveFromCall={handleLeaveAgentById}
       />
