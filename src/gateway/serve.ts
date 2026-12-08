@@ -211,6 +211,8 @@ export interface GatewayHooks {
   /** Tests: the wait before kimi is renewed again after the guard was busy (default one minute). */
   kimiRetryMs?: number;
   keepAliveAccounts?(tool: string): Promise<Identity[]>;
+  /** Tests: delay helper used for per-account stagger between consecutive Claude keep-alive refreshes. */
+  keepAliveSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /**
    * Whether the gateway manages (renews) the login of a plain identity. A refresh for any other login is skipped, so a copy in the
    * credential store of a login a host owns is never refreshed here (the host's CLI keeps rotating its token). Default with a
@@ -674,7 +676,7 @@ export function keepAliveStaggerMs(tool: string, accountName: string): number {
   return KEEP_ALIVE_STAGGER_MIN_MS + (hash % span);
 }
 
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = (): void => {
@@ -744,7 +746,10 @@ export async function keepAliveOnce(deps: {
         if (minted !== undefined) {
           const iso = new Date(Math.min(minted * 1000, now().getTime())).toISOString();
           const have = lastSuccess.get(key);
-          if (!have || have < iso) lastSuccess.set(key, iso);
+          if (!have || have < iso) {
+            lastSuccess.set(key, iso);
+            lastSuccessFp?.delete(key);
+          }
         }
         const fp = lastSuccessFp?.get(key);
         const r = await deps.refresh(tool as RefreshableTool, account, {
@@ -761,6 +766,7 @@ export async function keepAliveOnce(deps: {
         if (r.outcome === "refreshed") {
           lastSuccess.set(key, now().toISOString());
           if (r.afterFingerprint) lastSuccessFp?.set(key, r.afterFingerprint);
+          else lastSuccessFp?.delete(key);
           staggerNext = true;
         }
         deps.metrics.keepAlive(tool, r.outcome);
@@ -2020,8 +2026,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           const iso = new Date(Math.min(Date.parse(row.refreshed.ts), now().getTime())).toISOString();
           const have = lastSuccessAt.get(key);
           if (!have || have <= iso) {
+            const advanced = !have || have < iso;
             lastSuccessAt.set(key, iso);
             if (row.refreshed.newFp) lastSuccessFp.set(key, row.refreshed.newFp);
+            else if (advanced) lastSuccessFp.delete(key);
           }
         }
         if (row.error?.outcome === "dead" && (!row.refreshed || row.error.id > row.refreshed.id)) dead.set(key, row.error.oldFp);
@@ -2119,7 +2127,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     now,
     mintedAt: grantMintedAt,
     shouldStop: () => draining,
-    sleep: (ms: number) => abortableSleep(ms, drainCtrl.signal),
+    sleep: (ms: number) => (hooks.keepAliveSleep ?? abortableSleep)(ms, drainCtrl.signal),
     metrics,
     revoked: revokedGrants,
   });

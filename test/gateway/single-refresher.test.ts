@@ -8,7 +8,7 @@ import { CredentialCache, GatewayCredentialError } from "../../src/gateway/crede
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { guardRefresh, MemoryRefreshBackend, RefreshGuardRetryable, type RefreshGuardBackend } from "../../src/gateway/refresh-guard.ts";
 import { buildRenewalReport } from "../../src/gateway/renewal.ts";
-import { grantLifetimeSeconds, instrumentRefresh, KEEP_ALIVE_STAGGER_MAX_MS, KEEP_ALIVE_STAGGER_MIN_MS, keepAliveOnce, keepAliveStaggerMs } from "../../src/gateway/serve.ts";
+import { abortableSleep, grantLifetimeSeconds, instrumentRefresh, KEEP_ALIVE_STAGGER_MAX_MS, KEEP_ALIVE_STAGGER_MIN_MS, keepAliveOnce, keepAliveStaggerMs } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { grantFingerprint, type OAuthGrant } from "../../src/identities/oauth-reconcile.ts";
 import { accessTokenLifetimeSeconds, ANTHROPIC_TOKEN_URL, CLAUDE_GATEWAY_RENEW_FRACTION, OAuthRefreshError, refreshIdentityOAuthGrant, shouldAttemptOAuthRefresh, type IdentityGrantRefresh } from "../../src/identities/oauth-refresh.ts";
@@ -374,6 +374,76 @@ describe("renew at half the access-token lifetime", () => {
       },
     });
     expect(freshSleeps).toEqual([]);
+  });
+
+  test("manual Codex re-login with newer mintedAt clears stale lastSuccessFp and does not trigger immediate refresh", async () => {
+    const oldFp = grantFingerprint({ access_token: "a-old", refresh_token: "r-old" });
+    const newGrant: OAuthGrant = { access_token: "a-new", refresh_token: "r-new", expires_at: NOW + 7 * 86_400 };
+    const lastSuccess = new Map<string, string>([["codex/acct-a", ago(48 * 3600)]]);
+    const lastSuccessFp = new Map<string, string>([["codex/acct-a", oldFp]]);
+    const seen: Array<{ lastSuccessAt?: string | null; lastSuccessFingerprint?: string | null; attempt: boolean }> = [];
+    const refresh = (async (tool: string, id: { name: string }, opts?: { lastSuccessAt?: string | null; lastSuccessFingerprint?: string | null }) => {
+      const decision = shouldAttemptOAuthRefresh(newGrant, {
+        tool: "codex",
+        nowSeconds: NOW,
+        lastSuccessAt: opts?.lastSuccessAt,
+        lastSuccessFingerprint: opts?.lastSuccessFingerprint,
+      });
+      seen.push({ lastSuccessAt: opts?.lastSuccessAt, lastSuccessFingerprint: opts?.lastSuccessFingerprint, attempt: decision.attempt });
+      return { tool, identity: id.name, outcome: decision.attempt ? "refreshed" : "skipped-fresh", detail: "", written: [], writeFailures: [] };
+    }) as never;
+    await keepAliveOnce({
+      refresh,
+      accounts: async () => [{ name: "acct-a", label: "acct-a", configDir: "/x/acct-a" }],
+      metrics: { keepAlive() {} },
+      tools: ["codex"],
+      lastSuccess,
+      lastSuccessFp,
+      now: () => new Date(NOW * 1000),
+      mintedAt: async () => NOW - 3600,
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.lastSuccessAt).toBe(ago(3600));
+    expect(seen[0]?.lastSuccessFingerprint).toBeUndefined();
+    expect(seen[0]?.attempt).toBe(false);
+    expect(lastSuccessFp.has("codex/acct-a")).toBe(false);
+  });
+
+  test("keepAliveOnce clears lastSuccessFp when a refresh succeeds without afterFingerprint", async () => {
+    const lastSuccess = new Map<string, string>();
+    const lastSuccessFp = new Map<string, string>([["claude/acct-a", "old-fp"]]);
+    const refresh = (async (tool: string, id: { name: string }) => ({
+      tool,
+      identity: id.name,
+      outcome: "refreshed",
+      detail: "",
+      written: [],
+      writeFailures: [],
+    })) as never;
+    await keepAliveOnce({
+      refresh,
+      accounts: async () => [{ name: "acct-a", label: "acct-a", configDir: "/x/acct-a" }],
+      metrics: { keepAlive() {} },
+      tools: ["claude"],
+      lastSuccess,
+      lastSuccessFp,
+      now: () => new Date(NOW * 1000),
+    });
+    expect(lastSuccessFp.has("claude/acct-a")).toBe(false);
+  });
+
+  test("abortableSleep resolves immediately when AbortSignal aborts on drain", async () => {
+    const ctrl = new AbortController();
+    const start = Date.now();
+    const pending = abortableSleep(60_000, ctrl.signal);
+    ctrl.abort();
+    await pending;
+    expect(Date.now() - start).toBeLessThan(500);
+
+    // Already-aborted signal resolves immediately without scheduling a timer.
+    const startPre = Date.now();
+    await abortableSleep(60_000, ctrl.signal);
+    expect(Date.now() - startPre).toBeLessThan(100);
   });
 });
 

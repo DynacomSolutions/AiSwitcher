@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { defaultSecretsPath, readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { readHeartbeat } from "../identities/gateway-heartbeat.ts";
 import { ownedPath, recordOwned } from "../identities/gateway-owned.ts";
@@ -123,7 +123,10 @@ async function recordHeld(home: string, rel: string, warn?: (m: string) => void)
  */
 const GATEWAY_ONLY_MEMBER_PREFIXES = [".ais/gateway-members/claude/", ".ais/gateway-members/codex/"] as const;
 
-export const isGatewayOnlyMemberPath = (rel: string): boolean => GATEWAY_ONLY_MEMBER_PREFIXES.some((prefix) => rel.startsWith(prefix));
+export const isGatewayOnlyMemberPath = (rel: string): boolean => {
+  const normalized = posix.normalize(rel.replaceAll("\\", "/")).replace(/^\/+/, "");
+  return GATEWAY_ONLY_MEMBER_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+};
 
 /** True when the refresh journal shows one of the fingerprints rotated out for `account` (`tool/identity`): an older token of that account. */
 async function journalShowsRotatedOut(lock: RefreshGuardBackend, account: string, fingerprints: string[]): Promise<boolean> {
