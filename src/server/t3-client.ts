@@ -16,6 +16,12 @@ export interface VoiceT3EnvironmentError {
   error: string;
 }
 
+export interface VoiceT3ModelSelection {
+  instanceId: string;
+  model: string;
+  options?: Record<string, unknown>;
+}
+
 export interface VoiceT3Project {
   id: string;
   name: string;
@@ -355,6 +361,26 @@ function normaliseLegacyEnvironments(payload: unknown, fallbackWebUrl?: string):
   return envs;
 }
 
+function extractRepoFromProjectRecord(rec: Record<string, unknown>): string | undefined {
+  if (typeof rec.repo === "string" && rec.repo.trim().length > 0) {
+    return rec.repo.trim();
+  }
+  const identity = rec.repositoryIdentity;
+  if (identity && typeof identity === "object") {
+    const idRec = identity as Record<string, unknown>;
+    const owner = typeof idRec.owner === "string" ? idRec.owner.trim() : "";
+    const repoName = typeof idRec.name === "string" ? idRec.name.trim() : "";
+    if (owner && repoName) return `${owner}/${repoName}`;
+    if (typeof idRec.displayName === "string" && idRec.displayName.trim().length > 0) {
+      return idRec.displayName.trim();
+    }
+    if (typeof idRec.canonicalKey === "string" && idRec.canonicalKey.trim().length > 0) {
+      return idRec.canonicalKey.trim();
+    }
+  }
+  return undefined;
+}
+
 function normaliseProjectsList(
   payload: unknown,
   nodeContext: { id: string; name: string; webUrl?: string },
@@ -384,6 +410,7 @@ function normaliseProjectsList(
         : typeof rec.workspaceRoot === "string"
           ? rec.workspaceRoot
           : undefined;
+    const repo = extractRepoFromProjectRecord(rec);
     const safeWebUrl = sanitizeBrowserWebUrl(rec.webUrl) ?? sanitizeBrowserWebUrl(nodeContext.webUrl);
     projects.push({
       id,
@@ -391,7 +418,7 @@ function normaliseProjectsList(
       ...(envId ? { environmentId: envId } : {}),
       ...(envName ? { environmentName: envName } : {}),
       ...(path ? { path } : {}),
-      ...(typeof rec.repo === "string" ? { repo: rec.repo } : {}),
+      ...(repo ? { repo } : {}),
       ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
     });
   }
@@ -549,6 +576,91 @@ function toWebSocketUrl(httpBaseUrl: string): string {
   return clean;
 }
 
+function redactRpcErrorText(raw: string): string {
+  return raw
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
+    .replace(/\b(wsTicket|token|api[_-]?key|secret|password)\s*([=:])\s*[^\s&"',;)}\]]+/gi, "$1$2[redacted]")
+    .replace(/\b(?:sk|xai|ghp|gho|glpat|AIza)[A-Za-z0-9._-]{10,}\b/g, "[redacted]")
+    .replace(/\b[A-Fa-f0-9]{32,}\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractErrorDetailFromUnknown(value: unknown, depth = 0): string | undefined {
+  if (depth > 8 || value === null || value === undefined) return undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof value !== "object") return undefined;
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractErrorDetailFromUnknown(item, depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  const rec = value as Record<string, unknown>;
+
+  // Effect-TS v4 Cause: { failures: [...] }
+  if (Array.isArray(rec.failures)) {
+    for (const item of rec.failures) {
+      const found = extractErrorDetailFromUnknown(item, depth + 1);
+      if (found) return found;
+    }
+  }
+
+  // Effect-TS v3 / v4 Cause & RpcError wrappers
+  for (const key of ["error", "failure", "defect", "cause", "left", "right"]) {
+    if (rec[key] !== undefined) {
+      const found = extractErrorDetailFromUnknown(rec[key], depth + 1);
+      if (found) return found;
+    }
+  }
+
+  // Direct message / detail / reason fields
+  for (const key of ["message", "detail", "reason"]) {
+    if (typeof rec[key] === "string" && rec[key].trim().length > 0) {
+      return rec[key].trim();
+    }
+  }
+
+  // Schema ParseError issues
+  if (Array.isArray(rec.issues)) {
+    const found = extractErrorDetailFromUnknown(rec.issues, depth + 1);
+    if (found) return found;
+  }
+
+  // Fallback to _tag / name when it carries a meaningful error type (skip generic cause tags)
+  const tag = typeof rec._tag === "string" ? rec._tag.trim() : typeof rec.name === "string" ? rec.name.trim() : "";
+  if (
+    tag &&
+    !["Exit", "Failure", "Fail", "Die", "Sequential", "Parallel", "Empty", "Cause", "Defect"].includes(tag)
+  ) {
+    return tag;
+  }
+
+  return undefined;
+}
+
+export function extractT3RpcErrorMessage(frame: Record<string, unknown>, tag: string): string {
+  const rawDetail =
+    frame._tag === "Defect"
+      ? extractErrorDetailFromUnknown(frame.defect ?? frame.error ?? frame.message)
+      : extractErrorDetailFromUnknown((frame.exit as Record<string, unknown> | undefined)?.cause ?? frame.exit);
+  if (!rawDetail) {
+    return frame._tag === "Defect" ? `T3 RPC ${tag} returned a server defect` : `T3 RPC ${tag} failed`;
+  }
+  const clean = redactRpcErrorText(rawDetail);
+  if (!clean) {
+    return `T3 RPC ${tag} failed`;
+  }
+  const prefixed = clean.startsWith(`T3 RPC ${tag}`) ? clean : `T3 RPC ${tag} failed: ${clean}`;
+  return prefixed.length > 240 ? `${prefixed.slice(0, 237)}...` : prefixed;
+}
+
 export async function defaultT3WsRpcCall(
   node: ResolvedT3Node,
   tag: string,
@@ -645,17 +757,11 @@ export async function defaultT3WsRpcCall(
             finish(null, exit.value);
             return;
           }
-          const cause = exit?.cause as Record<string, unknown> | undefined;
-          const failure = cause?.error as Record<string, unknown> | undefined;
-          const msg =
-            typeof failure?.message === "string"
-              ? failure.message.slice(0, 240)
-              : `T3 RPC ${tag} failed`;
-          finish(new HttpError(502, msg));
+          finish(new HttpError(502, extractT3RpcErrorMessage(rec, tag)));
           return;
         }
         if (rec._tag === "Defect") {
-          finish(new HttpError(502, `T3 RPC ${tag} returned a server defect`));
+          finish(new HttpError(502, extractT3RpcErrorMessage(rec, tag)));
           return;
         }
       }
@@ -1124,6 +1230,256 @@ export async function getT3ThreadDetail(
   throw lastError ?? new HttpError(404, "thread not found");
 }
 
+function extractModelSelection(raw: unknown): VoiceT3ModelSelection | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Record<string, unknown>;
+  const instanceId =
+    typeof rec.instanceId === "string" && rec.instanceId.trim().length > 0
+      ? rec.instanceId.trim()
+      : typeof rec.provider === "string" && rec.provider.trim().length > 0
+        ? rec.provider.trim()
+        : "";
+  const model = typeof rec.model === "string" && rec.model.trim().length > 0 ? rec.model.trim() : "";
+  if (!instanceId || !model) return undefined;
+  const options =
+    rec.options && typeof rec.options === "object" && !Array.isArray(rec.options)
+      ? (rec.options as Record<string, unknown>)
+      : undefined;
+  return {
+    instanceId,
+    model,
+    ...(options ? { options } : {}),
+  };
+}
+
+interface ResolvedProjectCandidate {
+  project: VoiceT3Project;
+  target: NodeDescriptor;
+  defaultModelSelection?: VoiceT3ModelSelection;
+  nodeFallbackModelSelection?: VoiceT3ModelSelection;
+}
+
+async function fetchNodeProjectsAndModels(
+  desc: NodeDescriptor,
+  opts: { environmentId?: string },
+  fetchImpl: typeof fetch,
+): Promise<{ candidates: ResolvedProjectCandidate[]; failed: boolean }> {
+  const node = desc.node;
+  const envContext = {
+    id: desc.resolvedId,
+    name: desc.resolvedName,
+    webUrl: node.webUrl,
+  };
+
+  // For native T3 nodes, /api/orchestration/shell gives projects, defaultModelSelection, and recent threads in one call.
+  if (desc.isNativeT3) {
+    try {
+      const shellRes = await fetchImpl(`${node.apiUrl}/api/orchestration/shell`, {
+        headers: t3Headers(node, { orchestration: true }),
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (shellRes.ok && isJsonResponse(shellRes)) {
+        const shellData = (await shellRes.json().catch(() => ({}))) as Record<string, unknown>;
+        const rawProjects = Array.isArray(shellData.projects) ? shellData.projects : [];
+        const rawThreads = Array.isArray(shellData.threads) ? shellData.threads : [];
+
+        // Map projectId -> defaultModelSelection
+        const projectModelMap = new Map<string, VoiceT3ModelSelection>();
+        for (const p of rawProjects) {
+          if (!p || typeof p !== "object") continue;
+          const pr = p as Record<string, unknown>;
+          const pid = typeof pr.id === "string" ? pr.id : typeof pr.projectId === "string" ? pr.projectId : "";
+          const ms = extractModelSelection(pr.defaultModelSelection);
+          if (pid && ms) projectModelMap.set(pid, ms);
+        }
+
+        // Capture most recent thread's modelSelection per project and overall for this node
+        const threadModelByProject = new Map<string, { ts: number; ms: VoiceT3ModelSelection }>();
+        let nodeFallback: { ts: number; ms: VoiceT3ModelSelection } | undefined;
+        for (const t of rawThreads) {
+          if (!t || typeof t !== "object") continue;
+          const tr = t as Record<string, unknown>;
+          const ms = extractModelSelection(tr.modelSelection);
+          if (!ms) continue;
+          const tsRaw = pickThreadTimestamp(tr);
+          const ts = tsRaw ? Date.parse(tsRaw) : 0;
+          const safeTs = Number.isFinite(ts) ? ts : 0;
+          if (!nodeFallback || safeTs >= nodeFallback.ts) {
+            nodeFallback = { ts: safeTs, ms };
+          }
+          const pid = typeof tr.projectId === "string" ? tr.projectId : "";
+          if (pid) {
+            const prev = threadModelByProject.get(pid);
+            if (!prev || safeTs >= prev.ts) {
+              threadModelByProject.set(pid, { ts: safeTs, ms });
+            }
+          }
+        }
+
+        const normalised = normaliseProjectsList(shellData, envContext);
+        return {
+          failed: false,
+          candidates: normalised.map((project) => ({
+            project,
+            target: desc,
+            defaultModelSelection: projectModelMap.get(project.id) ?? threadModelByProject.get(project.id)?.ms,
+            nodeFallbackModelSelection: nodeFallback?.ms,
+          })),
+        };
+      }
+    } catch {
+      // Fall through to /api/projects fallback below.
+    }
+  }
+
+  const params = new URLSearchParams();
+  if (!desc.isNativeT3 && opts.environmentId && opts.environmentId !== "all") {
+    params.set("environmentId", opts.environmentId);
+  }
+  const query = params.toString();
+  try {
+    const res = await fetchImpl(`${node.apiUrl}/api/projects${query ? `?${query}` : ""}`, {
+      headers: t3Headers(node),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      redirect: "error",
+    });
+    if (res.ok && isJsonResponse(res)) {
+      const data = await res.json().catch(() => []);
+      const normalised = normaliseProjectsList(data, envContext);
+      return {
+        failed: false,
+        candidates: normalised.map((project) => ({ project, target: desc })),
+      };
+    }
+    return { failed: true, candidates: [] };
+  } catch {
+    return { failed: true, candidates: [] };
+  }
+}
+
+function formatProjectListForError(candidates: readonly ResolvedProjectCandidate[]): string {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    const key = `${c.project.id}::${c.target.resolvedId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = c.project.environmentName
+      ? `${c.project.name} (${c.project.id}, ${c.project.environmentName})`
+      : `${c.project.name} (${c.project.id})`;
+    unique.push(label);
+    if (unique.length >= 12) break;
+  }
+  return unique.join(", ");
+}
+
+function pathBasename(pathStr: string | undefined): string {
+  if (!pathStr) return "";
+  const trimmed = pathStr.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function repoShortName(repo: string | undefined): string {
+  if (!repo) return "";
+  const trimmed = repo.trim().replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function matchProjectCandidate(
+  query: string,
+  candidates: readonly ResolvedProjectCandidate[],
+): { match?: ResolvedProjectCandidate; error?: string } {
+  const raw = query.trim();
+  const lower = raw.toLowerCase();
+
+  const tiers: Array<(c: ResolvedProjectCandidate) => boolean> = [
+    (c) => c.project.id === raw,
+    (c) => c.project.id.toLowerCase() === lower,
+    (c) => (c.project.repo?.toLowerCase() ?? "") === lower,
+    (c) => c.project.name.toLowerCase() === lower,
+    (c) => pathBasename(c.project.path).toLowerCase() === lower || (c.project.path?.toLowerCase() ?? "") === lower,
+    (c) => repoShortName(c.project.repo).toLowerCase() === lower,
+  ];
+
+  for (const predicate of tiers) {
+    const matches = candidates.filter(predicate);
+    if (matches.length === 1) {
+      return { match: matches[0] };
+    }
+    if (matches.length > 1) {
+      return {
+        error: `T3 project "${raw}" matched multiple projects (${formatProjectListForError(matches)}). Specify environmentId or the exact projectId.`,
+      };
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      error: `T3 project "${raw}" not found. No projects are registered in T3 Code.`,
+    };
+  }
+  return {
+    error: `T3 project "${raw}" not found. Available projects: ${formatProjectListForError(candidates)}.`,
+  };
+}
+
+async function resolveModelSelectionForNativeNode(
+  candidate: ResolvedProjectCandidate,
+  explicit: VoiceT3ModelSelection | undefined,
+  fetchImpl: typeof fetch,
+  wsRpcCall: T3WsRpcCaller,
+): Promise<VoiceT3ModelSelection> {
+  if (explicit) return explicit;
+  if (candidate.defaultModelSelection) return candidate.defaultModelSelection;
+  if (candidate.nodeFallbackModelSelection) return candidate.nodeFallbackModelSelection;
+
+  // Fallback: query server.getConfig for an enabled provider and default model
+  try {
+    const config = (await wsRpcCall(candidate.target.node, "server.getConfig", {}, fetchImpl)) as
+      | Record<string, unknown>
+      | undefined;
+    if (config && typeof config === "object") {
+      const settings = config.settings as Record<string, unknown> | undefined;
+      const fromSettings = extractModelSelection(settings?.defaultModelSelection);
+      if (fromSettings) return fromSettings;
+
+      const providers = Array.isArray(config.providers) ? config.providers : [];
+      const ranked = [...providers]
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+        .sort((a, b) => {
+          const score = (p: Record<string, unknown>) =>
+            (p.enabled === true ? 4 : 0) + (p.installed === true ? 2 : 0) + (p.status === "ready" ? 1 : 0);
+          return score(b) - score(a);
+        });
+      for (const p of ranked) {
+        const instanceId = typeof p.instanceId === "string" ? p.instanceId.trim() : "";
+        const models = Array.isArray(p.models) ? p.models : [];
+        if (!instanceId || models.length === 0) continue;
+        const validModels = models.filter(
+          (m): m is Record<string, unknown> =>
+            Boolean(m && typeof m === "object" && typeof (m as Record<string, unknown>).slug === "string"),
+        );
+        if (validModels.length === 0) continue;
+        const preferred = validModels.find((m) => m.isDefault === true) ?? validModels[0];
+        const slug = String(preferred.slug).trim();
+        if (slug) {
+          return { instanceId, model: slug };
+        }
+      }
+    }
+  } catch {
+    // Fall through to descriptive error below.
+  }
+
+  throw new HttpError(
+    400,
+    `T3 environment "${candidate.target.resolvedName}" has no default model configured for project "${candidate.project.name}"`,
+  );
+}
+
 export async function sendT3ThreadMessage(
   nodes: readonly ResolvedT3Node[],
   threadId: string,
@@ -1135,9 +1491,22 @@ export async function sendT3ThreadMessage(
   if (notFound) {
     throw new HttpError(404, notFound);
   }
-  const target = targets[0];
+  let target = targets[0];
   if (!target) {
     throw new HttpError(503, "T3 Code API is not configured");
+  }
+  if (targets.length > 1) {
+    for (const candidate of targets) {
+      try {
+        const probe = await fetchThreadFromNode(candidate, threadId, { limit: 1 }, fetchImpl);
+        if (probe !== "not_found") {
+          target = candidate;
+          break;
+        }
+      } catch {
+        // Try next node.
+      }
+    }
   }
 
   // If this is a legacy/custom REST adapter (not native T3 Code), try POST /api/threads/:id/send first.
@@ -1187,6 +1556,8 @@ export async function sendT3ThreadMessage(
     "orchestration.dispatchCommand",
     {
       type: "message.dispatch",
+      createdBy: "user",
+      creationSource: "web",
       commandId,
       threadId,
       messageId,
@@ -1205,7 +1576,14 @@ export async function sendT3ThreadMessage(
 
 export async function createT3Thread(
   nodes: readonly ResolvedT3Node[],
-  opts: { projectId: string; title: string; prompt?: string; environmentId?: string; agentName?: string },
+  opts: {
+    projectId: string;
+    title: string;
+    prompt?: string;
+    environmentId?: string;
+    agentName?: string;
+    modelSelection?: VoiceT3ModelSelection;
+  },
   fetchImpl: typeof fetch,
   wsRpcCall: T3WsRpcCaller = defaultT3WsRpcCall,
 ): Promise<{ ok: true; thread: VoiceT3ThreadSummary; createdAt: string }> {
@@ -1213,9 +1591,30 @@ export async function createT3Thread(
   if (notFound) {
     throw new HttpError(404, notFound);
   }
-  const target = targets[0];
-  if (!target) {
+  if (targets.length === 0) {
     throw new HttpError(503, "T3 Code API is not configured");
+  }
+
+  const projectResults = await Promise.all(
+    targets.map((desc) => fetchNodeProjectsAndModels(desc, { environmentId: opts.environmentId }, fetchImpl)),
+  );
+  const allCandidates = projectResults.flatMap((r) => r.candidates);
+  const allProjectFetchesFailed = projectResults.length > 0 && projectResults.every((r) => r.failed);
+
+  let target = targets[0];
+  let resolvedProjectId = opts.projectId.trim();
+  let resolvedProjectName: string | undefined;
+  let matchedCandidate: ResolvedProjectCandidate | undefined;
+
+  if (!allProjectFetchesFailed) {
+    const matched = matchProjectCandidate(opts.projectId, allCandidates);
+    if (!matched.match) {
+      throw new HttpError(400, matched.error ?? `T3 project "${opts.projectId}" not found`);
+    }
+    matchedCandidate = matched.match;
+    target = matched.match.target;
+    resolvedProjectId = matched.match.project.id;
+    resolvedProjectName = matched.match.project.name;
   }
 
   if (!target.isNativeT3) {
@@ -1224,7 +1623,7 @@ export async function createT3Thread(
         method: "POST",
         headers: t3Headers(target.node, { json: true }),
         body: JSON.stringify({
-          projectId: opts.projectId,
+          projectId: resolvedProjectId,
           title: opts.title,
           ...(opts.prompt ? { prompt: opts.prompt } : {}),
           ...(opts.environmentId && opts.environmentId !== "all" ? { environmentId: opts.environmentId } : {}),
@@ -1259,8 +1658,12 @@ export async function createT3Thread(
         title: typeof rawThread.title === "string" && rawThread.title.trim().length > 0 ? rawThread.title.trim() : opts.title,
         ...(envId ? { environmentId: envId } : {}),
         environmentName: target.resolvedName,
-        projectId: typeof rawThread.projectId === "string" ? rawThread.projectId : opts.projectId,
-        ...(typeof rawThread.projectName === "string" ? { projectName: rawThread.projectName } : {}),
+        projectId: typeof rawThread.projectId === "string" ? rawThread.projectId : resolvedProjectId,
+        ...(typeof rawThread.projectName === "string"
+          ? { projectName: rawThread.projectName }
+          : resolvedProjectName
+            ? { projectName: resolvedProjectName }
+            : {}),
         ...(typeof rawThread.updatedAt === "string" ? { updatedAt: rawThread.updatedAt } : {}),
         ...(typeof rawThread.status === "string" ? { status: rawThread.status } : {}),
         ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
@@ -1277,17 +1680,29 @@ export async function createT3Thread(
   }
 
   // Native T3 Code server: launchThread via WebSocket RPC
+  const modelSelection = await resolveModelSelectionForNativeNode(
+    matchedCandidate ?? {
+      project: { id: resolvedProjectId, name: resolvedProjectName ?? resolvedProjectId },
+      target,
+    },
+    opts.modelSelection,
+    fetchImpl,
+    wsRpcCall,
+  );
+
   const commandId = crypto.randomUUID();
   const result = (await wsRpcCall(
     target.node,
     "orchestration.launchThread",
     {
       commandId,
-      projectId: opts.projectId,
+      creationSource: "web",
+      projectId: resolvedProjectId,
       title: opts.title,
+      modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
-      workspaceStrategy: { type: "project_root" },
+      workspaceStrategy: { type: "root" },
       ...(opts.prompt
         ? {
             initialMessage: {
@@ -1313,7 +1728,8 @@ export async function createT3Thread(
       title: opts.title,
       environmentId: target.resolvedId,
       environmentName: target.resolvedName,
-      projectId: opts.projectId,
+      projectId: resolvedProjectId,
+      ...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
       ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
     },
     createdAt: new Date().toISOString(),

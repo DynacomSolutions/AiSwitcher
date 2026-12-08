@@ -126,6 +126,7 @@ export function VoicePage() {
   const [callModalOpen, setCallModalOpen] = useState(false);
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
   const [liveCaption, setLiveCaption] = useState<LiveCaptionState | null>(null);
+  const [voiceChatText, setVoiceChatText] = useState<string>("");
   const [quickSendText, setQuickSendText] = useState<string>("");
   const [sendingToT3, setSendingToT3] = useState(false);
   const [analysers, setAnalysers] = useState<{ input: AnalyserNode | null; output: AnalyserNode | null }>({
@@ -933,6 +934,23 @@ export function VoicePage() {
     }
   };
 
+  const handleVoiceChatSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = voiceChatText.trim();
+    if (!text) return;
+    setTranscript((prev) => [
+      ...prev,
+      {
+        id: makeId("user"),
+        role: "user",
+        text,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    engineRef.current?.sendUserTextMessage(text, focusedAgent?.id);
+    setVoiceChatText("");
+  };
+
   const handleQuickSendSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = quickSendText.trim();
@@ -1549,32 +1567,28 @@ export function VoicePage() {
             />
           </div>
 
-          {!t3PanelOpen ? (
-            <form onSubmit={handleQuickSendSubmit} className="border-t border-white/10 p-3">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={quickSendText}
-                  onChange={(e) => setQuickSendText(e.target.value)}
-                  disabled={!t3Configured || !effectiveThreadId || sendingToT3}
-                  placeholder={
-                    t3Configured && effectiveThreadId
-                      ? "Send instruction to T3 thread..."
-                      : "Link a T3 thread to send..."
-                  }
-                  className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
-                />
-                <button
-                  type="submit"
-                  disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
-                  aria-label="Send to T3 thread"
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
-                >
-                  <Send className="size-3.5" aria-hidden />
-                </button>
-              </div>
-            </form>
-          ) : null}
+          <form onSubmit={handleVoiceChatSubmit} className="border-t border-white/10 p-3">
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={voiceChatText}
+                onChange={(e) => setVoiceChatText(e.target.value)}
+                placeholder={
+                  isAnyConnected ? "Message voice agents..." : "Type a message into voice chat..."
+                }
+                aria-label="Message voice room"
+                className="h-9 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30"
+              />
+              <button
+                type="submit"
+                disabled={!voiceChatText.trim()}
+                aria-label="Send message to voice room"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+              >
+                <Send className="size-3.5" aria-hidden />
+              </button>
+            </div>
+          </form>
         </aside>
       ) : null}
 
@@ -1831,34 +1845,62 @@ export function VoicePage() {
             )}
           </div>
 
-          {/* Quick send to T3 thread composer with safe bottom padding on mobile */}
-          <form
-            onSubmit={handleQuickSendSubmit}
-            className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
-          >
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={quickSendText}
-                onChange={(e) => setQuickSendText(e.target.value)}
-                disabled={!t3Configured || !effectiveThreadId || sendingToT3}
-                placeholder={
-                  t3Configured && effectiveThreadId
-                    ? "Send instruction to T3 thread..."
-                    : "Link a T3 thread to send..."
-                }
-                className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
-              />
-              <button
-                type="submit"
-                disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
-                aria-label="Send to T3 thread"
-                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
-              >
-                <Send className="size-3.5" aria-hidden />
-              </button>
-            </div>
-          </form>
+          {/* Voice room composer (voice tab) or T3 thread composer (t3 tab) with safe bottom padding on mobile */}
+          {drawerTab === "voice" ? (
+            <form
+              onSubmit={handleVoiceChatSubmit}
+              className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={voiceChatText}
+                  onChange={(e) => setVoiceChatText(e.target.value)}
+                  placeholder={
+                    isAnyConnected ? "Message voice agents..." : "Type a message into voice chat..."
+                  }
+                  aria-label="Message voice room"
+                  className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30"
+                />
+                <button
+                  type="submit"
+                  disabled={!voiceChatText.trim()}
+                  aria-label="Send message to voice room"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                >
+                  <Send className="size-3.5" aria-hidden />
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form
+              onSubmit={handleQuickSendSubmit}
+              className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={quickSendText}
+                  onChange={(e) => setQuickSendText(e.target.value)}
+                  disabled={!t3Configured || !effectiveThreadId || sendingToT3}
+                  placeholder={
+                    t3Configured && effectiveThreadId
+                      ? "Send instruction to T3 thread..."
+                      : "Link a T3 thread to send..."
+                  }
+                  className="h-10 min-w-0 flex-1 rounded-xl border border-white/12 bg-white/6 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/30 disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!t3Configured || !effectiveThreadId || !quickSendText.trim() || sendingToT3}
+                  aria-label="Send to T3 thread"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-40"
+                >
+                  <Send className="size-3.5" aria-hidden />
+                </button>
+              </div>
+            </form>
+          )}
         </aside>
       ) : null}
 
