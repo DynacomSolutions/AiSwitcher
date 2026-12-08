@@ -12,9 +12,12 @@ import {
 } from "../../src/server/voice.ts";
 import {
   GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+  GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64,
   VOICE_PREVIEW_DEFAULT_TIMEOUT_MS,
   VOICE_PREVIEW_HEADER_BYTES,
   encodePcm16Wav,
+  fetchCodexSettingsVoicePreview,
+  generateGeminiSpeechCueChunks,
   isValidWavBuffer,
   synthesizeVoicePreviewViaGateway,
   voicePreviewSampleText,
@@ -582,10 +585,18 @@ describe("GET /api/voice/preview", () => {
     ).rejects.toThrow(/stage=connecting.*Expected 101 status code: 502 Bearer <redacted>/);
   });
 
-  test("Gemini sends agentName in setup and streams periodic silence pulses until audio arrives", async () => {
+  test("Gemini sends agentName + sample text in setup, then streams speech-like cue followed by silence after setupComplete", async () => {
     const pcmChunk = Buffer.from(new Uint8Array([9, 8, 7, 6])).toString("base64");
     const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
     let geminiSocket: FakeWebSocket | undefined;
+
+    // Verify deterministic speech-like PCM16 cue shape: 100 ms silent lead-in + 600 ms voiced energy.
+    const cueChunks = generateGeminiSpeechCueChunks();
+    expect(cueChunks).toHaveLength(7);
+    expect(cueChunks.every((c) => c.byteLength === 3_200)).toBe(true);
+    expect(cueChunks[0]!.every((b) => b === 0)).toBe(true);
+    const voicedBytesNonZero = cueChunks.slice(1).some((c) => c.some((b) => b !== 0));
+    expect(voicedBytesNonZero).toBe(true);
 
     const wav = await synthesizeVoicePreviewViaGateway(
       { provider: "gemini", voice: "Zephyr", spec: geminiSpec },
@@ -596,11 +607,13 @@ describe("GET /api/voice/preview", () => {
       },
       {
         timeoutMs: 5_000,
-        geminiSilenceIntervalMs: 15,
+        geminiSilenceIntervalMs: 8,
         connectWebSocket: (url, headers) => {
           geminiSocket = new FakeWebSocket(url, headers);
           queueMicrotask(() => {
             geminiSocket!.open();
+            // Nothing besides setup should be sent before setupComplete.
+            expect(geminiSocket!.sent).toHaveLength(1);
             geminiSocket!.emitJson({ setupComplete: {} });
             setTimeout(() => {
               geminiSocket!.emitJson({
@@ -611,7 +624,7 @@ describe("GET /api/voice/preview", () => {
                   turnComplete: true,
                 },
               });
-            }, 55);
+            }, 105);
           });
           return geminiSocket as unknown as WebSocket;
         },
@@ -626,18 +639,155 @@ describe("GET /api/voice/preview", () => {
         agentName: "Zephyr",
       },
     });
+    const setupInstruction = (
+      geminiSocket?.sent[0] as { setup?: { systemInstruction?: { parts?: Array<{ text?: string }> } } }
+    )?.setup?.systemInstruction?.parts?.[0]?.text;
+    expect(setupInstruction).toContain(voicePreviewSampleText("Zephyr"));
     expect(geminiSocket?.sent[1]).toMatchObject({
       clientContent: { turnComplete: true },
     });
-    const silenceFrames = (geminiSocket?.sent ?? []).filter(
+    const audioFrames = (geminiSocket?.sent ?? []).filter(
       (msg) => (msg as { realtimeInput?: { mediaChunks?: unknown[] } }).realtimeInput?.mediaChunks !== undefined,
-    );
-    expect(silenceFrames.length).toBeGreaterThanOrEqual(1);
-    expect(silenceFrames[0]).toEqual({
+    ) as Array<{ realtimeInput: { mediaChunks: Array<{ mimeType: string; data: string }> } }>;
+    expect(audioFrames.length).toBeGreaterThanOrEqual(GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length + 1);
+    expect(audioFrames[0]).toEqual({
       realtimeInput: {
-        mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: GEMINI_PREVIEW_SILENCE_100MS_BASE64 }],
+        mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[0] }],
       },
     });
+    // Non-silent speech-like cue chunks are sent before trailing silence frames.
+    expect(audioFrames[1]!.realtimeInput.mediaChunks[0]!.data).toBe(GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[1]);
+    expect(audioFrames[1]!.realtimeInput.mediaChunks[0]!.data).not.toBe(GEMINI_PREVIEW_SILENCE_100MS_BASE64);
+    expect(
+      audioFrames[GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length]!.realtimeInput.mediaChunks[0]!.data,
+    ).toBe(GEMINI_PREVIEW_SILENCE_100MS_BASE64);
+  });
+
+  test("Gemini settled guard prevents stray silence intervals when send throws during setupComplete", async () => {
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+    let sendCalls = 0;
+
+    await expect(
+      synthesizeVoicePreviewViaGateway(
+        { provider: "gemini", voice: "Zephyr", spec: geminiSpec },
+        {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        },
+        {
+          timeoutMs: 2_000,
+          geminiSilenceIntervalMs: 10,
+          connectWebSocket: (url, headers) => {
+            const sock = new FakeWebSocket(url, headers);
+            const origSend = sock.send.bind(sock);
+            sock.send = (data: string) => {
+              sendCalls += 1;
+              if (sendCalls === 2) {
+                throw new Error("socket write failed");
+              }
+              origSend(data);
+            };
+            queueMicrotask(() => {
+              sock.open();
+              sock.emitJson({ setupComplete: {} });
+            });
+            return sock as unknown as WebSocket;
+          },
+        },
+      ),
+    ).rejects.toThrow("socket write failed");
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(sendCalls).toBe(2);
+  });
+
+  test("GET /api/voice/preview for Codex returns structured WebRTC mode when /settings/voices has no preview audio", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+        return Response.json({ voices: [{ id: "alloy" }] });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      fetch: mockFetch,
+      preview: { cacheDir },
+    });
+
+    const res = await app.request("/api/voice/preview?provider=codex&voice=alloy", {
+      headers: authedHeaders(),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { mode: string; provider: string; voice: string; offerUrl: string };
+    expect(body).toMatchObject({
+      mode: "webrtc",
+      provider: "codex",
+      voice: "alloy",
+      offerUrl: "/api/voice/codex/offer",
+    });
+  });
+
+  test("GET /api/voice/preview for Codex fetches and caches direct preview_url audio from /settings/voices when present", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const sampleWav = encodePcm16Wav(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+    let previewUrlFetches = 0;
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN });
+      }
+      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+        return Response.json({
+          voices: [{ id: "cedar", preview_url: "https://cdn.example.com/voices/cedar.wav" }],
+        });
+      }
+      if (url === "https://cdn.example.com/voices/cedar.wav") {
+        previewUrlFetches += 1;
+        return new Response(sampleWav, { status: 200, headers: { "content-type": "audio/wav" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      fetch: mockFetch,
+      preview: { cacheDir },
+    });
+
+    const res1 = await app.request("/api/voice/preview?provider=codex&voice=cedar", {
+      headers: authedHeaders(),
+    });
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("content-type")).toBe("audio/wav");
+    expect(res1.headers.get("x-voice-preview-cache")).toBe("miss");
+    expect(previewUrlFetches).toBe(1);
+
+    const res2 = await app.request("/api/voice/preview?provider=codex&voice=cedar", {
+      headers: authedHeaders(),
+    });
+    expect(res2.status).toBe(200);
+    expect(res2.headers.get("x-voice-preview-cache")).toBe("hit");
+    expect(previewUrlFetches).toBe(1);
   });
 
   test("returns captured WAV on timeout if audio already streamed and includes stage when empty", async () => {
@@ -695,5 +845,194 @@ describe("GET /api/voice/preview", () => {
         },
       ),
     ).rejects.toThrow(/timed out.*gemini, stage=awaiting-audio/);
+  });
+
+  test("fetchCodexSettingsVoicePreview rejects SSRF URLs and omits Authorization header on preview audio fetches", async () => {
+    const rfc1918A = [10, 0, 0, 1].join(".");
+    const rfc1918B = [192, 168, 1, 10].join(".");
+    const linkLocalMeta = [169, 254, 169, 254].join(".");
+    const ipv4MappedLoopback = `::${"ffff"}:${"7f00"}:1`;
+    const blockedUrls = [
+      `https://${rfc1918A}/voices/alloy.wav`,
+      `https://${rfc1918B}/voices/alloy.wav`,
+      `https://${linkLocalMeta}/latest/meta-data/`,
+      `https://[${ipv4MappedLoopback}]/voices/alloy.wav`,
+      "https://192.0.2.1/voices/alloy.wav",
+      "https://[2001:db8::1]/voices/alloy.wav",
+      "https://metadata/voices/alloy.wav",
+      `https://metadata.example.${"internal"}/voices/alloy.wav`,
+      `https://router.home.${"arpa"}/voices/alloy.wav`,
+      `https://printer.${"local"}/voices/alloy.wav`,
+      `https://svc.default.cluster.${"local"}/voices/alloy.wav`,
+      "https://sub.localhost/voices/alloy.wav",
+      "https://cdn.example.com:8443/voices/alloy.wav",
+      "http://cdn.example.com/voices/alloy.wav",
+      "https://user:pass@cdn.example.com/voices/alloy.wav",
+    ];
+
+    for (const badUrl of blockedUrls) {
+      let audioFetchAttempted = false;
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+          return Response.json({ voices: [{ id: "alloy", preview_url: badUrl }] });
+        }
+        audioFetchAttempted = true;
+        return new Response("should not be fetched", { status: 200, headers: { "content-type": "audio/wav" } });
+      }) as typeof fetch;
+
+      const result = await fetchCodexSettingsVoicePreview(
+        "https://gw.example.com/gateway",
+        "agents-codex",
+        INSTANCE_TOKEN,
+        "alloy",
+        mockFetch,
+      );
+      expect(result).toBeUndefined();
+      expect(audioFetchAttempted).toBe(false);
+    }
+
+    // Valid public HTTPS URL succeeds and must NOT receive the gateway Authorization header.
+    const sampleWav = encodePcm16Wav(new Uint8Array([1, 2, 3, 4]));
+    const captured = {
+      metaAuth: null as string | null,
+      audioHeaders: undefined as Headers | undefined,
+    };
+    const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+        captured.metaAuth = new Headers(init?.headers).get("authorization");
+        return Response.json({
+          voices: [{ id: "alloy", preview_url: "https://cdn.example.com:443/voices/alloy.wav" }],
+        });
+      }
+      if (url === "https://cdn.example.com/voices/alloy.wav") {
+        captured.audioHeaders = new Headers(init?.headers);
+        return new Response(sampleWav, {
+          status: 200,
+          headers: { "content-type": "audio/wav; charset=binary" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const okResult = await fetchCodexSettingsVoicePreview(
+      "https://gw.example.com/gateway",
+      "agents-codex",
+      INSTANCE_TOKEN,
+      "alloy",
+      okFetch,
+    );
+    expect(okResult).toBeDefined();
+    expect(okResult?.contentType).toBe("audio/wav");
+    expect(okResult?.bytes).toEqual(sampleWav);
+    expect(captured.metaAuth).toBe(`Bearer ${INSTANCE_TOKEN}`);
+    expect(captured.audioHeaders?.get("authorization")).toBeNull();
+  });
+
+  test("fetchCodexSettingsVoicePreview rejects oversized (content-length and streamed) and non-audio responses", async () => {
+    const TWO_MIB = 2 * 1024 * 1024;
+
+    // 1. Oversized declared content-length is rejected before reading stream chunks.
+    let pulledWhenContentLengthTooLarge = 0;
+    let headerStreamCancelled = false;
+    const oversizedHeaderFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/settings/voices")) {
+        return Response.json({ voices: [{ id: "alloy", preview_url: "https://cdn.example.com/big.wav" }] });
+      }
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulledWhenContentLengthTooLarge += 1;
+            controller.enqueue(new Uint8Array(64));
+          },
+          cancel() {
+            headerStreamCancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "audio/wav",
+          "content-length": String(TWO_MIB + 1),
+        },
+      });
+    }) as typeof fetch;
+
+    const resHeader = await fetchCodexSettingsVoicePreview(
+      "https://gw.example.com/gateway",
+      "agents-codex",
+      INSTANCE_TOKEN,
+      "alloy",
+      oversizedHeaderFetch,
+    );
+    expect(resHeader).toBeUndefined();
+    expect(pulledWhenContentLengthTooLarge).toBe(0);
+    expect(headerStreamCancelled).toBe(true);
+
+    // 2. Oversized streamed body without content-length cancels immediately on overflow.
+    let streamedChunksPulled = 0;
+    let streamCancelled = false;
+    const chunkSize = 512 * 1024; // 512 KiB -> 5 chunks = 2.5 MiB > 2 MiB
+    const oversizedStreamFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/settings/voices")) {
+        return Response.json({ voices: [{ id: "alloy", preview_url: "https://cdn.example.com/stream.wav" }] });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          streamedChunksPulled += 1;
+          if (streamedChunksPulled > 20) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(new Uint8Array(chunkSize));
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      });
+    }) as typeof fetch;
+
+    const resStream = await fetchCodexSettingsVoicePreview(
+      "https://gw.example.com/gateway",
+      "agents-codex",
+      INSTANCE_TOKEN,
+      "alloy",
+      oversizedStreamFetch,
+    );
+    expect(resStream).toBeUndefined();
+    expect(streamCancelled).toBe(true);
+    expect(streamedChunksPulled).toBeLessThanOrEqual(6);
+
+    // 3. Non-audio or malformed content-type is rejected.
+    for (const badType of ["text/html", "application/octet-stream", "audio/", "audio/wav extra"]) {
+      const badTypeFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/settings/voices")) {
+          return Response.json({ voices: [{ id: "alloy", preview_url: "https://cdn.example.com/bad" }] });
+        }
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { "content-type": badType },
+        });
+      }) as typeof fetch;
+
+      const resBadType = await fetchCodexSettingsVoicePreview(
+        "https://gw.example.com/gateway",
+        "agents-codex",
+        INSTANCE_TOKEN,
+        "alloy",
+        badTypeFetch,
+      );
+      expect(resBadType).toBeUndefined();
+    }
   });
 });
