@@ -58,6 +58,7 @@ interface VoiceRoomEngineLike {
   disconnectAll(): void;
   interruptAll(): void;
   triggerAgent(agentId: string, prompt?: string): void;
+  sendUserTextMessage(text: string, preferredAgentId?: string): boolean;
   injectContextUpdate(text: string, preferredAgentId?: string): void;
   setPttPressed(pressed: boolean): void;
   setMuted(muted: boolean): void;
@@ -2550,6 +2551,238 @@ describe("VoiceRoomEngine", () => {
       | { type: string; session?: { voice?: string } }
       | undefined;
     expect(sessionUpdate?.session?.voice).toBe("Rex");
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage delivers typed chat directly to joined voice agents without any linked T3 thread", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    const grok = makeAgent("agent-grok-txt", "Grok Eve", "grok");
+    const gem = makeAgent("agent-gem-txt", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: grok, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gem, instructions: "Hi", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsGrok, wsGem] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+    wsGrok.sent = [];
+    wsGem.sent = [];
+
+    // Addressing Gemini by name routes primary response to Gemini while sharing text context with Grok
+    const sent = engine.sendUserTextMessage("Gemini Live, check the build logs", grok.id);
+    expect(sent).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(gem.id);
+    expect(engine.getSnapshot().agents[gem.id]?.state).toBe("thinking");
+    expect(
+      wsGem.sent.some((m) => {
+        const cc = m.clientContent as { turnComplete?: boolean; turns?: Array<{ parts?: Array<{ text?: string }> }> } | undefined;
+        return cc?.turnComplete === true && cc.turns?.[0]?.parts?.[0]?.text === "Gemini Live, check the build logs";
+      }),
+    ).toBe(true);
+    expect(
+      wsGrok.sent.some((m) => m.type === "conversation.item.create"),
+    ).toBe(true);
+    expect(
+      wsGrok.sent.some((m) => m.type === "response.create"),
+    ).toBe(false);
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage returns false when zero agents are joined or text is empty", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    expect(engine.sendUserTextMessage("Hello anyone?")).toBe(false);
+    expect(engine.sendUserTextMessage("   ")).toBe(false);
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage works on Codex WebRTC and interrupts an active non-selected speaker", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    const grok = makeAgent("agent-grok-floor", "Grok Eve", "grok");
+    const codex = makeAgent("agent-codex-floor", "Codex Voice", "codex");
+
+    await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsGrok] = FakeWebSocket.instances;
+    const [pcCodex] = FakeRTCPeerConnection.instances;
+    wsGrok.emitOpen();
+    pcCodex.dc?.emitOpen();
+    wsGrok.sent = [];
+    if (pcCodex.dc) pcCodex.dc.sent = [];
+
+    // Grok is actively speaking with queued playback and an active response
+    wsGrok.emitJson({ type: "response.created" });
+    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
+    expect(engine.getSnapshot().agents[grok.id]?.state).toBe("speaking");
+    const ctx = createdContexts[0];
+    expect(ctx.bufferSources.length).toBeGreaterThan(0);
+
+    // User sends text message addressing Codex -> interrupts Grok and triggers Codex over WebRTC data channel
+    const sent = engine.sendUserTextMessage("Codex Voice, summarize the diff");
+    expect(sent).toBe(true);
+
+    const snap = engine.getSnapshot();
+    expect(snap.speakingAgentId).toBe(codex.id);
+    expect(snap.agents[codex.id]?.state).toBe("thinking");
+    expect(snap.agents[grok.id]?.state).toBe("listening");
+
+    // Grok received response.cancel and silent context (no response.create), and active audio source was stopped
+    expect(ctx.bufferSources[0].stopped).toBe(true);
+    expect(wsGrok.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(wsGrok.sent.some((m) => m.type === "conversation.item.create")).toBe(true);
+    expect(wsGrok.sent.some((m) => m.type === "response.create")).toBe(false);
+
+    // Codex WebRTC data channel received both conversation.item.create and response.create
+    const codexSent = pcCodex.dc?.sent ?? [];
+    expect(codexSent.some((m) => m.type === "conversation.item.create")).toBe(true);
+    expect(codexSent.some((m) => m.type === "response.create")).toBe(true);
+
+    engine.disconnectAll();
+  });
+
+  test("sendUserTextMessage resets spokenInCurrentRound so a second consecutive round-table turn advances to peers", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+
+    const agentA = makeAgent("agent-a-rt", "Alpha", "grok");
+    const agentB = makeAgent("agent-b-rt", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Round 1: user texts Alpha -> Alpha finishes -> Beta gets triggered after cooldown -> Beta finishes
+    expect(engine.sendUserTextMessage("First topic", agentA.id)).toBe(true);
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Alpha round 1." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.some((m) => m.type === "response.create")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(agentB.id);
+    wsB.emitJson({ type: "response.output_audio_transcript.done", transcript: "Beta round 1." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+
+    // Round 2: user texts Alpha again -> spokenInCurrentRound must be reset so Beta gets triggered again
+    wsA.sent = [];
+    wsB.sent = [];
+    expect(engine.sendUserTextMessage("Second topic", agentA.id)).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(agentA.id);
+    expect(wsB.sent.some((m) => m.type === "response.create")).toBe(false);
+
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Alpha round 2." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.some((m) => m.type === "response.create")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(agentB.id);
+
+    engine.disconnectAll();
+  });
+
+  test("voice tools accept project names via create_thread / create_t3_thread and voice.tsx keeps voice composer independent of T3 thread", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    const createCalls: Array<{ projectId: string; title: string; prompt?: string; environmentId?: string }> = [];
+    const listProjectsCalls: Array<{ environmentId?: string }> = [];
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => undefined,
+        onError: () => undefined,
+        onUserTranscript: () => undefined,
+        onAssistantTranscript: () => undefined,
+        onToolSendToThread: async () => ({ ok: true, detail: "Sent" }),
+        onToolCreateThread: async (_agentId, opts) => {
+          createCalls.push(opts);
+          return {
+            ok: true,
+            thread: { id: "thr-created-1", title: opts.title, projectId: "proj-1", environmentId: opts.environmentId },
+            detail: `Created T3 thread "${opts.title}"`,
+          };
+        },
+        onAnalysersReady: () => undefined,
+      },
+      {
+        createVoiceSession: async (body) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket",
+            url: "wss://voice.example.com/ws",
+            token: "SYNTHETIC_FIXTURE_tok",
+            app: body.app ?? "voice-app",
+            model: body.model ?? "grok-voice",
+            voice: body.voice ?? "Eve",
+            expiresIn: 60,
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ sdp: "v=0", app: "voice-app", model: "gpt-realtime", voice: "marin" }),
+        getVoiceT3Projects: async (params) => {
+          listProjectsCalls.push(params ?? {});
+          return {
+            configured: true,
+            projects: [{ id: "proj-1", name: "AiSwitcher", repo: "ExampleOrg/AiSwitcher", environmentId: "env-1" }],
+          };
+        },
+      },
+    );
+
+    const grok = makeAgent("agent-grok-tools", "Grok Eve", "grok");
+    await engine.joinAgent({ agent: grok, instructions: "Hi", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGrok] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGrok.sent = [];
+
+    // 1. list_t3_projects alias works alongside list_projects
+    wsGrok.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-list-proj",
+      name: "list_t3_projects",
+      arguments: JSON.stringify({}),
+    });
+    await Bun.sleep(10);
+    expect(listProjectsCalls).toHaveLength(1);
+
+    // 2. create_t3_thread with project name (via `project` alias) works without requiring a raw UUID
+    wsGrok.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-create-thr",
+      name: "create_t3_thread",
+      arguments: JSON.stringify({ project: "ExampleOrg/AiSwitcher", title: "Ship voice fix" }),
+    });
+    await Bun.sleep(10);
+    expect(createCalls).toEqual([
+      {
+        projectId: "ExampleOrg/AiSwitcher",
+        title: "Ship voice fix",
+        prompt: undefined,
+        environmentId: undefined,
+      },
+    ]);
+
+    // 3. Verify voice.tsx wires the voice chat panel composer to handleVoiceChatSubmit without T3 gating
+    const voicePageSource = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
+    expect(voicePageSource).toContain("onSubmit={handleVoiceChatSubmit}");
+    expect(voicePageSource).toContain('aria-label="Send message to voice room"');
+
+    // 4. Verify buildThreadContextPrompt tells agents never to ask the user for a raw project ID
+    const prompt = buildThreadContextPrompt({
+      activeAgent: grok,
+      allAgents: [grok],
+      t3Messages: [],
+      voiceTranscript: [],
+    });
+    expect(prompt).toContain("never ask the user for a raw project ID");
 
     engine.disconnectAll();
   });

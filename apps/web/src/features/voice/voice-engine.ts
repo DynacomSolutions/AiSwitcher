@@ -856,6 +856,71 @@ export class VoiceRoomEngine {
     this.emitSnapshot();
   }
 
+  sendUserTextMessage(text: string, preferredAgentId?: string): boolean {
+    const clean = text.trim();
+    if (!clean) return false;
+    const live = this.getActiveLiveSessions();
+    if (live.length === 0) return false;
+
+    this.clearRoundTableTimer();
+    this.clearRoundDispatchTimer();
+    this.spokenInCurrentRound.clear();
+    this.directAddressedTurn = false;
+    this.userSpeaking = false;
+    this.agentHopCount = 0;
+    this.hopsExhausted = false;
+    this.roundUserTranscript = clean;
+    this.roundDispatched = true;
+
+    const mentioned = findMentionedAgent(
+      clean,
+      live.map((s) => s.agent),
+    );
+    const speaker =
+      (mentioned ? live.find((s) => s.agent.id === mentioned.id) : undefined) ??
+      (preferredAgentId ? live.find((s) => s.agent.id === preferredAgentId) : undefined) ??
+      live[0];
+
+    this.speakerQueue =
+      this.roomMode === "round-table"
+        ? live.filter((s) => s.agent.id !== speaker.agent.id).map((s) => s.agent.id)
+        : [];
+
+    for (const session of live) {
+      const shouldRespond = session.agent.id === speaker.agent.id;
+      if (shouldRespond) {
+        const speakerAlreadyActive =
+          this.speakingAgentId === session.agent.id || session.state === "thinking" || session.state === "speaking";
+        if (speakerAlreadyActive) {
+          this.stopAgentPlayback(session);
+          this.cancelAgentResponse(session);
+        }
+        session.suppressedTurn = false;
+        if (session.outputGain) {
+          session.outputGain.gain.value = 1;
+        }
+        this.speakingAgentId = session.agent.id;
+        this.enterThinking(session);
+      } else {
+        this.clearThinkingTimer(session);
+        this.stopAgentPlayback(session);
+        this.cancelAgentResponse(session);
+        session.suppressedTurn = true;
+        if (session.outputGain) {
+          session.outputGain.gain.value = 0;
+        }
+        if (session.state === "speaking" || session.state === "thinking") {
+          session.state = "listening";
+        }
+      }
+      this.sendTextContext(session, clean, shouldRespond);
+    }
+
+    this.syncTrackEnabled();
+    this.emitSnapshot();
+    return true;
+  }
+
   injectContextUpdate(text: string, preferredAgentId?: string): void {
     const clean = text.trim();
     if (!clean) return;
@@ -2065,7 +2130,7 @@ export class VoiceRoomEngine {
     const defaultEnvId = this.callbacks.getDefaultEnvironmentId?.()?.trim() || undefined;
     const environmentId = str("environmentId") || defaultEnvId;
 
-    if (toolName === "list_projects") {
+    if (toolName === "list_projects" || toolName === "list_t3_projects") {
       if (!this.apiClient.getVoiceT3Projects) {
         return { ok: false, detail: "T3 projects API is unavailable" };
       }
@@ -2073,16 +2138,16 @@ export class VoiceRoomEngine {
       return { ok: !res.error, configured: res.configured, projects: res.projects, ...(res.error ? { detail: res.error } : {}) };
     }
 
-    if (toolName === "list_threads") {
+    if (toolName === "list_threads" || toolName === "list_t3_threads") {
       if (!this.apiClient.getVoiceT3Threads) {
         return { ok: false, detail: "T3 threads API is unavailable" };
       }
-      const projectId = str("projectId") || undefined;
+      const projectId = str("projectId") || str("project") || undefined;
       const res = await this.apiClient.getVoiceT3Threads({ projectId, environmentId, limit: 25 });
       return { ok: !res.error, configured: res.configured, threads: res.threads, ...(res.error ? { detail: res.error } : {}) };
     }
 
-    if (toolName === "read_thread") {
+    if (toolName === "read_thread" || toolName === "read_t3_thread") {
       const threadId = str("threadId");
       if (!threadId) return { ok: false, detail: 'Missing required "threadId" argument' };
       if (!this.apiClient.getVoiceT3Thread) {
@@ -2098,11 +2163,16 @@ export class VoiceRoomEngine {
       };
     }
 
-    if (toolName === "create_thread") {
-      const projectId = str("projectId");
+    if (toolName === "create_thread" || toolName === "create_t3_thread") {
+      const projectId = str("projectId") || str("project") || str("projectName");
       const title = str("title");
       const prompt = str("prompt") || undefined;
-      if (!projectId) return { ok: false, detail: 'Missing required "projectId" argument' };
+      if (!projectId) {
+        return {
+          ok: false,
+          detail: 'Missing required "projectId" argument (pass a project ID, name, or org/repo, or call list_projects first)',
+        };
+      }
       if (!title) return { ok: false, detail: 'Missing required "title" argument' };
       if (this.callbacks.onToolCreateThread) {
         const res = await this.callbacks.onToolCreateThread(session.agent.id, {
@@ -2130,7 +2200,7 @@ export class VoiceRoomEngine {
       return { ok: created.ok, thread: created.thread, detail: `Created T3 thread "${created.thread.title}"` };
     }
 
-    if (toolName === "send_to_thread") {
+    if (toolName === "send_to_thread" || toolName === "send_to_t3_thread") {
       const message = str("message") || str("text");
       const threadId = str("threadId") || undefined;
       if (!message) return { ok: false, detail: 'Missing required "message" argument' };

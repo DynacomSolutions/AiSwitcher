@@ -208,6 +208,22 @@ function validateSafeIdentifier(value: string, label: string, maxLen = MAX_IDENT
   return trimmed;
 }
 
+function validateSafeProjectRef(value: string, label: string, maxLen = MAX_T3_TITLE_CHARS): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > maxLen ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    /[\x00-\x1f\x7f?#%]/.test(trimmed)
+  ) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  return trimmed;
+}
+
 function validateModelName(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > MAX_IDENTIFIER_CHARS) {
@@ -676,9 +692,14 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(503, "T3 Code API is not configured");
     }
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const projectIdRaw = typeof body.projectId === "string" ? body.projectId.trim() : "";
+    const projectIdRaw =
+      typeof body.projectId === "string" && body.projectId.trim().length > 0
+        ? body.projectId.trim()
+        : typeof body.project === "string"
+          ? body.project.trim()
+          : "";
     if (!projectIdRaw) throw new HttpError(400, '"projectId" is required');
-    const projectId = validateSafeIdentifier(projectIdRaw, "projectId");
+    const projectId = validateSafeProjectRef(projectIdRaw, "projectId");
     const title = typeof body.title === "string" ? body.title.trim() : "";
     if (!title) throw new HttpError(400, '"title" is required');
     if (title.length > MAX_T3_TITLE_CHARS) {
