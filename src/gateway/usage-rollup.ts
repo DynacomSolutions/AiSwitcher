@@ -1,3 +1,5 @@
+import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
+
 /** Width of one `gateway_usage_15m` bucket. TimescaleDB aligns 15-minute buckets to UTC. */
 export const ROLLUP_BUCKET_MS = 15 * 60 * 1000;
 
@@ -60,7 +62,7 @@ export function rollupSource(plan: RollupPlan, dayZone?: string): RollupSource {
       COALESCE(n_input, 0)::numeric AS n_input, COALESCE(n_output, 0)::numeric AS n_output,
       COALESCE(n_cache_read, 0)::numeric AS n_cache_read, COALESCE(n_cache_write, 0)::numeric AS n_cache_write,
       n_requests::numeric AS n_requests, first_ts, last_ts
-    FROM gateway_usage_15m WHERE bucket >= ${middleFrom}${middleTo}`);
+    FROM gateway_usage_15m WHERE bucket >= ${middleFrom}${middleTo} AND app <> '${HISTORICAL_INGEST_APP}'`);
   for (const edge of [plan.head, plan.tail]) {
     if (!edge) continue;
     pieces.push(`SELECT ${dayOf("ts")}provider, identity, app, model,
@@ -71,7 +73,7 @@ export function rollupSource(plan: RollupPlan, dayZone?: string): RollupSource {
       (CASE WHEN est_cost_usd IS NULL THEN cache_read_tokens ELSE 0 END)::numeric AS n_cache_read,
       (CASE WHEN est_cost_usd IS NULL THEN cache_write_tokens ELSE 0 END)::numeric AS n_cache_write,
       (CASE WHEN est_cost_usd IS NULL THEN 1 ELSE 0 END)::numeric AS n_requests, ts AS first_ts, ts AS last_ts
-    FROM gateway_usage WHERE ts >= ${p(edge.start, "timestamptz")} AND ts < ${p(edge.end, "timestamptz")}`);
+    FROM gateway_usage WHERE ts >= ${p(edge.start, "timestamptz")} AND ts < ${p(edge.end, "timestamptz")} AND app <> '${HISTORICAL_INGEST_APP}'`);
   }
   return { text: pieces.join("\n    UNION ALL\n    "), params };
 }

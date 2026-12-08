@@ -6,6 +6,7 @@ import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
@@ -305,6 +306,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const cutoff = since.getTime();
     const out = new Map<string, number>();
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       if (Date.parse(r.ts) >= cutoff) out.set(r.app, (out.get(r.app) ?? 0) + r.inputTokens + r.outputTokens + r.cacheWriteTokens);
     }
     return out;
@@ -314,6 +316,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const cutoff = since.getTime();
     const out = new Map<string, string>();
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       const t = Date.parse(r.ts);
       if (t >= cutoff && (out.get(r.app) === undefined || t > Date.parse(out.get(r.app)!))) out.set(r.app, new Date(t).toISOString());
     }
@@ -327,6 +330,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const by = new Map<string, SessionIdentityUsageRow>();
     const failed = new Map<string, { n: number; first: number; last: number; firstTs: string; lastTs: string; app: string }>();
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       const t = Date.parse(r.ts);
       if (t < from || t >= to || !r.sessionKey || r.identity === "-") continue;
       // Meta rows written before 5 Dec 2026 (model lists, usage reads) carry a session key but are not agent turns.
@@ -391,6 +395,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const to = until?.getTime() ?? Infinity;
     const by = new Map<string, IdentityUsageRow>();
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       const t = Date.parse(r.ts);
       if (t < from || t >= to) continue;
       const key = `${r.provider}\u0000${r.identity}\u0000${r.app}`;
@@ -421,6 +426,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const byRouteKind = opts?.byRouteKind === true;
     const by = new Map<string, ModelUsageRow>();
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       const t = Date.parse(r.ts);
       if (t < from || t >= to) continue;
       const model = r.model ?? null;
@@ -457,6 +463,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
     const by = new Map<string, ModelDailyUsageRow>();
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       const t = Date.parse(r.ts);
       if (t < from || t >= to) continue;
       const model = r.model ?? null;
@@ -494,6 +501,7 @@ export class MemoryGatewayStore implements GatewayStore {
     let last = "";
     let lastTs = "";
     for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
       const day = dayOf.format(new Date(r.ts));
       if (day > last) last = day;
       if (r.ts > lastTs) lastTs = r.ts;
@@ -712,7 +720,7 @@ export class MemoryGatewayStore implements GatewayStore {
       const exact = resolveExact(r);
       const proj = resolvePrimary(r, exact);
       primaryByRow.set(r, proj);
-      if (exact && r.app) {
+      if (exact && r.app && r.app !== HISTORICAL_INGEST_APP) {
         const day = dayOf.format(new Date(r.ts));
         const aik = `${day}\u0000${r.provider}\u0000${r.identity}\u0000${r.app}`;
         const ak = `${day}\u0000${r.provider}\u0000${r.app}`;
