@@ -14,12 +14,17 @@ import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
 import { rollupSource, planRollupRange } from "../../src/gateway/usage-rollup.ts";
-import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
+import {
+  PROJECTS_ROLLUP_INSERT_SQL,
+  PROJECTS_ROLLUP_MAX_CHUNKS,
+} from "../../src/gateway/projects-rollup-pg.ts";
+import { createApp } from "../../src/server/app.ts";
 import { buildLedgerProjects } from "../../src/server/gateway-projects.ts";
 import { mergeGatewayUsageWithHistory } from "../../src/server/gateway-usage.ts";
 import {
   ConsoleHistoricalIngestLoop,
   historicalIngestConfigFromEnv,
+  rollupIncompleteProjectZone,
 } from "../../src/server/historical-ingest.ts";
 import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../../src/gateway/usage-view.ts";
 import type { UsageHistoryStored } from "../../src/gateway/types.ts";
@@ -2263,6 +2268,232 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(groupByClauses.length).toBeGreaterThan(0);
     for (const clause of groupByClauses) {
       expect(clause).not.toContain("${");
+    }
+  });
+
+  test("reconcileHistoryPass pre-July rows (2026-04-20) roll up via rollupIncompleteProjectZone and appear in /api/usage/projects with minDate 2026-04-20", async () => {
+    const latestGen = "2026-12-08T10:00:00.000Z";
+    const inserted: Array<{
+      ts: string;
+      app: string;
+      provider: string;
+      identity: string;
+      model: string | null;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      cache_write_tokens: number;
+      est_cost_usd: number | null;
+      status: string;
+      http_status: number;
+      latency_ms: number;
+      streamed: boolean;
+      session_key: string | null;
+      client: string;
+      project: string | null;
+    }> = [];
+    let stateRow = { zone: "Asia/Bangkok", rolled_through: "2026-12-09", complete: true };
+    const rolledZones: string[] = [];
+    const rolledRanges: Array<[string, string]> = [];
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [{ source: "host-snapshot-daily", generation: latestGen }];
+        }
+        if (text.includes("FROM gateway_usage_historical_history_state")) return [];
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-07-13T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_history h")) {
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: latestGen,
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-04-20",
+              model: null,
+              input_tokens: 200_000,
+              output_tokens: 40_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 10,
+              est_cost_usd: 23_823.01,
+              first_day: "2026-04-20",
+              last_day: "2026-07-12",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+          ];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) return [];
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as typeof inserted;
+          inserted.push(...rows);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        if (text.includes("UPDATE gateway_usage_projects_state s")) {
+          const minTs = String(values[0]);
+          const day = minTs.slice(0, 10);
+          if (stateRow.rolled_through > day) {
+            stateRow = { ...stateRow, rolled_through: day, complete: false };
+          }
+          return [];
+        }
+        if (text.includes("FROM gateway_usage_projects_state") && text.includes("WHERE NOT complete")) {
+          return stateRow.complete ? [] : [{ zone: stateRow.zone }];
+        }
+        if (text.includes("SELECT to_char(rolled_through")) {
+          return [{ rolled_through: stateRow.rolled_through, updated_at: null }];
+        }
+        if (text.includes("INSERT INTO gateway_usage_projects_state")) {
+          stateRow = { ...stateRow, rolled_through: String(values[1]) };
+          return [];
+        }
+        if (text.includes("SET complete = true")) {
+          stateRow = { ...stateRow, complete: true };
+          return [];
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async (stmt: string, vals: unknown[] = []) => {
+            if (stmt.includes("INSERT INTO gateway_usage_projects_daily")) {
+              rolledZones.push(String(vals[0]));
+              rolledRanges.push([String(vals[1]), String(vals[2])]);
+            }
+            return [];
+          },
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const sql = makeSql();
+    const res = await ingestHistoricalUsageBatch(sql);
+    expect(res.historyEventsInserted).toBe(1);
+    expect(res.minInsertedTs).toBe("2026-04-20T12:00:00.000Z");
+    expect(stateRow).toEqual({ zone: "Asia/Bangkok", rolled_through: "2026-04-20", complete: false });
+
+    // Console rollup immediately picks up the rewound zone (Asia/Bangkok, never UTC) and advances up to PROJECTS_ROLLUP_MAX_CHUNKS.
+    expect(PROJECTS_ROLLUP_MAX_CHUNKS).toBeGreaterThanOrEqual(8);
+    const rollup = await rollupIncompleteProjectZone(sql);
+    expect(rollup).toBeDefined();
+    expect(rollup!.zone).toBe("Asia/Bangkok");
+    expect(rollup!.chunks).toBeGreaterThanOrEqual(1);
+    expect(rolledZones.every((z) => z === "Asia/Bangkok")).toBe(true);
+    expect(rolledRanges[0]).toEqual(["2026-04-20", "2026-04-27"]);
+
+    // Verify end-to-end /api/usage/projects?window=all serves the 2026-04-20 row with minDate = "2026-04-20".
+    const store = new MemoryGatewayStore();
+    await store.appendUsage([
+      ...inserted.map((r) => ({
+        ts: r.ts,
+        app: r.app,
+        provider: r.provider as "claude",
+        identity: r.identity,
+        model: r.model ?? undefined,
+        inputTokens: r.input_tokens,
+        outputTokens: r.output_tokens,
+        cacheReadTokens: r.cache_read_tokens,
+        cacheWriteTokens: r.cache_write_tokens,
+        estCostUsd: r.est_cost_usd ?? undefined,
+        status: "ok" as const,
+        httpStatus: 200,
+        latencyMs: 0,
+        streamed: false,
+        client: r.client,
+        project: r.project ?? undefined,
+      })),
+      {
+        ts: "2026-07-13T10:00:00.000Z",
+        app: "agents-claude",
+        provider: "claude",
+        identity: "acct-a",
+        model: "claude-sonnet-4-5-20250929",
+        inputTokens: 100_000,
+        outputTokens: 20_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 1_000,
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 500,
+        streamed: true,
+        client: "claude",
+        project: "acme/widget",
+      },
+    ]);
+    const projView = await store.usageProjectsDaily({ from: "2025-12-08" }, "Asia/Bangkok");
+    expect(projView).toBeDefined();
+    const stop = new AbortController();
+    const app = createApp({
+      token: "SYNTHETIC_FIXTURE_projects_token",
+      port: 47129,
+      startedAt: 0,
+      requireBearerToken: true,
+      consoleEventSignal: stop.signal,
+      gatewayProjectsDaily: async () => ({ configured: true, view: projView }),
+    });
+    try {
+      const apiRes = await app.request("/api/usage/projects?window=all", {
+        headers: { Host: "localhost", Authorization: "Bearer SYNTHETIC_FIXTURE_projects_token" },
+      });
+      expect(apiRes.status).toBe(200);
+      const body = (await apiRes.json()) as { rows: Array<{ date: string; cost: number }> };
+      const dates = body.rows.map((r) => r.date).sort();
+      expect(dates[0]).toBe("2026-04-20");
+      expect(dates.at(-1)).toBe("2026-07-13");
+      const totalCost = body.rows.reduce((sum, r) => sum + r.cost, 0);
+      expect(totalCost).toBeCloseTo(24_823.01, 2);
+    } finally {
+      stop.abort();
+    }
+  });
+
+  test("ConsoleHistoricalIngestLoop runs projects rollup immediately after history reconcile and stays on catch-up until complete", async () => {
+    let rollupCalls = 0;
+    const infos: string[] = [];
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => ({
+        filesProcessed: 0,
+        eventsInserted: 0,
+        historyEventsInserted: rollupCalls === 0 ? 507 : 0,
+        minInsertedTs: rollupCalls === 0 ? "2026-04-20T12:00:00.000Z" : null,
+        behind: false,
+        skipped: false,
+      }),
+      runProjectsRollup: async () => {
+        rollupCalls += 1;
+        return rollupCalls === 1
+          ? { zone: "Asia/Bangkok", chunks: 8, behind: true, skipped: false }
+          : { zone: "Asia/Bangkok", chunks: 4, behind: false, skipped: false };
+      },
+      firstDelayMs: 60_000,
+      catchUpMs: 50,
+      idleMs: 60_000,
+      info: (line) => infos.push(line),
+      warn: () => {},
+    });
+    try {
+      await loop.tick();
+      expect(rollupCalls).toBe(1);
+      // Because rollup.behind was true, the loop schedules another catch-up tick (50ms) and finishes the rollup.
+      await Bun.sleep(120);
+      expect(rollupCalls).toBe(2);
+      expect(infos.some((line) => line.includes("projects rollup zone=Asia/Bangkok chunks=8 behind=true"))).toBe(true);
+      expect(infos.some((line) => line.includes("projects rollup zone=Asia/Bangkok chunks=4 behind=false"))).toBe(true);
+    } finally {
+      await loop.stop();
     }
   });
 });

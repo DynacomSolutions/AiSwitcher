@@ -5,6 +5,7 @@ import {
   type HistoricalIngestArchive,
   type HistoricalIngestResult,
 } from "../gateway/historical-ingest-pg.ts";
+import { rollupProjectsDaily } from "../gateway/projects-rollup-pg.ts";
 import { databaseMetrics } from "../gateway/pg-db-metrics.ts";
 import { createRouteGuard, instrumentSql } from "../gateway/pg-instrument.ts";
 import { applicationName, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv, workloadFromEnv } from "../gateway/pg-routes.ts";
@@ -45,8 +46,36 @@ export function historicalIngestConfigFromEnv(
   };
 }
 
+export interface ConsoleProjectsRollupResult {
+  zone: string;
+  chunks: number;
+  behind: boolean;
+  skipped: boolean;
+}
+
+/**
+ * Advances one incomplete zone in `gateway_usage_projects_state` under the shared Postgres
+ * project-rollup advisory lock. Returns undefined when every tracked zone is already complete,
+ * so the console never creates a new zone row that disagrees with `AIS_USAGE_DAY_ZONE`.
+ */
+export async function rollupIncompleteProjectZone(
+  sql: SQL,
+): Promise<ConsoleProjectsRollupResult | undefined> {
+  const rows = (await sql`
+    SELECT zone
+    FROM gateway_usage_projects_state
+    WHERE NOT complete
+    ORDER BY updated_at DESC
+    LIMIT 1`) as Array<{ zone?: string | null }>;
+  const zone = rows[0]?.zone?.trim();
+  if (!zone) return undefined;
+  const res = await rollupProjectsDaily(sql, { zone });
+  return { zone, chunks: res.chunks, behind: res.behind, skipped: res.skipped };
+}
+
 export interface ConsoleHistoricalIngestOptions {
   runBatch: () => Promise<HistoricalIngestResult>;
+  runProjectsRollup?: () => Promise<ConsoleProjectsRollupResult | undefined>;
   close?: () => Promise<void> | void;
   firstDelayMs?: number;
   catchUpMs?: number;
@@ -66,6 +95,7 @@ function redactError(err: unknown): string {
  */
 export class ConsoleHistoricalIngestLoop {
   private readonly runBatch: () => Promise<HistoricalIngestResult>;
+  private readonly runProjectsRollup?: () => Promise<ConsoleProjectsRollupResult | undefined>;
   private readonly closeFn?: () => Promise<void> | void;
   private readonly firstDelayMs: number;
   private readonly catchUpMs: number;
@@ -78,9 +108,11 @@ export class ConsoleHistoricalIngestLoop {
   private closingPromise: Promise<void> | undefined;
   private stopped = false;
   private batches = 0;
+  private projectsBehind = false;
 
   constructor(opts: ConsoleHistoricalIngestOptions) {
     this.runBatch = opts.runBatch;
+    this.runProjectsRollup = opts.runProjectsRollup;
     this.closeFn = opts.close;
     this.firstDelayMs = Math.max(0, opts.firstDelayMs ?? CONSOLE_HISTORICAL_INGEST_FIRST_MS);
     this.catchUpMs = Math.max(50, opts.catchUpMs ?? CONSOLE_HISTORICAL_INGEST_CATCHUP_MS);
@@ -124,7 +156,24 @@ export class ConsoleHistoricalIngestLoop {
           `historical-ingest: batch=${this.batches} files=${res.filesProcessed} rows=${res.eventsInserted} history=${res.historyEventsInserted} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
         );
       }
-      nextDelay = res.behind || res.skipped ? this.catchUpMs : this.idleMs;
+      if (
+        this.runProjectsRollup &&
+        (res.eventsInserted > 0 || res.historyEventsInserted > 0 || this.projectsBehind || this.batches === 1)
+      ) {
+        try {
+          const rollup = await this.runProjectsRollup();
+          this.projectsBehind = Boolean(rollup && (rollup.behind || rollup.skipped));
+          if (rollup && rollup.chunks > 0) {
+            this.info(
+              `historical-ingest: projects rollup zone=${rollup.zone} chunks=${rollup.chunks} behind=${rollup.behind}`,
+            );
+          }
+        } catch (err) {
+          this.projectsBehind = true;
+          this.warn(`historical-ingest: projects rollup failed, next tick retries (${redactError(err)})`);
+        }
+      }
+      nextDelay = res.behind || res.skipped || this.projectsBehind ? this.catchUpMs : this.idleMs;
       return res;
     } catch (err) {
       this.warn(`historical-ingest: batch failed, next tick retries (${redactError(err)})`);
@@ -202,6 +251,7 @@ export function startConsoleHistoricalIngestFromEnv(
 
   const loop = new ConsoleHistoricalIngestLoop({
     runBatch: () => ingestHistoricalUsageBatch(sql, { archive, maxFiles }),
+    runProjectsRollup: () => rollupIncompleteProjectZone(sql),
     close: () => raw.close(),
     firstDelayMs: deps.firstDelayMs,
     catchUpMs: deps.catchUpMs,
