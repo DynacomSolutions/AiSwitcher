@@ -24,7 +24,7 @@ import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools
 export const PROJECTS_ROLLUP_TRAIL_DAYS = 1;
 export const PROJECTS_ROLLUP_WIDE_TRAIL_DAYS = 14;
 export const PROJECTS_ROLLUP_CHUNK_DAYS = 7;
-export const PROJECTS_ROLLUP_MAX_CHUNKS = 2;
+export const PROJECTS_ROLLUP_MAX_CHUNKS = 8;
 export const PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS = 60_000;
 export const PROJECTS_ROLLUP_LOCK_TIMEOUT_MS = 5_000;
 /** Time limit of one admin read of the rollup rows. */

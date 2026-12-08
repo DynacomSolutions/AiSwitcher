@@ -82,7 +82,8 @@ export class ConsoleEvents {
     entry.inFlight = inFlight;
     try {
       const value = await inFlight;
-      const pending = (value as { pending?: boolean }).pending;
+      const state = value as { pending?: boolean; complete?: boolean };
+      const pending = state.pending === true || state.complete === false;
       const intervalMs = pending ? entry.source.pendingIntervalMs ?? entry.source.intervalMs : entry.source.intervalMs;
       this.observe(topic, entry, generation, fingerprint(value), intervalMs);
       return { ok: true, value };

@@ -898,7 +898,11 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), scratchHome: isScratchHome(hooks.home ?? homedir()) }) : undefined;
   // The keep-alive pass and the heartbeat follow the leader: a change is part of the refresh story (which replica ran the pass).
-  const logLeader = (isLeader: boolean): void => console.info(JSON.stringify({ event: "refresh_leader", leader: isLeader, replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, at: new Date().toISOString() }));
+  let triggerToolsRollupOnLeader: (() => void) | undefined;
+  const logLeader = (isLeader: boolean): void => {
+    console.info(JSON.stringify({ event: "refresh_leader", leader: isLeader, replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, at: new Date().toISOString() }));
+    if (isLeader) triggerToolsRollupOnLeader?.();
+  };
   const leader = pgCreds ? new PgLeader(dbRoutes.sessionUrl, hooks.leaderTryMs ?? 10_000, undefined, { workload: dbWorkload, instrumented: dbRoutes.features.instrument, named: dbRoutes.features.named, onChange: logLeader }) : undefined;
   metrics.sections.push(() => databaseMetrics.render({ listen: sharedListener.connectionUp, ...(leader ? { leader: leader.connectionUp } : {}) }));
   // A synthetic NOTIFY every 5 s drives ais_database_notify_age_seconds. It runs only against a real store, and only when the
@@ -2350,9 +2354,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       toolsRollupRunning = false;
     }
     if (behind && !draining) {
-      toolsRollupCatchUp = setTimeout(() => void toolsRollupTick(), hooks.toolsRollupCatchUpMs ?? 30_000);
+      toolsRollupCatchUp = setTimeout(() => void toolsRollupTick(), hooks.toolsRollupCatchUpMs ?? 10_000);
       toolsRollupCatchUp.unref?.();
     }
+  };
+  triggerToolsRollupOnLeader = () => {
+    if (!draining && warmed) setTimeout(() => void toolsRollupTick(), 0).unref?.();
   };
   const toolsRollupTimer = setInterval(() => void toolsRollupTick(), hooks.toolsRollupMs ?? 300_000);
   toolsRollupTimer.unref?.();
