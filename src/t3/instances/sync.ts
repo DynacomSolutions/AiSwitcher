@@ -21,7 +21,7 @@ import { auditGeminiEntry } from "./audit.ts";
 import { GEMINI_QUOTA_MARKER, GEMINI_QUOTA_SOURCE_ID, planQuotaSource, planQuotaSourceRemoval, quotaKeyHash, type GeminiQuotaSource } from "./quota-source.ts";
 import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { LOCALLLM_TOKEN_FILE, localllmOpencodeText } from "./localllm.ts";
-import { localLlmModels } from "../../gateway/providers/localllm.ts";
+import { localLlmContextLimit, localLlmModels, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -613,7 +613,11 @@ async function applyOpencodeLocalllm(c: Ctx, p: PlannedInstance, url: string, to
     return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...rest, source: "local", commandPath: c.bin("opencode"), commandArgs: ["acp"] }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
   });
   const cfgPath = join(folder, "opencode.json");
-  const text = localllmOpencodeText(await fileText(cfgPath), url, localLlmModels(c.o.env ?? process.env));
+  const syncEnv = c.o.env ?? process.env;
+  const text = localllmOpencodeText(await fileText(cfgPath), url, localLlmModels(syncEnv), {
+    context: localLlmContextLimit(syncEnv),
+    output: localLlmOutputLimit(syncEnv),
+  });
   if (!c.check) {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await chmod(folder, 0o700);
