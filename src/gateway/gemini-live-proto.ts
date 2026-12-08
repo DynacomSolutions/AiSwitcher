@@ -1553,3 +1553,389 @@ export function encodeServerMessage(msg: JsonObj): Uint8Array {
 
   return w.finish();
 }
+
+// --- Antigravity StreamVoiceAICode (JetskiRemoteAgentProxyService) -----------
+
+export const STREAM_VOICE_BACKEND_REMOTE_AICODE = 2;
+
+export const STREAM_VOICE_STATE = {
+  UNSPECIFIED: 0,
+  STARTING: 1,
+  LISTENING: 2,
+  RETRYING: 3,
+  STOPPING: 4,
+  FAILED: 5,
+} as const;
+
+export const STREAM_VOICE_FAILURE_REASON_NAME: Record<number, string> = {
+  0: "FAILURE_REASON_UNSPECIFIED",
+  1: "SERVER_UNAVAILABLE",
+  2: "THROTTLED",
+  3: "SETUP_STALLED",
+  4: "CONNECTION_FAILED",
+  5: "ACCESS_DENIED",
+  6: "TIMEOUT",
+  7: "OTHER",
+  8: "VOICE_STALLED",
+  9: "CONVERSATION_GONE",
+};
+
+export interface StreamVoiceSetupOptions {
+  cascadeId: string;
+  voice?: string;
+  sampleRateHertz?: number;
+  playbackSpeed?: number;
+  sendsUserTranscript?: boolean;
+  clientVersion?: string;
+  languageServerVersion?: string;
+  backend?: number;
+  variant?: string;
+  speakProgress?: boolean;
+  callId: string;
+  hostedOnProxy?: boolean;
+  agentName?: string;
+  personaInstructions?: string;
+}
+
+/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { setup } }`. */
+export function encodeStreamVoiceSetup(opts: StreamVoiceSetupOptions): Uint8Array {
+  const sw = new ProtoWriter();
+  if (opts.cascadeId) sw.writeString(1, opts.cascadeId);
+  if (opts.voice) sw.writeString(2, opts.voice);
+  if (opts.sampleRateHertz && opts.sampleRateHertz > 0) sw.writeVarint(3, opts.sampleRateHertz);
+  if (opts.playbackSpeed !== undefined && opts.playbackSpeed > 0) sw.writeDouble(5, opts.playbackSpeed);
+  if (opts.sendsUserTranscript) sw.writeBool(6, true);
+  if (opts.clientVersion) sw.writeString(8, opts.clientVersion);
+  if (opts.languageServerVersion) sw.writeString(9, opts.languageServerVersion);
+  if (opts.backend !== undefined && opts.backend !== 0) sw.writeVarint(10, opts.backend);
+  if (opts.variant) sw.writeString(11, opts.variant);
+  if (opts.speakProgress !== undefined) sw.writeBoolExplicit(12, opts.speakProgress);
+  if (opts.callId) sw.writeString(15, opts.callId);
+  if (opts.hostedOnProxy) sw.writeBool(16, true);
+  if (opts.agentName) sw.writeString(20, opts.agentName);
+  if (opts.personaInstructions) sw.writeString(21, opts.personaInstructions);
+
+  const cw = new ProtoWriter();
+  cw.writeMessage(1, sw.finish());
+
+  const rw = new ProtoWriter();
+  rw.writeMessage(1, cw.finish());
+  return rw.finish();
+}
+
+/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { mic_audio, mic_seq } }`. */
+export function encodeStreamVoiceMicAudio(pcmBytes: Uint8Array, micSeq: number): Uint8Array {
+  const cw = new ProtoWriter();
+  cw.writeBytes(2, pcmBytes);
+  if (micSeq > 0) cw.writeVarint(7, micSeq);
+
+  const rw = new ProtoWriter();
+  rw.writeMessage(1, cw.finish());
+  return rw.finish();
+}
+
+/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { user_transcript } }`. */
+export function encodeStreamVoiceUserTranscript(text: string, isFinal = true): Uint8Array {
+  const tw = new ProtoWriter();
+  if (text) tw.writeString(1, text);
+  if (isFinal) tw.writeBool(2, true);
+
+  const cw = new ProtoWriter();
+  cw.writeMessage(5, tw.finish());
+
+  const rw = new ProtoWriter();
+  rw.writeMessage(1, cw.finish());
+  return rw.finish();
+}
+
+/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { language_server_reply } }`. */
+export function encodeStreamVoiceLanguageServerReply(
+  callId: number | bigint,
+  statusCode = 0,
+  statusMessage = "",
+): Uint8Array {
+  const st = new ProtoWriter();
+  if (statusCode !== 0) st.writeVarint(1, statusCode);
+  if (statusMessage) st.writeString(2, statusMessage);
+
+  const lw = new ProtoWriter();
+  lw.writeVarint(1, callId);
+  lw.writeMessage(3, st.finish());
+
+  const cw = new ProtoWriter();
+  cw.writeMessage(4, lw.finish());
+
+  const rw = new ProtoWriter();
+  rw.writeMessage(1, cw.finish());
+  return rw.finish();
+}
+
+export interface DecodedStreamVoiceRequest {
+  setup?: {
+    cascadeId?: string;
+    voice?: string;
+    sampleRateHertz?: number;
+    playbackSpeed?: number;
+    sendsUserTranscript?: boolean;
+    clientVersion?: string;
+    languageServerVersion?: string;
+    backend?: number;
+    callId?: string;
+    hostedOnProxy?: boolean;
+    agentName?: string;
+    personaInstructions?: string;
+  };
+  micAudio?: Uint8Array;
+  micSeq?: number;
+  userTranscript?: { text?: string; isFinal?: boolean };
+  languageServerReply?: { callId?: number; statusCode?: number; statusMessage?: string };
+}
+
+/** Decodes `StreamVoiceRequest` protobuf bytes (for round-trip tests and mock gRPC servers). */
+export function decodeStreamVoiceRequest(buf: Uint8Array): DecodedStreamVoiceRequest {
+  const out: DecodedStreamVoiceRequest = {};
+  for (const rf of decodeFields(buf)) {
+    if (rf.field !== 1 || !rf.bytes) continue;
+    for (const cf of decodeFields(rf.bytes)) {
+      switch (cf.field) {
+        case 1:
+          if (cf.bytes) {
+            const setup: NonNullable<DecodedStreamVoiceRequest["setup"]> = {};
+            for (const sf of decodeFields(cf.bytes)) {
+              if (sf.field === 1 && sf.bytes) setup.cascadeId = textDecoder.decode(sf.bytes);
+              else if (sf.field === 2 && sf.bytes) setup.voice = textDecoder.decode(sf.bytes);
+              else if (sf.field === 3 && sf.varint !== undefined) setup.sampleRateHertz = toSignedInt32(sf.varint);
+              else if (sf.field === 5 && sf.fixed64) setup.playbackSpeed = readFloat64(sf.fixed64);
+              else if (sf.field === 6 && sf.varint !== undefined) setup.sendsUserTranscript = sf.varint !== 0n;
+              else if (sf.field === 8 && sf.bytes) setup.clientVersion = textDecoder.decode(sf.bytes);
+              else if (sf.field === 9 && sf.bytes) setup.languageServerVersion = textDecoder.decode(sf.bytes);
+              else if (sf.field === 10 && sf.varint !== undefined) setup.backend = toSignedInt32(sf.varint);
+              else if (sf.field === 15 && sf.bytes) setup.callId = textDecoder.decode(sf.bytes);
+              else if (sf.field === 16 && sf.varint !== undefined) setup.hostedOnProxy = sf.varint !== 0n;
+              else if (sf.field === 20 && sf.bytes) setup.agentName = textDecoder.decode(sf.bytes);
+              else if (sf.field === 21 && sf.bytes) setup.personaInstructions = textDecoder.decode(sf.bytes);
+            }
+            out.setup = setup;
+          }
+          break;
+        case 2:
+          if (cf.bytes) out.micAudio = cf.bytes;
+          break;
+        case 4:
+          if (cf.bytes) {
+            const reply: NonNullable<DecodedStreamVoiceRequest["languageServerReply"]> = {};
+            for (const lf of decodeFields(cf.bytes)) {
+              if (lf.field === 1 && lf.varint !== undefined) reply.callId = toSignedInt64(lf.varint);
+              else if (lf.field === 3 && lf.bytes) {
+                for (const stf of decodeFields(lf.bytes)) {
+                  if (stf.field === 1 && stf.varint !== undefined) reply.statusCode = toSignedInt32(stf.varint);
+                  else if (stf.field === 2 && stf.bytes) reply.statusMessage = textDecoder.decode(stf.bytes);
+                }
+              }
+            }
+            out.languageServerReply = reply;
+          }
+          break;
+        case 5:
+          if (cf.bytes) {
+            const ut: NonNullable<DecodedStreamVoiceRequest["userTranscript"]> = {};
+            for (const uf of decodeFields(cf.bytes)) {
+              if (uf.field === 1 && uf.bytes) ut.text = textDecoder.decode(uf.bytes);
+              else if (uf.field === 2 && uf.varint !== undefined) ut.isFinal = uf.varint !== 0n;
+            }
+            out.userTranscript = ut;
+          }
+          break;
+        case 7:
+          if (cf.varint !== undefined) out.micSeq = toSignedInt64(cf.varint);
+          break;
+      }
+    }
+  }
+  return out;
+}
+
+export interface DecodedStreamVoiceResponse {
+  voiceAudio?: Uint8Array;
+  status?: {
+    state: number;
+    failureReason: number;
+    message?: string;
+    attempt?: number;
+    maxAttempts?: number;
+    cascadeId?: string;
+  };
+  languageServerCall?: {
+    callId: bigint;
+    method?: number;
+    isCancel?: boolean;
+  };
+  voiceTranscript?: {
+    text: string;
+    seq?: number;
+    audioMs?: number;
+  };
+  userSpeech?: {
+    text: string;
+    seq?: number;
+    interim?: boolean;
+  };
+  clearAudio?: boolean;
+  audioTiming?: {
+    seq?: number;
+    audioMs?: number;
+    playbackSpeed?: number;
+  };
+  ackMicSeq?: bigint;
+}
+
+/** Decodes `StreamVoiceResponse { message: VoiceServerMessage }` protobuf bytes. */
+export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceResponse {
+  const out: DecodedStreamVoiceResponse = {};
+  for (const rf of decodeFields(buf)) {
+    if (rf.field !== 1 || !rf.bytes) continue;
+    for (const sf of decodeFields(rf.bytes)) {
+      switch (sf.field) {
+        case 1:
+          if (sf.bytes && sf.bytes.byteLength > 0) out.voiceAudio = sf.bytes;
+          break;
+        case 2:
+          if (sf.bytes) {
+            const st: NonNullable<DecodedStreamVoiceResponse["status"]> = { state: 0, failureReason: 0 };
+            for (const f of decodeFields(sf.bytes)) {
+              if (f.field === 1 && f.varint !== undefined) st.state = toSignedInt32(f.varint);
+              else if (f.field === 2 && f.varint !== undefined) st.failureReason = toSignedInt32(f.varint);
+              else if (f.field === 3 && f.bytes) st.message = textDecoder.decode(f.bytes);
+              else if (f.field === 4 && f.varint !== undefined) st.attempt = toSignedInt32(f.varint);
+              else if (f.field === 5 && f.varint !== undefined) st.maxAttempts = toSignedInt32(f.varint);
+              else if (f.field === 6 && f.bytes) st.cascadeId = textDecoder.decode(f.bytes);
+            }
+            out.status = st;
+          }
+          break;
+        case 3:
+          if (sf.bytes) {
+            let callId = 0n;
+            let method: number | undefined;
+            let isCancel = false;
+            for (const f of decodeFields(sf.bytes)) {
+              if (f.field === 1 && f.varint !== undefined) callId = f.varint;
+              else if (f.field === 2 && f.bytes) {
+                for (const startF of decodeFields(f.bytes)) {
+                  if (startF.field === 1 && startF.varint !== undefined) method = toSignedInt32(startF.varint);
+                }
+              } else if (f.field === 3) {
+                isCancel = true;
+              }
+            }
+            out.languageServerCall = { callId, ...(method !== undefined ? { method } : {}), ...(isCancel ? { isCancel } : {}) };
+          }
+          break;
+        case 7:
+          if (sf.bytes) {
+            const vt: NonNullable<DecodedStreamVoiceResponse["voiceTranscript"]> = { text: "" };
+            for (const f of decodeFields(sf.bytes)) {
+              if (f.field === 1 && f.bytes) vt.text = textDecoder.decode(f.bytes);
+              else if (f.field === 2 && f.varint !== undefined) vt.seq = toSignedInt32(f.varint);
+              else if (f.field === 3 && f.varint !== undefined) vt.audioMs = toSignedInt32(f.varint);
+            }
+            out.voiceTranscript = vt;
+          }
+          break;
+        case 8:
+          if (sf.bytes) {
+            const us: NonNullable<DecodedStreamVoiceResponse["userSpeech"]> = { text: "" };
+            for (const f of decodeFields(sf.bytes)) {
+              if (f.field === 1 && f.bytes) us.text = textDecoder.decode(f.bytes);
+              else if (f.field === 2 && f.varint !== undefined) us.seq = toSignedInt32(f.varint);
+              else if (f.field === 3 && f.varint !== undefined) us.interim = f.varint !== 0n;
+            }
+            out.userSpeech = us;
+          }
+          break;
+        case 9:
+          out.clearAudio = true;
+          break;
+        case 10:
+          if (sf.bytes) {
+            const at: NonNullable<DecodedStreamVoiceResponse["audioTiming"]> = {};
+            for (const f of decodeFields(sf.bytes)) {
+              if (f.field === 1 && f.varint !== undefined) at.seq = toSignedInt32(f.varint);
+              else if (f.field === 2 && f.varint !== undefined) at.audioMs = toSignedInt32(f.varint);
+              else if (f.field === 3 && f.fixed64) at.playbackSpeed = readFloat64(f.fixed64);
+            }
+            out.audioTiming = at;
+          }
+          break;
+        case 12:
+          if (sf.varint !== undefined) out.ackMicSeq = sf.varint;
+          break;
+      }
+    }
+  }
+  return out;
+}
+
+/** Encodes a `StreamVoiceResponse` protobuf payload (for round-trip tests and mock gRPC servers). */
+export function encodeStreamVoiceResponse(msg: {
+  voiceAudio?: Uint8Array;
+  status?: { state: number; failureReason?: number; message?: string; attempt?: number; maxAttempts?: number; cascadeId?: string };
+  languageServerCall?: { callId: number | bigint; method?: number; isCancel?: boolean };
+  voiceTranscript?: { text: string; seq?: number; audioMs?: number };
+  userSpeech?: { text: string; seq?: number; interim?: boolean };
+  clearAudio?: boolean;
+  audioTiming?: { seq?: number; audioMs?: number; playbackSpeed?: number };
+  ackMicSeq?: number | bigint;
+}): Uint8Array {
+  const sw = new ProtoWriter();
+  if (msg.voiceAudio && msg.voiceAudio.byteLength > 0) sw.writeBytes(1, msg.voiceAudio);
+  if (msg.status) {
+    const st = new ProtoWriter();
+    if (msg.status.state !== 0) st.writeVarint(1, msg.status.state);
+    if (msg.status.failureReason) st.writeVarint(2, msg.status.failureReason);
+    if (msg.status.message) st.writeString(3, msg.status.message);
+    if (msg.status.attempt) st.writeVarint(4, msg.status.attempt);
+    if (msg.status.maxAttempts) st.writeVarint(5, msg.status.maxAttempts);
+    if (msg.status.cascadeId) st.writeString(6, msg.status.cascadeId);
+    sw.writeMessage(2, st.finish());
+  }
+  if (msg.languageServerCall) {
+    const lc = new ProtoWriter();
+    lc.writeVarint(1, msg.languageServerCall.callId);
+    if (msg.languageServerCall.isCancel) {
+      lc.writeMessage(3, new Uint8Array(0));
+    } else {
+      const startW = new ProtoWriter();
+      if (msg.languageServerCall.method) startW.writeVarint(1, msg.languageServerCall.method);
+      lc.writeMessage(2, startW.finish());
+    }
+    sw.writeMessage(3, lc.finish());
+  }
+  if (msg.voiceTranscript) {
+    const vt = new ProtoWriter();
+    if (msg.voiceTranscript.text) vt.writeString(1, msg.voiceTranscript.text);
+    if (msg.voiceTranscript.seq) vt.writeVarint(2, msg.voiceTranscript.seq);
+    if (msg.voiceTranscript.audioMs) vt.writeVarint(3, msg.voiceTranscript.audioMs);
+    sw.writeMessage(7, vt.finish());
+  }
+  if (msg.userSpeech) {
+    const us = new ProtoWriter();
+    if (msg.userSpeech.text) us.writeString(1, msg.userSpeech.text);
+    if (msg.userSpeech.seq) us.writeVarint(2, msg.userSpeech.seq);
+    if (msg.userSpeech.interim) us.writeBool(3, true);
+    sw.writeMessage(8, us.finish());
+  }
+  if (msg.clearAudio) sw.writeMessage(9, new Uint8Array(0));
+  if (msg.audioTiming) {
+    const at = new ProtoWriter();
+    if (msg.audioTiming.seq) at.writeVarint(1, msg.audioTiming.seq);
+    if (msg.audioTiming.audioMs) at.writeVarint(2, msg.audioTiming.audioMs);
+    if (msg.audioTiming.playbackSpeed) at.writeDouble(3, msg.audioTiming.playbackSpeed);
+    sw.writeMessage(10, at.finish());
+  }
+  if (msg.ackMicSeq !== undefined) sw.writeVarint(12, msg.ackMicSeq);
+
+  const rw = new ProtoWriter();
+  rw.writeMessage(1, sw.finish());
+  return rw.finish();
+}

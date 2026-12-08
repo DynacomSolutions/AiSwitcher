@@ -3,9 +3,12 @@ import http2, { type Http2Server, type IncomingHttpHeaders, type ServerHttp2Stre
 import net, { type AddressInfo } from "node:net";
 import {
   decodeClientMessage,
+  decodeStreamVoiceRequest,
   encodeGrpcFrame,
   encodeServerMessage,
+  encodeStreamVoiceResponse,
   GrpcFrameSplitter,
+  STREAM_VOICE_STATE,
 } from "../../src/gateway/gemini-live-proto.ts";
 import {
   classifyPermissionDenied,
@@ -14,9 +17,12 @@ import {
   GEMINI_LIVE_GRPC_PATH,
   GEMINI_LIVE_GRPC_PATH_V1MAIN,
   GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS,
+  GEMINI_LIVE_NATIVE_VOICE_MODEL,
+  GEMINI_LIVE_STREAM_VOICE_GRPC_PATH,
   isGeminiLiveHeld,
   isGeminiLiveInvalidModelError,
   isGeminiLiveTextOnlyModelError,
+  isStreamVoiceModel,
   normalizeGeminiLiveModel,
   redactGrpcMessage,
   resetGeminiLiveDrain,
@@ -1087,5 +1093,148 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(closeInfo.code).toBe(1011);
     expect(closeInfo.reason).toContain("invalid model");
     expect(grpcCalls).toHaveLength(1);
+  });
+
+  test("models/antigravity-voice routes directly to StreamVoiceAICode and bridges native PCM audio, transcripts, barge-in, and language_server_call", async () => {
+    expect(isStreamVoiceModel(GEMINI_LIVE_NATIVE_VOICE_MODEL)).toBe(true);
+    expect(isStreamVoiceModel("antigravity-voice")).toBe(true);
+    expect(isStreamVoiceModel("models/proactive-observer-v10")).toBe(false);
+
+    const token = { value: "" };
+    const svRequests: Array<ReturnType<typeof decodeStreamVoiceRequest>> = [];
+    streamHandler = (stream, _headers, _call) => {
+      const splitter = new GrpcFrameSplitter();
+      let sentListening = false;
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          svRequests.push(req);
+          if (req.setup && !sentListening) {
+            sentListening = true;
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.STARTING } })));
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  languageServerCall: { callId: 99, method: 1 },
+                }),
+              ),
+            );
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+          } else if (req.micAudio || req.userTranscript) {
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  userSpeech: { text: "say hello", seq: 1, interim: false },
+                }),
+              ),
+            );
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  voiceAudio: new Uint8Array([10, 20, 30, 40]),
+                }),
+              ),
+            );
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  voiceTranscript: { text: "Hello there!", seq: 1, audioMs: 180 },
+                }),
+              ),
+            );
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  audioTiming: { seq: 1, audioMs: 180, playbackSpeed: 1.0 },
+                }),
+              ),
+            );
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token);
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    const waitCount = (n: number) =>
+      new Promise<void>((resolve) => {
+        const check = () => {
+          if (received.length >= n) resolve();
+        };
+        ws.addEventListener("message", (ev) => {
+          received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+          check();
+        });
+        check();
+      });
+
+    const gotAll = waitCount(5);
+    ws.send(
+      JSON.stringify({
+        setup: {
+          model: GEMINI_LIVE_NATIVE_VOICE_MODEL,
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } } },
+          },
+          systemInstruction: { parts: [{ text: "Be helpful." }] },
+        },
+      }),
+    );
+
+    // Wait briefly for setupComplete before sending audio
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (received.some((m) => m.setupComplete !== undefined)) resolve();
+        else setTimeout(check, 10);
+      };
+      check();
+    });
+
+    ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: Buffer.from([1, 2, 3, 4]).toString("base64") }],
+        },
+      }),
+    );
+    await gotAll;
+
+    expect(grpcCalls).toHaveLength(1);
+    expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_STREAM_VOICE_GRPC_PATH);
+    expect(svRequests[0]!.setup?.voice).toBe("Zephyr");
+    expect(svRequests[0]!.setup?.sampleRateHertz).toBe(16_000);
+    expect(svRequests[0]!.setup?.personaInstructions).toBe("Be helpful.");
+    expect(svRequests[0]!.setup?.hostedOnProxy).toBe(true);
+    expect(svRequests.some((r) => r.languageServerReply?.callId === 99)).toBe(true);
+    expect(svRequests.some((r) => r.micAudio && r.micAudio.byteLength === 4 && r.micSeq === 1)).toBe(true);
+
+    expect(received[0]).toEqual({ setupComplete: {} });
+    expect(received[1]).toEqual({
+      serverContent: { inputTranscription: { text: "say hello", finished: true } },
+    });
+    expect(received[2]).toEqual({
+      serverContent: {
+        modelTurn: {
+          role: "model",
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.from([10, 20, 30, 40]).toString("base64") } }],
+        },
+      },
+    });
+    expect(received[3]).toEqual({
+      serverContent: { outputTranscription: { text: "Hello there!" } },
+    });
+    expect(received[4]).toEqual({
+      serverContent: { turnComplete: true },
+    });
+    ws.close();
   });
 });

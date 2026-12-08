@@ -6,15 +6,24 @@
  * to `https://aicode.googleapis.com/google.gca.aicode.v1alpha.PredictionService/BidiGenerateContent`
  * using the selected Gemini pool/pinned member's Antigravity OAuth token.
  */
+import { randomUUID } from "node:crypto";
 import http2, { type ClientHttp2Session, type ClientHttp2Stream, type IncomingHttpHeaders } from "node:http2";
 import type { GatewayDeps } from "./app.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
 import { scrubGoogleText } from "./gemini-wire.ts";
 import {
   decodeServerMessage,
+  decodeStreamVoiceResponse,
   encodeClientMessage,
   encodeGrpcFrame,
+  encodeStreamVoiceLanguageServerReply,
+  encodeStreamVoiceMicAudio,
+  encodeStreamVoiceSetup,
+  encodeStreamVoiceUserTranscript,
   GrpcFrameSplitter,
+  STREAM_VOICE_BACKEND_REMOTE_AICODE,
+  STREAM_VOICE_FAILURE_REASON_NAME,
+  STREAM_VOICE_STATE,
 } from "./gemini-live-proto.ts";
 import { pickIdentity } from "./select.ts";
 import type { GatewayApp } from "./types.ts";
@@ -22,6 +31,11 @@ import type { GatewayApp } from "./types.ts";
 export const GEMINI_LIVE_UPSTREAM_ORIGIN = "https://aicode.googleapis.com";
 export const GEMINI_LIVE_GRPC_PATH = "/google.gca.aicode.v1alpha.PredictionService/BidiGenerateContent";
 export const GEMINI_LIVE_GRPC_PATH_V1MAIN = "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent";
+/** Antigravity native bidirectional voice gRPC path on `aicode.googleapis.com`. */
+export const GEMINI_LIVE_STREAM_VOICE_GRPC_PATH =
+  "/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoiceAICode";
+/** Default native bidirectional audio model routed through `StreamVoiceAICode`. */
+export const GEMINI_LIVE_NATIVE_VOICE_MODEL = "models/antigravity-voice";
 /** Default model accepted by `aicode.googleapis.com` BidiGenerateContent (`fetchAvailableModels.audioTranscriptionModelIds`). */
 export const GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL = "models/proactive-observer-v10";
 export const GEMINI_LIVE_SETUP_TIMEOUT_MS = 15_000;
@@ -82,6 +96,10 @@ export interface GeminiLiveSession {
   audioBytesIn: number;
   /** Decoded PCM/audio bytes received from upstream. */
   audioBytesOut: number;
+  /** Upstream gRPC protocol selected from the setup model. */
+  upstreamProtocol: "bidi" | "stream-voice";
+  /** Monotonic mic audio sequence number for `StreamVoiceAICode`. */
+  micSeq: number;
   /** Lifecycle phase. */
   phase: "awaiting-setup" | "connecting" | "open" | "closed";
   /** Client messages received while waiting for `setupComplete`. */
@@ -277,6 +295,115 @@ export function classifyPermissionDenied(message: string): PermissionDeniedCateg
   return "other";
 }
 
+/** Returns true when `model` routes through Antigravity's native `StreamVoiceAICode` gRPC stream. */
+export function isStreamVoiceModel(model: string): boolean {
+  const bare = model.trim().replace(/^models\//, "").toLowerCase();
+  return (
+    bare === "antigravity-voice" ||
+    bare.startsWith("antigravity-voice-") ||
+    bare === "gemini-live-native-audio"
+  );
+}
+
+function extractSetupVoice(setupObj: Record<string, unknown>): string {
+  const genCfg = (setupObj.generationConfig ?? setupObj.generation_config) as Record<string, unknown> | undefined;
+  const speechCfg = (genCfg?.speechConfig ?? genCfg?.speech_config) as Record<string, unknown> | undefined;
+  const voiceCfg = (speechCfg?.voiceConfig ?? speechCfg?.voice_config) as Record<string, unknown> | undefined;
+  const prebuilt = (voiceCfg?.prebuiltVoiceConfig ?? voiceCfg?.prebuilt_voice_config) as
+    | Record<string, unknown>
+    | undefined;
+  const raw = prebuilt?.voiceName ?? prebuilt?.voice_name;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : "Zephyr";
+}
+
+function extractSetupInstructions(setupObj: Record<string, unknown>): string | undefined {
+  const sys = (setupObj.systemInstruction ?? setupObj.system_instruction) as Record<string, unknown> | undefined;
+  const parts = Array.isArray(sys?.parts) ? sys.parts : [];
+  const texts: string[] = [];
+  for (const part of parts) {
+    if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+      const t = (part as { text: string }).text.trim();
+      if (t) texts.push(t);
+    }
+  }
+  return texts.length > 0 ? texts.join("\n") : undefined;
+}
+
+function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Array {
+  const setupObj =
+    typeof setupMsg.setup === "object" && setupMsg.setup !== null && !Array.isArray(setupMsg.setup)
+      ? (setupMsg.setup as Record<string, unknown>)
+      : {};
+  const payload = encodeStreamVoiceSetup({
+    cascadeId: randomUUID(),
+    voice: extractSetupVoice(setupObj),
+    sampleRateHertz: 16_000,
+    playbackSpeed: 1.0,
+    sendsUserTranscript: false,
+    clientVersion: "1.5.20",
+    languageServerVersion: "1.5.20",
+    backend: STREAM_VOICE_BACKEND_REMOTE_AICODE,
+    callId: randomUUID(),
+    hostedOnProxy: true,
+    agentName: "Gemini Live",
+    personaInstructions: extractSetupInstructions(setupObj),
+  });
+  return encodeGrpcFrame(payload);
+}
+
+function encodeStreamVoiceClientFrames(
+  msg: Record<string, unknown>,
+  s: GeminiLiveSession,
+): Uint8Array[] {
+  const frames: Uint8Array[] = [];
+  const rt = (msg.realtimeInput ?? msg.realtime_input) as Record<string, unknown> | undefined;
+  if (rt && typeof rt === "object") {
+    const chunks = (rt.mediaChunks ?? rt.media_chunks) as Array<Record<string, unknown>> | undefined;
+    const blobs: Array<Record<string, unknown>> = [];
+    if (Array.isArray(chunks)) {
+      for (const c of chunks) if (c && typeof c === "object") blobs.push(c);
+    }
+    if (rt.audio && typeof rt.audio === "object") {
+      blobs.push(rt.audio as Record<string, unknown>);
+    }
+    for (const blob of blobs) {
+      const data = blob.data;
+      if (typeof data === "string" && data.length > 0) {
+        const pcm = new Uint8Array(Buffer.from(data, "base64"));
+        if (pcm.byteLength > 0) {
+          s.audioBytesIn += pcm.byteLength;
+          s.micSeq += 1;
+          frames.push(encodeGrpcFrame(encodeStreamVoiceMicAudio(pcm, s.micSeq)));
+        }
+      }
+    }
+    if (typeof rt.text === "string" && rt.text.trim()) {
+      frames.push(encodeGrpcFrame(encodeStreamVoiceUserTranscript(rt.text.trim(), true)));
+    }
+  }
+
+  const cc = (msg.clientContent ?? msg.client_content) as Record<string, unknown> | undefined;
+  if (cc && typeof cc === "object" && Array.isArray(cc.turns)) {
+    const texts: string[] = [];
+    for (const turn of cc.turns) {
+      if (!turn || typeof turn !== "object") continue;
+      const parts = (turn as { parts?: unknown }).parts;
+      if (!Array.isArray(parts)) continue;
+      for (const part of parts) {
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          const t = (part as { text: string }).text.trim();
+          if (t) texts.push(t);
+        }
+      }
+    }
+    if (texts.length > 0) {
+      frames.push(encodeGrpcFrame(encodeStreamVoiceUserTranscript(texts.join("\n"), true)));
+    }
+  }
+
+  return frames;
+}
+
 /** Normalises a Gemini Live setup model name so bare IDs carry the `models/` resource prefix. */
 export function normalizeGeminiLiveModel(raw: string): string {
   const trimmed = raw.trim();
@@ -415,6 +542,8 @@ export function createGeminiLiveSession(
     turns: 0,
     audioBytesIn: 0,
     audioBytesOut: 0,
+    upstreamProtocol: "bidi",
+    micSeq: 0,
     phase: "awaiting-setup",
     pendingClientFrames: [],
     pendingClientBytes: 0,
@@ -461,17 +590,14 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
     return;
   }
 
-  let encoded;
-  try {
-    encoded = encodeClientMessage(parsed as Record<string, unknown>);
-  } catch {
-    closeSession(s, 1003, "invalid live message", "encode_error");
-    return;
-  }
-  s.audioBytesIn += encoded.audioBytesIn;
-  const frame = encodeGrpcFrame(encoded.bytes);
-
   if (s.phase === "awaiting-setup") {
+    let encoded;
+    try {
+      encoded = encodeClientMessage(parsed as Record<string, unknown>);
+    } catch {
+      closeSession(s, 1003, "invalid live message", "encode_error");
+      return;
+    }
     if (encoded.kind !== "setup") {
       closeSession(s, 1008, "first message must be setup", "missing_setup");
       return;
@@ -488,8 +614,13 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
       normalizedModel && normalizedModel !== rawModel
         ? rewriteSetupMessage(parsed as Record<string, unknown>, { model: normalizedModel })
         : (parsed as Record<string, unknown>);
-    const setupFrame =
-      setupMsg === parsed ? frame : encodeGrpcFrame(encodeClientMessage(setupMsg).bytes);
+    const useStreamVoice = isStreamVoiceModel(normalizedModel ?? "");
+    s.upstreamProtocol = useStreamVoice ? "stream-voice" : "bidi";
+    const setupFrame = useStreamVoice
+      ? buildStreamVoiceSetupFrame(setupMsg)
+      : setupMsg === parsed
+        ? encodeGrpcFrame(encoded.bytes)
+        : encodeGrpcFrame(encodeClientMessage(setupMsg).bytes);
     s.phase = "connecting";
     void connectAndEstablish(s, setupFrame, setupMsg).catch(() => {
       closeSession(s, 1011, "internal setup error", "internal_error");
@@ -497,24 +628,45 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
     return;
   }
 
-  if (s.phase === "connecting") {
-    if (
-      s.pendingClientFrames.length >= GEMINI_LIVE_MAX_PENDING_FRAMES ||
-      s.pendingClientBytes + frame.byteLength > GEMINI_LIVE_MAX_PENDING_BYTES
-    ) {
-      closeSession(s, 1009, "pending frame buffer exceeded", "buffer_overflow");
+  let frames: Uint8Array[];
+  if (s.upstreamProtocol === "stream-voice") {
+    frames = encodeStreamVoiceClientFrames(parsed as Record<string, unknown>, s);
+    if (frames.length === 0) return;
+  } else {
+    let encoded;
+    try {
+      encoded = encodeClientMessage(parsed as Record<string, unknown>);
+    } catch {
+      closeSession(s, 1003, "invalid live message", "encode_error");
       return;
     }
-    s.pendingClientFrames.push(frame);
-    s.pendingClientBytes += frame.byteLength;
+    s.audioBytesIn += encoded.audioBytesIn;
+    frames = [encodeGrpcFrame(encoded.bytes)];
+  }
+
+  if (s.phase === "connecting") {
+    for (const frame of frames) {
+      if (
+        s.pendingClientFrames.length >= GEMINI_LIVE_MAX_PENDING_FRAMES ||
+        s.pendingClientBytes + frame.byteLength > GEMINI_LIVE_MAX_PENDING_BYTES
+      ) {
+        closeSession(s, 1009, "pending frame buffer exceeded", "buffer_overflow");
+        return;
+      }
+      s.pendingClientFrames.push(frame);
+      s.pendingClientBytes += frame.byteLength;
+    }
     return;
   }
 
   if (s.h2Stream && !s.h2Stream.writableEnded && !s.h2Stream.destroyed) {
-    try {
-      s.h2Stream.write(frame);
-    } catch {
-      closeSession(s, 1011, "upstream write failed", "upstream_write_error");
+    for (const frame of frames) {
+      try {
+        s.h2Stream.write(frame);
+      } catch {
+        closeSession(s, 1011, "upstream write failed", "upstream_write_error");
+        return;
+      }
     }
   }
 }
@@ -541,6 +693,7 @@ type AttemptResult =
 
 interface AttemptOptions {
   grpcPath: string;
+  protocol: "bidi" | "stream-voice";
   userProject?: string;
 }
 
@@ -661,6 +814,136 @@ function attemptUpstreamStream(
           else closeSession(s, 1011, "compressed frame unsupported", "decode_error");
           return;
         }
+
+        if (attemptOpts.protocol === "stream-voice") {
+          let sv;
+          try {
+            sv = decodeStreamVoiceResponse(frame.payload);
+          } catch (err) {
+            if (!established) finishError(2, err instanceof Error ? err.message : "protobuf decode error");
+            else closeSession(s, 1011, "upstream decode error", "decode_error");
+            return;
+          }
+
+          if (sv.languageServerCall && !sv.languageServerCall.isCancel && !stream.writableEnded && !stream.destroyed) {
+            try {
+              stream.write(encodeGrpcFrame(encodeStreamVoiceLanguageServerReply(sv.languageServerCall.callId, 0)));
+            } catch {
+              // ignore write error on closing stream
+            }
+          }
+
+          const outMessages: string[] = [];
+          if (sv.voiceAudio && sv.voiceAudio.byteLength > 0) {
+            s.audioBytesOut += sv.voiceAudio.byteLength;
+            outMessages.push(
+              JSON.stringify({
+                serverContent: {
+                  modelTurn: {
+                    role: "model",
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: "audio/pcm;rate=24000",
+                          data: Buffer.from(sv.voiceAudio).toString("base64"),
+                        },
+                      },
+                    ],
+                  },
+                },
+              }),
+            );
+          }
+          if (sv.voiceTranscript?.text) {
+            outMessages.push(
+              JSON.stringify({
+                serverContent: {
+                  outputTranscription: { text: sv.voiceTranscript.text },
+                },
+              }),
+            );
+          }
+          if (sv.userSpeech?.text) {
+            outMessages.push(
+              JSON.stringify({
+                serverContent: {
+                  inputTranscription: {
+                    text: sv.userSpeech.text,
+                    finished: !sv.userSpeech.interim,
+                  },
+                },
+              }),
+            );
+          }
+          if (sv.clearAudio) {
+            outMessages.push(JSON.stringify({ serverContent: { interrupted: true } }));
+          }
+          if (sv.audioTiming) {
+            s.turns += 1;
+            outMessages.push(JSON.stringify({ serverContent: { turnComplete: true } }));
+          }
+
+          if (!established) {
+            if (sv.status?.state === STREAM_VOICE_STATE.FAILED) {
+              const reasonName = STREAM_VOICE_FAILURE_REASON_NAME[sv.status.failureReason] ?? "OTHER";
+              const detail = sv.status.message?.trim() || reasonName;
+              const grpcCode =
+                sv.status.failureReason === 5
+                  ? GRPC_PERMISSION_DENIED
+                  : sv.status.failureReason === 2
+                    ? GRPC_RESOURCE_EXHAUSTED
+                    : GRPC_UNAVAILABLE;
+              finishError(grpcCode, detail);
+              return;
+            }
+            const ready =
+              sv.status?.state === STREAM_VOICE_STATE.LISTENING ||
+              Boolean(sv.voiceAudio) ||
+              Boolean(sv.voiceTranscript);
+            if (ready) {
+              established = true;
+              settled = true;
+              clearTimeout(attemptTimer);
+              clearSetupTimer(s);
+              s.phase = "open";
+              s.h2Client = client;
+              s.h2Stream = stream;
+              try {
+                s.client?.send(JSON.stringify({ setupComplete: {} }));
+                for (const extra of extraServerMessages) s.client?.send(extra);
+                for (const outMsg of outMessages) s.client?.send(outMsg);
+              } catch {
+                closeSession(s, 1011, "client send failed", "client_send_error");
+                resolve({ kind: "aborted" });
+                return;
+              }
+              resolve({ kind: "established", client: client!, stream: stream!, splitter });
+            } else {
+              for (const outMsg of outMessages) extraServerMessages.push(outMsg);
+            }
+          } else {
+            for (const outMsg of outMessages) {
+              try {
+                s.client?.send(outMsg);
+              } catch {
+                closeSession(s, 1011, "client send failed", "client_send_error");
+                return;
+              }
+            }
+            if (sv.status?.state === STREAM_VOICE_STATE.FAILED) {
+              const reasonName = STREAM_VOICE_FAILURE_REASON_NAME[sv.status.failureReason] ?? "OTHER";
+              const detail = redactGrpcMessage(sv.status.message?.trim() || reasonName);
+              closeSession(s, 1011, detail || "stream voice failed", "upstream_error", GRPC_UNAVAILABLE, undefined, detail);
+              return;
+            }
+            if (sv.status?.state === STREAM_VOICE_STATE.STOPPING) {
+              closeSession(s, 1000, "stream stopped", "ok", GRPC_OK);
+              return;
+            }
+          }
+          continue;
+        }
+
         let decoded;
         try {
           decoded = decodeServerMessage(frame.payload);
@@ -831,7 +1114,11 @@ async function connectAndEstablish(
 
     // Consumer Antigravity companion projects reject `x-goog-user-project` with
     // PERMISSION_DENIED (no `serviceusage.services.use` grant), so omit it first.
-    let activeAttempt: AttemptOptions = { grpcPath: GEMINI_LIVE_GRPC_PATH };
+    const primaryProtocol = s.upstreamProtocol;
+    let activeAttempt: AttemptOptions =
+      primaryProtocol === "stream-voice"
+        ? { grpcPath: GEMINI_LIVE_STREAM_VOICE_GRPC_PATH, protocol: "stream-voice" }
+        : { grpcPath: GEMINI_LIVE_GRPC_PATH, protocol: "bidi" };
     let activeSetupMsg = setupMessage;
     let activeSetupFrame = setupFrame;
     let result = await attemptUpstreamStream(
@@ -861,10 +1148,15 @@ async function connectAndEstablish(
       }
     }
 
-    // gRPC 3 INVALID_ARGUMENT: if aicode.googleapis.com rejects the requested model name or
-    // AUDIO output modality, retry on the same member with the supported upstream live model
-    // (when allowed by `app.models`) and/or TEXT response modality.
-    if (result.kind === "grpc-error" && result.grpcStatus === GRPC_INVALID_ARGUMENT && s.phase === "connecting") {
+    // gRPC 3 INVALID_ARGUMENT on BidiGenerateContent: if aicode.googleapis.com rejects the
+    // requested model name or AUDIO output modality, retry on the same member with the supported
+    // upstream live model (when allowed by `app.models`) and/or TEXT response modality.
+    if (
+      activeAttempt.protocol === "bidi" &&
+      result.kind === "grpc-error" &&
+      result.grpcStatus === GRPC_INVALID_ARGUMENT &&
+      s.phase === "connecting"
+    ) {
       const currentModel = normalizeGeminiLiveModel(
         typeof (activeSetupMsg.setup as Record<string, unknown> | undefined)?.model === "string"
           ? ((activeSetupMsg.setup as Record<string, unknown>).model as string)
@@ -909,7 +1201,7 @@ async function connectAndEstablish(
       }
     }
 
-    // gRPC 7 PERMISSION_DENIED (non-scope): try alternate gRPC path (v1main) and, if the
+    // gRPC 7 PERMISSION_DENIED (non-scope): try alternate gRPC path (v1main for bidi) and, if the
     // account carries a projectId, `x-goog-user-project` before burning the member.
     // Keep the primary PERMISSION_DENIED result when all fallbacks fail so a secondary
     // managed-project `x-goog-user-project` rejection never masks the root diagnostic.
@@ -918,21 +1210,25 @@ async function connectAndEstablish(
       if (firstCategory !== "scope") {
         const cleanProject = projectId?.trim();
         const fallbacks: AttemptOptions[] =
-          firstCategory === "project" && cleanProject
-            ? [
-                { grpcPath: GEMINI_LIVE_GRPC_PATH, userProject: cleanProject },
-                { grpcPath: GEMINI_LIVE_GRPC_PATH_V1MAIN },
-              ]
-            : [
-                { grpcPath: GEMINI_LIVE_GRPC_PATH_V1MAIN },
-                ...(cleanProject ? [{ grpcPath: GEMINI_LIVE_GRPC_PATH, userProject: cleanProject }] : []),
-              ];
+          activeAttempt.protocol === "stream-voice"
+            ? cleanProject
+              ? [{ grpcPath: GEMINI_LIVE_STREAM_VOICE_GRPC_PATH, protocol: "stream-voice" as const, userProject: cleanProject }]
+              : []
+            : firstCategory === "project" && cleanProject
+              ? [
+                  { grpcPath: GEMINI_LIVE_GRPC_PATH, protocol: "bidi" as const, userProject: cleanProject },
+                  { grpcPath: GEMINI_LIVE_GRPC_PATH_V1MAIN, protocol: "bidi" as const },
+                ]
+              : [
+                  { grpcPath: GEMINI_LIVE_GRPC_PATH_V1MAIN, protocol: "bidi" as const },
+                  ...(cleanProject ? [{ grpcPath: GEMINI_LIVE_GRPC_PATH, protocol: "bidi" as const, userProject: cleanProject }] : []),
+                ];
 
         for (const fallback of fallbacks) {
           if (!isConnecting(s)) break;
           const rem = deadline - s.deps.now().getTime();
           if (rem <= 0) break;
-          const next = await attemptUpstreamStream(s, accessToken, setupFrame, rem, fallback);
+          const next = await attemptUpstreamStream(s, accessToken, activeSetupFrame, rem, fallback);
           if (next.kind === "established" || next.kind === "aborted") {
             activeAttempt = fallback;
             result = next;
