@@ -44,15 +44,16 @@ import {
   type VoiceTranscriptItem,
 } from "@/features/voice/model";
 import {
+  loadVoicePanelPreferences,
+  sanitizeVoicePanelPreferences,
+  saveVoicePanelPreferences,
+  type VoicePanelPreferences,
+} from "@/features/voice/panel-prefs";
+import {
   clampWidthToBounds,
   DEFAULT_PANEL_WIDTH,
-  loadSavedPanelWidth,
   nextPanelWidthForKeyInBounds,
   resolveDesktopPanelWidths,
-  savePanelWidth,
-  storageKeyForPanel,
-  T3_PANEL_WIDTH_STORAGE_KEY,
-  VOICE_PANEL_WIDTH_STORAGE_KEY,
   type DesktopPanelId,
   type PanelWidthBounds,
 } from "@/features/voice/panel-resize";
@@ -102,23 +103,36 @@ export function VoicePage() {
   const [micMode, setMicMode] = useState<MicMode>("open");
   const [roomMode, setRoomMode] = useState<RoomMode>("round-table");
   const [pttActive, setPttActive] = useState(false);
-  const [voicePanelOpen, setVoicePanelOpen] = useState(true);
-  const [t3PanelOpen, setT3PanelOpen] = useState(false);
+  const [panelPrefs, setPanelPrefs] = useState<VoicePanelPreferences>(() => loadVoicePanelPreferences());
+  const panelPrefsRef = useRef<VoicePanelPreferences>(panelPrefs);
+  panelPrefsRef.current = panelPrefs;
+  const updatePanelPrefs = useCallback(
+    (updater: Partial<VoicePanelPreferences> | ((prev: VoicePanelPreferences) => VoicePanelPreferences)) => {
+      const prev = panelPrefsRef.current;
+      const next = sanitizeVoicePanelPreferences(
+        typeof updater === "function" ? updater(prev) : { ...prev, ...updater },
+      );
+      panelPrefsRef.current = next;
+      saveVoicePanelPreferences(next);
+      setPanelPrefs(next);
+    },
+    [],
+  );
+  const {
+    voicePanelOpen,
+    t3PanelOpen,
+    voicePanelWidth: preferredVoiceWidth,
+    t3PanelWidth: preferredT3Width,
+    drawerTab,
+    selectedEnvId,
+    selectedThreadId,
+  } = panelPrefs;
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [preferredVoiceWidth, setPreferredVoiceWidth] = useState<number>(() =>
-    loadSavedPanelWidth(undefined, VOICE_PANEL_WIDTH_STORAGE_KEY),
-  );
-  const [preferredT3Width, setPreferredT3Width] = useState<number>(() =>
-    loadSavedPanelWidth(undefined, T3_PANEL_WIDTH_STORAGE_KEY),
-  );
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
   const [resizingPanel, setResizingPanel] = useState<DesktopPanelId | null>(null);
-  const [drawerTab, setDrawerTab] = useState<"voice" | "t3">("voice");
   const [addDialogOpen, setAddDialogOpen] = useState(false);
-  const [selectedEnvId, setSelectedEnvId] = useState<string>("");
-  const [selectedThreadId, setSelectedThreadId] = useState<string>("");
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
   const [liveCaption, setLiveCaption] = useState<LiveCaptionState | null>(null);
   const [quickSendText, setQuickSendText] = useState<string>("");
@@ -151,7 +165,10 @@ export function VoicePage() {
   });
 
   const environments = envsQuery.data?.environments ?? [];
-  const effectiveEnvId = selectedEnvId || environments[0]?.id || "";
+  const effectiveEnvId =
+    selectedEnvId && (environments.length === 0 || environments.some((env) => env.id === selectedEnvId))
+      ? selectedEnvId
+      : environments[0]?.id || "";
 
   const threadsQuery = useQuery({
     queryKey: ["voice-t3-threads", effectiveEnvId],
@@ -161,7 +178,10 @@ export function VoicePage() {
   });
 
   const threads = threadsQuery.data?.threads ?? [];
-  const effectiveThreadId = selectedThreadId || threads[0]?.id || "";
+  const effectiveThreadId =
+    selectedThreadId && (threads.length === 0 || threads.some((th) => th.id === selectedThreadId))
+      ? selectedThreadId
+      : threads[0]?.id || "";
   const activeThreadSummary = useMemo(
     () => threads.find((t) => t.id === effectiveThreadId) ?? null,
     [threads, effectiveThreadId],
@@ -258,10 +278,12 @@ export function VoicePage() {
     preferredT3Width,
   });
 
-  const setPreferredWidthForPanel = (panel: DesktopPanelId, width: number) => {
-    if (panel === "voice") setPreferredVoiceWidth(width);
-    else setPreferredT3Width(width);
-  };
+  const setPreferredWidthForPanel = useCallback(
+    (panel: DesktopPanelId, width: number) => {
+      updatePanelPrefs(panel === "voice" ? { voicePanelWidth: width } : { t3PanelWidth: width });
+    },
+    [updatePanelPrefs],
+  );
 
   const restoreBodyDragStyle = useCallback(() => {
     if (!bodyDragStyleRef.current || typeof document === "undefined") return;
@@ -337,6 +359,7 @@ export function VoicePage() {
     if (!drag || drag.pointerId !== e.pointerId) return;
     const deltaX = drag.startX - e.clientX;
     const nextWidth = clampWidthToBounds(drag.startWidth + deltaX, drag.bounds);
+    if (nextWidth === drag.latestWidth) return;
     drag.latestWidth = nextWidth;
     setPreferredWidthForPanel(drag.panel, nextWidth);
   };
@@ -354,7 +377,7 @@ export function VoicePage() {
     }
     restoreBodyDragStyle();
     setResizingPanel(null);
-    savePanelWidth(drag.latestWidth, undefined, storageKeyForPanel(drag.panel));
+    setPreferredWidthForPanel(drag.panel, drag.latestWidth);
   };
 
   const handleResizeKeyDown = (panel: DesktopPanelId, e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -372,7 +395,6 @@ export function VoicePage() {
     if (nextWidth === null) return;
     e.preventDefault();
     setPreferredWidthForPanel(panel, nextWidth);
-    savePanelWidth(nextWidth, undefined, storageKeyForPanel(panel));
   };
 
   const handleResizeDoubleClick = (panel: DesktopPanelId) => {
@@ -387,7 +409,6 @@ export function VoicePage() {
     const bounds = panel === "voice" ? liveLayout.voiceBounds : liveLayout.t3Bounds;
     const nextWidth = clampWidthToBounds(DEFAULT_PANEL_WIDTH, bounds);
     setPreferredWidthForPanel(panel, nextWidth);
-    savePanelWidth(nextWidth, undefined, storageKeyForPanel(panel));
   };
 
   const engineRef = useRef<VoiceRoomEngine | null>(null);
@@ -861,8 +882,7 @@ export function VoicePage() {
           aria-label="T3 machine or environment"
           value={effectiveEnvId}
           onChange={(e) => {
-            setSelectedEnvId(e.target.value);
-            setSelectedThreadId("");
+            updatePanelPrefs({ selectedEnvId: e.target.value, selectedThreadId: "" });
           }}
           className={cn(
             "h-8 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30",
@@ -883,7 +903,7 @@ export function VoicePage() {
         <select
           aria-label="T3 thread"
           value={effectiveThreadId}
-          onChange={(e) => setSelectedThreadId(e.target.value)}
+          onChange={(e) => updatePanelPrefs({ selectedThreadId: e.target.value })}
           className={cn(
             "h-8 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30",
             compact ? "h-7 max-w-56" : "w-full",
@@ -986,7 +1006,7 @@ export function VoicePage() {
               <button
                 type="button"
                 data-slot="voice-chat-toggle"
-                onClick={() => setVoicePanelOpen((v) => !v)}
+                onClick={() => updatePanelPrefs((prev) => ({ ...prev, voicePanelOpen: !prev.voicePanelOpen }))}
                 aria-pressed={voicePanelOpen}
                 aria-label={voicePanelOpen ? "Hide voice chat panel" : "Show voice chat panel"}
                 className={cn(
@@ -1007,7 +1027,7 @@ export function VoicePage() {
               <button
                 type="button"
                 data-slot="t3-thread-toggle"
-                onClick={() => setT3PanelOpen((v) => !v)}
+                onClick={() => updatePanelPrefs((prev) => ({ ...prev, t3PanelOpen: !prev.t3PanelOpen }))}
                 aria-pressed={t3PanelOpen}
                 aria-label={t3PanelOpen ? "Hide T3 thread panel" : "Show T3 thread panel"}
                 className={cn(
@@ -1458,7 +1478,7 @@ export function VoicePage() {
             </div>
             <button
               type="button"
-              onClick={() => setVoicePanelOpen(false)}
+              onClick={() => updatePanelPrefs({ voicePanelOpen: false })}
               aria-label="Close voice chat panel"
               className="inline-flex items-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/12 hover:text-white"
             >
@@ -1552,7 +1572,7 @@ export function VoicePage() {
             </div>
             <button
               type="button"
-              onClick={() => setT3PanelOpen(false)}
+              onClick={() => updatePanelPrefs({ t3PanelOpen: false })}
               aria-label="Close T3 thread panel"
               className="inline-flex items-center rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/12 hover:text-white"
             >
@@ -1631,7 +1651,7 @@ export function VoicePage() {
             <div className="inline-flex rounded-lg border border-white/10 bg-white/5 p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setDrawerTab("voice")}
+                onClick={() => updatePanelPrefs({ drawerTab: "voice" })}
                 className={cn(
                   "rounded-md px-2.5 py-1.5 font-medium transition",
                   drawerTab === "voice" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
@@ -1641,7 +1661,7 @@ export function VoicePage() {
               </button>
               <button
                 type="button"
-                onClick={() => setDrawerTab("t3")}
+                onClick={() => updatePanelPrefs({ drawerTab: "t3" })}
                 className={cn(
                   "rounded-md px-2.5 py-1.5 font-medium transition",
                   drawerTab === "t3" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
