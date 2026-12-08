@@ -69,6 +69,7 @@ function VoiceCallModalBody({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showNewAgentForm, setShowNewAgentForm] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const editingInCall = Boolean(editingAgentId && inCallSet.has(editingAgentId));
   const [savingAgent, setSavingAgent] = useState(false);
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -238,6 +239,7 @@ function VoiceCallModalBody({
   };
 
   const handleProviderChange = (next: VoiceProviderId) => {
+    if (editingInCall) return;
     stopPreview();
     setPreviewError(null);
     setProvider(next);
@@ -280,7 +282,7 @@ function VoiceCallModalBody({
     setEditingAgentId(agent.id);
     setProvider(agent.provider);
     setModel(agent.model);
-    setVoice(agent.voice);
+    setVoice(normalizeVoiceForProvider(agent.provider, agent.voice, providers));
     setApp(agent.app ?? "");
     setName(agent.name);
     setCustomPrompt(agent.customPrompt ?? "");
@@ -310,22 +312,23 @@ function VoiceCallModalBody({
     }
   };
 
-  const handleCreateAgent = async (e: React.FormEvent) => {
+  const handleSaveAgentForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingAgent) return;
     setSaveError(null);
     setSavingAgent(true);
+    const existingEditing = editingAgentId ? agents.find((a) => a.id === editingAgentId) : undefined;
+    const lockedProvider = editingInCall && existingEditing ? existingEditing.provider : provider;
     const displayName =
       name.trim() ||
-      `${provider === "grok" ? "Grok" : provider === "gemini" ? "Gemini" : "Codex"} ${effectiveVoice}`;
-    const existingEditing = editingAgentId ? agents.find((a) => a.id === editingAgentId) : undefined;
+      `${lockedProvider === "grok" ? "Grok" : lockedProvider === "gemini" ? "Gemini" : "Codex"} ${effectiveVoice}`;
     const payload: VoiceAgentSlot = {
       ...(existingEditing ?? {}),
       id:
         editingAgentId ??
-        `agent-${provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        `agent-${lockedProvider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
       name: displayName,
-      provider,
+      provider: lockedProvider,
       model: effectiveModel,
       voice: effectiveVoice,
       ...(effectiveApp ? { app: effectiveApp } : { app: undefined }),
@@ -340,8 +343,8 @@ function VoiceCallModalBody({
       if (!editingAgentId) {
         setSelectedIds((prev) => (prev.includes(saved.id) ? prev : [...prev, saved.id]));
       }
-      resetForm(provider);
-      setPaletteId(pickNextPalette([...agents, saved], provider));
+      resetForm(lockedProvider);
+      setPaletteId(pickNextPalette([...agents, saved], lockedProvider));
       stopPreview();
       setPreviewError(null);
       setShowNewAgentForm(false);
@@ -497,57 +500,58 @@ function VoiceCallModalBody({
                       <span className="block truncate text-xs text-zinc-400">
                         {providerLabel(agent.provider)} &middot; {shortModelName(agent.model)} &middot;{" "}
                         {normalizeVoiceForProvider(agent.provider, agent.voice, providers)}
+                        {agent.customPrompt?.trim() ? " · Custom prompt" : ""}
                       </span>
                     </span>
                   </label>
 
-                  {isInCall ? (
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
-                        In call
-                      </span>
-                      {onRemoveFromCall ? (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveFromCall(agent.id)}
-                          aria-label={`Remove ${agent.name} from call`}
-                          className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-200"
-                        >
-                          <PhoneOff className="size-3.5" aria-hidden />
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : onUpdateAgent || onDeleteAgent ? (
-                    <div className="flex shrink-0 items-center gap-1">
-                      {onUpdateAgent ? (
-                        <button
-                          type="button"
-                          data-slot="voice-call-edit-agent"
-                          onClick={() => handleStartEdit(agent)}
-                          aria-label={`Edit ${agent.name}`}
-                          className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
-                        >
-                          <Pencil className="size-3.5" aria-hidden />
-                        </button>
-                      ) : null}
-                      {onDeleteAgent ? (
-                        <button
-                          type="button"
-                          data-slot="voice-call-delete-agent"
-                          disabled={deletingAgentId === agent.id}
-                          onClick={() => void handleDeleteSavedAgent(agent)}
-                          aria-label={`Delete ${agent.name}`}
-                          className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-200 disabled:opacity-40"
-                        >
-                          {deletingAgentId === agent.id ? (
-                            <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                          ) : (
-                            <Trash2 className="size-3.5" aria-hidden />
-                          )}
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onUpdateAgent ? (
+                      <button
+                        type="button"
+                        data-slot="voice-call-edit-agent"
+                        data-agent-id={agent.id}
+                        onClick={() => handleStartEdit(agent)}
+                        aria-label={`Edit ${agent.name}`}
+                        title={`Edit ${agent.name}`}
+                        className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-white/12 hover:text-white"
+                      >
+                        <Pencil className="size-3.5" aria-hidden />
+                      </button>
+                    ) : null}
+                    {isInCall ? (
+                      <>
+                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
+                          In call
+                        </span>
+                        {onRemoveFromCall ? (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveFromCall(agent.id)}
+                            aria-label={`Remove ${agent.name} from call`}
+                            className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-200"
+                          >
+                            <PhoneOff className="size-3.5" aria-hidden />
+                          </button>
+                        ) : null}
+                      </>
+                    ) : onDeleteAgent ? (
+                      <button
+                        type="button"
+                        data-slot="voice-call-delete-agent"
+                        disabled={deletingAgentId === agent.id}
+                        onClick={() => void handleDeleteSavedAgent(agent)}
+                        aria-label={`Delete ${agent.name}`}
+                        className="inline-flex items-center justify-center rounded-lg p-1 text-zinc-400 transition hover:bg-red-500/20 hover:text-red-200 disabled:opacity-40"
+                      >
+                        {deletingAgentId === agent.id ? (
+                          <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                        ) : (
+                          <Trash2 className="size-3.5" aria-hidden />
+                        )}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               );
             })}
@@ -566,7 +570,7 @@ function VoiceCallModalBody({
         {/* Inline New / Edit Agent form */}
         {showNewAgentForm ? (
           <form
-            onSubmit={(e) => void handleCreateAgent(e)}
+            onSubmit={(e) => void handleSaveAgentForm(e)}
             data-slot="voice-call-new-agent-form"
             className="space-y-3 rounded-xl border border-white/15 bg-zinc-900/75 p-3.5"
           >
@@ -583,8 +587,9 @@ function VoiceCallModalBody({
               <select
                 id="call-new-provider"
                 value={provider}
+                disabled={editingInCall}
                 onChange={(e) => handleProviderChange(e.target.value as VoiceProviderId)}
-                className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35"
+                className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {providers.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -592,6 +597,11 @@ function VoiceCallModalBody({
                   </option>
                 ))}
               </select>
+              {editingInCall ? (
+                <p className="text-[11px] text-zinc-400">
+                  Remove this agent from the active call to change its provider.
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-1.5">
@@ -784,16 +794,17 @@ function VoiceCallModalBody({
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="call-new-custom-prompt" className="text-xs text-zinc-300">
-                Custom prompt (optional)
+              <Label htmlFor="call-agent-custom-prompt" className="text-xs text-zinc-300">
+                Custom prompt <span className="font-normal text-zinc-500">(optional)</span>
               </Label>
               <textarea
-                id="call-new-custom-prompt"
+                id="call-agent-custom-prompt"
+                data-slot="voice-call-custom-prompt"
+                rows={3}
                 value={customPrompt}
                 onChange={(e) => setCustomPrompt(e.target.value)}
-                rows={3}
-                placeholder="Optional instructions for how this voice agent should speak or behave..."
-                className="w-full rounded-md border border-white/15 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/35"
+                placeholder="Role, persona, domain focus, or rules for this agent..."
+                className="w-full resize-y rounded-md border border-white/15 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/35"
               />
             </div>
 
@@ -863,6 +874,8 @@ function VoiceCallModalBody({
               >
                 {savingAgent ? (
                   <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
+                ) : editingAgentId ? (
+                  <Check className="mr-1 size-3.5" aria-hidden />
                 ) : (
                   <Plus className="mr-1 size-3.5" aria-hidden />
                 )}

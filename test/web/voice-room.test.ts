@@ -250,11 +250,9 @@ describe("voice room protocol and helpers", () => {
     });
     expect(rtPrompt).toContain("live group voice call");
     expect(rtPrompt).toContain("primary focus");
-    expect(rtPrompt).toContain("Other bots are secondary");
-    expect(rtPrompt).toContain("bot-to-bot loops");
-    expect(rtPrompt).toContain("[AgentName]:");
+    expect(rtPrompt).toContain("Bot-to-bot conversation is supported and encouraged");
+    expect(rtPrompt).toContain("[Turn #N · Speaker]:");
     expect(rtPrompt).toContain("Round-table");
-    expect(rtPrompt).toContain("NEVER ask another voice agent to execute tasks");
     expect(rtPrompt).toContain("NEVER call send_to_thread or create_thread");
     expect(VOICE_T3_TOOLS.map((t) => t.name)).toEqual([
       "list_projects",
@@ -1136,10 +1134,13 @@ describe("VoiceRoomEngine", () => {
     expect(engine.getSnapshot().agents["agent-b"]?.state).toBe("listening");
     expect(wsA.sent.some((m) => m.type === "response.cancel")).toBe(false);
 
-    // Explicit Interrupt restores mic forwarding to peer B
+    // Explicit Interrupt restores mic forwarding ONLY to the authoritative ear (A); idle seat B stays gated
+    wsA.sent = [];
+    wsB.sent = [];
     engine.interruptAll();
     proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(256) } });
-    expect(wsB.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(1);
+    expect(wsA.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(1);
+    expect(wsB.sent.filter((m) => m.type === "input_audio_buffer.append")).toHaveLength(0);
 
     engine.disconnectAll();
   });
@@ -1211,57 +1212,45 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
   });
 
-  test("gates WebRTC micTrack during peer playback and restores on source end, triggerAgent, injectContextUpdate, and teardown", async () => {
+  test("keeps authoritative ear WebRTC micTrack open during non-ear peer playback and gates non-ear WebRTC tracks until ear leaves", async () => {
     installFakeBrowser();
     const { engine } = await createTestEngine();
     const grok = makeAgent("agent-grok", "Grok Eve", "grok");
     const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+    const codex2 = makeAgent("agent-codex-2", "Codex Backup", "codex");
 
     await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
     await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: codex2, instructions: "C2", micMode: "open", muted: false, roomMode: "round-table" });
 
     const [wsGrok] = FakeWebSocket.instances;
-    const [pcCodex] = FakeRTCPeerConnection.instances;
+    const [pcCodex, pcCodex2] = FakeRTCPeerConnection.instances;
     wsGrok.emitOpen();
     pcCodex.dc?.emitOpen();
+    pcCodex2.dc?.emitOpen();
 
     const codexTrack = pcCodex.addedTracks[0];
+    const codex2Track = pcCodex2.addedTracks[0];
     expect(codexTrack).toBeDefined();
+    expect(codex2Track).toBeDefined();
+    // Codex 1 is the authoritative ear; Codex 2 is a non-ear WebRTC peer so its micTrack is gated off.
     expect(codexTrack.enabled).toBe(true);
+    expect(codex2Track.enabled).toBe(false);
 
-    const ctx = createdContexts[0];
-
-    // 1. Grok speaks -> Codex WebRTC micTrack is gated off
+    // 1. Non-ear Grok speaks -> authoritative ear Codex 1 micTrack stays enabled for barge-in; non-ear Codex 2 stays gated off
     wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-
-    // Transcript completes while buffer source is still active; when source ends, micTrack must restore
-    ctx.currentTime = 10;
-    wsGrok.emitJson({ type: "response.output_audio_transcript.done", transcript: "Done speaking." });
-    expect(codexTrack.enabled).toBe(false);
-    const firstSource = ctx.bufferSources[0];
-    firstSource.onended?.();
     expect(codexTrack.enabled).toBe(true);
+    expect(codex2Track.enabled).toBe(false);
 
-    // 2. Grok speaks again -> triggerAgent(codex) interrupts Grok and restores Codex micTrack
-    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-    engine.triggerAgent("agent-codex", "Your turn.");
-    expect(codexTrack.enabled).toBe(true);
+    // 2. Authoritative ear Codex 1 leaves -> Codex 2 becomes the new authoritative ear and its micTrack is restored
+    engine.leaveAgent("agent-codex");
+    expect(codex2Track.enabled).toBe(true);
 
-    // 3. Grok's cancelled turn finishes, Grok speaks again -> injectContextUpdate interrupts Grok and restores Codex micTrack
-    wsGrok.emitJson({ type: "response.done" });
-    engine.interruptAll();
-    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-    engine.injectContextUpdate("New T3 update.", "agent-grok");
-    expect(codexTrack.enabled).toBe(true);
-
-    // 4. Grok speaks again -> Grok leaves mid-speech -> teardownSession restores Codex micTrack
-    wsGrok.emitJson({ type: "response.output_audio.delta", delta: PCM_SAMPLE_B64 });
-    expect(codexTrack.enabled).toBe(false);
-    engine.leaveAgent("agent-grok");
-    expect(codexTrack.enabled).toBe(true);
+    // 3. Muting gates off the remaining ear's micTrack; unmuting restores it
+    engine.setMuted(true);
+    expect(codex2Track.enabled).toBe(false);
+    engine.setMuted(false);
+    expect(codex2Track.enabled).toBe(true);
 
     engine.disconnectAll();
   });
@@ -1487,11 +1476,11 @@ describe("VoiceRoomEngine", () => {
     ctx.currentTime = 0.72;
     wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
 
-    // Immediate local playback cutoff + truncate + response.cancel
+    // Immediate local playback cutoff + truncate + response.cancel + PACE self-grounding notice for Grok
     expect(ctx.bufferSources[0].stopped).toBe(true);
     expect(engine.getSnapshot().speakingAgentId).toBeNull();
     expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("listening");
-    expect(wsGrok.sent).toEqual([
+    expect(wsGrok.sent.slice(0, 2)).toEqual([
       {
         type: "conversation.item.truncate",
         item_id: "item-active-1",
@@ -1500,6 +1489,7 @@ describe("VoiceRoomEngine", () => {
       },
       { type: "response.cancel" },
     ]);
+    expect(wsGrok.sent[2]?.type).toBe("conversation.item.create");
     expect(interruptedEvents).toHaveLength(1);
     expect(interruptedEvents[0].truncatedText).toContain("[interrupted]");
 
@@ -1523,16 +1513,17 @@ describe("VoiceRoomEngine", () => {
     ctx.currentTime = 5.47;
     wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
 
-    // Must send conversation.item.truncate WITHOUT response.cancel (since response.done already arrived)
+    // Must send conversation.item.truncate WITHOUT response.cancel (since response.done already arrived),
+    // followed by the PACE self-grounding notice for Grok.
     expect(ctx.bufferSources[1].stopped).toBe(true);
-    expect(wsGrok.sent).toEqual([
-      {
-        type: "conversation.item.truncate",
-        item_id: "item-queued-2",
-        content_index: 0,
-        audio_end_ms: 450,
-      },
-    ]);
+    expect(wsGrok.sent[0]).toEqual({
+      type: "conversation.item.truncate",
+      item_id: "item-queued-2",
+      content_index: 0,
+      audio_end_ms: 450,
+    });
+    expect(wsGrok.sent.some((m) => m.type === "response.cancel")).toBe(false);
+    expect(wsGrok.sent[1]?.type).toBe("conversation.item.create");
     expect(engine.getSnapshot().agents["agent-grok"]?.state).toBe("listening");
 
     // Case 3: Manual interruptAll also sends conversation.item.truncate with accurate audio_end_ms
@@ -1843,12 +1834,12 @@ describe("VoiceRoomEngine", () => {
     expect(wsB.sent.some((m) => m.type === "conversation.item.truncate")).toBe(true);
     expect(wsB.sent.some((m) => m.type === "response.cancel")).toBe(true);
 
-    // User releases PTT -> commits turn and immediately triggers primary agent without floor lock collision
+    // User releases PTT -> commits turn ONLY on the authoritative ear (A); idle seat B gets no empty commit
     wsA.sent = [];
     wsB.sent = [];
     engine.setPttPressed(false);
     expect(wsA.sent.map((m) => m.type)).toEqual(["input_audio_buffer.commit", "response.create"]);
-    expect(wsB.sent.map((m) => m.type)).toEqual(["input_audio_buffer.commit"]);
+    expect(wsB.sent.map((m) => m.type)).toEqual([]);
     expect(engine.getSnapshot().speakingAgentId).toBe("agent-a");
     expect(engine.getSnapshot().agents["agent-a"]?.state).toBe("thinking");
 
@@ -1958,9 +1949,9 @@ describe("VoiceRoomEngine", () => {
     await Bun.sleep(90);
     expect(ws1.sent.some((m) => "realtimeInput" in m)).toBe(true);
 
-    // Unexpected post-setup close (e.g. proxy idle drop) -> transitions to connecting and reconnects cleanly
+    // Unexpected post-setup close (e.g. proxy idle drop) -> transitions to reconnecting and reconnects cleanly
     ws1.emitClose(1006, "");
-    expect(engine.getSnapshot().agents["agent-gem-ka"]?.state).toBe("connecting");
+    expect(engine.getSnapshot().agents["agent-gem-ka"]?.state).toBe("reconnecting");
     expect(errors).toHaveLength(0);
 
     await Bun.sleep(80);
@@ -2006,10 +1997,11 @@ describe("VoiceRoomEngine", () => {
     });
     dcCodex.emitJson({ type: "response.output_audio_transcript.done", transcript: "Doing great, ready to help!" });
 
-    // Gemini receives Codex's reply as silent context (turnComplete: false).
+    // Gemini receives both the canonical user turn and Codex's reply as silent context (turnComplete: false).
     const gemCtxAfterCodex = wsGem.sent.filter((m) => "clientContent" in m);
-    expect(gemCtxAfterCodex).toHaveLength(1);
+    expect(gemCtxAfterCodex).toHaveLength(2);
     expect((gemCtxAfterCodex[0] as { clientContent: { turnComplete: boolean } }).clientContent.turnComplete).toBe(false);
+    expect((gemCtxAfterCodex[1] as { clientContent: { turnComplete: boolean } }).clientContent.turnComplete).toBe(false);
 
     // Grok receives handoff after cooldown and answers second.
     await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
@@ -2024,11 +2016,12 @@ describe("VoiceRoomEngine", () => {
     const gemClientContents = wsGem.sent
       .filter((m) => "clientContent" in m)
       .map((m) => (m as { clientContent: { turns: Array<{ parts: Array<{ text: string }> }>; turnComplete: boolean } }).clientContent);
-    expect(gemClientContents).toHaveLength(3);
+    expect(gemClientContents).toHaveLength(4);
     expect(gemClientContents[0].turnComplete).toBe(false);
     expect(gemClientContents[1].turnComplete).toBe(false);
-    expect(gemClientContents[2].turnComplete).toBe(true);
-    expect(gemClientContents[2].turns[0].parts[0].text).toContain("How's it going?");
+    expect(gemClientContents[2].turnComplete).toBe(false);
+    expect(gemClientContents[3].turnComplete).toBe(true);
+    expect(gemClientContents[3].turns[0].parts[0].text).toContain("How's it going?");
 
     // Gemini responds with native 24kHz PCM audio + outputTranscription + turnComplete (zero speechSynthesis).
     wsGem.emitJson({
@@ -2162,7 +2155,7 @@ describe("VoiceRoomEngine", () => {
     wsGem.emitOpen();
     wsGem.emitJson({ setupComplete: {} });
 
-    // Both Codex and Grok must receive create_response: false in turn_detection in a multi-agent room.
+    // Authoritative ear (Codex) gets create_response: false; idle Grok seat gets turn_detection: null (no Grok VAD races).
     const codexSessionUpdates = dcCodex.sent.filter((m) => m.type === "session.update");
     const lastCodexUpdate = codexSessionUpdates[codexSessionUpdates.length - 1] as {
       session: { audio: { input: { turn_detection: { create_response?: boolean } } } };
@@ -2171,9 +2164,9 @@ describe("VoiceRoomEngine", () => {
 
     const grokSessionUpdates = wsGrok.sent.filter((m) => m.type === "session.update");
     const lastGrokUpdate = grokSessionUpdates[grokSessionUpdates.length - 1] as {
-      session: { turn_detection: { create_response?: boolean } };
+      session: { turn_detection: unknown };
     };
-    expect(lastGrokUpdate.session.turn_detection.create_response).toBe(false);
+    expect(lastGrokUpdate.session.turn_detection).toBeNull();
 
     // Gemini setup must include configured agentName so StreamVoice knows its name.
     const gemSetup = wsGem.sent[0] as { setup?: { agentName?: string } };
@@ -2185,19 +2178,21 @@ describe("VoiceRoomEngine", () => {
 
     // User speaks and stops -> coordinator dispatches Speaker 1 (Codex) ONLY.
     dcCodex.emitJson({ type: "input_audio_buffer.speech_started" });
-    wsGrok.emitJson({ type: "input_audio_buffer.speech_started" });
     dcCodex.emitJson({ type: "input_audio_buffer.speech_stopped" });
-    wsGrok.emitJson({ type: "input_audio_buffer.speech_stopped" });
     dcCodex.emitJson({
       type: "conversation.item.input_audio_transcription.completed",
       transcript: "Everyone, what do you think about shipping today?",
     });
 
-    // Speaker 1 (Codex) triggered immediately; Grok and Gemini must NOT be triggered yet.
+    // Speaker 1 (Codex) triggered immediately; Grok and Gemini receive silent canonical text context (not triggered yet).
     expect(engine.getSnapshot().speakingAgentId).toBe("agent-codex");
     expect(dcCodex.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
     expect(wsGrok.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
-    expect(wsGem.sent.filter((m) => "clientContent" in m)).toHaveLength(0);
+    expect(
+      wsGem.sent.filter(
+        (m) => "clientContent" in m && (m as { clientContent: { turnComplete: boolean } }).clientContent.turnComplete,
+      ),
+    ).toHaveLength(0);
 
     // Unsolicited audio/transcript from Gemini while Codex holds the floor must be suppressed.
     wsGem.emitJson({
@@ -2675,10 +2670,10 @@ describe("VoiceRoomEngine", () => {
     wsB.emitJson({ type: "response.output_audio_transcript.done", transcript: "Beta round 1." });
     await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
 
-    // Round 2: user texts Alpha again -> spokenInCurrentRound must be reset so Beta gets triggered again
+    // Round 2: user texts everyone -> spokenInCurrentRound must be reset so Beta gets triggered again
     wsA.sent = [];
     wsB.sent = [];
-    expect(engine.sendUserTextMessage("Second topic", agentA.id)).toBe(true);
+    expect(engine.sendUserTextMessage("Everyone, second topic", agentA.id)).toBe(true);
     expect(engine.getSnapshot().speakingAgentId).toBe(agentA.id);
     expect(wsB.sent.some((m) => m.type === "response.create")).toBe(false);
 
