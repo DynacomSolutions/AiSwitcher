@@ -1916,7 +1916,7 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
 
   await setDesktopViewport(1440, 900);
   await open("/voice");
-  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth'); window.localStorage.removeItem('ais.voice.t3PanelWidth');`);
+  await page.eval(`window.localStorage.removeItem('ais.voice.panelPrefs'); window.localStorage.removeItem('ais.voice.panelWidth'); window.localStorage.removeItem('ais.voice.t3PanelWidth');`);
   await open("/voice");
   await waitFor("voice chat resize handle", 10_000, () =>
     page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-resize-handle"]')`),
@@ -1988,22 +1988,22 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
     await writeFile(join(evidence, "voice-3panel-resized.png"), await page.screenshot());
   }
 
-  // Reload and re-open T3 thread to verify BOTH panel widths persisted in localStorage
+  // Reload WITHOUT clicking any toggle: BOTH panels must stay open automatically at their saved widths
   await open("/voice");
-  await waitFor("reloaded voice chat panel", 10_000, () =>
-    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]')`),
-  );
-  await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']()`);
-  await waitFor("reloaded t3 panel", 5_000, () =>
-    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-t3-panel"]')`),
+  await waitFor("reloaded voice chat and t3 panels", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]') && !!document.querySelector('[data-slot="voice-t3-panel"]')`),
   );
   await sleep(150);
 
   const reloaded = await measurePanels();
   expect(reloaded.voiceWidth).toBe(afterBothDrags.voiceWidth);
   expect(reloaded.t3Width).toBe(afterBothDrags.t3Width);
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-reloaded-both-open.png"), await page.screenshot());
+  }
 
-  // Toggle Voice chat off -> Stage + T3 thread only
+  // Toggle Voice chat off -> Stage + T3 thread only, then reload and assert Voice chat stays collapsed and T3 stays open
   await page.eval(`document.querySelector('[data-slot="voice-chat-toggle"]')['click']()`);
   await waitFor("voice chat hidden", 5_000, () =>
     page.eval<boolean>(`!document.querySelector('[data-slot="voice-chat-panel"]')`),
@@ -2014,7 +2014,21 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
   expect(t3Only.t3Width).toBe(afterBothDrags.t3Width);
   expect(t3Only.stageWidth).toBe(t3Only.containerWidth - t3Only.t3Width!);
 
-  // Toggle T3 thread off -> Voice stage only (both panels hidden)
+  await open("/voice");
+  await waitFor("reloaded t3-only state", 10_000, () =>
+    page.eval<boolean>(`!document.querySelector('[data-slot="voice-chat-panel"]') && !!document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(150);
+  const reloadedT3Only = await measurePanels();
+  expect(reloadedT3Only.voiceWidth).toBeNull();
+  expect(reloadedT3Only.t3Width).toBe(afterBothDrags.t3Width);
+  expect(reloadedT3Only.stageWidth).toBe(reloadedT3Only.containerWidth - reloadedT3Only.t3Width!);
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-reloaded-t3-only.png"), await page.screenshot());
+  }
+
+  // Toggle T3 thread off -> Voice stage only (both panels hidden), then reload and assert both stay collapsed
   await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']()`);
   await waitFor("t3 panel hidden", 5_000, () =>
     page.eval<boolean>(`!document.querySelector('[data-slot="voice-t3-panel"]')`),
@@ -2026,14 +2040,43 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
   expect(stageOnly.stageWidth).toBe(stageOnly.containerWidth);
   expect(stageOnly.litRegions).toBeGreaterThanOrEqual(1);
 
+  await open("/voice");
+  await waitFor("reloaded stage-only state", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-control-dock"]') && !document.querySelector('[data-slot="voice-chat-panel"]') && !document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(150);
+  const reloadedStageOnly = await measurePanels();
+  expect(reloadedStageOnly.voiceWidth).toBeNull();
+  expect(reloadedStageOnly.t3Width).toBeNull();
+  expect(reloadedStageOnly.stageWidth).toBe(reloadedStageOnly.containerWidth);
   if (evidence) {
     await mkdir(evidence, { recursive: true });
     await writeFile(join(evidence, "voice-stage-only-multi-aura.png"), await page.screenshot());
+    await writeFile(join(evidence, "voice-reloaded-both-collapsed.png"), await page.screenshot());
   }
 
-  // Re-open both panels at 1280x800 and verify clamping + zero horizontal overflow
+  // Re-open Voice chat only (T3 stays collapsed), reload, and assert Voice chat stays open at its saved width while T3 stays collapsed
+  await page.eval(`document.querySelector('[data-slot="voice-chat-toggle"]')['click']()`);
+  await waitFor("voice chat reopened", 5_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]') && !document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await open("/voice");
+  await waitFor("reloaded voice-only state", 10_000, () =>
+    page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]') && !document.querySelector('[data-slot="voice-t3-panel"]')`),
+  );
+  await sleep(150);
+  const reloadedVoiceOnly = await measurePanels();
+  expect(reloadedVoiceOnly.voiceWidth).toBe(afterBothDrags.voiceWidth);
+  expect(reloadedVoiceOnly.t3Width).toBeNull();
+  expect(reloadedVoiceOnly.stageWidth).toBe(reloadedVoiceOnly.containerWidth - reloadedVoiceOnly.voiceWidth!);
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(evidence, "voice-reloaded-voice-only.png"), await page.screenshot());
+  }
+
+  // Re-open T3 alongside Voice chat at 1280x800 and verify clamping + zero horizontal overflow
   await setDesktopViewport(1280, 800);
-  await page.eval(`document.querySelector('[data-slot="voice-chat-toggle"]')['click'](); document.querySelector('[data-slot="t3-thread-toggle"]')['click']();`);
+  await page.eval(`document.querySelector('[data-slot="t3-thread-toggle"]')['click']();`);
   await waitFor("both panels reopened", 5_000, () =>
     page.eval<boolean>(`!!document.querySelector('[data-slot="voice-chat-panel"]') && !!document.querySelector('[data-slot="voice-t3-panel"]')`),
   );
@@ -2044,7 +2087,7 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
   expect(at1280.t3Width).toBeGreaterThanOrEqual(320);
   expect(at1280.scrollWidth).toBeLessThanOrEqual(at1280.clientWidth);
 
-  await page.eval(`window.localStorage.removeItem('ais.voice.panelWidth'); window.localStorage.removeItem('ais.voice.t3PanelWidth');`);
+  await page.eval(`window.localStorage.removeItem('ais.voice.panelPrefs'); window.localStorage.removeItem('ais.voice.panelWidth'); window.localStorage.removeItem('ais.voice.t3PanelWidth');`);
 }, 60_000);
 
 test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned provider-tinted agent bubbles, and centred system pills", async () => {
