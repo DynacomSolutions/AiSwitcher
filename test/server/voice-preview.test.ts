@@ -11,6 +11,8 @@ import {
   type VoiceRoutesDeps,
 } from "../../src/server/voice.ts";
 import {
+  GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+  VOICE_PREVIEW_DEFAULT_TIMEOUT_MS,
   VOICE_PREVIEW_HEADER_BYTES,
   encodePcm16Wav,
   isValidWavBuffer,
@@ -98,6 +100,12 @@ class FakeWebSocket extends EventTarget {
 
   emitJson(payload: unknown): void {
     this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+  }
+
+  emitError(message?: string): void {
+    const ev = new Event("error") as Event & { message?: string };
+    if (message !== undefined) ev.message = message;
+    this.dispatchEvent(ev);
   }
 
   send(data: string): void {
@@ -365,11 +373,11 @@ describe("GET /api/voice/preview", () => {
     );
     const codexWav = await codexPromise;
     expect(isValidWavBuffer(codexWav)).toBe(true);
-    expect(codexSocket?.url).toBe("wss://gw.example.com/gateway/agents-codex/v1/realtime?model=gpt-realtime-1.5");
+    expect(codexSocket?.url).toBe("wss://gw.example.com/gateway/agents-codex/realtime?model=gpt-realtime-1.5");
     expect(codexSocket?.closedWith?.code).toBe(1000);
     expect(codexSocket?.sent[0]).toMatchObject({
       type: "session.update",
-      session: { audio: { output: { voice: "cedar" } } },
+      session: { type: "realtime", audio: { output: { voice: "cedar" } } },
     });
 
     // 2. Grok Realtime WebSocket
@@ -498,5 +506,194 @@ describe("GET /api/voice/preview", () => {
     ).rejects.toThrow("Gemini voice preview produced no audio");
     expect(Date.now() - startedAt).toBeLessThan(2_000);
     expect(geminiSocket?.closedWith?.code).toBe(1000);
+  });
+
+  test("Codex falls back across /realtime (GA -> beta-v1) and /v1/realtime (beta-v1) on handshake failure", async () => {
+    const pcmChunk = Buffer.from(new Uint8Array([1, 2, 3, 4])).toString("base64");
+    const codexSpec = VOICE_PROVIDERS.find((p) => p.id === "codex")!;
+    const attempts: FakeWebSocket[] = [];
+
+    const wav = await synthesizeVoicePreviewViaGateway(
+      { provider: "codex", voice: "alloy", spec: codexSpec },
+      {
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      },
+      {
+        timeoutMs: 5_000,
+        connectWebSocket: (url, headers) => {
+          const sock = new FakeWebSocket(url, headers);
+          attempts.push(sock);
+          const idx = attempts.length;
+          queueMicrotask(() => {
+            if (idx < 3) {
+              sock.emitError("Expected 101 status code: 502");
+              return;
+            }
+            sock.open();
+            sock.emitJson({ type: "response.audio.delta", delta: pcmChunk });
+            sock.emitJson({ type: "response.audio.done" });
+          });
+          return sock as unknown as WebSocket;
+        },
+      },
+    );
+
+    expect(isValidWavBuffer(wav)).toBe(true);
+    expect(attempts).toHaveLength(3);
+    expect(attempts[0]?.url).toBe("wss://gw.example.com/gateway/agents-codex/realtime?model=gpt-realtime-1.5");
+    expect(attempts[0]?.headers["openai-beta"]).toBeUndefined();
+    expect(attempts[1]?.url).toBe("wss://gw.example.com/gateway/agents-codex/realtime?model=gpt-realtime-1.5");
+    expect(attempts[1]?.headers["openai-beta"]).toBe("realtime=v1");
+    expect(attempts[2]?.url).toBe("wss://gw.example.com/gateway/agents-codex/v1/realtime?model=gpt-realtime-1.5");
+    expect(attempts[2]?.headers["openai-beta"]).toBe("realtime=v1");
+    expect(attempts[2]?.sent[0]).toMatchObject({
+      type: "session.update",
+      session: { voice: "alloy", modalities: ["audio", "text"], output_audio_format: "pcm16" },
+    });
+    expect(attempts[2]?.sent[2]).toMatchObject({
+      type: "response.create",
+      response: { modalities: ["audio", "text"] },
+    });
+  });
+
+  test("Codex handshake errors report stage and redact tokens", async () => {
+    const codexSpec = VOICE_PROVIDERS.find((p) => p.id === "codex")!;
+    await expect(
+      synthesizeVoicePreviewViaGateway(
+        { provider: "codex", voice: "alloy", spec: codexSpec },
+        {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        },
+        {
+          timeoutMs: 5_000,
+          connectWebSocket: (url, headers) => {
+            const sock = new FakeWebSocket(url, headers);
+            queueMicrotask(() => {
+              sock.emitError(`Expected 101 status code: 502 Bearer ${INSTANCE_TOKEN}`);
+            });
+            return sock as unknown as WebSocket;
+          },
+        },
+      ),
+    ).rejects.toThrow(/stage=connecting.*Expected 101 status code: 502 Bearer <redacted>/);
+  });
+
+  test("Gemini sends agentName in setup and streams periodic silence pulses until audio arrives", async () => {
+    const pcmChunk = Buffer.from(new Uint8Array([9, 8, 7, 6])).toString("base64");
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+    let geminiSocket: FakeWebSocket | undefined;
+
+    const wav = await synthesizeVoicePreviewViaGateway(
+      { provider: "gemini", voice: "Zephyr", spec: geminiSpec },
+      {
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      },
+      {
+        timeoutMs: 5_000,
+        geminiSilenceIntervalMs: 15,
+        connectWebSocket: (url, headers) => {
+          geminiSocket = new FakeWebSocket(url, headers);
+          queueMicrotask(() => {
+            geminiSocket!.open();
+            geminiSocket!.emitJson({ setupComplete: {} });
+            setTimeout(() => {
+              geminiSocket!.emitJson({
+                serverContent: {
+                  modelTurn: {
+                    parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: pcmChunk } }],
+                  },
+                  turnComplete: true,
+                },
+              });
+            }, 55);
+          });
+          return geminiSocket as unknown as WebSocket;
+        },
+      },
+    );
+
+    expect(isValidWavBuffer(wav)).toBe(true);
+    expect(VOICE_PREVIEW_DEFAULT_TIMEOUT_MS).toBe(20_000);
+    expect(geminiSocket?.sent[0]).toMatchObject({
+      setup: {
+        model: "models/antigravity-voice",
+        agentName: "Zephyr",
+      },
+    });
+    expect(geminiSocket?.sent[1]).toMatchObject({
+      clientContent: { turnComplete: true },
+    });
+    const silenceFrames = (geminiSocket?.sent ?? []).filter(
+      (msg) => (msg as { realtimeInput?: { mediaChunks?: unknown[] } }).realtimeInput?.mediaChunks !== undefined,
+    );
+    expect(silenceFrames.length).toBeGreaterThanOrEqual(1);
+    expect(silenceFrames[0]).toEqual({
+      realtimeInput: {
+        mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: GEMINI_PREVIEW_SILENCE_100MS_BASE64 }],
+      },
+    });
+  });
+
+  test("returns captured WAV on timeout if audio already streamed and includes stage when empty", async () => {
+    const pcmChunk = Buffer.from(new Uint8Array([1, 2, 3, 4])).toString("base64");
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+
+    const wav = await synthesizeVoicePreviewViaGateway(
+      { provider: "gemini", voice: "Puck", spec: geminiSpec },
+      {
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      },
+      {
+        timeoutMs: 50,
+        geminiSilenceIntervalMs: 0,
+        connectWebSocket: (url, headers) => {
+          const sock = new FakeWebSocket(url, headers);
+          queueMicrotask(() => {
+            sock.open();
+            sock.emitJson({ setupComplete: {} });
+            sock.emitJson({
+              serverContent: {
+                modelTurn: {
+                  parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: pcmChunk } }],
+                },
+              },
+            });
+          });
+          return sock as unknown as WebSocket;
+        },
+      },
+    );
+    expect(isValidWavBuffer(wav)).toBe(true);
+
+    await expect(
+      synthesizeVoicePreviewViaGateway(
+        { provider: "gemini", voice: "Puck", spec: geminiSpec },
+        {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        },
+        {
+          timeoutMs: 40,
+          geminiSilenceIntervalMs: 0,
+          connectWebSocket: (url, headers) => {
+            const sock = new FakeWebSocket(url, headers);
+            queueMicrotask(() => {
+              sock.open();
+              sock.emitJson({ setupComplete: {} });
+            });
+            return sock as unknown as WebSocket;
+          },
+        },
+      ),
+    ).rejects.toThrow(/timed out.*gemini, stage=awaiting-audio/);
   });
 });
