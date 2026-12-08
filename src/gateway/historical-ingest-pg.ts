@@ -1,0 +1,462 @@
+import type { SQL } from "bun";
+import {
+  extractHistoricalHistoryEvents,
+  extractHistoricalTranscriptEvents,
+  HISTORICAL_INGEST_APP,
+  HISTORICAL_TRANSCRIPT_TOOLS,
+  type HistoricalUsageEvent,
+} from "./historical-ingest.ts";
+import type { ObjectStore } from "./transcripts/object-store.ts";
+import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
+import type { UsageHistoryStored } from "./types.ts";
+
+/** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
+export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
+
+export const HISTORICAL_INGEST_MAX_FILES = 10;
+export const HISTORICAL_INGEST_MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const HISTORICAL_INGEST_MAX_PARTS_PER_FILE = 256;
+export const HISTORICAL_INGEST_INSERT_BATCH = 500;
+export const HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS = 20_000;
+export const HISTORICAL_INGEST_LOCK_TIMEOUT_MS = 5_000;
+export const HISTORICAL_INGEST_OBJECT_TIMEOUT_MS = 12_000;
+
+export interface HistoricalIngestArchive {
+  objects: Pick<ObjectStore, "get">;
+  ageIdentity: string;
+}
+
+export interface HistoricalIngestOptions {
+  /** Archive object store + age identity; when omitted, only the `gateway_usage_history` pass runs. */
+  archive?: HistoricalIngestArchive;
+  maxFiles?: number;
+  maxFileBytes?: number;
+  statementTimeoutMs?: number;
+  lockTimeoutMs?: number;
+  objectTimeoutMs?: number;
+}
+
+export interface HistoricalIngestResult {
+  filesProcessed: number;
+  eventsInserted: number;
+  historyEventsInserted: number;
+  minInsertedTs: string | null;
+  behind: boolean;
+  skipped: boolean;
+}
+
+interface CandidateFileRow {
+  id: string;
+  tool: string;
+  identity: string;
+  project_key: string;
+  session_id: string;
+  generation: number;
+  shipped_bytes: number | string;
+  detected_project: string | null;
+}
+
+interface PartRow {
+  file_id: string;
+  start_offset: number | string;
+  end_offset: number | string;
+  plain_bytes: number | string;
+  object_bytes: number | string;
+  sha256: string;
+  stored_sha256: string | null;
+  encrypted: boolean;
+  object_key: string;
+}
+
+interface CutoffRow {
+  provider: string;
+  identity: string;
+  first_ts: Date | string;
+}
+
+interface SessionCutoffRow {
+  provider: string;
+  session_key: string;
+  first_ts: Date | string;
+}
+
+const toMs = (v: Date | string | null | undefined): number =>
+  v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : Number.NaN;
+
+const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : new Date(v).toISOString());
+
+async function loadKnownProjects(sql: SQL): Promise<string[]> {
+  const rows = (await sql`
+    SELECT project FROM gateway_usage_projects_daily WHERE project <> '' GROUP BY project
+    UNION
+    SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
+    UNION
+    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)`) as Array<Record<string, unknown>>;
+  return rows.map((r) => String(Object.values(r)[0] ?? "")).filter((s) => s !== "");
+}
+
+async function loadLiveIdentityCutoffs(sql: SQL): Promise<Map<string, number>> {
+  const rows = (await sql`
+    SELECT provider, identity, min(ts) AS first_ts
+    FROM gateway_usage
+    WHERE app <> ${HISTORICAL_INGEST_APP}
+    GROUP BY provider, identity`) as CutoffRow[];
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    const ms = toMs(r.first_ts);
+    if (Number.isFinite(ms)) out.set(`${r.provider}\u0000${r.identity}`, ms);
+  }
+  return out;
+}
+
+async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<Map<string, number>> {
+  if (sessionIds.length === 0) return new Map();
+  const rows = (await sql`
+    SELECT provider, session_key, min(ts) AS first_ts
+    FROM gateway_usage
+    WHERE app <> ${HISTORICAL_INGEST_APP}
+      AND session_key = ANY(${sessionIds}::text[])
+    GROUP BY provider, session_key`) as SessionCutoffRow[];
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    const ms = toMs(r.first_ts);
+    if (Number.isFinite(ms)) out.set(`${r.provider}\u0000${r.session_key}`, ms);
+  }
+  return out;
+}
+
+async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[]): Promise<number> {
+  if (events.length === 0) return 0;
+  let inserted = 0;
+  for (let i = 0; i < events.length; i += HISTORICAL_INGEST_INSERT_BATCH) {
+    const chunk = events.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH);
+    const values = chunk.map((e) => ({
+      ts: e.ts,
+      app: HISTORICAL_INGEST_APP,
+      provider: e.provider,
+      identity: e.identity,
+      model: e.model,
+      input_tokens: e.inputTokens,
+      output_tokens: e.outputTokens,
+      cache_read_tokens: e.cacheReadTokens,
+      cache_write_tokens: e.cacheWriteTokens,
+      est_cost_usd: e.estCostUsd,
+      status: "ok",
+      http_status: 200,
+      latency_ms: 0,
+      streamed: false,
+      session_key: e.sessionKey,
+      client: e.client,
+      project: e.project,
+      route_kind: "model",
+      historical_key: e.historicalKey,
+    }));
+    const rows = (await tx`
+      INSERT INTO gateway_usage ${tx(values)}
+      ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO NOTHING
+      RETURNING 1 AS ok`) as Array<{ ok: number }>;
+    inserted += rows.length;
+  }
+  return inserted;
+}
+
+async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
+  await tx`
+    UPDATE gateway_usage_projects_state s
+    SET rolled_through = LEAST(s.rolled_through, (${minTs}::timestamptz AT TIME ZONE s.zone)::date),
+        complete = false
+    WHERE s.rolled_through > (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
+}
+
+async function readTranscriptText(
+  parts: readonly PartRow[],
+  shippedBytes: number,
+  archive: HistoricalIngestArchive,
+  objectTimeoutMs: number,
+): Promise<{ text: string } | { miss: string }> {
+  if (parts.length === 0) return { miss: "no_parts" };
+  if (parts.length > HISTORICAL_INGEST_MAX_PARTS_PER_FILE) return { miss: "too_many_parts" };
+  const signal = AbortSignal.timeout(objectTimeoutMs);
+  const chunks: string[] = [];
+  let end = 0;
+  for (const part of parts) {
+    if (Number(part.object_bytes) > MAX_PART_STORED_BYTES) return { miss: "part_too_large" };
+    if (Number(part.start_offset) !== end) return { miss: "gap" };
+    const stored = await archive.objects.get(part.object_key, { signal });
+    if (!stored || stored.byteLength !== Number(part.object_bytes)) return { miss: "missing_object" };
+    const plain = await openPart(
+      stored,
+      {
+        sha256: part.sha256,
+        storedSha256: part.stored_sha256,
+        encrypted: part.encrypted,
+        plainBytes: Number(part.plain_bytes),
+      },
+      archive.ageIdentity,
+    ).catch((err: unknown) => {
+      if (err instanceof SealError && err.kind !== "decrypt") return undefined;
+      throw err;
+    });
+    if (!plain) return { miss: "corrupt_part" };
+    chunks.push(new TextDecoder().decode(plain));
+    end = Number(part.end_offset);
+  }
+  if (end !== shippedBytes) return { miss: "incomplete" };
+  return { text: chunks.join("") };
+}
+
+async function reconcileHistoryPass(
+  sql: SQL,
+  liveCutoffs: ReadonlyMap<string, number>,
+  statementMs: number,
+  lockMs: number,
+): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
+  const latest = (await sql`
+    SELECT h.source, max(h.generation) AS generation
+    FROM gateway_usage_history h
+    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-models')
+    GROUP BY h.source`) as Array<{ source: string; generation: Date | string }>;
+  if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
+
+  const done = (await sql`
+    SELECT source, generation FROM gateway_usage_historical_history_state`) as Array<{ source: string; generation: Date | string }>;
+  const doneBySource = new Map(done.map((r) => [r.source, toIso(r.generation)]));
+  const needsWork = latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
+  if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
+
+  const historyRows = (await sql`
+    SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
+      h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
+      to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
+    FROM gateway_usage_history h
+    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-models')
+      AND h.generation = (SELECT max(m.generation) FROM gateway_usage_history m WHERE m.source = h.source)`) as Record<string, unknown>[];
+
+  const mapped: UsageHistoryStored[] = historyRows.map((r) => ({
+    source: String(r.source),
+    generation: toIso(r.generation as Date | string),
+    provider: String(r.provider),
+    identity: String(r.identity),
+    day: r.day === null || r.day === undefined ? null : String(r.day),
+    model: r.model === null || r.model === undefined ? null : String(r.model),
+    inputTokens: Number(r.input_tokens),
+    outputTokens: Number(r.output_tokens),
+    cacheReadTokens: Number(r.cache_read_tokens),
+    cacheWriteTokens: Number(r.cache_write_tokens),
+    messages: Number(r.messages),
+    estCostUsd: Number(r.est_cost_usd),
+    firstDay: r.first_day === null || r.first_day === undefined ? null : String(r.first_day),
+    lastDay: r.last_day === null || r.last_day === undefined ? null : String(r.last_day),
+    zone: String(r.zone),
+    importedAt: toIso(r.imported_at as Date | string),
+  }));
+
+  const liveFirstDayByKey = new Map<string, string>();
+  for (const [k, ms] of liveCutoffs) {
+    liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
+  }
+  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey);
+
+  return await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
+    const inserted = await insertEventsInTx(tx, events);
+    let minTs: string | null = null;
+    for (const e of events) {
+      if (minTs === null || e.ts < minTs) minTs = e.ts;
+    }
+    if (inserted > 0 && minTs !== null) await rewindProjectsState(tx, minTs);
+    for (const r of latest) {
+      const genIso = toIso(r.generation);
+      await tx`
+        INSERT INTO gateway_usage_historical_history_state (source, generation, events_ingested, updated_at)
+        VALUES (${r.source}, ${genIso}::timestamptz, ${inserted}, now())
+        ON CONFLICT (source) DO UPDATE SET
+          generation = EXCLUDED.generation,
+          events_ingested = EXCLUDED.events_ingested,
+          updated_at = now()`;
+    }
+    return { inserted, minTs, skipped: false };
+  });
+}
+
+/**
+ * One bounded leader pass of pre-gateway historical usage ingestion into `gateway_usage`.
+ * Safe to call repeatedly on a timer: idempotent across restarts, bounded by file count and
+ * statement timeouts, and rewinds `gateway_usage_projects_state` automatically when older rows land.
+ */
+export async function ingestHistoricalUsageBatch(
+  sql: SQL,
+  opts: HistoricalIngestOptions = {},
+): Promise<HistoricalIngestResult> {
+  const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
+  const maxFileBytes = Math.max(1024, opts.maxFileBytes ?? HISTORICAL_INGEST_MAX_FILE_BYTES);
+  const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
+  const lockMs = opts.lockTimeoutMs ?? HISTORICAL_INGEST_LOCK_TIMEOUT_MS;
+  const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
+
+  const liveCutoffs = await loadLiveIdentityCutoffs(sql);
+  const historyPass = await reconcileHistoryPass(sql, liveCutoffs, statementMs, lockMs);
+  if (historyPass.skipped) {
+    return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
+  }
+
+  let minInsertedTs: string | null = historyPass.minTs;
+  if (!opts.archive) {
+    return {
+      filesProcessed: 0,
+      eventsInserted: 0,
+      historyEventsInserted: historyPass.inserted,
+      minInsertedTs,
+      behind: false,
+      skipped: false,
+    };
+  }
+
+  const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
+  const candidates = (await sql`
+    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.shipped_bytes, f.detected_project
+    FROM ais_transcript_file f
+    LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
+    WHERE f.diverged_at IS NULL
+      AND f.shipped_bytes > 0
+      AND f.tool = ANY(${tools}::text[])
+      AND (
+        s.file_id IS NULL
+        OR s.generation <> f.generation
+        OR s.shipped_bytes <> f.shipped_bytes
+      )
+    ORDER BY COALESCE(f.first_event_at, f.last_event_at, f.created_at) ASC, f.id ASC
+    LIMIT ${maxFiles + 1}`) as CandidateFileRow[];
+
+  const behind = candidates.length > maxFiles;
+  const batch = candidates.slice(0, maxFiles);
+  if (batch.length === 0) {
+    return {
+      filesProcessed: 0,
+      eventsInserted: 0,
+      historyEventsInserted: historyPass.inserted,
+      minInsertedTs,
+      behind: false,
+      skipped: false,
+    };
+  }
+
+  const fileIds = batch.map((f) => f.id);
+  const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
+    loadKnownProjects(sql),
+    loadLiveSessionCutoffs(sql, [...new Set(batch.map((f) => f.session_id).filter(Boolean))]),
+    sql`
+      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
+      FROM ais_transcript_part
+      WHERE file_id = ANY(${fileIds}::bigint[])
+      ORDER BY file_id, start_offset` as Promise<PartRow[]>,
+  ]);
+
+  const partsByFile = new Map<string, PartRow[]>();
+  for (const p of allParts) {
+    let list = partsByFile.get(p.file_id);
+    if (!list) {
+      list = [];
+      partsByFile.set(p.file_id, list);
+    }
+    list.push(p);
+  }
+
+  interface PreparedFile {
+    file: CandidateFileRow;
+    shippedBytes: number;
+    status: "done" | "skipped";
+    error: string | null;
+    project: string | null;
+    events: HistoricalUsageEvent[];
+  }
+
+  const prepared: PreparedFile[] = [];
+  for (const file of batch) {
+    const shippedBytes = Number(file.shipped_bytes);
+    if (shippedBytes > maxFileBytes) {
+      prepared.push({ file, shippedBytes, status: "skipped", error: "file_too_large", project: file.detected_project, events: [] });
+      continue;
+    }
+    const read = await readTranscriptText(partsByFile.get(file.id) ?? [], shippedBytes, opts.archive, objectTimeoutMs);
+    if ("miss" in read) {
+      prepared.push({ file, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
+      continue;
+    }
+    const idCutoff = liveCutoffs.get(`${file.tool}\u0000${file.identity}`);
+    const sessCutoff = sessionCutoffs.get(`${file.tool}\u0000${file.session_id}`);
+    let cutoffMs: number | undefined;
+    if (idCutoff !== undefined && sessCutoff !== undefined) cutoffMs = Math.min(idCutoff, sessCutoff);
+    else cutoffMs = idCutoff ?? sessCutoff;
+
+    const events = extractHistoricalTranscriptEvents({
+      tool: file.tool,
+      identity: file.identity,
+      sessionId: file.session_id,
+      projectKey: file.project_key,
+      detectedProject: file.detected_project,
+      text: read.text,
+      knownProjects,
+      ...(cutoffMs !== undefined ? { cutoffMs } : {}),
+    });
+    const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
+    prepared.push({ file, shippedBytes, status: "done", error: null, project, events });
+  }
+
+  const commit = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return { skipped: true as const, inserted: 0, minTs: null as string | null };
+
+    let inserted = 0;
+    let minTs: string | null = null;
+    for (const item of prepared) {
+      const count = await insertEventsInTx(tx, item.events);
+      inserted += count;
+      if (count > 0) {
+        for (const e of item.events) {
+          if (minTs === null || e.ts < minTs) minTs = e.ts;
+        }
+      }
+      await tx`
+        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, updated_at)
+        VALUES (${item.file.id}::bigint, ${item.file.generation}, ${item.shippedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, now())
+        ON CONFLICT (file_id) DO UPDATE SET
+          generation = EXCLUDED.generation,
+          shipped_bytes = EXCLUDED.shipped_bytes,
+          events_ingested = gateway_usage_historical_file_state.events_ingested + EXCLUDED.events_ingested,
+          project = COALESCE(EXCLUDED.project, gateway_usage_historical_file_state.project),
+          status = EXCLUDED.status,
+          error = EXCLUDED.error,
+          updated_at = now()`;
+    }
+    if (inserted > 0 && minTs !== null) await rewindProjectsState(tx, minTs);
+    return { skipped: false as const, inserted, minTs };
+  });
+
+  if (commit.skipped) {
+    return {
+      filesProcessed: 0,
+      eventsInserted: 0,
+      historyEventsInserted: historyPass.inserted,
+      minInsertedTs,
+      behind: true,
+      skipped: true,
+    };
+  }
+  if (commit.minTs !== null && (minInsertedTs === null || commit.minTs < minInsertedTs)) {
+    minInsertedTs = commit.minTs;
+  }
+  return {
+    filesProcessed: prepared.length,
+    eventsInserted: commit.inserted,
+    historyEventsInserted: historyPass.inserted,
+    minInsertedTs,
+    behind,
+    skipped: false,
+  };
+}

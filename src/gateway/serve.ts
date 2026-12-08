@@ -86,6 +86,7 @@ import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
 import { FIRST_PASS, runUsageRestoreTick, SECOND_PASS, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
+import { ingestHistoricalUsageBatch, type HistoricalIngestArchive } from "./historical-ingest-pg.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
 import type { GatewayStore } from "./store.ts";
@@ -2317,6 +2318,13 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // Daily tool rollup: the leader reruns today and yesterday every 5 minutes, and the last 3 days once an hour (late rows).
   // While it is catching up (first backfill, downtime) it runs again after 30 s, 2 chunks of 7 days a call.
   // Every call is idempotent and takes a database lock, so a second replica or a leader change never doubles a row.
+  const historicalArchive: HistoricalIngestArchive | undefined = (() => {
+    if (hooks.openStore) return undefined;
+    const cfg = readerConfigFromEnv({ ...process.env, AIS_GATEWAY_DATABASE_URL: opts.databaseUrl });
+    if (!cfg) return undefined;
+    return { objects: new S3ObjectStore(cfg.store), ageIdentity: cfg.ageIdentity };
+  })();
+
   let toolsRollupRunning = false;
   let usageRestoreRun: Promise<void> | undefined;
   let toolsRollupTicks = 0;
@@ -2327,6 +2335,26 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     let behind = false;
     const wide = toolsRollupTicks % 12 === 0;
     toolsRollupTicks += 1;
+    // Ingest pre-gateway historical transcripts and non-transcript host history into gateway_usage in bounded batches
+    // before the project rollup runs, so newly ingested days are immediately rolled up into gateway_usage_projects_daily.
+    if (!hooks.openStore && ledger.depth <= 100) {
+      try {
+        const hist = await ingestHistoricalUsageBatch(sharedSql, historicalArchive ? { archive: historicalArchive } : {});
+        behind = behind || hist.behind || hist.skipped;
+        if (hist.filesProcessed > 0 || hist.eventsInserted > 0 || hist.historyEventsInserted > 0) {
+          console.info(JSON.stringify({
+            event: "historical_usage_ingest",
+            filesProcessed: hist.filesProcessed,
+            eventsInserted: hist.eventsInserted,
+            historyEventsInserted: hist.historyEventsInserted,
+            minInsertedTs: hist.minInsertedTs,
+            behind: hist.behind,
+          }));
+        }
+      } catch (err) {
+        console.warn(`gateway: historical usage ingest failed, the next tick retries (${describe(err)})`);
+      }
+    }
     // Stored rows without a cost get one first (cost-backfill-pg.ts): a few windows per tick, never long enough to stall the rollups below.
     try {
       const costs = await store.backfillCosts(wide ? { wide: true } : {});

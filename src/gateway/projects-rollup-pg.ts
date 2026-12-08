@@ -165,7 +165,7 @@ WITH raw_base AS (
          row_number() OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS rn,
          lead(count(*)) OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS next_cnt
   FROM resolved_primary
-  WHERE exact_project IS NOT NULL AND app <> ''
+  WHERE exact_project IS NOT NULL AND app <> '' AND app <> 'historical-ingest'
   GROUP BY day, provider, identity, app, exact_project
 ), app_identity_day_projects AS (
   SELECT day, provider, identity, app, project
@@ -174,7 +174,7 @@ WITH raw_base AS (
 ), app_day_projects AS (
   SELECT day, provider, app, min(exact_project) AS project
   FROM resolved_primary
-  WHERE exact_project IS NOT NULL AND app <> ''
+  WHERE exact_project IS NOT NULL AND app <> '' AND app <> 'historical-ingest'
   GROUP BY day, provider, app
   HAVING count(DISTINCT exact_project) = 1
 ), base AS (
