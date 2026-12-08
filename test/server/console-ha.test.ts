@@ -459,6 +459,8 @@ test("a new boot call outside the local jobs gate requires a review", async () =
 
   // Include all call sites here, even plain functions. A new starter might
   // have neither a constructor nor a name ending in "start".
+  // Historical ingest is safe across HA replicas because ingestHistoricalUsageBatch
+  // coordinates with pg_try_advisory_xact_lock.
   expect([...startup.matchAll(/\bnew ([\w.]+)\b/g)].map((match) => match[1]))
     .toEqual(["AbortController", "ServerLifecycle", "Error", "URL", "Date"]);
   const callees = [...startup.matchAll(/\b([\w]+(?:\?\.|\.)?[\w.]*)\(/g)].map((match) => match[1]);
@@ -466,7 +468,7 @@ test("a new boot call outside the local jobs gate requires a review", async () =
     "startConsoleServer assertConsoleUserAllowed consoleHaConfig consoleHostReceiver ensureUsableCwd Number.parseInt startLocalConsoleJobs browserAuthFromEnv ha?.storeSettings newConsoleToken isIP Date.now parseAllowedHosts parseWidgetsLinkBase console.error createWidgetService createApp Date.now " +
     "app.fetch createConsoleWarmRequest Error validateWarmHtml warmResponse.text warmResponse.headers.get warmResponse.arrayBuffer import then m.announceSessionsSource catch app.fetch createConsoleWarmRequest response.arrayBuffer lifecycle.markReady " +
     "Bun.serve Math.min fetch Date.now lifecycle.beginRequest Response.json bunServer.requestIP URL trackResponseBody Response.json checkReady then trackResponseBody Response.json finishRequest Promise.resolve then app.fetch then trackResponseBody finishRequest " +
-    "startWidgetsListener checkReady catch warmLimitsThenReady catch console.error String lifecycle.markReady local.startManaged writeServerState Date toISOString process.on lifecycle.waitForDrain stopScanWorkers clearServerState lifecycle.beginDrain consoleEvents.abort " +
-    "local?.stop widgetsServer?.stop lifecycle.waitForDrain then server.stop stopServerAfterDrain stopped.then process.on process.on setInterval isIdleTooLong Date.now clearInterval shutdown idleCheckIntervalMs unref?. consoleEvents.abort local?.stop widgetsServer?.stop server.stop",
+    "startWidgetsListener checkReady catch warmLimitsThenReady catch console.error String lifecycle.markReady startConsoleHistoricalIngestFromEnv local.startManaged writeServerState Date toISOString process.on lifecycle.waitForDrain historicalIngest?.stop stopScanWorkers clearServerState lifecycle.beginDrain consoleEvents.abort " +
+    "historicalIngest?.stop local?.stop widgetsServer?.stop lifecycle.waitForDrain then server.stop stopServerAfterDrain stopped.then process.on process.on setInterval isIdleTooLong Date.now clearInterval shutdown idleCheckIntervalMs unref?. consoleEvents.abort historicalIngest?.stop local?.stop widgetsServer?.stop server.stop",
   );
 });

@@ -945,4 +945,48 @@ describe("console historical ingest loop", () => {
     await loop.stop();
     expect(calls).toBeGreaterThanOrEqual(2);
   });
+
+  test("ConsoleHistoricalIngestLoop concurrent stop() calls await the same close completion", async () => {
+    let closeCalls = 0;
+    const gate = Promise.withResolvers<void>();
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => ({
+        filesProcessed: 0,
+        eventsInserted: 0,
+        historyEventsInserted: 0,
+        minInsertedTs: null,
+        behind: false,
+        skipped: false,
+      }),
+      close: async () => {
+        closeCalls += 1;
+        await gate.promise;
+      },
+      firstDelayMs: 60_000,
+      catchUpMs: 60_000,
+      idleMs: 300_000,
+      info: () => {},
+      warn: () => {},
+    });
+
+    let firstDone = false;
+    let secondDone = false;
+    const first = loop.stop().then(() => {
+      firstDone = true;
+    });
+    const second = loop.stop().then(() => {
+      secondDone = true;
+    });
+
+    await Bun.sleep(10);
+    expect(closeCalls).toBe(1);
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(closeCalls).toBe(1);
+  });
 });

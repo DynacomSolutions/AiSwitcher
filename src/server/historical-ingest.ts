@@ -75,8 +75,8 @@ export class ConsoleHistoricalIngestLoop {
 
   private timer: ReturnType<typeof setTimeout> | undefined;
   private inFlight: Promise<HistoricalIngestResult | undefined> | undefined;
+  private closingPromise: Promise<void> | undefined;
   private stopped = false;
-  private closed = false;
   private batches = 0;
 
   constructor(opts: ConsoleHistoricalIngestOptions) {
@@ -144,10 +144,12 @@ export class ConsoleHistoricalIngestLoop {
     if (this.inFlight) {
       await this.inFlight.catch(() => undefined);
     }
-    if (!this.closed) {
-      this.closed = true;
-      await Promise.resolve(this.closeFn?.()).catch(() => undefined);
+    if (!this.closingPromise) {
+      this.closingPromise = Promise.resolve()
+        .then(() => this.closeFn?.())
+        .catch(() => undefined);
     }
+    await this.closingPromise;
   }
 }
 
