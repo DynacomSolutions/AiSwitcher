@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "@/types/api";
+import { startCodexWebRtcPreview } from "./codex-webrtc-preview";
 import {
   AURA_PALETTES,
   filterVoicesForProvider,
@@ -86,10 +87,16 @@ function VoiceCallModalBody({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const stopWebRtcPreviewRef = useRef<(() => void) | null>(null);
   const previewSeqRef = useRef(0);
 
   const stopPreview = useCallback(() => {
     previewSeqRef.current += 1;
+    if (stopWebRtcPreviewRef.current) {
+      const stopActive = stopWebRtcPreviewRef.current;
+      stopWebRtcPreviewRef.current = null;
+      stopActive();
+    }
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -134,6 +141,36 @@ function VoiceCallModalBody({
       setPreviewKey(key);
       setPreviewStatus("loading");
       const seq = previewSeqRef.current;
+      const targetSpec = providers.find((p) => p.id === targetProvider);
+
+      if (targetProvider === "codex" || targetSpec?.transport === "webrtc") {
+        const handle = startCodexWebRtcPreview({
+          voice: targetVoice,
+          model: targetProvider === provider ? effectiveModel : targetSpec?.defaultModel,
+          app: targetProvider === provider && effectiveApp ? effectiveApp : undefined,
+          exchangeOffer: api.exchangeVoiceCodexOffer,
+          onPlaying: () => {
+            if (previewSeqRef.current !== seq) return;
+            setPreviewStatus("playing");
+          },
+        });
+        stopWebRtcPreviewRef.current = handle.stop;
+        try {
+          await handle.done;
+          if (previewSeqRef.current !== seq) return;
+          stopPreview();
+        } catch (err) {
+          if (previewSeqRef.current !== seq) return;
+          stopPreview();
+          const detail =
+            err instanceof Error && err.message.trim().length > 0
+              ? err.message.trim()
+              : `Voice preview failed for ${targetVoice}.`;
+          setPreviewError(detail);
+        }
+        return;
+      }
+
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -173,7 +210,7 @@ function VoiceCallModalBody({
         setPreviewError(detail);
       }
     },
-    [effectiveApp, previewKey, previewStatus, provider, stopPreview],
+    [effectiveApp, effectiveModel, previewKey, previewStatus, provider, providers, stopPreview],
   );
 
   // Filter out any selected IDs that are already in call or no longer exist

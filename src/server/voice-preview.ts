@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { aisVoicePreviewsCacheDir } from "../shared/ais-home.ts";
+import { isClusterInternalHost } from "./t3-client.ts";
 import { HttpError } from "./types.ts";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "./voice.ts";
 
@@ -10,10 +11,105 @@ export const VOICE_PREVIEW_CHANNELS = 1;
 export const VOICE_PREVIEW_BITS_PER_SAMPLE = 16;
 export const VOICE_PREVIEW_HEADER_BYTES = 44;
 export const VOICE_PREVIEW_DEFAULT_TIMEOUT_MS = 20_000;
-export const GEMINI_PREVIEW_SILENCE_INTERVAL_MS = 200;
-/** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) to keep StreamVoice audio-clocked turns advancing. */
+/** 100 ms interval matches 16 kHz PCM16 100 ms chunk size (1.0x real-time for StreamVoice VAD). */
+export const GEMINI_PREVIEW_SILENCE_INTERVAL_MS = 100;
+/** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) to advance StreamVoice VAD after speech. */
 export const GEMINI_PREVIEW_SILENCE_100MS_BASE64 = Buffer.from(new Uint8Array(3_200)).toString("base64");
+const GEMINI_PREVIEW_INPUT_SAMPLE_RATE = 16_000;
+const GEMINI_PREVIEW_CHUNK_SAMPLES = 1_600; // 100 ms at 16 kHz
+const GEMINI_PREVIEW_CHUNK_BYTES = GEMINI_PREVIEW_CHUNK_SAMPLES * 2;
+/** Silence ticks (~4 s at 100 ms) before replaying the speech cue once if StreamVoice has not replied yet. */
+const GEMINI_PREVIEW_RETRIGGER_SILENCE_TICKS = 40;
 const MAX_PREVIEW_PCM_BYTES = 4 * 1024 * 1024;
+const MAX_SETTINGS_PREVIEW_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Generates a deterministic 700 ms 16 kHz mono PCM16 two-syllable speech-like cue
+ * (100 ms silence lead-in + two formant-shaped voiced syllables) split into 100 ms chunks.
+ * Antigravity's `StreamVoice` runs VAD on `mic_audio` rather than `user_transcript`, so a
+ * speech-band voiced burst followed by silence triggers speech onset and end-of-speech cleanly.
+ */
+export function generateGeminiSpeechCueChunks(sampleRate = GEMINI_PREVIEW_INPUT_SAMPLE_RATE): Uint8Array[] {
+  const chunkSamples = Math.round(sampleRate * 0.1);
+  const totalChunks = 7; // 100 ms silence lead-in + 600 ms two-syllable voiced burst
+  const totalSamples = chunkSamples * totalChunks;
+  const raw = new Float64Array(totalSamples);
+
+  const formantGain = (freq: number, center: number, bw: number): number => {
+    const d = (freq - center) / bw;
+    return 1 / (1 + d * d);
+  };
+
+  let phase = 0;
+  let peak = 0;
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    let env = 0;
+    let f0 = 140;
+    let f1 = 550;
+    let f2 = 1750;
+    let f3 = 2550;
+
+    if (t >= 0.1 && t < 0.3) {
+      // Syllable 1 (200 ms): rising pitch, front-mid vowel formants
+      const u = (t - 0.1) / 0.2;
+      env = Math.pow(Math.sin(Math.PI * u), 0.65);
+      f0 = 135 + 22 * u;
+      f1 = 540 + 40 * u;
+      f2 = 1800 - 150 * u;
+      f3 = 2550;
+    } else if (t >= 0.36 && t < 0.66) {
+      // Syllable 2 (300 ms): falling pitch, back-rounded vowel formants
+      const u = (t - 0.36) / 0.3;
+      env = Math.pow(Math.sin(Math.PI * u), 0.65);
+      f0 = 158 - 36 * u;
+      f1 = 460 - 40 * u;
+      f2 = 980 - 180 * u;
+      f3 = 2420;
+    }
+
+    if (env <= 0) continue;
+
+    phase += (2 * Math.PI * f0) / sampleRate;
+    let sample = 0;
+    for (let k = 1; k <= 16; k++) {
+      const freq = k * f0;
+      if (freq >= sampleRate * 0.45) break;
+      const tilt = 1 / (1 + 0.08 * k);
+      const res =
+        1.0 * formantGain(freq, f1, 80) +
+        0.75 * formantGain(freq, f2, 120) +
+        0.35 * formantGain(freq, f3, 180);
+      sample += tilt * res * Math.sin(k * phase);
+    }
+
+    const value = sample * env;
+    raw[i] = value;
+    const abs = Math.abs(value);
+    if (abs > peak) peak = abs;
+  }
+
+  const targetAmplitude = 13_000; // ~ -8 dBFS: clear speech level without clipping
+  const scale = peak > 0 ? targetAmplitude / peak : 0;
+  const chunks: Uint8Array[] = [];
+  for (let c = 0; c < totalChunks; c++) {
+    const buf = new Uint8Array(chunkSamples * 2);
+    const view = new DataView(buf.buffer);
+    const start = c * chunkSamples;
+    for (let j = 0; j < chunkSamples; j++) {
+      const clamped = Math.max(-32_768, Math.min(32_767, Math.round(raw[start + j]! * scale)));
+      view.setInt16(j * 2, clamped, true);
+    }
+    chunks.push(buf);
+  }
+  return chunks;
+}
+
+export const GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64: readonly string[] = generateGeminiSpeechCueChunks().map((chunk) =>
+  Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("base64"),
+);
+void GEMINI_PREVIEW_CHUNK_BYTES;
 
 type PreviewStage = "connecting" | "awaiting-setup-complete" | "awaiting-audio" | "streaming-audio";
 
@@ -26,6 +122,13 @@ interface VoicePreviewAttempt {
 
 const PREVIEW_SYSTEM_INSTRUCTION =
   "You are recording a short voice sample. Say the requested sentence naturally, verbatim, and nothing else.";
+
+function geminiPreviewSystemInstruction(sampleText: string): string {
+  return (
+    "You are recording a short voice sample. " +
+    `As soon as the user speaks or you hear any sound, immediately reply by saying ONLY this exact sentence naturally, verbatim, and nothing else: "${sampleText}"`
+  );
+}
 
 export interface VoicePreviewSynthesizeRequest {
   provider: VoiceProviderId;
@@ -334,23 +437,45 @@ function runPreviewAttempt(
     };
 
     const startGeminiSilencePulses = () => {
-      if (geminiSilenceIntervalMs <= 0 || silenceTimer !== undefined) return;
-      silenceTimer = setInterval(() => {
+      if (settled || geminiSilenceIntervalMs <= 0 || silenceTimer !== undefined) return;
+      let cueIndex = 0;
+      let silenceTicksSinceCue = 0;
+      let retriggered = false;
+
+      const sendNextAudioFrame = () => {
         if (settled || totalBytes > 0 || ws.readyState !== WebSocket.OPEN) {
           stopSilencePulses();
           return;
+        }
+        let chunkBase64: string;
+        if (cueIndex < GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length) {
+          chunkBase64 = GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[cueIndex]!;
+          cueIndex += 1;
+        } else {
+          silenceTicksSinceCue += 1;
+          if (!retriggered && silenceTicksSinceCue > GEMINI_PREVIEW_RETRIGGER_SILENCE_TICKS) {
+            retriggered = true;
+            cueIndex = 0;
+            silenceTicksSinceCue = 0;
+            chunkBase64 = GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[cueIndex]!;
+            cueIndex += 1;
+          } else {
+            chunkBase64 = GEMINI_PREVIEW_SILENCE_100MS_BASE64;
+          }
         }
         sendJson({
           realtimeInput: {
             mediaChunks: [
               {
                 mimeType: "audio/pcm;rate=16000",
-                data: GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+                data: chunkBase64,
               },
             ],
           },
         });
-      }, geminiSilenceIntervalMs);
+      };
+
+      silenceTimer = setInterval(sendNextAudioFrame, geminiSilenceIntervalMs);
     };
 
     const appendPcm = (b64: string) => {
@@ -384,7 +509,7 @@ function runPreviewAttempt(
               },
             },
             systemInstruction: {
-              parts: [{ text: PREVIEW_SYSTEM_INSTRUCTION }],
+              parts: [{ text: geminiPreviewSystemInstruction(sampleText) }],
             },
           },
         });
@@ -482,8 +607,10 @@ function runPreviewAttempt(
                 turnComplete: true,
               },
             });
-            // Keep StreamVoice's audio-clocked stream ticking with silence frames until audio starts.
-            startGeminiSilencePulses();
+            // Stream speech-like PCM16 cue followed by silence so StreamVoice VAD detects speech onset and end-of-speech.
+            if (!settled) {
+              startGeminiSilencePulses();
+            }
             return;
           }
           const serverContent = msg.serverContent as Record<string, unknown> | undefined;
@@ -600,6 +727,105 @@ export async function synthesizeVoicePreviewViaGateway(
   throw lastError ?? new HttpError(502, `${req.provider} voice preview failed`);
 }
 
+export interface CodexSettingsPreviewAudio {
+  bytes: Uint8Array;
+  contentType: string;
+}
+
+/**
+ * Checks whether the gateway's Codex `/settings/voices` metadata includes a direct
+ * preview audio URL for `canonicalVoice` and fetches it safely if present.
+ */
+export async function fetchCodexSettingsVoicePreview(
+  proxyUrl: string,
+  appName: string,
+  token: string,
+  canonicalVoice: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
+): Promise<CodexSettingsPreviewAudio | undefined> {
+  const cleanProxy = proxyUrl.replace(/\/+$/, "");
+  let metaRes: Response;
+  try {
+    metaRes = await fetchImpl(`${cleanProxy}/${encodeURIComponent(appName)}/settings/voices`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+    });
+  } catch {
+    return undefined;
+  }
+  if (!metaRes.ok) return undefined;
+
+  const data = (await metaRes.json().catch(() => undefined)) as
+    | { voices?: unknown }
+    | unknown[]
+    | undefined;
+  const list = Array.isArray(data) ? data : Array.isArray(data?.voices) ? data.voices : [];
+  const targetLower = canonicalVoice.trim().toLowerCase();
+
+  let previewUrl: string | undefined;
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const candidateName =
+      typeof rec.voice === "string"
+        ? rec.voice
+        : typeof rec.id === "string"
+          ? rec.id
+          : typeof rec.name === "string"
+            ? rec.name
+            : "";
+    if (candidateName.trim().toLowerCase() !== targetLower) continue;
+    const rawUrl =
+      typeof rec.preview_url === "string"
+        ? rec.preview_url.trim()
+        : typeof rec.previewUrl === "string"
+          ? rec.previewUrl.trim()
+          : "";
+    if (!rawUrl) continue;
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      const isLoopback =
+        host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host === "::1" ||
+        /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+      if (
+        parsed.protocol === "https:" &&
+        !parsed.username &&
+        !parsed.password &&
+        !isLoopback &&
+        !isClusterInternalHost(host)
+      ) {
+        previewUrl = parsed.toString();
+        break;
+      }
+    } catch {
+      // Ignore malformed preview URLs.
+    }
+  }
+  if (!previewUrl) return undefined;
+
+  let audioRes: Response;
+  try {
+    audioRes = await fetchImpl(previewUrl, {
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+    });
+  } catch {
+    return undefined;
+  }
+  if (!audioRes.ok) return undefined;
+  const contentType = audioRes.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!contentType.startsWith("audio/")) return undefined;
+
+  const buf = new Uint8Array(await audioRes.arrayBuffer());
+  if (buf.byteLength === 0 || buf.byteLength > MAX_SETTINGS_PREVIEW_BYTES) return undefined;
+  return { bytes: buf, contentType };
+}
+
 export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
   const cacheDir = deps.cacheDir ?? aisVoicePreviewsCacheDir();
   const inflight = new Map<string, Promise<Uint8Array>>();
@@ -629,6 +855,13 @@ export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
 
   return {
     cacheFilePath,
+    async readCachedPreview(provider: VoiceProviderId, voice: string): Promise<Uint8Array | undefined> {
+      return readCachedWav(cacheFilePath(provider, voice));
+    },
+    async writeCachedPreview(provider: VoiceProviderId, voice: string, wav: Uint8Array): Promise<void> {
+      if (!isValidWavBuffer(wav)) return;
+      await writeCachedWav(cacheFilePath(provider, voice), wav);
+    },
     async getPreview(req: VoicePreviewSynthesizeRequest): Promise<VoicePreviewResult> {
       const filePath = cacheFilePath(req.provider, req.voice);
       const cached = await readCachedWav(filePath);
