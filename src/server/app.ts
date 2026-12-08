@@ -426,8 +426,56 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
   }, () => new Date(), linkBase);
 }
 
+export const HTTPS_HSTS_HEADER = "max-age=31536000; includeSubDomains";
+export const HTTPS_CSP_HEADER = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'self'",
+  "script-src 'self' 'unsafe-inline' blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data:",
+  "media-src 'self' blob: mediastream:",
+  "worker-src 'self' blob:",
+  "connect-src 'self' https: wss:",
+  "upgrade-insecure-requests",
+].join("; ");
+
+function isHttpsRequest(req: { url: string; header(name: string): string | undefined }): boolean {
+  const forwarded = req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwarded === "https") return true;
+  if (forwarded === "http") return false;
+  try {
+    return new URL(req.url).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
+  // Enforce HTTPS transport and forbid insecure subresources/sockets on HTTPS requests.
+  // Local loopback HTTP (plain `ais web`) skips HSTS and upgrade-insecure-requests.
+  app.use("*", async (c, next) => {
+    const https = isHttpsRequest(c.req);
+    if (https) {
+      c.header("Strict-Transport-Security", HTTPS_HSTS_HEADER);
+      c.header("Content-Security-Policy", HTTPS_CSP_HEADER);
+    }
+    await next();
+    if (!https || !c.res) return;
+    if (c.res.headers.has("strict-transport-security") && c.res.headers.has("content-security-policy")) return;
+    try {
+      if (!c.res.headers.has("strict-transport-security")) c.res.headers.set("Strict-Transport-Security", HTTPS_HSTS_HEADER);
+      if (!c.res.headers.has("content-security-policy")) c.res.headers.set("Content-Security-Policy", HTTPS_CSP_HEADER);
+    } catch {
+      const headers = new Headers(c.res.headers);
+      headers.set("Strict-Transport-Security", HTTPS_HSTS_HEADER);
+      headers.set("Content-Security-Policy", HTTPS_CSP_HEADER);
+      c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
+    }
+  });
   const ha = deps.ha;
   const readRouteToken = deps.productRouteToken ?? (() => productRouteToken());
   // One read per request: the middleware and the handler share the result, so they cannot disagree.

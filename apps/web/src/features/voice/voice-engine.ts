@@ -1,4 +1,5 @@
 import { api } from "../../lib/api";
+import { assertSecureUrl } from "../../lib/secure-url";
 import type { VoiceProviderId, VoiceSessionInfo } from "../../types/api";
 import {
   buildCodexSessionUpdate,
@@ -1330,7 +1331,8 @@ export class VoiceRoomEngine {
     if (!remoteSession.token) {
       throw new Error("Grok voice session did not include an authentication token");
     }
-    const ws = new WebSocket(remoteSession.url, ["realtime", `xai-client-secret.${remoteSession.token}`]);
+    const wsUrl = assertSecureUrl(remoteSession.url, "Grok Realtime WebSocket");
+    const ws = new WebSocket(wsUrl, ["realtime", `xai-client-secret.${remoteSession.token}`]);
     session.ws = ws;
 
     ws.onopen = () => {
@@ -1391,7 +1393,8 @@ export class VoiceRoomEngine {
     if (!remoteSession.token) {
       throw new Error("Gemini voice session did not include an authentication token");
     }
-    const ws = new WebSocket(remoteSession.url, ["gemini-live", `gemini-api-key.${remoteSession.token}`]);
+    const wsUrl = assertSecureUrl(remoteSession.url, "Gemini Live WebSocket");
+    const ws = new WebSocket(wsUrl, ["gemini-live", `gemini-api-key.${remoteSession.token}`]);
     session.ws = ws;
 
     ws.onopen = () => {
