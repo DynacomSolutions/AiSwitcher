@@ -2,6 +2,10 @@ import { api } from "../../lib/api";
 import { assertSecureUrl } from "../../lib/secure-url";
 import type { VoiceProviderId, VoiceSessionInfo } from "../../types/api";
 import {
+  type SpeakerIdentity,
+  VoiceSpeakerDiarizer,
+} from "./speaker-diarizer";
+import {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   CALM_SERVER_VAD,
@@ -48,7 +52,7 @@ export interface VoicePlaybackProgress {
 export interface VoiceRoomCallbacks {
   onSnapshotChange: (snapshot: VoiceRoomSnapshot) => void;
   onError: (agentId: string, agentName: string, message: string) => void;
-  onUserTranscript: (text: string) => void;
+  onUserTranscript: (text: string, speaker?: SpeakerIdentity) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
   onPlaybackProgress?: (progress: VoicePlaybackProgress) => void;
   onAssistantInterrupted?: (
@@ -191,6 +195,7 @@ export class VoiceRoomEngine {
   private sessions = new Map<string, AgentSession>();
   private audioCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
+  private readonly speakerDiarizer = new VoiceSpeakerDiarizer();
   private inputAnalyser: AnalyserNode | null = null;
   private outputAnalyser: AnalyserNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
@@ -559,9 +564,22 @@ export class VoiceRoomEngine {
     this.userSpeaking = false;
     this.agentHopCount = 0;
     this.hopsExhausted = false;
+    this.speakerDiarizer.reset();
     this.cleanupAudio();
     this.callbacks.onAnalysersReady(null, null);
     this.emitSnapshot();
+  }
+
+  resetSpeakers(): void {
+    this.speakerDiarizer.reset();
+  }
+
+  getEnrolledSpeakers(): readonly SpeakerIdentity[] {
+    return this.speakerDiarizer.getSpeakers();
+  }
+
+  feedSpeakerAudio(samples16k: Float32Array | Int16Array): void {
+    this.speakerDiarizer.pushAudio(samples16k);
   }
 
   interruptAll(): void {
@@ -1283,13 +1301,15 @@ export class VoiceRoomEngine {
       processor.onaudioprocess = (ev) => {
         if (!this.canTransmitMic()) return;
         const input = ev.inputBuffer.getChannelData(0);
+        const downsampled16k = downsample(input, sampleRate, 16_000);
+        this.speakerDiarizer.pushAudio(downsampled16k);
         let pcm16k: string | null = null;
         let pcm24k: string | null = null;
         for (const s of this.sessions.values()) {
           if (s.closed || !s.onPcmChunk || !s.pcmRate) continue;
           if (!this.shouldForwardMicToSession(s)) continue;
           if (s.pcmRate === 16_000) {
-            if (pcm16k === null) pcm16k = float32ToPcm16Base64(downsample(input, sampleRate, 16_000));
+            if (pcm16k === null) pcm16k = float32ToPcm16Base64(downsampled16k);
             s.onPcmChunk(pcm16k);
           } else {
             if (pcm24k === null) pcm24k = float32ToPcm16Base64(downsample(input, sampleRate, 24_000));
@@ -1646,7 +1666,8 @@ export class VoiceRoomEngine {
         }
       }
     }
-    this.callbacks.onUserTranscript(clean);
+    const speaker = this.speakerDiarizer.classifyCurrentTurn();
+    this.callbacks.onUserTranscript(clean, speaker);
 
     // If user named a specific joined agent, route directly to them without auto round-table follow-up
     const liveAgents = this.getActiveLiveSessions().map((s) => s.agent);

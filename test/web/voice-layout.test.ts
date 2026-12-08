@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { computeAuraLayout } from "../../apps/web/src/features/voice/aura-layout";
-import { isAgentActiveInRoom, selectActiveAuraAgents } from "../../apps/web/src/features/voice/model";
+import {
+  isAgentActiveInRoom,
+  isInterruptedTranscriptItem,
+  selectActiveAuraAgents,
+} from "../../apps/web/src/features/voice/model";
 import {
   computeSpeakingVisualiserBars,
   computeThinkingRipples,
@@ -293,5 +297,69 @@ describe("voice orb visual states, provider icon, label, and interactive remove"
     expect(orbStateCue("thinking")).toBe("Thinking");
     expect(orbStateCue("speaking")).toBe("Speaking");
     expect(orbStateCue("listening")).toBe("Listening");
+  });
+});
+
+describe("voice chat feed multi-speaker colours and collapsed interrupted messages", () => {
+  const feedSource = readFileSync(voiceChatFeedPath, "utf8");
+  const voiceSource = readFileSync(voicePagePath, "utf8");
+
+  test("isInterruptedTranscriptItem identifies interrupted assistant turns by flag or [interrupted] suffix", () => {
+    expect(
+      isInterruptedTranscriptItem({
+        id: "a1",
+        role: "assistant",
+        text: "I was explaining the architecture",
+        createdAt: "2026-12-09T02:00:00.000Z",
+        interrupted: true,
+      }),
+    ).toBe(true);
+    expect(
+      isInterruptedTranscriptItem({
+        id: "a2",
+        role: "assistant",
+        text: "Let me check the deployment... [interrupted]",
+        createdAt: "2026-12-09T02:00:00.000Z",
+      }),
+    ).toBe(true);
+    expect(
+      isInterruptedTranscriptItem({
+        id: "a3",
+        role: "assistant",
+        text: "Complete answer.",
+        createdAt: "2026-12-09T02:00:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      isInterruptedTranscriptItem({
+        id: "u1",
+        role: "user",
+        text: "Something [interrupted]",
+        createdAt: "2026-12-09T02:00:00.000Z",
+        interrupted: true,
+      }),
+    ).toBe(false);
+  });
+
+  test("wires collapsed interrupted disclosure toggle and multi-speaker colours in VoiceChatFeed and VoicePage", () => {
+    // Collapsed interrupted assistant message contract (accessible aria-expanded, flat disclosure, retains full text + Send to T3)
+    expect(feedSource).toContain('data-interrupted="true"');
+    expect(feedSource).toContain('data-slot="voice-interrupted-toggle"');
+    expect(feedSource).toContain("aria-expanded={isExpanded}");
+    expect(feedSource).toContain('data-slot="voice-interrupted-body"');
+    expect(feedSource).toContain("toggleInterrupted(item.id)");
+    expect(feedSource).toContain("Interrupted");
+
+    // Multi-speaker user message contract (distinct speaker id, dot, label, accent bar)
+    expect(feedSource).toContain("data-speaker-id={item.speakerId ?? undefined}");
+    expect(feedSource).toContain('data-slot="voice-speaker-dot"');
+    expect(feedSource).toContain('data-slot="voice-speaker-label"');
+    expect(feedSource).toContain('data-slot="voice-speaker-accent"');
+
+    // VoicePage wires speaker metadata into transcript + live caption and sets interrupted: true on barge-in
+    expect(voiceSource).toContain("interrupted: true");
+    expect(voiceSource).toContain("speakerId: speaker?.speakerId");
+    expect(voiceSource).toContain("speakerLabel: speaker?.speakerLabel");
+    expect(voiceSource).toContain("speakerColor: speaker?.speakerColor");
   });
 });
