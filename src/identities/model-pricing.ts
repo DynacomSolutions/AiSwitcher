@@ -367,6 +367,7 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   "qwen3-14b-abliterated": listPrice(0, 0, 0, 0),
   "qwen3.5-9b-abliterated": listPrice(0, 0, 0, 0),
   "qwen4-35b-a3b-uncensored": listPrice(0, 0, 0, 0),
+  "qwen4-35b-a3b-abliterated": listPrice(0, 0, 0, 0),
   ...VENDOR_CHAT_PRICES,
 };
 

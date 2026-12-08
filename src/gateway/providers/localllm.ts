@@ -22,7 +22,8 @@ export interface LocalLlmModel {
 export const DEFAULT_LOCALLLM_MODELS: readonly LocalLlmModel[] = [
   { id: "qwen3.5-9b-abliterated", name: "Qwen 3.5 9B Abliterated", contextLimit: 49152, outputLimit: 8192, multimodal: true },
   { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated", contextLimit: 24576, outputLimit: 8192, multimodal: false },
-  { id: "qwen4-35b-a3b-uncensored", name: "Qwen 4 35B-A3B Uncensored", contextLimit: 32768, outputLimit: 8192, multimodal: true },
+  { id: "qwen4-35b-a3b-uncensored", name: "Qwen 4 35B-A3B Uncensored", contextLimit: 65536, outputLimit: 8192, multimodal: true },
+  { id: "qwen4-35b-a3b-abliterated", name: "Qwen 4 35B-A3B Abliterated", contextLimit: 65536, outputLimit: 8192, multimodal: true },
 ];
 
 export const DEFAULT_LOCALLLM_MODEL = DEFAULT_LOCALLLM_MODELS[0]!.id;
