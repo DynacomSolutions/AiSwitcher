@@ -32,10 +32,10 @@ import {
   computeCaptionHighlight,
   createDefaultAgents,
   FALLBACK_PROVIDERS,
-  formatT3DeltaUpdate,
   isAgentActiveInRoom,
   paletteById,
   providerLabel,
+  resolveSelectedThreadId,
   shortModelName,
   stateLabel,
   upsertUserTranscriptItem,
@@ -178,12 +178,9 @@ export function VoicePage() {
   });
 
   const threads = threadsQuery.data?.threads ?? [];
-  const effectiveThreadId =
-    selectedThreadId && (threads.length === 0 || threads.some((th) => th.id === selectedThreadId))
-      ? selectedThreadId
-      : threads[0]?.id || "";
+  const effectiveThreadId = resolveSelectedThreadId(selectedThreadId, threads);
   const activeThreadSummary = useMemo(
-    () => threads.find((t) => t.id === effectiveThreadId) ?? null,
+    () => (effectiveThreadId ? threads.find((t) => t.id === effectiveThreadId) ?? null : null),
     [threads, effectiveThreadId],
   );
   const activeThreadEnvId =
@@ -435,8 +432,6 @@ export function VoicePage() {
   };
 
   const engineRef = useRef<VoiceRoomEngine | null>(null);
-  const seenT3MessageIdsRef = useRef<Set<string>>(new Set());
-  const lastThreadKeyRef = useRef<string>("");
   const latestContextRef = useRef({
     focusedAgent,
     agents,
@@ -485,14 +480,11 @@ export function VoicePage() {
       }
       setSendingToT3(true);
       try {
-        const sent = await api.sendVoiceT3Message(tid, {
+        await api.sendVoiceT3Message(tid, {
           text: clean,
           environmentId: eid || undefined,
           agentName,
         });
-        if (sent.messageId) {
-          seenT3MessageIdsRef.current.add(sent.messageId);
-        }
         setTranscript((prev) => [
           ...prev,
           {
@@ -669,46 +661,6 @@ export function VoicePage() {
     };
   }, []);
 
-  // Inject new T3 thread turns into all joined voice agents when polling detects updates
-  const loadedThreadId = threadDetailQuery.data?.thread?.id ?? "";
-  useEffect(() => {
-    if (!effectiveThreadId || !threadDetailQuery.data || loadedThreadId !== effectiveThreadId) {
-      return;
-    }
-    const threadKey = `${activeThreadEnvId}:${effectiveThreadId}`;
-    if (lastThreadKeyRef.current !== threadKey) {
-      lastThreadKeyRef.current = threadKey;
-      seenT3MessageIdsRef.current = new Set(t3Messages.map((m) => m.id));
-      return;
-    }
-    const fresh: VoiceT3Message[] = [];
-    for (const msg of t3Messages) {
-      if (!seenT3MessageIdsRef.current.has(msg.id)) {
-        seenT3MessageIdsRef.current.add(msg.id);
-        fresh.push(msg);
-      }
-    }
-    if (fresh.length === 0) return;
-
-    setTranscript((prev) => [
-      ...prev,
-      ...fresh.map((m) => ({
-        id: makeId("t3-in"),
-        role: "t3" as const,
-        text: m.text,
-        createdAt: m.createdAt ?? new Date().toISOString(),
-        agentName: m.author ?? `T3 ${m.role}`,
-      })),
-    ]);
-
-    if (isAnyConnected) {
-      const updatePrompt = formatT3DeltaUpdate(fresh);
-      if (updatePrompt) {
-        engineRef.current?.injectContextUpdate(updatePrompt, latestContextRef.current.focusedAgent?.id);
-      }
-    }
-  }, [t3Messages, threadDetailQuery.data, loadedThreadId, activeThreadEnvId, effectiveThreadId, isAnyConnected]);
-
   // Spacebar shortcut for push-to-talk when connected in PTT mode
   useEffect(() => {
     if (micMode !== "ptt" || !isAnyConnected) return;
@@ -751,6 +703,7 @@ export function VoicePage() {
         activeThreadSummary: thread,
         t3Messages: msgs,
         transcript: history,
+        effectiveThreadId: linkedThreadId,
         roomMode: currentRoomMode,
         micMode: currentMicMode,
         muted: currentMuted,
@@ -765,8 +718,8 @@ export function VoicePage() {
         activeAgent: agent,
         allAgents: callAgents,
         roomMode: resolvedRoomMode,
-        thread,
-        t3Messages: msgs,
+        thread: linkedThreadId ? thread : null,
+        t3Messages: linkedThreadId ? msgs : [],
         voiceTranscript: history,
       });
 
@@ -1055,15 +1008,20 @@ export function VoicePage() {
               {threadsQuery.isLoading ? "Loading threads..." : "No threads found"}
             </option>
           ) : (
-            threads.map((th) => {
-              const showEnvPrefix = effectiveEnvId === "all" && th.environmentName;
-              const label = showEnvPrefix ? `[${th.environmentName}] ${th.title}` : th.title;
-              return (
-                <option key={`${th.environmentId ?? ""}:${th.id}`} value={th.id} className="bg-zinc-900">
-                  {label}
-                </option>
-              );
-            })
+            <>
+              <option value="" className="bg-zinc-900">
+                No T3 thread linked
+              </option>
+              {threads.map((th) => {
+                const showEnvPrefix = effectiveEnvId === "all" && th.environmentName;
+                const label = showEnvPrefix ? `[${th.environmentName}] ${th.title}` : th.title;
+                return (
+                  <option key={`${th.environmentId ?? ""}:${th.id}`} value={th.id} className="bg-zinc-900">
+                    {label}
+                  </option>
+                );
+              })}
+            </>
           )}
         </select>
 

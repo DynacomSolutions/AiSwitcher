@@ -18,6 +18,7 @@ import {
   isBenignCancelRaceError,
   isNearFeedBottom,
   joinTranscriptChunks,
+  resolveSelectedThreadId,
   ROUND_TABLE_COOLDOWN_MS,
   SEND_TO_THREAD_TOOL,
   truncateTranscriptAtSpokenPosition,
@@ -2415,5 +2416,37 @@ describe("VoiceRoomEngine", () => {
     expect(spokenMatch![0]).toContain("text-white");
     expect(activeMatch![0]).toContain("text-white");
     expect(upcomingMatch![0]).toContain("text-zinc-400");
+  });
+
+  test("never auto-selects a T3 thread on load and never injects unsolicited T3 polling updates into voice agents", async () => {
+    const sampleThreads = [{ id: "thread-1" }, { id: "thread-2" }];
+    // Default empty selection stays unlinked even when threads load.
+    expect(resolveSelectedThreadId("", sampleThreads)).toBe("");
+    expect(resolveSelectedThreadId(undefined, sampleThreads)).toBe("");
+    // Explicit user choice is honoured when present in the loaded list.
+    expect(resolveSelectedThreadId("thread-2", sampleThreads)).toBe("thread-2");
+    // Stale selection clears back to unlinked rather than falling back to threads[0].
+    expect(resolveSelectedThreadId("deleted-thread", sampleThreads)).toBe("");
+
+    // Without an explicitly linked thread, buildThreadContextPrompt leaks zero T3 thread content.
+    const agents = createDefaultAgents();
+    const unlinkedPrompt = buildThreadContextPrompt({
+      activeAgent: agents[0],
+      allAgents: agents,
+      roomMode: "round-table",
+      thread: null,
+      t3Messages: [],
+      voiceTranscript: [],
+    });
+    expect(unlinkedPrompt).not.toContain("Linked T3 Code thread:");
+    expect(unlinkedPrompt).not.toContain("Recent T3 Code thread messages:");
+
+    // voice.tsx must never auto-select threads[0] or inject unsolicited T3 updates on poll.
+    const source = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
+    expect(source).toContain("resolveSelectedThreadId");
+    expect(source).toContain("No T3 thread linked");
+    expect(source).not.toContain("threads[0]?.id");
+    expect(source).not.toContain("formatT3DeltaUpdate");
+    expect(source).not.toContain("injectContextUpdate");
   });
 });

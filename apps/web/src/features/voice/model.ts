@@ -775,6 +775,20 @@ export function buildThreadContextPrompt(args: {
   return lines.join("\n");
 }
 
+/**
+ * Resolves the explicitly user-selected T3 thread ID.
+ * Never auto-selects the first available thread when no thread was chosen.
+ */
+export function resolveSelectedThreadId(
+  selectedThreadId: string | undefined,
+  threads: readonly { id: string }[],
+): string {
+  const trimmed = selectedThreadId?.trim() ?? "";
+  if (!trimmed) return "";
+  if (threads.length === 0) return trimmed;
+  return threads.some((th) => th.id === trimmed) ? trimmed : "";
+}
+
 export function formatT3DeltaUpdate(newMessages: readonly VoiceT3Message[]): string {
   if (newMessages.length === 0) return "";
   const lines = ["Live update from the linked T3 Code thread. Briefly speak the key progress to the user:"];
