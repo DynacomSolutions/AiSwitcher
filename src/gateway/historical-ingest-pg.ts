@@ -17,6 +17,7 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
+export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
 export const HISTORICAL_INGEST_MAX_FILE_BYTES = 32 * 1024 * 1024;
 export const HISTORICAL_INGEST_MAX_BATCH_BYTES = 64 * 1024 * 1024;
 export const HISTORICAL_INGEST_CONCURRENCY = 4;
@@ -408,7 +409,7 @@ export async function ingestHistoricalUsageBatch(
       AND (
         s.file_id IS NULL
         OR s.generation <> f.generation
-        OR s.shipped_bytes <> f.shipped_bytes
+        OR (s.shipped_bytes <> f.shipped_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
       )
     ORDER BY COALESCE(f.first_event_at, f.last_event_at, f.created_at) ASC, f.id ASC
     LIMIT ${maxFiles + 1}`) as CandidateFileRow[];
@@ -450,6 +451,7 @@ export async function ingestHistoricalUsageBatch(
   const prepared: PreparedFile[] = [];
   const toRead: CandidateFileRow[] = [];
   let batchBytes = 0;
+  let postCutoffSkipped = 0;
 
   for (const file of batch) {
     const shippedBytes = Number(file.shipped_bytes);
@@ -458,7 +460,8 @@ export async function ingestHistoricalUsageBatch(
       const firstEventMs = toMs(file.first_event_at);
       const liveCutoff = provider ? effectiveIdentityCutoff(provider, file.identity) : undefined;
       if (liveCutoff !== undefined && Number.isFinite(firstEventMs) && firstEventMs >= liveCutoff) {
-        prepared.push({ file, shippedBytes, status: "done", error: null, project: file.detected_project, events: [] });
+        prepared.push({ file, shippedBytes, status: "done", error: "post_cutoff", project: file.detected_project, events: [] });
+        postCutoffSkipped += 1;
         continue;
       }
     }
@@ -580,7 +583,86 @@ export async function ingestHistoricalUsageBatch(
       if (minTs !== null) await rewindProjectsState(tx, minTs);
       await tx`DELETE FROM gateway_usage_historical_history_state`;
     }
-    return { skipped: false as const, inserted, minTs };
+    let bulkMarked = 0;
+    if (behind && postCutoffSkipped > 0) {
+      const directCutoffTools: string[] = [];
+      const directCutoffIdentities: string[] = [];
+      const directCutoffIso: string[] = [];
+      const poolCutoffTools: string[] = [];
+      const poolCutoffIso: string[] = [];
+      for (const tool of HISTORICAL_TRANSCRIPT_TOOLS) {
+        if (tool === "pi") continue;
+        const provider = canonicalGatewayProvider(tool);
+        if (!provider) continue;
+        const prefix = `${provider}\u0000`;
+        for (const [key, ms] of liveCutoffs) {
+          if (!key.startsWith(prefix)) continue;
+          directCutoffTools.push(tool);
+          directCutoffIdentities.push(key.slice(prefix.length));
+          directCutoffIso.push(new Date(ms).toISOString());
+        }
+        const providerMs = providerLiveCutoffs.get(provider);
+        if (providerMs !== undefined) {
+          poolCutoffTools.push(tool);
+          poolCutoffIso.push(new Date(providerMs).toISOString());
+        }
+      }
+      if (directCutoffTools.length > 0 || poolCutoffTools.length > 0) {
+        const bulkRows = (await tx`
+          WITH direct_cutoffs AS (
+            SELECT tool, identity, first_ts::timestamptz AS first_ts
+            FROM unnest(
+              COALESCE(${directCutoffTools.length > 0 ? directCutoffTools : null}::text[], ARRAY[]::text[]),
+              COALESCE(${directCutoffIdentities.length > 0 ? directCutoffIdentities : null}::text[], ARRAY[]::text[]),
+              COALESCE(${directCutoffIso.length > 0 ? directCutoffIso : null}::text[], ARRAY[]::text[])
+            ) AS t(tool, identity, first_ts)
+          ),
+          provider_cutoffs AS (
+            SELECT tool, first_ts::timestamptz AS first_ts
+            FROM unnest(
+              COALESCE(${poolCutoffTools.length > 0 ? poolCutoffTools : null}::text[], ARRAY[]::text[]),
+              COALESCE(${poolCutoffIso.length > 0 ? poolCutoffIso : null}::text[], ARRAY[]::text[])
+            ) AS t(tool, first_ts)
+          ),
+          post_cutoff AS (
+            SELECT f.id, f.generation, f.shipped_bytes, f.detected_project
+            FROM ais_transcript_file f
+            LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
+            LEFT JOIN direct_cutoffs dc ON dc.tool = f.tool AND dc.identity = f.identity
+            LEFT JOIN provider_cutoffs pc ON pc.tool = f.tool
+              AND (lower(trim(f.identity)) IN ('swap', 'pool') OR lower(trim(f.identity)) LIKE '%-pool')
+            WHERE f.diverged_at IS NULL
+              AND f.shipped_bytes > 0
+              AND f.tool = ANY(${tools}::text[])
+              AND f.tool <> 'pi'
+              AND f.first_event_at IS NOT NULL
+              AND COALESCE(dc.first_ts, pc.first_ts) IS NOT NULL
+              AND f.first_event_at >= COALESCE(dc.first_ts, pc.first_ts)
+              AND (
+                s.file_id IS NULL
+                OR s.generation <> f.generation
+                OR (s.shipped_bytes <> f.shipped_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+              )
+            LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT}
+          ),
+          upserted AS (
+            INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, updated_at)
+            SELECT id, generation, shipped_bytes, 0, detected_project, 'done', 'post_cutoff', now()
+            FROM post_cutoff
+            ON CONFLICT (file_id) DO UPDATE SET
+              generation = EXCLUDED.generation,
+              shipped_bytes = EXCLUDED.shipped_bytes,
+              project = COALESCE(EXCLUDED.project, gateway_usage_historical_file_state.project),
+              status = EXCLUDED.status,
+              error = EXCLUDED.error,
+              updated_at = now()
+            RETURNING 1
+          )
+          SELECT count(*)::int AS count FROM upserted`) as Array<{ count?: number | string }>;
+        bulkMarked = Number(bulkRows[0]?.count ?? 0);
+      }
+    }
+    return { skipped: false as const, inserted, minTs, bulkMarked };
   });
 
   if (commit.skipped) {
@@ -606,7 +688,7 @@ export async function ingestHistoricalUsageBatch(
     minInsertedTs = historyPass.minTs;
   }
   return {
-    filesProcessed: prepared.length,
+    filesProcessed: prepared.length + commit.bulkMarked,
     eventsInserted: commit.inserted,
     historyEventsInserted: historyPass.inserted,
     minInsertedTs,
