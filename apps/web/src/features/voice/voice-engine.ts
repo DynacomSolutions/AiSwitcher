@@ -1367,7 +1367,7 @@ export class VoiceRoomEngine {
 
   private handleAgentBargeIn(
     session: AgentSession,
-    opts?: { fromManualInterrupt?: boolean; skipSnapshot?: boolean },
+    opts?: { fromManualInterrupt?: boolean; skipSnapshot?: boolean; serverConfirmed?: boolean },
   ): void {
     if (session.closed) return;
     const audioEndMs = this.getElapsedPlaybackMs(session);
@@ -1389,7 +1389,12 @@ export class VoiceRoomEngine {
       this.cancelAgentResponse(session);
     }
 
-    if (opts?.fromManualInterrupt || wasGenerating) {
+    if (opts?.serverConfirmed) {
+      session.suppressedTurn = false;
+      if (session.outputGain) {
+        session.outputGain.gain.value = 1;
+      }
+    } else if (opts?.fromManualInterrupt || wasGenerating) {
       session.suppressedTurn = true;
       if (session.outputGain) {
         session.outputGain.gain.value = 0;
@@ -2371,11 +2376,15 @@ export class VoiceRoomEngine {
             session.speechSynthActive ||
             session.ttsUtterance !== null;
           if (isSpeakingOrBusy) {
-            this.handleAgentBargeIn(session);
+            this.handleAgentBargeIn(session, { serverConfirmed: true });
           } else {
             session.hasActiveResponse = false;
             this.clearThinkingTimer(session);
             session.assistantDraft = "";
+            if (session.suppressedTurn) {
+              session.suppressedTurn = false;
+              if (session.outputGain) session.outputGain.gain.value = 1;
+            }
           }
         }
         const modelTurn = serverContent.modelTurn as { parts?: Array<Record<string, unknown>> } | undefined;
@@ -2405,7 +2414,12 @@ export class VoiceRoomEngine {
             session.ttsUtterance !== null ||
             session.activeSources.size > 0
           ) {
-            this.handleAgentBargeIn(session);
+            this.handleAgentBargeIn(session, { serverConfirmed: true });
+          } else {
+            session.suppressedTurn = false;
+            if (session.outputGain) {
+              session.outputGain.gain.value = 1;
+            }
           }
           if (session.geminiUseHttpFallback) {
             this.handleGeminiFallbackInputTranscription(session, inputTranscript, gen);
@@ -2520,6 +2534,10 @@ export class VoiceRoomEngine {
 
     const controller = new AbortController();
     session.activeAbortController = controller;
+    session.suppressedTurn = false;
+    if (session.outputGain) {
+      session.outputGain.gain.value = 1;
+    }
     session.hasActiveResponse = true;
     session.assistantDraft = "";
     this.enterThinking(session);

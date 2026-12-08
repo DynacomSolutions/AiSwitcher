@@ -1923,4 +1923,146 @@ describe("VoiceRoomEngine", () => {
 
     engine.disconnectAll();
   });
+
+  test("Gemini Live reply after serverContent.interrupted without turnComplete plays audio and emits captions", async () => {
+    installFakeBrowser();
+    const { engine, assistantTranscripts, errors } = await createTestEngine();
+    const gem = makeAgent("agent-gem-int", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: gem, instructions: "Be brief.", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    const ctx = createdContexts[0];
+    const agentGain = ctx.gains[1];
+    expect(agentGain).toBeDefined();
+
+    // First turn starts speaking with audio and live captions
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: PCM_SAMPLE_B64 } }],
+        },
+        outputTranscription: { text: "First reply in progress." },
+      },
+    });
+    expect(ctx.bufferSources).toHaveLength(1);
+    expect(engine.getSnapshot().agents["agent-gem-int"]?.state).toBe("speaking");
+
+    // Server confirms barge-in with interrupted: true and does NOT send turnComplete
+    wsGem.emitJson({ serverContent: { interrupted: true } });
+    expect(ctx.bufferSources[0].stopped).toBe(true);
+    expect(engine.getSnapshot().agents["agent-gem-int"]?.state).toBe("listening");
+    expect(agentGain.gain.value).toBe(1);
+
+    // Next Gemini Live reply immediately plays audio and emits captions
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: PCM_SAMPLE_B64 } }],
+        },
+        outputTranscription: { text: "Fresh reply after barge-in." },
+      },
+    });
+
+    expect(ctx.bufferSources).toHaveLength(2);
+    expect(agentGain.gain.value).toBe(1);
+    expect(engine.getSnapshot().agents["agent-gem-int"]?.state).toBe("speaking");
+    expect(
+      assistantTranscripts.some(
+        (t) => t.agentId === "agent-gem-int" && !t.isFinal && t.text === "Fresh reply after barge-in.",
+      ),
+    ).toBe(true);
+
+    wsGem.emitJson({ serverContent: { turnComplete: true } });
+    expect(
+      assistantTranscripts.some(
+        (t) => t.agentId === "agent-gem-int" && t.isFinal && t.text === "Fresh reply after barge-in.",
+      ),
+    ).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("Gemini SSE fallback reply after interruptAll emits captions and speaks cleanly", async () => {
+    installFakeBrowser();
+    let fetchCalls = 0;
+    let firstAborted = false;
+
+    const mockFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            firstAborted = true;
+            const err = new Error("The operation was aborted.");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      const sse = [
+        'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Second "}]}}]}',
+        'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"SSE reply!"}]}}]}',
+        "",
+      ].join("\n");
+      return new Response(sse, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    Object.defineProperty(globalThis, "fetch", { value: mockFetch, configurable: true, writable: true });
+
+    const { engine, assistantTranscripts, errors } = await createTestEngine({ geminiInputDebounceMs: 20 });
+    const gem: VoiceAgentSlot = {
+      ...makeAgent("agent-gem-sse-int", "Gemini Live", "gemini"),
+      model: "models/proactive-observer-v10",
+    };
+
+    await engine.joinAgent({ agent: gem, instructions: "Be brief.", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    const ctx = createdContexts[0];
+    const agentGain = ctx.gains[1];
+    expect(agentGain).toBeDefined();
+
+    // Start first SSE turn via inputTranscription, then manually interrupt mid-flight
+    wsGem.emitJson({ serverContent: { inputTranscription: { text: "First question" } } });
+    await Bun.sleep(40);
+    expect(fetchCalls).toBe(1);
+    expect(engine.getSnapshot().agents["agent-gem-sse-int"]?.state).toBe("thinking");
+
+    engine.interruptAll();
+    await Bun.sleep(10);
+    expect(firstAborted).toBe(true);
+    expect(engine.getSnapshot().agents["agent-gem-sse-int"]?.state).toBe("listening");
+    expect(agentGain.gain.value).toBe(0);
+
+    // Fresh user turn via inputTranscription must clear suppression, emit captions, and speak cleanly
+    wsGem.emitJson({ serverContent: { inputTranscription: { text: "Second question" } } });
+    await Bun.sleep(50);
+
+    expect(fetchCalls).toBe(2);
+    expect(agentGain.gain.value).toBe(1);
+    expect(spokenUtterances).toHaveLength(1);
+    expect(spokenUtterances[0].text).toBe("Second SSE reply!");
+    expect(engine.getSnapshot().agents["agent-gem-sse-int"]?.state).toBe("speaking");
+    expect(
+      assistantTranscripts.some(
+        (t) => t.agentId === "agent-gem-sse-int" && !t.isFinal && t.text === "Second SSE reply!",
+      ),
+    ).toBe(true);
+    expect(
+      assistantTranscripts.some(
+        (t) => t.agentId === "agent-gem-sse-int" && t.isFinal && t.text === "Second SSE reply!",
+      ),
+    ).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
 });
