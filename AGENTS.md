@@ -152,6 +152,7 @@ Console, reporting and credentials:
 - Usage Projects, Repos and Orgs tabs read the gateway database (owner decision, 3 Dec 2026): the wrappers send `X-AIS-Project: org/repo` (never a path or host,
   only on gateway traffic), the gateway saves it per request and the pod rolls it up (`docs/agents/gateway.md`, "Project label"). A cluster console never serves
   the host `projects.json`; old rows show as "(no project reported)".
+- Never hide, filter out, or silently drop ANY data (including unattributed, unclassified, unknown, or historical data) anywhere in the UI, API, or database unless Thomas provides an explicit rule to hide it. Always show all data honestly and fix underlying ingestion and attribution instead of hiding gaps.
 - Console (WebUI) login flows spawn the REAL binary (`resolveRealBinary`), never the shim.
 - Price every model at its VENDOR's API per-token list price, whatever route or plan served it (owner rule, 5 Dec 2026). A Claude name sent to Z.ai or Kimi prices as the model the route serves. Never leave a used model unpriced: `provider-first.md`, "Price every model by its vendor".
 - Limits and usage are provider-first: group by provider+identity, never by tool.
