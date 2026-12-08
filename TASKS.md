@@ -421,7 +421,7 @@ The console serves the Headlamp widget panel API, so its identities, limits and 
 | 247 | Widgets: no row cap, no Other bucket | done | claude | widgets-no-cap | 16.242 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/654 (81eb879).<br>Live: agents 120 of 120 rows, gateway usage 83 of 83. |
 | 503 | Agents ring: pools by AIS pool name, whole labels, no pool logos, Idle | done | AIS coordinator thread mcp:launch:0042121b | | | | Merged AIS #1131, #1133 (v0.5.166) and headlamp-plugins #230 (v0.58.1).<br>Kiosk check 1 Dec 15:24 ICT: every owner point passes.<br>Gemini Neon review running. |
 | 505 | Plugin release webhook did not start the .cluster pin workflow | done | AIS coordinator thread mcp:launch:0042121b | | | | Cause: 1410 unsendable AiSwitcher stubs in DynacomDevWatcher (routes removed by #83, 29 Nov) delayed dispatch 2 min.<br>Merged https://github.com/DynacomSolutions/DynacomDevWatcher/pull/85 (5 s stub cap, drops stubs of unrouted sources). |
-| 536 | Expose every provider pool to the Headlamp AIS dashboard | todo | | | | | The widgets API change merged to main. End-to-end dashboard acceptance remains unverified https://github.com/DynacomSolutions/AiSwitcher/pull/1216 |
+| 536 | Expose every provider pool to the Headlamp AIS dashboard | done |  |  |  |  | The live pools widget returned seven pools, seven providers and 21 members. The multi-provider dashboard widget shipped in release 0.61.3. https://github.com/DynacomSolutions/AiSwitcher/pull/1216 |
 
 ## 17. Rollouts without cold limits
 ETA: 2026-11-21 20:00 ICT
@@ -681,10 +681,10 @@ Owner rules of 29 Nov 2026: every provider ships with its CLI, every identity an
 | 477 | Z.AI: run ZCode instead of glm-acp-agent | done | claude thread mcp:launch:66f1ee269c66 | zai-zcode-driver-v3 | 25.459 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1070.<br>Runs zcode-acp-server with a gateway provider file. |
 | 479 | ZCode: provider file audit follow-ups | done | claude thread mcp:launch:66f1ee269c66 | zcode-audit-followups | 25.477 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1072. |
 | 484 | No full proxy for any provider; restrict gateway CONNECT to 3 hosts | done | codex thread mcp:launch:d204c9bc | | 24.453 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1276. |
-| 533 | Add Amazon Ergo through the AWS Bedrock gateway provider | todo | | | | | Merged to main. Live use of the requested model remains unverified by this audit https://github.com/DynacomSolutions/AiSwitcher/pull/1210 |
-| 534 | Add SubQ to AIS Gateway and expose the Dynacom identity in T3 | todo | | | | | Gateway and T3 sync code merged to main. The audit did not verify credential provisioning or a live turn https://github.com/DynacomSolutions/AiSwitcher/pull/1205 |
-| 538 | Keep SubQ and OpenCode Go model lists separate in T3 | todo | | | | | Both provider-list and instance-isolation changes merged to main. Live acceptance remains unverified by this audit https://github.com/DynacomSolutions/AiSwitcher/pull/1234 |
-| 539 | Show SubQ credit spend and remaining balance in AIS Console | todo | | | | | Verify the SubQ spend and balance display separately from provider routing. |
+| 533 | Add Amazon Ergo through the AWS Bedrock gateway provider | done |  |  |  |  | The merged Bedrock gateway supports native runtime and Mantle requests. It includes Amazon Ergo model IDs and prices. Gateway routing and stream decoding have tests. https://github.com/DynacomSolutions/AiSwitcher/pull/1210 |
+| 534 | Add SubQ to AIS Gateway and expose the Dynacom identity in T3 | done |  |  |  |  | The live AIS registry lists the Dynacom SubQ identity. The current T3 provider catalogue exposes t3-subq-dynacom and five SubQ model entries. https://github.com/DynacomSolutions/AiSwitcher/pull/1211 |
+| 538 | Keep SubQ and OpenCode Go model lists separate in T3 | done |  |  |  |  | The T3 catalogue lists SubQ models under t3-subq-dynacom. The separate OpenCode instance advertises its own model IDs. The ACP cache isolation fix merged. https://github.com/DynacomSolutions/AiSwitcher/pull/1239 |
+| 539 | Show SubQ credit spend and remaining balance in AIS Console | todo |  |  |  |  | The Usage page shows four days of observed SubQ counters. The change excludes these estimates from ledger totals. It does not establish an account balance or remaining-credit bar. https://github.com/DynacomSolutions/AiSwitcher/pull/1334 |
 | 543 | Require owner approval before switching away from a native T3 driver | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1233 |
 
 ## 26. AIS release starts when the release PR merges
