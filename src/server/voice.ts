@@ -1,6 +1,14 @@
+import { randomBytes } from "node:crypto";
 import type { Hono } from "hono";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { gatewayAdminConfig } from "./gateway-apps.ts";
+import {
+  createVoiceAgentsStore,
+  type VoiceAgentInput,
+  type VoiceAgentRecord,
+  type VoiceAgentsSql,
+  type VoiceAgentsStore,
+} from "./voice-agents-store.ts";
 import {
   createT3Thread,
   defaultT3WsRpcCall,
@@ -31,6 +39,10 @@ import {
 
 export type {
   T3WsRpcCaller,
+  VoiceAgentInput,
+  VoiceAgentRecord,
+  VoiceAgentsSql,
+  VoiceAgentsStore,
   VoiceT3Config,
   VoiceT3Environment,
   VoiceT3EnvironmentError,
@@ -98,6 +110,9 @@ export interface VoiceRoutesDeps {
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   secretsPath?: string;
+  agentsStore?: VoiceAgentsStore;
+  agentsSql?: VoiceAgentsSql;
+  agentsFilePath?: string;
   preview?: {
     cacheDir?: string;
     timeoutMs?: number;
@@ -875,5 +890,99 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(502, `gateway realtime call failed (${response.status})`);
     }
     return c.json({ sdp: answerSdp, app: chosen.name, model, voice }, 200, noStore);
+  });
+
+  let agentsStore: VoiceAgentsStore | undefined;
+  const getAgentsStore = (): VoiceAgentsStore => {
+    if (!agentsStore) {
+      agentsStore = createVoiceAgentsStore({
+        store: deps.agentsStore,
+        sql: deps.agentsSql,
+        filePath: deps.agentsFilePath,
+        env: deps.env,
+      });
+    }
+    return agentsStore;
+  };
+
+  const parseAgentBody = (raw: unknown, forcedId?: string): VoiceAgentInput => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const body = raw as Record<string, unknown>;
+    if (!isVoiceProvider(body.provider)) {
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
+    }
+    const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
+    const rawId = forcedId ?? (typeof body.id === "string" && body.id.trim().length > 0
+      ? body.id.trim()
+      : `agent-${spec.id}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`);
+    const model =
+      typeof body.model === "string" && body.model.trim().length > 0
+        ? body.model.trim()
+        : spec.defaultModel;
+    const voiceRaw =
+      typeof body.voice === "string" && body.voice.trim().length > 0
+        ? body.voice.trim()
+        : spec.defaultVoice;
+    const voice = normalizeVoiceForProvider(spec.id, voiceRaw);
+    return {
+      id: rawId,
+      name: typeof body.name === "string" ? body.name : "",
+      provider: spec.id,
+      model,
+      voice,
+      ...(typeof body.app === "string" && body.app.trim() ? { app: body.app.trim() } : {}),
+      ...(typeof body.paletteId === "string" && body.paletteId.trim() ? { paletteId: body.paletteId.trim() } : {}),
+      ...(typeof body.customPrompt === "string" ? { customPrompt: body.customPrompt } : {}),
+      ...(typeof body.systemPrompt === "string" ? { systemPrompt: body.systemPrompt } : {}),
+      ...(typeof body.color === "string" && body.color.trim() ? { color: body.color.trim() } : {}),
+      ...(typeof body.t3EnvironmentId === "string" && body.t3EnvironmentId.trim()
+        ? { t3EnvironmentId: body.t3EnvironmentId.trim() }
+        : {}),
+      ...(typeof body.t3ThreadId === "string" && body.t3ThreadId.trim()
+        ? { t3ThreadId: body.t3ThreadId.trim() }
+        : {}),
+      ...(typeof body.sortOrder === "number" ? { sortOrder: body.sortOrder } : {}),
+    };
+  };
+
+  const runStoreOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(503, "voice agents store unavailable");
+    }
+  };
+
+  app.get("/api/voice/agents", async (c) => {
+    const store = getAgentsStore();
+    const agents = await runStoreOp(() => store.listVoiceAgents());
+    return c.json({ agents, backend: store.backend }, 200, noStore);
+  });
+
+  app.post("/api/voice/agents", async (c) => {
+    const raw = await c.req.json().catch(() => undefined);
+    const input = parseAgentBody(raw);
+    const store = getAgentsStore();
+    const agent = await runStoreOp(() => store.upsertVoiceAgent(input));
+    return c.json({ agent }, 201, noStore);
+  });
+
+  app.put("/api/voice/agents/:id", async (c) => {
+    const id = validateSafeIdentifier(c.req.param("id"), "id");
+    const raw = await c.req.json().catch(() => undefined);
+    const input = parseAgentBody(raw, id);
+    const store = getAgentsStore();
+    const agent = await runStoreOp(() => store.upsertVoiceAgent(input));
+    return c.json({ agent }, 200, noStore);
+  });
+
+  app.delete("/api/voice/agents/:id", async (c) => {
+    const id = validateSafeIdentifier(c.req.param("id"), "id");
+    const store = getAgentsStore();
+    const deleted = await runStoreOp(() => store.deleteVoiceAgent(id));
+    return c.json({ ok: true as const, deleted }, 200, noStore);
   });
 }
