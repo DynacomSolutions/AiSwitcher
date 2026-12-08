@@ -19,7 +19,7 @@ import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayE
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
-import { clientFamily, grokbuildSessionKeyFromHeaders, sessionKeyFromBodyTailWithSource, sessionKeyFromGeminiBody, sessionKeyFromHeaders } from "./session-key.ts";
+import { clientFamily, geminiBodyMetadata, geminiHeadMetadata, grokbuildSessionKeyFromHeaders, sessionKeyFromBodyTailWithSource, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
@@ -741,7 +741,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let sessionKeyIsQuoted = false;
   const client = clientFamily(req.headers.get("user-agent"));
   // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
-  const project = validProjectLabel(req.headers.get(PROJECT_HEADER));
+  let project = validProjectLabel(req.headers.get(PROJECT_HEADER));
   let recorded = false;
   /** Gemini only: the Code Assist method and what the last upstream call used (the User-Agent kind and the host), the login's project (never logged) and what Google said. */
   const geminiCall: { method?: string; ua?: string; host?: "daily"; project?: string; google?: GeminiRefusalLog } = {};
@@ -1156,14 +1156,27 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     sessionKey = fromBody?.key;
     sessionKeyIsCacheKey = fromBody?.cacheKey === true;
     sessionKeyIsQuoted = fromBody?.quoted === true;
-    if (app.provider === "gemini" && (sessionKey === undefined || sessionKeyIsQuoted)) {
-      // No id in the tail, or only an id quoted in message text: the whole body is parsed for the client's own `request.sessionId`.
-      const own = sessionKeyFromGeminiBody(body.bytes);
-      if (own !== undefined) {
-        sessionKey = own;
+  }
+  if (app.provider === "gemini") {
+    const needSession = sessionKey === undefined || sessionKeyIsQuoted;
+    const needProject = project === undefined;
+    if ((needSession || needProject) && body.kind === "buffered") {
+      // Parse the buffered Gemini body once for the client's own session id and system-declared working directory.
+      const meta = geminiBodyMetadata(body.bytes);
+      if (needSession && meta.sessionKey !== undefined) {
+        sessionKey = meta.sessionKey;
         sessionKeyIsCacheKey = false;
         sessionKeyIsQuoted = false;
       }
+      if (needProject && meta.project !== undefined) project = meta.project;
+    } else if ((needSession || needProject) && body.kind === "stream" && body.head) {
+      const meta = geminiHeadMetadata(body.head);
+      if (needSession && meta.sessionKey !== undefined) {
+        sessionKey = meta.sessionKey;
+        sessionKeyIsCacheKey = false;
+        sessionKeyIsQuoted = false;
+      }
+      if (needProject && meta.project !== undefined) project = meta.project;
     }
   }
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {

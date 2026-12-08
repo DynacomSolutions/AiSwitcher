@@ -22,7 +22,7 @@ import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools
  */
 
 export const PROJECTS_ROLLUP_TRAIL_DAYS = 1;
-export const PROJECTS_ROLLUP_WIDE_TRAIL_DAYS = 3;
+export const PROJECTS_ROLLUP_WIDE_TRAIL_DAYS = 14;
 export const PROJECTS_ROLLUP_CHUNK_DAYS = 7;
 export const PROJECTS_ROLLUP_MAX_CHUNKS = 2;
 export const PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS = 60_000;
@@ -119,14 +119,21 @@ WITH raw_base AS (
   ) s ON true
 ), archive_projects AS (
   SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
+), ledger_session_projects AS (
+  SELECT provider, session_key, min(project) AS project
+  FROM raw_base
+  WHERE project IS NOT NULL AND session_key IS NOT NULL
+  GROUP BY provider, session_key
+  HAVING count(DISTINCT project) = 1
 ), window_projects AS (
   SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
 ), base AS (
-  SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, ap.project, wp.project, '') AS project,
+  SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, ap.project, lsp.project, wp.project, '') AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
   FROM raw_base r
   LEFT JOIN session_projects sp ON r.project IS NULL AND sp.provider = r.provider AND sp.session_key = r.session_key
   LEFT JOIN archive_projects ap ON r.project IS NULL AND ap.provider = r.provider AND ap.session_key = r.session_key
+  LEFT JOIN ledger_session_projects lsp ON r.project IS NULL AND lsp.provider = r.provider AND lsp.session_key = r.session_key
   LEFT JOIN window_projects wp ON r.project IS NULL AND r.session_key IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts)
 ), top AS (
   SELECT day, provider, identity, project FROM (

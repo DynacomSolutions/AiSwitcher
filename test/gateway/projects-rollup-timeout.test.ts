@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { SQL } from "bun";
-import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
+import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
 
 /**
  * A fake SQL client for a first backfill of a busy ledger: a chunk longer than `limitDays` ends with a statement timeout (SQLSTATE 57014).
@@ -81,6 +82,18 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("workspaces?");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, wp.project, '')");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ledger_session_projects AS (");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("HAVING count(DISTINCT project) = 1");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, lsp.project, wp.project, '')");
+  });
+
+  test("wide trail covers 14 days and migration 0052 rewinds project rollup state", () => {
+    expect(PROJECTS_ROLLUP_WIDE_TRAIL_DAYS).toBe(14);
+    const migration = readFileSync(new URL("../../src/gateway/migrations/0052_usage_projects_rebackfill_14d.sql", import.meta.url), "utf8");
+    expect(migration).toContain("UPDATE gateway_usage_projects_state");
+    expect(migration).toContain("- 14");
+    expect(migration).toContain("complete = false");
+    const serve = readFileSync(new URL("../../src/gateway/serve.ts", import.meta.url), "utf8");
+    expect(serve).toContain("rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {})");
   });
 });

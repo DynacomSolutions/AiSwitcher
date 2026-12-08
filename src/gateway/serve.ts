@@ -15,6 +15,7 @@ import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
 import { usageDayZoneFromEnv } from "./tools-rollup.ts";
 import { TOOLS_ROLLUP_WIDE_TRAIL_DAYS } from "./tools-rollup-pg.ts";
+import { PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } from "./projects-rollup-pg.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
 import { geminiUserAgent, warnGeminiUserAgentOverride } from "./gemini-ua.ts";
 import { databaseMetrics } from "./pg-db-metrics.ts";
@@ -2343,7 +2344,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     }
     // The project rollup (migration 0036) shares the tick and the zone. A failure of one pass never stops the other.
     try {
-      const projects = await store.rollupProjectsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {});
+      const projects = await store.rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {});
       // A pass that lost the lock reports "skipped", not "done": run again soon.
       behind = behind || projects.behind || projects.skipped;
     } catch (err) {
