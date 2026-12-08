@@ -250,7 +250,7 @@ async function loadTranscriptCoverage(
       FROM gateway_usage
       WHERE app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
-      GROUP BY provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD')`) as Record<string, unknown>[];
+      GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   });
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {

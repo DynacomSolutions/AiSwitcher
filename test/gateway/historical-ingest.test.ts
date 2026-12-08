@@ -2185,4 +2185,84 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(sql).toContain("ADD COLUMN IF NOT EXISTS reconcile_version integer NOT NULL DEFAULT 1");
     expect(sql).not.toContain("DELETE FROM gateway_usage_historical_history_state");
   });
+
+  test("loadTranscriptCoverage uses positional GROUP BY without duplicate bound timezone parameters", async () => {
+    const latestGen = "2026-11-10T00:00:00.000Z";
+    const capturedCoverageQueries: Array<{ sql: string; values: unknown[] }> = [];
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [{ source: "host-snapshot-daily", generation: latestGen }];
+        }
+        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+          return [];
+        }
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_history h")) {
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: latestGen,
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-04-20",
+              model: null,
+              input_tokens: 100_000,
+              output_tokens: 10_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 12,
+              est_cost_usd: 1250,
+              first_day: "2026-04-20",
+              last_day: "2026-11-01",
+              zone: "Asia/Bangkok",
+              imported_at: latestGen,
+            },
+          ];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) {
+          capturedCoverageQueries.push({ sql: text, values });
+          return [];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as unknown[];
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    await ingestHistoricalUsageBatch(makeSql());
+
+    expect(capturedCoverageQueries).toHaveLength(1);
+    const query = capturedCoverageQueries[0]!;
+    expect(query.sql).toContain("GROUP BY 1, 2, 3");
+    expect(query.sql).not.toMatch(/GROUP BY[\s\S]*AT TIME ZONE/i);
+    // Bound values must be [zone, HISTORICAL_INGEST_APP] only (never binding zone twice).
+    expect(query.values).toEqual(["Asia/Bangkok", HISTORICAL_INGEST_APP]);
+
+    // Guard against any future GROUP BY clause in historical-ingest-pg.ts interpolating parameters.
+    const source = await Bun.file(new URL("../../src/gateway/historical-ingest-pg.ts", import.meta.url)).text();
+    const groupByClauses = source.match(/GROUP BY[^\n`)]+/gi) ?? [];
+    expect(groupByClauses.length).toBeGreaterThan(0);
+    for (const clause of groupByClauses) {
+      expect(clause).not.toContain("${");
+    }
+  });
 });
