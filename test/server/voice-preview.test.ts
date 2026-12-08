@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
@@ -12,10 +12,18 @@ import {
 } from "../../src/server/voice.ts";
 import {
   GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+  GEMINI_PREVIEW_TRIGGER_CACHE_FILE,
+  GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES,
   GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64,
+  GEMINI_PREVIEW_TRIGGER_MAX_BYTES,
+  GEMINI_PREVIEW_TRIGGER_TEXT,
   VOICE_PREVIEW_DEFAULT_TIMEOUT_MS,
   VOICE_PREVIEW_HEADER_BYTES,
+  chunkPcm16ForGeminiTrigger,
+  createVoicePreviewService,
+  downsamplePcm16To16k,
   encodePcm16Wav,
+  extractGeminiTriggerPcm16FromWav,
   fetchCodexSettingsVoicePreview,
   generateGeminiSpeechCueChunks,
   isValidWavBuffer,
@@ -1034,5 +1042,231 @@ describe("GET /api/voice/preview", () => {
       );
       expect(resBadType).toBeUndefined();
     }
+  });
+});
+
+describe("Gemini spoken PCM16 trigger cue", () => {
+  function makeSinePcm16(sampleRate: number, durationMs: number, freqHz = 440, amplitude = 12_000): Uint8Array {
+    const samples = Math.round((sampleRate * durationMs) / 1000);
+    const buf = new Uint8Array(samples * 2);
+    const view = new DataView(buf.buffer);
+    for (let i = 0; i < samples; i++) {
+      const value = Math.round(amplitude * Math.sin((2 * Math.PI * freqHz * i) / sampleRate));
+      view.setInt16(i * 2, value, true);
+    }
+    return buf;
+  }
+
+  test("downsamples 24 kHz PCM16 WAV to 16 kHz mono PCM16 trigger chunks cleanly and caps duration", () => {
+    // 250 ms at 24 kHz = 6,000 samples -> 4,000 samples (8,000 bytes) at 16 kHz -> 3 chunks of 3,200 bytes (last padded).
+    const pcm24k = makeSinePcm16(24_000, 250, 440, 12_000);
+    const wav24k = encodePcm16Wav(pcm24k, 24_000, 1);
+
+    const pcm16k = extractGeminiTriggerPcm16FromWav(wav24k);
+    expect(pcm16k).toBeDefined();
+    expect(pcm16k!.byteLength).toBe(8_000);
+
+    // Signal energy is preserved cleanly after downsampling.
+    const view16k = new DataView(pcm16k!.buffer, pcm16k!.byteOffset, pcm16k!.byteLength);
+    let peak = 0;
+    for (let i = 0; i < pcm16k!.byteLength / 2; i++) {
+      peak = Math.max(peak, Math.abs(view16k.getInt16(i * 2, true)));
+    }
+    expect(peak).toBeGreaterThan(8_000);
+    expect(peak).toBeLessThanOrEqual(12_500);
+
+    // Chunking produces exact 100 ms (3,200-byte) frames with zero-padded tail on the partial final chunk.
+    const chunks = chunkPcm16ForGeminiTrigger(pcm16k!);
+    expect(chunks).toHaveLength(3);
+    const decoded = chunks.map((b64) => new Uint8Array(Buffer.from(b64, "base64")));
+    expect(decoded.every((c) => c.byteLength === GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES)).toBe(true);
+    expect(decoded[0]).toEqual(new Uint8Array(pcm16k!.subarray(0, 3_200)));
+    expect(decoded[1]).toEqual(new Uint8Array(pcm16k!.subarray(3_200, 6_400)));
+    expect(decoded[2]!.subarray(0, 1_600)).toEqual(new Uint8Array(pcm16k!.subarray(6_400, 8_000)));
+    expect(decoded[2]!.subarray(1_600).every((b) => b === 0)).toBe(true);
+
+    // Clips longer than 2.5 s are capped cleanly to 80,000 bytes (25 chunks of 3,200 bytes).
+    const longWav24k = encodePcm16Wav(makeSinePcm16(24_000, 4_000, 300, 10_000), 24_000, 1);
+    const capped = extractGeminiTriggerPcm16FromWav(longWav24k);
+    expect(capped).toBeDefined();
+    expect(capped!.byteLength).toBe(GEMINI_PREVIEW_TRIGGER_MAX_BYTES);
+    expect(chunkPcm16ForGeminiTrigger(capped!)).toHaveLength(25);
+
+    // Invalid WAVs and invalid rates are rejected cleanly.
+    expect(extractGeminiTriggerPcm16FromWav(new Uint8Array(16))).toBeUndefined();
+    expect(downsamplePcm16To16k(pcm24k, 0, 1).byteLength).toBe(0);
+  });
+
+  test("synthesizes spoken trigger once via Grok, caches _gemini-trigger-16k.pcm, and reuses it across Gemini voices", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+    const grokSpokenPcm24k = makeSinePcm16(24_000, 300, 500, 14_000); // 300 ms -> 300 ms at 16 kHz = 9,600 bytes (3 chunks)
+    const grokSpokenB64 = Buffer.from(grokSpokenPcm24k).toString("base64");
+    const geminiReplyPcmB64 = Buffer.from(new Uint8Array([42, 43, 44, 45])).toString("base64");
+
+    const expectedPcm16k = downsamplePcm16To16k(grokSpokenPcm24k, 24_000, 1);
+    const expectedTriggerChunks = chunkPcm16ForGeminiTrigger(expectedPcm16k);
+    expect(expectedTriggerChunks).toHaveLength(3);
+
+    let grokGatewayResolves = 0;
+    let grokWsConnects = 0;
+    const grokSockets: FakeWebSocket[] = [];
+    const geminiSockets: FakeWebSocket[] = [];
+
+    const makeService = () =>
+      createVoicePreviewService({
+        cacheDir,
+        timeoutMs: 5_000,
+        geminiSilenceIntervalMs: 6,
+        resolveGateway: async (provider) => {
+          if (provider === "grok") {
+            grokGatewayResolves += 1;
+            return {
+              proxyUrl: "https://gw.example.com/gateway",
+              app: { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+              token: INSTANCE_TOKEN,
+            };
+          }
+          return {
+            proxyUrl: "https://gw.example.com/gateway",
+            app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+            token: INSTANCE_TOKEN,
+          };
+        },
+        connectWebSocket: (url, headers) => {
+          const sock = new FakeWebSocket(url, headers);
+          if (url.includes("/xai/v1/realtime")) {
+            grokWsConnects += 1;
+            grokSockets.push(sock);
+            queueMicrotask(() => {
+              sock.open();
+              sock.emitJson({ type: "response.output_audio.delta", delta: grokSpokenB64 });
+              sock.emitJson({ type: "response.done", response: { status: "completed" } });
+            });
+          } else {
+            geminiSockets.push(sock);
+            queueMicrotask(() => {
+              sock.open();
+              sock.emitJson({ setupComplete: {} });
+              setTimeout(() => {
+                sock.emitJson({
+                  serverContent: {
+                    modelTurn: {
+                      parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: geminiReplyPcmB64 } }],
+                    },
+                    turnComplete: true,
+                  },
+                });
+              }, 45);
+            });
+          }
+          return sock as unknown as WebSocket;
+        },
+      });
+
+    const service1 = makeService();
+    const zephyr = await service1.getPreview({ provider: "gemini", voice: "Zephyr", spec: geminiSpec });
+    expect(isValidWavBuffer(zephyr.wav)).toBe(true);
+    expect(grokGatewayResolves).toBe(1);
+    expect(grokWsConnects).toBe(1);
+
+    // Grok was asked to speak the short English trigger text.
+    const grokPromptMsg = grokSockets[0]!.sent[1] as {
+      item?: { content?: Array<{ text?: string }> };
+    };
+    expect(grokPromptMsg.item?.content?.[0]?.text).toContain(GEMINI_PREVIEW_TRIGGER_TEXT);
+
+    // Trigger PCM file is cached on disk at <cacheDir>/_gemini-trigger-16k.pcm.
+    const cachedPcm = new Uint8Array(await readFile(join(cacheDir, GEMINI_PREVIEW_TRIGGER_CACHE_FILE)));
+    expect(cachedPcm).toEqual(new Uint8Array(expectedPcm16k));
+
+    // Gemini StreamVoice received the exact downsampled 16 kHz spoken chunks followed by silence.
+    const zephyrAudioFrames = geminiSockets[0]!.sent.filter(
+      (msg) => (msg as { realtimeInput?: { mediaChunks?: unknown[] } }).realtimeInput?.mediaChunks !== undefined,
+    ) as Array<{ realtimeInput: { mediaChunks: Array<{ mimeType: string; data: string }> } }>;
+    expect(zephyrAudioFrames.length).toBeGreaterThanOrEqual(expectedTriggerChunks.length + 1);
+    for (let i = 0; i < expectedTriggerChunks.length; i++) {
+      expect(zephyrAudioFrames[i]!.realtimeInput.mediaChunks[0]).toEqual({
+        mimeType: "audio/pcm;rate=16000",
+        data: expectedTriggerChunks[i],
+      });
+    }
+    expect(zephyrAudioFrames[expectedTriggerChunks.length]!.realtimeInput.mediaChunks[0]!.data).toBe(
+      GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+    );
+
+    // Second Gemini voice on a fresh service instance reuses _gemini-trigger-16k.pcm with zero extra Grok calls.
+    const service2 = makeService();
+    const aoede = await service2.getPreview({ provider: "gemini", voice: "Aoede", spec: geminiSpec });
+    expect(isValidWavBuffer(aoede.wav)).toBe(true);
+    expect(grokGatewayResolves).toBe(1);
+    expect(grokWsConnects).toBe(1);
+
+    const aoedeAudioFrames = geminiSockets[1]!.sent.filter(
+      (msg) => (msg as { realtimeInput?: { mediaChunks?: unknown[] } }).realtimeInput?.mediaChunks !== undefined,
+    ) as Array<{ realtimeInput: { mediaChunks: Array<{ mimeType: string; data: string }> } }>;
+    expect(aoedeAudioFrames.length).toBeGreaterThanOrEqual(expectedTriggerChunks.length + 1);
+    expect(aoedeAudioFrames[0]!.realtimeInput.mediaChunks[0]!.data).toBe(expectedTriggerChunks[0]);
+    expect(aoedeAudioFrames[expectedTriggerChunks.length]!.realtimeInput.mediaChunks[0]!.data).toBe(
+      GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+    );
+  });
+
+  test("falls back gracefully to synthetic speech cue when Grok gateway is unavailable", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const geminiSpec = VOICE_PROVIDERS.find((p) => p.id === "gemini")!;
+    const geminiReplyPcmB64 = Buffer.from(new Uint8Array([11, 22, 33, 44])).toString("base64");
+    let geminiSocket: FakeWebSocket | undefined;
+
+    const service = createVoicePreviewService({
+      cacheDir,
+      timeoutMs: 5_000,
+      geminiSilenceIntervalMs: 6,
+      resolveGateway: async (provider) => {
+        if (provider === "grok") {
+          throw new Error('no active gateway app found for provider "grok"');
+        }
+        return {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        };
+      },
+      connectWebSocket: (url, headers) => {
+        geminiSocket = new FakeWebSocket(url, headers);
+        queueMicrotask(() => {
+          geminiSocket!.open();
+          geminiSocket!.emitJson({ setupComplete: {} });
+          setTimeout(() => {
+            geminiSocket!.emitJson({
+              serverContent: {
+                modelTurn: {
+                  parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: geminiReplyPcmB64 } }],
+                },
+                turnComplete: true,
+              },
+            });
+          }, 70);
+        });
+        return geminiSocket as unknown as WebSocket;
+      },
+    });
+
+    const result = await service.getPreview({ provider: "gemini", voice: "Puck", spec: geminiSpec });
+    expect(isValidWavBuffer(result.wav)).toBe(true);
+
+    // No broken trigger file was written when Grok was unavailable.
+    await expect(stat(join(cacheDir, GEMINI_PREVIEW_TRIGGER_CACHE_FILE))).rejects.toThrow();
+
+    // Gemini StreamVoice fell back cleanly to the synthetic speech cue chunks followed by silence.
+    const audioFrames = (geminiSocket?.sent ?? []).filter(
+      (msg) => (msg as { realtimeInput?: { mediaChunks?: unknown[] } }).realtimeInput?.mediaChunks !== undefined,
+    ) as Array<{ realtimeInput: { mediaChunks: Array<{ mimeType: string; data: string }> } }>;
+    expect(audioFrames.length).toBeGreaterThanOrEqual(GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length + 1);
+    expect(audioFrames[0]!.realtimeInput.mediaChunks[0]!.data).toBe(GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[0]);
+    expect(audioFrames[1]!.realtimeInput.mediaChunks[0]!.data).toBe(GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[1]);
+    expect(audioFrames[GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length]!.realtimeInput.mediaChunks[0]!.data).toBe(
+      GEMINI_PREVIEW_SILENCE_100MS_BASE64,
+    );
   });
 });

@@ -16,11 +16,33 @@ export const VOICE_PREVIEW_DEFAULT_TIMEOUT_MS = 20_000;
 export const GEMINI_PREVIEW_SILENCE_INTERVAL_MS = 100;
 /** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) to advance StreamVoice VAD after speech. */
 export const GEMINI_PREVIEW_SILENCE_100MS_BASE64 = Buffer.from(new Uint8Array(3_200)).toString("base64");
-const GEMINI_PREVIEW_INPUT_SAMPLE_RATE = 16_000;
+export const GEMINI_PREVIEW_INPUT_SAMPLE_RATE = 16_000;
+/** 100 ms of 16 kHz mono PCM16 (1600 samples * 2 bytes). */
+export const GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES = 3_200;
+/** Maximum spoken trigger duration sent to Gemini StreamVoice (2.5 s = 80,000 bytes at 16 kHz PCM16). */
+export const GEMINI_PREVIEW_TRIGGER_MAX_DURATION_MS = 2_500;
+export const GEMINI_PREVIEW_TRIGGER_MAX_BYTES =
+  Math.round((GEMINI_PREVIEW_INPUT_SAMPLE_RATE * GEMINI_PREVIEW_TRIGGER_MAX_DURATION_MS) / 1000) * 2;
+/** Cached 16 kHz mono PCM16 spoken trigger clip shared across all Gemini voices. */
+export const GEMINI_PREVIEW_TRIGGER_CACHE_FILE = "_gemini-trigger-16k.pcm";
+export const GEMINI_PREVIEW_TRIGGER_TEXT = "Hello, say hello.";
+const GEMINI_PREVIEW_TRIGGER_GROK_VOICE = "Eve";
+const GEMINI_TRIGGER_SYNTH_TIMEOUT_MS = 10_000;
 /** Silence ticks (~4 s at 100 ms) before replaying the speech cue once if StreamVoice has not replied yet. */
 const GEMINI_PREVIEW_RETRIGGER_SILENCE_TICKS = 40;
 const MAX_PREVIEW_PCM_BYTES = 4 * 1024 * 1024;
 const MAX_SETTINGS_PREVIEW_BYTES = 2 * 1024 * 1024;
+
+const GROK_TRIGGER_SPEC: VoiceProviderSpec = {
+  id: "grok",
+  label: "Grok",
+  transport: "websocket",
+  defaultModel: "grok-voice",
+  models: ["grok-voice"],
+  defaultVoice: GEMINI_PREVIEW_TRIGGER_GROK_VOICE,
+  voices: [GEMINI_PREVIEW_TRIGGER_GROK_VOICE],
+  pathSuffix: "/xai/v1/realtime",
+};
 
 /**
  * Generates a deterministic 700 ms 16 kHz mono PCM16 two-syllable speech-like cue
@@ -109,6 +131,176 @@ export const GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64: readonly string[] = generateG
   Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("base64"),
 );
 
+/**
+ * Resamples signed 16-bit little-endian PCM to 16 kHz mono PCM16, capped to `maxDurationMs`.
+ * Uses a triangular anti-aliasing filter when downsampling (for example 24 kHz -> 16 kHz)
+ * and linear interpolation when upsampling.
+ */
+export function downsamplePcm16To16k(
+  pcm: Uint8Array,
+  sourceSampleRate: number,
+  sourceChannels = 1,
+  maxDurationMs = GEMINI_PREVIEW_TRIGGER_MAX_DURATION_MS,
+): Uint8Array {
+  if (
+    !Number.isFinite(sourceSampleRate) ||
+    sourceSampleRate < 8_000 ||
+    sourceSampleRate > 96_000 ||
+    !Number.isInteger(sourceChannels) ||
+    sourceChannels < 1 ||
+    maxDurationMs <= 0
+  ) {
+    return new Uint8Array(0);
+  }
+
+  const frameBytes = sourceChannels * 2;
+  const sourceFrames = Math.floor(pcm.byteLength / frameBytes);
+  if (sourceFrames <= 0) return new Uint8Array(0);
+
+  const targetRate = GEMINI_PREVIEW_INPUT_SAMPLE_RATE;
+  const maxOutSamples = Math.max(1, Math.round((targetRate * maxDurationMs) / 1000));
+
+  if (sourceSampleRate === targetRate && sourceChannels === 1) {
+    const byteLen = Math.min(sourceFrames, maxOutSamples) * 2;
+    return pcm.slice(0, byteLen);
+  }
+
+  const view = new DataView(pcm.buffer, pcm.byteOffset, sourceFrames * frameBytes);
+  const mono = new Float64Array(sourceFrames);
+  if (sourceChannels === 1) {
+    for (let i = 0; i < sourceFrames; i++) {
+      mono[i] = view.getInt16(i * 2, true);
+    }
+  } else {
+    for (let i = 0; i < sourceFrames; i++) {
+      let sum = 0;
+      const base = i * frameBytes;
+      for (let ch = 0; ch < sourceChannels; ch++) {
+        sum += view.getInt16(base + ch * 2, true);
+      }
+      mono[i] = sum / sourceChannels;
+    }
+  }
+
+  const outSamples = Math.min(maxOutSamples, Math.floor((sourceFrames * targetRate) / sourceSampleRate));
+  if (outSamples <= 0) return new Uint8Array(0);
+
+  const out = new Uint8Array(outSamples * 2);
+  const outView = new DataView(out.buffer);
+  const ratio = sourceSampleRate / targetRate;
+
+  if (ratio > 1) {
+    // Downsampling: triangular anti-aliasing filter with radius equal to the decimation ratio.
+    const radius = ratio;
+    for (let i = 0; i < outSamples; i++) {
+      const center = i * ratio;
+      const start = Math.max(0, Math.ceil(center - radius));
+      const end = Math.min(sourceFrames - 1, Math.floor(center + radius));
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (let k = start; k <= end; k++) {
+        const w = 1 - Math.abs(k - center) / radius;
+        if (w <= 0) continue;
+        weightedSum += mono[k]! * w;
+        weightTotal += w;
+      }
+      const value = weightTotal > 0 ? weightedSum / weightTotal : mono[Math.min(sourceFrames - 1, Math.round(center))]!;
+      const clamped = Math.max(-32_768, Math.min(32_767, Math.round(value)));
+      outView.setInt16(i * 2, clamped, true);
+    }
+  } else {
+    // Upsampling: linear interpolation.
+    for (let i = 0; i < outSamples; i++) {
+      const center = i * ratio;
+      const left = Math.min(sourceFrames - 1, Math.floor(center));
+      const right = Math.min(sourceFrames - 1, left + 1);
+      const frac = center - left;
+      const value = mono[left]! * (1 - frac) + mono[right]! * frac;
+      const clamped = Math.max(-32_768, Math.min(32_767, Math.round(value)));
+      outView.setInt16(i * 2, clamped, true);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Extracts raw PCM16 samples from a RIFF/WAVE buffer and resamples them to 16 kHz mono PCM16,
+ * capped to `maxDurationMs` for use as a Gemini StreamVoice speech trigger.
+ */
+export function extractGeminiTriggerPcm16FromWav(
+  wav: Uint8Array,
+  maxDurationMs = GEMINI_PREVIEW_TRIGGER_MAX_DURATION_MS,
+): Uint8Array | undefined {
+  if (!isValidWavBuffer(wav)) return undefined;
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+
+  let audioFormat: number | undefined;
+  let channels: number | undefined;
+  let sampleRate: number | undefined;
+  let bitsPerSample: number | undefined;
+  let dataSlice: Uint8Array | undefined;
+
+  let offset = 12;
+  while (offset + 8 <= wav.byteLength) {
+    const id =
+      String.fromCharCode(wav[offset]!, wav[offset + 1]!, wav[offset + 2]!, wav[offset + 3]!);
+    const size = view.getUint32(offset + 4, true);
+    const bodyStart = offset + 8;
+    const available = Math.max(0, wav.byteLength - bodyStart);
+    const chunkLen = Math.min(size, available);
+
+    if (id === "fmt " && chunkLen >= 16) {
+      audioFormat = view.getUint16(bodyStart, true);
+      channels = view.getUint16(bodyStart + 2, true);
+      sampleRate = view.getUint32(bodyStart + 4, true);
+      bitsPerSample = view.getUint16(bodyStart + 14, true);
+    } else if (id === "data") {
+      dataSlice = wav.subarray(bodyStart, bodyStart + chunkLen);
+    }
+
+    const paddedSize = size + (size % 2);
+    if (bodyStart + paddedSize <= offset) break;
+    offset = bodyStart + paddedSize;
+  }
+
+  if (
+    audioFormat !== 1 ||
+    bitsPerSample !== 16 ||
+    !channels ||
+    channels < 1 ||
+    !sampleRate ||
+    !dataSlice ||
+    dataSlice.byteLength < channels * 2
+  ) {
+    return undefined;
+  }
+
+  const pcm16k = downsamplePcm16To16k(dataSlice, sampleRate, channels, maxDurationMs);
+  return pcm16k.byteLength > 0 ? pcm16k : undefined;
+}
+
+/**
+ * Splits 16 kHz mono PCM16 bytes into 100 ms (`3,200`-byte) base64 chunks for Gemini `StreamVoice`,
+ * zero-padding the final chunk when needed so every frame is exactly 100 ms.
+ */
+export function chunkPcm16ForGeminiTrigger(pcm16k: Uint8Array): string[] {
+  if (pcm16k.byteLength === 0) return [];
+  const chunks: string[] = [];
+  for (let offset = 0; offset < pcm16k.byteLength; offset += GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES) {
+    const end = Math.min(offset + GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES, pcm16k.byteLength);
+    const slice = pcm16k.subarray(offset, end);
+    if (slice.byteLength === GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES) {
+      chunks.push(Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString("base64"));
+    } else {
+      const padded = new Uint8Array(GEMINI_PREVIEW_TRIGGER_CHUNK_BYTES);
+      padded.set(slice, 0);
+      chunks.push(Buffer.from(padded.buffer, padded.byteOffset, padded.byteLength).toString("base64"));
+    }
+  }
+  return chunks;
+}
+
 type PreviewStage = "connecting" | "awaiting-setup-complete" | "awaiting-audio" | "streaming-audio";
 
 interface VoicePreviewAttempt {
@@ -150,6 +342,7 @@ export type ConnectPreviewWebSocket = (
 export interface VoicePreviewServiceDeps {
   cacheDir?: string;
   timeoutMs?: number;
+  geminiSilenceIntervalMs?: number;
   connectWebSocket?: ConnectPreviewWebSocket;
   resolveGateway: (provider: VoiceProviderId, identity?: string) => Promise<VoicePreviewGatewayContext>;
   synthesize?: (req: VoicePreviewSynthesizeRequest) => Promise<Uint8Array>;
@@ -360,6 +553,7 @@ function runPreviewAttempt(
   connectWs: ConnectPreviewWebSocket,
   timeoutMs: number,
   geminiSilenceIntervalMs: number,
+  geminiTriggerChunksBase64?: readonly string[],
 ): Promise<SingleAttemptOutcome> {
   return new Promise<SingleAttemptOutcome>((resolve) => {
     const chunks: Uint8Array[] = [];
@@ -434,6 +628,11 @@ function runPreviewAttempt(
       }
     };
 
+    const triggerChunks =
+      geminiTriggerChunksBase64 && geminiTriggerChunksBase64.length > 0
+        ? geminiTriggerChunksBase64
+        : GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64;
+
     const startGeminiSilencePulses = () => {
       if (settled || geminiSilenceIntervalMs <= 0 || silenceTimer !== undefined) return;
       let cueIndex = 0;
@@ -446,8 +645,8 @@ function runPreviewAttempt(
           return;
         }
         let chunkBase64: string;
-        if (cueIndex < GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length) {
-          chunkBase64 = GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[cueIndex]!;
+        if (cueIndex < triggerChunks.length) {
+          chunkBase64 = triggerChunks[cueIndex]!;
           cueIndex += 1;
         } else {
           silenceTicksSinceCue += 1;
@@ -455,7 +654,7 @@ function runPreviewAttempt(
             retriggered = true;
             cueIndex = 0;
             silenceTicksSinceCue = 0;
-            chunkBase64 = GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64[cueIndex]!;
+            chunkBase64 = triggerChunks[cueIndex]!;
             cueIndex += 1;
           } else {
             chunkBase64 = GEMINI_PREVIEW_SILENCE_100MS_BASE64;
@@ -695,12 +894,18 @@ function runPreviewAttempt(
 export async function synthesizeVoicePreviewViaGateway(
   req: VoicePreviewSynthesizeRequest,
   gateway: VoicePreviewGatewayContext,
-  opts: { timeoutMs?: number; connectWebSocket?: ConnectPreviewWebSocket; geminiSilenceIntervalMs?: number } = {},
+  opts: {
+    timeoutMs?: number;
+    connectWebSocket?: ConnectPreviewWebSocket;
+    geminiSilenceIntervalMs?: number;
+    geminiTriggerChunksBase64?: readonly string[];
+    sampleText?: string;
+  } = {},
 ): Promise<Uint8Array> {
   const timeoutMs = opts.timeoutMs ?? VOICE_PREVIEW_DEFAULT_TIMEOUT_MS;
   const connectWs = opts.connectWebSocket ?? defaultConnectWebSocket;
   const geminiSilenceIntervalMs = opts.geminiSilenceIntervalMs ?? GEMINI_PREVIEW_SILENCE_INTERVAL_MS;
-  const sampleText = voicePreviewSampleText(req.voice);
+  const sampleText = opts.sampleText ?? voicePreviewSampleText(req.voice);
   const attempts = buildPreviewAttempts(req, gateway);
   const deadline = Date.now() + timeoutMs;
 
@@ -714,6 +919,7 @@ export async function synthesizeVoicePreviewViaGateway(
       connectWs,
       remainingMs,
       geminiSilenceIntervalMs,
+      opts.geminiTriggerChunksBase64,
     );
     if (outcome.wav) return outcome.wav;
     lastError = outcome.error ?? new HttpError(502, `${req.provider} voice preview failed`);
@@ -888,9 +1094,11 @@ export async function fetchCodexSettingsVoicePreview(
 export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
   const cacheDir = deps.cacheDir ?? aisVoicePreviewsCacheDir();
   const inflight = new Map<string, Promise<Uint8Array>>();
+  let inflightGeminiTrigger: Promise<readonly string[]> | undefined;
 
   const cacheFilePath = (provider: VoiceProviderId, voice: string): string =>
     join(cacheDir, `${provider}-${voice}.wav`);
+  const geminiTriggerCachePath = (): string => join(cacheDir, GEMINI_PREVIEW_TRIGGER_CACHE_FILE);
 
   async function readCachedWav(filePath: string): Promise<Uint8Array | undefined> {
     try {
@@ -901,25 +1109,89 @@ export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
     }
   }
 
-  async function writeCachedWav(filePath: string, wav: Uint8Array): Promise<void> {
+  async function writeCachedBytes(filePath: string, bytes: Uint8Array): Promise<void> {
     const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
     try {
       await mkdir(cacheDir, { recursive: true });
-      await writeFile(tmpPath, wav);
+      await writeFile(tmpPath, bytes);
       await rename(tmpPath, filePath);
     } catch {
       await unlink(tmpPath).catch(() => undefined);
     }
   }
 
+  async function readCachedGeminiTriggerPcm(): Promise<Uint8Array | undefined> {
+    try {
+      const data = new Uint8Array(await readFile(geminiTriggerCachePath()));
+      if (data.byteLength < 2 || data.byteLength % 2 !== 0 || data.byteLength > GEMINI_PREVIEW_TRIGGER_MAX_BYTES) {
+        return undefined;
+      }
+      return data;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Returns 100 ms 16 kHz mono PCM16 spoken trigger chunks for Gemini StreamVoice.
+   * Synthesizes a short spoken English clip once via Grok, caches it on disk in
+   * `_gemini-trigger-16k.pcm`, and falls back to the synthetic cue if Grok is unavailable.
+   */
+  async function resolveGeminiTriggerChunks(): Promise<readonly string[]> {
+    const cachedPcm = await readCachedGeminiTriggerPcm();
+    if (cachedPcm) {
+      const chunks = chunkPcm16ForGeminiTrigger(cachedPcm);
+      if (chunks.length > 0) return chunks;
+    }
+
+    if (!inflightGeminiTrigger) {
+      inflightGeminiTrigger = (async (): Promise<readonly string[]> => {
+        try {
+          const grokGateway = await deps.resolveGateway("grok");
+          const triggerTimeoutMs = Math.min(
+            deps.timeoutMs ?? VOICE_PREVIEW_DEFAULT_TIMEOUT_MS,
+            GEMINI_TRIGGER_SYNTH_TIMEOUT_MS,
+          );
+          const grokWav = await synthesizeVoicePreviewViaGateway(
+            {
+              provider: "grok",
+              voice: GEMINI_PREVIEW_TRIGGER_GROK_VOICE,
+              spec: GROK_TRIGGER_SPEC,
+            },
+            grokGateway,
+            {
+              timeoutMs: triggerTimeoutMs,
+              connectWebSocket: deps.connectWebSocket,
+              sampleText: GEMINI_PREVIEW_TRIGGER_TEXT,
+            },
+          );
+          const pcm16k = extractGeminiTriggerPcm16FromWav(grokWav);
+          if (pcm16k && pcm16k.byteLength > 0) {
+            await writeCachedBytes(geminiTriggerCachePath(), pcm16k);
+            const chunks = chunkPcm16ForGeminiTrigger(pcm16k);
+            if (chunks.length > 0) return chunks;
+          }
+        } catch {
+          // Grok gateway is unavailable or failed; fall back to synthetic speech cue.
+        }
+        return GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64;
+      })().finally(() => {
+        inflightGeminiTrigger = undefined;
+      });
+    }
+
+    return inflightGeminiTrigger;
+  }
+
   return {
     cacheFilePath,
+    geminiTriggerCachePath,
     async readCachedPreview(provider: VoiceProviderId, voice: string): Promise<Uint8Array | undefined> {
       return readCachedWav(cacheFilePath(provider, voice));
     },
     async writeCachedPreview(provider: VoiceProviderId, voice: string, wav: Uint8Array): Promise<void> {
       if (!isValidWavBuffer(wav)) return;
-      await writeCachedWav(cacheFilePath(provider, voice), wav);
+      await writeCachedBytes(cacheFilePath(provider, voice), wav);
     },
     async getPreview(req: VoicePreviewSynthesizeRequest): Promise<VoicePreviewResult> {
       const filePath = cacheFilePath(req.provider, req.voice);
@@ -932,20 +1204,24 @@ export function createVoicePreviewService(deps: VoicePreviewServiceDeps) {
       let pending = inflight.get(key);
       if (!pending) {
         pending = (async () => {
-          const wav = deps.synthesize
-            ? await deps.synthesize(req)
-            : await synthesizeVoicePreviewViaGateway(
-                req,
-                await deps.resolveGateway(req.provider, req.identity),
-                {
-                  timeoutMs: deps.timeoutMs,
-                  connectWebSocket: deps.connectWebSocket,
-                },
-              );
+          let wav: Uint8Array;
+          if (deps.synthesize) {
+            wav = await deps.synthesize(req);
+          } else {
+            const gateway = await deps.resolveGateway(req.provider, req.identity);
+            const geminiTriggerChunksBase64 =
+              req.provider === "gemini" ? await resolveGeminiTriggerChunks() : undefined;
+            wav = await synthesizeVoicePreviewViaGateway(req, gateway, {
+              timeoutMs: deps.timeoutMs,
+              connectWebSocket: deps.connectWebSocket,
+              geminiSilenceIntervalMs: deps.geminiSilenceIntervalMs,
+              geminiTriggerChunksBase64,
+            });
+          }
           if (!isValidWavBuffer(wav)) {
             throw new HttpError(502, `invalid voice preview audio for ${req.provider} ${req.voice}`);
           }
-          await writeCachedWav(filePath, wav);
+          await writeCachedBytes(filePath, wav);
           return wav;
         })().finally(() => {
           inflight.delete(key);
