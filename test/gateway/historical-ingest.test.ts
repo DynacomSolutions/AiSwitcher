@@ -1645,4 +1645,274 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(dailyEv.estCostUsd).toBeCloseTo(150, 4); // 200 - 50
     expect(modelsEv.estCostUsd).toBeCloseTo(180, 4); // 300 - 120 (NOT 300 - 170)
   });
+
+  test("post-cutoff pool files advance file_state with post_cutoff marker, bulk-sweep backlog, never re-select on shipped_bytes growth, and let behind reach false so reconcileHistoryPass runs back to 2026-04-20", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+    const preSwapText = JSON.stringify({
+      timestamp: "2026-10-10T10:00:00.000Z",
+      cwd: "/srv/repositories/acme/ergon",
+      requestId: "req-swap-pre-loop",
+      message: {
+        id: "msg-swap-pre-loop",
+        model: "claude-sonnet-4-5-20250929",
+        usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    }) + "\n";
+    const plainPre = new TextEncoder().encode(preSwapText);
+    const sealedPre = await sealPart(plainPre, recipient);
+    const preObjectKey = "claude/swap/proj/sess-pre/0-end.jsonl.gz.age";
+    let s3Gets = 0;
+    const objects = {
+      get: async (key: string) => {
+        s3Gets += 1;
+        return key === preObjectKey ? sealedPre.stored : undefined;
+      },
+    };
+
+    const transcriptFiles = [
+      {
+        id: "601",
+        tool: "claude",
+        identity: "swap",
+        project_key: "-srv-repositories-acme-ergon",
+        session_id: "sess-pre",
+        generation: 0,
+        shipped_bytes: plainPre.byteLength,
+        detected_project: "acme/ergon",
+        first_event_at: "2026-10-10T10:00:00.000Z",
+      },
+      {
+        id: "602",
+        tool: "claude",
+        identity: "swap",
+        project_key: "-srv-repositories-acme-ergon",
+        session_id: "sess-post-1",
+        generation: 0,
+        shipped_bytes: 1024,
+        detected_project: "acme/ergon",
+        first_event_at: "2026-11-10T10:00:00.000Z",
+      },
+      {
+        id: "603",
+        tool: "claude",
+        identity: "pool",
+        project_key: "-srv-repositories-acme-ergon",
+        session_id: "sess-post-2",
+        generation: 0,
+        shipped_bytes: 2048,
+        detected_project: "acme/ergon",
+        first_event_at: "2026-11-11T10:00:00.000Z",
+      },
+      {
+        id: "604",
+        tool: "claude",
+        identity: "work-pool",
+        project_key: "-srv-repositories-acme-ergon",
+        session_id: "sess-post-3",
+        generation: 0,
+        shipped_bytes: 4096,
+        detected_project: "acme/ergon",
+        first_event_at: "2026-11-12T10:00:00.000Z",
+      },
+    ];
+
+    const fileState = new Map<string, { generation: number; shipped_bytes: number; status: string; error: string | null }>();
+    const historyState = new Map<string, string>();
+    const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
+    let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
+    let bulkUpsertCalls = 0;
+    let candidateQueryVerified = false;
+    const selectedIdsPerBatch: string[][] = [];
+
+    const isPending = (f: (typeof transcriptFiles)[number]): boolean => {
+      const s = fileState.get(f.id);
+      if (!s) return true;
+      if (s.generation !== f.generation) return true;
+      if (s.shipped_bytes !== f.shipped_bytes && (s.error ?? "") !== "post_cutoff") return true;
+      return false;
+    };
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" }];
+        }
+        if (text.includes("WITH direct_cutoffs AS") && text.includes("INSERT INTO gateway_usage_historical_file_state")) {
+          bulkUpsertCalls += 1;
+          expect(text).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
+          const poolTools = (values[3] as string[] | null) ?? [];
+          const poolCutoffs = (values[4] as string[] | null) ?? [];
+          const cutoffByTool = new Map(poolTools.map((t, i) => [t, Date.parse(poolCutoffs[i]!)]));
+          let count = 0;
+          for (const f of transcriptFiles) {
+            if (!isPending(f)) continue;
+            const lowerId = f.identity.trim().toLowerCase();
+            const isPool = lowerId === "swap" || lowerId === "pool" || lowerId.endsWith("-pool");
+            const cutoff = isPool ? cutoffByTool.get(f.tool) : undefined;
+            if (cutoff !== undefined && Date.parse(f.first_event_at) >= cutoff) {
+              fileState.set(f.id, { generation: f.generation, shipped_bytes: f.shipped_bytes, status: "done", error: "post_cutoff" });
+              count += 1;
+            }
+          }
+          return [{ count }];
+        }
+        if (text.includes("FROM ais_transcript_file f")) {
+          if (text.includes("COALESCE(s.error, '') <> 'post_cutoff'")) candidateQueryVerified = true;
+          const limit = Number(values[values.length - 1] ?? 41);
+          const selected = transcriptFiles.filter(isPending).slice(0, limit);
+          selectedIdsPerBatch.push(selected.map((f) => f.id));
+          return selected;
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) return [];
+        if (text.includes("session_key = ANY")) return [];
+        if (text.includes("FROM ais_transcript_part")) {
+          return [{
+            file_id: "601",
+            start_offset: 0,
+            end_offset: plainPre.byteLength,
+            plain_bytes: plainPre.byteLength,
+            object_bytes: sealedPre.stored.byteLength,
+            sha256: sha256Hex(plainPre),
+            stored_sha256: sealedPre.storedSha256,
+            encrypted: true,
+            object_key: preObjectKey,
+          }];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage_historical_file_state")) {
+          fileState.set(String(values[0]), {
+            generation: Number(values[1]),
+            shipped_bytes: Number(values[2]),
+            status: String(values[5]),
+            error: values[6] === null ? null : String(values[6]),
+          });
+          return [];
+        }
+        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
+          historyState.clear();
+          return [];
+        }
+        if (text.includes("SELECT source, generation FROM gateway_usage_historical_history_state")) {
+          return [...historyState.entries()].map(([source, generation]) => ({ source, generation }));
+        }
+        if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
+          historyState.set(String(values[0]), String(values[1]));
+          return [];
+        }
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_history h")) {
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: "2026-11-10T00:00:00.000Z",
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-04-20",
+              model: null,
+              input_tokens: 50_000,
+              output_tokens: 5_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 5,
+              est_cost_usd: 1000,
+              first_day: "2026-04-20",
+              last_day: "2026-11-02",
+              zone: "UTC",
+              imported_at: "2026-11-10T00:00:00.000Z",
+            },
+            {
+              source: "host-snapshot-daily",
+              generation: "2026-11-10T00:00:00.000Z",
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-10-10",
+              model: null,
+              input_tokens: 200_000,
+              output_tokens: 20_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 10,
+              est_cost_usd: 500,
+              first_day: "2026-04-20",
+              last_day: "2026-11-02",
+              zone: "UTC",
+              imported_at: "2026-11-10T00:00:00.000Z",
+            },
+          ];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) {
+          return trRows.map((r) => ({
+            provider: r.provider,
+            identity: r.identity,
+            day: r.ts.slice(0, 10),
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            est_cost_usd: r.est_cost_usd ?? 0,
+          }));
+        }
+        if (text.includes("DELETE FROM gateway_usage") && text.includes("historical_key LIKE 'hh:%'")) {
+          historyRows = [];
+          return [];
+        }
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }>;
+          for (const r of rows) {
+            if (r.historical_key.startsWith("tr:")) trRows.push(r);
+            else historyRows.push(r);
+          }
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const sql = makeSql();
+
+    // Batch 1 (maxFiles: 2): processes pre-cutoff 601 + post-cutoff 602, then bulk-sweeps post-cutoff 603 & 604.
+    const batch1 = await ingestHistoricalUsageBatch(sql, { maxFiles: 2, archive: { objects, ageIdentity } });
+    expect(candidateQueryVerified).toBe(true);
+    expect(batch1.eventsInserted).toBe(1);
+    expect(batch1.filesProcessed).toBe(4); // 2 in batch + 2 bulk-swept post-cutoff pool files
+    expect(batch1.historyEventsInserted).toBe(0);
+    expect(batch1.behind).toBe(true);
+    expect(bulkUpsertCalls).toBe(1);
+    expect(s3Gets).toBe(1); // Only pre-cutoff file 601 read from S3
+    expect(fileState.get("601")?.error).toBeNull();
+    expect(fileState.get("602")?.error).toBe("post_cutoff");
+    expect(fileState.get("603")?.error).toBe("post_cutoff");
+    expect(fileState.get("604")?.error).toBe("post_cutoff");
+
+    // Simulate live post-cutoff pool sessions appending new shipped_bytes before Batch 2.
+    transcriptFiles[1]!.shipped_bytes += 8192;
+    transcriptFiles[2]!.shipped_bytes += 16384;
+
+    // Batch 2: none of the post-cutoff pool files are re-selected, behind becomes false, and reconcileHistoryPass runs back to 2026-04-20.
+    const batch2 = await ingestHistoricalUsageBatch(sql, { maxFiles: 2, archive: { objects, ageIdentity } });
+    expect(selectedIdsPerBatch[1]).toEqual([]);
+    expect(batch2.filesProcessed).toBe(0);
+    expect(batch2.eventsInserted).toBe(0);
+    expect(batch2.behind).toBe(false);
+    expect(batch2.historyEventsInserted).toBe(2);
+    expect(batch2.minInsertedTs).toBe("2026-04-20T12:00:00.000Z");
+    expect(historyRows.some((r) => r.ts.startsWith("2026-04-20"))).toBe(true);
+    const totalCost = [...trRows, ...historyRows].reduce((s, r) => s + (r.est_cost_usd ?? 0), 0);
+    expect(totalCost).toBeCloseTo(1500, 4);
+  });
 });

@@ -62,6 +62,9 @@ interface VoiceRoomEngineLike {
   setPttPressed(pressed: boolean): void;
   setMuted(muted: boolean): void;
   isMuted(): boolean;
+  resetSpeakers(): void;
+  getEnrolledSpeakers(): ReadonlyArray<{ speakerId: string; speakerLabel: string; speakerColor: string }>;
+  feedSpeakerAudio(samples16k: Float32Array | Int16Array): void;
 }
 
 interface VoicePlaybackProgressLike {
@@ -76,7 +79,14 @@ interface VoicePlaybackProgressLike {
 interface VoiceRoomCallbacksLike {
   onSnapshotChange: (snapshot: VoiceRoomSnapshot) => void;
   onError: (agentId: string, agentName: string, message: string) => void;
-  onUserTranscript: (text: string, meta?: { turnId: string; isFinal: boolean }) => void;
+  onUserTranscript: (
+    text: string,
+    meta?: {
+      turnId: string;
+      isFinal: boolean;
+      speaker?: { speakerId: string; speakerLabel: string; speakerColor: string };
+    },
+  ) => void;
   onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => void;
   onPlaybackProgress?: (progress: VoicePlaybackProgressLike) => void;
   onAssistantInterrupted?: (
@@ -788,7 +798,12 @@ describe("VoiceRoomEngine", () => {
     const snapshots: VoiceRoomSnapshot[] = [];
     const errors: Array<{ agentId: string; agentName: string; message: string }> = [];
     const userTranscripts: string[] = [];
-    const userTranscriptEvents: Array<{ text: string; turnId?: string; isFinal?: boolean }> = [];
+    const userTranscriptEvents: Array<{
+      text: string;
+      turnId?: string;
+      isFinal?: boolean;
+      speaker?: { speakerId: string; speakerLabel: string; speakerColor: string };
+    }> = [];
     const mutedSpeechEvents: boolean[] = [];
     const assistantTranscripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
     const analysersCalls: Array<{ input: unknown; output: unknown }> = [];
@@ -805,7 +820,12 @@ describe("VoiceRoomEngine", () => {
         onError: (agentId, agentName, message) => errors.push({ agentId, agentName, message }),
         onUserTranscript: (text, meta) => {
           userTranscripts.push(text);
-          userTranscriptEvents.push({ text, turnId: meta?.turnId, isFinal: meta?.isFinal });
+          userTranscriptEvents.push({
+            text,
+            turnId: meta?.turnId,
+            isFinal: meta?.isFinal,
+            speaker: meta?.speaker,
+          });
         },
         onAssistantTranscript: (agentId, text, isFinal) => assistantTranscripts.push({ agentId, text, isFinal }),
         onPlaybackProgress: (progress) => progressEvents.push(progress),
@@ -2304,13 +2324,20 @@ describe("VoiceRoomEngine", () => {
     // Apply all emitted events through upsertUserTranscriptItem just like voice.tsx does.
     let feed: VoiceTranscriptItem[] = [];
     for (const ev of userTranscriptEvents) {
-      feed = upsertUserTranscriptItem(feed, ev.turnId!, ev.text);
+      feed = upsertUserTranscriptItem(feed, ev.turnId!, ev.text, {
+        speakerId: ev.speaker?.speakerId,
+        speakerLabel: ev.speaker?.speakerLabel,
+        speakerColor: ev.speaker?.speakerColor,
+      });
     }
 
-    // Exactly ONE You bubble with the cleanest/longest transcript, and live interim updates occurred before final.
+    // Exactly ONE You bubble with the cleanest/longest transcript, speaker metadata intact, and live interim updates before final.
     expect(feed).toHaveLength(1);
     expect(feed[0].role).toBe("user");
     expect(feed[0].text).toBe("How is the build going today?");
+    expect(feed[0].speakerId).toBe("speaker-1");
+    expect(feed[0].speakerLabel).toBe("You");
+    expect(typeof feed[0].speakerColor).toBe("string");
     expect(userTranscriptEvents.some((e) => e.isFinal === false)).toBe(true);
     expect(new Set(userTranscriptEvents.map((e) => e.turnId)).size).toBe(1);
 
@@ -2448,5 +2475,53 @@ describe("VoiceRoomEngine", () => {
     expect(source).not.toContain("threads[0]?.id");
     expect(source).not.toContain("formatT3DeltaUpdate");
     expect(source).not.toContain("injectContextUpdate");
+  });
+
+  test("VoiceRoomEngine classifies distinct human speakers per turn and resets clusters on disconnectAll", async () => {
+    installFakeBrowser();
+    const { engine, userTranscriptEvents } = await createTestEngine();
+
+    const agent = makeAgent("agent-diar", "Grok Eve", "grok");
+    await engine.joinAgent({ agent, instructions: "Help.", micMode: "open", muted: false, roomMode: "direct" });
+    const [ws] = FakeWebSocket.instances;
+    ws.emitOpen();
+
+    const makeTone = (f0Hz: number, formants: [number, number, number]) => {
+      const len = 8_000;
+      const buf = new Int16Array(len);
+      for (let i = 0; i < len; i++) {
+        const t = i / 16_000;
+        let s = 0;
+        for (let h = 1; h <= 18; h++) {
+          const f = h * f0Hz;
+          const r1 = Math.exp(-0.5 * Math.pow((f - formants[0]) / 140, 2));
+          const r2 = 0.7 * Math.exp(-0.5 * Math.pow((f - formants[1]) / 220, 2));
+          const r3 = 0.4 * Math.exp(-0.5 * Math.pow((f - formants[2]) / 320, 2));
+          s += (1 / Math.pow(h, 0.75)) * (0.2 + r1 + r2 + r3) * Math.sin(2 * Math.PI * f * t);
+        }
+        buf[i] = Math.max(-0x8000, Math.min(0x7fff, Math.round(s * 5000)));
+      }
+      return buf;
+    };
+
+    // Speaker 1 speaks
+    engine.feedSpeakerAudio(makeTone(114, [480, 1250, 2350]));
+    ws.emitJson({ type: "conversation.item.input_audio_transcription.completed", transcript: "Hello from person one" });
+
+    // Speaker 2 speaks
+    engine.feedSpeakerAudio(makeTone(235, [820, 2250, 3450]));
+    ws.emitJson({ type: "conversation.item.input_audio_transcription.completed", transcript: "Hello from person two" });
+
+    expect(userTranscriptEvents).toHaveLength(2);
+    expect(userTranscriptEvents[0].speaker?.speakerId).toBe("speaker-1");
+    expect(userTranscriptEvents[0].speaker?.speakerLabel).toBe("You");
+    expect(userTranscriptEvents[1].speaker?.speakerId).toBe("speaker-2");
+    expect(userTranscriptEvents[1].speaker?.speakerLabel).toBe("Speaker 2");
+    expect(userTranscriptEvents[1].speaker?.speakerColor).not.toBe(userTranscriptEvents[0].speaker?.speakerColor);
+    expect(engine.getEnrolledSpeakers()).toHaveLength(2);
+
+    // Ending the call resets speaker clusters cleanly
+    engine.disconnectAll();
+    expect(engine.getEnrolledSpeakers()).toHaveLength(0);
   });
 });

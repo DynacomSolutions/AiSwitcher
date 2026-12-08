@@ -272,10 +272,25 @@ export interface VoiceTranscriptItem {
   model?: string;
   paletteId?: string;
   sentToT3?: boolean;
+  interrupted?: boolean;
+  speakerId?: string;
+  speakerLabel?: string;
+  speakerColor?: string;
+}
+
+export type VoiceChatMessage = VoiceTranscriptItem;
+
+const INTERRUPTED_SUFFIX_RE = /\[interrupted\]\s*$/i;
+
+export function isInterruptedTranscriptItem(item: VoiceTranscriptItem): boolean {
+  if (item.role !== "assistant") return false;
+  return item.interrupted === true || INTERRUPTED_SUFFIX_RE.test(item.text.trim());
 }
 
 export interface LiveCaptionState {
   speaker?: string;
+  speakerId?: string;
+  speakerColor?: string;
   agentId?: string;
   provider?: VoiceProviderId;
   paletteId?: string;
@@ -669,24 +684,50 @@ export function isNearFeedBottom(
   return distanceFromBottom <= thresholdPx;
 }
 
+export interface UserTranscriptSpeakerMeta {
+  speakerId?: string;
+  speakerLabel?: string;
+  speakerColor?: string;
+}
+
 /**
- * Upserts a single `You` transcript bubble per active spoken user turn.
+ * Upserts a single user transcript bubble per active spoken user turn.
  * Updates the existing turn item in place when multiple providers refine
- * the same spoken turn instead of appending duplicate bubbles.
+ * the same spoken turn instead of appending duplicate bubbles, while
+ * keeping speaker colour and label metadata intact.
  */
 export function upsertUserTranscriptItem(
   items: readonly VoiceTranscriptItem[],
   turnId: string,
   text: string,
-  createdAt?: string,
+  createdAtOrMeta?: string | ({ createdAt?: string } & UserTranscriptSpeakerMeta),
 ): VoiceTranscriptItem[] {
   const clean = text.trim();
   if (!clean) return [...items];
+  const createdAt = typeof createdAtOrMeta === "string" ? createdAtOrMeta : createdAtOrMeta?.createdAt;
+  const speaker = typeof createdAtOrMeta === "object" && createdAtOrMeta !== null ? createdAtOrMeta : undefined;
   for (let i = items.length - 1; i >= 0; i--) {
     if (items[i].role === "user" && items[i].id === turnId) {
-      if (items[i].text === clean) return [...items];
+      const existing = items[i];
+      const nextSpeakerId = speaker?.speakerId ?? existing.speakerId;
+      const nextSpeakerLabel = speaker?.speakerLabel ?? existing.speakerLabel;
+      const nextSpeakerColor = speaker?.speakerColor ?? existing.speakerColor;
+      if (
+        existing.text === clean &&
+        existing.speakerId === nextSpeakerId &&
+        existing.speakerLabel === nextSpeakerLabel &&
+        existing.speakerColor === nextSpeakerColor
+      ) {
+        return [...items];
+      }
       const next = [...items];
-      next[i] = { ...next[i], text: clean };
+      next[i] = {
+        ...existing,
+        text: clean,
+        ...(nextSpeakerId !== undefined ? { speakerId: nextSpeakerId } : {}),
+        ...(nextSpeakerLabel !== undefined ? { speakerLabel: nextSpeakerLabel } : {}),
+        ...(nextSpeakerColor !== undefined ? { speakerColor: nextSpeakerColor } : {}),
+      };
       return next;
     }
   }
@@ -697,6 +738,9 @@ export function upsertUserTranscriptItem(
       role: "user",
       text: clean,
       createdAt: createdAt ?? new Date().toISOString(),
+      ...(speaker?.speakerId !== undefined ? { speakerId: speaker.speakerId } : {}),
+      ...(speaker?.speakerLabel !== undefined ? { speakerLabel: speaker.speakerLabel } : {}),
+      ...(speaker?.speakerColor !== undefined ? { speakerColor: speaker.speakerColor } : {}),
     },
   ];
 }

@@ -1,18 +1,19 @@
-import { useEffect, useRef } from "react";
-import { MessageSquare, Send, Terminal } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronRight, MessageSquare, Send, Terminal } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import type { VoiceProviderId } from "@/types/api";
 import {
   AUTO_SCROLL_THRESHOLD_PX,
   defaultPaletteForProvider,
+  isInterruptedTranscriptItem,
   isNearFeedBottom,
   paletteById,
   shortModelName,
   type VoiceTranscriptItem,
 } from "./model";
 
-export { AUTO_SCROLL_THRESHOLD_PX, isNearFeedBottom };
+export { AUTO_SCROLL_THRESHOLD_PX, isInterruptedTranscriptItem, isNearFeedBottom };
 
 export interface VoiceChatFeedProps {
   items: readonly VoiceTranscriptItem[];
@@ -44,9 +45,14 @@ export function VoiceChatFeed({
 }: VoiceChatFeedProps) {
   const feedRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const [expandedInterrupted, setExpandedInterrupted] = useState<Record<string, boolean>>({});
   const lastItem = items.length > 0 ? items[items.length - 1] : null;
   const lastItemId = lastItem?.id ?? "";
   const lastItemText = lastItem?.text ?? "";
+
+  const toggleInterrupted = (id: string) => {
+    setExpandedInterrupted((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   // Track whether the user manually scrolled up (>80 px from bottom) on the scrollable parent container.
   useEffect(() => {
@@ -109,16 +115,47 @@ export function VoiceChatFeed({
           );
         }
 
-        // 2. User messages ("You"): right-aligned plain text, no bubble background, no border
+        // 2. User messages ("You" / "Speaker 2" ...): right-aligned plain text, no bubble background, no border
         if (item.role === "user") {
+          const speakerLabel = item.speakerLabel ?? "You";
+          const speakerColor = item.speakerColor;
           return (
-            <div key={item.id} data-chat-role="user" className="group flex flex-col items-end py-0.5">
+            <div
+              key={item.id}
+              data-chat-role="user"
+              data-speaker-id={item.speakerId ?? undefined}
+              className="group flex flex-col items-end py-0.5"
+            >
               <div className="max-w-[88%] text-right text-xs leading-snug text-zinc-100">
                 <div className="mb-0.5 flex items-center justify-end gap-1.5">
-                  <span className="text-[11px] font-medium text-zinc-400">You</span>
+                  {speakerColor ? (
+                    <span
+                      aria-hidden
+                      data-slot="voice-speaker-dot"
+                      className="size-1.5 shrink-0 rounded-full"
+                      style={{ backgroundColor: speakerColor }}
+                    />
+                  ) : null}
+                  <span
+                    data-slot="voice-speaker-label"
+                    className="text-[11px] font-medium text-zinc-400"
+                    style={speakerColor ? { color: speakerColor } : undefined}
+                  >
+                    {speakerLabel}
+                  </span>
                   {time ? <span className="text-[10px] text-zinc-500">{time}</span> : null}
                 </div>
-                <p className="whitespace-pre-wrap break-words text-zinc-100">{item.text}</p>
+                <div className="flex items-stretch justify-end gap-2">
+                  <p className="whitespace-pre-wrap break-words text-zinc-100">{item.text}</p>
+                  {speakerColor ? (
+                    <span
+                      aria-hidden
+                      data-slot="voice-speaker-accent"
+                      className="w-0.5 shrink-0 rounded-full opacity-80"
+                      style={{ backgroundColor: speakerColor }}
+                    />
+                  ) : null}
+                </div>
                 {canSendToT3 && !item.sentToT3 ? (
                   <div className="mt-1 flex justify-end opacity-60 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                     <button
@@ -162,6 +199,72 @@ export function VoiceChatFeed({
         const providerBadge = shortProviderLabel(item.provider);
         const modelLabel = item.model ? shortModelName(item.model) : null;
         const metaLabel = modelLabel ?? providerBadge;
+        const interrupted = isInterruptedTranscriptItem(item);
+
+        // 4a. Interrupted agent messages: collapsed by default under a flat compact disclosure toggle
+        if (interrupted) {
+          const isExpanded = Boolean(expandedInterrupted[item.id]);
+          const agentDisplayName = item.agentName ?? "Voice Agent";
+          return (
+            <div
+              key={item.id}
+              data-chat-role="assistant"
+              data-provider={item.provider ?? "unknown"}
+              data-interrupted="true"
+              className="group flex flex-col items-start"
+            >
+              <div
+                className="max-w-[90%] rounded-xl px-2.5 py-1.5 text-xs leading-snug text-zinc-200 transition-colors"
+                style={{
+                  backgroundColor: `rgba(${r}, ${g}, ${b}, ${isExpanded ? 0.11 : 0.06})`,
+                }}
+              >
+                <button
+                  type="button"
+                  data-slot="voice-interrupted-toggle"
+                  aria-expanded={isExpanded}
+                  onClick={() => toggleInterrupted(item.id)}
+                  className="flex w-full items-center gap-1.5 text-left text-[11px] text-zinc-400 transition hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30"
+                >
+                  <ChevronRight
+                    className={`size-3 shrink-0 transition-transform duration-150 ${isExpanded ? "rotate-90 text-zinc-200" : "text-zinc-500"}`}
+                    aria-hidden
+                  />
+                  <ProviderIcon
+                    provider={item.provider ?? "openai"}
+                    size={14}
+                    bare
+                    className="h-4 w-4 opacity-80"
+                  />
+                  <span className="font-medium text-zinc-300">Interrupted</span>
+                  <span className="text-zinc-500">·</span>
+                  <span className="truncate font-medium text-zinc-300">{agentDisplayName}</span>
+                  {time ? <span className="ml-auto shrink-0 pl-2 text-[10px] text-zinc-500">{time}</span> : null}
+                </button>
+                {isExpanded ? (
+                  <div data-slot="voice-interrupted-content" className="mt-1.5">
+                    <p data-slot="voice-interrupted-body" className="whitespace-pre-wrap break-words text-zinc-100/90">
+                      {item.text}
+                    </p>
+                    {canSendToT3 && !item.sentToT3 ? (
+                      <div className="mt-1 flex justify-end opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                        <button
+                          type="button"
+                          disabled={sendingToT3}
+                          onClick={() => onSendToT3(item.text, item.agentName ?? fallbackAgentName)}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                        >
+                          <Send className="size-2.5" aria-hidden />
+                          Send to T3
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          );
+        }
 
         return (
           <div

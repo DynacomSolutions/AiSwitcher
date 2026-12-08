@@ -522,8 +522,21 @@ export function VoicePage() {
       onUserTranscript: (text, meta) => {
         const isFinal = meta?.isFinal ?? true;
         const turnId = meta?.turnId ?? makeId("user");
-        setLiveCaption({ speaker: "You", text, isSpeaking: !isFinal });
-        setTranscript((prev) => upsertUserTranscriptItem(prev, turnId, text));
+        const speaker = meta?.speaker;
+        setLiveCaption({
+          speaker: speaker?.speakerLabel ?? "You",
+          speakerId: speaker?.speakerId,
+          speakerColor: speaker?.speakerColor,
+          text,
+          isSpeaking: !isFinal,
+        });
+        setTranscript((prev) =>
+          upsertUserTranscriptItem(prev, turnId, text, {
+            speakerId: speaker?.speakerId,
+            speakerLabel: speaker?.speakerLabel,
+            speakerColor: speaker?.speakerColor,
+          }),
+        );
       },
       onMutedSpeechDetected: (active) => {
         setMutedSpeechAlert(active);
@@ -594,7 +607,7 @@ export function VoicePage() {
             for (let i = prev.length - 1; i >= 0; i--) {
               if (prev[i].role === "assistant" && prev[i].agentId === resolvedAgentId) {
                 const next = [...prev];
-                next[i] = { ...prev[i], text: truncatedText };
+                next[i] = { ...prev[i], text: truncatedText, interrupted: true };
                 return next;
               }
             }
@@ -609,7 +622,9 @@ export function VoicePage() {
               agentId: resolvedAgentId,
               agentName: speaker?.name ?? "Voice Agent",
               provider: speaker?.provider,
+              model: speaker?.model,
               paletteId: speaker?.paletteId,
+              interrupted: true,
             },
           ];
         });
@@ -1226,6 +1241,7 @@ export function VoicePage() {
                 {liveCaption.speaker ? (
                   <div
                     data-slot="voice-caption-speaker"
+                    data-speaker-id={liveCaption.speakerId ?? undefined}
                     className="mb-1.5 inline-flex items-center gap-2 rounded-full border border-white/18 bg-white/10 px-2.5 py-1 text-xs font-semibold text-white"
                   >
                     {captionProvider ? (
@@ -1237,9 +1253,18 @@ export function VoicePage() {
                         <ProviderIcon provider={captionProvider} bare size={13} />
                       </span>
                     ) : (
-                      <Mic className="size-3.5 shrink-0 text-emerald-300" aria-hidden />
+                      <Mic
+                        className="size-3.5 shrink-0 text-emerald-300"
+                        style={liveCaption.speakerColor ? { color: liveCaption.speakerColor } : undefined}
+                        aria-hidden
+                      />
                     )}
-                    <span className="tracking-tight text-white">{liveCaption.speaker}</span>
+                    <span
+                      className="tracking-tight text-white"
+                      style={!captionProvider && liveCaption.speakerColor ? { color: liveCaption.speakerColor } : undefined}
+                    >
+                      {liveCaption.speaker}
+                    </span>
                     {liveCaption.isSpeaking ? (
                       <span
                         aria-hidden
