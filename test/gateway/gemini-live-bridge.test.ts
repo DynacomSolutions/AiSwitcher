@@ -10,10 +10,14 @@ import {
 import {
   classifyPermissionDenied,
   decodeGrpcMessage,
+  GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL,
   GEMINI_LIVE_GRPC_PATH,
   GEMINI_LIVE_GRPC_PATH_V1MAIN,
   GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS,
   isGeminiLiveHeld,
+  isGeminiLiveInvalidModelError,
+  isGeminiLiveTextOnlyModelError,
+  normalizeGeminiLiveModel,
   redactGrpcMessage,
   resetGeminiLiveDrain,
 } from "../../src/gateway/gemini-live-bridge.ts";
@@ -943,5 +947,145 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     const capped = redactGrpcMessage(longInput);
     expect(capped.length).toBeLessThanOrEqual(GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS);
     expect(capped.endsWith("...")).toBe(true);
+  });
+
+  test("normalizeGeminiLiveModel and gRPC 3 error classifiers handle bare and qualified model IDs", () => {
+    expect(normalizeGeminiLiveModel("proactive-observer-v10")).toBe("models/proactive-observer-v10");
+    expect(normalizeGeminiLiveModel("models/proactive-observer-v10")).toBe("models/proactive-observer-v10");
+    expect(normalizeGeminiLiveModel("projects/p/locations/global/publishers/google/models/m")).toBe(
+      "projects/p/locations/global/publishers/google/models/m",
+    );
+    expect(normalizeGeminiLiveModel("publishers/google/models/m")).toBe("publishers/google/models/m");
+    expect(normalizeGeminiLiveModel("locations/global/models/m")).toBe("locations/global/models/m");
+    expect(normalizeGeminiLiveModel("  ")).toBe("");
+
+    expect(
+      isGeminiLiveInvalidModelError("Field%20BidiGenerateContentSetup.model%20has%20an%20invalid%20value.%20invalid%20model"),
+    ).toBe(true);
+    expect(isGeminiLiveInvalidModelError("This model only supports text output.")).toBe(false);
+    expect(isGeminiLiveTextOnlyModelError("This%20model%20only%20supports%20text%20output.")).toBe(true);
+    expect(isGeminiLiveTextOnlyModelError("invalid model")).toBe(false);
+  });
+
+  test("bare setup.model is prefixed with models/ before reaching upstream gRPC", async () => {
+    const token = { value: "" };
+    const g = await boot(token);
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const setupDone = nextJson(ws);
+    ws.send(JSON.stringify({ setup: { model: "proactive-observer-v10" } }));
+    expect(await setupDone).toEqual({ setupComplete: {} });
+    expect(grpcCalls).toHaveLength(1);
+    const sentSetup = grpcCalls[0]!.messages[0]!.setup as Record<string, unknown>;
+    expect(sentSetup.model).toBe("models/proactive-observer-v10");
+    ws.close();
+  });
+
+  test("pre-setupComplete gRPC 3 invalid model and text-only output fall back cleanly on the same member", async () => {
+    const token = { value: "" };
+    streamHandler = (stream, headers, call) => {
+      const splitter = new GrpcFrameSplitter();
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const msg = decodeClientMessage(frame.payload);
+          call.messages.push(msg);
+          const setup = msg.setup as
+            | { model?: string; generationConfig?: { responseModalities?: string[] } }
+            | undefined;
+          if (!setup) continue;
+          if (setup.model !== GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL) {
+            stream.respond(
+              {
+                ":status": 200,
+                "content-type": "application/grpc",
+                "grpc-status": "3",
+                "grpc-message": encodeURIComponent("Field BidiGenerateContentSetup.model has an invalid value. invalid model"),
+              },
+              { endStream: true },
+            );
+            return;
+          }
+          const modalities = setup.generationConfig?.responseModalities ?? [];
+          if (modalities.includes("AUDIO")) {
+            stream.respond(
+              {
+                ":status": 200,
+                "content-type": "application/grpc",
+                "grpc-status": "3",
+                "grpc-message": encodeURIComponent("This model only supports text output."),
+              },
+              { endStream: true },
+            );
+            return;
+          }
+          stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+          stream.write(encodeGrpcFrame(encodeServerMessage({ setupComplete: {} })));
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token);
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const setupDone = nextJson(ws);
+    ws.send(
+      JSON.stringify({
+        setup: {
+          model: "models/gemini-4-hydrogen",
+          generationConfig: { responseModalities: ["AUDIO"] },
+        },
+      }),
+    );
+    expect(await setupDone).toEqual({ setupComplete: {} });
+    expect(grpcCalls).toHaveLength(3);
+    expect((grpcCalls[0]!.messages[0]!.setup as Record<string, unknown>).model).toBe("models/gemini-4-hydrogen");
+    expect((grpcCalls[1]!.messages[0]!.setup as Record<string, unknown>).model).toBe(GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL);
+    const thirdSetup = grpcCalls[2]!.messages[0]!.setup as {
+      model?: string;
+      generationConfig?: { responseModalities?: string[] };
+    };
+    expect(thirdSetup.model).toBe(GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL);
+    expect(thirdSetup.generationConfig?.responseModalities).toEqual(["TEXT"]);
+    ws.close();
+  });
+
+  test("gRPC 3 invalid model does NOT fall back to default upstream model when app.models excludes it", async () => {
+    const token = { value: "" };
+    streamHandler = (stream, _headers, call) => {
+      const splitter = new GrpcFrameSplitter();
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          call.messages.push(decodeClientMessage(frame.payload));
+          stream.respond(
+            {
+              ":status": 200,
+              "content-type": "application/grpc",
+              "grpc-status": "3",
+              "grpc-message": encodeURIComponent("Field BidiGenerateContentSetup.model has an invalid value. invalid model"),
+            },
+            { endStream: true },
+          );
+        }
+      });
+    };
+
+    const g = await boot(token, { app: { models: ["gemini-4-hydrogen"] } });
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+      ws.onclose = (e) => resolve({ code: e.code, reason: e.reason });
+    });
+    ws.send(JSON.stringify({ setup: { model: "models/gemini-4-hydrogen" } }));
+    const closeInfo = await closed;
+    expect(closeInfo.code).toBe(1011);
+    expect(closeInfo.reason).toContain("invalid model");
+    expect(grpcCalls).toHaveLength(1);
   });
 });

@@ -6,6 +6,7 @@ import {
   buildGrokSessionUpdate,
   CALM_SERVER_VAD,
   findMentionedAgent,
+  isTextOnlyGeminiLiveModel,
   MAX_AGENT_HOPS,
   ROUND_TABLE_COOLDOWN_MS,
   VOICE_T3_TOOLS,
@@ -1399,18 +1400,23 @@ export class VoiceRoomEngine {
 
     ws.onopen = () => {
       if (session.closed || gen !== session.connectGen) return;
+      const textOnly = isTextOnlyGeminiLiveModel(remoteSession.model);
       ws.send(
         JSON.stringify({
           setup: {
             model: remoteSession.model,
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: remoteSession.voice },
+            generationConfig: textOnly
+              ? {
+                  responseModalities: ["TEXT"],
+                }
+              : {
+                  responseModalities: ["AUDIO"],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: remoteSession.voice },
+                    },
+                  },
                 },
-              },
-            },
             systemInstruction: {
               parts: [{ text: opts.instructions }],
             },
