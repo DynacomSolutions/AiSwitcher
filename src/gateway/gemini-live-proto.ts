@@ -1568,6 +1568,33 @@ export const STREAM_VOICE_STATE = {
   FAILED: 5,
 } as const;
 
+export const STREAM_VOICE_STATE_NAME: Record<number, string> = {
+  0: "UNSPECIFIED",
+  1: "STARTING",
+  2: "LISTENING",
+  3: "RETRYING",
+  4: "STOPPING",
+  5: "FAILED",
+};
+
+export const STREAM_VOICE_LS_METHOD = {
+  UNSPECIFIED: 0,
+  STREAM_AGENT_STATE_UPDATES: 1,
+  SEND_USER_CASCADE_MESSAGE: 2,
+  CANCEL_CASCADE_INVOCATION: 3,
+  HANDLE_CASCADE_USER_INTERACTION: 4,
+  GET_CASCADE_MODEL_CONFIG_DATA: 5,
+} as const;
+
+export const STREAM_VOICE_LS_METHOD_NAME: Record<number, string> = {
+  0: "METHOD_UNSPECIFIED",
+  1: "STREAM_AGENT_STATE_UPDATES",
+  2: "SEND_USER_CASCADE_MESSAGE",
+  3: "CANCEL_CASCADE_INVOCATION",
+  4: "HANDLE_CASCADE_USER_INTERACTION",
+  5: "GET_CASCADE_MODEL_CONFIG_DATA",
+};
+
 export const STREAM_VOICE_FAILURE_REASON_NAME: Record<number, string> = {
   0: "FAILURE_REASON_UNSPECIFIED",
   1: "SERVER_UNAVAILABLE",
@@ -1581,12 +1608,24 @@ export const STREAM_VOICE_FAILURE_REASON_NAME: Record<number, string> = {
   9: "CONVERSATION_GONE",
 };
 
+export interface StreamVoiceRuntimeEnvironment {
+  host?: string;
+  binary?: string;
+  viewportWidthCohort?: string;
+  userCohort?: string;
+  os?: string;
+  environmentType?: string;
+  identityType?: string;
+}
+
 export interface StreamVoiceSetupOptions {
   cascadeId: string;
   voice?: string;
   sampleRateHertz?: number;
+  planModel?: number;
   playbackSpeed?: number;
   sendsUserTranscript?: boolean;
+  runtimeEnvironment?: StreamVoiceRuntimeEnvironment;
   clientVersion?: string;
   languageServerVersion?: string;
   backend?: number;
@@ -1598,14 +1637,46 @@ export interface StreamVoiceSetupOptions {
   personaInstructions?: string;
 }
 
+function encodeRuntimeEnvironment(env: StreamVoiceRuntimeEnvironment): Uint8Array {
+  const w = new ProtoWriter();
+  if (env.host) w.writeString(1, env.host);
+  if (env.binary) w.writeString(2, env.binary);
+  if (env.viewportWidthCohort) w.writeString(3, env.viewportWidthCohort);
+  if (env.userCohort) w.writeString(4, env.userCohort);
+  if (env.os) w.writeString(5, env.os);
+  if (env.environmentType) w.writeString(6, env.environmentType);
+  if (env.identityType) w.writeString(7, env.identityType);
+  return w.finish();
+}
+
+function decodeRuntimeEnvironment(buf: Uint8Array): StreamVoiceRuntimeEnvironment {
+  const out: StreamVoiceRuntimeEnvironment = {};
+  for (const f of decodeFields(buf)) {
+    if (!f.bytes) continue;
+    if (f.field === 1) out.host = textDecoder.decode(f.bytes);
+    else if (f.field === 2) out.binary = textDecoder.decode(f.bytes);
+    else if (f.field === 3) out.viewportWidthCohort = textDecoder.decode(f.bytes);
+    else if (f.field === 4) out.userCohort = textDecoder.decode(f.bytes);
+    else if (f.field === 5) out.os = textDecoder.decode(f.bytes);
+    else if (f.field === 6) out.environmentType = textDecoder.decode(f.bytes);
+    else if (f.field === 7) out.identityType = textDecoder.decode(f.bytes);
+  }
+  return out;
+}
+
 /** Encodes `StreamVoiceRequest { message: VoiceClientMessage { setup } }`. */
 export function encodeStreamVoiceSetup(opts: StreamVoiceSetupOptions): Uint8Array {
   const sw = new ProtoWriter();
   if (opts.cascadeId) sw.writeString(1, opts.cascadeId);
   if (opts.voice) sw.writeString(2, opts.voice);
   if (opts.sampleRateHertz && opts.sampleRateHertz > 0) sw.writeVarint(3, opts.sampleRateHertz);
+  if (opts.planModel !== undefined && opts.planModel !== 0) sw.writeVarint(4, opts.planModel);
   if (opts.playbackSpeed !== undefined && opts.playbackSpeed > 0) sw.writeDouble(5, opts.playbackSpeed);
   if (opts.sendsUserTranscript) sw.writeBool(6, true);
+  if (opts.runtimeEnvironment) {
+    const envBytes = encodeRuntimeEnvironment(opts.runtimeEnvironment);
+    if (envBytes.byteLength > 0) sw.writeMessage(7, envBytes);
+  }
   if (opts.clientVersion) sw.writeString(8, opts.clientVersion);
   if (opts.languageServerVersion) sw.writeString(9, opts.languageServerVersion);
   if (opts.backend !== undefined && opts.backend !== 0) sw.writeVarint(10, opts.backend);
@@ -1649,7 +1720,24 @@ export function encodeStreamVoiceUserTranscript(text: string, isFinal = true): U
   return rw.finish();
 }
 
-/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { language_server_reply } }`. */
+/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { language_server_reply { call_id, response } } }`. */
+export function encodeStreamVoiceLanguageServerResponse(
+  callId: number | bigint,
+  responseBytes: Uint8Array = new Uint8Array(0),
+): Uint8Array {
+  const lw = new ProtoWriter();
+  lw.writeVarint(1, callId);
+  lw.writeBytes(2, responseBytes);
+
+  const cw = new ProtoWriter();
+  cw.writeMessage(4, lw.finish());
+
+  const rw = new ProtoWriter();
+  rw.writeMessage(1, cw.finish());
+  return rw.finish();
+}
+
+/** Encodes `StreamVoiceRequest { message: VoiceClientMessage { language_server_reply { call_id, end } } }`. */
 export function encodeStreamVoiceLanguageServerReply(
   callId: number | bigint,
   statusCode = 0,
@@ -1676,11 +1764,15 @@ export interface DecodedStreamVoiceRequest {
     cascadeId?: string;
     voice?: string;
     sampleRateHertz?: number;
+    planModel?: number;
     playbackSpeed?: number;
     sendsUserTranscript?: boolean;
+    runtimeEnvironment?: StreamVoiceRuntimeEnvironment;
     clientVersion?: string;
     languageServerVersion?: string;
     backend?: number;
+    variant?: string;
+    speakProgress?: boolean;
     callId?: string;
     hostedOnProxy?: boolean;
     agentName?: string;
@@ -1689,7 +1781,13 @@ export interface DecodedStreamVoiceRequest {
   micAudio?: Uint8Array;
   micSeq?: number;
   userTranscript?: { text?: string; isFinal?: boolean };
-  languageServerReply?: { callId?: number; statusCode?: number; statusMessage?: string };
+  languageServerReply?: {
+    callId?: number;
+    response?: Uint8Array;
+    hasEnd?: boolean;
+    statusCode?: number;
+    statusMessage?: string;
+  };
 }
 
 /** Decodes `StreamVoiceRequest` protobuf bytes (for round-trip tests and mock gRPC servers). */
@@ -1706,11 +1804,15 @@ export function decodeStreamVoiceRequest(buf: Uint8Array): DecodedStreamVoiceReq
               if (sf.field === 1 && sf.bytes) setup.cascadeId = textDecoder.decode(sf.bytes);
               else if (sf.field === 2 && sf.bytes) setup.voice = textDecoder.decode(sf.bytes);
               else if (sf.field === 3 && sf.varint !== undefined) setup.sampleRateHertz = toSignedInt32(sf.varint);
+              else if (sf.field === 4 && sf.varint !== undefined) setup.planModel = toSignedInt32(sf.varint);
               else if (sf.field === 5 && sf.fixed64) setup.playbackSpeed = readFloat64(sf.fixed64);
               else if (sf.field === 6 && sf.varint !== undefined) setup.sendsUserTranscript = sf.varint !== 0n;
+              else if (sf.field === 7 && sf.bytes) setup.runtimeEnvironment = decodeRuntimeEnvironment(sf.bytes);
               else if (sf.field === 8 && sf.bytes) setup.clientVersion = textDecoder.decode(sf.bytes);
               else if (sf.field === 9 && sf.bytes) setup.languageServerVersion = textDecoder.decode(sf.bytes);
               else if (sf.field === 10 && sf.varint !== undefined) setup.backend = toSignedInt32(sf.varint);
+              else if (sf.field === 11 && sf.bytes) setup.variant = textDecoder.decode(sf.bytes);
+              else if (sf.field === 12 && sf.varint !== undefined) setup.speakProgress = sf.varint !== 0n;
               else if (sf.field === 15 && sf.bytes) setup.callId = textDecoder.decode(sf.bytes);
               else if (sf.field === 16 && sf.varint !== undefined) setup.hostedOnProxy = sf.varint !== 0n;
               else if (sf.field === 20 && sf.bytes) setup.agentName = textDecoder.decode(sf.bytes);
@@ -1727,7 +1829,9 @@ export function decodeStreamVoiceRequest(buf: Uint8Array): DecodedStreamVoiceReq
             const reply: NonNullable<DecodedStreamVoiceRequest["languageServerReply"]> = {};
             for (const lf of decodeFields(cf.bytes)) {
               if (lf.field === 1 && lf.varint !== undefined) reply.callId = toSignedInt64(lf.varint);
+              else if (lf.field === 2 && lf.bytes) reply.response = lf.bytes;
               else if (lf.field === 3 && lf.bytes) {
+                reply.hasEnd = true;
                 for (const stf of decodeFields(lf.bytes)) {
                   if (stf.field === 1 && stf.varint !== undefined) reply.statusCode = toSignedInt32(stf.varint);
                   else if (stf.field === 2 && stf.bytes) reply.statusMessage = textDecoder.decode(stf.bytes);
@@ -1788,17 +1892,23 @@ export interface DecodedStreamVoiceResponse {
     playbackSpeed?: number;
   };
   ackMicSeq?: bigint;
+  /** Non-secret frame kind labels seen in this `VoiceServerMessage`. */
+  frameTypes: string[];
 }
 
 /** Decodes `StreamVoiceResponse { message: VoiceServerMessage }` protobuf bytes. */
 export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceResponse {
-  const out: DecodedStreamVoiceResponse = {};
+  const frameTypes: string[] = [];
+  const out: DecodedStreamVoiceResponse = { frameTypes };
   for (const rf of decodeFields(buf)) {
     if (rf.field !== 1 || !rf.bytes) continue;
     for (const sf of decodeFields(rf.bytes)) {
       switch (sf.field) {
         case 1:
-          if (sf.bytes && sf.bytes.byteLength > 0) out.voiceAudio = sf.bytes;
+          if (sf.bytes && sf.bytes.byteLength > 0) {
+            out.voiceAudio = sf.bytes;
+            frameTypes.push("voice_audio");
+          }
           break;
         case 2:
           if (sf.bytes) {
@@ -1812,6 +1922,12 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
               else if (f.field === 6 && f.bytes) st.cascadeId = textDecoder.decode(f.bytes);
             }
             out.status = st;
+            const stateName = STREAM_VOICE_STATE_NAME[st.state] ?? `STATE_${st.state}`;
+            const reasonSuffix =
+              st.failureReason !== 0
+                ? `:${STREAM_VOICE_FAILURE_REASON_NAME[st.failureReason] ?? `REASON_${st.failureReason}`}`
+                : "";
+            frameTypes.push(`status:${stateName}${reasonSuffix}`);
           }
           break;
         case 3:
@@ -1830,7 +1946,23 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
               }
             }
             out.languageServerCall = { callId, ...(method !== undefined ? { method } : {}), ...(isCancel ? { isCancel } : {}) };
+            if (isCancel) {
+              frameTypes.push("ls_cancel");
+            } else {
+              const methodName =
+                method !== undefined ? (STREAM_VOICE_LS_METHOD_NAME[method] ?? `METHOD_${method}`) : "METHOD_UNSPECIFIED";
+              frameTypes.push(`ls_call:${methodName}`);
+            }
           }
+          break;
+        case 4:
+          frameTypes.push("event");
+          break;
+        case 5:
+          frameTypes.push("voice_chat");
+          break;
+        case 6:
+          frameTypes.push("snapshot");
           break;
         case 7:
           if (sf.bytes) {
@@ -1841,6 +1973,7 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
               else if (f.field === 3 && f.varint !== undefined) vt.audioMs = toSignedInt32(f.varint);
             }
             out.voiceTranscript = vt;
+            frameTypes.push("voice_transcript");
           }
           break;
         case 8:
@@ -1852,10 +1985,12 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
               else if (f.field === 3 && f.varint !== undefined) us.interim = f.varint !== 0n;
             }
             out.userSpeech = us;
+            frameTypes.push("user_speech");
           }
           break;
         case 9:
           out.clearAudio = true;
+          frameTypes.push("clear_audio");
           break;
         case 10:
           if (sf.bytes) {
@@ -1866,10 +2001,20 @@ export function decodeStreamVoiceResponse(buf: Uint8Array): DecodedStreamVoiceRe
               else if (f.field === 3 && f.fixed64) at.playbackSpeed = readFloat64(f.fixed64);
             }
             out.audioTiming = at;
+            frameTypes.push("audio_timing");
           }
           break;
+        case 11:
+          frameTypes.push("ask_question_progress");
+          break;
         case 12:
-          if (sf.varint !== undefined) out.ackMicSeq = sf.varint;
+          if (sf.varint !== undefined) {
+            out.ackMicSeq = sf.varint;
+            frameTypes.push("ack_mic_seq");
+          }
+          break;
+        default:
+          frameTypes.push(`field_${sf.field}`);
           break;
       }
     }

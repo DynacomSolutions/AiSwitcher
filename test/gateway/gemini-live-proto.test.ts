@@ -10,6 +10,7 @@ import {
   encodeGrpcFrame,
   encodeServerMessage,
   encodeStreamVoiceLanguageServerReply,
+  encodeStreamVoiceLanguageServerResponse,
   encodeStreamVoiceMicAudio,
   encodeStreamVoiceResponse,
   encodeStreamVoiceSetup,
@@ -19,6 +20,7 @@ import {
   readVarint,
   STREAM_VOICE_BACKEND_LOCAL,
   STREAM_VOICE_BACKEND_REMOTE_AICODE,
+  STREAM_VOICE_LS_METHOD,
   STREAM_VOICE_STATE,
   WireType,
 } from "../../src/gateway/gemini-live-proto.ts";
@@ -487,8 +489,14 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
       cascadeId: "casc-SYNTHETIC_FIXTURE",
       voice: "Zephyr",
       sampleRateHertz: 16_000,
+      planModel: 42,
       playbackSpeed: 1.0,
       sendsUserTranscript: false,
+      runtimeEnvironment: {
+        host: "antigravity_app",
+        binary: "antigravity",
+        os: "linux",
+      },
       clientVersion: "2.39.0",
       languageServerVersion: "2.39.0",
       backend: STREAM_VOICE_BACKEND_LOCAL,
@@ -501,7 +509,13 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
       cascadeId: "casc-SYNTHETIC_FIXTURE",
       voice: "Zephyr",
       sampleRateHertz: 16_000,
+      planModel: 42,
       playbackSpeed: 1.0,
+      runtimeEnvironment: {
+        host: "antigravity_app",
+        binary: "antigravity",
+        os: "linux",
+      },
       clientVersion: "2.39.0",
       languageServerVersion: "2.39.0",
       backend: STREAM_VOICE_BACKEND_LOCAL,
@@ -519,13 +533,17 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     const utDecoded = decodeStreamVoiceRequest(encodeStreamVoiceUserTranscript("hello there", true));
     expect(utDecoded.userTranscript).toEqual({ text: "hello there", isFinal: true });
 
+    const lsRespDecoded = decodeStreamVoiceRequest(encodeStreamVoiceLanguageServerResponse(42, new Uint8Array([1, 2])));
+    expect(lsRespDecoded.languageServerReply).toEqual({ callId: 42, response: new Uint8Array([1, 2]) });
+
     const lsDecoded = decodeStreamVoiceRequest(encodeStreamVoiceLanguageServerReply(42, 0));
-    expect(lsDecoded.languageServerReply).toEqual({ callId: 42 });
+    expect(lsDecoded.languageServerReply).toEqual({ callId: 42, hasEnd: true });
 
     const audioOut = new Uint8Array([9, 8, 7, 6]);
     const respBytes = encodeStreamVoiceResponse({
       voiceAudio: audioOut,
       status: { state: STREAM_VOICE_STATE.LISTENING, cascadeId: "casc-SYNTHETIC_FIXTURE" },
+      languageServerCall: { callId: 9, method: STREAM_VOICE_LS_METHOD.GET_CASCADE_MODEL_CONFIG_DATA },
       voiceTranscript: { text: "hi back", seq: 1, audioMs: 420 },
       userSpeech: { text: "hello", seq: 1, interim: false },
       clearAudio: true,
@@ -540,6 +558,16 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     expect(decodedResp.clearAudio).toBe(true);
     expect(decodedResp.audioTiming).toEqual({ seq: 1, audioMs: 420, playbackSpeed: 1.0 });
     expect(decodedResp.ackMicSeq).toBe(7n);
+    expect(decodedResp.frameTypes).toEqual([
+      "voice_audio",
+      "status:LISTENING",
+      "ls_call:GET_CASCADE_MODEL_CONFIG_DATA",
+      "voice_transcript",
+      "user_speech",
+      "clear_audio",
+      "audio_timing",
+      "ack_mic_seq",
+    ]);
   });
 
   test("decodeGrpcStatusDetails extracts google.rpc.ErrorInfo reasons and tolerates malformed input", () => {
