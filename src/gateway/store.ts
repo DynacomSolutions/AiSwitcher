@@ -6,7 +6,7 @@ import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, uniqueProject } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -529,19 +529,39 @@ export class MemoryGatewayStore implements GatewayStore {
   }
 
   private sessionProjects = new Map<string, string>();
+  private sessionRecords: Array<{ provider: string; sessionKey: string; identity: string | null; pool: string | null; project: string; startMs?: number; endMs?: number; committedBytes: number }> = [];
 
   /** Records a session's project or cwd for the project daily fallback (parity with `ais_session_file` in Postgres). */
-  putSessionProject(provider: string, sessionKey: string, meta: { project?: string | null; cwd?: string | null }): void {
+  putSessionProject(
+    provider: string,
+    sessionKey: string,
+    meta: { project?: string | null; cwd?: string | null; identity?: string | null; pool?: string | null; startedAt?: string; updatedAt?: string; committedBytes?: number },
+  ): void {
     const label = projectLabelFromSession(meta.project, meta.cwd);
     const key = `${provider}\u0000${sessionKey}`;
-    if (label) this.sessionProjects.set(key, label);
-    else this.sessionProjects.delete(key);
+    if (label) {
+      this.sessionProjects.set(key, label);
+      const startMs = meta.startedAt ? Date.parse(meta.startedAt) : meta.updatedAt ? Date.parse(meta.updatedAt) : undefined;
+      const endMs = meta.updatedAt ? Date.parse(meta.updatedAt) : startMs;
+      this.sessionRecords.push({
+        provider,
+        sessionKey,
+        identity: meta.identity ?? null,
+        pool: meta.pool ?? null,
+        project: label,
+        ...(startMs !== undefined ? { startMs } : {}),
+        ...(endMs !== undefined ? { endMs } : {}),
+        committedBytes: meta.committedBytes ?? 0,
+      });
+    } else {
+      this.sessionProjects.delete(key);
+    }
   }
 
-  private archiveFiles: Array<{ tool: string; identity: string; projectKey: string; detectedProject?: string; sessionId: string; generation: number; firstMs: number; lastMs: number }> = [];
+  private archiveFiles: Array<{ tool: string; identity: string; projectKey: string; detectedProject?: string; sessionId: string; generation: number; firstMs: number; lastMs: number; shippedBytes: number }> = [];
 
   /** Records a transcript archive file (parity with `ais_transcript_file` in Postgres) for the archive rule of `transcript-project.ts`. */
-  putArchiveFile(f: { tool: string; identity: string; projectKey: string; detectedProject?: string; sessionId: string; generation?: number; firstEventAt: string; lastEventAt: string }): void {
+  putArchiveFile(f: { tool: string; identity: string; projectKey: string; detectedProject?: string; sessionId: string; generation?: number; firstEventAt: string; lastEventAt: string; shippedBytes?: number }): void {
     this.archiveFiles.push({
       tool: f.tool,
       identity: f.identity,
@@ -551,6 +571,7 @@ export class MemoryGatewayStore implements GatewayStore {
       generation: f.generation ?? 0,
       firstMs: Date.parse(f.firstEventAt),
       lastMs: Date.parse(f.lastEventAt),
+      shippedBytes: f.shippedBytes ?? 0,
     });
   }
 
@@ -570,8 +591,16 @@ export class MemoryGatewayStore implements GatewayStore {
     let lastTs = "";
     const known = new Set<string>();
     const ledgerSessionSets = new Map<string, Set<string>>();
+    const ownIds = new Map<string, Set<string>>();
     for (const r of this.usage) {
-      if (r.status === "ok" && r.project && r.project !== "") {
+      if (r.status !== "ok") continue;
+      let ids = ownIds.get(r.provider);
+      if (!ids) {
+        ids = new Set<string>();
+        ownIds.set(r.provider, ids);
+      }
+      ids.add(r.identity);
+      if (r.project && r.project !== "") {
         known.add(r.project);
         if (r.sessionKey) {
           const sk = `${r.provider}\u0000${r.sessionKey}`;
@@ -585,16 +614,73 @@ export class MemoryGatewayStore implements GatewayStore {
       }
     }
     const ledgerSessionProjects = new Map<string, string>();
-    for (const [sk, set] of ledgerSessionSets) if (set.size === 1) ledgerSessionProjects.set(sk, [...set][0]!);
-    for (const label of this.sessionProjects.values()) known.add(label);
-    for (const f of this.archiveFiles) if (f.detectedProject) known.add(f.detectedProject);
+    const knownSessions = new Set<string>();
+    for (const [sk, set] of ledgerSessionSets) {
+      if (set.size === 1) ledgerSessionProjects.set(sk, [...set][0]!);
+      else if (set.size > 1) knownSessions.add(sk);
+    }
+    for (const [sk, label] of this.sessionProjects) {
+      known.add(label);
+      knownSessions.add(sk);
+    }
+    for (const f of this.archiveFiles) {
+      if (f.detectedProject) known.add(f.detectedProject);
+      knownSessions.add(`${f.tool}\u0000${f.sessionId}`);
+    }
     const effectiveArchiveKey = (f: { projectKey: string; detectedProject?: string }): string | undefined =>
       f.detectedProject && f.detectedProject !== "" ? f.detectedProject : f.projectKey !== "_" ? f.projectKey : undefined;
     const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && effectiveArchiveKey(f) !== undefined);
-    const resolvedProject = (r: UsageRow): string | undefined => {
+
+    const activities: WindowActivity[] = [];
+    for (const s of this.sessionRecords) {
+      if (s.startMs === undefined || s.endMs === undefined) continue;
+      activities.push({
+        provider: s.provider,
+        identity: s.identity,
+        pool: s.pool,
+        projectKey: s.project,
+        startMs: s.startMs,
+        endMs: s.endMs,
+        weight: s.committedBytes,
+      });
+    }
+    for (const f of archive) {
+      const key = effectiveArchiveKey(f);
+      if (!key) continue;
+      activities.push({
+        provider: f.tool,
+        identity: f.identity,
+        pool: null,
+        projectKey: key,
+        startMs: f.firstMs,
+        endMs: f.lastMs,
+        weight: f.shippedBytes,
+      });
+    }
+    const bucketMap = new Map<string, WindowBucket>();
+    for (const r of this.usage) {
+      if (r.status !== "ok" || (r.project && r.project !== "")) continue;
+      if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) continue;
+      const tsMs = Date.parse(r.ts);
+      const bucketMs = Math.floor(tsMs / 3_600_000) * 3_600_000;
+      const dayStr = dayOf.format(new Date(tsMs));
+      const dayStartMs = Date.parse(`${dayStr}T00:00:00Z`);
+      const dayEndMs = dayStartMs + 86_400_000;
+      const bk = `${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}`;
+      if (!bucketMap.has(bk)) {
+        bucketMap.set(bk, { provider: r.provider, identity: r.identity, bucketMs, bucketIso: new Date(bucketMs).toISOString(), day: dayStr, dayStartMs, dayEndMs });
+      }
+    }
+    const windowProjects = new Map<string, string>();
+    for (const w of resolveWindowProjects([...bucketMap.values()], activities, known, ownIds)) {
+      windowProjects.set(`${w.provider}\u0000${w.identity}\u0000${Date.parse(w.bucket)}\u0000${w.day ?? ""}`, w.project);
+    }
+
+    const resolveExact = (r: UsageRow): string | undefined => {
       if (r.project && r.project !== "") return r.project;
       if (r.sessionKey) {
-        const fromSession = this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
+        const sk = `${r.provider}\u0000${r.sessionKey}`;
+        const fromSession = this.sessionProjects.get(sk);
         if (fromSession) return fromSession;
         const file = archive
           .filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey)
@@ -602,15 +688,59 @@ export class MemoryGatewayStore implements GatewayStore {
         const key = file ? effectiveArchiveKey(file) : undefined;
         const fromArchive = key ? decodeProjectKey(key, known) : undefined;
         if (fromArchive) return fromArchive;
-        return ledgerSessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
+        const fromLedger = ledgerSessionProjects.get(sk);
+        if (fromLedger) return fromLedger;
       }
+      return undefined;
+    };
+
+    const resolvePrimary = (r: UsageRow, exact: string | undefined): string | undefined => {
+      if (exact) return exact;
+      if (r.sessionKey && knownSessions.has(`${r.provider}\u0000${r.sessionKey}`)) return undefined;
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
-      const hourStart = Math.floor(Date.parse(r.ts) / 3_600_000) * 3_600_000;
-      const keys = archive
-        .filter((f) => f.tool === r.provider && f.identity === r.identity && f.firstMs < hourStart + 3_600_000 && f.lastMs >= hourStart)
-        .map((f) => effectiveArchiveKey(f)!)
-        .filter(Boolean);
-      return keys.length > 0 ? uniqueProject(new Set(keys), known) : undefined;
+      const tsMs = Date.parse(r.ts);
+      const bucketMs = Math.floor(tsMs / 3_600_000) * 3_600_000;
+      const dayStr = dayOf.format(new Date(tsMs));
+      return windowProjects.get(`${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}`);
+    };
+
+    const primaryByRow = new Map<UsageRow, string | undefined>();
+    const appIdentityCounts = new Map<string, Array<{ project: string; weight: number }>>();
+    const appCounts = new Map<string, Array<{ project: string; weight: number }>>();
+    for (const r of this.usage) {
+      if (r.status !== "ok") continue;
+      const exact = resolveExact(r);
+      const proj = resolvePrimary(r, exact);
+      primaryByRow.set(r, proj);
+      if (exact && r.app) {
+        const day = dayOf.format(new Date(r.ts));
+        const aik = `${day}\u0000${r.provider}\u0000${r.identity}\u0000${r.app}`;
+        const ak = `${day}\u0000${r.provider}\u0000${r.app}`;
+        (appIdentityCounts.get(aik) ?? (appIdentityCounts.set(aik, []), appIdentityCounts.get(aik)!)).push({ project: exact, weight: 1 });
+        (appCounts.get(ak) ?? (appCounts.set(ak, []), appCounts.get(ak)!)).push({ project: exact, weight: 1 });
+      }
+    }
+    const appIdentityDayProject = new Map<string, string>();
+    for (const [k, list] of appIdentityCounts) {
+      const winner = dominantWeightedProject(list);
+      if (winner) appIdentityDayProject.set(k, winner);
+    }
+    const appDayProject = new Map<string, string>();
+    for (const [k, list] of appCounts) {
+      const unique = new Set(list.map((e) => e.project));
+      if (unique.size === 1) appDayProject.set(k, unique.values().next().value!);
+    }
+
+    const resolvedProject = (r: UsageRow): string | undefined => {
+      const primary = primaryByRow.get(r);
+      if (primary) return primary;
+      if (r.sessionKey) return undefined;
+      if (!r.app) return undefined;
+      const day = dayOf.format(new Date(r.ts));
+      return (
+        appIdentityDayProject.get(`${day}\u0000${r.provider}\u0000${r.identity}\u0000${r.app}`) ??
+        appDayProject.get(`${day}\u0000${r.provider}\u0000${r.app}`)
+      );
     };
     // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
     const perDay = new Map<string, Map<string, number>>();

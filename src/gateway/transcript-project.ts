@@ -126,6 +126,142 @@ export function uniqueProject(keys: Iterable<string>, known: Iterable<string> = 
   return only;
 }
 
+export interface WindowBucket {
+  provider: string;
+  identity: string;
+  bucketMs: number;
+  bucketIso: string;
+  day?: string;
+  dayStartMs: number;
+  dayEndMs: number;
+}
+
+export interface WindowActivity {
+  provider: string;
+  identity: string | null;
+  pool?: string | null;
+  projectKey: string;
+  startMs: number;
+  endMs: number;
+  /** Transcript activity weight (committed_bytes or shipped_bytes). */
+  weight: number;
+}
+
+export interface ResolvedWindowProject {
+  provider: string;
+  identity: string;
+  bucket: string;
+  day?: string;
+  project: string;
+}
+
+/**
+ * Picks one deterministic project from weighted active transcripts:
+ *  - One distinct project always wins (even when weight is 0).
+ *  - Multiple projects pick the strict leader by summed weight; a tie stays undefined (ambiguous).
+ */
+export function dominantWeightedProject(entries: ReadonlyArray<{ project: string; weight: number }>): string | undefined {
+  if (entries.length === 0) return undefined;
+  const totals = new Map<string, number>();
+  for (const e of entries) {
+    totals.set(e.project, (totals.get(e.project) ?? 0) + Math.max(0, e.weight));
+  }
+  if (totals.size === 1) return totals.keys().next().value;
+  let bestProj: string | undefined;
+  let bestWeight = -1;
+  let tied = false;
+  for (const [proj, w] of totals) {
+    if (w > bestWeight) {
+      bestProj = proj;
+      bestWeight = w;
+      tied = false;
+    } else if (w === bestWeight) {
+      tied = true;
+    }
+  }
+  return !tied && bestWeight > 0 ? bestProj : undefined;
+}
+
+/**
+ * Resolves active-transcript window projects for unattributed `(provider, identity, hour)` buckets.
+ *
+ * Priority per bucket:
+ *  1. Same `(provider, identity)` overlapping `[bucket, bucket + 1h)` (returns undefined on tied ambiguity).
+ *  2. Same `(provider, identity)` overlapping `[dayStart, dayEnd)` when no transcript overlapped the hour.
+ *  3. Pool / shared-identity transcripts for the same `provider` (all transcripts for `gemini`, or rows with
+ *     `pool` set / null `identity` / an identity that does not belong to another account's own usage):
+ *     first overlapping the hour, then overlapping the day.
+ * Never fabricates a project when no matching transcript exists.
+ */
+export function resolveWindowProjects(
+  buckets: ReadonlyArray<WindowBucket>,
+  activities: ReadonlyArray<WindowActivity>,
+  known: Iterable<string> = [],
+  ownIdentitiesByProvider: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
+): ResolvedWindowProject[] {
+  if (buckets.length === 0 || activities.length === 0) return [];
+  const knownList = [...known];
+  type Decoded = { identity: string | null; pool: string | null; project: string; startMs: number; endMs: number; weight: number };
+  const byProvider = new Map<string, Decoded[]>();
+  for (const a of activities) {
+    if (!Number.isFinite(a.startMs) || !Number.isFinite(a.endMs)) continue;
+    const project = decodeProjectKey(a.projectKey, knownList);
+    if (!project) continue;
+    let list = byProvider.get(a.provider);
+    if (!list) {
+      list = [];
+      byProvider.set(a.provider, list);
+    }
+    const startMs = Math.min(a.startMs, a.endMs);
+    const endMs = Math.max(a.startMs, a.endMs);
+    list.push({ identity: a.identity, pool: a.pool ?? null, project, startMs, endMs, weight: Math.max(0, a.weight) });
+  }
+  const overlaps = (a: Decoded, lo: number, hi: number): boolean => a.startMs < hi && a.endMs >= lo;
+  const out: ResolvedWindowProject[] = [];
+  for (const b of buckets) {
+    const list = byProvider.get(b.provider);
+    if (!list || list.length === 0) continue;
+    const hourEndMs = b.bucketMs + 3_600_000;
+    let resolved: string | undefined;
+
+    const sameIdHour = list.filter((a) => a.identity === b.identity && overlaps(a, b.bucketMs, hourEndMs));
+    if (sameIdHour.length > 0) {
+      resolved = dominantWeightedProject(sameIdHour);
+    } else {
+      const sameIdDay = list.filter((a) => a.identity === b.identity && overlaps(a, b.dayStartMs, b.dayEndMs));
+      if (sameIdDay.length > 0) {
+        resolved = dominantWeightedProject(sameIdDay);
+      } else {
+        const ownIds = ownIdentitiesByProvider.get(b.provider);
+        const poolEligible = (a: Decoded): boolean =>
+          b.provider === "gemini" ||
+          (a.pool !== null && a.pool !== "") ||
+          a.identity === null ||
+          a.identity === "" ||
+          !(ownIds?.has(a.identity) ?? false);
+        const poolHour = list.filter((a) => poolEligible(a) && overlaps(a, b.bucketMs, hourEndMs));
+        if (poolHour.length > 0) {
+          resolved = dominantWeightedProject(poolHour);
+        } else {
+          const poolDay = list.filter((a) => poolEligible(a) && overlaps(a, b.dayStartMs, b.dayEndMs));
+          if (poolDay.length > 0) resolved = dominantWeightedProject(poolDay);
+        }
+      }
+    }
+
+    if (resolved) {
+      out.push({
+        provider: b.provider,
+        identity: b.identity,
+        bucket: b.bucketIso,
+        ...(b.day !== undefined ? { day: b.day } : {}),
+        project: resolved,
+      });
+    }
+  }
+  return out;
+}
+
 /** All providers whose transcript archive `project_key` (when not `_`) can carry a folder or project label. */
 export const ARCHIVE_PROJECT_TOOLS: readonly string[] = [
   "claude",

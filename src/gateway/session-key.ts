@@ -24,7 +24,7 @@ import { validProjectLabel } from "../shared/project-label.ts";
  */
 
 const OPENCODE_SESSION_ID_HEADER = "x-opencode-session-id";
-const SESSION_HEADERS = ["x-claude-code-session-id", OPENCODE_SESSION_ID_HEADER, "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id"] as const;
+const SESSION_HEADERS = ["x-claude-code-session-id", OPENCODE_SESSION_ID_HEADER, "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id", "x-kimi-session-id", "x-conversation-id"] as const;
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
@@ -206,16 +206,17 @@ export interface GeminiBodyMetadata {
 }
 
 const USER_INFO_BLOCK = /<user_information>([\s\S]*?)<\/user_information>/u;
-const CMD_WORKING_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Command |Current |Primary )?Working Directory:[ \t]*(\/[^\r\n]+)/imu;
-const WORKSPACE_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Workspace(?: Root| Path)?|Project Root|Repository Root|Root Directory):[ \t]*(\/[^\r\n]+)/imu;
-const XML_CWD = /<cwd>(\/[^<\r\n]+)<\/cwd>/iu;
-const ACTIVE_WORKSPACE_FIRST = /^[ \t]*(?:[-*][ \t]+)?Active Workspaces:[ \t]*\r?\n[ \t]*-[ \t]*(\/[^\r\n]+)/imu;
-const REPO_LINE = /^[ \t]*(?:[-*][ \t]+)?Repo:[ \t]*([^\s()]+)/imu;
-const RULE_OR_MD_PATH = /(?:<RULE\[|Contents of |# AGENTS\.md instructions for )(\/[^\]\r\n"']+)/iu;
+const CMD_WORKING_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:(?:Command |Current |Primary |Project )?(?:Working )?Directory|cwd):[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
+const PROSE_WORKING_DIR = /(?:The )?(?:user's )?(?:current )?working directory is:?[ \t]*[`"']?(\/[^\r\n`"']+)/iu;
+const WORKSPACE_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Workspace(?: Root| Path| Directory)?|Project Root|Repository Root|Root Directory|Repo Root):[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
+const XML_CWD = /<(?:cwd|working_directory|workspace)>[\s`"']*(\/[^<\r\n]+)<\/(?:cwd|working_directory|workspace)>/iu;
+const ACTIVE_WORKSPACE_FIRST = /^[ \t]*(?:[-*][ \t]+)?Active Workspaces:[ \t]*\r?\n[ \t]*-[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
+const REPO_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:Repo|Repository|Project):[ \t]*[`"']?([^\s()`"']+)/imu;
+const RULE_OR_MD_PATH = /(?:<RULE\[|Contents of |# AGENTS\.md instructions for )[`"']?(\/[^\]\r\n"']+)/iu;
 const CONVERSATION_ID = /^[ \t]*(?:[-*][ \t]+)?Conversation ID:[ \t]*([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\b/im;
 
 function cleanCapturedPath(raw: string): string {
-  return raw.trim().replace(/\s+\(.*$/u, "").replace(/[`"']+$/u, "").trim();
+  return raw.trim().replace(/\s+\(.*$/u, "").replace(/[.,;:`"']+$/u, "").trim();
 }
 
 function textFromContent(container: unknown): string {
@@ -238,7 +239,7 @@ function textFromContent(container: unknown): string {
 }
 
 function projectFromSystemScope(scope: string): string | undefined {
-  for (const re of [CMD_WORKING_DIR, WORKSPACE_DIR, XML_CWD, ACTIVE_WORKSPACE_FIRST, RULE_OR_MD_PATH]) {
+  for (const re of [CMD_WORKING_DIR, PROSE_WORKING_DIR, WORKSPACE_DIR, XML_CWD, ACTIVE_WORKSPACE_FIRST, RULE_OR_MD_PATH]) {
     const m = re.exec(scope)?.[1];
     if (!m) continue;
     const proj = validProjectLabel(projectFromCwd(cleanCapturedPath(m)));
@@ -246,7 +247,7 @@ function projectFromSystemScope(scope: string): string | undefined {
   }
   const repo = REPO_LINE.exec(scope)?.[1];
   if (repo) {
-    const proj = validProjectLabel(repo);
+    const proj = validProjectLabel(repo.replace(/[.,;:`"']+$/u, ""));
     if (proj) return proj;
   }
   return undefined;
@@ -347,6 +348,8 @@ export function systemProjectFromBody(bytes: Uint8Array): string | undefined {
   try {
     const body = JSON.parse(new TextDecoder().decode(bytes)) as {
       system?: unknown;
+      system_prompt?: unknown;
+      systemPrompt?: unknown;
       instructions?: unknown;
       systemInstruction?: unknown;
       system_instruction?: unknown;
@@ -357,6 +360,8 @@ export function systemProjectFromBody(bytes: Uint8Array): string | undefined {
     const chunks: string[] = [];
     for (const candidate of [
       body.system,
+      body.system_prompt,
+      body.systemPrompt,
       body.instructions,
       body.request?.systemInstruction,
       body.request?.system_instruction,
@@ -372,7 +377,8 @@ export function systemProjectFromBody(bytes: Uint8Array): string | undefined {
         if (!item || typeof item !== "object") continue;
         const role = (item as { role?: unknown }).role;
         if (role !== "system" && role !== "developer") continue;
-        const t = textFromContent((item as { content?: unknown }).content);
+        const rec = item as { content?: unknown; parts?: unknown };
+        const t = textFromContent(rec.content ?? rec.parts);
         if (t) chunks.push(t);
       }
     }
@@ -383,18 +389,180 @@ export function systemProjectFromBody(bytes: Uint8Array): string | undefined {
   }
 }
 
+/** Reads a JSON string token starting at `raw[pos] === '"'`, returning its decoded value and next index, or undefined if truncated/invalid. */
+function readJsonStringToken(raw: string, pos: number): { value: string; end: number } | undefined {
+  if (raw[pos] !== '"') return undefined;
+  let i = pos + 1;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      try {
+        return { value: JSON.parse(raw.slice(pos, i + 1)) as string, end: i + 1 };
+      } catch {
+        return undefined;
+      }
+    }
+    i++;
+  }
+  return undefined;
+}
+
+/** Reads the top-level `"role"` property of a truncated JSON object slice, or undefined when unknown or nested. */
+function topLevelRoleOfTruncatedObject(slice: string): string | undefined {
+  let i = 1;
+  const skipWs = () => {
+    while (i < slice.length && (slice[i] === " " || slice[i] === "\t" || slice[i] === "\r" || slice[i] === "\n")) i++;
+  };
+  while (i < slice.length) {
+    skipWs();
+    if (i >= slice.length || slice[i] === "}") return undefined;
+    const key = readJsonStringToken(slice, i);
+    if (!key) return undefined;
+    i = key.end;
+    skipWs();
+    if (slice[i] !== ":") return undefined;
+    i++;
+    skipWs();
+    if (i >= slice.length) return undefined;
+    if (key.value === "role") {
+      return readJsonStringToken(slice, i)?.value;
+    }
+    const c = slice[i];
+    if (c === '"') {
+      const str = readJsonStringToken(slice, i);
+      if (!str) return undefined;
+      i = str.end;
+    } else if (c === "{" || c === "[") {
+      let depth = 0;
+      let inStr = false;
+      while (i < slice.length) {
+        const ch = slice[i];
+        if (inStr) {
+          if (ch === "\\") {
+            i += 2;
+            continue;
+          }
+          if (ch === '"') inStr = false;
+        } else if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{" || ch === "[") {
+          depth++;
+        } else if (ch === "}" || ch === "]") {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      if (depth !== 0) return undefined;
+    } else {
+      while (i < slice.length && slice[i] !== "," && slice[i] !== "}") i++;
+    }
+    skipWs();
+    if (slice[i] === ",") {
+      i++;
+      continue;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
- * Best-effort project label from the leading bytes (`head`) of a streamed non-Gemini request body.
- * Reads only `"system"` or `"instructions"` before `"messages"` / `"input"` / `"contents"`. Never throws.
+ * Extracts project text only from leading `"role": "system"|"developer"` objects in `"messages"` / `"input"`.
+ * Stops immediately on any non-system/developer object, non-object item, parse error, or truncated object whose top-level role is unknown.
+ */
+function leadingSystemProjectFromMessages(raw: string): string | undefined {
+  const m = /"(?:messages|input)"\s*:\s*\[/.exec(raw);
+  if (!m) return undefined;
+  let i = m.index + m[0].length;
+  const skipWs = () => {
+    while (i < raw.length && (raw[i] === " " || raw[i] === "\t" || raw[i] === "\r" || raw[i] === "\n")) i++;
+  };
+  const chunks: string[] = [];
+  while (i < raw.length) {
+    skipWs();
+    if (i >= raw.length || raw[i] === "]") break;
+    if (raw[i] !== "{") break;
+    const objStart = i;
+    let depth = 0;
+    let inStr = false;
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (inStr) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    const objSlice = raw.slice(objStart, i);
+    if (depth === 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(objSlice);
+      } catch {
+        break;
+      }
+      if (!parsed || typeof parsed !== "object") break;
+      const role = (parsed as { role?: unknown }).role;
+      if (role !== "system" && role !== "developer") break;
+      const rec = parsed as { content?: unknown; parts?: unknown };
+      const t = textFromContent(rec.content ?? rec.parts);
+      if (t) chunks.push(t);
+    } else {
+      const role = topLevelRoleOfTruncatedObject(objSlice);
+      if (role === "system" || role === "developer") {
+        chunks.push(unescapeJsonSlice(objSlice));
+      }
+      break;
+    }
+    skipWs();
+    if (raw[i] === ",") {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (chunks.length === 0) return undefined;
+  return metadataFromSystemText(chunks.join("\n")).project;
+}
+
+/**
+ * Best-effort project label from the leading bytes (`head`) of a streamed request body.
+ * Reads `"system"` / `"system_prompt"` / `"systemPrompt"` / `"instructions"` before `"messages"` / `"input"` / `"contents"`,
+ * or leading `"role": "system"|"developer"` items inside `"messages"` / `"input"` strictly before any user/assistant/tool item.
+ * Never throws.
  */
 export function systemProjectFromHead(head: Uint8Array): string | undefined {
   if (head.length === 0) return undefined;
   const raw = new TextDecoder().decode(head);
   const stopIdx = raw.search(/"(?:messages|input|contents)"\s*:/);
   const before = stopIdx >= 0 ? raw.slice(0, stopIdx) : raw;
-  const sysIdx = before.search(/"(?:system|instructions)"\s*:/);
-  if (sysIdx < 0) return undefined;
-  return metadataFromSystemText(unescapeJsonSlice(before.slice(sysIdx))).project;
+  const sysIdx = before.search(/"(?:system|system_prompt|systemPrompt|instructions)"\s*:/);
+  if (sysIdx >= 0) {
+    const found = metadataFromSystemText(unescapeJsonSlice(before.slice(sysIdx))).project;
+    if (found) return found;
+  }
+  return leadingSystemProjectFromMessages(raw);
 }
 
 /**

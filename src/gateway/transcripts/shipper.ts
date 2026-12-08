@@ -119,13 +119,27 @@ export function safeError(err: unknown): string {
 
 const trackKey = (r: { tool: string; identity: string; projectKey: string; sessionId: string }): string => `${r.tool}\u0000${r.identity}\u0000${r.projectKey}\u0000${r.sessionId}`;
 
-/** The time of the first line that has a `timestamp`, `created_at` or `createdAt` (Claude, Codex and Antigravity/Gemini). */
+/** The time of the first line that has a `timestamp`, `created_at`, `createdAt`, `updated_at`, `updatedAt`, or `ts`. */
 function eventTimeOf(lines: string[]): number | null {
   for (const line of lines) {
-    if (!line.includes("\"timestamp\"") && !line.includes("\"created_at\"") && !line.includes("\"createdAt\"")) continue;
+    if (
+      !line.includes("\"timestamp\"") &&
+      !line.includes("\"created_at\"") &&
+      !line.includes("\"createdAt\"") &&
+      !line.includes("\"updated_at\"") &&
+      !line.includes("\"updatedAt\"") &&
+      !line.includes("\"ts\"")
+    ) continue;
     try {
-      const obj = JSON.parse(line) as { timestamp?: unknown; created_at?: unknown; createdAt?: unknown };
-      const t = obj.timestamp ?? obj.created_at ?? obj.createdAt;
+      const obj = JSON.parse(line) as {
+        timestamp?: unknown;
+        created_at?: unknown;
+        createdAt?: unknown;
+        updated_at?: unknown;
+        updatedAt?: unknown;
+        ts?: unknown;
+      };
+      const t = obj.timestamp ?? obj.created_at ?? obj.createdAt ?? obj.updated_at ?? obj.updatedAt ?? obj.ts;
       const ms = typeof t === "string" || typeof t === "number" ? new Date(t).getTime() : NaN;
       if (Number.isFinite(ms) && ms > 0 && ms < 4_102_444_800_000) return ms;
     } catch {
@@ -168,12 +182,40 @@ function projectFromStructuredEntry(obj: Record<string, unknown>): string | unde
   return undefined;
 }
 
+function collectToolCallPaths(tc: unknown, toolCallCounts: Map<string, number>): void {
+  if (!tc || typeof tc !== "object") return;
+  const obj = tc as { args?: unknown; arguments?: unknown; function?: { arguments?: unknown } };
+  let argsObj: Record<string, unknown> | undefined;
+  if (obj.args && typeof obj.args === "object" && !Array.isArray(obj.args)) {
+    argsObj = obj.args as Record<string, unknown>;
+  } else {
+    const rawArgs = obj.arguments ?? obj.function?.arguments;
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      argsObj = rawArgs as Record<string, unknown>;
+    } else if (typeof rawArgs === "string" && rawArgs.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) argsObj = parsed as Record<string, unknown>;
+      } catch {
+        // Ignore malformed JSON arguments.
+      }
+    }
+  }
+  if (!argsObj) return;
+  for (const k of TOOL_PATH_ARG_KEYS) {
+    const pth = unquoteArgValue(argsObj[k]);
+    if (!pth) continue;
+    const p = validProjectLabel(projectFromCwd(pth));
+    if (p) toolCallCounts.set(p, (toolCallCounts.get(p) ?? 0) + 1);
+  }
+}
+
 /**
  * Extracts a lower-case `org/repo` project label from the plaintext bytes of a transcript part, or undefined.
  * Priority: structured `cwd`/`project` fields, explicit workspace headers (`Working directory:`, `Active Workspaces:`, `<cwd>`),
- * and for Gemini Antigravity transcripts, canonical repository paths in `tool_calls` args or unambiguous `content` paths.
+ * and canonical repository paths in `tool_calls` args or unambiguous `content` paths.
  */
-export function detectProjectFromTranscriptBytes(tool: string, plain: Uint8Array): string | undefined {
+export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Array): string | undefined {
   if (plain.byteLength === 0) return undefined;
   const slice = plain.byteLength <= PROJECT_SCAN_BYTES ? plain : plain.subarray(0, PROJECT_SCAN_BYTES);
   const lines = new TextDecoder().decode(slice).split("\n");
@@ -197,29 +239,20 @@ export function detectProjectFromTranscriptBytes(tool: string, plain: Uint8Array
       const found = projectFromStructuredEntry(nested as Record<string, unknown>);
       if (found) return found;
     }
-    if (typeof entry.content === "string" && entry.content.length > 0) {
-      const fromHeader = metadataFromSystemText(entry.content).project;
+    const msg = entry.message && typeof entry.message === "object" && !Array.isArray(entry.message) ? (entry.message as Record<string, unknown>) : undefined;
+    const textCandidates = [entry.content, msg?.content, (entry.payload as { content?: unknown } | undefined)?.content];
+    for (const rawText of textCandidates) {
+      if (typeof rawText !== "string" || rawText.length === 0) continue;
+      const fromHeader = metadataFromSystemText(rawText).project;
       if (fromHeader) return fromHeader;
-      if (tool === "gemini") {
-        for (const m of entry.content.matchAll(CANONICAL_REPO_PATH_RE)) {
-          const p = validProjectLabel(projectFromCwd(m[0]));
-          if (p) contentProjects.add(p);
-        }
+      for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
+        const p = validProjectLabel(projectFromCwd(m[0]));
+        if (p) contentProjects.add(p);
       }
     }
-    if (tool === "gemini" && Array.isArray(entry.tool_calls)) {
-      for (const tc of entry.tool_calls) {
-        if (!tc || typeof tc !== "object") continue;
-        const args = (tc as { args?: unknown }).args;
-        if (!args || typeof args !== "object" || Array.isArray(args)) continue;
-        const rec = args as Record<string, unknown>;
-        for (const k of TOOL_PATH_ARG_KEYS) {
-          const pth = unquoteArgValue(rec[k]);
-          if (!pth) continue;
-          const p = validProjectLabel(projectFromCwd(pth));
-          if (p) toolCallCounts.set(p, (toolCallCounts.get(p) ?? 0) + 1);
-        }
-      }
+    const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : Array.isArray(msg?.tool_calls) ? msg.tool_calls : undefined;
+    if (calls) {
+      for (const tc of calls) collectToolCallPaths(tc, toolCallCounts);
     }
   }
   if (toolCallCounts.size === 1) return [...toolCallCounts.keys()][0];

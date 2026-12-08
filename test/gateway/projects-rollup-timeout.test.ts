@@ -80,7 +80,7 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession(null, null)).toBeUndefined();
   });
 
-  test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes, supports dot-prefixed repos, and uses bounded cross-day session lookback", () => {
+  test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes, supports dot-prefixed repos, and uses bounded cross-day session lookback and app-day fallback", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)'");
@@ -90,11 +90,76 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ledger_session_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("($2::date - 7)::timestamp AT TIME ZONE $1::text");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("($3::date + 1)::timestamp AT TIME ZONE $1::text");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("HAVING count(DISTINCT g.project) = 1");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, lsp.project, wp.project, '')");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("WHERE project_count = 1");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("known_sessions AS (");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_identity_day_projects AS (");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_day_projects AS (");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL THEN COALESCE(aidp.project, adp.project) ELSE NULL END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("AND wp.day = r.day");
   });
 
-  test("wide trail covers 14 days and migrations 0052 and 0053 add detected_project and rewind project rollup state", () => {
+  test("window_projects keys by local day in half-hour timezone (Asia/Kolkata) so one UTC hour spanning midnight never double-counts", async () => {
+    let capturedByHour: Array<{ provider: string; identity: string; bucket: string; day?: string; project: string }> = [];
+    const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03" }]);
+      if (text.includes("AS day_start")) {
+        // Asia/Kolkata (UTC+05:30): UTC hour 18:00Z spans 2026-12-03 (23:30-23:59 IST) and 2026-12-04 (00:00-00:29 IST).
+        return Promise.resolve([
+          {
+            provider: "gemini",
+            identity: "gem-1",
+            bucket: "2026-12-03T18:00:00.000Z",
+            day: "2026-12-03",
+            day_start: "2026-12-02T18:30:00.000Z",
+            day_end: "2026-12-03T18:30:00.000Z",
+          },
+          {
+            provider: "gemini",
+            identity: "gem-1",
+            bucket: "2026-12-03T18:00:00.000Z",
+            day: "2026-12-04",
+            day_start: "2026-12-03T18:30:00.000Z",
+            day_end: "2026-12-04T18:30:00.000Z",
+          },
+        ]);
+      }
+      if (text.includes("FROM ais_session_file f")) {
+        return Promise.resolve([
+          {
+            provider: "gemini",
+            identity: "agy-host",
+            pool: null,
+            project_key: "/srv/repositories/Acme/IstRepo",
+            start_ts: "2026-12-03T18:00:00.000Z",
+            end_ts: "2026-12-03T18:55:00.000Z",
+            weight: 10_000,
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    };
+    const tx = Object.assign(tag, {
+      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
+          capturedByHour = JSON.parse(String(vals[5])) as typeof capturedByHour;
+        }
+        return Promise.resolve([]);
+      },
+    });
+    const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+    await rollupProjectsDaily(sql, { zone: "Asia/Kolkata", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
+    expect(capturedByHour).toEqual([
+      { provider: "gemini", identity: "gem-1", bucket: "2026-12-03T18:00:00.000Z", day: "2026-12-03", project: "acme/istrepo" },
+      { provider: "gemini", identity: "gem-1", bucket: "2026-12-03T18:00:00.000Z", day: "2026-12-04", project: "acme/istrepo" },
+    ]);
+    const keys = new Set(capturedByHour.map((r) => `${r.provider}|${r.identity}|${r.bucket}|${r.day}`));
+    expect(keys.size).toBe(capturedByHour.length);
+  });
+
+  test("wide trail covers 14 days and migration 0054 indexes window lookups and rewinds full history", () => {
     expect(PROJECTS_ROLLUP_WIDE_TRAIL_DAYS).toBe(14);
     const m52 = readFileSync(new URL("../../src/gateway/migrations/0052_usage_projects_rebackfill_14d.sql", import.meta.url), "utf8");
     expect(m52).toContain("UPDATE gateway_usage_projects_state");
@@ -103,7 +168,57 @@ describe("session-based project attribution helpers", () => {
     expect(m53).toContain("UPDATE gateway_usage_projects_state");
     expect(m53).toContain("- 14");
     expect(m53).toContain("complete = false");
+    const m54 = readFileSync(new URL("../../src/gateway/migrations/0054_usage_projects_all_history_backfill.sql", import.meta.url), "utf8");
+    expect(m54).toContain("ais_transcript_file_tool_window");
+    expect(m54).toContain("ais_session_file_kind_window");
+    expect(m54).toContain("UPDATE gateway_usage_projects_state");
+    expect(m54).toContain("min(ts) AT TIME ZONE s.zone");
+    expect(m54).not.toContain("- 14");
+    expect(m54).toContain("complete = false");
     const serve = readFileSync(new URL("../../src/gateway/serve.ts", import.meta.url), "utf8");
     expect(serve).toContain("rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {})");
+  });
+
+  test("multi-month full-history backfill advances across 90 days in bounded chunks without stalling", async () => {
+    const writtenRanges: Array<[string, string]> = [];
+    let rolledThrough: string | null = "2026-09-01";
+    let completed = false;
+    const tag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve(rolledThrough ? [{ rolled_through: rolledThrough }] : []);
+      if (text.includes("INSERT INTO gateway_usage_projects_state")) {
+        rolledThrough = String(vals[1]);
+        return Promise.resolve([]);
+      }
+      if (text.includes("SET complete = true")) {
+        completed = true;
+        return Promise.resolve([]);
+      }
+      return Promise.resolve([]);
+    };
+    const tx = Object.assign(tag, {
+      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
+          writtenRanges.push([String(vals[1]), String(vals[2])]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+    const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+    const now = new Date("2026-12-08T07:00:00.000Z");
+    let ticks = 0;
+    let res = await rollupProjectsDaily(sql, { zone: "UTC", now, chunkDays: 7, maxChunks: 2 });
+    while (res.behind && ticks < 20) {
+      ticks += 1;
+      res = await rollupProjectsDaily(sql, { zone: "UTC", now, chunkDays: 7, maxChunks: 2 });
+    }
+    expect(res.behind).toBe(false);
+    expect(res.skipped).toBe(false);
+    expect(res.rolledThrough).toBe("2026-12-09");
+    expect(completed).toBe(true);
+    expect(writtenRanges[0]).toEqual(["2026-09-01", "2026-09-08"]);
+    expect(writtenRanges.at(-1)?.[1]).toBe("2026-12-09");
+    expect(writtenRanges.length).toBeGreaterThanOrEqual(14);
   });
 });

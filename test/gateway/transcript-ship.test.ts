@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { classifyTranscript, keySegment, partObjectKey, walkTranscripts, type TranscriptFile } from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
-import { detectProjectFromTranscriptBytes, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
+import { detectProjectFromTranscriptBytes, eventTimes, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
 import { AGE, CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, plainOfStored, ts, writeRel } from "./transcript-kit.ts";
 
 const roots: string[] = [];
@@ -528,5 +528,23 @@ describe("transcript shipper", () => {
     expect(shipper.health(10 * min).ok).toBe(true);
     expect(shipper.indexUp).toBe(false);
     expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_index_up{node="node-a"} 0');
+  });
+
+  test("detectProjectFromTranscriptBytes extracts project for Kimi and Grok tool calls and eventTimes reads ts", () => {
+    const kimiWire = [
+      JSON.stringify({ ts: "2026-12-06T10:00:00.000Z", message: { role: "assistant", tool_calls: [{ function: { name: "read_file", arguments: JSON.stringify({ path: "/srv/repositories/.worktrees/Acme/t3-h-0001/KimiProj/src/index.ts" }) } }] } }),
+      JSON.stringify({ ts: "2026-12-06T10:05:00.000Z", message: { role: "assistant", content: "Done." } }),
+    ].join("\n");
+    expect(detectProjectFromTranscriptBytes("kimi", new TextEncoder().encode(kimiWire))).toBe("acme/kimiproj");
+    expect(eventTimes(kimiWire)).toEqual({
+      first: Date.parse("2026-12-06T10:00:00.000Z"),
+      last: Date.parse("2026-12-06T10:05:00.000Z"),
+    });
+
+    const grokHistory = JSON.stringify({
+      updated_at: "2026-12-06T11:00:00.000Z",
+      payload: { content: "The current working directory is `/srv/repositories/Acme/.cluster`." },
+    });
+    expect(detectProjectFromTranscriptBytes("grok", new TextEncoder().encode(grokHistory))).toBe("acme/.cluster");
   });
 });
