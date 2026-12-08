@@ -1923,7 +1923,7 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
   );
   await sleep(200);
 
-  // Default desktop state: Stage + Voice chat open, T3 thread closed, 3 multi-agent auras rendered
+  // Default desktop state: Stage + Voice chat open, T3 thread closed, calm standby orb (0 active agents in room)
   const initial = await measurePanels();
   expect(initial.voiceWidth).toBe(384);
   expect(initial.t3Width).toBeNull();
@@ -1931,8 +1931,8 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
   expect(initial.voiceHandle?.role).toBe("separator");
   expect(initial.voiceHandle?.orientation).toBe("vertical");
   expect(initial.voiceHandle?.label).toBe("Resize voice chat panel");
-  expect(initial.auraCount).toBe(3);
-  expect(initial.litRegions).toBeGreaterThanOrEqual(3);
+  expect(initial.auraCount).toBe(0);
+  expect(initial.litRegions).toBeGreaterThanOrEqual(1);
   expect(initial.nonBackdropPixels).toBeGreaterThan(200);
   expect(initial.scrollWidth).toBeLessThanOrEqual(initial.clientWidth);
 
@@ -1951,7 +1951,7 @@ test("/voice desktop 3-panel layout, independent drag-resize, and flash-free mul
   expect(allThree.t3Handle?.role).toBe("separator");
   expect(allThree.t3Handle?.orientation).toBe("vertical");
   expect(allThree.t3Handle?.label).toBe("Resize T3 thread panel");
-  expect(allThree.litRegions).toBeGreaterThanOrEqual(3);
+  expect(allThree.litRegions).toBeGreaterThanOrEqual(1);
   expect(allThree.scrollWidth).toBeLessThanOrEqual(allThree.clientWidth);
 
   if (evidence) {

@@ -9,7 +9,7 @@ import {
   type AuraPhysicsAgentInput,
   type AuraPhysicsBody,
 } from "./aura-layout";
-import type { AuraPalette, VoiceState } from "./model";
+import { selectActiveAuraAgents, type AuraPalette, type VoiceState } from "./model";
 
 export interface VoiceAuraAgent {
   id: string;
@@ -95,7 +95,8 @@ export function VoiceAuraCanvas({
   const propsRef = useRef({ state, palette, agents, secondaryPalettes, inputAnalyser, outputAnalyser, muted });
   propsRef.current = { state, palette, agents, secondaryPalettes, inputAnalyser, outputAnalyser, muted };
 
-  const auraCount = agents && agents.length > 0 ? agents.length : 1 + secondaryPalettes.length;
+  const activeAgents = selectActiveAuraAgents(agents);
+  const auraCount = agents !== undefined ? activeAgents.length : 1 + secondaryPalettes.length;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -444,11 +445,12 @@ export function VoiceAuraCanvas({
       ctx.fillStyle = BACKDROP_HEX;
       ctx.fillRect(0, 0, width, height);
 
-      // Build effective agent list
+      // Build effective agent list (only agents actively in the room render orbs)
+      const activePropAgents = selectActiveAuraAgents(propAgents);
       const multiAgents: VoiceAuraAgent[] =
-        propAgents && propAgents.length >= 2
-          ? [...propAgents]
-          : !propAgents && peers.length > 0
+        activePropAgents.length >= 2
+          ? [...activePropAgents]
+          : propAgents === undefined && peers.length > 0
             ? [
                 { id: "primary", name: "", palette: pal, state: st, isFocused: true },
                 ...peers.map((p, i) => ({ id: `peer-${i}`, name: "", palette: p, state: "listening" as VoiceState })),
@@ -693,9 +695,10 @@ export function VoiceAuraCanvas({
           }
         }
       } else {
-        // Single-agent centred aura with gentle slow floating motion inside safe zone
-        const activeAgent = propAgents?.[0];
-        const singleState = activeAgent?.state ?? st;
+        // Single active agent OR calm standby aura when 0 agents are in the room
+        const activeAgent = activePropAgents[0];
+        const isStandby = propAgents !== undefined && !activeAgent;
+        const singleState: VoiceState = isStandby ? "idle" : (activeAgent?.state ?? st);
         const singlePalette = activeAgent?.palette ?? pal;
         const isError = singleState === "error";
         const targetRgb: [number, number, number] = isError ? [220, 68, 82] : singlePalette.rgb;
@@ -711,7 +714,8 @@ export function VoiceAuraCanvas({
         const [r1, g1, b1] = currentRgb.map((v) => Math.round(v));
         const [r2, g2, b2] = currentSecRgb.map((v) => Math.round(v));
         const [slot] = computeAuraLayout(1, width, height);
-        const singleMargin = computeOrbSafeMargin(slot.baseRadius, false);
+        const singleLabel = !isStandby && activeAgent?.name ? activeAgent.name : "";
+        const singleMargin = computeOrbSafeMargin(slot.baseRadius, Boolean(singleLabel));
 
         if (!singleBody) {
           const initialClamped = clampPointToOrbBounds(slot.x, slot.y, safeBounds, singleMargin);
@@ -746,7 +750,7 @@ export function VoiceAuraCanvas({
               maxSafeRadius: slot.maxSafeRadius,
               isSpeaker: singleState === "speaking" || singleState === "thinking",
               isFocused: true,
-              hasLabel: false,
+              hasLabel: Boolean(singleLabel),
             },
           ],
           bounds: safeBounds,
@@ -754,6 +758,8 @@ export function VoiceAuraCanvas({
           dtSeconds: advanceTime ? dtSeconds : 0,
           reducedMotion,
         });
+
+        const singleAmbient = isError ? 0.35 : isStandby ? 0.55 : 1;
 
         drawSingleOrb(
           singleBody.x,
@@ -766,32 +772,59 @@ export function VoiceAuraCanvas({
           r2,
           g2,
           b2,
-          smoothLevel,
+          isStandby ? 0.06 : smoothLevel,
           singleState,
-          spectrum,
+          isStandby ? [] : spectrum,
           now,
           phase,
           64,
-          isError ? 0.35 : 1,
+          singleAmbient,
         );
 
         // Orbiting particles reacting to amplitude
         for (const p of particles) {
           if (advanceTime && !reducedMotion) {
-            p.angle += p.speed * (0.006 + smoothLevel * 0.02);
+            p.angle += p.speed * (0.006 + (isStandby ? 0.002 : smoothLevel * 0.02));
           }
           const orbitR = Math.min(
             slot.maxSafeRadius * 0.82,
-            slot.baseRadius * (p.radiusOffset + 0.42 + smoothLevel * 0.28 + Math.sin(phase + p.wobble) * 0.05),
+            slot.baseRadius * (p.radiusOffset + 0.42 + (isStandby ? 0.06 : smoothLevel * 0.28) + Math.sin(phase + p.wobble) * 0.05),
           );
           const px = singleBody.x + Math.cos(p.angle) * orbitR;
           const py = singleBody.y + Math.sin(p.angle) * orbitR;
           const alpha =
-            (0.16 + smoothLevel * 0.38 + Math.sin(phase * 1.5 + p.wobble) * 0.1) * (isError ? 0.45 : 1);
+            (0.16 + (isStandby ? 0.04 : smoothLevel * 0.38) + Math.sin(phase * 1.5 + p.wobble) * 0.1) *
+            (isError ? 0.45 : isStandby ? 0.55 : 1);
           ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, ${Math.max(0.04, Math.min(0.8, alpha))})`;
           ctx.beginPath();
-          ctx.arc(px, py, p.size * (0.85 + smoothLevel * 0.45), 0, Math.PI * 2);
+          ctx.arc(px, py, p.size * (0.85 + (isStandby ? 0.05 : smoothLevel * 0.45)), 0, Math.PI * 2);
           ctx.fill();
+        }
+
+        if (singleLabel) {
+          const labelY = Math.min(safeBounds.bottom - 8, singleBody.y + slot.baseRadius * 1.46 + 10);
+          ctx.save();
+          ctx.font = `600 11px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          const textW = ctx.measureText(singleLabel).width;
+          const dotR = 3;
+          const gap = 6;
+          const totalW = dotR * 2 + gap + textW;
+          const rawStartX = singleBody.x - totalW * 0.5;
+          const startX = Math.max(
+            safeBounds.left + 8,
+            Math.min(safeBounds.right - totalW - 8, rawStartX),
+          );
+
+          ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, 0.92)`;
+          ctx.beginPath();
+          ctx.arc(startX + dotR, labelY, dotR, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = "rgba(244, 244, 245, 0.85)";
+          ctx.fillText(singleLabel, startX + dotR * 2 + gap + textW * 0.5, labelY);
+          ctx.restore();
         }
       }
     };
