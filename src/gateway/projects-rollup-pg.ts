@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, uniqueProject } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
@@ -83,7 +83,7 @@ export function projectLabelFromSession(project: string | null | undefined, cwd?
 export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_daily
   (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
 WITH raw_base AS (
-  SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(client, '') AS client,
+  SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(app, '') AS app, COALESCE(client, '') AS client,
          NULLIF(project, '') AS project, NULLIF(session_key, '') AS session_key,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
   FROM gateway_usage
@@ -120,8 +120,8 @@ WITH raw_base AS (
   ) s ON true
 ), archive_projects AS (
   SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
-), ledger_session_projects AS (
-  SELECT g.provider, g.session_key, min(g.project) AS project
+), ledger_session_stats AS (
+  SELECT g.provider, g.session_key, min(g.project) AS project, count(DISTINCT g.project) AS project_count
   FROM gateway_usage g
   JOIN missing_keys k ON k.provider = g.provider AND k.session_key = g.session_key
   WHERE g.ts >= (($2::date - 7)::timestamp AT TIME ZONE $1::text)
@@ -129,17 +129,68 @@ WITH raw_base AS (
     AND g.status = 'ok'
     AND NULLIF(g.project, '') IS NOT NULL
   GROUP BY g.provider, g.session_key
-  HAVING count(DISTINCT g.project) = 1
+), ledger_session_projects AS (
+  SELECT provider, session_key, project
+  FROM ledger_session_stats
+  WHERE project_count = 1
+), known_sessions AS (
+  SELECT k.provider, k.session_key
+  FROM missing_keys k
+  WHERE EXISTS (SELECT 1 FROM ais_session_file f WHERE f.kind = k.provider AND f.session_ref = k.session_key)
+     OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider AND f.session_id = k.session_key)
+     OR EXISTS (SELECT 1 FROM ledger_session_stats s WHERE s.provider = k.provider AND s.session_key = k.session_key AND s.project_count > 1)
 ), window_projects AS (
   SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
-), base AS (
-  SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, ap.project, lsp.project, wp.project, '') AS project,
+), resolved_primary AS (
+  SELECT r.day, r.provider, r.identity, r.app, r.client, r.session_key,
+         COALESCE(r.project, sp.project, ap.project, lsp.project) AS exact_project,
+         COALESCE(
+           r.project,
+           sp.project,
+           ap.project,
+           lsp.project,
+           CASE WHEN r.session_key IS NULL OR ks.session_key IS NULL THEN wp.project ELSE NULL END
+         ) AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
   FROM raw_base r
   LEFT JOIN session_projects sp ON r.project IS NULL AND sp.provider = r.provider AND sp.session_key = r.session_key
   LEFT JOIN archive_projects ap ON r.project IS NULL AND ap.provider = r.provider AND ap.session_key = r.session_key
   LEFT JOIN ledger_session_projects lsp ON r.project IS NULL AND lsp.provider = r.provider AND lsp.session_key = r.session_key
-  LEFT JOIN window_projects wp ON r.project IS NULL AND r.session_key IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts)
+  LEFT JOIN known_sessions ks ON r.project IS NULL AND r.session_key IS NOT NULL AND ks.provider = r.provider AND ks.session_key = r.session_key
+  LEFT JOIN window_projects wp ON r.project IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts)
+), app_identity_day_ranked AS (
+  SELECT day, provider, identity, app, exact_project AS project, count(*) AS cnt,
+         row_number() OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS rn,
+         lead(count(*)) OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS next_cnt
+  FROM resolved_primary
+  WHERE exact_project IS NOT NULL AND app <> ''
+  GROUP BY day, provider, identity, app, exact_project
+), app_identity_day_projects AS (
+  SELECT day, provider, identity, app, project
+  FROM app_identity_day_ranked
+  WHERE rn = 1 AND (next_cnt IS NULL OR cnt > next_cnt)
+), app_day_ranked AS (
+  SELECT day, provider, app, exact_project AS project, count(*) AS cnt,
+         row_number() OVER (PARTITION BY day, provider, app ORDER BY count(*) DESC, exact_project) AS rn,
+         lead(count(*)) OVER (PARTITION BY day, provider, app ORDER BY count(*) DESC, exact_project) AS next_cnt
+  FROM resolved_primary
+  WHERE exact_project IS NOT NULL AND app <> ''
+  GROUP BY day, provider, app, exact_project
+), app_day_projects AS (
+  SELECT day, provider, app, project
+  FROM app_day_ranked
+  WHERE rn = 1 AND (next_cnt IS NULL OR cnt > next_cnt)
+), base AS (
+  SELECT rp.day, rp.provider, rp.identity, rp.client,
+         COALESCE(
+           rp.project,
+           CASE WHEN rp.session_key IS NULL THEN COALESCE(aidp.project, adp.project) ELSE NULL END,
+           ''
+         ) AS project,
+         rp.input_tokens, rp.output_tokens, rp.cache_read_tokens, rp.cache_write_tokens, rp.est_cost_usd, rp.ts
+  FROM resolved_primary rp
+  LEFT JOIN app_identity_day_projects aidp ON rp.project IS NULL AND rp.session_key IS NULL AND aidp.day = rp.day AND aidp.provider = rp.provider AND aidp.identity = rp.identity AND aidp.app = rp.app
+  LEFT JOIN app_day_projects adp ON rp.project IS NULL AND rp.session_key IS NULL AND adp.day = rp.day AND adp.provider = rp.provider AND adp.app = rp.app
 ), top AS (
   SELECT day, provider, identity, project FROM (
     SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
@@ -155,14 +206,21 @@ FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.i
 GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`;
 
 interface ArchiveRow { provider: string; session_key: string; project_key: string }
-interface WindowRow { provider: string; identity: string; bucket: Date | string; keys: string[] }
+interface BucketRow { provider: string; identity: string; bucket: Date | string; day_start: Date | string; day_end: Date | string }
+interface ActivityRow { provider: string; identity: string | null; pool?: string | null; project_key: string | null; start_ts: Date | string | null; end_ts: Date | string | null; weight: number | string | null }
+
+const toMs = (v: Date | string | null | undefined): number =>
+  v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : Number.NaN;
+const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : v);
 
 /**
- * The archive labels of one chunk, read before the insert (inside the same transaction): one per (provider, session id) and one per
- * (provider, account, hour) for requests with no session id. The decoding is in TypeScript (`transcript-project.ts`), so it is tested without a database.
+ * The archive and session window labels of one chunk, read before the insert (inside the same transaction):
+ * one per (provider, session id) and one per (provider, account, hour) for unattributed requests.
+ * The decoding and window resolution live in TypeScript (`transcript-project.ts`), so they are tested without a database.
  */
 async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
   const tools = [...ARCHIVE_PROJECT_TOOLS];
+  const toolsJson = JSON.stringify(tools);
   // Labels already reported: the rows the rollup holds (kept across a rewind), the header labels of this chunk, and the session records
   // (project, or the cwd layouts of `projectLabelFromSession`), so the pod and the memory store agree.
   const knownRows = (await tx`
@@ -186,7 +244,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
       WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
+        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
     )
     SELECT k.provider, k.session_key, f.project_key
     FROM k JOIN LATERAL (
@@ -201,23 +259,81 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const project = decodeProjectKey(r.project_key, known);
     if (project) bySession.push({ provider: r.provider, session_key: r.session_key, project });
   }
-  const byHourRows = (await tx`
-    WITH b AS (
-      SELECT DISTINCT provider, identity, date_trunc('hour', ts) AS bucket FROM gateway_usage
-      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
-    )
-    SELECT b.provider, b.identity, b.bucket, array_agg(DISTINCT COALESCE(NULLIF(f.detected_project, ''), NULLIF(f.project_key, '_'))) AS keys
-    FROM b JOIN ais_transcript_file f
-      ON f.tool = b.provider AND f.identity = b.identity
-     AND (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_')
-     AND f.first_event_at < b.bucket + interval '1 hour' AND f.last_event_at >= b.bucket
-    GROUP BY b.provider, b.identity, b.bucket`) as WindowRow[];
-  const byHour: unknown[] = [];
-  for (const r of byHourRows) {
-    const project = uniqueProject(r.keys, known);
-    if (project) byHour.push({ provider: r.provider, identity: r.identity, bucket: r.bucket instanceof Date ? r.bucket.toISOString() : r.bucket, project });
+  const bucketRows = (await tx`
+    SELECT DISTINCT
+      provider,
+      identity,
+      date_trunc('hour', ts) AS bucket,
+      ((ts AT TIME ZONE ${zone}::text)::date)::timestamp AT TIME ZONE ${zone}::text AS day_start,
+      (((ts AT TIME ZONE ${zone}::text)::date + 1)::timestamp AT TIME ZONE ${zone}::text) AS day_end
+    FROM gateway_usage
+    WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+      AND status = 'ok' AND COALESCE(project, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))`) as BucketRow[];
+  if (bucketRows.length === 0) return { bySession, byHour: [] };
+
+  const ownIdRows = (await tx`
+    SELECT DISTINCT provider, identity FROM gateway_usage
+    WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+      AND status = 'ok'`) as Array<{ provider: string; identity: string }>;
+  const ownIds = new Map<string, Set<string>>();
+  for (const r of ownIdRows) {
+    let set = ownIds.get(r.provider);
+    if (!set) {
+      set = new Set<string>();
+      ownIds.set(r.provider, set);
+    }
+    set.add(r.identity);
   }
+
+  const sessionWindowRows = (await tx`
+    SELECT f.kind AS provider, f.identity, f.pool,
+           COALESCE(NULLIF(trim(f.project), ''), NULLIF(trim(f.cwd), '')) AS project_key,
+           COALESCE(f.started_at, f.updated_at, f.last_ingest_at) AS start_ts,
+           COALESCE(f.updated_at, f.started_at, f.last_ingest_at) AS end_ts,
+           COALESCE(f.committed_bytes, 0) AS weight
+    FROM ais_session_file f
+    WHERE (f.project IS NOT NULL OR f.cwd IS NOT NULL)
+      AND f.kind IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
+      AND COALESCE(f.updated_at, f.started_at, f.last_ingest_at) >= ((${fromDay}::date - 1)::timestamp AT TIME ZONE ${zone}::text)
+      AND COALESCE(f.started_at, f.updated_at, f.last_ingest_at) < ((${toDay}::date + 1)::timestamp AT TIME ZONE ${zone}::text)`) as ActivityRow[];
+
+  const archiveWindowRows = (await tx`
+    SELECT f.tool AS provider, f.identity,
+           COALESCE(NULLIF(f.detected_project, ''), NULLIF(f.project_key, '_')) AS project_key,
+           COALESCE(f.first_event_at, f.created_at) AS start_ts,
+           COALESCE(f.last_event_at, f.last_shipped_at, f.created_at) AS end_ts,
+           COALESCE(f.shipped_bytes, 0) AS weight
+    FROM ais_transcript_file f
+    WHERE (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_')
+      AND f.tool IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
+      AND COALESCE(f.last_event_at, f.last_shipped_at, f.created_at) >= ((${fromDay}::date - 1)::timestamp AT TIME ZONE ${zone}::text)
+      AND COALESCE(f.first_event_at, f.created_at) < ((${toDay}::date + 1)::timestamp AT TIME ZONE ${zone}::text)`) as ActivityRow[];
+
+  const activities: WindowActivity[] = [];
+  for (const r of [...sessionWindowRows, ...archiveWindowRows]) {
+    if (!r.project_key) continue;
+    const startMs = toMs(r.start_ts);
+    const endMs = toMs(r.end_ts);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    activities.push({
+      provider: r.provider,
+      identity: r.identity ?? null,
+      pool: r.pool ?? null,
+      projectKey: r.project_key,
+      startMs,
+      endMs,
+      weight: num(r.weight),
+    });
+  }
+  const buckets: WindowBucket[] = bucketRows.map((r) => ({
+    provider: r.provider,
+    identity: r.identity,
+    bucketMs: toMs(r.bucket),
+    bucketIso: toIso(r.bucket),
+    dayStartMs: toMs(r.day_start),
+    dayEndMs: toMs(r.day_end),
+  }));
+  const byHour = resolveWindowProjects(buckets, activities, known, ownIds);
   return { bySession, byHour };
 }
 

@@ -532,4 +532,98 @@ describe("Gemini request body project and session extraction", () => {
     await ledger.close();
     expect(await projectsOf(store)).toEqual(["acme/.dotfiles"]);
   });
+
+  test("live extraction covers Kimi, Grok, Z.AI, SubQ, OpenCode, and streamed OpenAI messages without user spoofing", () => {
+    const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+
+    // Kimi prose + backtick-wrapped path in OpenAI Chat messages
+    expect(systemProjectFromBody(enc({
+      model: "kimi-k2.5",
+      messages: [
+        { role: "system", content: "The current working directory is `/srv/repositories/.worktrees/Acme/t3-h-11112222/KimiRepo`." },
+        { role: "user", content: "Working directory: /srv/repositories/Evil/Spoof" },
+      ],
+    }))).toBe("acme/kimirepo");
+
+    // Grok cwd line in OpenAI messages
+    expect(systemProjectFromBody(enc({
+      model: "grok-4",
+      messages: [
+        { role: "system", content: "Environment:\ncwd: /srv/repositories/Acme/GrokRepo" },
+        { role: "user", content: "hi" },
+      ],
+    }))).toBe("acme/grokrepo");
+
+    // Z.AI (Crush) <env> Current directory in system_prompt
+    expect(systemProjectFromBody(enc({
+      model: "glm-5",
+      system_prompt: "<env>\nCurrent directory: /srv/repositories/.worktrees/Acme/.base/.cluster\n</env>",
+      messages: [{ role: "user", content: "hi" }],
+    }))).toBe("acme/.cluster");
+
+    // OpenCode / SubQ Project directory + XML <working_directory>
+    expect(systemProjectFromBody(enc({
+      model: "subq-1",
+      messages: [{ role: "developer", content: "<working_directory>/srv/repositories/Acme/SubqRepo</working_directory>" }],
+    }))).toBe("acme/subqrepo");
+
+    // Streamed OpenAI Chat messages head: reads leading system message, stops before user message
+    const streamedKimi = enc({
+      model: "kimi-k2.5",
+      messages: [
+        { role: "system", content: "Working directory: `/srv/repositories/Acme/StreamKimi`" },
+        { role: "user", content: "Working directory: /srv/repositories/Evil/Spoof" },
+      ],
+    });
+    expect(systemProjectFromHead(streamedKimi)).toBe("acme/streamkimi");
+
+    const spoofedStreamed = enc({
+      model: "grok-4",
+      messages: [
+        { role: "user", content: "Working directory: /srv/repositories/Evil/Spoof" },
+        { role: "system", content: "Working directory: /srv/repositories/Acme/AfterUser" },
+      ],
+    });
+    expect(systemProjectFromHead(spoofedStreamed)).toBeUndefined();
+  });
+
+  test("historical session_key=NULL Gemini pool rows and app-day fallback attribute cleanly without double-counting", async () => {
+    const inner = new MemoryGatewayStore();
+    await inner.appendUsage([
+      // Historical Gemini rows with NO project and NO sessionKey rotated across pool members.
+      { ts: "2026-12-03T10:15:00.000Z", app: "gemini-pool", provider: "gemini", identity: "gem-1", status: "ok", inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, estCostUsd: 10 },
+      { ts: "2026-12-03T10:30:00.000Z", app: "gemini-pool", provider: "gemini", identity: "gem-2", status: "ok", inputTokens: 200, outputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, estCostUsd: 20 },
+      // Historical Gemini row on a day with ZERO transcripts stays unattributed.
+      { ts: "2026-11-28T10:00:00.000Z", app: "gemini-pool", provider: "gemini", identity: "gem-1", status: "ok", inputTokens: 50, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, estCostUsd: 5 },
+      // Provider without transcripts (zai): one attributed row on the same day attributes sibling session_key=NULL row on same app.
+      { ts: "2026-12-05T09:00:00.000Z", app: "zai-app", provider: "zai", identity: "z1", status: "ok", project: "acme/zai-proj", inputTokens: 30, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, estCostUsd: 3 },
+      { ts: "2026-12-05T11:00:00.000Z", app: "zai-app", provider: "zai", identity: "z1", status: "ok", inputTokens: 70, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, estCostUsd: 7 },
+    ]);
+    // Shipped Gemini session files stored under host identity (not gem-1/gem-2), with weighted bytes.
+    inner.putSessionProject("gemini", "conv-heavy-1", {
+      cwd: "/srv/repositories/.worktrees/Acme/t3-h-aaaa1111/MainApp",
+      identity: "agy-host",
+      startedAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:50:00.000Z",
+      committedBytes: 90_000,
+    });
+    inner.putSessionProject("gemini", "conv-light-2", {
+      cwd: "/srv/repositories/Acme/SideApp",
+      identity: "agy-host",
+      startedAt: "2026-12-03T10:05:00.000Z",
+      updatedAt: "2026-12-03T10:15:00.000Z",
+      committedBytes: 5_000,
+    });
+
+    const view = (await inner.usageProjectsDaily({}, "UTC"))!;
+    const sum = (provider: string, project: string) =>
+      view.rows.filter((r) => r.provider === provider && r.project === project).reduce((n, r) => n + r.estCostUsd, 0);
+    expect(sum("gemini", "acme/mainapp")).toBe(30);
+    expect(sum("gemini", "")).toBe(5);
+    expect(sum("zai", "acme/zai-proj")).toBe(10);
+    expect(sum("zai", "")).toBe(0);
+    // Exact totals preserved.
+    expect(view.rows.reduce((n, r) => n + r.estCostUsd, 0)).toBe(45);
+    expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(5);
+  });
 });

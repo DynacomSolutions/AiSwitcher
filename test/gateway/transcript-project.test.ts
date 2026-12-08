@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, decodeProjectKey, uniqueProject } from "../../src/gateway/transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, uniqueProject } from "../../src/gateway/transcript-project.ts";
 
 // Synthetic names only.
 const WT = "-srv-repositories--worktrees-Acme-task-9-Widget";
@@ -85,5 +85,68 @@ describe("uniqueProject (a request with no session id)", () => {
     expect(uniqueProject([WT, "-srv-scratch"], known)).toBeUndefined();
     expect(uniqueProject([WT, WT])).toBeUndefined();
     expect(uniqueProject([])).toBeUndefined();
+  });
+});
+
+describe("resolveWindowProjects and dominantWeightedProject", () => {
+  const dayStartMs = Date.parse("2026-12-05T00:00:00.000Z");
+  const dayEndMs = Date.parse("2026-12-06T00:00:00.000Z");
+
+  test("picks the strictly heaviest project on multi-project overlap and rejects ties", () => {
+    expect(dominantWeightedProject([{ project: "acme/a", weight: 0 }])).toBe("acme/a");
+    expect(dominantWeightedProject([{ project: "acme/a", weight: 500 }, { project: "acme/b", weight: 100 }])).toBe("acme/a");
+    expect(dominantWeightedProject([{ project: "acme/a", weight: 500 }, { project: "acme/b", weight: 500 }])).toBeUndefined();
+    expect(dominantWeightedProject([{ project: "acme/a", weight: 0 }, { project: "acme/b", weight: 0 }])).toBeUndefined();
+  });
+
+  test("attributes rotated Gemini pool identities from shipped transcripts across hour and day windows", () => {
+    const hour1 = Date.parse("2026-12-05T10:00:00.000Z");
+    const hour2 = Date.parse("2026-12-05T14:00:00.000Z");
+    const res = resolveWindowProjects(
+      [
+        { provider: "gemini", identity: "gem-member-7", bucketMs: hour1, bucketIso: new Date(hour1).toISOString(), dayStartMs, dayEndMs },
+        { provider: "gemini", identity: "gem-member-9", bucketMs: hour2, bucketIso: new Date(hour2).toISOString(), dayStartMs, dayEndMs },
+      ],
+      [
+        {
+          provider: "gemini",
+          identity: "agy-host",
+          projectKey: "acme/alpha",
+          startMs: Date.parse("2026-12-05T10:05:00.000Z"),
+          endMs: Date.parse("2026-12-05T10:45:00.000Z"),
+          weight: 50_000,
+        },
+        {
+          provider: "gemini",
+          identity: "agy-host",
+          projectKey: "acme/beta",
+          startMs: Date.parse("2026-12-05T10:10:00.000Z"),
+          endMs: Date.parse("2026-12-05T10:20:00.000Z"),
+          weight: 4_000,
+        },
+      ],
+      [],
+      new Map([["gemini", new Set(["gem-member-7", "gem-member-9"])]]),
+    );
+    expect(res).toEqual([
+      { provider: "gemini", identity: "gem-member-7", bucket: "2026-12-05T10:00:00.000Z", project: "acme/alpha" },
+      { provider: "gemini", identity: "gem-member-9", bucket: "2026-12-05T14:00:00.000Z", project: "acme/alpha" },
+    ]);
+  });
+
+  test("never fabricates a project when no transcripts exist on that day", () => {
+    const hour1 = Date.parse("2026-12-05T10:00:00.000Z");
+    const res = resolveWindowProjects(
+      [{ provider: "gemini", identity: "gem-member-1", bucketMs: hour1, bucketIso: new Date(hour1).toISOString(), dayStartMs, dayEndMs }],
+      [{
+        provider: "gemini",
+        identity: "agy-host",
+        projectKey: "acme/alpha",
+        startMs: Date.parse("2026-12-04T10:00:00.000Z"),
+        endMs: Date.parse("2026-12-04T11:00:00.000Z"),
+        weight: 50_000,
+      }],
+    );
+    expect(res).toEqual([]);
   });
 });
