@@ -94,14 +94,26 @@ describe("sync and audit: Local LLM", () => {
       name: "Local LLM (gateway)",
       options: { baseURL: `${ROOT}/agents-localllm`, apiKey: "{file:token}" },
       models: {
+        "qwen3.5-9b-abliterated": {
+          name: "Qwen 3.5 9B Abliterated",
+          tool_call: true,
+          reasoning: true,
+          attachment: true,
+          modalities: { input: ["text", "image"], output: ["text"] },
+          limit: { context: 49152, output: 8192 },
+        },
         "qwen3-14b-abliterated": {
           name: "Qwen 3 14B Abliterated",
-          limit: { context: 49152, output: 8192 },
+          tool_call: true,
+          reasoning: true,
+          attachment: false,
+          modalities: { input: ["text"], output: ["text"] },
+          limit: { context: 24576, output: 8192 },
         },
       },
     });
     expect(cfg.enabled_providers).toEqual(["localllm"]);
-    expect(cfg.model).toBe("localllm/qwen3-14b-abliterated");
+    expect(cfg.model).toBe("localllm/qwen3.5-9b-abliterated");
     expect((await readFile(join(folder("t3-localllm-pool"), "token"), "utf8")).trim()).toBe(TOKEN);
     expect((await stat(join(folder("t3-localllm-pool"), "token"))).mode & 0o777).toBe(0o600);
 
@@ -115,6 +127,10 @@ describe("sync and audit: Local LLM", () => {
     const updated = JSON.parse(await readFile(join(folder("t3-localllm-pool"), "opencode.json"), "utf8"));
     expect(updated.provider.localllm.models["llama-3-8b"]).toEqual({
       name: "Llama 3 8B",
+      tool_call: true,
+      reasoning: true,
+      attachment: false,
+      modalities: { input: ["text"], output: ["text"] },
       limit: { context: 65536, output: 12288 },
     });
   });
@@ -141,9 +157,21 @@ describe("localllmOpencodeText", () => {
     expect(cfg.model).toBe("other/x");
     expect(cfg.provider.other).toEqual({ name: "O" });
     expect(cfg.provider.localllm.options.baseURL).toBe(`${ROOT}/agents-localllm`);
+    expect(cfg.provider.localllm.models["qwen3.5-9b-abliterated"]).toEqual({
+      name: "Qwen 3.5 9B Abliterated",
+      tool_call: true,
+      reasoning: true,
+      attachment: true,
+      modalities: { input: ["text", "image"], output: ["text"] },
+      limit: { context: 49152, output: 8192 },
+    });
     expect(cfg.provider.localllm.models["qwen3-14b-abliterated"]).toEqual({
       name: "Qwen 3 14B Abliterated",
-      limit: { context: 49152, output: 8192 },
+      tool_call: true,
+      reasoning: true,
+      attachment: false,
+      modalities: { input: ["text"], output: ["text"] },
+      limit: { context: 24576, output: 8192 },
     });
     expect(() => localllmOpencodeText("[]", ROOT)).toThrow(/not a JSON object/);
     expect(() => localllmOpencodeText("{bad", ROOT)).toThrow(/not valid JSON/);
@@ -151,13 +179,13 @@ describe("localllmOpencodeText", () => {
 
   test("preserves existing model fields while updating limit and replaces stale localllm default model", () => {
     const existing = JSON.stringify({
-      model: "localllm/qwen3.5-9b-abliterated",
+      model: "localllm/old-removed-model",
       provider: {
         localllm: {
           models: {
             "qwen3-14b-abliterated": {
               name: "Old Name",
-              reasoning: true,
+              customFlag: true,
               limit: { context: 32768, output: 4096, input: 28672 },
             },
           },
@@ -165,11 +193,15 @@ describe("localllmOpencodeText", () => {
       },
     });
     const cfg = JSON.parse(localllmOpencodeText(existing, `${ROOT}/agents-localllm`));
-    expect(cfg.model).toBe("localllm/qwen3-14b-abliterated");
+    expect(cfg.model).toBe("localllm/qwen3.5-9b-abliterated");
     expect(cfg.provider.localllm.models["qwen3-14b-abliterated"]).toEqual({
       name: "Qwen 3 14B Abliterated",
+      customFlag: true,
+      tool_call: true,
       reasoning: true,
-      limit: { context: 49152, output: 8192, input: 28672 },
+      attachment: false,
+      modalities: { input: ["text"], output: ["text"] },
+      limit: { context: 24576, output: 8192, input: 28672 },
     });
   });
 

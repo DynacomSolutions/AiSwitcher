@@ -14,10 +14,14 @@ export const LOCALLLM_CLUSTER_IDENTITY = "cluster" as const;
 export interface LocalLlmModel {
   readonly id: string;
   readonly name: string;
+  readonly contextLimit?: number;
+  readonly outputLimit?: number;
+  readonly multimodal?: boolean;
 }
 
 export const DEFAULT_LOCALLLM_MODELS: readonly LocalLlmModel[] = [
-  { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated" },
+  { id: "qwen3.5-9b-abliterated", name: "Qwen 3.5 9B Abliterated", contextLimit: 49152, outputLimit: 8192, multimodal: true },
+  { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated", contextLimit: 24576, outputLimit: 8192, multimodal: false },
 ];
 
 export const DEFAULT_LOCALLLM_MODEL = DEFAULT_LOCALLLM_MODELS[0]!.id;
