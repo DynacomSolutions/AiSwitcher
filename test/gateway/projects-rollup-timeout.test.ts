@@ -221,4 +221,48 @@ describe("session-based project attribution helpers", () => {
     expect(writtenRanges.at(-1)?.[1]).toBe("2026-12-09");
     expect(writtenRanges.length).toBeGreaterThanOrEqual(14);
   });
+
+  test("automatically rewinds rolled_through when newly enriched transcript metadata lands after updated_at", async () => {
+    const writtenRanges: Array<[string, string]> = [];
+    let rolledThrough = "2026-12-09";
+    const rewound: string[] = [];
+    const tag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) {
+        return Promise.resolve([{ rolled_through: rolledThrough, updated_at: "2026-12-08T08:00:00.000Z" }]);
+      }
+      if (text.includes("metadata_updated_at >")) return Promise.resolve([{ day: "2026-11-20" }]);
+      if (text.includes("min(ts)")) return Promise.resolve([{ day: "2026-11-02" }]);
+      if (text.includes("SET rolled_through = LEAST")) {
+        rewound.push(String(vals[0]));
+        rolledThrough = String(vals[0]);
+        return Promise.resolve([]);
+      }
+      if (text.includes("INSERT INTO gateway_usage_projects_state")) {
+        rolledThrough = String(vals[1]);
+        return Promise.resolve([]);
+      }
+      return Promise.resolve([]);
+    };
+    const tx = Object.assign(tag, {
+      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
+          writtenRanges.push([String(vals[1]), String(vals[2])]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+    const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+    const res = await rollupProjectsDaily(sql, { zone: "UTC", now: new Date("2026-12-08T09:00:00.000Z"), chunkDays: 7, maxChunks: 1 });
+    expect(rewound).toEqual(["2026-11-20"]);
+    expect(writtenRanges).toEqual([["2026-11-20", "2026-11-27"]]);
+    expect(res.behind).toBe(true);
+    expect(res.rolledThrough).toBe("2026-11-27");
+  });
+
+  test("PROJECTS_ROLLUP_INSERT_SQL known_sessions requires project or cwd evidence before suppressing window fallback", () => {
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.project IS NOT NULL OR f.cwd IS NOT NULL");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'");
+  });
 });

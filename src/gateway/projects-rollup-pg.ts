@@ -136,8 +136,8 @@ WITH raw_base AS (
 ), known_sessions AS (
   SELECT k.provider, k.session_key
   FROM missing_keys k
-  WHERE EXISTS (SELECT 1 FROM ais_session_file f WHERE f.kind = k.provider AND f.session_ref = k.session_key)
-     OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider AND f.session_id = k.session_key)
+  WHERE EXISTS (SELECT 1 FROM ais_session_file f WHERE f.kind = k.provider AND f.session_ref = k.session_key AND (f.project IS NOT NULL OR f.cwd IS NOT NULL))
+     OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider AND f.session_id = k.session_key AND (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'))
      OR EXISTS (SELECT 1 FROM ledger_session_stats s WHERE s.provider = k.provider AND s.session_key = k.session_key AND s.project_count > 1)
 ), window_projects AS (
   SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)
@@ -392,7 +392,7 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   const today = dayInZone(now, zone);
   const end = addDays(today, 1);
 
-  const state = (await sql`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through FROM gateway_usage_projects_state WHERE zone = ${zone}`)[0] as { rolled_through: string } | undefined;
+  const state = (await sql`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through, updated_at FROM gateway_usage_projects_state WHERE zone = ${zone}`)[0] as { rolled_through: string; updated_at?: Date | string | null } | undefined;
   let start: string;
   if (state === undefined) {
     const first = (await sql`SELECT to_char(min(ts) AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day FROM gateway_usage`)[0] as { day: string | null } | undefined;
@@ -401,6 +401,21 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   } else {
     const trailing = addDays(today, -trail);
     start = state.rolled_through < trailing ? state.rolled_through : trailing;
+    if (state.updated_at !== undefined && state.updated_at !== null) {
+      const meta = (await sql`
+        SELECT to_char(min(COALESCE(first_event_at, last_event_at, created_at)) AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day
+        FROM ais_transcript_file
+        WHERE metadata_updated_at > ${state.updated_at}
+          AND (COALESCE(detected_project, '') <> '' OR project_key <> '_')`)[0] as { day: string | null } | undefined;
+      if (meta?.day && meta.day < start) {
+        const first = (await sql`SELECT to_char(min(ts) AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day FROM gateway_usage`)[0] as { day: string | null } | undefined;
+        const clamped = first?.day && meta.day < first.day ? first.day : meta.day;
+        if (clamped < start) {
+          start = clamped;
+          await sql`UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, ${clamped}::date) WHERE zone = ${zone}`;
+        }
+      }
+    }
   }
   if (opts.from !== undefined && opts.from < start) start = opts.from;
 
