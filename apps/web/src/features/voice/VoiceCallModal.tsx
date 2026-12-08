@@ -17,7 +17,13 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "@/types/api";
 import { startCodexWebRtcPreview } from "./codex-webrtc-preview";
-import { applyRosterToggle, buildVoiceRoomRosterItems } from "./room-roster";
+import {
+  applyRosterToggle,
+  beginPendingJoin,
+  buildVoiceRoomRosterItems,
+  clearPendingJoin,
+  finishPendingJoin,
+} from "./room-roster";
 import {
   AURA_PALETTES,
   filterVoicesForProvider,
@@ -66,7 +72,12 @@ function VoiceCallModalBody({
 }: Omit<VoiceCallModalProps, "open">) {
   const inCallSet = new Set(inCallAgentIds);
 
+  const pendingJoinTokensRef = useRef<Map<string, number>>(new Map());
+  const nextJoinTokenRef = useRef(0);
   const [pendingJoinIds, setPendingJoinIds] = useState<string[]>([]);
+  const syncPendingJoinIds = useCallback(() => {
+    setPendingJoinIds(Array.from(pendingJoinTokensRef.current.keys()));
+  }, []);
   const [showNewAgentForm, setShowNewAgentForm] = useState(false);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const editingInCall = Boolean(editingAgentId && inCallSet.has(editingAgentId));
@@ -229,19 +240,39 @@ function VoiceCallModalBody({
   const rosterItems = buildVoiceRoomRosterItems(agents, inCallAgentIds, pendingJoinSet);
 
   const handleToggleAgent = (agent: VoiceAgentSlot) => {
+    if (deletingAgentId === agent.id) return;
     applyRosterToggle({
       agent,
       inRoomAgentIds: inCallAgentIds,
       pendingJoinIds: pendingJoinSet,
       onJoinAgent: async (target) => {
-        setPendingJoinIds((prev) => (prev.includes(target.id) ? prev : [...prev, target.id]));
+        const token = beginPendingJoin(
+          pendingJoinTokensRef.current,
+          target.id,
+          () => ++nextJoinTokenRef.current,
+        );
+        syncPendingJoinIds();
         try {
           await onJoinAgent(target);
         } finally {
-          setPendingJoinIds((prev) => prev.filter((id) => id !== target.id));
+          if (finishPendingJoin(pendingJoinTokensRef.current, target.id, token)) {
+            syncPendingJoinIds();
+          }
         }
       },
-      onLeaveAgent,
+      onLeaveAgent: async (agentId) => {
+        if (clearPendingJoin(pendingJoinTokensRef.current, agentId)) {
+          syncPendingJoinIds();
+        }
+        await onLeaveAgent(agentId);
+      },
+      onError: (err) => {
+        const detail =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : `Failed to update ${agent.name} in voice room.`;
+        setSaveError(detail);
+      },
     });
   };
 
@@ -420,6 +451,7 @@ function VoiceCallModalBody({
           >
             {rosterItems.map(({ agent, isInRoom, isPendingJoin, isChecked }) => {
               const pal = paletteById(agent.paletteId);
+              const isDeleting = deletingAgentId === agent.id;
 
               return (
                 <div
@@ -437,23 +469,25 @@ function VoiceCallModalBody({
                         : "border-white/10 bg-white/[0.03] text-zinc-200 hover:border-white/25 hover:bg-white/[0.06]",
                   )}
                 >
-                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
+                  <label
+                    className={cn(
+                      "flex min-w-0 flex-1 items-center gap-3",
+                      isPendingJoin || isDeleting ? "cursor-not-allowed opacity-75" : "cursor-pointer",
+                    )}
+                  >
                     <input
                       type="checkbox"
                       checked={isChecked}
-                      disabled={isPendingJoin}
+                      disabled={isPendingJoin || isDeleting}
+                      aria-busy={isPendingJoin}
                       onChange={() => handleToggleAgent(agent)}
-                      aria-label={
-                        isInRoom
-                          ? `Remove ${agent.name} from room`
-                          : `Add ${agent.name} to room`
-                      }
-                      className="sr-only"
+                      aria-label={`${agent.name} in voice room`}
+                      className="peer sr-only"
                     />
                     <span
                       aria-hidden
                       className={cn(
-                        "flex size-5 shrink-0 items-center justify-center rounded-md border transition",
+                        "flex size-5 shrink-0 items-center justify-center rounded-md border transition peer-focus-visible:ring-2 peer-focus-visible:ring-white/80 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-zinc-950",
                         isInRoom
                           ? "border-emerald-400 bg-emerald-500 text-zinc-950"
                           : isPendingJoin
