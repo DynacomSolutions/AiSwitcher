@@ -47,8 +47,11 @@ describe("localllm provider configuration", () => {
 
   test("localLlmModels falls back to default and parses comma-separated id and id=Label entries", () => {
     expect(localLlmModels({})).toEqual(DEFAULT_LOCALLLM_MODELS);
-    expect(DEFAULT_LOCALLLM_MODEL).toBe("qwen3-14b-abliterated");
-    expect(DEFAULT_LOCALLLM_MODELS).toEqual([{ id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated" }]);
+    expect(DEFAULT_LOCALLLM_MODEL).toBe("qwen3.5-9b-abliterated");
+    expect(DEFAULT_LOCALLLM_MODELS).toEqual([
+      { id: "qwen3.5-9b-abliterated", name: "Qwen 3.5 9B Abliterated", contextLimit: 49152, outputLimit: 8192, multimodal: true },
+      { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated", contextLimit: 24576, outputLimit: 8192, multimodal: false },
+    ]);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "  " })).toEqual(DEFAULT_LOCALLLM_MODELS);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "model-a=Model A, model-b, model-a=Duplicate" })).toEqual([
       { id: "model-a", name: "Model A" },

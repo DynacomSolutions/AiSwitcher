@@ -51,12 +51,21 @@ export function localllmOpencodeText(
     modelsList.map((m) => {
       const prev = obj(existingModels?.[m.id]);
       const prevLimit = obj(prev?.limit);
+      const multimodal = m.multimodal === true;
       return [
         m.id,
         {
           ...prev,
           name: m.name,
-          limit: { ...prevLimit, context: limits.context, output: limits.output },
+          tool_call: true,
+          reasoning: true,
+          attachment: multimodal,
+          modalities: { input: multimodal ? ["text", "image"] : ["text"], output: ["text"] },
+          limit: {
+            ...prevLimit,
+            context: m.contextLimit ?? limits.context,
+            output: m.outputLimit ?? limits.output,
+          },
         },
       ];
     }),
