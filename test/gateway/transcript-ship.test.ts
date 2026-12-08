@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { classifyTranscript, keySegment, partObjectKey, walkTranscripts, type TranscriptFile } from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
-import { TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
+import { detectProjectFromTranscriptBytes, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
 import { AGE, CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, plainOfStored, ts, writeRel } from "./transcript-kit.ts";
 
 const roots: string[] = [];
@@ -141,6 +141,20 @@ describe("classifyTranscript", () => {
     const shipped = index.files.find((f) => f.sessionId === UUID_A);
     expect(shipped?.detectedProject).toBe("acme/widget");
     expect(shipped?.firstEventAtMs).toBe(Date.parse("2026-12-08T05:57:14Z"));
+  });
+
+  test("detectProjectFromTranscriptBytes matches canonical repo paths in linear time without backtracking", () => {
+    const enc = new TextEncoder();
+    const pathological = `${"/a".repeat(40)}/nope`;
+    const payload = enc.encode(`${JSON.stringify({ content: `Inspecting ${pathological} for config` })}\n`);
+    const started = performance.now();
+    expect(detectProjectFromTranscriptBytes("gemini", payload)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(100);
+
+    const wtPayload = enc.encode(`${JSON.stringify({ content: "Opened /srv/repositories/.worktrees/Acme/t3-h-123/Widget/src/app.ts" })}\n`);
+    expect(detectProjectFromTranscriptBytes("gemini", wtPayload)).toBe("acme/widget");
+    const repoPayload = enc.encode(`${JSON.stringify({ content: "Mirror /srv/repositories/Acme/Widget/README.md" })}\n`);
+    expect(detectProjectFromTranscriptBytes("gemini", repoPayload)).toBe("acme/widget");
   });
 
   test("leaves out other files, hidden paths and database tools", () => {

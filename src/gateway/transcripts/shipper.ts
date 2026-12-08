@@ -138,7 +138,7 @@ function eventTimeOf(lines: string[]): number | null {
 const TRANSCRIPT_CWD_KEYS = ["cwd", "workingDirectory", "working_directory", "workdir", "workDir", "workspace", "workspacePath", "projectRoot", "repoRoot"] as const;
 const TRANSCRIPT_NESTED_KEYS = ["payload", "info", "meta", "metadata", "session", "context", "environment"] as const;
 const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory"] as const;
-const CANONICAL_REPO_PATH_RE = /(?:\/[^\s"'<>()`]+)*\/(?:\.worktrees\/[^./\s"'<>()`]+\/[^/\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*|repositories\/[^./\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*)/g;
+const CANONICAL_REPO_PATH_RE = /\/(?:\.worktrees\/[^./\s"'<>()`]+\/[^/\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*|repositories\/[^./\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*)/g;
 
 function unquoteArgValue(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;

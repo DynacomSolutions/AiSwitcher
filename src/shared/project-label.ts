@@ -24,7 +24,10 @@ const SHAPE = new RegExp(`^${ORG_SEGMENT}(?:/${ORG_SEGMENT})?/${REPO_SEGMENT}$`)
 export function validProjectLabel(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
-  return text.length <= 310 && SHAPE.test(text) && !text.split("/").some((part) => part === "..") ? text.toLowerCase() : undefined;
+  if (text.length > 310 || !SHAPE.test(text)) return undefined;
+  const parts = text.split("/");
+  if (parts.some((part) => part === "..") || parts[parts.length - 1]!.toLowerCase() === ".git") return undefined;
+  return text.toLowerCase();
 }
 
 /**
