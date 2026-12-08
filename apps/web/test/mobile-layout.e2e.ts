@@ -1694,7 +1694,8 @@ for (const vp of VOICE_VIEWPORTS) {
         dockLeft: number;
         dockRight: number;
         callBottom: number;
-        hasCallButton: boolean;
+        hasAddButton: boolean;
+        hasLegacyCallButton: boolean;
         micCenterDelta: number | null;
         hasLetThemContinue: boolean;
         hasDirectGroupToggle: boolean;
@@ -1721,7 +1722,7 @@ for (const vp of VOICE_VIEWPORTS) {
         const hasJoinAll = allButtons.some((b) =>
           /(join all|call all)/i.test(b.textContent || ''),
         );
-        const callBtn = dock.querySelector('[data-slot="voice-call-button"], [data-slot="voice-end-call-button"]');
+        const callBtn = dock.querySelector('[data-slot="voice-room-add-button"], [data-slot="voice-end-call-button"]');
         const callRect = callBtn ? callBtn.getBoundingClientRect() : dockRect;
         const footer = dock.closest('footer');
         const controls = footer ? [...footer.querySelectorAll('button')] : [...dock.querySelectorAll('button')];
@@ -1747,7 +1748,8 @@ for (const vp of VOICE_VIEWPORTS) {
           dockLeft: dockRect.left,
           dockRight: dockRect.right,
           callBottom: callRect.bottom,
-          hasCallButton: Boolean(dock.querySelector('[data-slot="voice-call-button"]')),
+          hasAddButton: Boolean(dock.querySelector('[data-slot="voice-room-add-button"]')),
+          hasLegacyCallButton: Boolean(dock.querySelector('[data-slot="voice-call-button"]')),
           micCenterDelta,
           hasLetThemContinue,
           hasDirectGroupToggle,
@@ -1765,7 +1767,8 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(initial.dockTop, detail).toBeGreaterThanOrEqual(0);
     expect(initial.dockBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
     expect(initial.callBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
-    expect(initial.hasCallButton, detail).toBe(true);
+    expect(initial.hasAddButton, detail).toBe(true);
+    expect(initial.hasLegacyCallButton, detail).toBe(false);
     expect(initial.dockLeft, detail).toBeGreaterThanOrEqual(0);
     expect(initial.dockRight, detail).toBeLessThanOrEqual(initial.innerWidth);
     expect(initial.micCenterDelta, detail).not.toBeNull();
@@ -1872,9 +1875,9 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-mode')`)).toBe("open");
     expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-state')`)).toBe("open-live");
 
-    // Open the multi-pick Call modal, inspect New Agent form, select 1 agent, and press Start Call
+    // Open the room roster popup from Add, inspect New Agent form, and tick 1 agent to join immediately
     // (unconfigured gateway in e2e returns an error; verify the error banner never pushes the dock off-screen).
-    await page.eval(`document.querySelector('[data-slot="voice-call-button"]')['click']()`);
+    await page.eval(`document.querySelector('[data-slot="voice-room-add-button"]')['click']()`);
     await waitFor("voice call modal", 5_000, () =>
       page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-modal"]')`),
     );
@@ -1897,7 +1900,12 @@ for (const vp of VOICE_VIEWPORTS) {
       if (firstCheck) firstCheck['click']();
     })()`);
     await sleep(60);
-    await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
+    await page.eval(`(() => {
+      const doneBtn = [...document.querySelectorAll('[data-slot="voice-call-modal"] button')].find(
+        (b) => (b.textContent || '').trim() === 'Done',
+      );
+      if (doneBtn) doneBtn['click']();
+    })()`);
 
     await waitFor("voice error alert", 5_000, () =>
       page.eval<boolean>(`!!document.querySelector('main [role="alert"]')`),
@@ -2528,8 +2536,8 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       page.eval<boolean>(`!!document.querySelector('[data-slot="voice-t3-panel"]')`),
     );
 
-    // Click Call, tick all 3 saved agents in the multi-pick modal, and click Start Call
-    await page.eval(`document.querySelector('[data-slot="voice-call-button"]')['click']()`);
+    // Click Add, tick all 3 saved agents in the room roster popup to join immediately, then close the popup
+    await page.eval(`document.querySelector('[data-slot="voice-room-add-button"]')['click']()`);
     await waitFor("voice call modal open", 5_000, () =>
       page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-modal"]')`),
     );
@@ -2539,7 +2547,12 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       }
     })()`);
     await sleep(80);
-    await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
+    await page.eval(`(() => {
+      const doneBtn = [...document.querySelectorAll('[data-slot="voice-call-modal"] button')].find(
+        (b) => (b.textContent || '').trim() === 'Done',
+      );
+      if (doneBtn) doneBtn['click']();
+    })()`);
 
     // Wait for active multi-agent orbs (strict single speaker + listening peers) and live caption with provider icon
     await waitFor("active orbs with speaking state and caption icon", 5_000, () =>
@@ -2561,17 +2574,21 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       hasCaptionIcon: boolean;
       hasEndCall: boolean;
       hasAddButton: boolean;
+      hasRemoveButton: boolean;
       dockOverlap: boolean;
     }>(`(() => {
       const endBtn = document.querySelector('[data-slot="voice-end-call-button"]');
       const micCtrl = document.querySelector('[data-slot="voice-mic-control"]');
-      const addBtn = document.querySelector('[data-slot="voice-add-to-call-button"]');
+      const addBtn = document.querySelector('[data-slot="voice-room-add-button"]');
+      const removeBtn = document.querySelector('[data-slot="voice-room-remove-button"]');
       const endR = endBtn ? endBtn.getBoundingClientRect() : null;
       const micR = micCtrl ? micCtrl.getBoundingClientRect() : null;
       const addR = addBtn ? addBtn.getBoundingClientRect() : null;
+      const removeR = removeBtn ? removeBtn.getBoundingClientRect() : null;
       const dockOverlap = Boolean(
         (endR && micR && endR.right > micR.left + 1) ||
-        (micR && addR && micR.right > addR.left + 1),
+        (micR && addR && micR.right > addR.left + 1) ||
+        (addR && removeR && addR.right > removeR.left + 1),
       );
       return {
         orbCount: document.querySelectorAll('[data-slot="voice-orb-overlay"]').length,
@@ -2582,6 +2599,7 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
         hasCaptionIcon: !!document.querySelector('[data-slot="voice-caption-provider-icon"]'),
         hasEndCall: !!endBtn,
         hasAddButton: !!addBtn,
+        hasRemoveButton: !!removeBtn,
         dockOverlap,
       };
     })()`);
@@ -2596,6 +2614,7 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     expect(activeOrbCheck.hasCaptionIcon).toBe(true);
     expect(activeOrbCheck.hasEndCall).toBe(true);
     expect(activeOrbCheck.hasAddButton).toBe(true);
+    expect(activeOrbCheck.hasRemoveButton).toBe(true);
     expect(activeOrbCheck.dockOverlap).toBe(false);
 
     // Live caption read-aloud highlight must change ONLY text color (zero font-weight, font-size, or padding shift).
@@ -2680,9 +2699,9 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 2`),
     );
 
-    // Click Add (+) to open the modal while in an active call, create a New Agent, and add it to the live call
-    await page.eval(`document.querySelector('[data-slot="voice-add-to-call-button"]')['click']()`);
-    await waitFor("add-to-call modal", 3_000, () =>
+    // Click Add (+) to open the room roster popup while in an active call, create a New Agent, and tick it to join immediately
+    await page.eval(`document.querySelector('[data-slot="voice-room-add-button"]')['click']()`);
+    await waitFor("room roster modal with 2 joined agents", 3_000, () =>
       page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-call-agent-row"][data-in-call="true"]').length === 2`),
     );
     await page.eval(`document.querySelector('[data-slot="voice-call-new-agent-toggle"]')['click']()`);
@@ -2690,16 +2709,29 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       page.eval<boolean>(`!!document.querySelector('[data-slot="voice-call-new-agent-form"]')`),
     );
     await page.eval(`document.querySelector('[data-slot="voice-call-save-agent"]')['click']()`);
+    await waitFor("new saved agent row appears", 3_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-call-agent-row"]').length >= 4`),
+    );
+    await page.eval(`(() => {
+      const unjoined = [...document.querySelectorAll('[data-slot="voice-call-agent-row"][data-in-call="false"] input[type="checkbox"]')];
+      const newest = unjoined[unjoined.length - 1];
+      if (newest) newest['click']();
+    })()`);
     await sleep(80);
-    await page.eval(`document.querySelector('[data-slot="voice-call-submit"]')['click']()`);
+    await page.eval(`(() => {
+      const doneBtn = [...document.querySelectorAll('[data-slot="voice-call-modal"] button')].find(
+        (b) => (b.textContent || '').trim() === 'Done',
+      );
+      if (doneBtn) doneBtn['click']();
+    })()`);
     await waitFor("new agent joined live call", 4_000, () =>
       page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 3`),
     );
 
-    // Click red End Call button and confirm all agents disconnect cleanly back to standby Call button
+    // Click red End Call button and confirm all agents disconnect cleanly back to standby Add button (no Remove button)
     await page.eval(`document.querySelector('[data-slot="voice-end-call-button"]')['click']()`);
     await waitFor("returned to standby after End Call", 4_000, () =>
-      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 0 && !!document.querySelector('[data-slot="voice-call-button"]')`),
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 0 && !!document.querySelector('[data-slot="voice-room-add-button"]') && !document.querySelector('[data-slot="voice-room-remove-button"]') && !document.querySelector('[data-slot="voice-end-call-button"]')`),
     );
 
     const chatCheck = await page.eval<{

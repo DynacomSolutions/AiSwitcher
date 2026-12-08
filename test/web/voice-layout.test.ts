@@ -186,26 +186,30 @@ describe("voice call-app flow and Direct/Group removal contract", () => {
     expect(voiceSource).toContain('joinedAgents.length >= 2 ? "round-table" : "direct"');
   });
 
-  test("exposes Call, Add (+), and red End Call controls alongside the static centred mic dock", () => {
-    expect(voiceSource).toContain('data-slot="voice-call-button"');
+  test("exposes Add, Remove, and red End Call controls without a separate Call button", () => {
+    expect(voiceSource).not.toContain('data-slot="voice-call-button"');
     expect(voiceSource).toContain('data-slot="voice-end-call-button"');
-    expect(voiceSource).toContain('data-slot="voice-add-to-call-button"');
+    expect(voiceSource).toContain('data-slot="voice-room-add-button"');
+    expect(voiceSource).toContain('data-slot="voice-room-remove-button"');
     expect(voiceSource).toContain('data-slot="voice-mic-control"');
     expect(voiceSource).toContain("<VoiceCallModal");
   });
 
-  test("multi-pick VoiceCallModal supports saved agent selection, inline New Agent form, active-call add, and remove", () => {
+  test("VoiceCallModal acts as an immediate room roster popup with New Agent, Edit, and Delete actions", () => {
     expect(modalSource).toContain('data-slot="voice-call-modal"');
     expect(modalSource).toContain('data-slot="voice-call-agent-list"');
     expect(modalSource).toContain('type="checkbox"');
     expect(modalSource).toContain('data-slot="voice-call-new-agent-toggle"');
     expect(modalSource).toContain('data-slot="voice-call-new-agent-form"');
     expect(modalSource).toContain('data-slot="voice-call-save-agent"');
-    expect(modalSource).toContain('data-slot="voice-call-submit"');
-    expect(modalSource).toContain("Start Call");
-    expect(modalSource).toContain("Add to Call");
-    expect(modalSource).toContain("In call");
-    expect(modalSource).toContain("onRemoveFromCall");
+    expect(modalSource).toContain('data-slot="voice-call-edit-agent"');
+    expect(modalSource).toContain('data-slot="voice-call-delete-agent"');
+    expect(modalSource).not.toContain('data-slot="voice-call-submit"');
+    expect(modalSource).not.toContain("Start Call");
+    expect(modalSource).not.toContain("Add to Call");
+    expect(modalSource).toContain("In room");
+    expect(modalSource).toContain("onJoinAgent");
+    expect(modalSource).toContain("onLeaveAgent");
   });
 
   test("live captions include prominent provider icon and speaker badge with high-contrast text", () => {

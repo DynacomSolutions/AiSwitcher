@@ -7,9 +7,9 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Minus,
   PanelRightClose,
   PanelRightOpen,
-  Phone,
   PhoneOff,
   Plus,
   Send,
@@ -61,6 +61,13 @@ import {
   saveVoicePanelPreferences,
   type VoicePanelPreferences,
 } from "@/features/voice/panel-prefs";
+import {
+  beginPendingJoin,
+  clearAllPendingJoins,
+  clearPendingJoin,
+  computeNextRoomJoinPlan,
+  finishPendingJoin,
+} from "@/features/voice/room-roster";
 import { createSpacebarPttController } from "@/features/voice/spacebar-ptt";
 import {
   clampWidthToBounds,
@@ -844,12 +851,34 @@ export function VoicePage() {
     [],
   );
 
+  const joiningAgentIdsRef = useRef<Map<string, number>>(new Map());
+  const nextJoinAttemptTokenRef = useRef(0);
+
   const handleLeaveAgentById = useCallback((agentId: string) => {
+    const liveSnap = engineRef.current?.getSnapshot();
+    const wasActive = liveSnap
+      ? isAgentActiveInRoom(liveSnap.agents[agentId]?.state)
+      : latestContextRef.current.joinedAgents.some((a) => a.id === agentId);
+    const wasPending = clearPendingJoin(joiningAgentIdsRef.current, agentId);
     const target = latestContextRef.current.agents.find((a) => a.id === agentId);
-    const remainingCount = latestContextRef.current.joinedAgents.filter((a) => a.id !== agentId).length;
     engineRef.current?.leaveAgent(agentId);
-    engineRef.current?.setRoomMode(remainingCount >= 2 ? "round-table" : "direct");
-    if (target) {
+
+    const postLeaveSnap = engineRef.current?.getSnapshot();
+    const remainingIds = new Set<string>(joiningAgentIdsRef.current.keys());
+    if (postLeaveSnap) {
+      for (const [id, entry] of Object.entries(postLeaveSnap.agents)) {
+        if (id !== agentId && isAgentActiveInRoom(entry.state)) {
+          remainingIds.add(id);
+        }
+      }
+    } else {
+      for (const a of latestContextRef.current.joinedAgents) {
+        if (a.id !== agentId) remainingIds.add(a.id);
+      }
+    }
+    engineRef.current?.setRoomMode(remainingIds.size >= 2 ? "round-table" : "direct");
+
+    if ((wasActive || wasPending) && target) {
       setTranscript((prev) => [
         ...prev,
         {
@@ -863,6 +892,7 @@ export function VoicePage() {
   }, []);
 
   const handleEndCall = () => {
+    clearAllPendingJoins(joiningAgentIdsRef.current);
     setMutedSpeechAlert(false);
     engineRef.current?.disconnectAll();
     engineRef.current?.setRoomMode("direct");
@@ -956,33 +986,46 @@ export function VoicePage() {
     }
   };
 
-  const handleConfirmCall = async (selectedAgents: VoiceAgentSlot[]) => {
-    if (selectedAgents.length === 0) return;
-    const existingIds = new Set(joinedAgents.map((a) => a.id));
-    const toJoin = selectedAgents.filter((a) => !existingIds.has(a.id));
-    if (toJoin.length === 0) return;
+  const handleJoinAgentFromRoster = useCallback(
+    async (agent: VoiceAgentSlot) => {
+      const liveSnap = engineRef.current?.getSnapshot();
+      const currentJoined = liveSnap
+        ? latestContextRef.current.agents.filter((a) => isAgentActiveInRoom(liveSnap.agents[a.id]?.state))
+        : latestContextRef.current.joinedAgents;
+      if (currentJoined.some((a) => a.id === agent.id) || joiningAgentIdsRef.current.has(agent.id)) {
+        return;
+      }
+      const plan = computeNextRoomJoinPlan({
+        agent,
+        joinedAgents: currentJoined,
+        allAgents: latestContextRef.current.agents,
+        pendingJoinIds: joiningAgentIdsRef.current,
+      });
+      const attemptToken = beginPendingJoin(
+        joiningAgentIdsRef.current,
+        agent.id,
+        () => ++nextJoinAttemptTokenRef.current,
+      );
+      try {
+        if (plan.isStartingNewCall) {
+          setMuted(false);
+          setMutedSpeechAlert(false);
+          latestContextRef.current.muted = false;
+          engineRef.current?.setMuted(false);
+        }
 
-    const isStartingNewCall = joinedAgents.length === 0;
-    if (isStartingNewCall) {
-      setMuted(false);
-      setMutedSpeechAlert(false);
-      latestContextRef.current.muted = false;
-      engineRef.current?.setMuted(false);
-    }
-
-    const nextCallAgents = [...joinedAgents, ...toJoin];
-    const nextMode: RoomMode = nextCallAgents.length >= 2 ? "round-table" : "direct";
-    engineRef.current?.setRoomMode(nextMode);
-    await Promise.all(
-      toJoin.map((agent) =>
-        joinAgent(agent, {
-          roomModeOverride: nextMode,
-          callAgentsOverride: nextCallAgents,
-          mutedOverride: isStartingNewCall ? false : undefined,
-        }),
-      ),
-    );
-  };
+        engineRef.current?.setRoomMode(plan.nextMode);
+        await joinAgent(agent, {
+          roomModeOverride: plan.nextMode,
+          callAgentsOverride: plan.nextCallAgents,
+          mutedOverride: plan.isStartingNewCall ? false : undefined,
+        });
+      } finally {
+        finishPendingJoin(joiningAgentIdsRef.current, agent.id, attemptToken);
+      }
+    },
+    [joinAgent],
+  );
 
   const handleToggleMute = () => {
     const next = !muted;
@@ -1487,11 +1530,11 @@ export function VoicePage() {
               <p className="text-center text-xs text-zinc-300/80">
                 {isAnyConnected
                   ? micMode === "ptt"
-                    ? "Hold Space or Push to Talk to speak. Click an orb to remove an agent."
+                    ? "Hold Space or Push to Talk to speak. Click an orb or open the room roster to manage agents."
                     : joinedAgents.length > 1
-                      ? "Group call active. Speak naturally or click any orb to manage."
-                      : "Call active. Speak naturally or press + to add more agents."
-                  : "Press Call to pick one or more agents and start a voice call"}
+                      ? "Group room active. Speak naturally or click any orb to manage."
+                      : "Room active. Speak naturally or press Add to connect more agents."
+                  : "Press Add to tick agents and connect them to the voice room"}
               </p>
             )}
           </div>
@@ -1504,7 +1547,7 @@ export function VoicePage() {
             data-slot="voice-control-dock"
             className="@container grid w-full max-w-2xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 rounded-2xl border border-white/12 bg-zinc-950/80 p-1.5 shadow-2xl backdrop-blur-2xl @[540px]:gap-3 @[540px]:px-3 @[540px]:py-2"
           >
-            {/* Left group: Call (standby) / End Call (active) */}
+            {/* Left group: End Call while active */}
             <div className="flex min-w-0 items-center justify-self-start">
               {isAnyConnected ? (
                 <button
@@ -1518,17 +1561,7 @@ export function VoicePage() {
                   <span className="@[540px]:hidden">End</span>
                   <span className="hidden @[540px]:inline">End Call</span>
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  data-slot="voice-call-button"
-                  onClick={() => setCallModalOpen(true)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-[11px] font-semibold whitespace-nowrap text-zinc-950 shadow-lg transition hover:bg-emerald-400 @[540px]:h-10 @[540px]:gap-2 @[540px]:px-4 @[540px]:text-sm"
-                >
-                  <Phone className="size-3.5 shrink-0 @[540px]:size-4" aria-hidden />
-                  <span>Call</span>
-                </button>
-              )}
+              ) : null}
             </div>
 
             {/* Static dead-centre single circular Mic control (hold + drag up to swap PTT <-> Open Mic) */}
@@ -1637,18 +1670,34 @@ export function VoicePage() {
               </button>
             </div>
 
-            {/* Right group: Add (+) while in call + optional Interrupt */}
-            <div className="flex min-w-0 items-center gap-1 justify-self-end @[540px]:gap-1.5">
+            {/* Right group: Add / Remove room roster triggers + optional Interrupt */}
+            <div className="flex min-w-0 items-center gap-1 justify-self-end @[620px]:gap-1.5">
+              <button
+                type="button"
+                data-slot="voice-room-add-button"
+                aria-label="Add agents to room"
+                onClick={() => setCallModalOpen(true)}
+                className={cn(
+                  "inline-flex h-9 items-center justify-center gap-1 rounded-xl text-[11px] font-semibold whitespace-nowrap transition @[540px]:h-10",
+                  isAnyConnected
+                    ? "w-9 border border-white/18 bg-white/10 text-zinc-100 hover:border-white/35 hover:bg-white/18 hover:text-white @[540px]:w-10 @[620px]:w-auto @[620px]:gap-1.5 @[620px]:px-2.5 @[620px]:text-xs @[680px]:px-3.5"
+                    : "bg-emerald-500 px-3 text-zinc-950 shadow-lg hover:bg-emerald-400 @[540px]:gap-1.5 @[540px]:px-4 @[540px]:text-sm",
+                )}
+              >
+                <Plus className="size-4 shrink-0" aria-hidden />
+                <span className={cn(isAnyConnected ? "hidden @[620px]:inline" : "")}>Add</span>
+              </button>
+
               {isAnyConnected ? (
                 <button
                   type="button"
-                  data-slot="voice-add-to-call-button"
-                  aria-label="Add agents to call"
+                  data-slot="voice-room-remove-button"
+                  aria-label="Remove agents from room"
                   onClick={() => setCallModalOpen(true)}
-                  className="inline-flex h-9 w-9 items-center justify-center gap-1 rounded-xl border border-white/18 bg-white/10 text-[11px] font-semibold whitespace-nowrap text-zinc-100 transition hover:border-white/35 hover:bg-white/18 hover:text-white @[540px]:h-10 @[540px]:w-auto @[540px]:gap-1.5 @[540px]:px-3.5 @[540px]:text-xs"
+                  className="inline-flex h-9 w-9 items-center justify-center gap-1 rounded-xl border border-white/18 bg-white/10 text-[11px] font-semibold whitespace-nowrap text-zinc-100 transition hover:border-red-400/45 hover:bg-red-500/15 hover:text-red-100 @[540px]:h-10 @[540px]:w-10 @[620px]:w-auto @[620px]:gap-1.5 @[620px]:px-2.5 @[620px]:text-xs @[680px]:px-3.5"
                 >
-                  <Plus className="size-4 shrink-0" aria-hidden />
-                  <span className="hidden @[540px]:inline">Add</span>
+                  <Minus className="size-4 shrink-0" aria-hidden />
+                  <span className="hidden @[620px]:inline">Remove</span>
                 </button>
               ) : null}
 
@@ -1657,10 +1706,10 @@ export function VoicePage() {
                   type="button"
                   onClick={() => engineRef.current?.interruptAll()}
                   aria-label="Interrupt speaking agents"
-                  className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 text-xs font-medium whitespace-nowrap text-amber-100 transition hover:bg-amber-500/25 @[580px]:h-10 @[580px]:w-auto @[580px]:px-3"
+                  className="inline-flex h-9 w-9 items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 text-xs font-medium whitespace-nowrap text-amber-100 transition hover:bg-amber-500/25 @[540px]:h-10 @[540px]:w-10 @[680px]:w-auto @[680px]:px-3"
                 >
                   <Hand className="size-3.5 shrink-0" aria-hidden />
-                  <span className="hidden @[580px]:inline">Interrupt</span>
+                  <span className="hidden @[680px]:inline">Interrupt</span>
                 </button>
               ) : null}
             </div>
@@ -2081,8 +2130,8 @@ export function VoicePage() {
         onSaveNewAgent={handleSaveNewAgent}
         onUpdateAgent={handleUpdateAgent}
         onDeleteAgent={handleDeleteAgent}
-        onConfirmCall={handleConfirmCall}
-        onRemoveFromCall={handleLeaveAgentById}
+        onJoinAgent={handleJoinAgentFromRoster}
+        onLeaveAgent={handleLeaveAgentById}
       />
     </div>
   );
