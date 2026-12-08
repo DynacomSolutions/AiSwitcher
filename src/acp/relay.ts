@@ -36,8 +36,9 @@
  * waiting and rejected every later `session/prompt` with -32603 ("the running prompt is waiting for a permission or question
  * answer"), so the thread was stuck. With `cancelOrphanedAsks` the relay remembers each ask it passed to the client until the
  * client answers it, cancels the session or the prompt ends. When a new `session/prompt` arrives for a session that still has
- * unanswered asks, the relay answers each with a cancel and sends `session/cancel`, before the prompt reaches the agent. A late
- * client answer to an ask the relay cancelled is dropped.
+ * unanswered asks, the relay answers each with a cancel before the prompt reaches the agent (without sending `session/cancel`,
+ * which triggers agy's user force cancellation and exits 0 when background tasks or elicitations are open). A late client answer
+ * to an ask the relay cancelled is dropped.
  *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
@@ -332,6 +333,8 @@ export class AcpRelay {
   private readonly pendingAsks = new Map<string, PendingAsk>();
   /** Ids of asks the relay cancelled itself: the client's late answer is dropped, once. */
   private readonly staleAsks = new Set<string>();
+  /** Set when the last `fromClient` call cancelled orphaned asks before a new `session/prompt`. */
+  private orphanCancelled = false;
 
   constructor(private readonly opts: RelayOptions = {}) {}
 
@@ -387,8 +390,9 @@ export class AcpRelay {
     if (msg.method === "session/cancel") {
       const sessionId = str(obj(msg.params)?.sessionId);
       if (sessionId !== undefined) this.dropPendingAsks(sessionId);
-    } else if (msg.method === "$/cancel_request") {
-      const key = idKey(obj(msg.params)?.requestId);
+    } else if (msg.method === "$/cancel_request" || msg.method === "$/cancelRequest") {
+      const params = obj(msg.params);
+      const key = idKey(params?.requestId ?? params?.id);
       if (key !== undefined) this.pendingAsks.delete(key);
     }
     return false;
@@ -398,9 +402,15 @@ export class AcpRelay {
     for (const [key, ask] of this.pendingAsks) if (ask.sessionId === sessionId) this.pendingAsks.delete(key);
   }
 
+  private addStaleAsk(key: string): void {
+    this.staleAsks.add(key);
+    if (this.staleAsks.size > STALE_ASKS_MAX) this.staleAsks.delete(this.staleAsks.values().next().value as string);
+  }
+
   /**
    * A new prompt for `sessionId` while the client left asks of an earlier prompt unanswered: each ask is answered with a cancel
-   * and the earlier prompt gets `session/cancel`, all before the new prompt is passed. Without them agy rejects the new prompt.
+   * before the new prompt is passed, without sending `session/cancel` (which triggers user force cancellation in agy when
+   * background tasks or elicitations are open).
    */
   private cancelOrphans(sessionId: string): void {
     const toAgent = this.opts.toAgent;
@@ -411,13 +421,19 @@ export class AcpRelay {
       this.pendingAsks.delete(key);
       this.forms.delete(key);
       this.asked.delete(key);
-      this.staleAsks.add(key);
-      if (this.staleAsks.size > STALE_ASKS_MAX) this.staleAsks.delete(this.staleAsks.values().next().value as string);
+      this.addStaleAsk(key);
       const result = ask.kind === "elicitation" ? { action: "cancel" } : { outcome: { outcome: "cancelled" } };
       toAgent(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result }));
       this.opts.log?.(`acp-relay: cancelled orphaned ${ask.kind === "elicitation" ? "elicitation" : "permission request"} ${String(ask.id)} of session ${sessionId} before new prompt`);
     }
-    toAgent(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
+    this.orphanCancelled = true;
+  }
+
+  /** Returns true once when the preceding `fromClient` call cancelled orphaned asks before a new `session/prompt`. */
+  consumeOrphanCancelled(): boolean {
+    const was = this.orphanCancelled;
+    this.orphanCancelled = false;
+    return was;
   }
 
   /** Remembers an ask passed to the client (`cancelOrphanedAsks`). */
@@ -459,7 +475,7 @@ export class AcpRelay {
 
   /** A client error answer or a cancel request ends a form: its map is no longer needed. */
   private dropForm(line: string): void {
-    if (!line.includes('"error"') && !line.includes("cancel_request")) return;
+    if (!line.includes('"error"') && !line.includes("cancel_request") && !line.includes("cancelRequest")) return;
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -467,7 +483,8 @@ export class AcpRelay {
       return;
     }
     if (!msg) return;
-    const key = msg.method === "$/cancel_request" ? idKey(obj(msg.params)?.requestId) : msg.method === undefined && msg.error !== undefined ? idKey(msg.id) : undefined;
+    const params = obj(msg.params);
+    const key = msg.method === "$/cancel_request" || msg.method === "$/cancelRequest" ? idKey(params?.requestId ?? params?.id) : msg.method === undefined && msg.error !== undefined ? idKey(msg.id) : undefined;
     if (key !== undefined) this.forms.delete(key);
   }
 
@@ -587,6 +604,41 @@ export class AcpRelay {
   /** The JSON-RPC ids of the prompts the agent has not answered. The process answers them itself when the agent ends. */
   openPromptIds(): Array<string | number> {
     return [...this.prompts.values()].map((p) => p.id);
+  }
+
+  /** Whether the prompt with `id` is still open. */
+  hasPrompt(id: string | number): boolean {
+    const key = idKey(id);
+    return key !== undefined && this.prompts.has(key);
+  }
+
+  /** Removes and returns the ids of open prompts already marked cancelled (for example by a steer or `session/cancel`). */
+  takeCancelledPrompts(): Array<string | number> {
+    const ids: Array<string | number> = [];
+    for (const [key, p] of this.prompts) {
+      if (!p.cancelled) continue;
+      ids.push(p.id);
+      this.prompts.delete(key);
+    }
+    return ids;
+  }
+
+  /**
+   * Clears pending server-to-client requests and partial turn buffers from a dead agent process before an in-place respawn.
+   * Dead-child ask ids are remembered in `staleAsks` so late client responses are dropped instead of reaching the new child.
+   */
+  resetAfterAgentRestart(): void {
+    for (const key of this.pendingAsks.keys()) this.addStaleAsk(key);
+    for (const key of this.forms.keys()) this.addStaleAsk(key);
+    for (const key of this.asked.keys()) this.addStaleAsk(key);
+    this.pendingAsks.clear();
+    this.forms.clear();
+    this.asked.clear();
+    this.held.clear();
+    this.inMessage.clear();
+    this.messageTail.clear();
+    this.busyAlone.clear();
+    this.orphanCancelled = false;
   }
 
   /** Whether any prompt is open. The process runs the in-turn limit watch only while one is. */
