@@ -25,6 +25,8 @@ import {
 import { HttpError } from "./types.ts";
 import {
   createVoicePreviewService,
+  fetchCodexSettingsVoicePreview,
+  isValidWavBuffer,
   type ConnectPreviewWebSocket,
   type VoicePreviewServiceDeps,
 } from "./voice-preview.ts";
@@ -497,6 +499,71 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     }
     const identityRaw = c.req.query("identity")?.trim();
     const identity = identityRaw ? validateSafeIdentifier(identityRaw, "identity") : undefined;
+
+    // ChatGPT Codex OAuth tokens reject server-side WebSocket /realtime with HTTP 403, while
+    // browser WebRTC (POST /api/voice/codex/offer -> /realtime/calls) works live. Serve any cached
+    // WAV or direct /settings/voices preview audio when available; otherwise return structured
+    // WebRTC instructions instead of a broken 502.
+    if (providerRaw === "codex" && !deps.preview?.synthesize && !deps.preview?.connectWebSocket) {
+      const cachedWav = await previewService.readCachedPreview("codex", canonicalVoice);
+      if (cachedWav) {
+        return new Response(cachedWav, {
+          status: 200,
+          headers: {
+            "content-type": "audio/wav",
+            "content-length": String(cachedWav.byteLength),
+            "cache-control": "private, max-age=86400",
+            "x-voice-preview-cache": "hit",
+          },
+        });
+      }
+      const [admin, proxyUrl] = await Promise.all([
+        (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
+        resolveProxyUrl(deps),
+      ]);
+      if (admin && proxyUrl) {
+        const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
+        const chosen = pickPreviewApp(apps, "codex", identity);
+        if (chosen) {
+          const minted = await mintInstanceToken(admin, chosen.name, fetchImpl).catch(() => undefined);
+          if (minted) {
+            const directAudio = await fetchCodexSettingsVoicePreview(
+              proxyUrl,
+              chosen.name,
+              minted.token,
+              canonicalVoice,
+              fetchImpl,
+            );
+            if (directAudio) {
+              if (directAudio.contentType === "audio/wav" && isValidWavBuffer(directAudio.bytes)) {
+                await previewService.writeCachedPreview("codex", canonicalVoice, directAudio.bytes);
+              }
+              return new Response(directAudio.bytes, {
+                status: 200,
+                headers: {
+                  "content-type": directAudio.contentType,
+                  "content-length": String(directAudio.bytes.byteLength),
+                  "cache-control": "private, max-age=86400",
+                  "x-voice-preview-cache": "miss",
+                },
+              });
+            }
+          }
+        }
+      }
+      return c.json(
+        {
+          mode: "webrtc",
+          provider: "codex",
+          voice: canonicalVoice,
+          model: spec.defaultModel,
+          offerUrl: "/api/voice/codex/offer",
+          message: "Codex voice preview uses browser WebRTC via POST /api/voice/codex/offer.",
+        },
+        200,
+        noStore,
+      );
+    }
 
     const { wav, cached } = await previewService.getPreview({
       provider: providerRaw,

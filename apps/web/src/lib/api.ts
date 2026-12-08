@@ -427,8 +427,10 @@ export const api = {
     ),
   createVoiceSession: (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) =>
     request<VoiceSessionResponse>("/api/voice/session", { method: "POST", body }),
-  exchangeVoiceCodexOffer: (body: { sdp: string; model?: string; voice?: string; app?: string }) =>
-    request<VoiceCodexOfferResponse>("/api/voice/codex/offer", { method: "POST", body }),
+  exchangeVoiceCodexOffer: (
+    body: { sdp: string; model?: string; voice?: string; app?: string },
+    signal?: AbortSignal,
+  ) => request<VoiceCodexOfferResponse>("/api/voice/codex/offer", { method: "POST", body, signal }),
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */
