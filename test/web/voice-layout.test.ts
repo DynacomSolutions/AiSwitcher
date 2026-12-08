@@ -32,4 +32,14 @@ describe("voice mobile viewport fit layout contract", () => {
     expect(voiceSource).toMatch(/role="alert"[^>]*className="[^"]*\bmax-h-24\b[^"]*\boverflow-y-auto\b/);
     expect(voiceSource).toContain("min-w-0 flex-1 leading-relaxed break-words");
   });
+
+  test("VoicePage live caption spans wide on desktop while remaining height-bounded on mobile with read-aloud highlight slots", () => {
+    expect(voiceSource).toContain("max-w-5xl");
+    expect(voiceSource).toMatch(
+      /data-slot="voice-live-caption"[^>]*className="[^"]*\bw-full\b[^"]*\bmax-h-24\b[^"]*\boverflow-y-auto\b[^"]*\bsm:max-h-32\b[^"]*\bmd:max-h-52\b[^"]*\blg:max-h-60\b/,
+    );
+    expect(voiceSource).toContain('data-slot="voice-caption-spoken"');
+    expect(voiceSource).toContain('data-slot="voice-caption-active"');
+    expect(voiceSource).toContain('data-slot="voice-caption-upcoming"');
+  });
 });
