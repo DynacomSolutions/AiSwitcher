@@ -11,6 +11,16 @@ import {
   type VoiceAgentsStore,
 } from "./voice-agents-store.ts";
 import {
+  createVoiceRoomStore,
+  validateVoiceRoomId,
+  type VoiceRoomCheckpoint,
+  type VoiceRoomRosterEntry,
+  type VoiceRoomSql,
+  type VoiceRoomStore,
+  type VoiceRoomTurnInput,
+  type VoiceRoomTurnRecord,
+} from "./voice-room-store.ts";
+import {
   createT3Thread,
   defaultT3WsRpcCall,
   getT3ThreadDetail,
@@ -46,6 +56,12 @@ export type {
   VoiceAgentRecord,
   VoiceAgentsSql,
   VoiceAgentsStore,
+  VoiceRoomCheckpoint,
+  VoiceRoomRosterEntry,
+  VoiceRoomSql,
+  VoiceRoomStore,
+  VoiceRoomTurnInput,
+  VoiceRoomTurnRecord,
   VoiceT3Config,
   VoiceT3Environment,
   VoiceT3EnvironmentError,
@@ -117,6 +133,9 @@ export interface VoiceRoutesDeps {
   agentsStore?: VoiceAgentsStore;
   agentsSql?: VoiceAgentsSql;
   agentsFilePath?: string;
+  roomStore?: VoiceRoomStore;
+  roomSql?: VoiceRoomSql;
+  roomFilePath?: string;
   preview?: {
     cacheDir?: string;
     timeoutMs?: number;
@@ -1091,5 +1110,81 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const store = getAgentsStore();
     const deleted = await runStoreOp(() => store.deleteVoiceAgent(id));
     return c.json({ ok: true as const, deleted }, 200, noStore);
+  });
+
+  let roomStore: VoiceRoomStore | undefined;
+  const getRoomStore = (): VoiceRoomStore => {
+    if (!roomStore) {
+      roomStore = createVoiceRoomStore({
+        store: deps.roomStore,
+        sql: deps.roomSql,
+        filePath: deps.roomFilePath,
+        env: deps.env,
+        ha: deps.ha,
+      });
+    }
+    return roomStore;
+  };
+
+  const runRoomStoreOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(503, "voice room store unavailable");
+    }
+  };
+
+  app.get("/api/voice/rooms/:roomId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const rawAfterSeq = c.req.query("afterSeq");
+    const rawLimit = c.req.query("limit");
+    let afterSeq: number | undefined;
+    if (rawAfterSeq !== undefined && rawAfterSeq.trim().length > 0) {
+      const parsed = Number.parseInt(rawAfterSeq, 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new HttpError(400, "invalid afterSeq");
+      }
+      afterSeq = parsed;
+    }
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit.trim().length > 0) {
+      const parsed = Number.parseInt(rawLimit, 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        throw new HttpError(400, "invalid limit");
+      }
+      limit = parsed;
+    }
+    const store = getRoomStore();
+    const room = await runRoomStoreOp(() => store.getRoomCheckpoint(roomId, { afterSeq, limit }));
+    return c.json({ room, backend: store.backend }, 200, noStore);
+  });
+
+  app.post("/api/voice/rooms/:roomId/turns", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const raw = await c.req.json().catch(() => undefined);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const store = getRoomStore();
+    const result = await runRoomStoreOp(() =>
+      store.appendTurn(roomId, raw as VoiceRoomTurnInput),
+    );
+    return c.json(
+      {
+        seq: result.seq,
+        turn: result.turn,
+        room: result.checkpoint,
+      },
+      201,
+      noStore,
+    );
+  });
+
+  app.delete("/api/voice/rooms/:roomId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const store = getRoomStore();
+    const { cleared } = await runRoomStoreOp(() => store.clearRoom(roomId));
+    return c.json({ ok: true as const, cleared }, 200, noStore);
   });
 }

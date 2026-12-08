@@ -134,6 +134,11 @@ export function aisVoiceAgentsPath(home: string = homedir()): string {
   return join(aisVoiceDir(home), "agents.json");
 }
 
+/** Persistent local JSON store for `/voice` room checkpoints when Postgres is not configured. */
+export function aisVoiceRoomsPath(home: string = homedir()): string {
+  return join(aisVoiceDir(home), "rooms.json");
+}
+
 /** Machine-local operational state that is neither a cache (safe to delete)
  * nor config: append-only ledgers and similar history. Currently the
  * claude-swap event ledger. */
