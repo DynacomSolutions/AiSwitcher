@@ -1,14 +1,22 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from "react";
 import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/app-shell";
+import { RouteErrorBoundary } from "@/components/route-error-boundary";
 import { LegacyRedirect } from "@/features/accounts/legacy-redirect";
+import { withChunkReload } from "@/lib/chunk-reload";
 import { NotFoundPage } from "@/pages/not-found";
 import { Skeleton } from "@/components/ui/skeleton";
 
+function lazyWithReload<T extends ComponentType<object>>(
+  importer: () => Promise<{ default: T }>,
+): LazyExoticComponent<T> {
+  return lazy(() => withChunkReload(importer));
+}
+
 // One chunk per page. The shell and the route skeleton stay in the main bundle.
-const named = <K extends string>(load: () => Promise<Record<K, React.ComponentType>>, key: K) =>
-  lazy(() => load().then((m) => ({ default: m[key] })));
+const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, key: K) =>
+  lazyWithReload(() => load().then((m) => ({ default: m[key] })));
 
 const BreakdownPage = named(() => import("@/pages/breakdown"), "BreakdownPage");
 const BrowsersPage = named(() => import("@/pages/browsers"), "BrowsersPage");
@@ -43,11 +51,21 @@ function GatewayRedirect() {
   return <Navigate to={{ pathname: app ? `/gateway-apps/${encodeURIComponent(app)}` : "/gateway-apps", search }} replace />;
 }
 
-const page = (element: React.ReactNode) => <Suspense fallback={<RouteSkeleton />}>{element}</Suspense>;
+function PageBoundary({ children }: { children: React.ReactNode }) {
+  const { pathname } = useLocation();
+  return (
+    <RouteErrorBoundary key={pathname}>
+      <Suspense fallback={<RouteSkeleton />}>{children}</Suspense>
+    </RouteErrorBoundary>
+  );
+}
+
+const page = (element: React.ReactNode) => <PageBoundary>{element}</PageBoundary>;
 
 export function AppRoutes() {
   return (
-    <Routes>
+    <RouteErrorBoundary>
+      <Routes>
       <Route element={<AppShell />}>
         <Route index element={page(<DashboardPage />)} />
         <Route path="dashboard/:tab?" element={page(<DashboardPage />)} />
@@ -72,6 +90,7 @@ export function AppRoutes() {
         <Route path="files" element={page(<FilesPage />)} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
-    </Routes>
+      </Routes>
+    </RouteErrorBoundary>
   );
 }
