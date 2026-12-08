@@ -56,10 +56,13 @@ test("isStatementTimeout reads the SQLSTATE and the message", () => {
 describe("session-based project attribution helpers", () => {
   test("projectLabelFromSession normalises stored project or cwd to lower-case org/repo", () => {
     expect(projectLabelFromSession("Acme/Widget", null)).toBe("acme/widget");
+    expect(projectLabelFromSession("Acme/.Dotfiles", null)).toBe("acme/.dotfiles");
     expect(projectLabelFromSession("  Group/Sub/Widget  ", "/srv/repositories/other/repo")).toBe("group/sub/widget");
     expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/Org-A/task-1/Repo-X/src")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/Org-A/task-1/.dotfiles/src")).toBe("org-a/.dotfiles");
     expect(projectLabelFromSession("", "/srv/repositories/.worktrees/Org-A/.base/Repo-X")).toBe("org-a/repo-x");
     expect(projectLabelFromSession(undefined, "/srv/repositories/Org-A/Repo-X")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession(undefined, "/srv/repositories/Org-A/.ais")).toBe("org-a/.ais");
     expect(projectLabelFromSession(undefined, "/srv/Projects/repositories/Org-A/Repo-X/src")).toBe("org-a/repo-x");
   });
 
@@ -68,6 +71,7 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession(".hidden/repo", null)).toBeUndefined();
     expect(projectLabelFromSession("../etc/passwd", null)).toBeUndefined();
     expect(projectLabelFromSession("a/b/c/d", null)).toBeUndefined();
+    expect(projectLabelFromSession(null, "/srv/repositories/org-a/.git")).toBeUndefined();
     expect(projectLabelFromSession(null, "/srv/repositories/.data/org-a/repo-x")).toBeUndefined();
     expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/org-a/task-1")).toBeUndefined();
     expect(projectLabelFromSession(null, "/workspace/Org-A/Repo-X/src")).toBeUndefined();
@@ -76,23 +80,29 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession(null, null)).toBeUndefined();
   });
 
-  test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes and joins ais_session_file on distinct missing keys", () => {
+  test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes, supports dot-prefixed repos, and uses bounded cross-day session lookback", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("!~ '/\\.git$'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("workspaces?");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ledger_session_projects AS (");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("HAVING count(DISTINCT project) = 1");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("($2::date - 7)::timestamp AT TIME ZONE $1::text");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("($3::date + 1)::timestamp AT TIME ZONE $1::text");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("HAVING count(DISTINCT g.project) = 1");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, lsp.project, wp.project, '')");
   });
 
-  test("wide trail covers 14 days and migration 0052 rewinds project rollup state", () => {
+  test("wide trail covers 14 days and migrations 0052 and 0053 add detected_project and rewind project rollup state", () => {
     expect(PROJECTS_ROLLUP_WIDE_TRAIL_DAYS).toBe(14);
-    const migration = readFileSync(new URL("../../src/gateway/migrations/0052_usage_projects_rebackfill_14d.sql", import.meta.url), "utf8");
-    expect(migration).toContain("UPDATE gateway_usage_projects_state");
-    expect(migration).toContain("- 14");
-    expect(migration).toContain("complete = false");
+    const m52 = readFileSync(new URL("../../src/gateway/migrations/0052_usage_projects_rebackfill_14d.sql", import.meta.url), "utf8");
+    expect(m52).toContain("UPDATE gateway_usage_projects_state");
+    const m53 = readFileSync(new URL("../../src/gateway/migrations/0053_usage_projects_attribution_99pct.sql", import.meta.url), "utf8");
+    expect(m53).toContain("ALTER TABLE ais_transcript_file ADD COLUMN IF NOT EXISTS detected_project text");
+    expect(m53).toContain("UPDATE gateway_usage_projects_state");
+    expect(m53).toContain("- 14");
+    expect(m53).toContain("complete = false");
     const serve = readFileSync(new URL("../../src/gateway/serve.ts", import.meta.url), "utf8");
     expect(serve).toContain("rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {})");
   });

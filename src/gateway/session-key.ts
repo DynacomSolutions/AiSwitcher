@@ -206,35 +206,57 @@ export interface GeminiBodyMetadata {
 }
 
 const USER_INFO_BLOCK = /<user_information>([\s\S]*?)<\/user_information>/u;
-const CMD_WORKING_DIR = /^[ \t]*(?:Command |Current |Primary )?Working Directory:[ \t]*(\/[^\r\n]+)/imu;
-const ACTIVE_WORKSPACE_FIRST = /^[ \t]*Active Workspaces:[ \t]*\r?\n[ \t]*-[ \t]*(\/[^\r\n]+)/imu;
-const CONVERSATION_ID = /^[ \t]*Conversation ID:[ \t]*([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\b/im;
+const CMD_WORKING_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Command |Current |Primary )?Working Directory:[ \t]*(\/[^\r\n]+)/imu;
+const WORKSPACE_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Workspace(?: Root| Path)?|Project Root|Repository Root|Root Directory):[ \t]*(\/[^\r\n]+)/imu;
+const XML_CWD = /<cwd>(\/[^<\r\n]+)<\/cwd>/iu;
+const ACTIVE_WORKSPACE_FIRST = /^[ \t]*(?:[-*][ \t]+)?Active Workspaces:[ \t]*\r?\n[ \t]*-[ \t]*(\/[^\r\n]+)/imu;
+const REPO_LINE = /^[ \t]*(?:[-*][ \t]+)?Repo:[ \t]*([^\s()]+)/imu;
+const RULE_OR_MD_PATH = /(?:<RULE\[|Contents of |# AGENTS\.md instructions for )(\/[^\]\r\n"']+)/iu;
+const CONVERSATION_ID = /^[ \t]*(?:[-*][ \t]+)?Conversation ID:[ \t]*([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\b/im;
 
-function systemInstructionText(container: unknown): string {
+function cleanCapturedPath(raw: string): string {
+  return raw.trim().replace(/\s+\(.*$/u, "").replace(/[`"']+$/u, "").trim();
+}
+
+function textFromContent(container: unknown): string {
+  if (typeof container === "string") return container;
+  if (Array.isArray(container)) {
+    const chunks: string[] = [];
+    for (const part of container) {
+      if (typeof part === "string") chunks.push(part);
+      else if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+        chunks.push((part as { text: string }).text);
+      }
+    }
+    return chunks.join("\n");
+  }
   if (!container || typeof container !== "object") return "";
   const obj = container as { parts?: unknown; text?: unknown };
   if (typeof obj.text === "string") return obj.text;
-  if (!Array.isArray(obj.parts)) return "";
-  const chunks: string[] = [];
-  for (const part of obj.parts) {
-    if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-      chunks.push((part as { text: string }).text);
-    }
-  }
-  return chunks.join("\n");
+  if (Array.isArray(obj.parts)) return textFromContent(obj.parts);
+  return "";
 }
 
-function metadataFromSystemText(text: string): GeminiBodyMetadata {
+function projectFromSystemScope(scope: string): string | undefined {
+  for (const re of [CMD_WORKING_DIR, WORKSPACE_DIR, XML_CWD, ACTIVE_WORKSPACE_FIRST, RULE_OR_MD_PATH]) {
+    const m = re.exec(scope)?.[1];
+    if (!m) continue;
+    const proj = validProjectLabel(projectFromCwd(cleanCapturedPath(m)));
+    if (proj) return proj;
+  }
+  const repo = REPO_LINE.exec(scope)?.[1];
+  if (repo) {
+    const proj = validProjectLabel(repo);
+    if (proj) return proj;
+  }
+  return undefined;
+}
+
+/** Extracts project label and optional conversation id from client-generated system/developer instruction text. */
+export function metadataFromSystemText(text: string): GeminiBodyMetadata {
   if (!text) return {};
   const infoBlock = USER_INFO_BLOCK.exec(text)?.[1];
-  const scope = infoBlock ?? text;
-  let project: string | undefined;
-  const cwdMatch = CMD_WORKING_DIR.exec(scope)?.[1]?.trim();
-  if (cwdMatch) project = validProjectLabel(projectFromCwd(cwdMatch));
-  if (!project && infoBlock) {
-    const wsMatch = ACTIVE_WORKSPACE_FIRST.exec(infoBlock)?.[1]?.trim();
-    if (wsMatch) project = validProjectLabel(projectFromCwd(wsMatch));
-  }
+  const project = (infoBlock ? projectFromSystemScope(infoBlock) : undefined) ?? projectFromSystemScope(text);
   let sessionKey: string | undefined;
   if (infoBlock) {
     const cid = CONVERSATION_ID.exec(infoBlock)?.[1]?.trim();
@@ -270,7 +292,7 @@ export function geminiBodyMetadata(bytes: Uint8Array): GeminiBodyMetadata {
         break;
       }
     }
-    const sysText = systemInstructionText(
+    const sysText = textFromContent(
       body.request?.systemInstruction ?? body.request?.system_instruction ?? body.systemInstruction ?? body.system_instruction,
     );
     const fromSys = metadataFromSystemText(sysText);
@@ -284,20 +306,95 @@ export function geminiBodyMetadata(bytes: Uint8Array): GeminiBodyMetadata {
   }
 }
 
+function unescapeJsonSlice(slice: string): string {
+  return slice
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\r")
+    .replace(/\\t/g, "\t")
+    .replace(/\\\//g, "/")
+    .replace(/\\\\/g, "\\")
+    .replace(/:\s*"/g, ":\n")
+    .replace(/"(?=\s*[,}\]])/g, "\n");
+}
+
 /**
  * Best-effort metadata from the leading bytes (`head`) of a streamed Gemini body that exceeded the replay cap.
- * Reads only the `<user_information>` block inside `systemInstruction` before any `contents` field. Never throws.
+ * Reads only `systemInstruction` and top-level session fields before any `contents` field. Never throws.
  */
 export function geminiHeadMetadata(head: Uint8Array): GeminiBodyMetadata {
   if (head.length === 0) return {};
   const raw = new TextDecoder().decode(head);
-  const sysIdx = raw.search(/"system(?:Instruction|_instruction)"\s*:/);
-  if (sysIdx < 0) return {};
-  const rest = raw.slice(sysIdx);
-  const contentsIdx = rest.search(/"contents"\s*:/);
-  const sysSlice = contentsIdx >= 0 ? rest.slice(0, contentsIdx) : rest;
-  const unescaped = sysSlice.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "\t").replace(/\\\//g, "/").replace(/\\\\/g, "\\");
-  return metadataFromSystemText(unescaped);
+  const contentsIdx = raw.search(/"contents"\s*:/);
+  const beforeContents = contentsIdx >= 0 ? raw.slice(0, contentsIdx) : raw;
+  let sessionKey: string | undefined;
+  const sidMatch = /"(?:sessionId|session_id)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/.exec(beforeContents);
+  if (sidMatch && SHAPE.test(sidMatch[1]!)) sessionKey = sidMatch[1];
+  const sysIdx = beforeContents.search(/"system(?:Instruction|_instruction)"\s*:/);
+  const fromSys = sysIdx >= 0 ? metadataFromSystemText(unescapeJsonSlice(beforeContents.slice(sysIdx))) : {};
+  return {
+    ...(sessionKey ?? fromSys.sessionKey ? { sessionKey: sessionKey ?? fromSys.sessionKey } : {}),
+    ...(fromSys.project ? { project: fromSys.project } : {}),
+  };
+}
+
+/**
+ * Project label from client-generated system/developer instructions in a buffered request body
+ * (Anthropic `system`, OpenAI Responses `instructions` + `input` system/developer items, OpenAI Chat `messages`
+ * system/developer items, or Gemini `systemInstruction`). Never reads user/assistant/tool messages. Never throws.
+ */
+export function systemProjectFromBody(bytes: Uint8Array): string | undefined {
+  if (bytes.length === 0) return undefined;
+  try {
+    const body = JSON.parse(new TextDecoder().decode(bytes)) as {
+      system?: unknown;
+      instructions?: unknown;
+      systemInstruction?: unknown;
+      system_instruction?: unknown;
+      messages?: unknown;
+      input?: unknown;
+      request?: { systemInstruction?: unknown; system_instruction?: unknown };
+    };
+    const chunks: string[] = [];
+    for (const candidate of [
+      body.system,
+      body.instructions,
+      body.request?.systemInstruction,
+      body.request?.system_instruction,
+      body.systemInstruction,
+      body.system_instruction,
+    ]) {
+      const t = textFromContent(candidate);
+      if (t) chunks.push(t);
+    }
+    for (const list of [body.messages, body.input]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const role = (item as { role?: unknown }).role;
+        if (role !== "system" && role !== "developer") continue;
+        const t = textFromContent((item as { content?: unknown }).content);
+        if (t) chunks.push(t);
+      }
+    }
+    if (chunks.length === 0) return undefined;
+    return metadataFromSystemText(chunks.join("\n")).project;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Best-effort project label from the leading bytes (`head`) of a streamed non-Gemini request body.
+ * Reads only `"system"` or `"instructions"` before `"messages"` / `"input"` / `"contents"`. Never throws.
+ */
+export function systemProjectFromHead(head: Uint8Array): string | undefined {
+  if (head.length === 0) return undefined;
+  const raw = new TextDecoder().decode(head);
+  const stopIdx = raw.search(/"(?:messages|input|contents)"\s*:/);
+  const before = stopIdx >= 0 ? raw.slice(0, stopIdx) : raw;
+  const sysIdx = before.search(/"(?:system|instructions)"\s*:/);
+  if (sysIdx < 0) return undefined;
+  return metadataFromSystemText(unescapeJsonSlice(before.slice(sysIdx))).project;
 }
 
 /**

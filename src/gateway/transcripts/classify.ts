@@ -1,5 +1,5 @@
-import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { join, sep } from "node:path";
 import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
 
 /**
@@ -12,6 +12,9 @@ import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
  *   pi/<identity>/sessions/<bucket>/<time>_<id>.jsonl
  *   grok/<identity>/sessions/<bucket>/<id>/chat_history.jsonl
  *   kimi/<identity>/sessions/<session path>/agents/<agent>/wire.jsonl
+ *   gemini/<identity>/sessions/<bucket>/<session>.jsonl
+ *   gemini/<identity>/agy-state/brain/<conversationId>/.system_generated/logs/transcript.jsonl
+ *   gemini/<identity>/agy-state/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl
  *
  * Tools that keep sessions in a database (zai, ali, opencode) have no transcript file and ship nothing.
  */
@@ -45,12 +48,31 @@ const stem = (name: string): string => (name.endsWith(".jsonl") ? name.slice(0, 
 /** Classify a path relative to the supplied root. The root's location does not affect the result. */
 export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   const seg = relPath.split("/").filter((s) => s !== "");
-  if (seg.length < 3 || seg.some((s) => s.startsWith("."))) return undefined;
+  if (seg.length < 3) return undefined;
   const file = seg[seg.length - 1]!;
   if (!file.endsWith(".jsonl")) return undefined;
   const tool = seg[0]!;
   let identity = seg[1]!;
   const rest = seg.slice(2);
+  // Antigravity/Gemini stores transcripts under `.system_generated/logs/transcript.jsonl`.
+  if (tool === "gemini" && rest[0] === "agy-state" && file === "transcript.jsonl") {
+    if (identity.startsWith(".")) return undefined;
+    let convId: string | undefined;
+    if (rest.length === 6 && rest[1] === "brain" && rest[3] === ".system_generated" && rest[4] === "logs") {
+      convId = rest[2];
+    } else if (
+      rest.length === 7 &&
+      rest[1] === "antigravity-cli" &&
+      rest[2] === "brain" &&
+      rest[4] === ".system_generated" &&
+      rest[5] === "logs"
+    ) {
+      convId = rest[3];
+    }
+    if (!convId || convId.startsWith(".")) return undefined;
+    return { tool, identity, projectKey: NO_PROJECT, sessionId: convId };
+  }
+  if (seg.some((s) => s.startsWith("."))) return undefined;
   if (tool === "claude") {
     let tail: string[];
     if (identity.endsWith(".projects") && identity.length > ".projects".length) {
@@ -153,11 +175,53 @@ async function* walkFiles(dir: string, rel: string): AsyncGenerator<{ path: stri
   }
 }
 
+const underRoot = (real: string, realRoot: string): boolean =>
+  real === realRoot || real.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep);
+
+/**
+ * Walks Antigravity/Gemini brain transcripts under `gemini/<identity>/agy-state`.
+ * `agy-state/brain` may be a symlink to `agy-state/antigravity-cli/brain` inside the root; we resolve via `realpath`,
+ * enforce containment within `realRoot`, and deduplicate by resolved brain directory so each file is yielded once.
+ */
+async function* walkGeminiAgyBrain(root: string, realRoot: string, identity: string): AsyncGenerator<{ path: string; rel: string }> {
+  const seenBrains = new Set<string>();
+  const candidates = [
+    `gemini/${identity}/agy-state/brain`,
+    `gemini/${identity}/agy-state/antigravity-cli/brain`,
+  ];
+  for (const brainRel of candidates) {
+    const brainPath = join(root, brainRel);
+    const realBrain = await realpath(brainPath).catch(() => undefined);
+    if (!realBrain || !underRoot(realBrain, realRoot) || seenBrains.has(realBrain)) continue;
+    seenBrains.add(realBrain);
+    let convs;
+    try {
+      convs = await readdir(brainPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const c of convs) {
+      if (!c.isDirectory() || c.name.startsWith(".")) continue;
+      const sysDir = join(brainPath, c.name, ".system_generated");
+      const logsDir = join(sysDir, "logs");
+      const filePath = join(logsDir, "transcript.jsonl");
+      try {
+        const [sysSt, logsSt] = await Promise.all([lstat(sysDir), lstat(logsDir)]);
+        if (!sysSt.isDirectory() || !logsSt.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      yield { path: filePath, rel: `${brainRel}/${c.name}/.system_generated/logs/transcript.jsonl` };
+    }
+  }
+}
+
 /**
  * Every transcript file under the root, with its size and modification time. Opens nothing for writing. A file that
  * vanishes between the listing and the stat is skipped.
  */
 export async function* walkTranscripts(root: string): AsyncGenerator<TranscriptFile> {
+  const realRoot = await realpath(root).catch(() => root);
   for (const tool of await subdirs(root)) {
     const want = WALK_DIRS[tool];
     if (!want) continue;
@@ -173,6 +237,20 @@ export async function* walkTranscripts(root: string): AsyncGenerator<TranscriptF
           let st;
           try {
             // lstat: a symlink is never a transcript, whatever it points at.
+            st = await lstat(f.path, { bigint: true });
+          } catch {
+            continue;
+          }
+          if (!st.isFile()) continue;
+          yield { ...ref, path: f.path, relPath: f.rel, size: Number(st.size), mtimeMs: Number(st.mtimeMs), dev: st.dev, ino: st.ino };
+        }
+      }
+      if (tool === "gemini") {
+        for await (const f of walkGeminiAgyBrain(root, realRoot, entry)) {
+          const ref = classifyTranscript(f.rel);
+          if (!ref) continue;
+          let st;
+          try {
             st = await lstat(f.path, { bigint: true });
           } catch {
             continue;

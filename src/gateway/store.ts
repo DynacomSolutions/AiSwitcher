@@ -538,11 +538,20 @@ export class MemoryGatewayStore implements GatewayStore {
     else this.sessionProjects.delete(key);
   }
 
-  private archiveFiles: Array<{ tool: string; identity: string; projectKey: string; sessionId: string; generation: number; firstMs: number; lastMs: number }> = [];
+  private archiveFiles: Array<{ tool: string; identity: string; projectKey: string; detectedProject?: string; sessionId: string; generation: number; firstMs: number; lastMs: number }> = [];
 
   /** Records a transcript archive file (parity with `ais_transcript_file` in Postgres) for the archive rule of `transcript-project.ts`. */
-  putArchiveFile(f: { tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; firstEventAt: string; lastEventAt: string }): void {
-    this.archiveFiles.push({ tool: f.tool, identity: f.identity, projectKey: f.projectKey, sessionId: f.sessionId, generation: f.generation ?? 0, firstMs: Date.parse(f.firstEventAt), lastMs: Date.parse(f.lastEventAt) });
+  putArchiveFile(f: { tool: string; identity: string; projectKey: string; detectedProject?: string; sessionId: string; generation?: number; firstEventAt: string; lastEventAt: string }): void {
+    this.archiveFiles.push({
+      tool: f.tool,
+      identity: f.identity,
+      projectKey: f.projectKey,
+      ...(f.detectedProject ? { detectedProject: f.detectedProject } : {}),
+      sessionId: f.sessionId,
+      generation: f.generation ?? 0,
+      firstMs: Date.parse(f.firstEventAt),
+      lastMs: Date.parse(f.lastEventAt),
+    });
   }
 
   async backfillCosts(): Promise<CostBackfillSummary> {
@@ -578,20 +587,29 @@ export class MemoryGatewayStore implements GatewayStore {
     const ledgerSessionProjects = new Map<string, string>();
     for (const [sk, set] of ledgerSessionSets) if (set.size === 1) ledgerSessionProjects.set(sk, [...set][0]!);
     for (const label of this.sessionProjects.values()) known.add(label);
-    const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && f.projectKey !== "_");
+    for (const f of this.archiveFiles) if (f.detectedProject) known.add(f.detectedProject);
+    const effectiveArchiveKey = (f: { projectKey: string; detectedProject?: string }): string | undefined =>
+      f.detectedProject && f.detectedProject !== "" ? f.detectedProject : f.projectKey !== "_" ? f.projectKey : undefined;
+    const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && effectiveArchiveKey(f) !== undefined);
     const resolvedProject = (r: UsageRow): string | undefined => {
       if (r.project && r.project !== "") return r.project;
       if (r.sessionKey) {
         const fromSession = this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
         if (fromSession) return fromSession;
-        const file = archive.filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey).sort((x, y) => y.generation - x.generation)[0];
-        const fromArchive = file ? decodeProjectKey(file.projectKey, known) : undefined;
+        const file = archive
+          .filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey)
+          .sort((x, y) => Number(Boolean(y.detectedProject)) - Number(Boolean(x.detectedProject)) || y.generation - x.generation)[0];
+        const key = file ? effectiveArchiveKey(file) : undefined;
+        const fromArchive = key ? decodeProjectKey(key, known) : undefined;
         if (fromArchive) return fromArchive;
         return ledgerSessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
       }
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
       const hourStart = Math.floor(Date.parse(r.ts) / 3_600_000) * 3_600_000;
-      const keys = archive.filter((f) => f.tool === r.provider && f.identity === r.identity && f.firstMs < hourStart + 3_600_000 && f.lastMs >= hourStart).map((f) => f.projectKey);
+      const keys = archive
+        .filter((f) => f.tool === r.provider && f.identity === r.identity && f.firstMs < hourStart + 3_600_000 && f.lastMs >= hourStart)
+        .map((f) => effectiveArchiveKey(f)!)
+        .filter(Boolean);
       return keys.length > 0 ? uniqueProject(new Set(keys), known) : undefined;
     };
     // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
