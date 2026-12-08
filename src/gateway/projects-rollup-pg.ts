@@ -87,7 +87,8 @@ WITH raw_base AS (
          NULLIF(project, '') AS project, NULLIF(session_key, '') AS session_key,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
   FROM gateway_usage
-  WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok'
+  WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
+    AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
 ), missing_keys AS (
   SELECT DISTINCT provider, session_key
   FROM raw_base
@@ -126,7 +127,7 @@ WITH raw_base AS (
   JOIN missing_keys k ON k.provider = g.provider AND k.session_key = g.session_key
   WHERE g.ts >= (($2::date - 7)::timestamp AT TIME ZONE $1::text)
     AND g.ts < (($3::date + 1)::timestamp AT TIME ZONE $1::text)
-    AND g.status = 'ok'
+    AND (g.status = 'ok' OR g.input_tokens > 0 OR g.output_tokens > 0 OR g.cache_read_tokens > 0 OR g.cache_write_tokens > 0 OR COALESCE(g.est_cost_usd, 0) > 0)
     AND NULLIF(g.project, '') IS NOT NULL
   GROUP BY g.provider, g.session_key
 ), ledger_session_projects AS (
@@ -225,7 +226,8 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     UNION
     SELECT lower(project) FROM gateway_usage
      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-       AND status = 'ok' AND COALESCE(project, '') <> '' GROUP BY lower(project)
+       AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
+       AND COALESCE(project, '') <> '' GROUP BY lower(project)
     UNION
     SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
     UNION
@@ -241,7 +243,8 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
       WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
+        AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
+        AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
     )
     SELECT k.provider, k.session_key, f.project_key
     FROM k JOIN LATERAL (
@@ -266,13 +269,14 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       (((ts AT TIME ZONE ${zone}::text)::date + 1)::timestamp AT TIME ZONE ${zone}::text) AS day_end
     FROM gateway_usage
     WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-      AND status = 'ok' AND COALESCE(project, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))`) as BucketRow[];
+      AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
+      AND COALESCE(project, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))`) as BucketRow[];
   if (bucketRows.length === 0) return { bySession, byHour: [] };
 
   const ownIdRows = (await tx`
     SELECT DISTINCT provider, identity FROM gateway_usage
     WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-      AND status = 'ok'`) as Array<{ provider: string; identity: string }>;
+      AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)`) as Array<{ provider: string; identity: string }>;
   const ownIds = new Map<string, Set<string>>();
   for (const r of ownIdRows) {
     let set = ownIds.get(r.provider);

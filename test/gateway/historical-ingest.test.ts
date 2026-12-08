@@ -4,6 +4,7 @@ import {
   extractHistoricalHistoryEvents,
   extractHistoricalTranscriptEvents,
   HISTORICAL_INGEST_APP,
+  isPoolIdentity,
 } from "../../src/gateway/historical-ingest.ts";
 import { ingestHistoricalUsageBatch } from "../../src/gateway/historical-ingest-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
@@ -18,6 +19,7 @@ import {
   historicalIngestConfigFromEnv,
 } from "../../src/server/historical-ingest.ts";
 import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../../src/gateway/usage-view.ts";
+import type { UsageHistoryStored } from "../../src/gateway/types.ts";
 import type { SQL } from "bun";
 
 describe("historical usage transcript extraction", () => {
@@ -304,25 +306,40 @@ describe("historical usage transcript extraction", () => {
   });
 });
 
-describe("non-transcript host history reconciliation", () => {
-  test("reconciles bedrock/grok/opencode/zai strictly before live cutoff and skips transcript-backed providers", () => {
+describe("full host history reconciliation across all providers", () => {
+  test("reconciles all providers (claude, codex, kimi, bedrock, grok, zai) strictly before live cutoff with preCoverageShare scaling", () => {
     const gen = "2026-11-10T00:00:00.000Z";
     const rows = [
-      // Transcript-backed provider -> skipped here
-      { source: "host-snapshot-daily", generation: gen, provider: "anthropic", identity: "a1", day: "2026-08-01", model: null, inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 1, estCostUsd: 10, firstDay: "2026-08-01", lastDay: "2026-11-01", zone: "UTC", importedAt: gen },
+      // Pre-July Claude daily row (2026-04-20) -> MUST be reconciled, never dropped!
+      { source: "host-snapshot-daily", generation: gen, provider: "anthropic", identity: "a1", day: "2026-04-20", model: null, inputTokens: 1000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 10, estCostUsd: 1995.43, firstDay: "2026-04-20", lastDay: "2026-11-01", zone: "UTC", importedAt: gen },
       // Grok daily: pre-cutoff kept, post-cutoff skipped
       { source: "host-snapshot-daily", generation: gen, provider: "xai", identity: "g1", day: "2026-10-15", model: null, inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 5, estCostUsd: 42.5, firstDay: "2026-10-15", lastDay: "2026-11-05", zone: "UTC", importedAt: gen },
       { source: "host-snapshot-daily", generation: gen, provider: "xai", identity: "g1", day: "2026-11-02", model: null, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 2, estCostUsd: 20, firstDay: "2026-10-15", lastDay: "2026-11-05", zone: "UTC", importedAt: gen },
       // Grok models row for same identity -> MUST NOT be added when daily rows exist
       { source: "host-snapshot-models", generation: gen, provider: "xai", identity: "g1", day: null, model: "grok-4", inputTokens: 1500, outputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 7, estCostUsd: 62.5, firstDay: "2026-10-15", lastDay: "2026-11-05", zone: "UTC", importedAt: gen },
-      // AWS Bedrock has models only (no daily rows) -> reconciled via models fallback
+      // AWS Bedrock has models only (no daily rows, no live cutoff) -> full cost reconciled
       { source: "host-snapshot-models", generation: gen, provider: "aws-bedrock", identity: "aws-main", day: null, model: "claude-sonnet-4-5", inputTokens: 50_000, outputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 20, estCostUsd: 6186.68, firstDay: "2026-05-01", lastDay: "2026-10-20", zone: "UTC", importedAt: gen },
+      // Codex models-only account with NO live gateway rows (like codex/personal) -> full cost reconciled
+      { source: "host-snapshot-models", generation: gen, provider: "openai", identity: "personal", day: null, model: "gpt-5.2-codex", inputTokens: 200_000, outputTokens: 40_000, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 50, estCostUsd: 26394.96, firstDay: "2026-07-21", lastDay: "2026-10-18", zone: "UTC", importedAt: gen },
+      // Z.ai models-only spanning into live coverage (2026-10-01..2026-10-10, live cutoff 2026-10-06 -> 5/10 days = 50% share)
+      { source: "host-snapshot-models", generation: gen, provider: "zai", identity: "z1", day: null, model: "glm-5", inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 10, estCostUsd: 100, firstDay: "2026-10-01", lastDay: "2026-10-10", zone: "UTC", importedAt: gen },
     ];
 
-    const cutoffs = new Map<string, string>([["grok\u0000g1", "2026-11-02"]]);
+    const cutoffs = new Map<string, string>([
+      ["grok\u0000g1", "2026-11-02"],
+      ["zai\u0000z1", "2026-10-06"],
+    ]);
     const events = extractHistoricalHistoryEvents(rows, cutoffs);
 
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(5);
+    expect(events.find((e) => e.provider === "claude")).toMatchObject({
+      ts: "2026-04-20T12:00:00.000Z",
+      provider: "claude",
+      identity: "a1",
+      estCostUsd: 1995.43,
+      project: null,
+      historicalKey: "hh:daily:claude:a1:2026-04-20:",
+    });
     expect(events.find((e) => e.provider === "grok")).toMatchObject({
       provider: "grok",
       identity: "g1",
@@ -337,6 +354,56 @@ describe("non-transcript host history reconciliation", () => {
       project: null,
       historicalKey: "hh:models:bedrock:aws-main:2026-10-20:claude-sonnet-4-5",
     });
+    expect(events.find((e) => e.provider === "codex")).toMatchObject({
+      provider: "codex",
+      identity: "personal",
+      estCostUsd: 26394.96,
+      project: null,
+      historicalKey: "hh:models:codex:personal:2026-10-18:gpt-5.2-codex",
+    });
+    const zaiEv = events.find((e) => e.provider === "zai")!;
+    expect(zaiEv.estCostUsd).toBeCloseTo(50, 1);
+    expect(zaiEv.historicalKey).toBe("hh:models:zai:z1:2026-10-05:glm-5");
+  });
+
+  test("subtracts per-identity and pool-identity S3 transcript totals so project attribution stays intact with zero double-counting", () => {
+    const gen = "2026-11-10T00:00:00.000Z";
+    const rows = [
+      // Oct 10: two Claude member accounts totaling $3,000 in host-snapshot-daily
+      { source: "host-snapshot-daily", generation: gen, provider: "anthropic", identity: "acct-a", day: "2026-10-10", model: null, inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 10, estCostUsd: 2000, firstDay: "2026-10-10", lastDay: "2026-11-01", zone: "UTC", importedAt: gen },
+      { source: "host-snapshot-daily", generation: gen, provider: "anthropic", identity: "acct-b", day: "2026-10-10", model: null, inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 5, estCostUsd: 1000, firstDay: "2026-10-10", lastDay: "2026-11-01", zone: "UTC", importedAt: gen },
+      // Codex models-only account with $5,000 pre-gateway
+      { source: "host-snapshot-models", generation: gen, provider: "openai", identity: "dynacom", day: null, model: "gpt-5.2-codex", inputTokens: 50_000, outputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 20, estCostUsd: 5000, firstDay: "2026-04-24", lastDay: "2026-10-31", zone: "UTC", importedAt: gen },
+    ];
+    // Already-ingested S3 transcripts:
+    // - claude/acct-a has $500 on 2026-10-10 (with project label)
+    // - claude/swap (pool identity!) has $1,000 on 2026-10-10 (with project label)
+    // - codex/dynacom has $1,200 pre-cutoff (with project label)
+    const transcriptTotals = [
+      { provider: "claude" as const, identity: "acct-a", day: "2026-10-10", inputTokens: 250, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 500 },
+      { provider: "claude" as const, identity: "swap", day: "2026-10-10", inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 1000 },
+      { provider: "codex" as const, identity: "dynacom", day: "2026-09-15", inputTokens: 12_000, outputTokens: 2_400, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 1200 },
+    ];
+    const events = extractHistoricalHistoryEvents(rows, new Map([["codex\u0000dynacom", "2026-11-01"]]), { transcriptTotals });
+
+    // Claude residual on 2026-10-10: $3,000 - $500 (acct-a) - $1,000 (swap) = $1,500 exact!
+    const claudeResidual = events.filter((e) => e.provider === "claude").reduce((s, e) => s + (e.estCostUsd ?? 0), 0);
+    expect(claudeResidual).toBeCloseTo(1500, 6);
+    // Total Claude on 2026-10-10 = $500 (acct-a tr) + $1,000 (swap tr) + $1,500 (hh residual) = $3,000!
+    expect(claudeResidual + 500 + 1000).toBeCloseTo(3000, 6);
+
+    // Codex residual: $5,000 - $1,200 (tr) = $3,800 exact!
+    const codexResidual = events.filter((e) => e.provider === "codex").reduce((s, e) => s + (e.estCostUsd ?? 0), 0);
+    expect(codexResidual).toBeCloseTo(3800, 6);
+    expect(codexResidual + 1200).toBeCloseTo(5000, 6);
+
+    // Pool identity detection
+    expect(isPoolIdentity("swap")).toBe(true);
+    expect(isPoolIdentity("pool")).toBe(true);
+    expect(isPoolIdentity("codex-pool")).toBe(true);
+    expect(isPoolIdentity("agent-pool")).toBe(true);
+    expect(isPoolIdentity("personal")).toBe(false);
+    expect(isPoolIdentity("dynacom")).toBe(false);
   });
 });
 
@@ -988,5 +1055,594 @@ describe("console historical ingest loop", () => {
     expect(firstDone).toBe(true);
     expect(secondDone).toBe(true);
     expect(closeCalls).toBe(1);
+  });
+});
+
+describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057", () => {
+  test("ingestHistoricalUsageBatch enforces provider-wide live cutoff on pool identities (claude/swap) and reconciles history residuals after commit", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+    const swapText = [
+      // Pre-gateway turn on 2026-10-10 -> KEPT with real project attribution
+      JSON.stringify({
+        timestamp: "2026-10-10T10:00:00.000Z",
+        cwd: "/srv/repositories/acme/ergon",
+        requestId: "req-swap-pre",
+        message: {
+          id: "msg-swap-pre",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      }),
+      // Post-gateway turn on 2026-11-05 -> MUST BE SKIPPED because claude went live on 2026-11-03!
+      JSON.stringify({
+        timestamp: "2026-11-05T10:00:00.000Z",
+        cwd: "/srv/repositories/acme/ergon",
+        requestId: "req-swap-post",
+        message: {
+          id: "msg-swap-post",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 500_000, output_tokens: 50_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      }),
+    ].join("\n") + "\n";
+    const plain = new TextEncoder().encode(swapText);
+    const sealed = await sealPart(plain, recipient);
+    const objectKey = "claude/swap/proj/sess-swap/0-end.jsonl.gz.age";
+    const objects = {
+      get: async (key: string) => (key === objectKey ? sealed.stored : undefined),
+    };
+
+    const insertedRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; project: string | null; historical_key: string }> = [];
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          // Live gateway has member account acct-a starting 2026-11-03, NEVER identity 'swap'
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" }];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) {
+          // Return the already-inserted tr: rows aggregated by (provider, identity, day)
+          return insertedRows
+            .filter((r) => r.historical_key.startsWith("tr:"))
+            .map((r) => ({
+              provider: r.provider,
+              identity: r.identity,
+              day: r.ts.slice(0, 10),
+              input_tokens: 100_000,
+              output_tokens: 10_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              est_cost_usd: r.est_cost_usd ?? 0,
+            }));
+        }
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage_historical_history_state")) return [];
+        if (text.includes("FROM gateway_usage_history h")) {
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: "2026-11-10T00:00:00.000Z",
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-04-20",
+              model: null,
+              input_tokens: 50_000,
+              output_tokens: 5_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 5,
+              est_cost_usd: 1000,
+              first_day: "2026-04-20",
+              last_day: "2026-11-02",
+              zone: "UTC",
+              imported_at: "2026-11-10T00:00:00.000Z",
+            },
+            {
+              source: "host-snapshot-daily",
+              generation: "2026-11-10T00:00:00.000Z",
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-10-10",
+              model: null,
+              input_tokens: 200_000,
+              output_tokens: 20_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 10,
+              est_cost_usd: 500,
+              first_day: "2026-04-20",
+              last_day: "2026-11-02",
+              zone: "UTC",
+              imported_at: "2026-11-10T00:00:00.000Z",
+            },
+          ];
+        }
+        if (text.includes("FROM ais_transcript_file f")) {
+          return [{
+            id: "303",
+            tool: "claude",
+            identity: "swap",
+            project_key: "-srv-repositories-acme-ergon",
+            session_id: "sess-swap",
+            generation: 0,
+            shipped_bytes: plain.byteLength,
+            detected_project: "acme/ergon",
+            first_event_at: "2026-10-10T10:00:00.000Z",
+          }];
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) return [];
+        if (text.includes("session_key = ANY")) return [];
+        if (text.includes("FROM ais_transcript_part")) {
+          return [{
+            file_id: "303",
+            start_offset: 0,
+            end_offset: plain.byteLength,
+            plain_bytes: plain.byteLength,
+            object_bytes: sealed.stored.byteLength,
+            sha256: sha256Hex(plain),
+            stored_sha256: sealed.storedSha256,
+            encrypted: true,
+            object_key: objectKey,
+          }];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as typeof insertedRows;
+          insertedRows.push(...rows);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const res = await ingestHistoricalUsageBatch(makeSql(), { archive: { objects, ageIdentity } });
+    expect(res.filesProcessed).toBe(1);
+    expect(res.eventsInserted).toBe(1); // Only the 2026-10-10 turn; 2026-11-05 post-cutoff swap turn skipped!
+    expect(res.historyEventsInserted).toBe(2); // 2026-04-20 full + 2026-10-10 residual after subtracting swap
+    expect(res.minInsertedTs).toBe("2026-04-20T12:00:00.000Z");
+
+    const totalCost = insertedRows.reduce((s, r) => s + (r.est_cost_usd ?? 0), 0);
+    // Exact sum of host history: $1,000 (Apr 20) + $500 (Oct 10) = $1,500 with zero double-counting!
+    expect(totalCost).toBeCloseTo(1500, 4);
+    expect(insertedRows.some((r) => r.ts.startsWith("2026-11-05"))).toBe(false);
+    expect(insertedRows.some((r) => r.project === "acme/ergon")).toBe(true);
+  });
+
+  test("projects rollup includes non-ok requests with billable tokens/cost while excluding zero-token rejections", async () => {
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0");
+    const store = new MemoryGatewayStore();
+    await store.appendUsage([
+      {
+        ts: "2026-12-06T10:00:00.000Z",
+        app: "agents-codex",
+        provider: "codex",
+        identity: "dynacom",
+        model: "gpt-5.2-codex",
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 50,
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 500,
+        streamed: true,
+        project: "acme/ergon",
+      },
+      // Codex stream_error that already consumed tokens and cost -> MUST be included!
+      {
+        ts: "2026-12-06T11:00:00.000Z",
+        app: "agents-codex",
+        provider: "codex",
+        identity: "dynacom",
+        model: "gpt-5.2-codex",
+        inputTokens: 2000,
+        outputTokens: 400,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 100,
+        status: "stream_error",
+        httpStatus: 200,
+        latencyMs: 1200,
+        streamed: true,
+        project: "acme/ergon",
+      },
+      // 429 rejection with zero tokens and no cost -> excluded
+      {
+        ts: "2026-12-06T12:00:00.000Z",
+        app: "agents-codex",
+        provider: "codex",
+        identity: "dynacom",
+        model: "gpt-5.2-codex",
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        status: "rejected",
+        httpStatus: 429,
+        latencyMs: 5,
+        streamed: false,
+      },
+    ]);
+    const proj = await store.usageProjectsDaily({ from: "2026-12-01" }, "UTC");
+    expect(proj?.rows).toHaveLength(1);
+    expect(proj?.rows[0]).toMatchObject({
+      provider: "codex",
+      identity: "dynacom",
+      project: "acme/ergon",
+      requests: 2,
+      estCostUsd: 150,
+    });
+  });
+
+  test("migration 0057 cleans post-cutoff pool transcript rows, resets history state, and rewinds projects state", async () => {
+    const sql = await Bun.file(new URL("../../src/gateway/migrations/0057_usage_historical_full_gap_reconcile.sql", import.meta.url)).text();
+    expect(sql).toContain("DELETE FROM gateway_usage g");
+    expect(sql).toContain("lower(g.identity) IN ('swap', 'pool') OR lower(g.identity) LIKE '%-pool'");
+    expect(sql).toContain("DELETE FROM gateway_usage_historical_file_state");
+    expect(sql).toContain("DELETE FROM gateway_usage_historical_history_state");
+    expect(sql).toContain("UPDATE gateway_usage_projects_state");
+    expect(sql).toContain("complete = false");
+  });
+
+  test("multi-batch ingest clears history state in commit tx, defers reconcile while behind, and retries safely after lock contention", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+    const file1Text = JSON.stringify({
+      timestamp: "2026-10-10T10:00:00.000Z",
+      cwd: "/srv/repositories/acme/ergon",
+      requestId: "req-batch-1",
+      message: {
+        id: "msg-batch-1",
+        model: "claude-sonnet-4-5-20250929",
+        usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    }) + "\n";
+    const plain1 = new TextEncoder().encode(file1Text);
+    const sealed1 = await sealPart(plain1, recipient);
+    const objectKey1 = "claude/acct-a/proj/sess-b1/0-end.jsonl.gz.age";
+    const objects = {
+      get: async (key: string) => (key === objectKey1 ? sealed1.stored : undefined),
+    };
+
+    const doneFiles = new Set<string>();
+    const historyState = new Map<string, string>([["host-snapshot-daily", "2026-11-10T00:00:00.000Z"]]);
+    let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
+    const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
+    let historyStateClearedInTx = false;
+    let inTx = false;
+    let failHistoryLockOnce = true;
+    let lockCalls = 0;
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" }];
+        }
+        if (text.includes("historical_key LIKE 'tr:%'")) {
+          return trRows.map((r) => ({
+            provider: r.provider,
+            identity: r.identity,
+            day: r.ts.slice(0, 10),
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            est_cost_usd: r.est_cost_usd ?? 0,
+          }));
+        }
+        if (text.includes("SELECT h.source, max(h.generation)")) {
+          return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
+        }
+        if (text.includes("SELECT source, generation FROM gateway_usage_historical_history_state")) {
+          return [...historyState.entries()].map(([source, generation]) => ({ source, generation }));
+        }
+        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
+          if (inTx) historyStateClearedInTx = true;
+          historyState.clear();
+          return [];
+        }
+        if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
+          historyState.set(String(values[0]), String(values[1]));
+          return [];
+        }
+        if (text.includes("FROM gateway_usage_history h")) {
+          return [
+            {
+              source: "host-snapshot-daily",
+              generation: "2026-11-10T00:00:00.000Z",
+              provider: "anthropic",
+              identity: "acct-a",
+              day: "2026-10-10",
+              model: null,
+              input_tokens: 200_000,
+              output_tokens: 20_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              messages: 10,
+              est_cost_usd: 500,
+              first_day: "2026-10-10",
+              last_day: "2026-10-10",
+              zone: "UTC",
+              imported_at: "2026-11-10T00:00:00.000Z",
+            },
+          ];
+        }
+        if (text.includes("FROM ais_transcript_file f")) {
+          const all = [
+            {
+              id: "501",
+              tool: "claude",
+              identity: "acct-a",
+              project_key: "-srv-repositories-acme-ergon",
+              session_id: "sess-b1",
+              generation: 0,
+              shipped_bytes: plain1.byteLength,
+              detected_project: "acme/ergon",
+              first_event_at: "2026-10-10T10:00:00.000Z",
+            },
+            {
+              id: "502",
+              tool: "claude",
+              identity: "acct-a",
+              project_key: "-srv-repositories-acme-ergon",
+              session_id: "sess-b2-post",
+              generation: 0,
+              shipped_bytes: 256,
+              detected_project: "acme/ergon",
+              first_event_at: "2026-11-10T10:00:00.000Z",
+            },
+          ];
+          return all.filter((f) => !doneFiles.has(f.id));
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) return [];
+        if (text.includes("session_key = ANY")) return [];
+        if (text.includes("FROM ais_transcript_part")) {
+          return [{
+            file_id: "501",
+            start_offset: 0,
+            end_offset: plain1.byteLength,
+            plain_bytes: plain1.byteLength,
+            object_bytes: sealed1.stored.byteLength,
+            sha256: sha256Hex(plain1),
+            stored_sha256: sealed1.storedSha256,
+            encrypted: true,
+            object_key: objectKey1,
+          }];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) {
+          lockCalls += 1;
+          // Lock 1: Batch 1 commit; Lock 2: Batch 2 commit; Lock 3: Batch 2 reconcileHistoryPass -> contend once!
+          if (lockCalls === 3 && failHistoryLockOnce) {
+            failHistoryLockOnce = false;
+            return [{ got: false }];
+          }
+          return [{ got: true }];
+        }
+        if (text.includes("INSERT INTO gateway_usage_historical_file_state")) {
+          doneFiles.add(String(values[0]));
+          return [];
+        }
+        if (text.includes("DELETE FROM gateway_usage") && text.includes("historical_key LIKE 'hh:%'")) {
+          historyRows = [];
+          return [];
+        }
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }>;
+          for (const r of rows) {
+            if (r.historical_key.startsWith("tr:")) trRows.push(r);
+            else historyRows.push(r);
+          }
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => {
+            inTx = true;
+            try {
+              return await cb(fn as unknown as SQL);
+            } finally {
+              inTx = false;
+            }
+          },
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const sql = makeSql();
+
+    // Batch 1 (maxFiles: 1): inserts tr: for file 501, clears history state in commit tx, and defers reconcile while behind=true.
+    const batch1 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
+    expect(batch1.filesProcessed).toBe(1);
+    expect(batch1.eventsInserted).toBe(1);
+    expect(batch1.historyEventsInserted).toBe(0);
+    expect(batch1.behind).toBe(true);
+    expect(historyStateClearedInTx).toBe(true);
+    expect(historyState.size).toBe(0);
+    expect(historyRows).toHaveLength(0);
+
+    // Batch 2 (final file 502 is post-cutoff so eventsInserted=0): runs reconcileHistoryPass, hits lock contention, leaves state dirty.
+    const batch2 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
+    expect(batch2.filesProcessed).toBe(1);
+    expect(batch2.eventsInserted).toBe(0);
+    expect(batch2.historyEventsInserted).toBe(0);
+    expect(batch2.behind).toBe(true);
+    expect(historyState.size).toBe(0);
+
+    // Batch 3 (retry with no remaining files): reconciles hh: against complete tr: set and restores history state.
+    const batch3 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
+    expect(batch3.filesProcessed).toBe(0);
+    expect(batch3.eventsInserted).toBe(0);
+    expect(batch3.historyEventsInserted).toBe(1);
+    expect(batch3.behind).toBe(false);
+    expect(historyState.get("host-snapshot-daily")).toBe("2026-11-10T00:00:00.000Z");
+
+    const totalCost = [...trRows, ...historyRows].reduce((s, r) => s + (r.est_cost_usd ?? 0), 0);
+    expect(totalCost).toBeCloseTo(500, 4);
+  });
+
+  test("extractHistoricalHistoryEvents deducts pre-cutoff pool tr: totals proportionally across host-snapshot-models when no daily rows exist", () => {
+    const historyRows: UsageHistoryStored[] = [
+      {
+        source: "host-snapshot-models",
+        generation: "2026-11-10T00:00:00.000Z",
+        provider: "anthropic",
+        identity: "acct-a",
+        day: null,
+        model: "claude-sonnet-4-5-20250929",
+        inputTokens: 300_000,
+        outputTokens: 30_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 30,
+        estCostUsd: 300,
+        firstDay: "2026-09-01",
+        lastDay: "2026-10-31",
+        zone: "UTC",
+        importedAt: "2026-11-10T00:00:00.000Z",
+      },
+      {
+        source: "host-snapshot-models",
+        generation: "2026-11-10T00:00:00.000Z",
+        provider: "anthropic",
+        identity: "acct-b",
+        day: null,
+        model: "claude-sonnet-4-5-20250929",
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 10,
+        estCostUsd: 100,
+        firstDay: "2026-09-01",
+        lastDay: "2026-10-31",
+        zone: "UTC",
+        importedAt: "2026-11-10T00:00:00.000Z",
+      },
+    ];
+
+    const liveFirstDayByKey = new Map<string, string>([
+      ["claude\u0000acct-a", "2026-11-03"],
+      ["claude\u0000acct-b", "2026-11-03"],
+    ]);
+
+    const events = extractHistoricalHistoryEvents(historyRows, liveFirstDayByKey, {
+      transcriptTotals: [
+        // Pre-cutoff pool transcript on a day with no daily rows -> deducted proportionally across hh:models:
+        {
+          provider: "claude",
+          identity: "swap",
+          day: "2026-10-10",
+          inputTokens: 100_000,
+          outputTokens: 10_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          estCostUsd: 100,
+        },
+        // Post-cutoff pool transcript -> must NOT be deducted from pre-cutoff hh:models:
+        {
+          provider: "claude",
+          identity: "swap",
+          day: "2026-11-05",
+          inputTokens: 500_000,
+          outputTokens: 50_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          estCostUsd: 500,
+        },
+      ],
+    });
+
+    expect(events).toHaveLength(2);
+    const byId = new Map(events.map((e) => [e.identity, e]));
+    expect(byId.get("acct-a")!.estCostUsd).toBeCloseTo(225, 4);
+    expect(byId.get("acct-a")!.inputTokens).toBe(225_000);
+    expect(byId.get("acct-b")!.estCostUsd).toBeCloseTo(75, 4);
+    expect(byId.get("acct-b")!.inputTokens).toBe(75_000);
+    // Pool tr: ($100) + hh:models: residuals ($225 + $75) === $400 exact total.
+    expect(events.reduce((s, e) => s + (e.estCostUsd ?? 0), 0) + 100).toBeCloseTo(400, 4);
+  });
+
+  test("extractHistoricalHistoryEvents deducts pool tr: once per day (daily rows when present, models residuals only on days without daily rows)", () => {
+    const historyRows: UsageHistoryStored[] = [
+      {
+        source: "host-snapshot-daily",
+        generation: "2026-11-10T00:00:00.000Z",
+        provider: "anthropic",
+        identity: "acct-daily",
+        day: "2026-10-09",
+        model: null,
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 5,
+        estCostUsd: 200,
+        firstDay: "2026-10-09",
+        lastDay: "2026-10-09",
+        zone: "UTC",
+        importedAt: "2026-11-10T00:00:00.000Z",
+      },
+      {
+        source: "host-snapshot-models",
+        generation: "2026-11-10T00:00:00.000Z",
+        provider: "anthropic",
+        identity: "acct-models",
+        day: null,
+        model: "claude-sonnet-4-5-20250929",
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 5,
+        estCostUsd: 300,
+        firstDay: "2026-10-01",
+        lastDay: "2026-10-31",
+        zone: "UTC",
+        importedAt: "2026-11-10T00:00:00.000Z",
+      },
+    ];
+
+    const liveFirstDayByKey = new Map<string, string>([
+      ["claude\u0000acct-daily", "2026-11-03"],
+      ["claude\u0000acct-models", "2026-11-03"],
+    ]);
+
+    const events = extractHistoricalHistoryEvents(historyRows, liveFirstDayByKey, {
+      transcriptTotals: [
+        // Day 2026-10-09 has daily rows -> deducted from daily ONLY
+        { provider: "claude", identity: "swap", day: "2026-10-09", inputTokens: 25_000, outputTokens: 2_500, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 50 },
+        // Day 2026-10-10 has NO daily rows -> deducted from models residual
+        { provider: "claude", identity: "swap", day: "2026-10-10", inputTokens: 40_000, outputTokens: 4_000, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 120 },
+      ],
+    });
+
+    const dailyEv = events.find((e) => e.historicalKey.startsWith("hh:daily:"))!;
+    const modelsEv = events.find((e) => e.historicalKey.startsWith("hh:models:"))!;
+    expect(dailyEv.estCostUsd).toBeCloseTo(150, 4); // 200 - 50
+    expect(modelsEv.estCostUsd).toBeCloseTo(180, 4); // 300 - 120 (NOT 300 - 170)
   });
 });

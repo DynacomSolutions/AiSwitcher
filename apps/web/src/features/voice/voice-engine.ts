@@ -214,6 +214,7 @@ export class VoiceRoomEngine {
 
   private lastUserTranscript = "";
   private lastUserTranscriptAt = 0;
+  private roundUserTranscript: string | null = null;
   private thinkingTimeoutMs: number;
   private geminiKeepaliveMs: number;
   private geminiReconnectDelayMs: number;
@@ -319,6 +320,7 @@ export class VoiceRoomEngine {
       this.agentHopCount = 0;
       this.hopsExhausted = false;
       this.spokenInCurrentRound.clear();
+      this.roundUserTranscript = null;
       this.directAddressedTurn = false;
       this.speakerQueue = [];
       this.commitTurnForRoom();
@@ -332,6 +334,7 @@ export class VoiceRoomEngine {
     this.clearRoundTableTimer();
     this.speakerQueue = [];
     this.spokenInCurrentRound.clear();
+    this.roundUserTranscript = null;
     this.directAddressedTurn = false;
     this.agentHopCount = 0;
     this.hopsExhausted = false;
@@ -551,6 +554,7 @@ export class VoiceRoomEngine {
     this.lastSpeakerId = null;
     this.speakerQueue = [];
     this.spokenInCurrentRound.clear();
+    this.roundUserTranscript = null;
     this.directAddressedTurn = false;
     this.userSpeaking = false;
     this.agentHopCount = 0;
@@ -564,6 +568,7 @@ export class VoiceRoomEngine {
     this.clearRoundTableTimer();
     this.speakerQueue = [];
     this.spokenInCurrentRound.clear();
+    this.roundUserTranscript = null;
     this.directAddressedTurn = false;
     this.userSpeaking = false;
     this.agentHopCount = 0;
@@ -786,24 +791,29 @@ export class VoiceRoomEngine {
 
   private sendResponseTrigger(session: AgentSession, optionalPrompt?: string): void {
     if (session.closed) return;
-    this.enterThinking(session);
     if (session.agent.provider === "gemini") {
-      const prompt = optionalPrompt ?? "Please respond concisely to the conversation now.";
-      if (session.ws?.readyState === WebSocket.OPEN) {
-        session.hasActiveResponse = true;
-        session.ws.send(
-          JSON.stringify({
-            clientContent: {
-              turns: [{ role: "user", parts: [{ text: prompt }] }],
-              turnComplete: true,
-            },
-          }),
-        );
-        session.lastWsSendAt = Date.now();
+      if (session.ws?.readyState !== WebSocket.OPEN) {
+        if (this.speakingAgentId === session.agent.id) {
+          this.speakingAgentId = null;
+        }
+        return;
       }
+      this.enterThinking(session);
+      const prompt = optionalPrompt ?? "Please respond concisely to the conversation now.";
+      session.hasActiveResponse = true;
+      session.ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [{ role: "user", parts: [{ text: prompt }] }],
+            turnComplete: true,
+          },
+        }),
+      );
+      session.lastWsSendAt = Date.now();
       return;
     }
 
+    this.enterThinking(session);
     if (optionalPrompt) {
       this.sendTextContext(session, optionalPrompt, true);
       return;
@@ -830,6 +840,7 @@ export class VoiceRoomEngine {
       session.assistantDraft = "";
       session.pendingFinalTranscript = null;
       session.state = "listening";
+      this.spokenInCurrentRound.add(session.agent.id);
       if (this.speakingAgentId === session.agent.id) {
         this.speakingAgentId = null;
       }
@@ -1009,6 +1020,7 @@ export class VoiceRoomEngine {
     this.clearRoundTableTimer();
     this.speakerQueue = [];
     this.spokenInCurrentRound.clear();
+    this.roundUserTranscript = null;
     this.directAddressedTurn = false;
     this.agentHopCount = 0;
     this.hopsExhausted = false;
@@ -1577,7 +1589,11 @@ export class VoiceRoomEngine {
         if (target.hasActiveResponse) {
           this.cancelAgentResponse(target);
         }
-        this.sendResponseTrigger(target);
+        const handoffPrompt =
+          target.agent.provider === "gemini" && this.roundUserTranscript
+            ? `User asked: "${this.roundUserTranscript}". Please respond concisely based on the conversation so far.`
+            : undefined;
+        this.sendResponseTrigger(target, handoffPrompt);
         this.syncTrackEnabled();
         this.emitSnapshot();
       }, ROUND_TABLE_COOLDOWN_MS);
@@ -1621,6 +1637,7 @@ export class VoiceRoomEngine {
     }
     this.lastUserTranscript = clean;
     this.lastUserTranscriptAt = now;
+    this.roundUserTranscript = clean;
     if (this.speakingAgentId === null && this.roundTableTimer === null) {
       for (const s of this.getActiveLiveSessions()) {
         if (s.suppressedTurn) {
@@ -2256,6 +2273,7 @@ export class VoiceRoomEngine {
       this.clearRoundTableTimer();
       this.speakerQueue = [];
       this.spokenInCurrentRound.clear();
+      this.roundUserTranscript = null;
       this.directAddressedTurn = false;
       this.agentHopCount = 0;
       this.hopsExhausted = false;

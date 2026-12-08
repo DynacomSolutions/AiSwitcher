@@ -533,6 +533,20 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     const utDecoded = decodeStreamVoiceRequest(encodeStreamVoiceUserTranscript("hello there", true));
     expect(utDecoded.userTranscript).toEqual({ text: "hello there", isFinal: true });
 
+    const utInterim = decodeStreamVoiceRequest(encodeStreamVoiceUserTranscript("partial", false));
+    expect(utInterim.userTranscript).toEqual({ text: "partial" });
+
+    const setupWithTranscript = decodeStreamVoiceRequest(
+      encodeStreamVoiceSetup({
+        cascadeId: "casc-SYNTHETIC_FIXTURE",
+        voice: "Zephyr",
+        sampleRateHertz: 16_000,
+        sendsUserTranscript: true,
+        callId: "call-SYNTHETIC_FIXTURE",
+      }),
+    );
+    expect(setupWithTranscript.setup?.sendsUserTranscript).toBe(true);
+
     const lsRespDecoded = decodeStreamVoiceRequest(encodeStreamVoiceLanguageServerResponse(42, new Uint8Array([1, 2])));
     expect(lsRespDecoded.languageServerReply).toEqual({ callId: 42, response: new Uint8Array([1, 2]) });
 

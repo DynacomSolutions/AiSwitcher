@@ -1233,6 +1233,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(grpcCalls[0]!.headers["x-aicode-account-track"]).toBe("consumer");
     expect(svRequests[0]!.setup?.voice).toBe("Zephyr");
     expect(svRequests[0]!.setup?.sampleRateHertz).toBe(16_000);
+    expect(svRequests[0]!.setup?.sendsUserTranscript).toBe(true);
     expect(svRequests[0]!.setup?.clientVersion).toBe(GEMINI_LIVE_STREAM_VOICE_VERSION);
     expect(svRequests[0]!.setup?.clientVersion).toBe("2.39.0");
     expect(svRequests[0]!.setup?.languageServerVersion).toBe("2.39.0");
@@ -1673,6 +1674,248 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     const secondFrames = received.slice(beforeSecond);
     expect(secondFrames.some((m) => (m.serverContent as Record<string, unknown> | undefined)?.interrupted === true)).toBe(true);
     expect(secondFrames.some((m) => (m.serverContent as Record<string, unknown> | undefined)?.turnComplete === true)).toBe(false);
+    ws.close();
+  });
+
+  test("StreamVoice buffers turnComplete:false context, flushes combined UserTranscript + silence mic_audio pulse on turnComplete:true, and triggers audio reply", async () => {
+    const token = { value: "" };
+    const svRequests: Array<ReturnType<typeof decodeStreamVoiceRequest>> = [];
+    streamHandler = (stream) => {
+      const splitter = new GrpcFrameSplitter();
+      let sentListening = false;
+      let sawUserTranscript = false;
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          svRequests.push(req);
+          if (req.setup && !sentListening) {
+            sentListening = true;
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+          } else if (req.userTranscript?.isFinal) {
+            sawUserTranscript = true;
+          } else if (req.micAudio && sawUserTranscript) {
+            sawUserTranscript = false;
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceAudio: new Uint8Array([11, 22, 33, 44]) })));
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ voiceTranscript: { text: "Gemini chiming in!", seq: 1, audioMs: 160 } })));
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token, { streamVoiceTurnIdleMs: 30 });
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    });
+
+    ws.send(
+      JSON.stringify({
+        setup: {
+          model: GEMINI_LIVE_NATIVE_VOICE_MODEL,
+          generationConfig: { responseModalities: ["AUDIO"] },
+        },
+      }),
+    );
+
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (received.some((m) => m.setupComplete !== undefined)) resolve();
+        else setTimeout(check, 10);
+      };
+      check();
+    });
+
+    // Silent peer context shares (turnComplete: false) buffer without triggering upstream frames.
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: "[Codex Voice]: Doing great!" }] }],
+          turnComplete: false,
+        },
+      }),
+    );
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: "[Grok Eve]: All good here too!" }] }],
+          turnComplete: false,
+        },
+      }),
+    );
+    await Bun.sleep(40);
+    expect(svRequests.filter((r) => r.userTranscript !== undefined)).toHaveLength(0);
+
+    // Final handoff turn (turnComplete: true) flushes buffered context + prompt and appends a 100ms PCM silence pulse.
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: 'User asked: "How\'s it going?". Please respond concisely.' }] }],
+          turnComplete: true,
+        },
+      }),
+    );
+
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (received.some((m) => (m.serverContent as { turnComplete?: boolean } | undefined)?.turnComplete === true)) resolve();
+        else setTimeout(check, 10);
+      };
+      check();
+    });
+
+    expect(svRequests[0]!.setup?.sendsUserTranscript).toBe(true);
+    const transcripts = svRequests.filter((r) => r.userTranscript !== undefined);
+    expect(transcripts).toHaveLength(1);
+    expect(transcripts[0]!.userTranscript?.isFinal).toBe(true);
+    expect(transcripts[0]!.userTranscript?.text).toBe(
+      '[Codex Voice]: Doing great!\n[Grok Eve]: All good here too!\nUser asked: "How\'s it going?". Please respond concisely.',
+    );
+    const micFrames = svRequests.filter((r) => r.micAudio !== undefined);
+    expect(micFrames).toHaveLength(1);
+    expect(micFrames[0]!.micAudio?.byteLength).toBe(3_200);
+    expect(micFrames[0]!.micSeq).toBe(1);
+    expect(
+      received.some(
+        (m) =>
+          (m.serverContent as { outputTranscription?: { text?: string } } | undefined)?.outputTranscription?.text ===
+          "Gemini chiming in!",
+      ),
+    ).toBe(true);
+
+    // audioStreamEnd also sends a trailing 100ms silence pulse so PTT release commits cleanly.
+    ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+    await Bun.sleep(40);
+    const micFramesAfterEnd = svRequests.filter((r) => r.micAudio !== undefined);
+    expect(micFramesAfterEnd).toHaveLength(2);
+    expect(micFramesAfterEnd[1]!.micSeq).toBe(2);
+    ws.close();
+  });
+
+  test("StreamVoice clears buffered turnComplete:false context on barge-in (clear_audio) and turn-end", async () => {
+    const token = { value: "" };
+    const svRequests: Array<ReturnType<typeof decodeStreamVoiceRequest>> = [];
+    let upstreamStream: ServerHttp2Stream | undefined;
+    streamHandler = (stream) => {
+      upstreamStream = stream;
+      const splitter = new GrpcFrameSplitter();
+      let sentListening = false;
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          svRequests.push(req);
+          if (req.setup && !sentListening) {
+            sentListening = true;
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token, { streamVoiceTurnIdleMs: 60 });
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    });
+
+    const waitFor = (predicate: () => boolean, label: string): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 2_000);
+        const check = () => {
+          if (predicate()) {
+            clearTimeout(timer);
+            resolve();
+          } else {
+            setTimeout(check, 10);
+          }
+        };
+        check();
+      });
+
+    ws.send(JSON.stringify({ setup: { model: GEMINI_LIVE_NATIVE_VOICE_MODEL } }));
+    await waitFor(() => received.some((m) => m.setupComplete !== undefined), "setupComplete");
+
+    // 1. Buffer context, then trigger barge-in via clear_audio.
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: "[Peer]: stale barge-in context" }] }],
+          turnComplete: false,
+        },
+      }),
+    );
+    await Bun.sleep(20);
+    upstreamStream!.write(encodeGrpcFrame(encodeStreamVoiceResponse({ clearAudio: true })));
+    await waitFor(
+      () => received.some((m) => (m.serverContent as { interrupted?: boolean } | undefined)?.interrupted === true),
+      "interrupted",
+    );
+
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: "Fresh round after barge-in" }] }],
+          turnComplete: true,
+        },
+      }),
+    );
+    await waitFor(() => svRequests.filter((r) => r.userTranscript !== undefined).length === 1, "first userTranscript");
+    const firstTranscript = svRequests.filter((r) => r.userTranscript !== undefined)[0]!.userTranscript!.text;
+    expect(firstTranscript).toBe("Fresh round after barge-in");
+
+    // 2. Start an assistant turn, buffer context mid-turn, then finish the turn via idle settle.
+    upstreamStream!.write(
+      encodeGrpcFrame(encodeStreamVoiceResponse({ voiceTranscript: { text: "Assistant reply", seq: 1, audioMs: 120 } })),
+    );
+    await waitFor(
+      () =>
+        received.some(
+          (m) =>
+            (m.serverContent as { outputTranscription?: { text?: string } } | undefined)?.outputTranscription?.text ===
+            "Assistant reply",
+        ),
+      "assistant output",
+    );
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: "[Peer]: stale turn-end context" }] }],
+          turnComplete: false,
+        },
+      }),
+    );
+    await waitFor(
+      () => received.some((m) => (m.serverContent as { turnComplete?: boolean } | undefined)?.turnComplete === true),
+      "turnComplete",
+    );
+
+    ws.send(
+      JSON.stringify({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: "Fresh round after turn-end" }] }],
+          turnComplete: true,
+        },
+      }),
+    );
+    await waitFor(() => svRequests.filter((r) => r.userTranscript !== undefined).length === 2, "second userTranscript");
+    const secondTranscript = svRequests.filter((r) => r.userTranscript !== undefined)[1]!.userTranscript!.text;
+    expect(secondTranscript).toBe("Fresh round after turn-end");
+
     ws.close();
   });
 });

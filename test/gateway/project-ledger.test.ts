@@ -90,7 +90,7 @@ describe("the project daily view of the memory store and the admin route", () =>
       row("2026-11-20T10:00:00.000Z", {}),
       row("2026-11-21T10:00:00.000Z", { project: "acme/widget" }),
       row("2026-11-21T11:00:00.000Z", { project: "acme/widget", estCostUsd: undefined }),
-      row("2026-11-21T12:00:00.000Z", { project: "acme/widget", status: "rejected", inputTokens: 0, outputTokens: 0 }),
+      row("2026-11-21T12:00:00.000Z", { project: "acme/widget", status: "rejected", inputTokens: 0, outputTokens: 0, estCostUsd: 0 }),
       row("2026-11-21T13:00:00.000Z", { project: "acme/other", client: "codex_exec" }),
     ]);
     const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>>; projectDataFrom: string; estimate: boolean; backfilled: boolean };

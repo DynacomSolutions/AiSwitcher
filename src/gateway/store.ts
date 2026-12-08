@@ -592,6 +592,13 @@ export class MemoryGatewayStore implements GatewayStore {
   }
 
   async usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ProjectsDailyView | undefined> {
+    const hasBillableUsage = (r: UsageRow): boolean =>
+      r.status === "ok" ||
+      r.inputTokens > 0 ||
+      r.outputTokens > 0 ||
+      r.cacheReadTokens > 0 ||
+      r.cacheWriteTokens > 0 ||
+      (r.estCostUsd ?? 0) > 0;
     const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
     const by = new Map<string, ProjectsDailyRow>();
     let projectDataFrom: string | null = null;
@@ -601,7 +608,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const ledgerSessionSets = new Map<string, Set<string>>();
     const ownIds = new Map<string, Set<string>>();
     for (const r of this.usage) {
-      if (r.status !== "ok") continue;
+      if (!hasBillableUsage(r)) continue;
       let ids = ownIds.get(r.provider);
       if (!ids) {
         ids = new Set<string>();
@@ -667,7 +674,7 @@ export class MemoryGatewayStore implements GatewayStore {
     }
     const bucketMap = new Map<string, WindowBucket>();
     for (const r of this.usage) {
-      if (r.status !== "ok" || (r.project && r.project !== "")) continue;
+      if (!hasBillableUsage(r) || (r.project && r.project !== "")) continue;
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) continue;
       const tsMs = Date.parse(r.ts);
       const bucketMs = Math.floor(tsMs / 3_600_000) * 3_600_000;
@@ -716,7 +723,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const appIdentityCounts = new Map<string, Array<{ project: string; weight: number }>>();
     const appCounts = new Map<string, Array<{ project: string; weight: number }>>();
     for (const r of this.usage) {
-      if (r.status !== "ok") continue;
+      if (!hasBillableUsage(r)) continue;
       const exact = resolveExact(r);
       const proj = resolvePrimary(r, exact);
       primaryByRow.set(r, proj);
@@ -753,7 +760,7 @@ export class MemoryGatewayStore implements GatewayStore {
     // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
     const perDay = new Map<string, Map<string, number>>();
     for (const r of this.usage) {
-      if (r.status !== "ok") continue;
+      if (!hasBillableUsage(r)) continue;
       const proj = resolvedProject(r);
       if (!proj) continue;
       const key = [dayOf.format(new Date(r.ts)), r.provider, r.identity].join("\u0000");
@@ -764,7 +771,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const kept = new Map<string, Set<string>>();
     for (const [key, counts] of perDay) kept.set(key, new Set([...counts].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).slice(0, PROJECTS_PER_IDENTITY_DAY_MAX).map(([name]) => name)));
     for (const r of this.usage) {
-      if (r.status !== "ok") continue;
+      if (!hasBillableUsage(r)) continue;
       const day = dayOf.format(new Date(r.ts));
       if (day > last) last = day;
       if (r.ts > lastTs) lastTs = r.ts;
