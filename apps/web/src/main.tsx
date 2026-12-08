@@ -5,7 +5,10 @@ import { BrowserRouter } from "react-router-dom";
 
 import { AppRoutes } from "@/App";
 import { Toaster } from "@/components/ui/sonner";
+import { installChunkReloadListener } from "@/lib/chunk-reload";
 import "./index.css";
+
+installChunkReloadListener();
 
 const queryClient = new QueryClient({
   defaultOptions: {
