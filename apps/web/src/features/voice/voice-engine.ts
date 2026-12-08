@@ -2,17 +2,23 @@ import { api } from "../../lib/api";
 import { assertSecureUrl } from "../../lib/secure-url";
 import type { VoiceProviderId, VoiceSessionInfo } from "../../types/api";
 import {
+  appendGeminiHistoryTurn,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   CALM_SERVER_VAD,
   deriveGeminiStreamUrl,
   findMentionedAgent,
+  GEMINI_INPUT_DEBOUNCE_MS,
+  GEMINI_PTT_FLUSH_WAIT_MS,
+  isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
   isTextOnlyGeminiLiveModel,
+  joinTranscriptChunks,
   MAX_AGENT_HOPS,
   ROUND_TABLE_COOLDOWN_MS,
   THINKING_WATCHDOG_MS,
   VOICE_T3_TOOLS,
+  type GeminiContentTurn,
   type MicMode,
   type RoomMode,
   type ServerVadConfig,
@@ -114,10 +120,38 @@ function downsample(buffer: Float32Array, fromRate: number, toRate: number): Flo
   return result;
 }
 
-interface GeminiContentTurn {
-  role: "user" | "model";
-  parts: Array<Record<string, unknown>>;
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
 }
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex?: number;
+  results: {
+    length: number;
+    [index: number]: BrowserSpeechRecognitionResult;
+  };
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onspeechend: (() => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
 interface AgentSession {
   agent: VoiceAgentSlot;
@@ -147,6 +181,17 @@ interface AgentSession {
   geminiToken: string | null;
   geminiInstructions: string;
   geminiHistory: GeminiContentTurn[];
+  geminiInputTranscriptBuffer: string;
+  geminiInputDebounceTimer: number | null;
+  geminiPttCommitPending: boolean;
+  geminiPttShouldRespond: boolean;
+  geminiPttCommitTimer: number | null;
+  geminiReceivedWsTranscription: boolean;
+  geminiSpeechFinalBuffer: string;
+  geminiSpeechInterim: string;
+  speechRecognition: BrowserSpeechRecognition | null;
+  speechRecognitionRunning: boolean;
+  speechRecognitionDisabled: boolean;
   assistantDraft: string;
   pendingFinalTranscript: string | null;
   pcmRate: number | null;
@@ -159,6 +204,8 @@ interface AgentSession {
 
 export interface VoiceRoomEngineOptions {
   thinkingTimeoutMs?: number;
+  geminiInputDebounceMs?: number;
+  geminiPttFlushWaitMs?: number;
 }
 
 export class VoiceRoomEngine {
@@ -188,6 +235,8 @@ export class VoiceRoomEngine {
   private lastUserTranscript = "";
   private lastUserTranscriptAt = 0;
   private thinkingTimeoutMs: number;
+  private geminiInputDebounceMs: number;
+  private geminiPttFlushWaitMs: number;
 
   constructor(
     callbacks: VoiceRoomCallbacks,
@@ -197,6 +246,8 @@ export class VoiceRoomEngine {
     this.callbacks = callbacks;
     this.apiClient = apiClient;
     this.thinkingTimeoutMs = options?.thinkingTimeoutMs ?? THINKING_WATCHDOG_MS;
+    this.geminiInputDebounceMs = options?.geminiInputDebounceMs ?? GEMINI_INPUT_DEBOUNCE_MS;
+    this.geminiPttFlushWaitMs = options?.geminiPttFlushWaitMs ?? GEMINI_PTT_FLUSH_WAIT_MS;
   }
 
   getSnapshot(): VoiceRoomSnapshot {
@@ -265,7 +316,14 @@ export class VoiceRoomEngine {
 
   setMicMode(mode: MicMode): void {
     this.micMode = mode;
-    if (mode === "open") this.pttPressed = false;
+    if (mode === "open") {
+      this.pttPressed = false;
+      for (const session of this.getActiveLiveSessions()) {
+        this.clearGeminiPttCommitTimer(session);
+        session.geminiPttCommitPending = false;
+        session.geminiPttShouldRespond = false;
+      }
+    }
     this.syncTrackEnabled();
     for (const session of this.getActiveLiveSessions()) {
       this.sendTurnDetectionUpdate(session);
@@ -277,13 +335,18 @@ export class VoiceRoomEngine {
     this.pttPressed = pressed;
     if (pressed) {
       this.clearRoundTableTimer();
+      for (const session of this.getActiveLiveSessions()) {
+        this.clearGeminiPttCommitTimer(session);
+        session.geminiPttCommitPending = false;
+        session.geminiPttShouldRespond = false;
+      }
     }
-    this.syncTrackEnabled();
     if (this.micMode === "ptt" && wasPressed && !pressed) {
       this.agentHopCount = 0;
       this.hopsExhausted = false;
       this.commitTurnForRoom();
     }
+    this.syncTrackEnabled();
   }
 
   private clearRoundTableTimer(): void {
@@ -355,8 +418,20 @@ export class VoiceRoomEngine {
       }
     }
     for (const s of this.sessions.values()) {
-      if (s.closed || !s.micTrack) continue;
-      s.micTrack.enabled = this.shouldForwardMicToSession(s);
+      if (s.closed) continue;
+      const forwardMic = this.shouldForwardMicToSession(s);
+      if (s.micTrack) {
+        s.micTrack.enabled = forwardMic;
+      }
+      if (s.agent.provider === "gemini" && s.geminiUseHttpFallback && s.setupComplete) {
+        if (forwardMic && !s.geminiReceivedWsTranscription && !s.speechRecognitionDisabled) {
+          this.ensureSpeechRecognitionStarted(s);
+        } else if (!forwardMic && s.speechRecognitionRunning) {
+          if (!(this.micMode === "ptt" && s.geminiPttCommitPending)) {
+            this.stopSpeechRecognition(s, true);
+          }
+        }
+      }
     }
   }
 
@@ -397,6 +472,17 @@ export class VoiceRoomEngine {
       geminiToken: null,
       geminiInstructions: opts.instructions,
       geminiHistory: [],
+      geminiInputTranscriptBuffer: "",
+      geminiInputDebounceTimer: null,
+      geminiPttCommitPending: false,
+      geminiPttShouldRespond: false,
+      geminiPttCommitTimer: null,
+      geminiReceivedWsTranscription: false,
+      geminiSpeechFinalBuffer: "",
+      geminiSpeechInterim: "",
+      speechRecognition: null,
+      speechRecognitionRunning: false,
+      speechRecognitionDisabled: false,
       assistantDraft: "",
       pendingFinalTranscript: null,
       pcmRate: null,
@@ -476,6 +562,10 @@ export class VoiceRoomEngine {
     for (const session of this.getActiveLiveSessions()) {
       const wasActive = session.state === "speaking" || session.state === "thinking";
       this.clearThinkingTimer(session);
+      this.clearGeminiInputDebounceTimer(session);
+      this.clearGeminiPttCommitTimer(session);
+      session.geminiPttCommitPending = false;
+      session.geminiPttShouldRespond = false;
       this.stopAgentPlayback(session);
       this.cancelAgentResponse(session);
       if (wasActive) {
@@ -609,10 +699,21 @@ export class VoiceRoomEngine {
         (this.roomMode === "round-table" || live.length === 1) && session.agent.id === primary.agent.id;
       if (session.agent.provider === "gemini") {
         if (session.geminiUseHttpFallback) {
-          if (shouldRespond && session.geminiHistory.length > 0) {
-            this.speakingAgentId = session.agent.id;
-            void this.runGeminiStreamTurn(session, session.connectGen);
+          if (session.ws?.readyState === WebSocket.OPEN) {
+            session.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
           }
+          this.clearGeminiInputDebounceTimer(session);
+          this.clearGeminiPttCommitTimer(session);
+          session.geminiPttCommitPending = true;
+          session.geminiPttShouldRespond = shouldRespond;
+          if (session.speechRecognitionRunning) {
+            this.stopSpeechRecognition(session, false);
+          }
+          const gen = session.connectGen;
+          session.geminiPttCommitTimer = window.setTimeout(() => {
+            session.geminiPttCommitTimer = null;
+            this.flushGeminiPttCommit(session, gen);
+          }, this.geminiPttFlushWaitMs);
         } else if (session.ws?.readyState === WebSocket.OPEN) {
           session.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
           if (shouldRespond) {
@@ -642,9 +743,215 @@ export class VoiceRoomEngine {
   }
 
   private appendGeminiHistory(session: AgentSession, turn: GeminiContentTurn): void {
-    session.geminiHistory.push(turn);
-    if (session.geminiHistory.length > 40) {
-      session.geminiHistory.splice(0, session.geminiHistory.length - 40);
+    appendGeminiHistoryTurn(session.geminiHistory, turn);
+  }
+
+  private clearGeminiInputDebounceTimer(session: AgentSession): void {
+    if (session.geminiInputDebounceTimer !== null) {
+      window.clearTimeout(session.geminiInputDebounceTimer);
+      session.geminiInputDebounceTimer = null;
+    }
+  }
+
+  private clearGeminiPttCommitTimer(session: AgentSession): void {
+    if (session.geminiPttCommitTimer !== null) {
+      window.clearTimeout(session.geminiPttCommitTimer);
+      session.geminiPttCommitTimer = null;
+    }
+  }
+
+  private consumeGeminiBufferedUtterance(session: AgentSession): string {
+    const wsText = session.geminiInputTranscriptBuffer.trim();
+    const srText = joinTranscriptChunks(session.geminiSpeechFinalBuffer, session.geminiSpeechInterim).trim();
+    session.geminiInputTranscriptBuffer = "";
+    session.geminiSpeechFinalBuffer = "";
+    session.geminiSpeechInterim = "";
+    return wsText || srText;
+  }
+
+  private flushGeminiOpenMicBuffer(session: AgentSession, gen: number): void {
+    this.clearGeminiInputDebounceTimer(session);
+    if (session.closed || gen !== session.connectGen) return;
+    const text = this.consumeGeminiBufferedUtterance(session);
+    if (!text) return;
+    this.handleUserTranscript(text, { sourceSession: session, triggerFallbackResponse: true });
+  }
+
+  private flushGeminiPttCommit(session: AgentSession, gen: number): void {
+    this.clearGeminiPttCommitTimer(session);
+    const shouldRespond = session.geminiPttShouldRespond;
+    session.geminiPttCommitPending = false;
+    session.geminiPttShouldRespond = false;
+    if (session.closed || gen !== session.connectGen) return;
+    const text = this.consumeGeminiBufferedUtterance(session);
+    if (!text) {
+      if (session.state === "thinking" && !session.hasActiveResponse) {
+        session.state = "listening";
+        if (this.speakingAgentId === session.agent.id) {
+          this.speakingAgentId = null;
+        }
+        this.emitSnapshot();
+      }
+      return;
+    }
+    this.handleUserTranscript(text, { sourceSession: session, triggerFallbackResponse: shouldRespond });
+  }
+
+  private handleGeminiFallbackInputTranscription(session: AgentSession, chunk: string, gen: number): void {
+    if (session.closed || gen !== session.connectGen) return;
+    session.geminiReceivedWsTranscription = true;
+    if (session.speechRecognitionRunning) {
+      this.stopSpeechRecognition(session, true);
+    }
+    session.geminiInputTranscriptBuffer = joinTranscriptChunks(session.geminiInputTranscriptBuffer, chunk);
+
+    if (this.micMode === "ptt") {
+      if (session.geminiPttCommitPending) {
+        this.clearGeminiPttCommitTimer(session);
+        const settleMs = Math.min(200, this.geminiPttFlushWaitMs);
+        session.geminiPttCommitTimer = window.setTimeout(() => {
+          session.geminiPttCommitTimer = null;
+          this.flushGeminiPttCommit(session, gen);
+        }, settleMs);
+      }
+      return;
+    }
+
+    this.clearGeminiInputDebounceTimer(session);
+    session.geminiInputDebounceTimer = window.setTimeout(() => {
+      session.geminiInputDebounceTimer = null;
+      this.flushGeminiOpenMicBuffer(session, gen);
+    }, this.geminiInputDebounceMs);
+  }
+
+  private getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+    if (typeof window === "undefined") return null;
+    const w = window as unknown as {
+      SpeechRecognition?: BrowserSpeechRecognitionCtor;
+      webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+    };
+    const ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    return typeof ctor === "function" ? ctor : null;
+  }
+
+  private ensureSpeechRecognitionStarted(session: AgentSession): void {
+    if (
+      session.closed ||
+      !session.geminiUseHttpFallback ||
+      session.geminiReceivedWsTranscription ||
+      session.speechRecognitionDisabled ||
+      session.speechRecognitionRunning
+    ) {
+      return;
+    }
+    const Ctor = this.getSpeechRecognitionCtor();
+    if (!Ctor) return;
+
+    const gen = session.connectGen;
+    let rec = session.speechRecognition;
+    if (!rec) {
+      rec = new Ctor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+      rec.onresult = (ev) => {
+        if (session.closed || gen !== session.connectGen || session.geminiReceivedWsTranscription) return;
+        const startIdx = typeof ev.resultIndex === "number" ? ev.resultIndex : 0;
+        let sawFinal = false;
+        let latestInterim = "";
+        for (let i = startIdx; i < ev.results.length; i++) {
+          const result = ev.results[i];
+          const transcript = result?.[0]?.transcript?.trim() ?? "";
+          if (!transcript) continue;
+          if (result.isFinal) {
+            session.geminiSpeechFinalBuffer = joinTranscriptChunks(session.geminiSpeechFinalBuffer, transcript);
+            sawFinal = true;
+          } else {
+            latestInterim = joinTranscriptChunks(latestInterim, transcript);
+          }
+        }
+        session.geminiSpeechInterim = sawFinal ? "" : latestInterim;
+
+        if (this.micMode === "ptt") {
+          if (sawFinal && session.geminiPttCommitPending) {
+            this.flushGeminiPttCommit(session, gen);
+          }
+          return;
+        }
+
+        if (sawFinal) {
+          this.flushGeminiOpenMicBuffer(session, gen);
+        } else if (session.geminiSpeechInterim) {
+          this.clearGeminiInputDebounceTimer(session);
+          session.geminiInputDebounceTimer = window.setTimeout(() => {
+            session.geminiInputDebounceTimer = null;
+            this.flushGeminiOpenMicBuffer(session, gen);
+          }, this.geminiInputDebounceMs);
+        }
+      };
+      rec.onspeechend = () => {
+        if (session.closed || gen !== session.connectGen || session.geminiReceivedWsTranscription) return;
+        const hasBuffered = Boolean(session.geminiSpeechFinalBuffer.trim() || session.geminiSpeechInterim.trim());
+        if (!hasBuffered) return;
+        if (this.micMode === "ptt") {
+          if (session.geminiPttCommitPending) {
+            this.flushGeminiPttCommit(session, gen);
+          }
+        } else {
+          this.flushGeminiOpenMicBuffer(session, gen);
+        }
+      };
+      rec.onerror = (ev) => {
+        if (session.closed || gen !== session.connectGen) return;
+        const code = typeof ev?.error === "string" ? ev.error : "";
+        if (code === "not-allowed" || code === "service-not-allowed") {
+          session.speechRecognitionDisabled = true;
+          session.speechRecognitionRunning = false;
+        }
+      };
+      rec.onend = () => {
+        session.speechRecognitionRunning = false;
+        if (session.closed || gen !== session.connectGen) return;
+        if (session.geminiPttCommitPending && !session.geminiReceivedWsTranscription) {
+          const hasBuffered = Boolean(session.geminiSpeechFinalBuffer.trim() || session.geminiSpeechInterim.trim());
+          if (hasBuffered) {
+            this.flushGeminiPttCommit(session, gen);
+          }
+          return;
+        }
+        if (
+          this.micMode === "open" &&
+          !session.geminiReceivedWsTranscription &&
+          !session.speechRecognitionDisabled &&
+          this.shouldForwardMicToSession(session)
+        ) {
+          this.ensureSpeechRecognitionStarted(session);
+        }
+      };
+      session.speechRecognition = rec;
+    }
+
+    try {
+      session.speechRecognitionRunning = true;
+      rec.start();
+    } catch {
+      session.speechRecognitionRunning = false;
+    }
+  }
+
+  private stopSpeechRecognition(session: AgentSession, abort: boolean): void {
+    const rec = session.speechRecognition;
+    if (!rec) return;
+    if (!session.speechRecognitionRunning && !abort) return;
+    session.speechRecognitionRunning = false;
+    try {
+      if (abort) {
+        rec.abort();
+      } else {
+        rec.stop();
+      }
+    } catch {
+      // ignore speech recognition stop/abort errors
     }
   }
 
@@ -699,7 +1006,14 @@ export class VoiceRoomEngine {
     if (session.agent.provider === "gemini") {
       const prompt = optionalPrompt ?? "Please respond concisely to the conversation now.";
       if (session.geminiUseHttpFallback) {
-        this.appendGeminiHistory(session, { role: "user", parts: [{ text: prompt }] });
+        if (optionalPrompt) {
+          this.appendGeminiHistory(session, { role: "user", parts: [{ text: optionalPrompt }] });
+        } else if (
+          session.geminiHistory.length === 0 ||
+          session.geminiHistory[session.geminiHistory.length - 1].role !== "user"
+        ) {
+          this.appendGeminiHistory(session, { role: "user", parts: [{ text: prompt }] });
+        }
         void this.runGeminiStreamTurn(session, session.connectGen);
         return;
       }
@@ -853,6 +1167,21 @@ export class VoiceRoomEngine {
     session.setupComplete = false;
     session.hasActiveResponse = false;
     this.clearThinkingTimer(session);
+    this.clearGeminiInputDebounceTimer(session);
+    this.clearGeminiPttCommitTimer(session);
+    session.geminiPttCommitPending = false;
+    session.geminiPttShouldRespond = false;
+    session.geminiInputTranscriptBuffer = "";
+    session.geminiSpeechFinalBuffer = "";
+    session.geminiSpeechInterim = "";
+    if (session.speechRecognition) {
+      session.speechRecognition.onresult = null;
+      session.speechRecognition.onspeechend = null;
+      session.speechRecognition.onerror = null;
+      session.speechRecognition.onend = null;
+      this.stopSpeechRecognition(session, true);
+      session.speechRecognition = null;
+    }
     if (session.activeAbortController) {
       session.activeAbortController.abort();
       session.activeAbortController = null;
@@ -1354,7 +1683,10 @@ export class VoiceRoomEngine {
     return live[(idx + 1) % live.length].agent.id;
   }
 
-  private handleUserTranscript(text: string): void {
+  private handleUserTranscript(
+    text: string,
+    opts?: { sourceSession?: AgentSession; triggerFallbackResponse?: boolean },
+  ): void {
     const clean = text.trim();
     if (!clean) return;
 
@@ -1394,11 +1726,24 @@ export class VoiceRoomEngine {
       const mentioned = findMentionedAgent(clean, liveAgents);
       if (mentioned) {
         this.triggerAgent(mentioned.id);
+        return;
+      }
+      if (
+        opts?.triggerFallbackResponse &&
+        opts.sourceSession &&
+        opts.sourceSession.agent.provider === "gemini" &&
+        opts.sourceSession.geminiUseHttpFallback &&
+        !opts.sourceSession.closed &&
+        this.speakingAgentId === null
+      ) {
+        this.speakingAgentId = opts.sourceSession.agent.id;
+        void this.runGeminiStreamTurn(opts.sourceSession, opts.sourceSession.connectGen);
       }
     } else if (
       liveSessions.length === 1 &&
       liveSessions[0].agent.provider === "gemini" &&
       liveSessions[0].geminiUseHttpFallback &&
+      opts?.triggerFallbackResponse !== false &&
       !liveSessions[0].hasActiveResponse
     ) {
       this.speakingAgentId = liveSessions[0].agent.id;
@@ -1647,8 +1992,12 @@ export class VoiceRoomEngine {
       if (msg.error !== undefined) {
         const errObj = msg.error as { message?: unknown; code?: unknown; status?: unknown } | undefined;
         if (isBenignCancelRaceError(errObj?.code ?? errObj?.status, errObj?.message)) {
-          session.hasActiveResponse = false;
-          this.clearThinkingTimer(session);
+          if (isAlreadyHasActiveResponseError(errObj?.code ?? errObj?.status, errObj?.message)) {
+            session.hasActiveResponse = true;
+          } else {
+            session.hasActiveResponse = false;
+            this.clearThinkingTimer(session);
+          }
           return;
         }
         const errText = typeof errObj?.message === "string" ? errObj.message : "Gemini Live returned an error";
@@ -1670,6 +2019,9 @@ export class VoiceRoomEngine {
           }
         };
         session.state = "listening";
+        if (session.geminiUseHttpFallback) {
+          this.syncTrackEnabled();
+        }
         this.emitSnapshot();
       }
       const serverContent = msg.serverContent as Record<string, unknown> | undefined;
@@ -1695,7 +2047,11 @@ export class VoiceRoomEngine {
         }
         const inputTranscript = (serverContent.inputTranscription as { text?: string } | undefined)?.text;
         if (typeof inputTranscript === "string" && inputTranscript.trim()) {
-          this.handleUserTranscript(inputTranscript);
+          if (session.geminiUseHttpFallback) {
+            this.handleGeminiFallbackInputTranscription(session, inputTranscript, gen);
+          } else {
+            this.handleUserTranscript(inputTranscript);
+          }
         }
         if (serverContent.interrupted) {
           session.hasActiveResponse = false;
@@ -1794,6 +2150,17 @@ export class VoiceRoomEngine {
 
   private async runGeminiStreamTurn(session: AgentSession, gen: number, depth = 0): Promise<void> {
     if (session.closed || gen !== session.connectGen || !session.geminiChatUrl || !session.geminiToken) {
+      return;
+    }
+    const lastTurn = session.geminiHistory[session.geminiHistory.length - 1];
+    if (!lastTurn || lastTurn.role !== "user") {
+      if (session.state === "thinking" && !session.hasActiveResponse) {
+        session.state = "listening";
+        if (this.speakingAgentId === session.agent.id) {
+          this.speakingAgentId = null;
+        }
+        this.emitSnapshot();
+      }
       return;
     }
 
@@ -1962,9 +2329,9 @@ export class VoiceRoomEngine {
 
       if (session.activeAbortController === controller) {
         session.activeAbortController = null;
+        session.hasActiveResponse = false;
+        this.clearThinkingTimer(session);
       }
-      session.hasActiveResponse = false;
-      this.clearThinkingTimer(session);
 
       const finalText = replyText.trim();
       session.assistantDraft = "";
@@ -1996,9 +2363,9 @@ export class VoiceRoomEngine {
     } catch (err) {
       if (session.activeAbortController === controller) {
         session.activeAbortController = null;
+        session.hasActiveResponse = false;
+        this.clearThinkingTimer(session);
       }
-      session.hasActiveResponse = false;
-      this.clearThinkingTimer(session);
       if (
         session.closed ||
         gen !== session.connectGen ||
@@ -2251,7 +2618,11 @@ export class VoiceRoomEngine {
       const errObj = msg.error as { message?: unknown; code?: unknown } | undefined;
       // Ignore benign cancellation or duplicate-response errors during speaker arbitration
       if (isBenignCancelRaceError(errObj?.code, errObj?.message)) {
-        session.hasActiveResponse = false;
+        if (isAlreadyHasActiveResponseError(errObj?.code, errObj?.message)) {
+          session.hasActiveResponse = true;
+        } else {
+          session.hasActiveResponse = false;
+        }
         return;
       }
       const errText = typeof errObj?.message === "string" ? errObj.message : "Voice provider returned an error";

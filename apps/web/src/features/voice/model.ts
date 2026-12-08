@@ -9,6 +9,14 @@ export const MAX_AGENT_HOPS = 2;
 export const ROUND_TABLE_COOLDOWN_MS = 700;
 export const THINKING_WATCHDOG_MS = 20_000;
 export const GEMINI_CHAT_FALLBACK_MODEL = "gemini-2.5-flash";
+export const GEMINI_INPUT_DEBOUNCE_MS = 700;
+export const GEMINI_PTT_FLUSH_WAIT_MS = 600;
+export const GEMINI_HISTORY_MAX_TURNS = 40;
+
+export interface GeminiContentTurn {
+  role: "user" | "model";
+  parts: Array<Record<string, unknown>>;
+}
 
 export interface ServerVadConfig {
   type: "server_vad";
@@ -413,14 +421,29 @@ export function isTextOnlyGeminiLiveModel(model: string): boolean {
 }
 
 /**
+ * Returns true when a realtime voice provider error reports that a response is
+ * already active on the server.
+ */
+export function isAlreadyHasActiveResponseError(code: unknown, message: unknown): boolean {
+  const normalizedCode = typeof code === "string" ? code.trim().toLowerCase() : "";
+  if (normalizedCode === "conversation_already_has_active_response") {
+    return true;
+  }
+  const normalizedMessage = typeof message === "string" ? message.trim().toLowerCase() : "";
+  return normalizedMessage.includes("already has an active response");
+}
+
+/**
  * Returns true when a realtime voice provider error is a benign cancellation or
  * duplicate-response race during turn-taking or interruption.
  */
 export function isBenignCancelRaceError(code: unknown, message: unknown): boolean {
+  if (isAlreadyHasActiveResponseError(code, message)) {
+    return true;
+  }
   const normalizedCode = typeof code === "string" ? code.trim().toLowerCase() : "";
   if (
     normalizedCode === "response_cancel_not_active" ||
-    normalizedCode === "conversation_already_has_active_response" ||
     normalizedCode === "cancelled" ||
     normalizedCode === "canceled" ||
     normalizedCode === "aborted"
@@ -432,9 +455,68 @@ export function isBenignCancelRaceError(code: unknown, message: unknown): boolea
   return (
     normalizedMessage.includes("cancellation failed: no active response") ||
     normalizedMessage.includes("no active response") ||
-    normalizedMessage.includes("response_cancel_not_active") ||
-    normalizedMessage.includes("already has an active response")
+    normalizedMessage.includes("response_cancel_not_active")
   );
+}
+
+/**
+ * Joins incremental speech transcript fragments cleanly without doubling spaces
+ * or inserting a space before trailing punctuation.
+ */
+export function joinTranscriptChunks(existing: string, next: string): string {
+  if (!next) return existing;
+  if (!existing) return next.trimStart();
+  const trimmedNext = next.trimStart();
+  if (!trimmedNext) return existing;
+  if (/\s$/.test(existing) || /^\s/.test(next) || /^[.,!?;:'")\]}]/.test(trimmedNext)) {
+    return `${existing}${trimmedNext}`;
+  }
+  return `${existing} ${trimmedNext}`;
+}
+
+function isPureTextTurn(turn: GeminiContentTurn): boolean {
+  return (
+    turn.parts.length === 1 &&
+    typeof turn.parts[0]?.text === "string" &&
+    Object.keys(turn.parts[0]).every((k) => k === "text")
+  );
+}
+
+function isValidLeadingGeminiUserTurn(turn: GeminiContentTurn): boolean {
+  if (turn.role !== "user" || turn.parts.length === 0) return false;
+  const hasFunctionResponse = turn.parts.some((p) => "functionResponse" in p && p.functionResponse !== undefined);
+  if (hasFunctionResponse) return false;
+  return turn.parts.some((p) => typeof p.text === "string" && p.text.trim().length > 0);
+}
+
+/**
+ * Appends a turn to Gemini chat history while coalescing consecutive `user`
+ * turns and trimming to at most `maxTurns` starting on a valid `user` text turn.
+ */
+export function appendGeminiHistoryTurn(
+  history: GeminiContentTurn[],
+  turn: GeminiContentTurn,
+  maxTurns: number = GEMINI_HISTORY_MAX_TURNS,
+): void {
+  const prev = history[history.length - 1];
+  if (prev && prev.role === "user" && turn.role === "user") {
+    if (isPureTextTurn(prev) && isPureTextTurn(turn)) {
+      const prevText = String(prev.parts[0].text);
+      const nextText = String(turn.parts[0].text);
+      prev.parts = [{ text: `${prevText}\n${nextText}` }];
+    } else {
+      prev.parts = [...prev.parts, ...turn.parts];
+    }
+  } else {
+    history.push({ role: turn.role, parts: [...turn.parts] });
+  }
+
+  if (history.length > maxTurns) {
+    history.splice(0, history.length - maxTurns);
+    while (history.length > 0 && !isValidLeadingGeminiUserTurn(history[0])) {
+      history.shift();
+    }
+  }
 }
 
 /**
