@@ -85,6 +85,15 @@ export interface VoiceRoomStore {
 }
 
 const VALID_SPEAKER_TYPES = new Set<VoiceRoomSpeakerType>(["user", "agent", "system"]);
+const RESERVED_PROTOTYPE_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+]);
+const MAX_INT32 = 2_147_483_647;
 const MAX_ID_CHARS = 128;
 const MAX_NAME_CHARS = 160;
 const MAX_TEXT_CHARS = 32_000;
@@ -112,6 +121,7 @@ function validateIdentifier(value: string, label: string, maxLen = MAX_ID_CHARS)
     trimmed.includes("..") ||
     trimmed.includes("/") ||
     trimmed.includes("\\") ||
+    RESERVED_PROTOTYPE_KEYS.has(trimmed) ||
     /[\x00-\x1f\x7f\s?#%]/.test(trimmed)
   ) {
     throw new HttpError(400, `invalid ${label}`);
@@ -242,10 +252,15 @@ export function normalizeVoiceRoomTurnInput(input: VoiceRoomTurnInput): Normaliz
 
   let playedAudioMs: number | undefined;
   if (input.playedAudioMs !== undefined && input.playedAudioMs !== null) {
-    if (typeof input.playedAudioMs !== "number" || !Number.isFinite(input.playedAudioMs) || input.playedAudioMs < 0) {
+    if (
+      typeof input.playedAudioMs !== "number" ||
+      !Number.isInteger(input.playedAudioMs) ||
+      input.playedAudioMs < 0 ||
+      input.playedAudioMs > MAX_INT32
+    ) {
       throw new HttpError(400, 'invalid "playedAudioMs"');
     }
-    playedAudioMs = Math.round(input.playedAudioMs);
+    playedAudioMs = input.playedAudioMs;
   }
 
   let floorHolderId: string | null | undefined;
@@ -474,56 +489,64 @@ export class PostgresVoiceRoomStore implements VoiceRoomStore {
     const limit = normalizeLimit(opts?.limit);
     await this.ensureSchema();
 
-    const roomRows = (await this.sql`
-      SELECT room_id, seq, floor_holder_id, roster_json, summary, updated_at
-      FROM voice_rooms
-      WHERE room_id = ${cleanRoomId}
-    `) as PgVoiceRoomRow[];
-    const roomRow = roomRows[0];
-    const nowIso = new Date().toISOString();
-    if (!roomRow) {
+    const runRead = async (tx: VoiceRoomSql): Promise<VoiceRoomCheckpoint> => {
+      const roomRows = (await tx`
+        SELECT room_id, seq, floor_holder_id, roster_json, summary, updated_at
+        FROM voice_rooms
+        WHERE room_id = ${cleanRoomId}
+      `) as PgVoiceRoomRow[];
+      const roomRow = roomRows[0];
+      const nowIso = new Date().toISOString();
+      if (!roomRow) {
+        return {
+          roomId: cleanRoomId,
+          seq: 0,
+          floorHolderId: null,
+          roster: [],
+          summary: "",
+          turns: [],
+          updatedAt: nowIso,
+        };
+      }
+
+      const turnRows = (await tx`
+        SELECT
+          room_id,
+          turn_seq,
+          turn_id,
+          speaker_type,
+          speaker_id,
+          speaker_name,
+          text,
+          interrupted,
+          interrupted_by,
+          played_audio_ms,
+          ui_surface_json,
+          created_at
+        FROM voice_room_turns
+        WHERE room_id = ${cleanRoomId}
+          AND turn_seq > ${afterSeq}
+        ORDER BY turn_seq DESC
+        LIMIT ${limit}
+      `) as PgVoiceRoomTurnRow[];
+
+      const turns = turnRows.map(turnRowToRecord).reverse();
+      const maxTurnSeq = turns.reduce((max, t) => Math.max(max, t.turnSeq), 0);
       return {
         roomId: cleanRoomId,
-        seq: 0,
-        floorHolderId: null,
-        roster: [],
-        summary: "",
-        turns: [],
-        updatedAt: nowIso,
+        seq: Math.max(toInt(roomRow.seq, 0), maxTurnSeq),
+        floorHolderId: roomRow.floor_holder_id ?? null,
+        roster: parseRosterJson(roomRow.roster_json),
+        summary: typeof roomRow.summary === "string" ? roomRow.summary : "",
+        turns,
+        updatedAt: isoString(roomRow.updated_at, nowIso),
       };
-    }
-
-    const turnRows = (await this.sql`
-      SELECT
-        room_id,
-        turn_seq,
-        turn_id,
-        speaker_type,
-        speaker_id,
-        speaker_name,
-        text,
-        interrupted,
-        interrupted_by,
-        played_audio_ms,
-        ui_surface_json,
-        created_at
-      FROM voice_room_turns
-      WHERE room_id = ${cleanRoomId}
-        AND turn_seq > ${afterSeq}
-      ORDER BY turn_seq DESC
-      LIMIT ${limit}
-    `) as PgVoiceRoomTurnRow[];
-
-    const turns = turnRows.map(turnRowToRecord).reverse();
-    return {
-      roomId: cleanRoomId,
-      seq: toInt(roomRow.seq, turns.length > 0 ? turns[turns.length - 1].turnSeq : 0),
-      floorHolderId: roomRow.floor_holder_id ?? null,
-      roster: parseRosterJson(roomRow.roster_json),
-      summary: typeof roomRow.summary === "string" ? roomRow.summary : "",
-      turns,
-      updatedAt: isoString(roomRow.updated_at, nowIso),
     };
+
+    if (typeof this.sql.begin === "function") {
+      return await this.sql.begin(runRead);
+    }
+    return await runRead(this.sql);
   }
 
   async appendTurn(roomId: string, input: VoiceRoomTurnInput): Promise<VoiceRoomAppendResult> {
@@ -707,28 +730,36 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
     try {
       raw = await readFile(this.filePath, "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return Object.create(null) as Record<string, VoiceRoomCheckpoint>;
+      }
       throw err;
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return {};
+      return Object.create(null) as Record<string, VoiceRoomCheckpoint>;
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return Object.create(null) as Record<string, VoiceRoomCheckpoint>;
+    }
     const roomsObj = (parsed as { rooms?: unknown }).rooms;
-    if (!roomsObj || typeof roomsObj !== "object" || Array.isArray(roomsObj)) return {};
-    const out: Record<string, VoiceRoomCheckpoint> = {};
+    if (!roomsObj || typeof roomsObj !== "object" || Array.isArray(roomsObj)) {
+      return Object.create(null) as Record<string, VoiceRoomCheckpoint>;
+    }
+    const out = Object.create(null) as Record<string, VoiceRoomCheckpoint>;
     for (const [key, value] of Object.entries(roomsObj as Record<string, unknown>)) {
+      if (RESERVED_PROTOTYPE_KEYS.has(key)) continue;
       if (!value || typeof value !== "object" || Array.isArray(value)) continue;
       const rec = value as Record<string, unknown>;
       const turns = Array.isArray(rec.turns)
         ? (rec.turns.filter((t) => t && typeof t === "object") as VoiceRoomTurnRecord[])
         : [];
+      const maxTurnSeq = turns.reduce((max, t) => Math.max(max, toInt(t.turnSeq, 0)), 0);
       out[key] = {
         roomId: typeof rec.roomId === "string" ? rec.roomId : key,
-        seq: toInt(rec.seq as number | string, turns.length),
+        seq: Math.max(toInt(rec.seq as number | string, 0), maxTurnSeq),
         floorHolderId: typeof rec.floorHolderId === "string" ? rec.floorHolderId : null,
         roster: Array.isArray(rec.roster) ? (rec.roster as VoiceRoomRosterEntry[]) : [],
         summary: typeof rec.summary === "string" ? rec.summary : "",
@@ -761,7 +792,7 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
     const limit = normalizeLimit(opts?.limit);
     return await this.runSerialized(async () => {
       const rooms = await this.readAllUnsafe();
-      const existing = rooms[cleanRoomId];
+      const existing = Object.hasOwn(rooms, cleanRoomId) ? rooms[cleanRoomId] : undefined;
       if (!existing) {
         return {
           roomId: cleanRoomId,
@@ -777,8 +808,10 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
         .filter((t) => t.turnSeq > afterSeq)
         .sort((a, b) => a.turnSeq - b.turnSeq);
       const turns = filtered.length > limit ? filtered.slice(-limit) : filtered;
+      const maxTurnSeq = existing.turns.reduce((max, t) => Math.max(max, t.turnSeq), 0);
       return {
         ...existing,
+        seq: Math.max(existing.seq, maxTurnSeq),
         turns,
       };
     });
@@ -790,15 +823,17 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
     return await this.runSerialized(async () => {
       const rooms = await this.readAllUnsafe();
       const nowIso = new Date().toISOString();
-      const existing = rooms[cleanRoomId] ?? {
-        roomId: cleanRoomId,
-        seq: 0,
-        floorHolderId: null,
-        roster: [],
-        summary: "",
-        turns: [],
-        updatedAt: nowIso,
-      };
+      const existing = Object.hasOwn(rooms, cleanRoomId)
+        ? rooms[cleanRoomId]
+        : {
+            roomId: cleanRoomId,
+            seq: 0,
+            floorHolderId: null,
+            roster: [],
+            summary: "",
+            turns: [],
+            updatedAt: nowIso,
+          };
       const seq = existing.seq + 1;
       const turn: VoiceRoomTurnRecord = {
         roomId: cleanRoomId,
@@ -842,7 +877,7 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
     const cleanRoomId = validateVoiceRoomId(roomId);
     return await this.runSerialized(async () => {
       const rooms = await this.readAllUnsafe();
-      if (!(cleanRoomId in rooms)) {
+      if (!Object.hasOwn(rooms, cleanRoomId)) {
         return { cleared: false };
       }
       delete rooms[cleanRoomId];

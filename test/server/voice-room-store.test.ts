@@ -179,7 +179,7 @@ describe("PostgresVoiceRoomStore", () => {
     const first = await store.appendTurn("room-alpha", {
       speakerType: "user",
       speakerId: "user",
-      speakerName: "Thomas",
+      speakerName: "Speaker 1",
       text: "Compare Postgres and Redis for room state.",
       roster: [{ id: "agent-grok", name: "Grok", provider: "grok" }],
       floorHolderId: "agent-grok",
@@ -198,14 +198,14 @@ describe("PostgresVoiceRoomStore", () => {
       speakerName: "Grok",
       text: "Postgres already runs in CloudNativePG.",
       interrupted: true,
-      interruptedBy: "Thomas",
+      interruptedBy: "Speaker 1",
       playedAudioMs: 1420,
       uiSurface: surface,
       summary: "Discussing Postgres vs Redis.",
     });
     expect(second.seq).toBe(2);
     expect(second.turn.interrupted).toBe(true);
-    expect(second.turn.interruptedBy).toBe("Thomas");
+    expect(second.turn.interruptedBy).toBe("Speaker 1");
     expect(second.turn.uiSurface).toEqual(surface);
 
     const full = await store.getRoomCheckpoint("room-alpha");
@@ -372,5 +372,88 @@ describe("Voice room REST endpoints and HA allowlist", () => {
       },
     });
     expect(res.status).toBe(503);
+  });
+
+  test("rejects reserved prototype keys in room IDs with HTTP 400", async () => {
+    const filePath = makeTempFile();
+    const token = "SYNTHETIC_FIXTURE_proto_console_token_0123456789abcdef";
+    const app = createApp({
+      token,
+      port: 47120,
+      startedAt: 1_765_238_400_000,
+      voice: {
+        roomFilePath: filePath,
+      },
+    });
+    const authHeaders = {
+      host: "127.0.0.1:47120",
+      authorization: `Bearer ${token}`,
+    };
+
+    for (const badId of ["constructor", "toString", "__proto__", "prototype", "valueOf", "hasOwnProperty"]) {
+      const getRes = await app.request(`http://127.0.0.1:47120/api/voice/rooms/${badId}`, {
+        headers: authHeaders,
+      });
+      expect(getRes.status).toBe(400);
+
+      const postRes = await app.request(`http://127.0.0.1:47120/api/voice/rooms/${badId}/turns`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json", "x-ais-console": "1" },
+        body: JSON.stringify({ speakerId: "user", speakerName: "User", text: "Hi" }),
+      });
+      expect(postRes.status).toBe(400);
+
+      const delRes = await app.request(`http://127.0.0.1:47120/api/voice/rooms/${badId}`, {
+        method: "DELETE",
+        headers: { ...authHeaders, "x-ais-console": "1" },
+      });
+      expect(delRes.status).toBe(400);
+    }
+  });
+
+  test("validates afterSeq, limit, and playedAudioMs as strict non-negative 32-bit integers", async () => {
+    const filePath = makeTempFile();
+    const token = "SYNTHETIC_FIXTURE_int32_console_token_0123456789abcdef";
+    const app = createApp({
+      token,
+      port: 47120,
+      startedAt: 1_765_238_400_000,
+      voice: {
+        roomFilePath: filePath,
+      },
+    });
+    const authHeaders = {
+      host: "127.0.0.1:47120",
+      authorization: `Bearer ${token}`,
+    };
+
+    for (const badQuery of [
+      "afterSeq=-1",
+      "afterSeq=12abc",
+      "afterSeq=1.5",
+      "afterSeq=2147483648",
+      "limit=0",
+      "limit=10px",
+      "limit=2147483648",
+    ]) {
+      const res = await app.request(`http://127.0.0.1:47120/api/voice/rooms/default?${badQuery}`, {
+        headers: authHeaders,
+      });
+      expect(res.status).toBe(400);
+    }
+
+    for (const badMs of [-1, 1.5, 2_147_483_648, "100"]) {
+      const res = await app.request("http://127.0.0.1:47120/api/voice/rooms/default/turns", {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json", "x-ais-console": "1" },
+        body: JSON.stringify({
+          speakerId: "agent-a",
+          speakerName: "Eve",
+          text: "Test",
+          playedAudioMs: badMs,
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
   });
 });

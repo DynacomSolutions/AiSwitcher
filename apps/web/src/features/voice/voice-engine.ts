@@ -407,9 +407,7 @@ export class VoiceRoomEngine {
         }
       }
     }
-    this.speakingAgentId = target.agent.id;
-    this.activeSpeakerStartedAtMs = this.nowFn();
-    this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+    this.grantFloor(target.agent.id, { forceReset: true });
     target.suppressedTurn = false;
     if (target.outputGain) target.outputGain.gain.value = 1;
     const prompt = `The user paused and acknowledged your raised hand (${hand.reason}). Gently ask once in one brief sentence whether they want to park the side topic and return to the main agenda.`;
@@ -427,8 +425,15 @@ export class VoiceRoomEngine {
 
   hydrateFromCheckpoint(checkpoint: VoiceRoomCheckpointDto): void {
     if (!checkpoint) return;
-    if (checkpoint.seq > this.roomTurnSeq) {
-      this.roomTurnSeq = checkpoint.seq;
+    let maxTurnSeq = 0;
+    for (const turn of checkpoint.turns ?? []) {
+      if (turn.turnSeq > maxTurnSeq) {
+        maxTurnSeq = turn.turnSeq;
+      }
+    }
+    const effectiveSeq = Math.max(checkpoint.seq ?? 0, maxTurnSeq);
+    if (effectiveSeq > this.roomTurnSeq) {
+      this.roomTurnSeq = effectiveSeq;
     }
     const existingSeqs = new Set(this.canonicalLog.map((t) => t.seq));
     for (const turn of checkpoint.turns ?? []) {
@@ -487,13 +492,13 @@ export class VoiceRoomEngine {
     agentId: string | undefined,
     action: { surfaceId: string; actionId: string; label: string },
   ): boolean {
-    const live = this.getActiveLiveSessions();
+    const live = this.getActiveLiveSessions().filter((s) => this.isSessionLiveAndOpen(s));
     if (live.length === 0) return false;
+    const requested = agentId ? this.sessions.get(agentId) : undefined;
     const target =
-      (agentId ? this.sessions.get(agentId) : undefined) ??
-      live.find((s) => s.agent.id === agentId) ??
-      live[0];
-    if (!target || target.closed) return false;
+      (this.isSessionLiveAndOpen(requested) ? requested : undefined) ??
+      (agentId ? undefined : live[0]);
+    if (!target) return false;
 
     const event: A2UIUserActionEvent = {
       type: "a2ui.user_action",
@@ -514,27 +519,43 @@ export class VoiceRoomEngine {
       text: formatted,
     });
 
-    for (const peer of live) {
-      if (peer.agent.id !== target.agent.id) {
-        this.sendTextContext(peer, formatted, false);
-        peer.lastSyncedSeq = turn.seq;
-        peer.suppressedTurn = true;
-        if (peer.outputGain) peer.outputGain.gain.value = 0;
-        if (peer.hasActiveResponse) this.cancelAgentResponse(peer);
+    try {
+      for (const peer of live) {
+        if (peer.agent.id !== target.agent.id) {
+          this.sendTextContext(peer, formatted, false);
+          peer.lastSyncedSeq = turn.seq;
+          peer.suppressedTurn = true;
+          if (peer.outputGain) peer.outputGain.gain.value = 0;
+          if (peer.hasActiveResponse) this.cancelAgentResponse(peer);
+        }
       }
-    }
 
-    this.speakingAgentId = target.agent.id;
-    this.activeSpeakerStartedAtMs = this.nowFn();
-    this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
-    target.suppressedTurn = false;
-    if (target.outputGain) target.outputGain.gain.value = 1;
-    if (target.hasActiveResponse) this.cancelAgentResponse(target);
-    this.sendTextContext(target, formatted, true);
-    target.lastSyncedSeq = turn.seq;
-    this.syncTrackEnabled();
-    this.emitSnapshot();
-    return true;
+      this.grantFloor(target.agent.id, { forceReset: true });
+      target.suppressedTurn = false;
+      if (target.outputGain) target.outputGain.gain.value = 1;
+      if (target.hasActiveResponse) this.cancelAgentResponse(target);
+      this.enterThinking(target);
+      this.sendTextContext(target, formatted, true);
+      target.lastSyncedSeq = turn.seq;
+      this.syncTrackEnabled();
+      this.emitSnapshot();
+      return true;
+    } catch {
+      this.releaseFloor(target.agent.id);
+      this.clearThinkingTimer(target);
+      if (!target.closed && (target.state === "thinking" || target.state === "speaking")) {
+        target.state = "listening";
+      }
+      for (const peer of live) {
+        if (peer.agent.id !== target.agent.id) {
+          peer.suppressedTurn = false;
+          if (peer.outputGain) peer.outputGain.gain.value = 1;
+        }
+      }
+      this.syncTrackEnabled();
+      this.emitSnapshot();
+      return false;
+    }
   }
 
   getCanonicalTranscript(): readonly CanonicalRoomTurn[] {
@@ -604,6 +625,46 @@ export class VoiceRoomEngine {
     return out;
   }
 
+  private isSessionTransportOpen(session: AgentSession): boolean {
+    if (session.agent.provider === "gemini") {
+      return session.ws?.readyState === WebSocket.OPEN;
+    }
+    return session.dc?.readyState === "open" || session.ws?.readyState === WebSocket.OPEN;
+  }
+
+  private isSessionLiveAndOpen(session: AgentSession | undefined): session is AgentSession {
+    if (!session || session.closed) return false;
+    if (session.state !== "listening" && session.state !== "thinking" && session.state !== "speaking") {
+      return false;
+    }
+    return this.isSessionTransportOpen(session);
+  }
+
+  private grantFloor(agentId: string, opts?: { forceReset?: boolean; nowMs?: number }): void {
+    const nowMs = opts?.nowMs ?? this.nowFn();
+    const isNewGrant =
+      opts?.forceReset === true ||
+      this.speakingAgentId !== agentId ||
+      this.activeSpeakerStartedAtMs === null;
+    this.speakingAgentId = agentId;
+    if (isNewGrant) {
+      this.activeSpeakerStartedAtMs = nowMs;
+      this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+    }
+    this.userContinuousSpeechStartMs = null;
+  }
+
+  private releaseFloor(expectedAgentId?: string): boolean {
+    if (expectedAgentId !== undefined && this.speakingAgentId !== expectedAgentId) {
+      return false;
+    }
+    const hadFloor = this.speakingAgentId !== null;
+    this.speakingAgentId = null;
+    this.activeSpeakerStartedAtMs = null;
+    this.activeSpeakerTurnId = null;
+    return hadFloor;
+  }
+
   private getActiveLiveSessions(): AgentSession[] {
     const out: AgentSession[] = [];
     for (const s of this.sessions.values()) {
@@ -644,6 +705,7 @@ export class VoiceRoomEngine {
     if (mode === "open") {
       this.pttPressed = false;
       this.userSpeaking = false;
+      this.userContinuousSpeechStartMs = null;
     }
     this.syncTrackEnabled();
     this.syncMutedSpeechMonitor();
@@ -661,6 +723,7 @@ export class VoiceRoomEngine {
     }
     if (this.micMode === "ptt" && wasPressed && !pressed) {
       this.userSpeaking = false;
+      this.userContinuousSpeechStartMs = null;
       this.agentHopCount = 0;
       this.consecutiveBotTurns = 0;
       this.botToBotDiscussionActive = false;
@@ -673,6 +736,7 @@ export class VoiceRoomEngine {
       this.commitTurnForRoom();
     } else {
       this.userSpeaking = false;
+      this.userContinuousSpeechStartMs = null;
     }
     this.syncTrackEnabled();
   }
@@ -712,9 +776,7 @@ export class VoiceRoomEngine {
     this.consecutiveBotTurns = 0;
     this.botToBotDiscussionActive = false;
     this.hopsExhausted = false;
-    this.speakingAgentId = null;
-    this.activeSpeakerStartedAtMs = null;
-    this.activeSpeakerTurnId = null;
+    this.releaseFloor();
     if (this.userContinuousSpeechStartMs === null) {
       this.userContinuousSpeechStartMs = this.nowFn();
     }
@@ -1047,7 +1109,7 @@ export class VoiceRoomEngine {
       this.teardownSession(agentId, false);
     }
     this.sessions.clear();
-    this.speakingAgentId = null;
+    this.releaseFloor();
     this.lastSpeakerId = null;
     this.openQuestionOwnerId = null;
     this.speakerQueue = [];
@@ -1103,11 +1165,12 @@ export class VoiceRoomEngine {
     this.directAddressedTurn = false;
     this.roundDispatched = false;
     this.userSpeaking = false;
+    this.userContinuousSpeechStartMs = null;
     this.agentHopCount = 0;
     this.consecutiveBotTurns = 0;
     this.botToBotDiscussionActive = false;
     this.hopsExhausted = false;
-    this.speakingAgentId = null;
+    this.releaseFloor();
 
     for (const session of this.getActiveLiveSessions()) {
       const wasActive =
@@ -1162,16 +1225,16 @@ export class VoiceRoomEngine {
       }
     }
 
+    const hasForcedPrompt = Boolean(prompt && prompt.trim().length > 0);
     this.speakerQueue = this.speakerQueue.filter((id) => id !== agentId);
     this.agentHopCount = 0;
     this.hopsExhausted = false;
-    this.speakingAgentId = agentId;
+    this.grantFloor(agentId, { forceReset: !targetAlreadyActive || hasForcedPrompt });
     target.suppressedTurn = false;
     if (target.outputGain) {
       target.outputGain.gain.value = 1;
     }
 
-    const hasForcedPrompt = Boolean(prompt && prompt.trim().length > 0);
     if (targetAlreadyActive) {
       if (hasForcedPrompt) {
         this.stopAgentPlayback(target);
@@ -1199,7 +1262,7 @@ export class VoiceRoomEngine {
     if (nextId) {
       const target = this.sessions.get(nextId);
       if (target) {
-        this.speakingAgentId = nextId;
+        this.grantFloor(nextId, { forceReset: true });
         target.suppressedTurn = false;
         if (target.outputGain) target.outputGain.gain.value = 1;
         this.sendResponseTrigger(target, "Continue the discussion concisely based on what was just said.");
@@ -1246,6 +1309,7 @@ export class VoiceRoomEngine {
     if (!speaker) return false;
 
     this.directAddressedTurn = route.directOnly;
+    this.queuedGroupTurn = route.kind === "group" && rest.length > 0;
     this.botToBotDiscussionActive = Boolean(route.discussionMode);
     this.speakerQueue = route.directOnly
       ? rest.map((s) => s.agent.id)
@@ -1276,7 +1340,7 @@ export class VoiceRoomEngine {
         if (session.outputGain) {
           session.outputGain.gain.value = 1;
         }
-        this.speakingAgentId = session.agent.id;
+        this.grantFloor(session.agent.id, { forceReset: true });
         this.enterThinking(session);
       } else {
         this.clearThinkingTimer(session);
@@ -1322,7 +1386,7 @@ export class VoiceRoomEngine {
         if (session.outputGain) {
           session.outputGain.gain.value = 1;
         }
-        this.speakingAgentId = session.agent.id;
+        this.grantFloor(session.agent.id, { forceReset: true });
         this.enterThinking(session);
       }
       this.sendTextContext(session, clean, shouldRespond);
@@ -1337,13 +1401,13 @@ export class VoiceRoomEngine {
 
     this.clearRoundTableTimer();
     this.clearRoundDispatchTimer();
-    this.speakingAgentId = null;
+    this.releaseFloor();
 
     const ear = this.getAuthoritativeEarSession() ?? live[0];
     const primary = ear;
     const shouldPrimaryRespond = this.roomMode === "round-table" || live.length === 1;
     if (shouldPrimaryRespond) {
-      this.speakingAgentId = primary.agent.id;
+      this.grantFloor(primary.agent.id, { forceReset: true });
       this.roundDispatched = true;
       this.speakerQueue =
         this.roomMode === "round-table"
@@ -1443,9 +1507,7 @@ export class VoiceRoomEngine {
     if (session.closed) return;
     if (session.agent.provider === "gemini") {
       if (session.ws?.readyState !== WebSocket.OPEN) {
-        if (this.speakingAgentId === session.agent.id) {
-          this.speakingAgentId = null;
-        }
+        this.releaseFloor(session.agent.id);
         return;
       }
       this.enterThinking(session);
@@ -1492,9 +1554,7 @@ export class VoiceRoomEngine {
       session.pendingAudioOnlyAdvance = false;
       session.state = "listening";
       this.spokenInCurrentRound.add(session.agent.id);
-      if (this.speakingAgentId === session.agent.id) {
-        this.speakingAgentId = null;
-      }
+      this.releaseFloor(session.agent.id);
       this.syncTrackEnabled();
       if (this.roomMode === "round-table" && !this.userSpeaking) {
         this.scheduleNextSpeakerAfterTurn(session.agent.id);
@@ -1722,9 +1782,7 @@ export class VoiceRoomEngine {
     });
 
     session.state = "listening";
-    if (this.speakingAgentId === session.agent.id) {
-      this.speakingAgentId = null;
-    }
+    this.releaseFloor(session.agent.id);
     this.clearRoundTableTimer();
     this.speakerQueue = [];
     this.spokenInCurrentRound.clear();
@@ -1857,10 +1915,7 @@ export class VoiceRoomEngine {
       session.remoteAnalyser = null;
     }
 
-    const wasSpeaking = this.speakingAgentId === agentId;
-    if (wasSpeaking) {
-      this.speakingAgentId = null;
-    }
+    const wasSpeaking = this.releaseFloor(agentId);
     this.speakerQueue = this.speakerQueue.filter((id) => id !== agentId);
 
     if (removeFromMap) {
@@ -1880,7 +1935,7 @@ export class VoiceRoomEngine {
           !nextSession.closed &&
           (nextSession.state === "listening" || nextSession.state === "thinking" || nextSession.state === "speaking")
         ) {
-          this.speakingAgentId = nextId;
+          this.grantFloor(nextId, { forceReset: true });
           nextSession.suppressedTurn = false;
           if (nextSession.outputGain) nextSession.outputGain.gain.value = 1;
           this.sendResponseTrigger(nextSession);
@@ -2051,6 +2106,12 @@ export class VoiceRoomEngine {
 
   private claimOrQueueFloor(session: AgentSession): boolean {
     const id = session.agent.id;
+    if (this.userSpeaking) {
+      session.suppressedTurn = true;
+      if (session.outputGain) session.outputGain.gain.value = 0;
+      this.cancelAgentResponse(session);
+      return false;
+    }
     // In Direct mode, if an agent wasn't explicitly triggered and another agent or no one was requested,
     // allow a single agent if it's the only one in the room; if multiple agents are joined in Direct mode,
     // only allow the explicitly triggered speaker (`speakingAgentId === id`).
@@ -2065,7 +2126,7 @@ export class VoiceRoomEngine {
     if (this.speakingAgentId === null || this.speakingAgentId === id) {
       this.clearRoundDispatchTimer();
       this.roundDispatched = true;
-      this.speakingAgentId = id;
+      this.grantFloor(id);
       session.suppressedTurn = false;
       if (session.outputGain) session.outputGain.gain.value = 1;
       return true;
@@ -2229,11 +2290,10 @@ export class VoiceRoomEngine {
     session.totalQueuedAudioMs = 0;
     session.currentAssistantItemId = null;
     session.lastFinalizedTranscript = null;
-    const wasSpeaker = this.speakingAgentId === session.agent.id;
+    const wasSpeaker = this.releaseFloor(session.agent.id);
     session.state = "listening";
     if (wasSpeaker) {
       this.lastSpeakerId = session.agent.id;
-      this.speakingAgentId = null;
     }
     this.syncTrackEnabled();
     const pending = session.pendingFinalTranscript;
@@ -2258,6 +2318,7 @@ export class VoiceRoomEngine {
     if (!clean || session.suppressedTurn) return;
 
     this.userSpeaking = false;
+    this.userContinuousSpeechStartMs = null;
     this.clearRoundDispatchTimer();
     this.roundDispatched = true;
     this.clearThinkingTimer(session);
@@ -2279,9 +2340,8 @@ export class VoiceRoomEngine {
     session.lastFinalizedTranscript = null;
     session.currentAssistantItemId = null;
     session.state = "listening";
-    if (this.speakingAgentId === session.agent.id) {
+    if (this.releaseFloor(session.agent.id)) {
       this.lastSpeakerId = session.agent.id;
-      this.speakingAgentId = null;
     }
     this.syncTrackEnabled();
     this.broadcastAgentReplyAndAdvance(session, clean);
@@ -2495,9 +2555,7 @@ export class VoiceRoomEngine {
             }
           }
         }
-        this.speakingAgentId = target.agent.id;
-        this.activeSpeakerStartedAtMs = this.nowFn();
-        this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+        this.grantFloor(target.agent.id, { forceReset: true });
         target.suppressedTurn = false;
         if (target.outputGain) target.outputGain.gain.value = 1;
         if (target.hasActiveResponse) {
@@ -2661,9 +2719,7 @@ export class VoiceRoomEngine {
       }
     }
 
-    this.speakingAgentId = first.agent.id;
-    this.activeSpeakerStartedAtMs = this.nowFn();
-    this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
+    this.grantFloor(first.agent.id, { forceReset: true });
     first.suppressedTurn = false;
     if (first.outputGain) first.outputGain.gain.value = 1;
     if (first.hasActiveResponse) {
@@ -3002,30 +3058,48 @@ export class VoiceRoomEngine {
       }
 
       // Approved error_correction: cut the active agent cleanly with PACE heard-prefix recording and grant one concise corrective turn.
-      const interruptedSession = this.speakingAgentId ? this.sessions.get(this.speakingAgentId) : undefined;
-      if (interruptedSession && interruptedSession.agent.id !== session.agent.id) {
-        this.handleAgentBargeIn(interruptedSession, {
-          fromManualInterrupt: true,
-          skipSnapshot: true,
-          interruptedBy: session.agent.name,
-        });
+      if (!this.isSessionLiveAndOpen(session)) {
+        return {
+          ok: false,
+          granted: false,
+          detail: "Requesting agent session is not live and open.",
+        };
       }
-      for (const other of this.getActiveLiveSessions()) {
-        if (other.agent.id !== session.agent.id) {
-          other.suppressedTurn = true;
-          if (other.outputGain) other.outputGain.gain.value = 0;
-          if (other.hasActiveResponse) {
-            this.cancelAgentResponse(other);
+      try {
+        const interruptedSession = this.speakingAgentId ? this.sessions.get(this.speakingAgentId) : undefined;
+        if (interruptedSession && interruptedSession.agent.id !== session.agent.id) {
+          this.handleAgentBargeIn(interruptedSession, {
+            fromManualInterrupt: true,
+            skipSnapshot: true,
+            interruptedBy: session.agent.name,
+          });
+        }
+        for (const other of this.getActiveLiveSessions()) {
+          if (other.agent.id !== session.agent.id) {
+            other.suppressedTurn = true;
+            if (other.outputGain) other.outputGain.gain.value = 0;
+            if (other.hasActiveResponse) {
+              this.cancelAgentResponse(other);
+            }
           }
         }
+        this.grantFloor(session.agent.id, { forceReset: true, nowMs });
+        session.suppressedTurn = false;
+        if (session.outputGain) session.outputGain.gain.value = 1;
+        this.enterThinking(session);
+        this.syncTrackEnabled();
+        this.emitSnapshot();
+      } catch (err) {
+        this.releaseFloor(session.agent.id);
+        this.clearThinkingTimer(session);
+        if (!session.closed && (session.state === "thinking" || session.state === "speaking")) {
+          session.state = "listening";
+        }
+        this.syncTrackEnabled();
+        this.emitSnapshot();
+        const detail = err instanceof Error ? err.message : "Failed to hand off floor for interjection";
+        return { ok: false, granted: false, detail };
       }
-      this.speakingAgentId = session.agent.id;
-      this.activeSpeakerStartedAtMs = nowMs;
-      this.activeSpeakerTurnId = `turn-${this.roomTurnSeq + 1}`;
-      session.suppressedTurn = false;
-      if (session.outputGain) session.outputGain.gain.value = 1;
-      this.syncTrackEnabled();
-      this.emitSnapshot();
       return {
         ok: true,
         granted: true,
@@ -3270,10 +3344,7 @@ export class VoiceRoomEngine {
     const reconnectGen = ++session.connectGen;
     this.cleanupSessionTransportForReconnect(session);
 
-    const wasSpeaking = this.speakingAgentId === session.agent.id;
-    if (wasSpeaking) {
-      this.speakingAgentId = null;
-    }
+    const wasSpeaking = this.releaseFloor(session.agent.id);
 
     session.reconnectAttempts += 1;
     const attempt = session.reconnectAttempts;
@@ -3298,7 +3369,7 @@ export class VoiceRoomEngine {
           !nextSession.closed &&
           (nextSession.state === "listening" || nextSession.state === "thinking" || nextSession.state === "speaking")
         ) {
-          this.speakingAgentId = nextId;
+          this.grantFloor(nextId, { forceReset: true });
           nextSession.suppressedTurn = false;
           if (nextSession.outputGain) nextSession.outputGain.gain.value = 1;
           this.sendResponseTrigger(nextSession);
@@ -3470,7 +3541,7 @@ export class VoiceRoomEngine {
         }
         const modelTurn = serverContent.modelTurn as { parts?: Array<Record<string, unknown>> } | undefined;
         if (Array.isArray(modelTurn?.parts)) {
-          if (anotherAgentHoldsFloor) {
+          if (anotherAgentHoldsFloor || session.suppressedTurn || this.userSpeaking) {
             session.suppressedTurn = true;
             if (session.outputGain) session.outputGain.gain.value = 0;
           } else {
@@ -3492,7 +3563,8 @@ export class VoiceRoomEngine {
           typeof outputTranscript === "string" &&
           outputTranscript.trim() &&
           !session.suppressedTurn &&
-          !anotherAgentHoldsFloor
+          !anotherAgentHoldsFloor &&
+          !this.userSpeaking
         ) {
           session.assistantDraft += outputTranscript;
           this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
@@ -3545,12 +3617,13 @@ export class VoiceRoomEngine {
             if (!hasQueuedPcm && session.activeSources.size === 0) {
               this.finishAgentSpeaking(session);
             }
-          } else if (session.state === "thinking" && !anotherAgentHoldsFloor) {
+          } else if (
+            (session.state === "thinking" || this.speakingAgentId === session.agent.id) &&
+            !anotherAgentHoldsFloor
+          ) {
             session.state = "listening";
             this.spokenInCurrentRound.add(session.agent.id);
-            if (this.speakingAgentId === session.agent.id) {
-              this.speakingAgentId = null;
-            }
+            this.releaseFloor(session.agent.id);
             this.syncTrackEnabled();
             if (this.roomMode === "round-table" && !this.userSpeaking) {
               this.scheduleNextSpeakerAfterTurn(session.agent.id);
@@ -3571,22 +3644,45 @@ export class VoiceRoomEngine {
         for (const call of toolCall.functionCalls) {
           if (!call.name) continue;
           const sendToolReply = (response: Record<string, unknown>) => {
+            if (call.name === "request_interjection" && response.granted !== true) {
+              session.suppressedTurn = true;
+              if (session.outputGain) session.outputGain.gain.value = 0;
+            }
             if (session.closed || gen !== session.connectGen || session.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+              if (call.name === "request_interjection" && response.granted === true) {
+                this.releaseFloor(session.agent.id);
+                this.clearThinkingTimer(session);
+                if (!session.closed && session.state === "thinking") session.state = "listening";
+                this.syncTrackEnabled();
+                this.emitSnapshot();
+              }
               return;
             }
-            ws.send(
-              JSON.stringify({
-                toolResponse: {
-                  functionResponses: [
-                    {
-                      id: call.id,
-                      name: call.name,
-                      response,
-                    },
-                  ],
-                },
-              }),
-            );
+            try {
+              ws.send(
+                JSON.stringify({
+                  toolResponse: {
+                    functionResponses: [
+                      {
+                        id: call.id,
+                        name: call.name,
+                        response,
+                      },
+                    ],
+                  },
+                }),
+              );
+            } catch {
+              if (this.speakingAgentId === session.agent.id) {
+                this.releaseFloor(session.agent.id);
+                this.clearThinkingTimer(session);
+                if (!session.closed && (session.state === "thinking" || session.state === "speaking")) {
+                  session.state = "listening";
+                }
+                this.syncTrackEnabled();
+                this.emitSnapshot();
+              }
+            }
           };
           this.executeVoiceTool(session, call.name, call.args ?? {})
             .then((res) => sendToolReply(res))
@@ -3783,6 +3879,9 @@ export class VoiceRoomEngine {
       this.userSpeaking = true;
       if (startingFreshUserBurst) {
         this.beginUserTurn();
+        if (this.userContinuousSpeechStartMs === null) {
+          this.userContinuousSpeechStartMs = this.nowFn();
+        }
       }
       const isAnyBusy =
         this.speakingAgentId !== null ||
@@ -3828,6 +3927,7 @@ export class VoiceRoomEngine {
         return;
       }
       this.userSpeaking = false;
+      this.userContinuousSpeechStartMs = null;
       if (this.speakingAgentId === null) {
         for (const s of this.getActiveLiveSessions()) {
           if (s.suppressedTurn) {
@@ -3848,14 +3948,21 @@ export class VoiceRoomEngine {
       session.currentAssistantItemId = null;
       session.lastFinalizedTranscript = null;
       session.playbackLedger.clear();
-      if (this.pttPressed) {
+      if (this.pttPressed || (this.userSpeaking && this.isMultiAgentRoom())) {
+        session.suppressedTurn = true;
+        if (session.outputGain) session.outputGain.gain.value = 0;
         this.cancelAgentResponse(session);
         return;
       }
-      this.userSpeaking = false;
       if (session.suppressedTurn && !anotherAgentHoldsFloor) {
         this.cancelAgentResponse(session);
         return;
+      }
+      if (this.userSpeaking && !this.isMultiAgentRoom()) {
+        // Single-agent server VAD (create_response: true) may emit response.created directly
+        // without a preceding speech_stopped event.
+        this.userSpeaking = false;
+        this.userContinuousSpeechStartMs = null;
       }
       if (this.claimOrQueueFloor(session)) {
         this.enterThinking(session);
@@ -3874,8 +3981,10 @@ export class VoiceRoomEngine {
         session.assistantDraft = "";
         session.pendingFinalTranscript = null;
         if (session.outputGain && !anotherAgentHoldsFloor) session.outputGain.gain.value = 1;
-        if (session.state !== "listening") {
+        const released = this.releaseFloor(session.agent.id);
+        if (session.state !== "listening" || released) {
           session.state = "listening";
+          this.syncTrackEnabled();
           this.emitSnapshot();
         }
       } else if (type === "response.done" && session.assistantDraft.trim()) {
@@ -3889,11 +3998,13 @@ export class VoiceRoomEngine {
         if (!hasQueuedPcm && !session.webrtcSpeaking) {
           this.finishAgentSpeaking(session);
         }
-      } else if (session.state === "thinking" && !session.webrtcSpeaking && session.activeSources.size === 0) {
+      } else if (
+        (session.state === "thinking" || this.speakingAgentId === session.agent.id) &&
+        !session.webrtcSpeaking &&
+        session.activeSources.size === 0
+      ) {
         session.state = "listening";
-        if (this.speakingAgentId === session.agent.id) {
-          this.speakingAgentId = null;
-        }
+        this.releaseFloor(session.agent.id);
         this.syncTrackEnabled();
         this.emitSnapshot();
       }
@@ -3968,16 +4079,41 @@ export class VoiceRoomEngine {
       const callId = typeof msg.call_id === "string" ? msg.call_id : "";
       const toolName = msg.name;
       const sendToolOutput = (result: Record<string, unknown>) => {
-        if (session.closed) return;
-        send({
-          type: "conversation.item.create",
-          item: {
-            type: "function_call_output",
-            call_id: callId,
-            output: JSON.stringify(result),
-          },
-        });
-        send({ type: "response.create" });
+        if (session.closed) {
+          if (toolName === "request_interjection" && result.granted === true) {
+            this.releaseFloor(session.agent.id);
+            this.clearThinkingTimer(session);
+            this.syncTrackEnabled();
+            this.emitSnapshot();
+          }
+          return;
+        }
+        try {
+          send({
+            type: "conversation.item.create",
+            item: {
+              type: "function_call_output",
+              call_id: callId,
+              output: JSON.stringify(result),
+            },
+          });
+          if (toolName === "request_interjection" && result.granted !== true) {
+            session.suppressedTurn = true;
+            if (session.outputGain) session.outputGain.gain.value = 0;
+            return;
+          }
+          send({ type: "response.create" });
+        } catch {
+          if (this.speakingAgentId === session.agent.id) {
+            this.releaseFloor(session.agent.id);
+            this.clearThinkingTimer(session);
+            if (!session.closed && (session.state === "thinking" || session.state === "speaking")) {
+              session.state = "listening";
+            }
+            this.syncTrackEnabled();
+            this.emitSnapshot();
+          }
+        }
       };
       let parsedArgs: Record<string, unknown> = {};
       try {

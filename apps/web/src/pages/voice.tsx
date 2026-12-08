@@ -139,6 +139,7 @@ export function VoicePage() {
   const [resizingPanel, setResizingPanel] = useState<DesktopPanelId | null>(null);
   const [callModalOpen, setCallModalOpen] = useState(false);
   const [transcript, setTranscript] = useState<VoiceTranscriptItem[]>([]);
+  const pendingA2UITurnIdsRef = useRef<Map<string, string>>(new Map());
   const [liveCaption, setLiveCaption] = useState<LiveCaptionState | null>(null);
   const [voiceChatText, setVoiceChatText] = useState<string>("");
   const [quickSendText, setQuickSendText] = useState<string>("");
@@ -600,18 +601,22 @@ export function VoicePage() {
       onA2UISurface: (agentId, surface) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
         const resolvedAgentId = speaker?.id ?? agentId;
+        const existingInFlightId = pendingA2UITurnIdsRef.current.get(resolvedAgentId);
+        const fallbackId = makeId("assistant-ui");
         setTranscript((prev) => {
-          for (let i = prev.length - 1; i >= 0; i--) {
-            if (prev[i].role === "assistant" && prev[i].agentId === resolvedAgentId && !prev[i].uiSurface) {
+          if (existingInFlightId) {
+            const idx = prev.findIndex((item) => item.id === existingInFlightId && item.agentId === resolvedAgentId);
+            if (idx !== -1 && !prev[idx].uiSurface) {
               const next = [...prev];
-              next[i] = { ...prev[i], uiSurface: surface };
+              next[idx] = { ...prev[idx], uiSurface: surface };
               return next;
             }
           }
+          pendingA2UITurnIdsRef.current.set(resolvedAgentId, fallbackId);
           return [
             ...prev,
             {
-              id: makeId("assistant-ui"),
+              id: fallbackId,
               role: "assistant",
               text: surface.title ? `Shared ${surface.title}` : "Shared interactive card",
               createdAt: new Date().toISOString(),
@@ -627,6 +632,7 @@ export function VoicePage() {
       },
       onAssistantTranscript: (agentId, text, isFinal) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        const resolvedAgentId = speaker?.id ?? agentId;
         setLiveCaption((prev) => {
           const sameSpeakingTurn = prev?.agentId === agentId && prev.isSpeaking === true;
           return {
@@ -644,20 +650,32 @@ export function VoicePage() {
           };
         });
         if (!isFinal) return;
-        setTranscript((prev) => [
-          ...prev,
-          {
-            id: makeId("assistant"),
-            role: "assistant",
-            text,
-            createdAt: new Date().toISOString(),
-            agentId: speaker?.id ?? agentId,
-            agentName: speaker?.name ?? "Voice Agent",
-            provider: speaker?.provider,
-            model: speaker?.model,
-            paletteId: speaker?.paletteId,
-          },
-        ]);
+        const pendingSurfaceId = pendingA2UITurnIdsRef.current.get(resolvedAgentId);
+        pendingA2UITurnIdsRef.current.delete(resolvedAgentId);
+        setTranscript((prev) => {
+          if (pendingSurfaceId) {
+            const idx = prev.findIndex((item) => item.id === pendingSurfaceId && item.agentId === resolvedAgentId);
+            if (idx !== -1) {
+              const next = [...prev];
+              next[idx] = { ...prev[idx], text };
+              return next;
+            }
+          }
+          return [
+            ...prev,
+            {
+              id: makeId("assistant"),
+              role: "assistant",
+              text,
+              createdAt: new Date().toISOString(),
+              agentId: resolvedAgentId,
+              agentName: speaker?.name ?? "Voice Agent",
+              provider: speaker?.provider,
+              model: speaker?.model,
+              paletteId: speaker?.paletteId,
+            },
+          ];
+        });
       },
       onPlaybackProgress: (progress) => {
         setLiveCaption((prev) => {
@@ -675,6 +693,7 @@ export function VoicePage() {
       onAssistantInterrupted: (agentId, truncatedText, spokenCharIndex, alreadyFinalized) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
         const resolvedAgentId = speaker?.id ?? agentId;
+        pendingA2UITurnIdsRef.current.delete(resolvedAgentId);
         setLiveCaption({
           speaker: speaker?.name ?? "Agent",
           agentId,

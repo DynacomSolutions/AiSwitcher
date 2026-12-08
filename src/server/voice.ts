@@ -222,6 +222,19 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_T3_MESSAGE_CHARS = 16_000;
 const MAX_T3_TITLE_CHARS = 240;
 const MAX_IDENTIFIER_CHARS = 128;
+const MAX_INT32 = 2_147_483_647;
+
+function parseStrictNonNegativeInt32(raw: string, label: string, min = 0): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > MAX_INT32) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  return parsed;
+}
 
 function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
@@ -1141,19 +1154,11 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const rawLimit = c.req.query("limit");
     let afterSeq: number | undefined;
     if (rawAfterSeq !== undefined && rawAfterSeq.trim().length > 0) {
-      const parsed = Number.parseInt(rawAfterSeq, 10);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        throw new HttpError(400, "invalid afterSeq");
-      }
-      afterSeq = parsed;
+      afterSeq = parseStrictNonNegativeInt32(rawAfterSeq, "afterSeq", 0);
     }
     let limit: number | undefined;
     if (rawLimit !== undefined && rawLimit.trim().length > 0) {
-      const parsed = Number.parseInt(rawLimit, 10);
-      if (!Number.isFinite(parsed) || parsed < 1) {
-        throw new HttpError(400, "invalid limit");
-      }
-      limit = parsed;
+      limit = parseStrictNonNegativeInt32(rawLimit, "limit", 1);
     }
     const store = getRoomStore();
     const room = await runRoomStoreOp(() => store.getRoomCheckpoint(roomId, { afterSeq, limit }));
@@ -1165,6 +1170,17 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const raw = await c.req.json().catch(() => undefined);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new HttpError(400, "request body must be a JSON object");
+    }
+    const body = raw as Record<string, unknown>;
+    if (body.playedAudioMs !== undefined && body.playedAudioMs !== null) {
+      if (
+        typeof body.playedAudioMs !== "number" ||
+        !Number.isInteger(body.playedAudioMs) ||
+        body.playedAudioMs < 0 ||
+        body.playedAudioMs > MAX_INT32
+      ) {
+        throw new HttpError(400, 'invalid "playedAudioMs"');
+      }
     }
     const store = getRoomStore();
     const result = await runRoomStoreOp(() =>

@@ -45,6 +45,8 @@ interface VoiceRoomEngineLike {
     agentId: string | undefined,
     action: { surfaceId: string; actionId: string; label: string },
   ): boolean;
+  sendUserTextMessage(text: string, preferredAgentId?: string): boolean;
+  triggerAgent(agentId: string, prompt?: string): void;
 }
 
 const VOICE_ENGINE_MODULE_PATH = ["..", "..", "apps", "web", "src", "features", "voice", "voice-engine.ts"].join("/");
@@ -731,7 +733,7 @@ describe("VoiceRoomEngine PR B integration", () => {
           turnId: "turn-1",
           speakerType: "user",
           speakerId: "user",
-          speakerName: "Thomas",
+          speakerName: "Speaker 1",
           text: "First question",
           interrupted: false,
           createdAt: "2026-12-09T00:00:00.000Z",
@@ -775,5 +777,238 @@ describe("VoiceRoomEngine PR B integration", () => {
     });
 
     expect(engine.getCanonicalTranscript().map((t) => t.seq)).toEqual([1, 2]);
+  });
+
+  test("denied and raise_hand interjections during user speech do not emit response.create or steal floor", async () => {
+    const { engine, nowRef } = await makeHarness();
+    await engine.joinAgent({
+      agent: grokA,
+      instructions: "You are Eve.",
+      micMode: "open",
+      muted: false,
+      roomMode: "round-table",
+    });
+    await engine.joinAgent({
+      agent: grokB,
+      instructions: "You are Rex.",
+      micMode: "open",
+      muted: false,
+      roomMode: "round-table",
+    });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.open();
+    wsB.open();
+
+    // User starts speaking (fresh speech_started).
+    wsA.receive({ type: "input_audio_buffer.speech_started" });
+    wsB.sent.length = 0;
+
+    // 1. Denied interjection (error_correction while user speaks) must send function_call_output ONLY, no response.create.
+    wsB.receive({
+      type: "response.function_call_arguments.done",
+      call_id: "call-deny-1",
+      name: "request_interjection",
+      arguments: JSON.stringify({
+        reason: "Wait a second",
+        urgency: "error_correction",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const denyPayloads = wsB.sent.map((raw) => JSON.parse(raw) as { type: string; item?: { output?: string } });
+    expect(denyPayloads.some((p) => p.type === "conversation.item.create")).toBe(true);
+    expect(denyPayloads.some((p) => p.type === "response.create")).toBe(false);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // 2. Stray response.created while user is speaking must NOT steal the floor.
+    wsB.receive({ type: "response.created" });
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // 3. Advance >= 4.5 min -> redirect_suggestion returns raise_hand (granted: false), still NO response.create.
+    wsB.sent.length = 0;
+    nowRef.value += INTERJECTION_USER_RAMBLE_MIN_MS;
+    wsB.receive({
+      type: "response.function_call_arguments.done",
+      call_id: "call-hand-1",
+      name: "request_interjection",
+      arguments: JSON.stringify({
+        reason: "Side topic drift",
+        urgency: "redirect_suggestion",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const handPayloads = wsB.sent.map((raw) => JSON.parse(raw) as { type: string; item?: { output?: string } });
+    expect(handPayloads.some((p) => p.type === "conversation.item.create")).toBe(true);
+    expect(handPayloads.some((p) => p.type === "response.create")).toBe(false);
+    expect(engine.getSnapshot().raisedHand?.agentId).toBe(grokB.id);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // 4. User stops speaking -> ramble timer clears; after cooldown, a fresh speech burst denies early redirect.
+    wsA.receive({ type: "input_audio_buffer.speech_stopped" });
+    nowRef.value += INTERJECTION_AGENT_COOLDOWN_MS + 1_000;
+    wsA.receive({ type: "input_audio_buffer.speech_started" });
+    nowRef.value += 60_000;
+    wsB.sent.length = 0;
+    wsB.receive({
+      type: "response.function_call_arguments.done",
+      call_id: "call-early-redirect",
+      name: "request_interjection",
+      arguments: JSON.stringify({
+        reason: "Another side topic",
+        urgency: "redirect_suggestion",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const earlyOut = wsB.sent
+      .map((raw) => JSON.parse(raw) as { type: string; item?: { output?: string } })
+      .find((p) => p.type === "conversation.item.create");
+    expect(earlyOut?.item?.output).toContain("user_ramble_threshold");
+    expect(wsB.sent.some((raw) => JSON.parse(raw).type === "response.create")).toBe(false);
+
+    engine.disconnectAll();
+  });
+
+  test("cleans up floor lock on interjection send error, non-open A2UI target, and empty turns", async () => {
+    const { engine, nowRef } = await makeHarness();
+    await engine.joinAgent({
+      agent: grokA,
+      instructions: "You are Eve.",
+      micMode: "open",
+      muted: false,
+      roomMode: "round-table",
+    });
+    await engine.joinAgent({
+      agent: grokB,
+      instructions: "You are Rex.",
+      micMode: "open",
+      muted: false,
+      roomMode: "round-table",
+    });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.open();
+    wsB.open();
+
+    // Normal turn via sendUserTextMessage starts 6s warmup timer for Eve.
+    expect(engine.sendUserTextMessage("Eve, explain the layout.")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe(grokA.id);
+
+    // Within 6s warmup, Rex interjection is denied with speaker_warmup.
+    nowRef.value += 2_000;
+    wsB.sent.length = 0;
+    wsB.receive({
+      type: "response.function_call_arguments.done",
+      call_id: "call-warmup",
+      name: "request_interjection",
+      arguments: JSON.stringify({
+        reason: "Wrong detail",
+        urgency: "error_correction",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const warmupOut = wsB.sent
+      .map((raw) => JSON.parse(raw) as { type: string; item?: { output?: string } })
+      .find((p) => p.type === "conversation.item.create");
+    expect(warmupOut?.item?.output).toContain("speaker_warmup");
+    expect(engine.getSnapshot().speakingAgentId).toBe(grokA.id);
+
+    // After 6s warmup, Rex interjection is approved, but wsB.send throws -> floor must roll back cleanly.
+    nowRef.value += INTERJECTION_MIN_SPEAKER_WINDOW_MS;
+    const origSend = wsB.send.bind(wsB);
+    wsB.send = () => {
+      throw new Error("socket write failed");
+    };
+    wsB.receive({
+      type: "response.function_call_arguments.done",
+      call_id: "call-boom",
+      name: "request_interjection",
+      arguments: JSON.stringify({
+        reason: "Critical correction",
+        urgency: "error_correction",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    wsB.send = origSend;
+
+    // Empty/cancelled turn while holding floor must release speakingAgentId.
+    engine.triggerAgent(grokA.id);
+    expect(engine.getSnapshot().speakingAgentId).toBe(grokA.id);
+    wsA.receive({ type: "response.done" });
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // Non-open target rejects sendUserActionToAgent without locking floor.
+    wsB.readyState = FakeWebSocket.CONNECTING;
+    const rejected = engine.sendUserActionToAgent(grokB.id, {
+      surfaceId: "card-1",
+      actionId: "ok",
+      label: "OK",
+    });
+    expect(rejected).toBe(false);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    engine.disconnectAll();
+  });
+
+  test("suppresses Gemini follow-up audio when request_interjection is denied", async () => {
+    const geminiB: VoiceAgentSlot = {
+      id: "agent-gemini-b",
+      name: "Zephyr",
+      provider: "gemini",
+      model: "models/antigravity-voice",
+      voice: "Zephyr",
+      paletteId: "cobalt",
+    };
+    const { engine } = await makeHarness();
+    await engine.joinAgent({
+      agent: grokA,
+      instructions: "You are Eve.",
+      micMode: "open",
+      muted: false,
+      roomMode: "round-table",
+    });
+    await engine.joinAgent({
+      agent: geminiB,
+      instructions: "You are Zephyr.",
+      micMode: "open",
+      muted: false,
+      roomMode: "round-table",
+    });
+
+    const [wsA, wsGemini] = FakeWebSocket.instances;
+    wsA.open();
+    wsGemini.open();
+    wsGemini.receive({ setupComplete: {} });
+
+    // User is speaking.
+    wsA.receive({ type: "input_audio_buffer.speech_started" });
+
+    // Gemini calls request_interjection -> denied -> follow-up modelTurn must be suppressed.
+    wsGemini.receive({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "gem-int-1",
+            name: "request_interjection",
+            args: { reason: "Interrupt user", urgency: "error_correction" },
+          },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    wsGemini.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ text: "Sorry to interrupt!" }],
+        },
+      },
+    });
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    engine.disconnectAll();
   });
 });
