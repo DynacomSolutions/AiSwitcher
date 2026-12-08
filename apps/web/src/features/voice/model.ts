@@ -326,11 +326,10 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     id: "gemini",
     label: "Gemini Live",
     transport: "websocket",
-    defaultModel: "models/gemini-4-hydrogen",
+    defaultModel: "models/proactive-observer-v10",
     models: [
-      "models/gemini-4-hydrogen",
-      "models/gemini-3.5-flash-lite",
-      "models/gemini-omni-1.2-flash",
+      "models/proactive-observer-v10",
+      "models/proactive-observer",
     ],
     defaultVoice: "Aoede",
     voices: ["Aoede", "Puck", "Charon", "Kore", "Fenrir"],
@@ -381,7 +380,7 @@ export function createDefaultAgents(): VoiceAgentSlot[] {
       id: "agent-gemini-hydrogen",
       name: "Gemini Live",
       provider: "gemini",
-      model: "models/gemini-4-hydrogen",
+      model: "models/proactive-observer-v10",
       voice: "Aoede",
       paletteId: "sapphire",
     },
@@ -404,6 +403,11 @@ export function providerLabel(provider: VoiceProviderId): string {
 
 export function shortModelName(model: string): string {
   return model.replace(/^models\//, "");
+}
+
+export function isTextOnlyGeminiLiveModel(model: string): boolean {
+  const bare = shortModelName(model.trim()).toLowerCase();
+  return bare === "proactive-observer" || bare.startsWith("proactive-observer-");
 }
 
 export function stateLabel(state: VoiceState): string {

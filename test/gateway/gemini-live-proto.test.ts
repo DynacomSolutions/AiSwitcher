@@ -451,4 +451,20 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     const sru = { sessionResumptionUpdate: { newHandle: "h-2-SYNTHETIC_FIXTURE", resumable: true } };
     expect(decodeServerMessage(encodeServerMessage(sru)).json).toEqual(sru);
   });
+
+  test("proactive-observer-v10 TEXT setup round-trips cleanly with transcriptions and systemInstruction", () => {
+    const input = {
+      setup: {
+        model: "models/proactive-observer-v10",
+        generationConfig: { responseModalities: ["TEXT"] },
+        systemInstruction: { parts: [{ text: "Keep replies concise." }] },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+      },
+    };
+    const encoded = encodeClientMessage(input);
+    expect(encoded.kind).toBe("setup");
+    expect(encoded.model).toBe("models/proactive-observer-v10");
+    expect(decodeClientMessage(encoded.bytes)).toEqual(input);
+  });
 });

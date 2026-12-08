@@ -22,6 +22,8 @@ import type { GatewayApp } from "./types.ts";
 export const GEMINI_LIVE_UPSTREAM_ORIGIN = "https://aicode.googleapis.com";
 export const GEMINI_LIVE_GRPC_PATH = "/google.gca.aicode.v1alpha.PredictionService/BidiGenerateContent";
 export const GEMINI_LIVE_GRPC_PATH_V1MAIN = "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent";
+/** Default model accepted by `aicode.googleapis.com` BidiGenerateContent (`fetchAvailableModels.audioTranscriptionModelIds`). */
+export const GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL = "models/proactive-observer-v10";
 export const GEMINI_LIVE_SETUP_TIMEOUT_MS = 15_000;
 /** Short in-memory hold recorded on gRPC 8 RESOURCE_EXHAUSTED for Gemini Live only. */
 export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
@@ -37,6 +39,7 @@ const utf8Encoder = new TextEncoder();
 
 /** gRPC canonical status codes used for pre-setupComplete failover decisions. */
 const GRPC_OK = 0;
+const GRPC_INVALID_ARGUMENT = 3;
 const GRPC_PERMISSION_DENIED = 7;
 const GRPC_RESOURCE_EXHAUSTED = 8;
 const GRPC_UNAVAILABLE = 14;
@@ -274,6 +277,69 @@ export function classifyPermissionDenied(message: string): PermissionDeniedCateg
   return "other";
 }
 
+/** Normalises a Gemini Live setup model name so bare IDs carry the `models/` resource prefix. */
+export function normalizeGeminiLiveModel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (
+    trimmed.startsWith("models/") ||
+    trimmed.startsWith("projects/") ||
+    trimmed.startsWith("publishers/") ||
+    trimmed.startsWith("locations/")
+  ) {
+    return trimmed;
+  }
+  return `models/${trimmed}`;
+}
+
+/** Returns true when a gRPC 3 INVALID_ARGUMENT message rejects `BidiGenerateContentSetup.model`. */
+export function isGeminiLiveInvalidModelError(message: string): boolean {
+  const decoded = decodeGrpcMessage(message);
+  return /BidiGenerateContentSetup\.model\b|invalid model\b/i.test(decoded);
+}
+
+/** Returns true when a gRPC 3 INVALID_ARGUMENT message states the model only supports text output. */
+export function isGeminiLiveTextOnlyModelError(message: string): boolean {
+  const decoded = decodeGrpcMessage(message);
+  return /only supports text output/i.test(decoded);
+}
+
+function isModelAllowedForApp(app: GatewayApp, model: string): boolean {
+  if (!app.models || app.models.length === 0) return true;
+  const bare = model.trim().replace(/^models\//, "");
+  if (!bare) return false;
+  const allowed = new Set(app.models.map((m) => m.trim().replace(/^models\//, "")));
+  return allowed.has(bare);
+}
+
+function rewriteSetupMessage(
+  setupMessage: Record<string, unknown>,
+  patch: { model?: string; responseModalities?: string[] },
+): Record<string, unknown> {
+  const rawSetup = setupMessage.setup;
+  const setupObj =
+    typeof rawSetup === "object" && rawSetup !== null && !Array.isArray(rawSetup)
+      ? { ...(rawSetup as Record<string, unknown>) }
+      : {};
+  if (patch.model !== undefined) {
+    setupObj.model = patch.model;
+  }
+  if (patch.responseModalities !== undefined) {
+    const rawGen = setupObj.generationConfig ?? setupObj.generation_config;
+    const genObj =
+      typeof rawGen === "object" && rawGen !== null && !Array.isArray(rawGen)
+        ? { ...(rawGen as Record<string, unknown>) }
+        : {};
+    delete genObj.response_modalities;
+    delete genObj.speechConfig;
+    delete genObj.speech_config;
+    genObj.responseModalities = patch.responseModalities;
+    delete setupObj.generation_config;
+    setupObj.generationConfig = genObj;
+  }
+  return { ...setupMessage, setup: setupObj };
+}
+
 function closeSession(
   s: GeminiLiveSession,
   wsCode: number,
@@ -411,18 +477,21 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
       return;
     }
     const rawModel = encoded.model?.trim();
-    const bareModel = rawModel ? rawModel.replace(/^models\//, "") : undefined;
-    s.model = rawModel || "-";
-    if (s.app.models && s.app.models.length > 0) {
-      const allowed = new Set(s.app.models.map((m) => m.trim().replace(/^models\//, "")));
-      if (!bareModel || !allowed.has(bareModel)) {
-        s.deps.metrics.rejection(s.app.name, "model");
-        closeSession(s, 1008, "model not allowed for this app", "model_not_allowed");
-        return;
-      }
+    const normalizedModel = rawModel ? normalizeGeminiLiveModel(rawModel) : undefined;
+    s.model = normalizedModel || "-";
+    if (!isModelAllowedForApp(s.app, rawModel ?? "")) {
+      s.deps.metrics.rejection(s.app.name, "model");
+      closeSession(s, 1008, "model not allowed for this app", "model_not_allowed");
+      return;
     }
+    const setupMsg =
+      normalizedModel && normalizedModel !== rawModel
+        ? rewriteSetupMessage(parsed as Record<string, unknown>, { model: normalizedModel })
+        : (parsed as Record<string, unknown>);
+    const setupFrame =
+      setupMsg === parsed ? frame : encodeGrpcFrame(encodeClientMessage(setupMsg).bytes);
     s.phase = "connecting";
-    void connectAndEstablish(s, frame).catch(() => {
+    void connectAndEstablish(s, setupFrame, setupMsg).catch(() => {
       closeSession(s, 1011, "internal setup error", "internal_error");
     });
     return;
@@ -686,7 +755,11 @@ function attemptUpstreamStream(
   });
 }
 
-async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array): Promise<void> {
+async function connectAndEstablish(
+  s: GeminiLiveSession,
+  setupFrame: Uint8Array,
+  setupMessage: Record<string, unknown>,
+): Promise<void> {
   const timeoutMs = s.options.setupTimeoutMs ?? GEMINI_LIVE_SETUP_TIMEOUT_MS;
   const deadline = s.startedAtMs + timeoutMs;
   const excluded = new Set<string>();
@@ -759,10 +832,12 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
     // Consumer Antigravity companion projects reject `x-goog-user-project` with
     // PERMISSION_DENIED (no `serviceusage.services.use` grant), so omit it first.
     let activeAttempt: AttemptOptions = { grpcPath: GEMINI_LIVE_GRPC_PATH };
+    let activeSetupMsg = setupMessage;
+    let activeSetupFrame = setupFrame;
     let result = await attemptUpstreamStream(
       s,
       accessToken,
-      setupFrame,
+      activeSetupFrame,
       deadline - s.deps.now().getTime(),
       activeAttempt,
     );
@@ -777,12 +852,60 @@ async function connectAndEstablish(s: GeminiLiveSession, setupFrame: Uint8Array)
         result = await attemptUpstreamStream(
           s,
           accessToken,
-          setupFrame,
+          activeSetupFrame,
           deadline - s.deps.now().getTime(),
           activeAttempt,
         );
       } catch {
         // Refresh failed; fall through to pool failover or close.
+      }
+    }
+
+    // gRPC 3 INVALID_ARGUMENT: if aicode.googleapis.com rejects the requested model name or
+    // AUDIO output modality, retry on the same member with the supported upstream live model
+    // (when allowed by `app.models`) and/or TEXT response modality.
+    if (result.kind === "grpc-error" && result.grpcStatus === GRPC_INVALID_ARGUMENT && s.phase === "connecting") {
+      const currentModel = normalizeGeminiLiveModel(
+        typeof (activeSetupMsg.setup as Record<string, unknown> | undefined)?.model === "string"
+          ? ((activeSetupMsg.setup as Record<string, unknown>).model as string)
+          : "",
+      );
+      if (
+        isGeminiLiveInvalidModelError(result.message) &&
+        currentModel !== GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL &&
+        isModelAllowedForApp(s.app, GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL)
+      ) {
+        const rem = deadline - s.deps.now().getTime();
+        if (rem > 0) {
+          activeSetupMsg = rewriteSetupMessage(activeSetupMsg, { model: GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL });
+          activeSetupFrame = encodeGrpcFrame(encodeClientMessage(activeSetupMsg).bytes);
+          const next = await attemptUpstreamStream(s, accessToken, activeSetupFrame, rem, activeAttempt);
+          if (next.kind === "established") {
+            s.model = GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL;
+          }
+          result = next;
+        }
+      }
+
+      if (
+        result.kind === "grpc-error" &&
+        result.grpcStatus === GRPC_INVALID_ARGUMENT &&
+        isGeminiLiveTextOnlyModelError(result.message) &&
+        s.phase === "connecting"
+      ) {
+        const rem = deadline - s.deps.now().getTime();
+        if (rem > 0) {
+          activeSetupMsg = rewriteSetupMessage(activeSetupMsg, { responseModalities: ["TEXT"] });
+          activeSetupFrame = encodeGrpcFrame(encodeClientMessage(activeSetupMsg).bytes);
+          const next = await attemptUpstreamStream(s, accessToken, activeSetupFrame, rem, activeAttempt);
+          if (next.kind === "established") {
+            const finalModel = (activeSetupMsg.setup as Record<string, unknown> | undefined)?.model;
+            if (typeof finalModel === "string" && finalModel.trim()) {
+              s.model = finalModel.trim();
+            }
+          }
+          result = next;
+        }
       }
     }
 

@@ -55,9 +55,8 @@ describe("voice console API", () => {
     expect(body.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex"]);
     expect(body.providers.find((p) => p.id === "grok")?.voices).toEqual(["Eve", "Ara", "Rex", "Sal", "Leo"]);
     expect(body.providers.find((p) => p.id === "gemini")?.models).toEqual([
-      "models/gemini-4-hydrogen",
-      "models/gemini-3.5-flash-lite",
-      "models/gemini-omni-1.2-flash",
+      "models/proactive-observer-v10",
+      "models/proactive-observer",
     ]);
     expect(body.providers.find((p) => p.id === "codex")?.models).toEqual(["gpt-realtime-1.5"]);
   });
@@ -116,17 +115,17 @@ describe("voice console API", () => {
     expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-agents-grok`);
     expect(grokBody.session.token).not.toBe(ADMIN_TOKEN);
 
-    // Gemini Live WebSocket session
+    // Gemini Live WebSocket session (defaults to models/proactive-observer-v10)
     const geminiRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "gemini", model: "models/gemini-3.5-flash-lite" }),
+      body: JSON.stringify({ provider: "gemini" }),
     });
     expect(geminiRes.status).toBe(200);
     const geminiBody = (await geminiRes.json()) as { session: Record<string, string> };
     expect(geminiBody.session.transport).toBe("websocket");
     expect(geminiBody.session.url).toBe("wss://gw.example.com/gateway/agents-gemini/v1beta/live");
-    expect(geminiBody.session.model).toBe("models/gemini-3.5-flash-lite");
+    expect(geminiBody.session.model).toBe("models/proactive-observer-v10");
 
     // Codex Realtime WebRTC session (no token minted; /api/voice/codex/offer authenticates server-side)
     const codexRes = await app.request("/api/voice/session", {
