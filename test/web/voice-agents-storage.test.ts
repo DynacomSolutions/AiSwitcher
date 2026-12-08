@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import {
+  hasVoiceAgentsCache,
+  initializeVoiceAgents,
   LEGACY_VOICE_AGENTS_KEYS,
   migrateLocalVoiceAgents,
   readVoiceAgentsCache,
   VOICE_AGENTS_MIGRATED_KEY,
   type StorageLike,
 } from "../../apps/web/src/features/voice/agents-storage";
-import { buildThreadContextPrompt, type VoiceAgentSlot } from "../../apps/web/src/features/voice/model";
+import {
+  buildThreadContextPrompt,
+  createDefaultAgents,
+  type VoiceAgentSlot,
+} from "../../apps/web/src/features/voice/model";
 import type { VoiceAgentDto, VoiceAgentUpsertBody } from "../../apps/web/src/types/api";
 
 function makeMemoryStorage(initial: Record<string, string> = {}): StorageLike & { data: Map<string, string> } {
@@ -177,5 +183,62 @@ describe("buildThreadContextPrompt with persisted customPrompt", () => {
     });
     expect(prompt).toContain("Verify every SQL migration is idempotent.");
     expect(prompt).toContain("Speak in short bullet points.");
+  });
+});
+
+describe("initializeVoiceAgents starter default seeding", () => {
+  test("seeds starter defaults once on an empty unseeded store, preserves untouched defaults on reload, and keeps an empty roster after deleting all agents", async () => {
+    const storage = makeMemoryStorage();
+    const defaults = createDefaultAgents();
+    const persisted = new Map<string, VoiceAgentDto>();
+
+    // First load on empty unseeded store persists all 3 starter defaults
+    const first = await initializeVoiceAgents({
+      remoteAgents: [],
+      remoteSeeded: false,
+      defaultAgents: defaults,
+      storage,
+      createAgent: async (body) => {
+        const dto = dtoFromBody(body);
+        persisted.set(dto.id, dto);
+        return dto;
+      },
+    });
+    expect(first.seededDefaultsCount).toBe(defaults.length);
+    expect(first.agents.map((a) => a.id)).toEqual(defaults.map((d) => d.id));
+    expect(persisted.size).toBe(defaults.length);
+
+    // Editing one agent and reloading keeps the untouched starter defaults intact
+    const edited = { ...first.agents[0], name: "Grok Eve Custom" };
+    const afterEditReload = await initializeVoiceAgents({
+      remoteAgents: [edited, first.agents[1], first.agents[2]],
+      remoteSeeded: true,
+      defaultAgents: defaults,
+      storage,
+      createAgent: async () => {
+        throw new Error("should not re-seed on reload");
+      },
+    });
+    expect(afterEditReload.seededDefaultsCount).toBe(0);
+    expect(afterEditReload.agents.map((a) => a.name)).toEqual([
+      "Grok Eve Custom",
+      first.agents[1].name,
+      first.agents[2].name,
+    ]);
+
+    // Deleting the last agent keeps the roster empty on reload (no default reappearance)
+    const afterDeleteAll = await initializeVoiceAgents({
+      remoteAgents: [],
+      remoteSeeded: true,
+      defaultAgents: defaults,
+      storage,
+      createAgent: async () => {
+        throw new Error("should not re-seed after deleting all agents");
+      },
+    });
+    expect(afterDeleteAll.seededDefaultsCount).toBe(0);
+    expect(afterDeleteAll.agents).toEqual([]);
+    expect(hasVoiceAgentsCache(storage)).toBe(true);
+    expect(readVoiceAgentsCache(storage)).toEqual([]);
   });
 });

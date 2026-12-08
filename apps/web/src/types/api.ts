@@ -1662,6 +1662,7 @@ export interface VoiceAgentUpsertBody {
 
 export interface VoiceAgentsResponse {
   agents: VoiceAgentDto[];
+  seeded?: boolean;
   backend?: "postgres" | "file";
 }
 

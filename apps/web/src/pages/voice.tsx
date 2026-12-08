@@ -23,7 +23,8 @@ import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
 import {
   agentDtoToSlot,
   agentSlotToUpsertBody,
-  migrateLocalVoiceAgents,
+  hasVoiceAgentsCache,
+  initializeVoiceAgents,
   readVoiceAgentsCache,
   writeVoiceAgentsCache,
 } from "@/features/voice/agents-storage";
@@ -90,8 +91,8 @@ const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
 
 export function VoicePage() {
   const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => {
-    const cached = readVoiceAgentsCache();
-    return cached.length > 0 ? cached : createDefaultAgents();
+    if (hasVoiceAgentsCache()) return readVoiceAgentsCache();
+    return createDefaultAgents();
   });
   const [focusedAgentId, setFocusedAgentId] = useState<string>("agent-grok-eve");
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
@@ -156,22 +157,23 @@ export function VoicePage() {
         const res = await api.getVoiceAgents();
         if (cancelled) return;
         const remote = res.agents.map(agentDtoToSlot);
-        const migrated = await migrateLocalVoiceAgents({
+        const init = await initializeVoiceAgents({
           remoteAgents: remote,
+          remoteSeeded: res.seeded === true,
+          defaultAgents: createDefaultAgents(),
           createAgent: async (body) => (await api.createVoiceAgent(body)).agent,
         });
         if (cancelled) return;
-        const nextAgents = migrated.agents.length > 0 ? migrated.agents : createDefaultAgents();
-        setAgents(nextAgents);
-        latestContextRef.current.agents = nextAgents;
-        if (migrated.migratedCount > 0) {
+        setAgents(init.agents);
+        latestContextRef.current.agents = init.agents;
+        if (init.migratedCount > 0) {
           toast.success(
-            `Migrated ${migrated.migratedCount} saved voice ${migrated.migratedCount === 1 ? "agent" : "agents"} to the database`,
+            `Migrated ${init.migratedCount} saved voice ${init.migratedCount === 1 ? "agent" : "agents"} to the database`,
           );
         }
-        if (migrated.failedIds.length > 0) {
+        if (init.failedIds.length > 0) {
           setErrorBanner(
-            `Could not migrate ${migrated.failedIds.length} local voice ${migrated.failedIds.length === 1 ? "agent" : "agents"} to the database. Reload to retry.`,
+            `Could not save ${init.failedIds.length} voice ${init.failedIds.length === 1 ? "agent" : "agents"} to the database. Reload to retry.`,
           );
         }
       } catch (err) {

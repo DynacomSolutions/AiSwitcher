@@ -4,6 +4,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { gatewayAdminConfig } from "./gateway-apps.ts";
 import {
   createVoiceAgentsStore,
+  normalizeVoiceAgentInput,
   type VoiceAgentInput,
   type VoiceAgentRecord,
   type VoiceAgentsSql,
@@ -109,6 +110,7 @@ export interface VoiceRoutesDeps {
   t3WsRpcCall?: T3WsRpcCaller;
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
+  ha?: boolean;
   secretsPath?: string;
   agentsStore?: VoiceAgentsStore;
   agentsSql?: VoiceAgentsSql;
@@ -900,6 +902,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         sql: deps.agentsSql,
         filePath: deps.agentsFilePath,
         env: deps.env,
+        ha: deps.ha,
       });
     }
     return agentsStore;
@@ -914,37 +917,51 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
-    const rawId = forcedId ?? (typeof body.id === "string" && body.id.trim().length > 0
-      ? body.id.trim()
-      : `agent-${spec.id}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`);
-    const model =
-      typeof body.model === "string" && body.model.trim().length > 0
-        ? body.model.trim()
-        : spec.defaultModel;
-    const voiceRaw =
-      typeof body.voice === "string" && body.voice.trim().length > 0
-        ? body.voice.trim()
-        : spec.defaultVoice;
-    const voice = normalizeVoiceForProvider(spec.id, voiceRaw);
-    return {
+    let rawId: string;
+    if (forcedId !== undefined) {
+      rawId = forcedId;
+    } else if (body.id === undefined || body.id === null) {
+      rawId = `agent-${spec.id}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+    } else if (typeof body.id !== "string") {
+      throw new HttpError(400, "invalid id");
+    } else {
+      const trimmed = body.id.trim();
+      rawId = trimmed.length > 0 ? trimmed : `agent-${spec.id}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+    }
+    let model: string;
+    if (body.model === undefined || body.model === null) {
+      model = spec.defaultModel;
+    } else if (typeof body.model !== "string") {
+      throw new HttpError(400, "invalid model");
+    } else {
+      const trimmed = body.model.trim();
+      model = trimmed.length > 0 ? trimmed : spec.defaultModel;
+    }
+    let voice: string;
+    if (body.voice === undefined || body.voice === null) {
+      voice = normalizeVoiceForProvider(spec.id, spec.defaultVoice);
+    } else if (typeof body.voice !== "string") {
+      throw new HttpError(400, "invalid voice");
+    } else {
+      const trimmed = body.voice.trim();
+      voice = normalizeVoiceForProvider(spec.id, trimmed.length > 0 ? trimmed : spec.defaultVoice);
+    }
+    const candidate: Record<string, unknown> = {
       id: rawId,
-      name: typeof body.name === "string" ? body.name : "",
+      name: body.name,
       provider: spec.id,
       model,
       voice,
-      ...(typeof body.app === "string" && body.app.trim() ? { app: body.app.trim() } : {}),
-      ...(typeof body.paletteId === "string" && body.paletteId.trim() ? { paletteId: body.paletteId.trim() } : {}),
-      ...(typeof body.customPrompt === "string" ? { customPrompt: body.customPrompt } : {}),
-      ...(typeof body.systemPrompt === "string" ? { systemPrompt: body.systemPrompt } : {}),
-      ...(typeof body.color === "string" && body.color.trim() ? { color: body.color.trim() } : {}),
-      ...(typeof body.t3EnvironmentId === "string" && body.t3EnvironmentId.trim()
-        ? { t3EnvironmentId: body.t3EnvironmentId.trim() }
-        : {}),
-      ...(typeof body.t3ThreadId === "string" && body.t3ThreadId.trim()
-        ? { t3ThreadId: body.t3ThreadId.trim() }
-        : {}),
-      ...(typeof body.sortOrder === "number" ? { sortOrder: body.sortOrder } : {}),
     };
+    if (body.app !== undefined) candidate.app = body.app;
+    if (body.paletteId !== undefined) candidate.paletteId = body.paletteId;
+    if (body.customPrompt !== undefined) candidate.customPrompt = body.customPrompt;
+    if (body.systemPrompt !== undefined) candidate.systemPrompt = body.systemPrompt;
+    if (body.color !== undefined) candidate.color = body.color;
+    if (body.t3EnvironmentId !== undefined) candidate.t3EnvironmentId = body.t3EnvironmentId;
+    if (body.t3ThreadId !== undefined) candidate.t3ThreadId = body.t3ThreadId;
+    if (body.sortOrder !== undefined) candidate.sortOrder = body.sortOrder;
+    return normalizeVoiceAgentInput(candidate as unknown as VoiceAgentInput);
   };
 
   const runStoreOp = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -959,7 +976,9 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   app.get("/api/voice/agents", async (c) => {
     const store = getAgentsStore();
     const agents = await runStoreOp(() => store.listVoiceAgents());
-    return c.json({ agents, backend: store.backend }, 200, noStore);
+    const seeded =
+      agents.length > 0 || (store.isSeeded ? await runStoreOp(() => store.isSeeded!()) : false);
+    return c.json({ agents, seeded, backend: store.backend }, 200, noStore);
   });
 
   app.post("/api/voice/agents", async (c) => {

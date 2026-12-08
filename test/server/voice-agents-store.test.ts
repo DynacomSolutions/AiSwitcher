@@ -3,11 +3,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  createVoiceAgentsStore,
   FileVoiceAgentsStore,
+  normalizeVoiceAgentInput,
   PostgresVoiceAgentsStore,
   resolveVoiceAgentsDatabaseUrl,
+  voiceAgentsPgPoolOptions,
+  type VoiceAgentInput,
   type VoiceAgentsSql,
 } from "../../src/server/voice-agents-store.ts";
+import { HttpError } from "../../src/server/types.ts";
 
 interface FakePgRow {
   id: string;
@@ -27,25 +32,66 @@ interface FakePgRow {
   updated_at: Date;
 }
 
-function createInMemoryPgFake(opts: { failFirstDdl?: boolean } = {}) {
+const ALL_VOICE_AGENT_COLUMNS = [
+  "id",
+  "name",
+  "provider",
+  "model",
+  "voice",
+  "app",
+  "palette_id",
+  "custom_prompt",
+  "system_prompt",
+  "color",
+  "t3_environment_id",
+  "t3_thread_id",
+  "sort_order",
+  "created_at",
+  "updated_at",
+];
+
+function createInMemoryPgFake(opts: { failFirstDdl?: boolean; existingColumns?: string[] } = {}) {
   const rows = new Map<string, FakePgRow>();
+  const meta = new Map<string, string>();
   const queries: string[] = [];
   let ddlFailedOnce = false;
+  let beginCalls = 0;
   let tick = 1_765_000_000_000;
 
-  const sql: VoiceAgentsSql = async (strings, ...values) => {
+  const exec = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
     const query = strings.join("?").replace(/\s+/g, " ").trim();
     queries.push(query);
 
-    if (query.startsWith("CREATE TABLE IF NOT EXISTS voice_agents")) {
+    if (query.startsWith("SET LOCAL lock_timeout")) {
+      return [];
+    }
+    if (query.startsWith("SELECT pg_advisory_xact_lock")) {
+      return [{ pg_advisory_xact_lock: "" }];
+    }
+    if (query.startsWith("CREATE TABLE IF NOT EXISTS voice_agents (")) {
       if (opts.failFirstDdl && !ddlFailedOnce) {
         ddlFailedOnce = true;
         throw new Error("connection refused");
       }
       return [];
     }
+    if (query.startsWith("SELECT column_name FROM information_schema.columns")) {
+      const cols = opts.existingColumns ?? ALL_VOICE_AGENT_COLUMNS;
+      return cols.map((column_name) => ({ column_name }));
+    }
     if (query.startsWith("ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS")) {
       return [];
+    }
+    if (query.startsWith("CREATE TABLE IF NOT EXISTS voice_agents_meta")) {
+      return [];
+    }
+    if (query.startsWith("INSERT INTO voice_agents_meta")) {
+      if (!meta.has("seeded")) meta.set("seeded", "1");
+      return [];
+    }
+    if (query.startsWith("SELECT value FROM voice_agents_meta")) {
+      const val = meta.get("seeded");
+      return val !== undefined ? [{ value: val }] : [];
     }
     if (query.startsWith("SELECT") && query.includes("FROM voice_agents")) {
       return Array.from(rows.values()).sort((a, b) => {
@@ -117,7 +163,14 @@ function createInMemoryPgFake(opts: { failFirstDdl?: boolean } = {}) {
     throw new Error(`unexpected SQL in fake: ${query}`);
   };
 
-  return { sql, rows, queries };
+  const sql: VoiceAgentsSql = Object.assign(exec, {
+    begin: async <T>(fn: (tx: VoiceAgentsSql) => Promise<T>): Promise<T> => {
+      beginCalls += 1;
+      return await fn(exec);
+    },
+  });
+
+  return { sql, rows, meta, queries, getBeginCalls: () => beginCalls };
 }
 
 const tempDirs: string[] = [];
@@ -191,16 +244,40 @@ describe("PostgresVoiceAgentsStore", () => {
     expect(updated.createdAt).toBe(created.createdAt);
     expect(updated.updatedAt).not.toBe(created.updatedAt);
 
-    // Schema DDL ran only once across all operations
+    // Schema DDL ran only once across all operations inside a locked transaction
+    // and skipped redundant ALTER TABLE statements when columns already exist.
+    expect(fake.getBeginCalls()).toBe(1);
+    expect(fake.queries).toContain("SET LOCAL lock_timeout = '5000'");
+    expect(fake.queries).toContain("SELECT pg_advisory_xact_lock(?)");
     const createTableCalls = fake.queries.filter((q) =>
-      q.startsWith("CREATE TABLE IF NOT EXISTS voice_agents"),
+      q.startsWith("CREATE TABLE IF NOT EXISTS voice_agents ("),
     );
     expect(createTableCalls).toHaveLength(1);
+    const alterCalls = fake.queries.filter((q) =>
+      q.startsWith("ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS"),
+    );
+    expect(alterCalls).toHaveLength(0);
 
     // Delete existing and missing
     expect(await store.deleteVoiceAgent("agent-grok-custom")).toBe(true);
     expect(await store.deleteVoiceAgent("agent-grok-custom")).toBe(false);
     expect((await store.listVoiceAgents()).map((a) => a.id)).toEqual(["agent-gemini-first"]);
+    expect(await store.deleteVoiceAgent("agent-gemini-first")).toBe(true);
+    expect(await store.listVoiceAgents()).toEqual([]);
+    // Deleting the last agent keeps seeded = true so defaults do not reappear on reload.
+    expect(await store.isSeeded()).toBe(true);
+  });
+
+  test("adds only missing columns when bootstrapping an older table", async () => {
+    const fake = createInMemoryPgFake({
+      existingColumns: ["id", "name", "provider", "model", "voice"],
+    });
+    const store = new PostgresVoiceAgentsStore(fake.sql);
+    expect(await store.isSeeded()).toBe(false);
+    const alterCalls = fake.queries.filter((q) =>
+      q.startsWith("ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS"),
+    );
+    expect(alterCalls).toHaveLength(10);
   });
 
   test("retries schema bootstrap after a transient startup error", async () => {
@@ -258,6 +335,70 @@ describe("FileVoiceAgentsStore", () => {
 
     const storeC = new FileVoiceAgentsStore(filePath);
     expect((await storeC.listVoiceAgents()).map((a) => a.id)).toEqual(["agent-codex-1"]);
+    expect(await storeC.isSeeded()).toBe(true);
+
+    // Deleting the last agent keeps seeded = true across reloads
+    expect(await storeC.deleteVoiceAgent("agent-codex-1")).toBe(true);
+    const storeD = new FileVoiceAgentsStore(filePath);
+    expect(await storeD.listVoiceAgents()).toEqual([]);
+    expect(await storeD.isSeeded()).toBe(true);
+  });
+});
+
+describe("HA fail-closed guard, pooler options, and validation boundaries", () => {
+  test("createVoiceAgentsStore fails closed with 503 in HA mode without Postgres URL", () => {
+    expect(() => createVoiceAgentsStore({ env: { AIS_CONSOLE_HA: "1" } })).toThrow(HttpError);
+    try {
+      createVoiceAgentsStore({ env: { AIS_CONSOLE_HA: "1" }, filePath: "/tmp/should-not-use.json" });
+      throw new Error("expected 503");
+    } catch (err) {
+      expect(err).toBeInstanceOf(HttpError);
+      expect((err as HttpError).status).toBe(503);
+    }
+  });
+
+  test("voiceAgentsPgPoolOptions respects AIS_GATEWAY_PG_PREPARE", () => {
+    expect(voiceAgentsPgPoolOptions({}).prepare).toBeUndefined();
+    expect(voiceAgentsPgPoolOptions({ AIS_GATEWAY_PG_PREPARE: "1" }).prepare).toBeUndefined();
+    expect(voiceAgentsPgPoolOptions({ AIS_GATEWAY_PG_PREPARE: "0" }).prepare).toBe(false);
+    expect(voiceAgentsPgPoolOptions({ AIS_GATEWAY_PG_PREPARE: "false" }).prepare).toBe(false);
+    expect(voiceAgentsPgPoolOptions({ AIS_GATEWAY_PG_PREPARE: "off" }).prepare).toBe(false);
+  });
+
+  test("normalizeVoiceAgentInput enforces prompt length, id, NUL byte, provider, and type boundaries", () => {
+    const base: VoiceAgentInput = {
+      id: "agent-valid",
+      name: "Valid Agent",
+      provider: "grok",
+      model: "grok-voice-realtime",
+      voice: "Eve",
+    };
+
+    // Prompt > 16,000 chars rejected
+    expect(() => normalizeVoiceAgentInput({ ...base, customPrompt: "a".repeat(16_001) })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, systemPrompt: "b".repeat(16_001) })).toThrow(HttpError);
+    expect(normalizeVoiceAgentInput({ ...base, customPrompt: "a".repeat(16_000) }).customPrompt.length).toBe(16_000);
+
+    // Invalid id rejected
+    expect(() => normalizeVoiceAgentInput({ ...base, id: "../bad" })).toThrow(HttpError);
+
+    // NUL bytes rejected in name, customPrompt, and systemPrompt
+    expect(() => normalizeVoiceAgentInput({ ...base, name: "Bad\x00Name" })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, customPrompt: "Hello\x00World" })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, systemPrompt: "System\x00Prompt" })).toThrow(HttpError);
+
+    // Invalid provider rejected
+    expect(() =>
+      normalizeVoiceAgentInput({ ...base, provider: "anthropic" as VoiceAgentInput["provider"] }),
+    ).toThrow(HttpError);
+
+    // Non-string / non-number optional fields rejected
+    expect(() =>
+      normalizeVoiceAgentInput({ ...base, app: 123 as unknown as string }),
+    ).toThrow(HttpError);
+    expect(() =>
+      normalizeVoiceAgentInput({ ...base, sortOrder: "first" as unknown as number }),
+    ).toThrow(HttpError);
   });
 });
 

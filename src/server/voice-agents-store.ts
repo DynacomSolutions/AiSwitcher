@@ -8,10 +8,12 @@ import {
   applicationName,
   dbFeaturesFromEnv,
   GATEWAY_SESSION_URL_ENV,
+  preparedStatementsFromEnv,
   sessionUrlFromEnv,
   workloadFromEnv,
 } from "../gateway/pg-routes.ts";
 import { aisVoiceAgentsPath } from "../shared/ais-home.ts";
+import { consoleHaEnabled } from "./console-ha.ts";
 import { HttpError } from "./types.ts";
 
 export type VoiceAgentProviderId = "grok" | "gemini" | "codex";
@@ -53,16 +55,19 @@ export interface VoiceAgentInput {
 export interface VoiceAgentsStore {
   readonly backend: "postgres" | "file";
   listVoiceAgents(): Promise<VoiceAgentRecord[]>;
+  isSeeded?(): Promise<boolean>;
   upsertVoiceAgent(agent: VoiceAgentInput): Promise<VoiceAgentRecord>;
   deleteVoiceAgent(id: string): Promise<boolean>;
   close?(): Promise<void>;
 }
 
 /** Minimal tagged-template SQL executor compatible with Bun's `SQL` and test fakes. */
-export type VoiceAgentsSql = (
+export type VoiceAgentsSql = ((
   strings: TemplateStringsArray,
   ...values: unknown[]
-) => Promise<unknown[]>;
+) => Promise<unknown[]>) & {
+  begin?: <T>(fn: (tx: VoiceAgentsSql) => Promise<T>) => Promise<T>;
+};
 
 export const VOICE_AGENT_DB_URL_ENVS = [
   "AIS_VOICE_DATABASE_URL",
@@ -145,6 +150,9 @@ function optionalColor(value: unknown): string | undefined {
 function normalizePrompt(value: unknown, label: string): string {
   if (value === undefined || value === null) return "";
   if (typeof value !== "string") throw new HttpError(400, `invalid ${label}`);
+  if (value.includes("\x00")) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
   if (value.length > MAX_PROMPT_CHARS) {
     throw new HttpError(400, `${label} exceeds ${MAX_PROMPT_CHARS} characters`);
   }
@@ -174,6 +182,9 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
 
   if (typeof input.name !== "string" || input.name.trim().length === 0) {
     throw new HttpError(400, '"name" is required');
+  }
+  if (input.name.includes("\x00")) {
+    throw new HttpError(400, 'invalid "name"');
   }
   const name = input.name.trim();
   if (name.length > MAX_NAME_CHARS) {
@@ -286,6 +297,22 @@ function compareAgents(a: VoiceAgentRecord, b: VoiceAgentRecord): number {
   return a.id.localeCompare(b.id);
 }
 
+/** Arbitrary constant key serialising concurrent voice_agents schema bootstraps. */
+const VOICE_AGENTS_SCHEMA_LOCK_KEY = 7_410_199;
+
+const VOICE_AGENTS_EXTRA_COLUMNS = [
+  "app",
+  "palette_id",
+  "custom_prompt",
+  "system_prompt",
+  "color",
+  "t3_environment_id",
+  "t3_thread_id",
+  "sort_order",
+  "created_at",
+  "updated_at",
+] as const;
+
 /**
  * Postgres-backed store for `/voice` saved agents.
  * Uses only transaction-pooler-safe statements (DDL + parameterized CRUD).
@@ -302,41 +329,108 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
   async ensureSchema(): Promise<void> {
     if (!this.schemaReady) {
       this.schemaReady = (async () => {
-        await this.sql`
-          CREATE TABLE IF NOT EXISTS voice_agents (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            model TEXT NOT NULL,
-            voice TEXT NOT NULL,
-            app TEXT,
-            palette_id TEXT NOT NULL DEFAULT 'ember',
-            custom_prompt TEXT NOT NULL DEFAULT '',
-            system_prompt TEXT NOT NULL DEFAULT '',
-            color TEXT,
-            t3_environment_id TEXT,
-            t3_thread_id TEXT,
-            sort_order INTEGER NOT NULL DEFAULT 0,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-          )
-        `;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS app TEXT`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS palette_id TEXT NOT NULL DEFAULT 'ember'`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS custom_prompt TEXT NOT NULL DEFAULT ''`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS system_prompt TEXT NOT NULL DEFAULT ''`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS color TEXT`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS t3_environment_id TEXT`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS t3_thread_id TEXT`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
-        await this.sql`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
+        const runSchema = async (tx: VoiceAgentsSql): Promise<void> => {
+          await tx`SET LOCAL lock_timeout = '5000'`;
+          await tx`SELECT pg_advisory_xact_lock(${VOICE_AGENTS_SCHEMA_LOCK_KEY})`;
+          await tx`
+            CREATE TABLE IF NOT EXISTS voice_agents (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              model TEXT NOT NULL,
+              voice TEXT NOT NULL,
+              app TEXT,
+              palette_id TEXT NOT NULL DEFAULT 'ember',
+              custom_prompt TEXT NOT NULL DEFAULT '',
+              system_prompt TEXT NOT NULL DEFAULT '',
+              color TEXT,
+              t3_environment_id TEXT,
+              t3_thread_id TEXT,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+          `;
+          const colRows = (await tx`
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'voice_agents'
+          `) as Array<{ column_name?: string }>;
+          const existingCols = new Set(
+            colRows
+              .map((row) => row.column_name)
+              .filter((col): col is string => typeof col === "string" && col.length > 0),
+          );
+          if (VOICE_AGENTS_EXTRA_COLUMNS.some((col) => !existingCols.has(col))) {
+            if (!existingCols.has("app")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS app TEXT`;
+            }
+            if (!existingCols.has("palette_id")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS palette_id TEXT NOT NULL DEFAULT 'ember'`;
+            }
+            if (!existingCols.has("custom_prompt")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS custom_prompt TEXT NOT NULL DEFAULT ''`;
+            }
+            if (!existingCols.has("system_prompt")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS system_prompt TEXT NOT NULL DEFAULT ''`;
+            }
+            if (!existingCols.has("color")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS color TEXT`;
+            }
+            if (!existingCols.has("t3_environment_id")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS t3_environment_id TEXT`;
+            }
+            if (!existingCols.has("t3_thread_id")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS t3_thread_id TEXT`;
+            }
+            if (!existingCols.has("sort_order")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0`;
+            }
+            if (!existingCols.has("created_at")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
+            }
+            if (!existingCols.has("updated_at")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
+            }
+          }
+          await tx`
+            CREATE TABLE IF NOT EXISTS voice_agents_meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+          `;
+        };
+        if (typeof this.sql.begin === "function") {
+          await this.sql.begin(runSchema);
+        } else {
+          await runSchema(this.sql);
+        }
       })().catch((err) => {
         this.schemaReady = undefined;
         throw err;
       });
     }
     await this.schemaReady;
+  }
+
+  private async markSeeded(): Promise<void> {
+    await this.sql`
+      INSERT INTO voice_agents_meta (key, value, updated_at)
+      VALUES ('seeded', '1', NOW())
+      ON CONFLICT (key) DO NOTHING
+    `;
+  }
+
+  async isSeeded(): Promise<boolean> {
+    await this.ensureSchema();
+    const rows = (await this.sql`
+      SELECT value
+      FROM voice_agents_meta
+      WHERE key = 'seeded'
+    `) as Array<{ value?: string }>;
+    return rows.some((row) => row.value === "1");
   }
 
   async listVoiceAgents(): Promise<VoiceAgentRecord[]> {
@@ -437,6 +531,7 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
     if (!row) {
       throw new HttpError(500, "voice agent upsert returned no row");
     }
+    await this.markSeeded();
     return rowToRecord(row);
   }
 
@@ -448,6 +543,7 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
       WHERE id = ${cleanId}
       RETURNING id
     `) as Array<{ id?: string }>;
+    await this.markSeeded();
     return rows.length > 0;
   }
 
@@ -458,6 +554,7 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
 
 interface StoredFilePayload {
   version: 1;
+  seeded?: boolean;
   agents: VoiceAgentRecord[];
 }
 
@@ -480,19 +577,19 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
     return next;
   }
 
-  private async readAllUnsafe(): Promise<VoiceAgentRecord[]> {
+  private async readStateUnsafe(): Promise<{ agents: VoiceAgentRecord[]; seeded: boolean }> {
     let raw: string;
     try {
       raw = await readFile(this.filePath, "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { agents: [], seeded: false };
       throw err;
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return [];
+      return { agents: [], seeded: false };
     }
     const items = Array.isArray(parsed)
       ? parsed
@@ -530,13 +627,15 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
       }
     }
     records.sort(compareAgents);
-    return records;
+    const explicitSeeded =
+      parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { seeded?: unknown }).seeded === true;
+    return { agents: records, seeded: explicitSeeded || records.length > 0 };
   }
 
-  private async writeAllUnsafe(agents: readonly VoiceAgentRecord[]): Promise<void> {
+  private async writeAllUnsafe(agents: readonly VoiceAgentRecord[], seeded = true): Promise<void> {
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const sorted = [...agents].sort(compareAgents);
-    const payload: StoredFilePayload = { version: 1, agents: sorted };
+    const payload: StoredFilePayload = { version: 1, seeded, agents: sorted };
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
     await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
     try {
@@ -548,13 +647,17 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
   }
 
   async listVoiceAgents(): Promise<VoiceAgentRecord[]> {
-    return await this.runSerialized(() => this.readAllUnsafe());
+    return await this.runSerialized(async () => (await this.readStateUnsafe()).agents);
+  }
+
+  async isSeeded(): Promise<boolean> {
+    return await this.runSerialized(async () => (await this.readStateUnsafe()).seeded);
   }
 
   async upsertVoiceAgent(input: VoiceAgentInput): Promise<VoiceAgentRecord> {
     const clean = normalizeVoiceAgentInput(input);
     return await this.runSerialized(async () => {
-      const existing = await this.readAllUnsafe();
+      const { agents: existing } = await this.readStateUnsafe();
       const nowIso = new Date().toISOString();
       const idx = existing.findIndex((a) => a.id === clean.id);
       const record: VoiceAgentRecord = {
@@ -567,7 +670,7 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
       } else {
         existing.push(record);
       }
-      await this.writeAllUnsafe(existing);
+      await this.writeAllUnsafe(existing, true);
       return record;
     });
   }
@@ -575,10 +678,13 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
   async deleteVoiceAgent(id: string): Promise<boolean> {
     const cleanId = validateIdentifier(id, "id");
     return await this.runSerialized(async () => {
-      const existing = await this.readAllUnsafe();
+      const { agents: existing, seeded } = await this.readStateUnsafe();
       const next = existing.filter((a) => a.id !== cleanId);
-      if (next.length === existing.length) return false;
-      await this.writeAllUnsafe(next);
+      if (next.length === existing.length) {
+        if (!seeded) await this.writeAllUnsafe(existing, true);
+        return false;
+      }
+      await this.writeAllUnsafe(next, true);
       return true;
     });
   }
@@ -590,9 +696,22 @@ export interface CreateVoiceAgentsStoreOptions {
   databaseUrl?: string;
   filePath?: string;
   env?: Record<string, string | undefined>;
+  ha?: boolean;
 }
 
 const sharedPgStores = new Map<string, PostgresVoiceAgentsStore>();
+
+export function voiceAgentsPgPoolOptions(env: Record<string, string | undefined>) {
+  const workload = workloadFromEnv(env, "console");
+  const features = dbFeaturesFromEnv(env, sessionUrlFromEnv(env, GATEWAY_SESSION_URL_ENV) !== undefined);
+  return {
+    max: 2,
+    idleTimeout: 30,
+    connectionTimeout: 10,
+    ...(features.named ? { connection: { application_name: applicationName(workload, "tx") } } : {}),
+    ...(!preparedStatementsFromEnv(env) ? { prepare: false } : {}),
+  };
+}
 
 function getOrCreateSharedPgStore(
   databaseUrl: string,
@@ -603,12 +722,7 @@ function getOrCreateSharedPgStore(
 
   const workload = workloadFromEnv(env, "console");
   const features = dbFeaturesFromEnv(env, sessionUrlFromEnv(env, GATEWAY_SESSION_URL_ENV) !== undefined);
-  const options = {
-    max: 2,
-    idleTimeout: 30,
-    connectionTimeout: 10,
-    ...(features.named ? { connection: { application_name: applicationName(workload, "tx") } } : {}),
-  };
+  const options = voiceAgentsPgPoolOptions(env);
   const raw = new SQL(databaseUrl, options);
   const { startOperation, unregister } = databaseMetrics.registerPool("console", options.max, true);
   const instrumented = instrumentSql(raw, {
@@ -619,9 +733,7 @@ function getOrCreateSharedPgStore(
     guard: features.instrument ? createRouteGuard(databaseMetrics) : undefined,
     startOperation,
   });
-  const executor: VoiceAgentsSql = (strings, ...values) =>
-    (instrumented as unknown as VoiceAgentsSql)(strings, ...values);
-  const store = new PostgresVoiceAgentsStore(executor, async () => {
+  const store = new PostgresVoiceAgentsStore(instrumented as unknown as VoiceAgentsSql, async () => {
     sharedPgStores.delete(databaseUrl);
     await raw.close().catch(() => undefined);
     unregister();
@@ -634,12 +746,16 @@ export function createVoiceAgentsStore(opts: CreateVoiceAgentsStoreOptions = {})
   if (opts.store) return opts.store;
   if (opts.sql) return new PostgresVoiceAgentsStore(opts.sql);
   const env = opts.env ?? process.env;
-  if (opts.filePath && !opts.databaseUrl) {
+  const isHa = opts.ha ?? consoleHaEnabled(env);
+  if (!isHa && opts.filePath && !opts.databaseUrl) {
     return new FileVoiceAgentsStore(opts.filePath);
   }
   const databaseUrl = opts.databaseUrl?.trim() || resolveVoiceAgentsDatabaseUrl(env);
   if (databaseUrl) {
     return getOrCreateSharedPgStore(databaseUrl, env);
+  }
+  if (isHa) {
+    throw new HttpError(503, "voice agents database URL is required in console HA mode");
   }
   return new FileVoiceAgentsStore(opts.filePath ?? aisVoiceAgentsPath());
 }

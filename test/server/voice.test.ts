@@ -1231,11 +1231,16 @@ describe("voice console API", () => {
         agentsFilePath: join(dir, "agents.json"),
       });
 
-      // Initially empty
+      // Initially empty and unseeded
       const initialRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
       expect(initialRes.status).toBe(200);
-      const initialBody = (await initialRes.json()) as { agents: VoiceAgentRecord[]; backend: string };
+      const initialBody = (await initialRes.json()) as {
+        agents: VoiceAgentRecord[];
+        seeded: boolean;
+        backend: string;
+      };
       expect(initialBody.agents).toEqual([]);
+      expect(initialBody.seeded).toBe(false);
       expect(initialBody.backend).toBe("file");
 
       // Missing CSRF header on POST -> 403
@@ -1337,7 +1342,65 @@ describe("voice console API", () => {
       expect(await delRes.json()).toEqual({ ok: true, deleted: true });
 
       const afterDelRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
-      expect(((await afterDelRes.json()) as { agents: VoiceAgentRecord[] }).agents).toEqual([]);
+      const afterDelBody = (await afterDelRes.json()) as { agents: VoiceAgentRecord[]; seeded: boolean };
+      expect(afterDelBody.agents).toEqual([]);
+      expect(afterDelBody.seeded).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("POST and PUT /api/voice/agents reject invalid payloads and boundary inputs with HTTP 400", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-api-validation-"));
+    try {
+      const app = makeApp({
+        agentsFilePath: join(dir, "agents.json"),
+      });
+      const valid = {
+        id: "agent-valid",
+        name: "Valid Agent",
+        provider: "grok",
+        model: "grok-voice-realtime",
+        voice: "Eve",
+      };
+      const post = (payload: unknown) =>
+        app.request("/api/voice/agents", {
+          method: "POST",
+          headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+          body: JSON.stringify(payload),
+        });
+
+      // Prompt > 16,000 chars
+      expect((await post({ ...valid, customPrompt: "x".repeat(16_001) })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: "y".repeat(16_001) })).status).toBe(400);
+
+      // Invalid id in body and in PUT path
+      expect((await post({ ...valid, id: "../bad" })).status).toBe(400);
+      const badPut = await app.request("/api/voice/agents/..%2Fbad", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify(valid),
+      });
+      expect(badPut.status).toBe(400);
+
+      // NUL bytes in name, customPrompt, systemPrompt
+      expect((await post({ ...valid, name: "Bad\x00Name" })).status).toBe(400);
+      expect((await post({ ...valid, customPrompt: "Bad\x00Prompt" })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: "Bad\x00System" })).status).toBe(400);
+
+      // Invalid provider
+      expect((await post({ ...valid, provider: "anthropic" })).status).toBe(400);
+      expect((await post({ ...valid, provider: 123 })).status).toBe(400);
+
+      // Non-string / non-number optional fields must fail with 400 instead of being silently dropped
+      expect((await post({ ...valid, app: 123 })).status).toBe(400);
+      expect((await post({ ...valid, paletteId: ["ember"] })).status).toBe(400);
+      expect((await post({ ...valid, customPrompt: { text: "nope" } })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: 42 })).status).toBe(400);
+      expect((await post({ ...valid, color: 999 })).status).toBe(400);
+      expect((await post({ ...valid, t3EnvironmentId: true })).status).toBe(400);
+      expect((await post({ ...valid, t3ThreadId: [] })).status).toBe(400);
+      expect((await post({ ...valid, sortOrder: "first" })).status).toBe(400);
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }

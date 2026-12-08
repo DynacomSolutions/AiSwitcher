@@ -159,6 +159,16 @@ export function readLegacyLocalVoiceAgents(storage?: StorageLike | null): VoiceA
 }
 
 /** Offline read-only cache helpers. Never treated as the authoritative store. */
+export function hasVoiceAgentsCache(storage?: StorageLike | null): boolean {
+  const store = resolveStorage(storage);
+  if (!store) return false;
+  try {
+    return store.getItem(VOICE_AGENTS_CACHE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function readVoiceAgentsCache(storage?: StorageLike | null): VoiceAgentSlot[] {
   const store = resolveStorage(storage);
   if (!store) return [];
@@ -245,4 +255,67 @@ export async function migrateLocalVoiceAgents(opts: {
   const merged = Array.from(remoteById.values());
   writeVoiceAgentsCache(merged, store);
   return { agents: merged, migratedCount, failedIds };
+}
+
+export interface InitializeVoiceAgentsResult {
+  agents: VoiceAgentSlot[];
+  migratedCount: number;
+  seededDefaultsCount: number;
+  failedIds: string[];
+}
+
+/**
+ * Loads voice agents from the authoritative server response:
+ * 1. Migrates any legacy localStorage-only agents once.
+ * 2. When the server has never been seeded (`remoteSeeded === false`) and no
+ *    agents exist after migration, persists the starter defaults to the server
+ *    so editing one agent keeps the others and deleting all agents keeps the
+ *    roster empty across reloads.
+ */
+export async function initializeVoiceAgents(opts: {
+  remoteAgents: readonly VoiceAgentSlot[];
+  remoteSeeded: boolean;
+  defaultAgents: readonly VoiceAgentSlot[];
+  createAgent: (body: VoiceAgentUpsertBody) => Promise<VoiceAgentDto>;
+  storage?: StorageLike | null;
+}): Promise<InitializeVoiceAgentsResult> {
+  const store = resolveStorage(opts.storage);
+  const migrated = await migrateLocalVoiceAgents({
+    remoteAgents: opts.remoteAgents,
+    createAgent: opts.createAgent,
+    storage: store,
+  });
+
+  if (opts.remoteSeeded || migrated.agents.length > 0 || migrated.failedIds.length > 0) {
+    return {
+      agents: migrated.agents,
+      migratedCount: migrated.migratedCount,
+      seededDefaultsCount: 0,
+      failedIds: migrated.failedIds,
+    };
+  }
+
+  const seeded: VoiceAgentSlot[] = [];
+  const failedIds: string[] = [];
+  for (let idx = 0; idx < opts.defaultAgents.length; idx += 1) {
+    const starter = opts.defaultAgents[idx];
+    const body = agentSlotToUpsertBody({
+      ...starter,
+      sortOrder: typeof starter.sortOrder === "number" ? starter.sortOrder : idx,
+    });
+    try {
+      const saved = await opts.createAgent(body);
+      seeded.push(agentDtoToSlot(saved));
+    } catch {
+      failedIds.push(starter.id);
+    }
+  }
+
+  writeVoiceAgentsCache(seeded, store);
+  return {
+    agents: seeded,
+    migratedCount: migrated.migratedCount,
+    seededDefaultsCount: seeded.length,
+    failedIds,
+  };
 }
