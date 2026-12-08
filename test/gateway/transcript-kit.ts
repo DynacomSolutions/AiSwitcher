@@ -59,6 +59,7 @@ export class MemoryIndex implements TranscriptIndex {
   readonly nodes = new Map<string, NodeStateRow>();
   down = false;
   failCommits = 0;
+  metadataUpdates = 0;
   private nextId = 1;
 
   private check(): void {
@@ -84,7 +85,7 @@ export class MemoryIndex implements TranscriptIndex {
     this.check();
     let f = this.files.find((x) => x.node === node && x.tool === ref.tool && x.identity === ref.identity && x.projectKey === ref.projectKey && x.sessionId === ref.sessionId && x.generation === generation);
     if (!f) {
-      f = { id: this.nextId++, node, ...ref, generation, relPath, shippedBytes: 0, headSha256: null, headLen: 0, tailSha256: null, tailLen: 0, firstEventAtMs: null, lastEventAtMs: null, lastShippedAtMs: null, divergedAtMs: null, detectedProject: null, diverged: null };
+      f = { id: this.nextId++, node, ...ref, generation, relPath, shippedBytes: 0, headSha256: null, headLen: 0, tailSha256: null, tailLen: 0, firstEventAtMs: null, lastEventAtMs: null, lastShippedAtMs: null, divergedAtMs: null, detectedProject: null, metadataVersion: 0, diverged: null };
       this.files.push(f);
     }
     return { ...f };
@@ -109,8 +110,22 @@ export class MemoryIndex implements TranscriptIndex {
     if (part.firstEventAtMs !== null) f.firstEventAtMs = Math.min(f.firstEventAtMs ?? Infinity, part.firstEventAtMs);
     if (part.lastEventAtMs !== null) f.lastEventAtMs = Math.max(f.lastEventAtMs ?? 0, part.lastEventAtMs);
     if (!f.detectedProject && part.detectedProject) f.detectedProject = part.detectedProject;
+    if (part.metadataVersion !== undefined) f.metadataVersion = Math.max(f.metadataVersion ?? 0, part.metadataVersion);
     this.parts.set(fileId, [...(this.parts.get(fileId) ?? []), part]);
     return true;
+  }
+
+  async updateFileMetadata(
+    fileId: number,
+    meta: { firstEventAtMs: number | null; lastEventAtMs: number | null; detectedProject: string | null; metadataVersion: number },
+  ): Promise<void> {
+    this.check();
+    this.metadataUpdates += 1;
+    const f = this.files.find((x) => x.id === fileId)!;
+    if (meta.firstEventAtMs !== null) f.firstEventAtMs = Math.min(f.firstEventAtMs ?? Infinity, meta.firstEventAtMs);
+    if (meta.lastEventAtMs !== null) f.lastEventAtMs = Math.max(f.lastEventAtMs ?? 0, meta.lastEventAtMs);
+    if (!f.detectedProject && meta.detectedProject) f.detectedProject = meta.detectedProject;
+    f.metadataVersion = Math.max(f.metadataVersion ?? 0, meta.metadataVersion);
   }
 
   async markDiverged(fileId: number, reason: string): Promise<void> {

@@ -24,6 +24,8 @@ export interface TranscriptFileRow extends TranscriptRef {
   divergedAtMs: number | null;
   /** Lower-case `org/repo` detected from transcript contents when available (migration 0053). */
   detectedProject?: string | null;
+  /** Schema version of metadata extraction last run on this file (migration 0055). */
+  metadataVersion?: number;
 }
 
 export interface PartRecord {
@@ -45,6 +47,8 @@ export interface PartRecord {
   lastEventAtMs: number | null;
   /** Lower-case `org/repo` detected from this part's contents (persisted once on `ais_transcript_file`). */
   detectedProject?: string;
+  /** Schema version of metadata extraction applied when shipping this part (migration 0055). */
+  metadataVersion?: number;
 }
 
 export interface NodeProgress {
@@ -79,6 +83,11 @@ export interface TranscriptIndex {
    * nothing, when the cursor is not at `part.startOffset` any more. `head` sets the head hash of a first part.
    */
   commitPart(fileId: number, part: PartRecord, head: { sha256: string; len: number } | null): Promise<boolean>;
+  /** Backfills detected project and event timestamps on an already-shipped file without writing a new part. */
+  updateFileMetadata?(
+    fileId: number,
+    meta: { firstEventAtMs: number | null; lastEventAtMs: number | null; detectedProject: string | null; metadataVersion: number },
+  ): Promise<void>;
   markDiverged(fileId: number, reason: string): Promise<void>;
   /** Saves the progress of the node. `failuresDelta` adds to the failure count; `shippedNow` sets the last ship time. */
   saveNode(node: string, progress: NodeProgress, extra: { failuresDelta: number; lastError?: string; shippedNow: boolean }): Promise<void>;
@@ -109,11 +118,12 @@ function fileRow(r: Row): TranscriptFileRow {
     lastShippedAtMs: msOrNull(r.last_shipped_at),
     divergedAtMs: msOrNull(r.diverged_at),
     detectedProject: r.detected_project === null || r.detected_project === undefined ? null : String(r.detected_project),
+    metadataVersion: r.metadata_version === null || r.metadata_version === undefined ? 0 : num(r.metadata_version),
   };
 }
 
 const FILE_COLUMNS = `f.id, f.node, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.rel_path, f.shipped_bytes, f.head_sha256, f.head_len,
-  f.first_event_at, f.last_event_at, f.last_shipped_at, f.diverged_at, f.detected_project`;
+  f.first_event_at, f.last_event_at, f.last_shipped_at, f.diverged_at, f.detected_project, f.metadata_version`;
 
 export class PgTranscriptIndex implements TranscriptIndex {
   constructor(private readonly sql: SQL) {}
@@ -167,10 +177,12 @@ export class PgTranscriptIndex implements TranscriptIndex {
                 last_event_at = CASE WHEN $6::double precision IS NULL THEN last_event_at
                                      ELSE GREATEST(COALESCE(last_event_at, to_timestamp($6::double precision / 1000)), to_timestamp($6::double precision / 1000)) END,
                 detected_project = COALESCE(detected_project, $8),
+                metadata_version = GREATEST(metadata_version, COALESCE($9::integer, 0)),
+                metadata_updated_at = CASE WHEN $8::text IS NOT NULL AND detected_project IS NULL THEN now() ELSE metadata_updated_at END,
                 last_shipped_at = now()
           WHERE id = $1 AND shipped_bytes = $2
           RETURNING id`,
-        [fileId, part.startOffset, part.endOffset, head?.sha256 ?? null, part.firstEventAtMs, part.lastEventAtMs, head?.len ?? null, part.detectedProject ?? null],
+        [fileId, part.startOffset, part.endOffset, head?.sha256 ?? null, part.firstEventAtMs, part.lastEventAtMs, head?.len ?? null, part.detectedProject ?? null, part.metadataVersion ?? 0],
       )) as Row[];
       if (moved.length === 0) return false;
       await tx.unsafe(
@@ -200,6 +212,30 @@ export class PgTranscriptIndex implements TranscriptIndex {
       );
       return true;
     });
+  }
+
+  async updateFileMetadata(
+    fileId: number,
+    meta: { firstEventAtMs: number | null; lastEventAtMs: number | null; detectedProject: string | null; metadataVersion: number },
+  ): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE ais_transcript_file
+          SET first_event_at = CASE WHEN $2::double precision IS NULL THEN first_event_at
+                                    ELSE LEAST(COALESCE(first_event_at, to_timestamp($2::double precision / 1000)), to_timestamp($2::double precision / 1000)) END,
+              last_event_at = CASE WHEN $3::double precision IS NULL THEN last_event_at
+                                   ELSE GREATEST(COALESCE(last_event_at, to_timestamp($3::double precision / 1000)), to_timestamp($3::double precision / 1000)) END,
+              detected_project = COALESCE(detected_project, $4),
+              metadata_version = GREATEST(metadata_version, $5::integer),
+              metadata_updated_at = CASE
+                WHEN ($4::text IS NOT NULL AND detected_project IS NULL)
+                  OR ($2::double precision IS NOT NULL AND first_event_at IS NULL)
+                  OR ($3::double precision IS NOT NULL AND last_event_at IS NULL)
+                THEN now()
+                ELSE metadata_updated_at
+              END
+        WHERE id = $1`,
+      [fileId, meta.firstEventAtMs, meta.lastEventAtMs, meta.detectedProject, meta.metadataVersion],
+    );
   }
 
   async markDiverged(fileId: number, reason: string): Promise<void> {

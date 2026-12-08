@@ -547,4 +547,88 @@ describe("transcript shipper", () => {
     });
     expect(detectProjectFromTranscriptBytes("grok", new TextEncoder().encode(grokHistory))).toBe("acme/.cluster");
   });
+
+  test("extracts Kimi wire.jsonl agentsMdFiles, systemPrompt, and time ms, plus Grok array content blocks", () => {
+    const kimiWire = [
+      JSON.stringify({ type: "metadata", protocol_version: "1.5", created_at: 1_796_503_723_911 }),
+      JSON.stringify({
+        type: "changeNotifier.snapshot",
+        agentId: "main",
+        agentsMdFiles: { "/srv/repositories/.worktrees/Acme/t3-h-1234/Skyline/AGENTS.md": "abc" },
+      }),
+      JSON.stringify({ type: "usage.record", agentId: "main", time: 1_796_602_261_721 }),
+    ].join("\n");
+    expect(detectProjectFromTranscriptBytes("kimi", new TextEncoder().encode(kimiWire))).toBe("acme/skyline");
+    expect(eventTimes(kimiWire)).toEqual({
+      first: 1_796_503_723_911,
+      last: 1_796_602_261_721,
+    });
+
+    const kimiPromptOnly = JSON.stringify({
+      type: "profile.bind",
+      systemPrompt: "Working directory: /srv/repositories/Acme/PromptRepo\n",
+      time: 1_796_602_261_721,
+    });
+    expect(detectProjectFromTranscriptBytes("kimi", new TextEncoder().encode(kimiPromptOnly))).toBe("acme/promptrepo");
+
+    const grokArrayContent = JSON.stringify({
+      type: "user",
+      content: [{ type: "text", text: "<user_info>\nWorkspace Path: /srv/repositories/.worktrees/Acme/t3-h-abcd/GrokRepo\n</user_info>" }],
+    });
+    expect(detectProjectFromTranscriptBytes("grok", new TextEncoder().encode(grokArrayContent))).toBe("acme/grokrepo");
+  });
+
+  test("backfills detectedProject and event timestamps on already-shipped files without re-uploading parts", async () => {
+    const r = await root();
+    const kimiRel = "kimi/pool/sessions/wd_skyline_abc/session_1/agents/main/wire.jsonl";
+    const kimiBody =
+      [
+        JSON.stringify({ type: "metadata", protocol_version: "1.5", created_at: 1_796_503_723_911 }),
+        JSON.stringify({
+          type: "changeNotifier.snapshot",
+          agentsMdFiles: { "/srv/repositories/.worktrees/Acme/t3-h-1234/Skyline/AGENTS.md": "abc" },
+        }),
+        JSON.stringify({ type: "usage.record", time: 1_796_602_261_721 }),
+      ].join("\n") + "\n";
+    await writeRel(r, kimiRel, kimiBody);
+
+    const grokRel = "grok/dynacom/sessions/%2Fsrv%2Frepositories%2FAcme%2FGrokRepo/sess-1/chat_history.jsonl";
+    const grokBody =
+      JSON.stringify({
+        type: "user",
+        content: [{ type: "text", text: "<user_info>\nWorkspace Path: /srv/repositories/Acme/GrokRepo\n</user_info>" }],
+      }) + "\n";
+    await writeRel(r, grokRel, grokBody);
+
+    const { shipper, index, store } = make(r);
+    await shipper.scanOnce();
+    expect(store.puts).toHaveLength(2);
+
+    // Simulate pre-v0.5.228 shipped rows: full shippedBytes, but metadata_version=0 and NULL detected_project/timestamps.
+    for (const f of index.files) {
+      f.detectedProject = null;
+      f.firstEventAtMs = null;
+      f.lastEventAtMs = null;
+      f.metadataVersion = 0;
+    }
+    const { shipper: shipper2 } = make(r, index, store);
+    await shipper2.scanOnce();
+    // Zero new S3 uploads; both rows backfilled via lightweight updateFileMetadata.
+    expect(store.puts).toHaveLength(2);
+    expect(index.metadataUpdates).toBe(2);
+    const kimiRow = index.files.find((f) => f.tool === "kimi")!;
+    expect(kimiRow.detectedProject).toBe("acme/skyline");
+    expect(kimiRow.firstEventAtMs).toBe(1_796_503_723_911);
+    expect(kimiRow.lastEventAtMs).toBe(1_796_602_261_721);
+    expect(kimiRow.metadataVersion).toBe(1);
+    const grokRow = index.files.find((f) => f.tool === "grok")!;
+    expect(grokRow.detectedProject).toBe("acme/grokrepo");
+    expect(grokRow.firstEventAtMs).toBeGreaterThan(0);
+    expect(grokRow.lastEventAtMs).toBeGreaterThan(0);
+    expect(grokRow.metadataVersion).toBe(1);
+
+    // Next scan does not re-backfill already-upgraded rows.
+    await shipper2.scanOnce();
+    expect(index.metadataUpdates).toBe(2);
+  });
 });

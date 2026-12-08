@@ -46,7 +46,11 @@ const MAX_LINE_BYTES = MAX_PART_PLAIN_BYTES;
 /** Bytes of a part that the event time scan decodes at each end. */
 const TIME_WINDOW_BYTES = 64 * 1024;
 /** Bytes of a part that the project detector decodes when a file has no detected project yet. */
-const PROJECT_SCAN_BYTES = 128 * 1024;
+const PROJECT_SCAN_BYTES = 256 * 1024;
+/** Current transcript metadata extraction schema version (migration 0055). Bump to re-backfill already-shipped files. */
+export const TRANSCRIPT_METADATA_VERSION = 1;
+const MAX_EVENT_MS = 4_102_444_800_000;
+const validEventMs = (ms: number): number | null => (Number.isFinite(ms) && ms > 0 && ms < MAX_EVENT_MS ? ms : null);
 /** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */
 const PG_TIMEOUT_MS = 60_000;
 const MAX_RETRY_MS = 15 * 60_000;
@@ -119,7 +123,7 @@ export function safeError(err: unknown): string {
 
 const trackKey = (r: { tool: string; identity: string; projectKey: string; sessionId: string }): string => `${r.tool}\u0000${r.identity}\u0000${r.projectKey}\u0000${r.sessionId}`;
 
-/** The time of the first line that has a `timestamp`, `created_at`, `createdAt`, `updated_at`, `updatedAt`, or `ts`. */
+/** The time of the first line that has a `timestamp`, `created_at`, `createdAt`, `updated_at`, `updatedAt`, `ts`, or `time`. */
 function eventTimeOf(lines: string[]): number | null {
   for (const line of lines) {
     if (
@@ -128,7 +132,8 @@ function eventTimeOf(lines: string[]): number | null {
       !line.includes("\"createdAt\"") &&
       !line.includes("\"updated_at\"") &&
       !line.includes("\"updatedAt\"") &&
-      !line.includes("\"ts\"")
+      !line.includes("\"ts\"") &&
+      !line.includes("\"time\"")
     ) continue;
     try {
       const obj = JSON.parse(line) as {
@@ -138,10 +143,11 @@ function eventTimeOf(lines: string[]): number | null {
         updated_at?: unknown;
         updatedAt?: unknown;
         ts?: unknown;
+        time?: unknown;
       };
-      const t = obj.timestamp ?? obj.created_at ?? obj.createdAt ?? obj.updated_at ?? obj.updatedAt ?? obj.ts;
+      const t = obj.timestamp ?? obj.created_at ?? obj.createdAt ?? obj.updated_at ?? obj.updatedAt ?? obj.ts ?? obj.time;
       const ms = typeof t === "string" || typeof t === "number" ? new Date(t).getTime() : NaN;
-      if (Number.isFinite(ms) && ms > 0 && ms < 4_102_444_800_000) return ms;
+      if (Number.isFinite(ms) && ms > 0 && ms < MAX_EVENT_MS) return ms;
     } catch {
       // A torn or foreign line has no time.
     }
@@ -150,7 +156,7 @@ function eventTimeOf(lines: string[]): number | null {
 }
 
 const TRANSCRIPT_CWD_KEYS = ["cwd", "workingDirectory", "working_directory", "workdir", "workDir", "workspace", "workspacePath", "projectRoot", "repoRoot"] as const;
-const TRANSCRIPT_NESTED_KEYS = ["payload", "info", "meta", "metadata", "session", "context", "environment"] as const;
+const TRANSCRIPT_NESTED_KEYS = ["payload", "info", "meta", "metadata", "session", "context", "environment", "event"] as const;
 const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory"] as const;
 const CANONICAL_REPO_PATH_RE = /\/(?:\.worktrees\/[^./\s"'<>()`]+\/[^/\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*|repositories\/[^./\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*)/g;
 
@@ -210,10 +216,26 @@ function collectToolCallPaths(tc: unknown, toolCallCounts: Map<string, number>):
   }
 }
 
+function textStringsFromCandidate(raw: unknown): string[] {
+  if (typeof raw === "string") return raw.length > 0 ? [raw] : [];
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.length > 0) {
+      out.push(item);
+    } else if (item && typeof item === "object") {
+      const rec = item as { text?: unknown; content?: unknown };
+      if (typeof rec.text === "string" && rec.text.length > 0) out.push(rec.text);
+      else if (typeof rec.content === "string" && rec.content.length > 0) out.push(rec.content);
+    }
+  }
+  return out;
+}
+
 /**
  * Extracts a lower-case `org/repo` project label from the plaintext bytes of a transcript part, or undefined.
- * Priority: structured `cwd`/`project` fields, explicit workspace headers (`Working directory:`, `Active Workspaces:`, `<cwd>`),
- * and canonical repository paths in `tool_calls` args or unambiguous `content` paths.
+ * Priority: structured `cwd`/`project` fields, `agentsMdFiles` repo paths, explicit workspace headers (`Working directory:`,
+ * `Active Workspaces:`, `Workspace Path:`, `<cwd>`), and canonical repository paths in `tool_calls` args or unambiguous `content` paths.
  */
 export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Array): string | undefined {
   if (plain.byteLength === 0) return undefined;
@@ -233,6 +255,13 @@ export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Arra
     }
     const direct = projectFromStructuredEntry(entry);
     if (direct) return direct;
+    if (entry.agentsMdFiles && typeof entry.agentsMdFiles === "object" && !Array.isArray(entry.agentsMdFiles)) {
+      for (const filePath of Object.keys(entry.agentsMdFiles as Record<string, unknown>)) {
+        if (!filePath.startsWith("/")) continue;
+        const p = validProjectLabel(projectFromCwd(filePath));
+        if (p) return p;
+      }
+    }
     for (const nk of TRANSCRIPT_NESTED_KEYS) {
       const nested = entry[nk];
       if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
@@ -240,17 +269,31 @@ export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Arra
       if (found) return found;
     }
     const msg = entry.message && typeof entry.message === "object" && !Array.isArray(entry.message) ? (entry.message as Record<string, unknown>) : undefined;
-    const textCandidates = [entry.content, msg?.content, (entry.payload as { content?: unknown } | undefined)?.content];
-    for (const rawText of textCandidates) {
-      if (typeof rawText !== "string" || rawText.length === 0) continue;
-      const fromHeader = metadataFromSystemText(rawText).project;
-      if (fromHeader) return fromHeader;
-      for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
-        const p = validProjectLabel(projectFromCwd(m[0]));
-        if (p) contentProjects.add(p);
+    const ev = entry.event && typeof entry.event === "object" && !Array.isArray(entry.event) ? (entry.event as Record<string, unknown>) : undefined;
+    const textCandidates = [
+      entry.content,
+      entry.systemPrompt,
+      msg?.content,
+      (entry.payload as { content?: unknown } | undefined)?.content,
+      ev?.content,
+    ];
+    for (const candidate of textCandidates) {
+      for (const rawText of textStringsFromCandidate(candidate)) {
+        const fromHeader = metadataFromSystemText(rawText).project;
+        if (fromHeader) return fromHeader;
+        for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
+          const p = validProjectLabel(projectFromCwd(m[0]));
+          if (p) contentProjects.add(p);
+        }
       }
     }
-    const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : Array.isArray(msg?.tool_calls) ? msg.tool_calls : undefined;
+    const calls = Array.isArray(entry.tool_calls)
+      ? entry.tool_calls
+      : Array.isArray(msg?.tool_calls)
+        ? msg.tool_calls
+        : Array.isArray(ev?.tool_calls)
+          ? ev.tool_calls
+          : undefined;
     if (calls) {
       for (const tc of calls) collectToolCallPaths(tc, toolCallCounts);
     }
@@ -444,12 +487,19 @@ export class TranscriptShipper {
     return f.size - shipped;
   }
 
+  private needsMetadataBackfill(row: TranscriptFileRow | undefined): boolean {
+    if (!row || row.shippedBytes <= 0 || !this.o.index.updateFileMetadata) return false;
+    if ((row.metadataVersion ?? 0) >= TRANSCRIPT_METADATA_VERSION) return false;
+    return !row.detectedProject || row.firstEventAtMs === null || row.lastEventAtMs === null;
+  }
+
   private needsWork(f: TranscriptFile, t: number): boolean {
     const key = trackKey(f);
     const b = this.backoff.get(key);
     if (b && b.until > t) return false;
     const row = this.tracked.get(key)?.row;
     if (row && f.size < row.shippedBytes) return true; // shrank: a new generation ships
+    if (this.needsMetadataBackfill(row)) return true;
     const pending = this.pendingOf(f);
     if (pending > 0) {
       // A live file ships at most once per flush gap, unless a whole part is waiting. A file with no part yet ships at once.
@@ -525,6 +575,39 @@ export class TranscriptShipper {
         row = await this.pg(() => this.o.index.openFile(this.o.node, f, 0, f.relPath));
         this.tracked.set(key, { row });
       }
+      if (this.needsMetadataBackfill(row) && size > 0) {
+        const headBuf = await readAt(fh, 0, Math.min(size, PROJECT_SCAN_BYTES));
+        const headTimes = eventTimesOfBytes(headBuf);
+        let detectedProject = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, headBuf) : undefined;
+        let firstEventAtMs = row.firstEventAtMs === null ? headTimes.first : null;
+        let lastEventAtMs = row.lastEventAtMs === null ? headTimes.last : null;
+        if (size > PROJECT_SCAN_BYTES && (row.lastEventAtMs === null || (!row.detectedProject && !detectedProject))) {
+          const tailLen = Math.min(size, TIME_WINDOW_BYTES);
+          const tailBuf = await readAt(fh, size - tailLen, tailLen);
+          const tailTimes = eventTimesOfBytes(tailBuf);
+          if (row.lastEventAtMs === null && tailTimes.last !== null) lastEventAtMs = tailTimes.last;
+          if (!row.detectedProject && !detectedProject) detectedProject = detectProjectFromTranscriptBytes(f.tool, tailBuf);
+        }
+        const fallbackMs = validEventMs(mtimeMs);
+        if (row.firstEventAtMs === null && firstEventAtMs === null && fallbackMs !== null) firstEventAtMs = lastEventAtMs ?? fallbackMs;
+        if (row.lastEventAtMs === null && lastEventAtMs === null && fallbackMs !== null) lastEventAtMs = firstEventAtMs ?? fallbackMs;
+        await this.pg(() =>
+          this.o.index.updateFileMetadata!(row!.id, {
+            firstEventAtMs,
+            lastEventAtMs,
+            detectedProject: detectedProject ?? null,
+            metadataVersion: TRANSCRIPT_METADATA_VERSION,
+          }),
+        );
+        row = {
+          ...row,
+          firstEventAtMs: minNull(row.firstEventAtMs, firstEventAtMs),
+          lastEventAtMs: maxNull(row.lastEventAtMs, lastEventAtMs),
+          detectedProject: row.detectedProject ?? detectedProject ?? null,
+          metadataVersion: Math.max(row.metadataVersion ?? 0, TRANSCRIPT_METADATA_VERSION),
+        };
+        this.tracked.set(key, { row });
+      }
       const settled = this.now() - mtimeMs >= this.o.settleMs;
       let offset = row.shippedBytes;
       let parts = 0;
@@ -540,7 +623,11 @@ export class TranscriptShipper {
           const sealed = await sealPart(plain, this.o.recipient);
           await this.st(() => this.o.store.put(objectKey, sealed.stored));
           const times = eventTimesOfBytes(plain);
+          const fallbackMs = offset === 0 && end >= size && times.first === null && times.last === null ? validEventMs(mtimeMs) : null;
+          const firstEventAtMs = times.first ?? fallbackMs;
+          const lastEventAtMs = times.last ?? fallbackMs;
           const detectedProject: string | undefined = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, plain) : undefined;
+          const metadataVersion: number = offset === 0 ? TRANSCRIPT_METADATA_VERSION : (row.metadataVersion ?? 0);
           const tailLen = Math.min(HEAD_BYTES, plain.byteLength);
           const part: PartRecord = {
             startOffset: offset,
@@ -554,9 +641,10 @@ export class TranscriptShipper {
             tailSha256: sha256(plain.subarray(plain.byteLength - tailLen)),
             tailLen,
             objectKey,
-            firstEventAtMs: times.first,
-            lastEventAtMs: times.last,
+            firstEventAtMs,
+            lastEventAtMs,
             ...(detectedProject ? { detectedProject } : {}),
+            metadataVersion,
           };
           const head: { sha256: string; len: number } | null = row.headSha256 === null ? { sha256: sha256(plain.subarray(0, Math.min(HEAD_BYTES, plain.byteLength))), len: Math.min(HEAD_BYTES, plain.byteLength) } : null;
           const ok = await this.pg(() => this.o.index.commitPart(row!.id, part, head));
@@ -579,6 +667,7 @@ export class TranscriptShipper {
             firstEventAtMs: minNull(row.firstEventAtMs, part.firstEventAtMs),
             lastEventAtMs: maxNull(row.lastEventAtMs, part.lastEventAtMs),
             detectedProject: row.detectedProject ?? detectedProject ?? null,
+            metadataVersion: Math.max(row.metadataVersion ?? 0, metadataVersion),
             lastShippedAtMs: this.now(),
           };
           this.tracked.set(key, { row });
