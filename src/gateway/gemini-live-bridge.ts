@@ -18,12 +18,15 @@ import {
   encodeClientMessage,
   encodeGrpcFrame,
   encodeStreamVoiceLanguageServerReply,
+  encodeStreamVoiceLanguageServerResponse,
   encodeStreamVoiceMicAudio,
   encodeStreamVoiceSetup,
   encodeStreamVoiceUserTranscript,
   GrpcFrameSplitter,
   STREAM_VOICE_BACKEND_LOCAL,
   STREAM_VOICE_FAILURE_REASON_NAME,
+  STREAM_VOICE_LS_METHOD,
+  STREAM_VOICE_LS_METHOD_NAME,
   STREAM_VOICE_STATE,
 } from "./gemini-live-proto.ts";
 import { pickIdentity } from "./select.ts";
@@ -119,6 +122,12 @@ export interface GeminiLiveSession {
   pendingClientFrames: Uint8Array[];
   /** Total byte length of buffered client frames while connecting. */
   pendingClientBytes: number;
+  /** Last upstream HTTP/2 `:status` header observed on this session. */
+  h2Status?: number;
+  /** Bounded non-secret list of `VoiceServerMessage` frame kinds received from upstream. */
+  receivedFrameTypes: string[];
+  /** Bounded non-secret list of `LanguageServerCall` method names received from upstream. */
+  lsCallMethods: string[];
   /** True once session summary has been logged. */
   logged: boolean;
   /** Active timeout handle while awaiting `setup` or `setupComplete`. */
@@ -231,6 +240,9 @@ function logSessionMetadata(
       ...(grpcStatus !== undefined ? { grpcStatus } : {}),
       ...(errorCategory ? { errorCategory } : {}),
       ...(grpcDetail ? { grpcDetail } : {}),
+      ...(s.h2Status !== undefined ? { h2Status: s.h2Status } : {}),
+      ...(s.receivedFrameTypes.length > 0 ? { receivedFrameTypes: s.receivedFrameTypes } : {}),
+      ...(s.lsCallMethods.length > 0 ? { lsCallMethods: s.lsCallMethods } : {}),
     }),
   );
 }
@@ -343,19 +355,6 @@ function extractSetupVoice(setupObj: Record<string, unknown>): string {
   return typeof raw === "string" && raw.trim() ? raw.trim() : "Zephyr";
 }
 
-function extractSetupInstructions(setupObj: Record<string, unknown>): string | undefined {
-  const sys = (setupObj.systemInstruction ?? setupObj.system_instruction) as Record<string, unknown> | undefined;
-  const parts = Array.isArray(sys?.parts) ? sys.parts : [];
-  const texts: string[] = [];
-  for (const part of parts) {
-    if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-      const t = (part as { text: string }).text.trim();
-      if (t) texts.push(t);
-    }
-  }
-  return texts.length > 0 ? texts.join("\n") : undefined;
-}
-
 function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Array {
   const setupObj =
     typeof setupMsg.setup === "object" && setupMsg.setup !== null && !Array.isArray(setupMsg.setup)
@@ -367,12 +366,15 @@ function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Arr
     sampleRateHertz: 16_000,
     playbackSpeed: 1.0,
     sendsUserTranscript: false,
+    runtimeEnvironment: {
+      host: "antigravity_app",
+      binary: "antigravity",
+      os: "linux",
+    },
     clientVersion: GEMINI_LIVE_STREAM_VOICE_VERSION,
     languageServerVersion: GEMINI_LIVE_STREAM_VOICE_VERSION,
     backend: STREAM_VOICE_BACKEND_LOCAL,
     callId: randomUUID(),
-    agentName: "Gemini Live",
-    personaInstructions: extractSetupInstructions(setupObj),
   });
   return encodeGrpcFrame(payload);
 }
@@ -573,6 +575,8 @@ export function createGeminiLiveSession(
     phase: "awaiting-setup",
     pendingClientFrames: [],
     pendingClientBytes: 0,
+    receivedFrameTypes: [],
+    lsCallMethods: [],
     logged: false,
   };
 }
@@ -738,6 +742,10 @@ function attemptUpstreamStream(
 
     const origin = s.options.endpoint ?? GEMINI_LIVE_UPSTREAM_ORIGIN;
     const splitter = new GrpcFrameSplitter();
+    s.h2Status = undefined;
+    s.receivedFrameTypes = [];
+    s.lsCallMethods = [];
+    const maxDiagnosticEntries = 32;
     let settled = false;
     let established = false;
     let headerGrpcStatus: number | undefined;
@@ -866,6 +874,9 @@ function attemptUpstreamStream(
 
     stream.on("response", (headers) => {
       headerHttpStatus = typeof headers[":status"] === "number" ? headers[":status"] : Number(headers[":status"]);
+      if (Number.isFinite(headerHttpStatus)) {
+        s.h2Status = headerHttpStatus;
+      }
       headerGrpcStatus = parseGrpcStatus(headers);
       const rawMsg = headers["grpc-message"];
       if (rawMsg !== undefined) {
@@ -923,11 +934,38 @@ function attemptUpstreamStream(
             return;
           }
 
-          if (sv.languageServerCall && !sv.languageServerCall.isCancel && !stream.writableEnded && !stream.destroyed) {
-            try {
-              stream.write(encodeGrpcFrame(encodeStreamVoiceLanguageServerReply(sv.languageServerCall.callId, 0)));
-            } catch {
-              // ignore write error on closing stream
+          for (const ft of sv.frameTypes) {
+            if (s.receivedFrameTypes.length < maxDiagnosticEntries) {
+              s.receivedFrameTypes.push(ft);
+            }
+          }
+
+          if (sv.languageServerCall) {
+            const method = sv.languageServerCall.method;
+            const methodName = sv.languageServerCall.isCancel
+              ? "CANCEL"
+              : method !== undefined
+                ? (STREAM_VOICE_LS_METHOD_NAME[method] ?? `METHOD_${method}`)
+                : "METHOD_UNSPECIFIED";
+            if (s.lsCallMethods.length < maxDiagnosticEntries) {
+              s.lsCallMethods.push(methodName);
+            }
+            if (!stream.writableEnded && !stream.destroyed) {
+              try {
+                if (sv.languageServerCall.isCancel) {
+                  // gRPC CANCELLED (1) cleanly closes a cancelled server-streaming call.
+                  stream.write(encodeGrpcFrame(encodeStreamVoiceLanguageServerReply(sv.languageServerCall.callId, 1, "cancelled")));
+                } else if (method === STREAM_VOICE_LS_METHOD.STREAM_AGENT_STATE_UPDATES) {
+                  // Server-streaming RPC: send an initial empty update and keep the call open until cancelled.
+                  stream.write(encodeGrpcFrame(encodeStreamVoiceLanguageServerResponse(sv.languageServerCall.callId)));
+                } else {
+                  // Unary RPC: send a response message before the OK end status to satisfy gRPC unary semantics.
+                  stream.write(encodeGrpcFrame(encodeStreamVoiceLanguageServerResponse(sv.languageServerCall.callId)));
+                  stream.write(encodeGrpcFrame(encodeStreamVoiceLanguageServerReply(sv.languageServerCall.callId, 0)));
+                }
+              } catch {
+                // ignore write error on closing stream
+              }
             }
           }
 
@@ -993,6 +1031,9 @@ function attemptUpstreamStream(
                     : GRPC_UNAVAILABLE;
               finishError(grpcCode, detail);
               return;
+            }
+            if (sv.status?.state === STREAM_VOICE_STATE.STARTING) {
+              clearReadyGraceTimer();
             }
             const ready =
               sv.status?.state === STREAM_VOICE_STATE.LISTENING ||

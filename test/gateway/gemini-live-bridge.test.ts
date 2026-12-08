@@ -1126,6 +1126,13 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
                 }),
               ),
             );
+            stream.write(
+              encodeGrpcFrame(
+                encodeStreamVoiceResponse({
+                  languageServerCall: { callId: 100, method: 5 },
+                }),
+              ),
+            );
             stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
           } else if (req.micAudio || req.userTranscript) {
             stream.write(
@@ -1228,9 +1235,24 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(svRequests[0]!.setup?.clientVersion).toBe("2.39.0");
     expect(svRequests[0]!.setup?.languageServerVersion).toBe("2.39.0");
     expect(svRequests[0]!.setup?.backend).toBe(STREAM_VOICE_BACKEND_LOCAL);
-    expect(svRequests[0]!.setup?.personaInstructions).toBe("Be helpful.");
+    expect(svRequests[0]!.setup?.runtimeEnvironment).toEqual({
+      host: "antigravity_app",
+      binary: "antigravity",
+      os: "linux",
+    });
+    expect(svRequests[0]!.setup?.agentName).toBeUndefined();
+    expect(svRequests[0]!.setup?.personaInstructions).toBeUndefined();
     expect(svRequests[0]!.setup?.hostedOnProxy).toBeUndefined();
-    expect(svRequests.some((r) => r.languageServerReply?.callId === 99)).toBe(true);
+    // STREAM_AGENT_STATE_UPDATES (method 1) stays open after sending an empty response (no end).
+    const streamReplies = svRequests.filter((r) => r.languageServerReply?.callId === 99);
+    expect(streamReplies).toHaveLength(1);
+    expect(streamReplies[0]!.languageServerReply?.response).toEqual(new Uint8Array(0));
+    expect(streamReplies[0]!.languageServerReply?.hasEnd).toBeUndefined();
+    // Unary GET_CASCADE_MODEL_CONFIG_DATA (method 5) sends response then OK end.
+    const unaryReplies = svRequests.filter((r) => r.languageServerReply?.callId === 100);
+    expect(unaryReplies).toHaveLength(2);
+    expect(unaryReplies[0]!.languageServerReply?.response).toEqual(new Uint8Array(0));
+    expect(unaryReplies[1]!.languageServerReply?.hasEnd).toBe(true);
     expect(svRequests.some((r) => r.micAudio && r.micAudio.byteLength === 4 && r.micSeq === 1)).toBe(true);
 
     expect(received[0]).toEqual({ setupComplete: {} });
@@ -1446,6 +1468,77 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
         })
         .find((entry) => entry?.event === "gemini_live_permission_denied");
       expect(permLog?.errorCategory).toBe("location");
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  test("StreamVoice logs non-secret h2Status, receivedFrameTypes, and lsCallMethods on pre-setup failure", async () => {
+    const token = { value: "" };
+    streamHandler = (stream) => {
+      const splitter = new GrpcFrameSplitter();
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          if (!req.setup) continue;
+          stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+          stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.STARTING } })));
+          stream.write(
+            encodeGrpcFrame(
+              encodeStreamVoiceResponse({
+                languageServerCall: { callId: 7, method: 5 },
+              }),
+            ),
+          );
+          stream.write(
+            encodeGrpcFrame(
+              encodeStreamVoiceResponse({
+                status: { state: STREAM_VOICE_STATE.FAILED, failureReason: 7, message: "Something went wrong" },
+              }),
+            ),
+          );
+          stream.end();
+        }
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const logs: string[] = [];
+    const logSpy = spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map((a) => String(a)).join(" "));
+    });
+    try {
+      const g = await boot(token, { app: { target: { kind: "pin", identity: "alpha" } } });
+      const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+        "x-goog-api-key": token.value,
+      });
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        ws.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }));
+      });
+      ws.send(JSON.stringify({ setup: { model: GEMINI_LIVE_NATIVE_VOICE_MODEL } }));
+      const closeEvent = await closed;
+
+      expect(closeEvent.code).toBe(1013);
+      expect(closeEvent.reason).toContain("Something went wrong");
+
+      const summaryLog = logs
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return undefined;
+          }
+        })
+        .find((entry) => entry?.event === "gemini_live");
+      expect(summaryLog?.grpcStatus).toBe(14);
+      expect(summaryLog?.grpcDetail).toBe("Something went wrong");
+      expect(summaryLog?.h2Status).toBe(200);
+      expect(summaryLog?.receivedFrameTypes).toEqual([
+        "status:STARTING",
+        "ls_call:GET_CASCADE_MODEL_CONFIG_DATA",
+        "status:FAILED:OTHER",
+      ]);
+      expect(summaryLog?.lsCallMethods).toEqual(["GET_CASCADE_MODEL_CONFIG_DATA"]);
     } finally {
       logSpy.mockRestore();
     }
