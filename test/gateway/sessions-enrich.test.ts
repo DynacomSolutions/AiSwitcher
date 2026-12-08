@@ -176,8 +176,8 @@ describe("enrichment loop", () => {
     const { store, objects, enricher, metrics, clock } = setup({ concurrency: 1 });
     const a = claudeLines(6, "a");
     const b = claudeLines(6, "b");
-    const fa = store.add("claude", "projects/x/a.jsonl", await storeParts(objects, keys.recipient, "fa", a, 2), 1);
-    const fb = store.add("claude", "projects/x/b.jsonl", await storeParts(objects, keys.recipient, "fb", b, 2), 2);
+    const fa = store.add("claude", "projects/x/a.jsonl", await storeParts(objects, keys.recipient, "fa", a, 2), 2);
+    const fb = store.add("claude", "projects/x/b.jsonl", await storeParts(objects, keys.recipient, "fb", b, 2), 1);
     // The second file dies after its first part was read (a crash between reading and writing).
     objects.failAfter = { reads: 4, error: new PartReadError("fetch", "connection reset") };
     const r1 = await enricher.runOnce();
@@ -280,12 +280,97 @@ describe("enrichment loop", () => {
     const { store, objects, enricher } = setup();
     const p = await storeParts(objects, keys.recipient, "f1", ['{"id":"t","thread_name":"x"}'], 1);
     const index = store.add("codex", "session_index.jsonl", p);
-    const grok = store.add("grok", "x/y.jsonl", p);
+    const unknown = store.add("unknown-tool", "x/y.jsonl", p);
     await enricher.runOnce();
     expect(objects.reads).toEqual([]);
     expect(index.indexedBytes).toBe(index.parts[0]!.endOffset);
     // The fake queue (like the SQL) does not list kinds without an indexer.
-    expect(grok.indexedBytes).toBe(0);
+    expect(unknown.indexedBytes).toBe(0);
+  });
+
+  test("enrichQueue processes newest ingest first ahead of older backlog", async () => {
+    const { store, objects, make } = setup({ batchFiles: 1, concurrency: 1 });
+    const older = store.add("claude", "projects/x/old.jsonl", await storeParts(objects, keys.recipient, "old", claudeLines(2, "old"), 2), 100);
+    const newer = store.add("claude", "projects/x/new.jsonl", await storeParts(objects, keys.recipient, "new", claudeLines(2, "new"), 2), 200);
+    const enricher = make();
+    const r1 = await enricher.runOnce();
+    expect(r1.enriched).toBe(1);
+    expect(r1.more).toBe(true);
+    expect(newer.indexedBytes).toBeGreaterThan(0);
+    expect(older.indexedBytes).toBe(0);
+    const r2 = await enricher.runOnce();
+    expect(r2.enriched).toBe(1);
+    expect(older.indexedBytes).toBeGreaterThan(0);
+  });
+
+  test("indexes cwd and project for all providers (gemini, kimi, grok, zai, opencode, subq, pi)", async () => {
+    const { store, objects, enricher } = setup();
+    const cases: Array<{ kind: string; relPath: string; lines: string[]; expectedProject: string; expectedCwd: string }> = [
+      {
+        kind: "gemini",
+        relPath: "sessions/b/g1.jsonl",
+        lines: [JSON.stringify({ timestamp: "2026-12-07T10:00:00Z", workspaceRoot: "/srv/repositories/.worktrees/acme/t3-h-12345678/gemini-app", role: "user", content: "hi" })],
+        expectedProject: "acme/gemini-app",
+        expectedCwd: "/srv/repositories/.worktrees/acme/t3-h-12345678/gemini-app",
+      },
+      {
+        kind: "kimi",
+        relPath: "sessions/k1/agents/main/wire.jsonl",
+        lines: [JSON.stringify({ type: "turn.prompt", workDir: "/srv/repositories/acme/kimi-app", input: [{ type: "text", text: "fix bug" }] })],
+        expectedProject: "acme/kimi-app",
+        expectedCwd: "/srv/repositories/acme/kimi-app",
+      },
+      {
+        kind: "grok",
+        relPath: "sessions/%2Fsrv%2Frepositories%2F.worktrees%2Facme%2Ftask-2%2Fgrok-app/sess-g1/chat_history.jsonl",
+        lines: [JSON.stringify({ role: "user", content: "hello" })],
+        expectedProject: "acme/grok-app",
+        expectedCwd: "/srv/repositories/.worktrees/acme/task-2/grok-app",
+      },
+      {
+        kind: "zai",
+        relPath: "sessions/z1.jsonl",
+        lines: [JSON.stringify({ metadata: { directory: "/srv/repositories/acme/zai-app" }, role: "user", content: "deploy" })],
+        expectedProject: "acme/zai-app",
+        expectedCwd: "/srv/repositories/acme/zai-app",
+      },
+      {
+        kind: "opencode",
+        relPath: "sessions/oc1.jsonl",
+        lines: [JSON.stringify({ context: { projectRoot: "/srv/repositories/.worktrees/acme/.base/oc-app" }, role: "user", content: "refactor" })],
+        expectedProject: "acme/oc-app",
+        expectedCwd: "/srv/repositories/.worktrees/acme/.base/oc-app",
+      },
+      {
+        kind: "subq",
+        relPath: "sessions/sq1.jsonl",
+        lines: [JSON.stringify({ payload: { cwd: "/srv/repositories/acme/subq-app/src" }, role: "assistant", model: "model-s-1", content: "ok" })],
+        expectedProject: "acme/subq-app",
+        expectedCwd: "/srv/repositories/acme/subq-app/src",
+      },
+      {
+        kind: "pi",
+        relPath: "sessions/--srv-repositories-acme-pi-app--/2026-12-07_pi1.jsonl",
+        lines: [JSON.stringify({ type: "session", id: "pi1", cwd: "/srv/repositories/acme/pi-app", timestamp: "2026-12-07T10:00:00Z" })],
+        expectedProject: "acme/pi-app",
+        expectedCwd: "/srv/repositories/acme/pi-app",
+      },
+    ];
+    const files = [];
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i]!;
+      files.push({
+        c,
+        f: store.add(c.kind, c.relPath, await storeParts(objects, keys.recipient, `mp${i}`, c.lines, 2), i + 1),
+      });
+    }
+    const r = await enricher.runOnce();
+    expect(r.errors).toBe(0);
+    expect(r.enriched).toBe(cases.length);
+    for (const { c, f } of files) {
+      expect(f.fields?.project).toBe(c.expectedProject);
+      expect(f.fields?.cwd).toBe(c.expectedCwd);
+    }
   });
 
   test("Codex rollouts are indexed too", async () => {

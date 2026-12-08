@@ -5,6 +5,7 @@ import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { buildLedgerProjects } from "../../src/server/gateway-projects.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { UsageRow } from "../../src/gateway/types.ts";
 
@@ -206,10 +207,44 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect(sum("acme/recorded", "inputTokens")).toBe(30);
     expect(sum("acme/other", "inputTokens")).toBe(2);
     expect(sum("acme/app", "inputTokens")).toBe(3);
-    // 11:15 sees two projects (acme/widget and acme/other): ambiguous. bob has no file. codex has no cwd. Both repros stay unattributed.
+    // 11:15 sees two projects (acme/widget and acme/other): ambiguous. bob has no file. codex has no cwd. Repro 1 and Repro 2 stay unattributed.
     expect(sum("", "inputTokens")).toBe(50 + 60 + 70 + 80 + 90);
     expect(body.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(1 + 2 + 3 + 10 + 20 + 30 + 40 + 50 + 60 + 70 + 80 + 90);
     expect(body.rows.reduce((n, r) => n + r.requests, 0)).toBe(12);
     expect(body.rows.reduce((n, r) => n + r.estCostUsd, 0)).toBe(3 + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9);
+  });
+
+  test("multi-provider attribution populates Projects, Repos, and Orgs across all 8 providers", async () => {
+    const { inner } = await admin([
+      row("2026-12-06T10:00:00.000Z", { provider: "claude", sessionKey: "s-claude", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:01:00.000Z", { provider: "codex", sessionKey: "s-codex", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:02:00.000Z", { provider: "gemini", sessionKey: "s-gemini", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:03:00.000Z", { provider: "kimi", sessionKey: "s-kimi", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:04:00.000Z", { provider: "grok", sessionKey: "s-grok", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:05:00.000Z", { provider: "zai", sessionKey: "s-zai", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:06:00.000Z", { provider: "opencode", sessionKey: "s-opencode", inputTokens: 10, estCostUsd: 1 }),
+      row("2026-12-06T10:07:00.000Z", { provider: "subq", sessionKey: "s-subq", inputTokens: 10, estCostUsd: 1 }),
+    ]);
+    inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: "-srv-repositories--worktrees-Acme-t3-h-c85424e64164-ClaudeRepo", sessionId: "s-claude", firstEventAt: "2026-12-06T10:00:00Z", lastEventAt: "2026-12-06T10:30:00Z" });
+    inner.putSessionProject("codex", "s-codex", { cwd: "/srv/repositories/.worktrees/Acme/task-1/CodexRepo" });
+    inner.putSessionProject("gemini", "s-gemini", { cwd: "/srv/repositories/BetaOrg/GeminiRepo/src" });
+    inner.putSessionProject("kimi", "s-kimi", { cwd: "/srv/repositories/BetaOrg/KimiRepo" });
+    inner.putArchiveFile({ tool: "grok", identity: "alice", projectKey: "%2Fsrv%2Frepositories%2F.worktrees%2FGammaOrg%2Ftask-2%2FGrokRepo", sessionId: "s-grok", firstEventAt: "2026-12-06T10:00:00Z", lastEventAt: "2026-12-06T10:30:00Z" });
+    inner.putSessionProject("zai", "s-zai", { cwd: "/srv/repositories/.worktrees/GammaOrg/.base/ZaiRepo" });
+    inner.putSessionProject("opencode", "s-opencode", { cwd: "/srv/repositories/DeltaOrg/OpencodeRepo" });
+    inner.putArchiveFile({ tool: "subq", identity: "alice", projectKey: "DeltaOrg/SubqRepo", sessionId: "s-subq", firstEventAt: "2026-12-06T10:00:00Z", lastEventAt: "2026-12-06T10:30:00Z" });
+
+    const view = (await inner.usageProjectsDaily({}, "UTC"))!;
+    const api = buildLedgerProjects(view);
+    expect(api.rows).toHaveLength(8);
+    const byProvider = new Map(api.rows.map((r) => [r.provider, r]));
+    expect(byProvider.get("claude")).toMatchObject({ project: "acme/clauderepo", repo: "acme/clauderepo", org: "acme" });
+    expect(byProvider.get("codex")).toMatchObject({ project: "acme/codexrepo", repo: "acme/codexrepo", org: "acme" });
+    expect(byProvider.get("gemini")).toMatchObject({ project: "betaorg/geminirepo", repo: "betaorg/geminirepo", org: "betaorg" });
+    expect(byProvider.get("kimi")).toMatchObject({ project: "betaorg/kimirepo", repo: "betaorg/kimirepo", org: "betaorg" });
+    expect(byProvider.get("grok")).toMatchObject({ project: "gammaorg/grokrepo", repo: "gammaorg/grokrepo", org: "gammaorg" });
+    expect(byProvider.get("zai")).toMatchObject({ project: "gammaorg/zairepo", repo: "gammaorg/zairepo", org: "gammaorg" });
+    expect(byProvider.get("opencode")).toMatchObject({ project: "deltaorg/opencoderepo", repo: "deltaorg/opencoderepo", org: "deltaorg" });
+    expect(byProvider.get("subq")).toMatchObject({ project: "deltaorg/subqrepo", repo: "deltaorg/subqrepo", org: "deltaorg" });
   });
 });

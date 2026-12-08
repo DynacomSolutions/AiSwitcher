@@ -89,6 +89,10 @@ export function classifyTranscript(relPath: string): TranscriptRef | undefined {
     const agent = rest[agents + 1]!;
     return { tool, identity, projectKey: NO_PROJECT, sessionId: agent === "main" ? session : `${session}/${agent}` };
   }
+  if (tool === "gemini" || tool === "subq") {
+    if (rest[0] !== "sessions" || rest.length !== 3) return undefined;
+    return { tool, identity, projectKey: rest[1]!, sessionId: stem(file) };
+  }
   return undefined;
 }
 
@@ -122,6 +126,8 @@ const WALK_DIRS: Record<string, readonly string[]> = {
   pi: ["sessions"],
   grok: ["sessions"],
   kimi: ["sessions"],
+  gemini: ["sessions"],
+  subq: ["sessions"],
 };
 
 async function subdirs(path: string): Promise<string[]> {

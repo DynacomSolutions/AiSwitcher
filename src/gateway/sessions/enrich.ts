@@ -1,4 +1,4 @@
-import { advanceSessionIndex, IndexOffsetError, isUsableIndexState, type IndexedKind, type SessionIndexState } from "../../cli/sessions/indexer.ts";
+import { advanceSessionIndex, IndexOffsetError, isIndexedKind, isUsableIndexState, type SessionIndexState } from "../../cli/sessions/indexer.ts";
 import { linesOfText } from "../../cli/sessions/lines.ts";
 import { decodePart, PartReadError, type PartSource } from "./part-reader.ts";
 import type { EnrichBacklog, EnrichCandidate, EnrichWrite, SessionPartRow } from "./session-store.ts";
@@ -79,7 +79,6 @@ export interface EnrichPassResult {
 const MIB = 1024 * 1024;
 const NOT_RAN: EnrichPassResult = { ran: false, enriched: 0, errors: 0, bytes: 0, more: false };
 
-const isIndexedKind = (k: string): k is IndexedKind => k === "claude" || k === "codex";
 /** Files that hold no transcript lines: the Codex thread name list is read by another step. */
 const isSidecar = (relPath: string): boolean => (relPath.split("/").pop() ?? relPath) === "session_index.jsonl";
 

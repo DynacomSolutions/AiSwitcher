@@ -59,6 +59,7 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/Org-A/task-1/Repo-X/src")).toBe("org-a/repo-x");
     expect(projectLabelFromSession("", "/srv/repositories/.worktrees/Org-A/.base/Repo-X")).toBe("org-a/repo-x");
     expect(projectLabelFromSession(undefined, "/srv/repositories/Org-A/Repo-X")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession(undefined, "/srv/Projects/repositories/Org-A/Repo-X/src")).toBe("org-a/repo-x");
   });
 
   test("projectLabelFromSession rejects invalid project shapes and non-repository folders", () => {
@@ -68,6 +69,8 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession("a/b/c/d", null)).toBeUndefined();
     expect(projectLabelFromSession(null, "/srv/repositories/.data/org-a/repo-x")).toBeUndefined();
     expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/org-a/task-1")).toBeUndefined();
+    expect(projectLabelFromSession(null, "/workspace/Org-A/Repo-X/src")).toBeUndefined();
+    expect(projectLabelFromSession(null, "/srv/projects/Org-A/Repo-X")).toBeUndefined();
     expect(projectLabelFromSession(null, "/var/work/scratch")).toBeUndefined();
     expect(projectLabelFromSession(null, null)).toBeUndefined();
   });
@@ -75,8 +78,9 @@ describe("session-based project attribution helpers", () => {
   test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes and joins ais_session_file on distinct missing keys", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^/]+/[^/]+/[^/]+'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("workspaces?");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, ap.project, wp.project, '')");
   });
 });

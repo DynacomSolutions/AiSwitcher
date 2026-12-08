@@ -59,6 +59,11 @@ export function checkChunk(covered: number, chunk: IndexChunk): void {
 /** A label as the tree shows it: one line, at most 72 characters. Empty text gives "". */
 export const label = truncateLabel;
 
+const LABEL_SEGMENT = /^(?!\.)[A-Za-z0-9._-]{1,100}$/;
+
+const validPair = (org: string | undefined, repo: string | undefined): string | null =>
+  org && repo && LABEL_SEGMENT.test(org) && LABEL_SEGMENT.test(repo) ? `${org}/${repo}` : null;
+
 /**
  * `org/repo` from a working folder of the repository layout: a task worktree
  * (`.../.worktrees/<org>/<task>/<repo>`, also `.base`) or a mirror or clone
@@ -69,15 +74,11 @@ export function projectFromCwd(cwd: string | null | undefined): string | null {
   const parts = cwd.split("/").filter((part) => part !== "");
   const wt = parts.indexOf(".worktrees");
   if (wt !== -1) {
-    const org = parts[wt + 1];
-    const repo = parts[wt + 3];
-    return org && repo ? `${org}/${repo}` : null;
+    return validPair(parts[wt + 1], parts[wt + 3]);
   }
   const repos = parts.indexOf("repositories");
   if (repos !== -1) {
-    const org = parts[repos + 1];
-    const repo = parts[repos + 2];
-    return org && repo && !org.startsWith(".") ? `${org}/${repo}` : null;
+    return validPair(parts[repos + 1], parts[repos + 2]);
   }
   return null;
 }

@@ -1,14 +1,37 @@
 import { advanceClaudeIndex, claudeIndexFields, type ClaudeIndexState } from "./claude-indexer.ts";
 import { advanceCodexIndex, codexIndexFields, type CodexIndexState } from "./codex-indexer.ts";
+import {
+  advanceGenericIndex,
+  GENERIC_INDEXED_KINDS,
+  genericIndexFields,
+  type GenericIndexedKind,
+  type GenericIndexState,
+} from "./generic-indexer.ts";
 import type { IndexChunk, SessionIndexFields } from "./indexer-shared.ts";
 
 export { IndexOffsetError, projectFromCwd, type IndexChunk, type SessionIndexFields } from "./indexer-shared.ts";
 export { advanceClaudeIndex, claudeIndexFields, claudeRefsFromPath, newClaudeIndexState, type ClaudeIndexState } from "./claude-indexer.ts";
 export { advanceCodexIndex, codexIndexFields, codexRefFromPath, newCodexIndexState, type CodexIndexState } from "./codex-indexer.ts";
+export {
+  advanceGenericIndex,
+  cwdFromRelPath,
+  GENERIC_INDEXED_KINDS,
+  genericIndexFields,
+  newGenericIndexState,
+  type GenericIndexedKind,
+  type GenericIndexState,
+} from "./generic-indexer.ts";
 
 /** The `scan_state` column: the state of the indexer of the file's kind. */
-export type SessionIndexState = ClaudeIndexState | CodexIndexState;
+export type SessionIndexState = ClaudeIndexState | CodexIndexState | GenericIndexState;
 export type IndexedKind = SessionIndexState["kind"];
+
+/** All session kinds supported by the incremental enrichment indexers. */
+export const INDEXED_KINDS = ["claude", "codex", ...GENERIC_INDEXED_KINDS] as const satisfies readonly IndexedKind[];
+
+const INDEXED_KIND_SET = new Set<string>(INDEXED_KINDS);
+
+export const isIndexedKind = (kind: string): kind is IndexedKind => INDEXED_KIND_SET.has(kind);
 
 export interface IndexStep {
   state: SessionIndexState;
@@ -36,6 +59,10 @@ export function advanceSessionIndex(
     const state = advanceClaudeIndex(prev as ClaudeIndexState | null, chunk, relPath);
     return { state, fields: claudeIndexFields(state) };
   }
-  const state = advanceCodexIndex(prev as CodexIndexState | null, chunk, relPath);
-  return { state, fields: codexIndexFields(state) };
+  if (kind === "codex") {
+    const state = advanceCodexIndex(prev as CodexIndexState | null, chunk, relPath);
+    return { state, fields: codexIndexFields(state) };
+  }
+  const state = advanceGenericIndex(kind as GenericIndexedKind, prev as GenericIndexState | null, chunk, relPath);
+  return { state, fields: genericIndexFields(state) };
 }
