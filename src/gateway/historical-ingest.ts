@@ -81,6 +81,20 @@ export interface TranscriptExtractInput {
   knownProjects?: Iterable<string>;
   /** Exclusive upper bound (ms since epoch): events with `ts >= cutoffMs` are skipped. */
   cutoffMs?: number;
+  /**
+   * Optional per-provider exclusive upper bound (ms since epoch) for multi-provider transcripts
+   * such as `pi`. When both `cutoffMs` and `cutoffForProvider(provider)` return a timestamp,
+   * the earlier bound applies.
+   */
+  cutoffForProvider?: (provider: GatewayProvider) => number | undefined;
+}
+
+function effectiveCutoffMs(input: TranscriptExtractInput, provider: GatewayProvider): number | undefined {
+  const perProvider = input.cutoffForProvider?.(provider);
+  if (input.cutoffMs !== undefined && perProvider !== undefined) {
+    return Math.min(input.cutoffMs, perProvider);
+  }
+  return perProvider ?? input.cutoffMs;
 }
 
 const nonNegInt = (v: unknown): number =>
@@ -221,9 +235,10 @@ function extractClaude(input: TranscriptExtractInput, fileProject: string | null
     }
   }
 
+  const cutoff = effectiveCutoffMs(input, "claude");
   const out: HistoricalUsageEvent[] = [];
   for (const r of recs) {
-    if (input.cutoffMs !== undefined && r.tsMs >= input.cutoffMs) continue;
+    if (cutoff !== undefined && r.tsMs >= cutoff) continue;
     const ev = makeEvent({
       tsMs: r.tsMs,
       provider: "claude",
@@ -244,6 +259,7 @@ function extractClaude(input: TranscriptExtractInput, fileProject: string | null
 }
 
 function extractCodex(input: TranscriptExtractInput, fileProject: string | null): HistoricalUsageEvent[] {
+  const cutoff = effectiveCutoffMs(input, "codex");
   const out: HistoricalUsageEvent[] = [];
   let model: string | null = null;
   let currentProject: string | null = fileProject;
@@ -286,7 +302,7 @@ function extractCodex(input: TranscriptExtractInput, fileProject: string | null)
       const tsMs = parseTimestampMs(parsed.timestamp);
       if (tsMs === undefined) continue;
       const eventIdx = idx++;
-      if (input.cutoffMs !== undefined && tsMs >= input.cutoffMs) continue;
+      if (cutoff !== undefined && tsMs >= cutoff) continue;
 
       const rawInput = nonNegInt(usage.input_tokens);
       const cached = Math.min(nonNegInt(usage.cached_input_tokens), rawInput);
@@ -337,10 +353,11 @@ function extractKimi(input: TranscriptExtractInput, fileProject: string | null):
     }
   }
 
+  const cutoff = effectiveCutoffMs(input, "kimi");
   const out: HistoricalUsageEvent[] = [];
   for (const step of steps) {
     if (!step.counts || !Number.isFinite(step.end)) continue;
-    if (input.cutoffMs !== undefined && step.end >= input.cutoffMs) continue;
+    if (cutoff !== undefined && step.end >= cutoff) continue;
     const ev = makeEvent({
       tsMs: step.end,
       provider: "kimi",
@@ -392,7 +409,8 @@ function extractPi(input: TranscriptExtractInput, fileProject: string | null): H
     seen.add(dedupeKey);
 
     const eventIdx = idx++;
-    if (input.cutoffMs !== undefined && tsMs >= input.cutoffMs) continue;
+    const cutoff = effectiveCutoffMs(input, provider);
+    if (cutoff !== undefined && tsMs >= cutoff) continue;
 
     const usage = msg.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : {};
     const costObj = usage.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>) : {};
@@ -423,6 +441,7 @@ function extractGenericJsonl(
   input: TranscriptExtractInput,
   fileProject: string | null,
 ): HistoricalUsageEvent[] {
+  const cutoff = effectiveCutoffMs(input, provider);
   const out: HistoricalUsageEvent[] = [];
   let idx = 0;
 
@@ -442,7 +461,8 @@ function extractGenericJsonl(
     if (!usageMeta && !usage) continue;
 
     const eventIdx = idx++;
-    if (input.cutoffMs !== undefined && tsMs >= input.cutoffMs) continue;
+    const cutoff = effectiveCutoffMs(input, provider);
+    if (cutoff !== undefined && tsMs >= cutoff) continue;
 
     let inputTokens = 0;
     let outputTokens = 0;

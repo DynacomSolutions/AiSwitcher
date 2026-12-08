@@ -8,7 +8,7 @@ import {
 } from "./historical-ingest.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
-import type { UsageHistoryStored } from "./types.ts";
+import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 /** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
@@ -95,12 +95,15 @@ async function loadKnownProjects(sql: SQL): Promise<string[]> {
   return rows.map((r) => String(Object.values(r)[0] ?? "")).filter((s) => s !== "");
 }
 
-async function loadLiveIdentityCutoffs(sql: SQL): Promise<Map<string, number>> {
-  const rows = (await sql`
-    SELECT provider, identity, min(ts) AS first_ts
-    FROM gateway_usage
-    WHERE app <> ${HISTORICAL_INGEST_APP}
-    GROUP BY provider, identity`) as CutoffRow[];
+async function loadLiveIdentityCutoffs(sql: SQL, statementMs: number): Promise<Map<string, number>> {
+  const rows = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    return (await tx`
+      SELECT provider, identity, min(ts) AS first_ts
+      FROM gateway_usage
+      WHERE app <> ${HISTORICAL_INGEST_APP}
+      GROUP BY provider, identity`) as CutoffRow[];
+  });
   const out = new Map<string, number>();
   for (const r of rows) {
     const ms = toMs(r.first_ts);
@@ -207,7 +210,7 @@ async function readTranscriptText(
 
 async function reconcileHistoryPass(
   sql: SQL,
-  liveCutoffs: ReadonlyMap<string, number>,
+  getLiveCutoffs: () => Promise<Map<string, number>>,
   statementMs: number,
   lockMs: number,
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
@@ -223,6 +226,8 @@ async function reconcileHistoryPass(
   const doneBySource = new Map(done.map((r) => [r.source, toIso(r.generation)]));
   const needsWork = latest.some((r) => doneBySource.get(r.source) !== toIso(r.generation));
   if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
+
+  const liveCutoffs = await getLiveCutoffs();
 
   const historyRows = (await sql`
     SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
@@ -297,8 +302,15 @@ export async function ingestHistoricalUsageBatch(
   const lockMs = opts.lockTimeoutMs ?? HISTORICAL_INGEST_LOCK_TIMEOUT_MS;
   const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
 
-  const liveCutoffs = await loadLiveIdentityCutoffs(sql);
-  const historyPass = await reconcileHistoryPass(sql, liveCutoffs, statementMs, lockMs);
+  let cachedLiveCutoffs: Map<string, number> | undefined;
+  const getLiveCutoffs = async (): Promise<Map<string, number>> => {
+    if (!cachedLiveCutoffs) {
+      cachedLiveCutoffs = await loadLiveIdentityCutoffs(sql, statementMs);
+    }
+    return cachedLiveCutoffs;
+  };
+
+  const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, statementMs, lockMs);
   if (historyPass.skipped) {
     return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
   }
@@ -345,7 +357,8 @@ export async function ingestHistoricalUsageBatch(
   }
 
   const fileIds = batch.map((f) => f.id);
-  const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
+  const [liveCutoffs, knownProjects, sessionCutoffs, allParts] = await Promise.all([
+    getLiveCutoffs(),
     loadKnownProjects(sql),
     loadLiveSessionCutoffs(sql, [...new Set(batch.map((f) => f.session_id).filter(Boolean))]),
     sql`
@@ -386,11 +399,12 @@ export async function ingestHistoricalUsageBatch(
       prepared.push({ file, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
       continue;
     }
-    const idCutoff = liveCutoffs.get(`${file.tool}\u0000${file.identity}`);
-    const sessCutoff = sessionCutoffs.get(`${file.tool}\u0000${file.session_id}`);
-    let cutoffMs: number | undefined;
-    if (idCutoff !== undefined && sessCutoff !== undefined) cutoffMs = Math.min(idCutoff, sessCutoff);
-    else cutoffMs = idCutoff ?? sessCutoff;
+    const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
+      const idCutoff = liveCutoffs.get(`${provider}\u0000${file.identity}`);
+      const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_id}`);
+      if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
+      return idCutoff ?? sessCutoff;
+    };
 
     const events = extractHistoricalTranscriptEvents({
       tool: file.tool,
@@ -400,7 +414,7 @@ export async function ingestHistoricalUsageBatch(
       detectedProject: file.detected_project,
       text: read.text,
       knownProjects,
-      ...(cutoffMs !== undefined ? { cutoffMs } : {}),
+      cutoffForProvider,
     });
     const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
     prepared.push({ file, shippedBytes, status: "done", error: null, project, events });

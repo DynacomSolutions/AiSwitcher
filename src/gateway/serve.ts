@@ -86,7 +86,7 @@ import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
 import { FIRST_PASS, runUsageRestoreTick, SECOND_PASS, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
-import { ingestHistoricalUsageBatch, type HistoricalIngestArchive } from "./historical-ingest-pg.ts";
+import { ingestHistoricalUsageBatch, type HistoricalIngestArchive, type HistoricalIngestResult } from "./historical-ingest-pg.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
 import type { GatewayStore } from "./store.ts";
@@ -2337,46 +2337,15 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     toolsRollupTicks += 1;
     // Ingest pre-gateway historical transcripts and non-transcript host history into gateway_usage in bounded batches
     // before the project rollup runs, so newly ingested days are immediately rolled up into gateway_usage_projects_daily.
-    if (!hooks.openStore && ledger.depth <= 100) {
-      try {
-        const hist = await ingestHistoricalUsageBatch(sharedSql, historicalArchive ? { archive: historicalArchive } : {});
-        behind = behind || hist.behind || hist.skipped;
-        if (hist.filesProcessed > 0 || hist.eventsInserted > 0 || hist.historyEventsInserted > 0) {
-          console.info(JSON.stringify({
-            event: "historical_usage_ingest",
-            filesProcessed: hist.filesProcessed,
-            eventsInserted: hist.eventsInserted,
-            historyEventsInserted: hist.historyEventsInserted,
-            minInsertedTs: hist.minInsertedTs,
-            behind: hist.behind,
-          }));
-        }
-      } catch (err) {
-        console.warn(`gateway: historical usage ingest failed, the next tick retries (${describe(err)})`);
-      }
-    }
-    // Stored rows without a cost get one first (cost-backfill-pg.ts): a few windows per tick, never long enough to stall the rollups below.
     try {
-      const costs = await store.backfillCosts(wide ? { wide: true } : {});
-      behind = costs.behind;
-      if (costs.updated > 0 || costs.repriced > 0 || costs.stillUnpriced.length > 0) {
-        console.warn(JSON.stringify({ event: "cost_backfill", updated: costs.updated, repriced: costs.repriced, stillUnpriced: costs.stillUnpriced }));
-      }
-    } catch (err) {
-      console.warn(`gateway: cost backfill failed, the next tick retries (${describe(err)})`);
-    }
-    try {
-      behind = behind || (await store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {})).behind;
-    } catch (err) {
-      console.warn(`gateway: tool rollup failed, the next tick retries (${describe(err)})`);
-    }
-    // The project rollup (migration 0036) shares the tick and the zone. A failure of one pass never stops the other.
-    try {
-      const projects = await store.rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {});
-      // A pass that lost the lock reports "skipped", not "done": run again soon.
-      behind = behind || projects.behind || projects.skipped;
-    } catch (err) {
-      console.warn(`gateway: project rollup failed, the next tick retries (${describe(err)})`);
+      behind = await runToolsRollupPasses({
+        ...(!hooks.openStore && ledger.depth <= 100
+          ? { runHistorical: () => ingestHistoricalUsageBatch(sharedSql, historicalArchive ? { archive: historicalArchive } : {}) }
+          : {}),
+        backfillCosts: () => store.backfillCosts(wide ? { wide: true } : {}),
+        rollupToolsDaily: () => store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {}),
+        rollupProjectsDaily: () => store.rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {}),
+      });
     } finally {
       toolsRollupRunning = false;
     }
@@ -2633,4 +2602,65 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     },
     ready: isReady,
   };
+}
+
+export interface ToolsRollupPassDeps {
+  runHistorical?: () => Promise<HistoricalIngestResult>;
+  backfillCosts: () => Promise<{ behind: boolean; updated: number; repriced: number; stillUnpriced: readonly unknown[] }>;
+  rollupToolsDaily: () => Promise<{ behind: boolean }>;
+  rollupProjectsDaily: () => Promise<{ behind: boolean; skipped: boolean }>;
+  info?: (msg: string) => void;
+  warn?: (msg: string) => void;
+}
+
+/**
+ * Runs the bounded background passes for one rollup tick (historical ingest, cost backfill,
+ * daily tools rollup, and daily projects rollup) and returns whether any pass remains behind.
+ */
+export async function runToolsRollupPasses(deps: ToolsRollupPassDeps): Promise<boolean> {
+  const info = deps.info ?? console.info;
+  const warn = deps.warn ?? console.warn;
+  let behind = false;
+  if (deps.runHistorical) {
+    try {
+      const hist = await deps.runHistorical();
+      behind = behind || hist.behind || hist.skipped;
+      if (hist.filesProcessed > 0 || hist.eventsInserted > 0 || hist.historyEventsInserted > 0) {
+        info(JSON.stringify({
+          event: "historical_usage_ingest",
+          filesProcessed: hist.filesProcessed,
+          eventsInserted: hist.eventsInserted,
+          historyEventsInserted: hist.historyEventsInserted,
+          minInsertedTs: hist.minInsertedTs,
+          behind: hist.behind,
+        }));
+      }
+    } catch (err) {
+      warn(`gateway: historical usage ingest failed, the next tick retries (${describe(err)})`);
+    }
+  }
+  // Stored rows without a cost get one first (cost-backfill-pg.ts): a few windows per tick, never long enough to stall the rollups below.
+  try {
+    const costs = await deps.backfillCosts();
+    behind = behind || costs.behind;
+    if (costs.updated > 0 || costs.repriced > 0 || costs.stillUnpriced.length > 0) {
+      warn(JSON.stringify({ event: "cost_backfill", updated: costs.updated, repriced: costs.repriced, stillUnpriced: costs.stillUnpriced }));
+    }
+  } catch (err) {
+    warn(`gateway: cost backfill failed, the next tick retries (${describe(err)})`);
+  }
+  try {
+    behind = behind || (await deps.rollupToolsDaily()).behind;
+  } catch (err) {
+    warn(`gateway: tool rollup failed, the next tick retries (${describe(err)})`);
+  }
+  // The project rollup (migration 0036) shares the tick and the zone. A failure of one pass never stops the other.
+  try {
+    const projects = await deps.rollupProjectsDaily();
+    // A pass that lost the lock reports "skipped", not "done": run again soon.
+    behind = behind || projects.behind || projects.skipped;
+  } catch (err) {
+    warn(`gateway: project rollup failed, the next tick retries (${describe(err)})`);
+  }
+  return behind;
 }

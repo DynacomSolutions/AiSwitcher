@@ -6,6 +6,7 @@ import {
   HISTORICAL_INGEST_APP,
 } from "../../src/gateway/historical-ingest.ts";
 import { ingestHistoricalUsageBatch } from "../../src/gateway/historical-ingest-pg.ts";
+import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
 import { rollupSource, planRollupRange } from "../../src/gateway/usage-rollup.ts";
@@ -244,6 +245,59 @@ describe("historical usage transcript extraction", () => {
     expect(events).toHaveLength(1);
     expect(events[0]!.project).toBeNull();
   });
+
+  test("pi turns enforce per-provider cutoffs independently for claude and codex", () => {
+    const piLines = [
+      // anthropic -> claude: before claude cutoff -> kept
+      JSON.stringify({
+        type: "message",
+        id: "c1",
+        timestamp: "2026-10-10T10:00:00.000Z",
+        message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5-20250929", usage: { input: 500, output: 100 } },
+      }),
+      // anthropic -> claude: at claude cutoff -> skipped
+      JSON.stringify({
+        type: "message",
+        id: "c2",
+        timestamp: "2026-10-20T00:00:00.000Z",
+        message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5-20250929", usage: { input: 500, output: 100 } },
+      }),
+      // openai -> codex: after claude cutoff, but before codex cutoff -> kept
+      JSON.stringify({
+        type: "message",
+        id: "o1",
+        timestamp: "2026-10-25T12:00:00.000Z",
+        message: { role: "assistant", provider: "openai", model: "gpt-5.2-codex", usage: { input: 800, output: 200 } },
+      }),
+      // openai -> codex: after codex cutoff -> skipped
+      JSON.stringify({
+        type: "message",
+        id: "o2",
+        timestamp: "2026-11-05T00:00:00.000Z",
+        message: { role: "assistant", provider: "openai", model: "gpt-5.2-codex", usage: { input: 800, output: 200 } },
+      }),
+    ].join("\n") + "\n";
+
+    const cutoffs: Record<string, number> = {
+      claude: Date.parse("2026-10-20T00:00:00.000Z"),
+      codex: Date.parse("2026-11-01T00:00:00.000Z"),
+    };
+    const events = extractHistoricalTranscriptEvents({
+      tool: "pi",
+      identity: "acct-a",
+      sessionId: "pi-sess-cutoffs",
+      projectKey: "--srv-repositories-acme-ergon--",
+      knownProjects: ["acme/ergon"],
+      text: piLines,
+      cutoffForProvider: (provider) => cutoffs[provider],
+    });
+
+    expect(events).toHaveLength(2);
+    expect(events.map((e) => ({ provider: e.provider, ts: e.ts }))).toEqual([
+      { provider: "claude", ts: "2026-10-10T10:00:00.000Z" },
+      { provider: "codex", ts: "2026-10-25T12:00:00.000Z" },
+    ]);
+  });
 });
 
 describe("non-transcript host history reconciliation", () => {
@@ -306,11 +360,19 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
     const insertedKeys = new Set<string>();
     const fileState = new Map<string, { generation: number; shipped_bytes: number }>();
     const rewound: { to: string | null } = { to: null };
+    let liveCutoffScans = 0;
+    let liveCutoffInsideTx = false;
+    let liveCutoffHadStatementTimeout = false;
 
     const makeSql = (): SQL => {
+      let inTx = false;
+      let txHadStatementTimeout = false;
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
         if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+          liveCutoffScans += 1;
+          liveCutoffInsideTx = inTx;
+          liveCutoffHadStatementTimeout = txHadStatementTimeout;
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
         }
         if (text.includes("FROM gateway_usage_history")) return [];
@@ -372,8 +434,20 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
           return handler(first as TemplateStringsArray, ...rest);
         },
         {
-          unsafe: async () => [],
-          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+          unsafe: async (stmt: string) => {
+            if (inTx && stmt.includes("SET LOCAL statement_timeout")) txHadStatementTimeout = true;
+            return [];
+          },
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => {
+            inTx = true;
+            txHadStatementTimeout = false;
+            try {
+              return await cb(fn as unknown as SQL);
+            } finally {
+              inTx = false;
+              txHadStatementTimeout = false;
+            }
+          },
         },
       );
       return fn as unknown as SQL;
@@ -385,12 +459,147 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
     expect(first.eventsInserted).toBe(1);
     expect(first.minInsertedTs).toBe("2026-06-15T08:00:00.000Z");
     expect(rewound.to).toBe("2026-06-15T08:00:00.000Z");
+    expect(liveCutoffScans).toBe(1);
+    expect(liveCutoffInsideTx).toBe(true);
+    expect(liveCutoffHadStatementTimeout).toBe(true);
 
-    // Second run is completely idempotent (0 files processed, 0 duplicates)
+    // Second run is completely idempotent (0 files processed, 0 duplicates) and skips live cutoff scan when idle
     const second = await ingestHistoricalUsageBatch(sql, { archive: { objects, ageIdentity } });
     expect(second.filesProcessed).toBe(0);
     expect(second.eventsInserted).toBe(0);
     expect(insertedKeys.size).toBe(1);
+    expect(liveCutoffScans).toBe(1);
+  });
+
+  test("ingestHistoricalUsageBatch enforces per-provider liveCutoffs and sessionCutoffs on pi transcripts", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+    const piText = [
+      // claude turn before sessionCutoff (2026-10-15) -> kept
+      JSON.stringify({
+        type: "message",
+        id: "pi-c1",
+        timestamp: "2026-10-10T08:00:00.000Z",
+        message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5-20250929", usage: { input: 1000, output: 200 } },
+      }),
+      // claude turn at sessionCutoff (2026-10-15, earlier than liveCutoff 2026-11-01) -> skipped
+      JSON.stringify({
+        type: "message",
+        id: "pi-c2",
+        timestamp: "2026-10-15T00:00:00.000Z",
+        message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4-5-20250929", usage: { input: 1000, output: 200 } },
+      }),
+      // codex turn before liveCutoff (2026-10-20) -> kept
+      JSON.stringify({
+        type: "message",
+        id: "pi-o1",
+        timestamp: "2026-10-18T08:00:00.000Z",
+        message: { role: "assistant", provider: "openai", model: "gpt-5.2-codex", usage: { input: 2000, output: 300 } },
+      }),
+      // codex turn after liveCutoff (2026-10-20) -> skipped
+      JSON.stringify({
+        type: "message",
+        id: "pi-o2",
+        timestamp: "2026-10-22T08:00:00.000Z",
+        message: { role: "assistant", provider: "openai", model: "gpt-5.2-codex", usage: { input: 2000, output: 300 } },
+      }),
+    ].join("\n") + "\n";
+    const plain = new TextEncoder().encode(piText);
+    const sealed = await sealPart(plain, recipient);
+    const objectKey = "pi/acct-a/proj/sess-pi/0-end.jsonl.gz.age";
+    const objects = {
+      get: async (key: string) => (key === objectKey ? sealed.stored : undefined),
+    };
+
+    const insertedRows: Array<{ provider: string; ts: string; historical_key: string }> = [];
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+          return [
+            { provider: "claude", identity: "acct-a", first_ts: "2026-11-01T00:00:00.000Z" },
+            { provider: "codex", identity: "acct-a", first_ts: "2026-10-20T00:00:00.000Z" },
+          ];
+        }
+        if (text.includes("FROM gateway_usage_history")) return [];
+        if (text.includes("FROM ais_transcript_file f")) {
+          return [{
+            id: "202",
+            tool: "pi",
+            identity: "acct-a",
+            project_key: "--srv-repositories-acme-ergon--",
+            session_id: "sess-pi",
+            generation: 0,
+            shipped_bytes: plain.byteLength,
+            detected_project: "acme/ergon",
+          }];
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) return [];
+        if (text.includes("session_key = ANY")) {
+          return [
+            { provider: "claude", session_key: "sess-pi", first_ts: "2026-10-15T00:00:00.000Z" },
+          ];
+        }
+        if (text.includes("FROM ais_transcript_part")) {
+          return [{
+            file_id: "202",
+            start_offset: 0,
+            end_offset: plain.byteLength,
+            plain_bytes: plain.byteLength,
+            object_bytes: sealed.stored.byteLength,
+            sha256: sha256Hex(plain),
+            stored_sha256: sealed.storedSha256,
+            encrypted: true,
+            object_key: objectKey,
+          }];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as Array<{ provider: string; ts: string; historical_key: string }>;
+          insertedRows.push(...rows);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const res = await ingestHistoricalUsageBatch(makeSql(), { archive: { objects, ageIdentity } });
+    expect(res.filesProcessed).toBe(1);
+    expect(res.eventsInserted).toBe(2);
+    expect(insertedRows.map((r) => ({ provider: r.provider, ts: r.ts }))).toEqual([
+      { provider: "claude", ts: "2026-10-10T08:00:00.000Z" },
+      { provider: "codex", ts: "2026-10-18T08:00:00.000Z" },
+    ]);
+  });
+
+  test("runToolsRollupPasses keeps behind=true when hist.behind is true and costs.behind is false", async () => {
+    const behind = await runToolsRollupPasses({
+      runHistorical: async () => ({
+        filesProcessed: 10,
+        eventsInserted: 50,
+        historyEventsInserted: 0,
+        minInsertedTs: "2026-06-01T00:00:00.000Z",
+        behind: true,
+        skipped: false,
+      }),
+      backfillCosts: async () => ({ behind: false, updated: 0, repriced: 0, stillUnpriced: [] }),
+      rollupToolsDaily: async () => ({ behind: false }),
+      rollupProjectsDaily: async () => ({ behind: false, skipped: false }),
+      info: () => {},
+      warn: () => {},
+    });
+    expect(behind).toBe(true);
   });
 
   test("SQL rollup queries exclude historical-ingest from live usage while projects rollup includes it safely", () => {
