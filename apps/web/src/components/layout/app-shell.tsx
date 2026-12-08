@@ -150,7 +150,7 @@ function Sidebar() {
   const status = useStatusQuery();
 
   return (
-    <aside className="bg-sidebar sticky top-14 hidden h-[calc(100vh-3.5rem)] w-60 shrink-0 flex-col border-r md:flex">
+    <aside className="bg-sidebar sticky top-14 hidden h-[calc(100dvh-3.5rem)] w-60 shrink-0 flex-col border-r md:flex">
       <NavList />
       <div className="space-y-1 border-t p-4 text-xs text-muted-foreground">
         <p>Loopback console for AiProfileSwitcher</p>
@@ -169,11 +169,11 @@ export function AppShell() {
   const fullBleed = pathname === "/voice" || pathname.startsWith("/voice/");
   return (
     <TooltipProvider>
-      <div className="flex min-h-full flex-col">
+      <div className={cn("flex flex-col", fullBleed ? "h-dvh overflow-hidden" : "min-h-full")}>
         <TopBar />
-        <div className="flex min-h-0 flex-1">
+        <div className={cn("flex min-h-0 flex-1", fullBleed && "overflow-hidden")}>
           <Sidebar />
-          <main className={cn("min-w-0 flex-1", fullBleed ? "h-[calc(100vh-3.5rem)] overflow-hidden p-0" : "p-4 md:p-6")}>
+          <main className={cn("min-w-0 flex-1", fullBleed ? "flex min-h-0 flex-col overflow-hidden p-0" : "p-4 md:p-6")}>
             <Outlet />
           </main>
         </div>
