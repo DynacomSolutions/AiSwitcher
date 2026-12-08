@@ -281,7 +281,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     held.push(line);
     flushHeld();
   };
-  const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log }));
+  const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
   const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}) });
 
   return new Promise<number>((resolve) => {
@@ -581,6 +581,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         await write(Buffer.from(ids.map((id) => `${JSON.stringify({ jsonrpc: "2.0", id, error: { code: TURN_FAILED_CODE, message, data } })}\n`).join(""), "utf8"));
       }
       sealed = true;
+      await limit?.flush();
       finish(code);
     }
 

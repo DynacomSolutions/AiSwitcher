@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, LimitSnoozer, mcpCaller, RESUME_DELAY_MS, RESUME_PROMPT, resetFromRetryDelay, resetFromText, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
+import { endpointFromEnv, endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, LimitSnoozer, mcpCaller, RESUME_DELAY_MS, RESUME_PROMPT, resetFromRetryDelay, resetFromText, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { AcpRelay, type TurnFailure } from "../../src/acp/relay.ts";
 
 const NOW = Date.parse("2026-11-20T12:00:00Z");
@@ -51,6 +51,17 @@ describe("endpointFromServers", () => {
   test("other servers give nothing", () => {
     expect(endpointFromServers([{ name: "other", url: "http://x", headers: [] }])).toBeUndefined();
     expect(endpointFromServers(undefined)).toBeUndefined();
+  });
+  test("plain-object headers/env, key/value pairs, httpUrl, and record mcpServers give the endpoint", () => {
+    expect(endpointFromServers([{ name: "t3-code", url: EP.url, headers: { Authorization: EP.authorization } }])).toEqual(EP);
+    expect(endpointFromServers([{ name: "t3-code", httpUrl: EP.url, headers: [{ key: "Authorization", value: EP.authorization }] }])).toEqual(EP);
+    expect(endpointFromServers([{ name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: { T3_ACP_MCP_ENDPOINT: EP.url, T3_ACP_MCP_AUTHORIZATION: EP.authorization } }])).toEqual(EP);
+    expect(endpointFromServers({ "t3-code": { url: EP.url, headers: { authorization: EP.authorization } } })).toEqual(EP);
+  });
+  test("endpointFromEnv reads T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION", () => {
+    expect(endpointFromEnv({ T3_ACP_MCP_ENDPOINT: EP.url, T3_ACP_MCP_AUTHORIZATION: EP.authorization })).toEqual(EP);
+    expect(endpointFromEnv({ T3_ACP_MCP_ENDPOINT: EP.url })).toBeUndefined();
+    expect(endpointFromEnv(undefined)).toBeUndefined();
   });
 });
 
@@ -373,5 +384,110 @@ describe("mcpCaller", () => {
       return b.id === undefined ? new Response("", { status: 202 }) : Response.json({ jsonrpc: "2.0", id: b.id, result: b.method === "tools/call" ? { isError: true } : {} });
     };
     await expect(mcpCaller(f as never).call(EP, "t", {})).rejects.toThrow("tool t");
+  });
+  test("deferred tool falls back to tool_call on JSON-RPC unknown-tool error or isError text", async () => {
+    for (const mode of ["rpc", "isError"] as const) {
+      const toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+      const f = async (_u: string, init: { body: string }) => {
+        const b = JSON.parse(init.body) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        if (b.id === undefined) return new Response("", { status: 202 });
+        if (b.method === "initialize") return Response.json({ jsonrpc: "2.0", id: b.id, result: {} }, { headers: { "mcp-session-id": "m2" } });
+        if (b.method === "tools/call") {
+          toolCalls.push({ name: b.params!.name!, arguments: b.params!.arguments! });
+          if (b.params?.name === "schedule_task") {
+            return mode === "rpc"
+              ? Response.json({ jsonrpc: "2.0", id: b.id, error: { code: -32602, message: "Unknown tool: schedule_task" } })
+              : Response.json({ jsonrpc: "2.0", id: b.id, result: { isError: true, content: [{ type: "text", text: "Unknown tool: schedule_task; use tool_call" }] } });
+          }
+          if (b.params?.name === "tool_call") {
+            return Response.json({ jsonrpc: "2.0", id: b.id, result: { content: [{ type: "text", text: JSON.stringify({ result: { scheduledTask: { scheduledTaskId: "task-9", boundThreadId: "thread-9" } } }) }] } });
+          }
+        }
+        return Response.json({ jsonrpc: "2.0", id: b.id, result: {} });
+      };
+      const data = await mcpCaller(f as never).call(EP, "schedule_task", { schedule: { type: "once", runAt: RESET } });
+      expect(toolCalls).toEqual([
+        { name: "schedule_task", arguments: { schedule: { type: "once", runAt: RESET } } },
+        { name: "tool_call", arguments: { name: "schedule_task", arguments: { schedule: { type: "once", runAt: RESET } } } },
+      ]);
+      expect(data).toEqual({ result: { scheduledTask: { scheduledTaskId: "task-9", boundThreadId: "thread-9" } } });
+    }
+  });
+  test("tool error details and logs never leak endpoint URLs or bearer tokens", async () => {
+    const secret = ["Bear", "er SYNTHETIC_FIXTURE_TOKEN_123456"].join("");
+    const logs: string[] = [];
+    const f = async (_u: string, init: { body: string }) => {
+      const b = JSON.parse(init.body) as { id?: number; method: string };
+      if (b.id === undefined) return new Response("", { status: 202 });
+      if (b.method === "tools/call") {
+        return Response.json({ jsonrpc: "2.0", id: b.id, result: { isError: true, content: [{ type: "text", text: `Failed at ${EP.url} with ${secret}` }] } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: b.id, result: {} });
+    };
+    const limit = new LimitSnoozer({
+      caller: mcpCaller(f as never),
+      now: () => NOW,
+      log: (l) => logs.push(l),
+      env: { T3_ACP_MCP_ENDPOINT: EP.url, T3_ACP_MCP_AUTHORIZATION: secret },
+    });
+    expect(limit.onInTurnLimit("s-env", { text: `You've hit your weekly limit (SYNTHETIC_FIXTURE). Resets at ${RESET}.`, status: 429 })).toBe(true);
+    await limit.flushSession("s-env");
+    expect(logs.length).toBe(1);
+    expect(logs[0]).toContain("t3_thread_organize");
+    expect(logs[0]).not.toContain(EP.url);
+    expect(logs[0]).not.toContain("SYNTHETIC_FIXTURE_TOKEN_123456");
+  });
+});
+
+describe("LimitSnoozer flush and env fallback", () => {
+  test("env fallback resolves endpoint without session setup, and flushSession awaits slow calls", async () => {
+    const calls: Array<[McpEndpoint, string, Record<string, unknown>]> = [];
+    const caller: McpCaller = {
+      async call(e, tool, args) {
+        await new Promise((r) => setTimeout(r, 30));
+        calls.push([e, tool, args]);
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, env: { T3_ACP_MCP_ENDPOINT: EP.url, T3_ACP_MCP_AUTHORIZATION: EP.authorization } });
+    expect(limit.onInTurnLimit("s-unregistered", { text: `You've hit your weekly limit. Resets at ${RESET}.`, status: 429 })).toBe(true);
+    expect(calls.length).toBe(0);
+    await limit.flushSession("s-unregistered");
+    expect(calls.map((c) => c[1])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+    expect(calls[0]![0]).toEqual(EP);
+    expect(calls[1]![2]).toMatchObject({ schedule: { type: "once", runAt: "2026-11-20T15:00:30.000Z" }, bindToCurrentThread: true });
+  });
+  test("flushSession respects bounded timeout when MCP hangs", async () => {
+    const caller: McpCaller = { call: () => new Promise(() => {}) };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, flushTimeoutMs: 40 });
+    limit.setEndpoint("s1", EP);
+    expect(limit.onInTurnLimit("s1", { text: `You've hit your weekly limit. Resets at ${RESET}.`, status: 429 })).toBe(true);
+    const t0 = Date.now();
+    await limit.flushSession("s1");
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+  test("failed t3_thread_organize clears activeSnooze so a retry can succeed", async () => {
+    let failFirst = true;
+    const calls: string[] = [];
+    const logs: string[] = [];
+    const caller: McpCaller = {
+      async call(_e, tool) {
+        calls.push(tool);
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("MCP endpoint answered HTTP 503");
+        }
+        return tool === "schedule_task" ? { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } } : {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, log: (l) => logs.push(l) });
+    limit.setEndpoint("s1", EP);
+    expect(limit.onInTurnLimit("s1", { text: `You've hit your weekly limit. Resets at ${RESET}.`, status: 429 })).toBe(true);
+    await limit.flushSession("s1");
+    expect(logs[0]).toContain("t3_thread_organize");
+    expect(limit.onInTurnLimit("s1", { text: `You've hit your weekly limit. Resets at ${RESET}.`, status: 429 })).toBe(true);
+    await limit.flushSession("s1");
+    expect(calls).toEqual(["t3_thread_organize", "t3_thread_organize", "schedule_task", "t3_thread_read"]);
   });
 });

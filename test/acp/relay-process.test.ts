@@ -65,7 +65,7 @@ process.stdin.on("data", (d) => {
 process.stdin.on("end", () => process.exit(0));
 `;
 
-async function start(name: string, opts: { limit?: LimitSnoozer; inTurnWatchMs?: number; extra?: Partial<RelayProcessOptions> } = {}) {
+async function start(name: string, opts: { limit?: LimitSnoozer; inTurnWatchMs?: number; env?: Record<string, string | undefined>; extra?: Partial<RelayProcessOptions> } = {}) {
   const reset = new Date(Date.now() + 3 * 3600_000).toISOString(); // a long reset, over the two-minute horizon
   const burstReset = new Date(Date.now() + 30_000).toISOString(); // a short burst reset, under the horizon
   const dir = join(root, name);
@@ -97,7 +97,7 @@ async function start(name: string, opts: { limit?: LimitSnoozer; inTurnWatchMs?:
   const exit = runAcpRelay({
     command: process.execPath,
     args: [script, "acp", "--flag=value with space"],
-    env: { ...process.env, FAKE_WIRE_LOG: wire, FAKE_SEEN: seen, FAKE_MARKER: "SYNTHETIC_FIXTURE_env", FAKE_RESET: reset, FAKE_BURST_RESET: burstReset },
+    env: { ...process.env, FAKE_WIRE_LOG: wire, FAKE_SEEN: seen, FAKE_MARKER: "SYNTHETIC_FIXTURE_env", FAKE_RESET: reset, FAKE_BURST_RESET: burstReset, ...opts.env },
     adapter: kimiAdapter(home),
     stdin,
     stdout,
@@ -578,6 +578,92 @@ describe("in-turn limit watch (end to end)", () => {
     expect(calls.length).toBe(0);
     a.stdin.end();
     expect(await a.exit).toBe(0);
+  }, 30_000);
+
+  test("slow MCP snooze and one-shot schedule complete before the relay returns the stopped turn and exits", async () => {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const caller: McpCaller = {
+      async call(_e, tool, args) {
+        await new Promise((r) => setTimeout(r, 35));
+        calls.push([tool, args]);
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: null, creationSource: "web" } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, log: () => {} });
+    const a = await start("inturn-slow-mcp", { limit, inTurnWatchMs: 40 });
+    newSession(a);
+    await a.next(1);
+    a.prompt(2, "limit");
+    const [notice, answer] = await a.next(2);
+    expect(notice!.params.update.content.text).toContain(a.reset);
+    expect(answer!.id).toBe(2);
+    // Both t3_thread_organize and schedule_task must already have finished before the turn ended.
+    expect(calls.map((c) => c[0])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: a.reset });
+    expect(calls[1]![1]).toMatchObject({
+      bindToCurrentThread: true,
+      schedule: { type: "once", runAt: new Date(Date.parse(a.reset) + 30_000).toISOString() },
+    });
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+  }, 30_000);
+
+  test("env fallback (T3_ACP_MCP_ENDPOINT/AUTHORIZATION) works end to end over HTTP without leaking auth in logs", async () => {
+    const secret = ["Bear", "er SYNTHETIC_FIXTURE_ENV_TOKEN"].join("");
+    const seen: Array<{ tool: string; args: Record<string, unknown>; auth: string | null }> = [];
+    const logs: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        if (body.id === undefined) return new Response("", { status: 202 });
+        if (body.method === "initialize") return Response.json({ jsonrpc: "2.0", id: body.id, result: {} }, { headers: { "mcp-session-id": "s-env" } });
+        if (body.method === "tools/call") {
+          const tool = body.params!.name!;
+          const args = body.params!.arguments!;
+          seen.push({ tool, args, auth: req.headers.get("authorization") });
+          if (tool === "schedule_task") {
+            return Response.json({ jsonrpc: "2.0", id: body.id, result: { structuredContent: { scheduledTask: { scheduledTaskId: "task-env", boundThreadId: "thread-env" } } } });
+          }
+          if (tool === "t3_thread_read") {
+            return Response.json({ jsonrpc: "2.0", id: body.id, result: { structuredContent: { thread: { relationshipToParent: null, creationSource: "web" } } } });
+          }
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { structuredContent: {} } });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    try {
+      const a = await start("inturn-env-http", {
+        inTurnWatchMs: 40,
+        env: { T3_ACP_MCP_ENDPOINT: server.url.toString(), T3_ACP_MCP_AUTHORIZATION: secret },
+        extra: { log: (l) => logs.push(l) },
+      });
+      a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+      await a.next(1);
+      a.prompt(2, "limit");
+      const [notice, answer] = await a.next(2);
+      expect(notice!.params.update.content.text).toContain(a.reset);
+      expect(answer!.id).toBe(2);
+      expect(seen.map((s) => s.tool)).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+      expect(seen.every((s) => s.auth === secret)).toBe(true);
+      expect(seen[0]!.args).toEqual({ action: "snooze", snoozedUntil: a.reset });
+      expect(seen[1]!.args).toMatchObject({
+        bindToCurrentThread: true,
+        schedule: { type: "once", runAt: new Date(Date.parse(a.reset) + 30_000).toISOString() },
+      });
+      for (const line of logs) {
+        expect(line).not.toContain("SYNTHETIC_FIXTURE_ENV_TOKEN");
+        expect(line).not.toContain(server.url.toString());
+      }
+      a.stdin.end();
+      expect(await a.exit).toBe(0);
+    } finally {
+      server.stop(true);
+    }
   }, 30_000);
 });
 
