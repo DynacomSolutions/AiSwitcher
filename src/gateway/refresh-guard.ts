@@ -65,7 +65,7 @@ export interface JournalEntry {
 export interface RefreshSummaryRow {
   provider: string;
   identity: string;
-  refreshed?: { id: number; ts: string; holder: string };
+  refreshed?: { id: number; ts: string; holder: string; newFp?: string };
   error?: { id: number; ts: string; holder: string; outcome: "failed" | "dead"; code?: string; oldFp: string };
   /** Newest `interrupted` row (a token whose result is unknown) while no later `refreshed` row exists. */
   atRisk?: { id: number; ts: string; holder: string; oldFp: string };
@@ -111,6 +111,8 @@ export interface RefreshGuardBackend {
   prune?(retentionMs: number): Promise<number>;
   /** Newest `refreshed` row and newest `failed` or `dead` row per account (no lock needed). */
   summary?(): Promise<RefreshSummaryRow[]>;
+  /** Lock-free read of journal entries for one account and refresh-token fingerprint (no lock needed). */
+  findByOldFp?(account: RefreshAccount, fp: string): Promise<JournalEntry[]>;
   /** Upserts the attempt row by id. Best effort: the guard never waits on it for long and never fails a refresh because of it. */
   recordAttempt?(rec: AttemptRecord): Promise<void>;
   close?(): Promise<void>;
@@ -275,12 +277,18 @@ export class MemoryRefreshBackend implements RefreshGuardBackend {
     };
   }
 
+  async findByOldFp(account: RefreshAccount, fp: string): Promise<JournalEntry[]> {
+    return this.entries
+      .filter((e) => e.provider === account.provider && e.identity === account.identity && e.oldFp === fp)
+      .sort((a, b) => b.id - a.id);
+  }
+
   async summary(): Promise<RefreshSummaryRow[]> {
     const rows = new Map<string, RefreshSummaryRow>();
     for (const e of [...this.entries].sort((a, b) => a.id - b.id)) {
       const key = `${e.provider}\u0000${e.identity}`;
       const row = rows.get(key) ?? { provider: e.provider, identity: e.identity };
-      if (e.outcome === "refreshed") row.refreshed = { id: e.id, ts: e.ts, holder: e.holder };
+      if (e.outcome === "refreshed") row.refreshed = { id: e.id, ts: e.ts, holder: e.holder, ...(e.newFp !== undefined ? { newFp: e.newFp } : {}) };
       else if (e.outcome === "failed" || e.outcome === "dead") row.error = { id: e.id, ts: e.ts, holder: e.holder, outcome: e.outcome, oldFp: e.oldFp, ...(e.code !== undefined ? { code: e.code } : {}) };
       else if (e.outcome === "interrupted") row.atRisk = { id: e.id, ts: e.ts, holder: e.holder, oldFp: e.oldFp };
       rows.set(key, row);

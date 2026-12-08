@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { withStoreWaitTimeout } from "../../src/gateway/admin-store.ts";
+import { refreshFingerprints } from "../../src/gateway/home-mirror.ts";
 import { HttpHomeStore, HttpRefreshBackend } from "../../src/gateway/home-store-http.ts";
 import { decryptFile, encryptFile, sha256Hex, type HomeCipherRow, type HomeFileKind, type HomeFileMeta, type HomeStoreServer, type PutResult } from "../../src/gateway/home-store.ts";
 import { hostSyncOnce, startHostSync } from "../../src/gateway/host-sync.ts";
-import type { JournalEntry } from "../../src/gateway/refresh-guard.ts";
+import { MemoryRefreshBackend, type JournalEntry } from "../../src/gateway/refresh-guard.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 
 /** The host credential sync over the gateway admin API: the routes, the HTTP client and the host sync on top of them. No database. */
@@ -461,5 +462,79 @@ describe("host sync over the API", () => {
     } finally {
       await sync.stop();
     }
+  });
+});
+
+describe("admin store audit logging and lock-free journal", () => {
+  test("PUT /store/files logs structured non-secret audit entries for 200, 409 and 422", async () => {
+    const logs: string[] = [];
+    const server = new FakeServerStore();
+    const rotatedFps = new Set<string>();
+    const app = createAdminApp({
+      store: new MemoryGatewayStore(),
+      adminToken: ADMIN,
+      now: () => new Date(),
+      storeAdmin: {
+        homeStore: server,
+        log: (line) => void logs.push(line),
+        journal: async (provider, identity, oldFp) => (rotatedFps.has(oldFp) ? [{ id: 1, ts: new Date().toISOString(), provider, identity, holder: "gw-0", oldFp, newFp: "nextfp01", outcome: "refreshed" }] : []),
+      },
+    });
+    const loginPath = ".ais/gateway-members/claude/alpha/.credentials.json";
+    const secretVal = "SYNTHETIC_FIXTURE-super-secret-refresh";
+    const liveBody = JSON.stringify({ claudeAiOauth: { accessToken: "SYNTHETIC_FIXTURE-at-1", refreshToken: secretVal, expiresAt: 2_000_000_000_000 } });
+    const putReq = (text: string, expectedVersion: number | null, extraHeaders: Record<string, string> = {}) =>
+      app.request("http://admin.test/store/files", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${ADMIN}`,
+          "content-type": "application/json",
+          "x-ais-store-refusals": "1",
+          "x-ais-host": "host-audit-1",
+          ...extraHeaders,
+        },
+        body: JSON.stringify({
+          path: loginPath,
+          account: "claude/alpha",
+          kind: "login",
+          sha256: sha256Hex(text),
+          expectedVersion,
+          cipher: encryptFile(KEY, loginPath, Buffer.from(text)).toString("base64"),
+        }),
+      });
+
+    // 200 create
+    expect((await putReq(liveBody, null)).status).toBe(200);
+    // 409 version conflict
+    expect((await putReq(liveBody, 99)).status).toBe(409);
+    // 422 placeholder refusal
+    const placeholder = JSON.stringify({ claudeAiOauth: { accessToken: "ais-gw-SYNTHETIC_FIXTURE", refreshToken: "none", expiresAt: 4_000_000_000_000 } });
+    expect((await putReq(placeholder, 1)).status).toBe(422);
+    // 409 rotated token refusal
+    for (const fp of refreshFingerprints(liveBody)) rotatedFps.add(fp);
+    expect((await putReq(liveBody, 1)).status).toBe(409);
+
+    const parsed = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(parsed).toEqual([
+      { event: "store_file_put", status: 200, path: loginPath, kind: "login", provider: "claude", identity: "alpha", caller: "host-audit-1" },
+      { event: "store_file_put", status: 409, reason: "version-conflict", path: loginPath, kind: "login", provider: "claude", identity: "alpha", caller: "host-audit-1" },
+      { event: "store_file_put", status: 422, reason: "placeholder", path: loginPath, kind: "login", provider: "claude", identity: "alpha", caller: "host-audit-1" },
+      { event: "store_file_put", status: 409, reason: "rotated", path: loginPath, kind: "login", provider: "claude", identity: "alpha", caller: "host-audit-1" },
+    ]);
+    // Never logs secret/token contents or ciphertext.
+    expect(logs.join("\n")).not.toContain(secretVal);
+    expect(logs.join("\n")).not.toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("MemoryRefreshBackend.findByOldFp reads journal entries without acquiring the refresh lock", async () => {
+    const backend = new MemoryRefreshBackend();
+    const lock = await backend.acquire({ provider: "claude", identity: "alpha" }, 1_000);
+    const id = await lock.claim("oldfp001", "gw-0:1");
+    await lock.resolve(id, "refreshed", "newfp002");
+    // While the exclusive lock is still held, lock-free findByOldFp succeeds immediately.
+    const rows = await backend.findByOldFp({ provider: "claude", identity: "alpha" }, "oldfp001");
+    await lock.release();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ provider: "claude", identity: "alpha", oldFp: "oldfp001", newFp: "newfp002", outcome: "refreshed" });
   });
 });
