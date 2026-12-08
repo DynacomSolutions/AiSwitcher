@@ -1,5 +1,14 @@
 import { useEffect, useRef } from "react";
-import { computeAuraLayout } from "./aura-layout";
+import {
+  clampPointToOrbBounds,
+  computeAuraLayout,
+  computeAuraSafeBounds,
+  computeOrbSafeMargin,
+  createAuraPhysicsBody,
+  stepAuraPhysics,
+  type AuraPhysicsAgentInput,
+  type AuraPhysicsBody,
+} from "./aura-layout";
 import type { AuraPalette, VoiceState } from "./model";
 
 export interface VoiceAuraAgent {
@@ -21,14 +30,12 @@ export interface VoiceAuraCanvasProps {
 }
 
 interface OrbAnimState {
-  x: number;
-  y: number;
+  body: AuraPhysicsBody;
   scale: number;
   energy: number;
   rgb: [number, number, number];
   secRgb: [number, number, number];
   phaseOffset: number;
-  initialised: boolean;
 }
 
 const BACKDROP_HEX = "#090a0f";
@@ -96,11 +103,16 @@ export function VoiceAuraCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    const reducedMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const isReducedMotion = () => reducedMotionQuery?.matches ?? false;
     let rafId = 0;
     let width = 0;
     let height = 0;
+    let prevWidth = 0;
+    let prevHeight = 0;
     let dpr = 1;
+    let lastFrameMs = performance.now();
+    let simTimeSeconds = 0;
 
     const freqBuffer = new Uint8Array(new ArrayBuffer(128));
     let smoothLevel = 0;
@@ -109,6 +121,7 @@ export function VoiceAuraCanvas({
     let phase = 0;
 
     const orbStates = new Map<string, OrbAnimState>();
+    let singleBody: AuraPhysicsBody | null = null;
 
     const particles = Array.from({ length: 32 }, (_, i) => ({
       angle: (i / 32) * Math.PI * 2,
@@ -132,6 +145,8 @@ export function VoiceAuraCanvas({
         Math.abs(height - nextH) > 0.5 ||
         dpr !== nextDpr;
 
+      prevWidth = width;
+      prevHeight = height;
       width = nextW;
       height = nextH;
       dpr = nextDpr;
@@ -166,7 +181,8 @@ export function VoiceAuraCanvas({
       const isError = st === "error";
 
       // Atmospheric bloom feathering cleanly to rgba(..., 0)
-      const outerHaloR = Math.min(maxSafeRadius, baseRadius * (2.25 + level * 0.35));
+      const edgeLimit = Math.max(baseRadius * 1.15, Math.min(cx, width - cx, cy, height - cy));
+      const outerHaloR = Math.min(maxSafeRadius, edgeLimit, baseRadius * (2.25 + level * 0.35));
       const bloom = ctx.createRadialGradient(cx, cy, baseRadius * 0.15, cx, cy, outerHaloR);
       bloom.addColorStop(0, `rgba(${r1}, ${g1}, ${b1}, ${(0.24 + level * 0.16) * ambientIntensity})`);
       bloom.addColorStop(0.24, `rgba(${r1}, ${g1}, ${b1}, ${(0.14 + level * 0.1) * ambientIntensity})`);
@@ -306,6 +322,8 @@ export function VoiceAuraCanvas({
       strength: number,
       bendDir: number,
       activePulse: boolean,
+      reducedMotion: boolean,
+      shimmerSeed: number,
     ) => {
       const mx = (x1 + x2) * 0.5;
       const my = (y1 + y2) * 0.5;
@@ -314,18 +332,43 @@ export function VoiceAuraCanvas({
       const dist = Math.max(1, Math.hypot(dx, dy));
       const nx = -dy / dist;
       const ny = dx / dist;
-      const bend = Math.min(34, dist * 0.12) * bendDir * (0.7 + Math.sin(phase * 0.9 + bendDir) * 0.3);
+      const sway = reducedMotion
+        ? 0.72
+        : 0.65 +
+          Math.sin(simTimeSeconds * 0.55 + shimmerSeed) * 0.25 +
+          Math.cos(simTimeSeconds * 0.31 + bendDir * 1.4) * 0.14;
+      const bend = Math.min(44, dist * 0.15) * bendDir * sway;
       const cpx = mx + nx * bend;
       const cpy = my + ny * bend;
 
+      const shimmer = reducedMotion
+        ? 1
+        : 0.84 +
+          Math.sin(simTimeSeconds * 1.35 + shimmerSeed) * 0.12 +
+          Math.cos(simTimeSeconds * 0.8 + shimmerSeed * 1.7) * 0.08;
+      const effectiveStrength = Math.max(0.03, Math.min(0.85, strength * shimmer));
+
       const grad = ctx.createLinearGradient(x1, y1, x2, y2);
-      grad.addColorStop(0, `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, ${strength})`);
-      grad.addColorStop(0.5, `rgba(255, 255, 255, ${strength * (activePulse ? 0.75 : 0.35)})`);
-      grad.addColorStop(1, `rgba(${rgb2[0]}, ${rgb2[1]}, ${rgb2[2]}, ${strength * 0.85})`);
+      grad.addColorStop(0, `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, ${effectiveStrength})`);
+      grad.addColorStop(
+        0.5,
+        `rgba(255, 255, 255, ${effectiveStrength * (activePulse ? 0.82 : 0.42)})`,
+      );
+      grad.addColorStop(1, `rgba(${rgb2[0]}, ${rgb2[1]}, ${rgb2[2]}, ${effectiveStrength * 0.88})`);
 
       ctx.save();
+      // Soft outer glow stroke along the filament
+      if (activePulse) {
+        ctx.strokeStyle = `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, ${effectiveStrength * 0.26})`;
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.quadraticCurveTo(cpx, cpy, x2, y2);
+        ctx.stroke();
+      }
+
       ctx.strokeStyle = grad;
-      ctx.lineWidth = activePulse ? 1.8 : 1.1;
+      ctx.lineWidth = activePulse ? 1.8 : 1.15;
       ctx.beginPath();
       ctx.moveTo(x1, y1);
       ctx.quadraticCurveTo(cpx, cpy, x2, y2);
@@ -333,17 +376,17 @@ export function VoiceAuraCanvas({
 
       // Soft glowing pulse travelling along the Bezier filament when active
       if (activePulse && !reducedMotion) {
-        const t = (phase * 0.38 + (bendDir > 0 ? 0 : 0.5)) % 1;
+        const t = (simTimeSeconds * 0.28 + (bendDir > 0 ? 0 : 0.5) + shimmerSeed * 0.1) % 1;
         const inv = 1 - t;
         const px = inv * inv * x1 + 2 * inv * t * cpx + t * t * x2;
         const py = inv * inv * y1 + 2 * inv * t * cpy + t * t * y2;
-        const pulseGrad = ctx.createRadialGradient(px, py, 0, px, py, 9);
-        pulseGrad.addColorStop(0, "rgba(255, 255, 255, 0.9)");
-        pulseGrad.addColorStop(0.4, `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, 0.55)`);
+        const pulseGrad = ctx.createRadialGradient(px, py, 0, px, py, 10);
+        pulseGrad.addColorStop(0, "rgba(255, 255, 255, 0.92)");
+        pulseGrad.addColorStop(0.4, `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, 0.58)`);
         pulseGrad.addColorStop(1, `rgba(${rgb1[0]}, ${rgb1[1]}, ${rgb1[2]}, 0)`);
         ctx.fillStyle = pulseGrad;
         ctx.beginPath();
-        ctx.arc(px, py, 9, 0, Math.PI * 2);
+        ctx.arc(px, py, 10, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -351,6 +394,18 @@ export function VoiceAuraCanvas({
 
     const renderFrame = (now: number, advanceTime: boolean) => {
       const didResize = syncCanvasBuffer();
+      const reducedMotion = isReducedMotion();
+      const dtSeconds = advanceTime
+        ? Math.max(0, Math.min(0.05, (now - lastFrameMs) / 1000))
+        : 0;
+      if (advanceTime) {
+        lastFrameMs = now;
+        if (!reducedMotion) {
+          simTimeSeconds += dtSeconds;
+        }
+      }
+
+      const safeBounds = computeAuraSafeBounds(width, height);
 
       const {
         state: st,
@@ -402,8 +457,6 @@ export function VoiceAuraCanvas({
 
       if (multiAgents.length >= 2) {
         const slots = computeAuraLayout(multiAgents.length, width, height);
-        const cx = width * 0.5;
-        const cy = height < 680 ? height * 0.42 : height * 0.44;
         const activeIds = new Set(multiAgents.map((a) => a.id));
         for (const key of orbStates.keys()) {
           if (!activeIds.has(key)) orbStates.delete(key);
@@ -416,7 +469,9 @@ export function VoiceAuraCanvas({
             : Math.max(0, multiAgents.findIndex((a) => a.isFocused));
         const hasActiveSpeaker = speakerIndex >= 0;
 
-        // First pass: update animated positions, scales, energies, and colours
+        // First pass: ensure anim states exist, update scales/energies/colours, and build physics inputs
+        const physicsBodies: AuraPhysicsBody[] = [];
+        const physicsAgents: AuraPhysicsAgentInput[] = [];
         const resolvedOrbs = multiAgents.map((agent, idx) => {
           const slot = slots[idx] ?? slots[0];
           const isError = agent.state === "error";
@@ -425,53 +480,27 @@ export function VoiceAuraCanvas({
 
           let anim = orbStates.get(agent.id);
           if (!anim) {
+            const initialScale = targetScaleForAgent(agent.state, Boolean(agent.isFocused), hasActiveSpeaker);
+            const initialRadius = Math.min(slot.maxSafeRadius * 0.54, slot.baseRadius * initialScale);
+            const initialClamped = clampPointToOrbBounds(
+              slot.x,
+              slot.y,
+              safeBounds,
+              computeOrbSafeMargin(initialRadius, Boolean(agent.name)),
+            );
             anim = {
-              x: slot.x,
-              y: slot.y,
-              scale: targetScaleForAgent(agent.state, Boolean(agent.isFocused), hasActiveSpeaker),
+              body: createAuraPhysicsBody(agent.id, initialClamped.x, initialClamped.y, idx),
+              scale: initialScale,
               energy: targetEnergyForState(agent.state, rawIn, rawOut),
               rgb: [...targetRgb],
               secRgb: [...targetSecRgb],
               phaseOffset: idx * 2.09,
-              initialised: true,
             };
             orbStates.set(agent.id, anim);
           }
 
-          // Compute subtle interaction drift
-          let targetX = slot.x;
-          let targetY = slot.y;
-          if (!reducedMotion) {
-            const speakerSlot = slots[focusIndex] ?? slots[0];
-            if (idx === speakerIndex) {
-              // Speaking/thinking agent pulls gently toward stage centre
-              targetX = lerp(slot.x, cx, 0.14);
-              targetY = lerp(slot.y, cy, 0.1);
-            } else if (hasActiveSpeaker) {
-              // Listening peers gently breathe slightly toward/away from active speaker
-              const toSpeakerX = speakerSlot.x - slot.x;
-              const toSpeakerY = speakerSlot.y - slot.y;
-              const driftAmt = 0.04 + Math.sin(phase * 0.85 + anim.phaseOffset) * 0.035;
-              targetX = slot.x + toSpeakerX * driftAmt;
-              targetY = slot.y + toSpeakerY * driftAmt;
-            } else {
-              // Calm ambient floating motion in standby / listening
-              targetX = slot.x + Math.cos(phase * 0.65 + anim.phaseOffset) * 4;
-              targetY = slot.y + Math.sin(phase * 0.8 + anim.phaseOffset) * 4;
-            }
-          }
-
           const targetScale = targetScaleForAgent(agent.state, Boolean(agent.isFocused), hasActiveSpeaker);
           const targetAgentEnergy = targetEnergyForState(agent.state, rawIn, rawOut);
-
-          if (didResize) {
-            // Snap immediately on container resize so orbs stay centered cleanly without lagging
-            anim.x = targetX;
-            anim.y = targetY;
-          } else if (advanceTime) {
-            anim.x = lerp(anim.x, targetX, 0.1);
-            anim.y = lerp(anim.y, targetY, 0.1);
-          }
 
           if (advanceTime) {
             anim.scale = lerp(anim.scale, targetScale, 0.09);
@@ -482,13 +511,52 @@ export function VoiceAuraCanvas({
             }
           }
 
+          const orbBaseR = Math.min(slot.maxSafeRadius * 0.54, slot.baseRadius * anim.scale);
+          if (didResize) {
+            const margin = computeOrbSafeMargin(orbBaseR, Boolean(agent.name));
+            const nextX =
+              !reducedMotion && prevWidth > 1
+                ? (anim.body.x / prevWidth) * width
+                : slot.x;
+            const nextY =
+              !reducedMotion && prevHeight > 1
+                ? (anim.body.y / prevHeight) * height
+                : slot.y;
+            const clamped = clampPointToOrbBounds(nextX, nextY, safeBounds, margin);
+            anim.body.x = clamped.x;
+            anim.body.y = clamped.y;
+          }
+
+          physicsBodies.push(anim.body);
+          physicsAgents.push({
+            id: agent.id,
+            anchorX: slot.x,
+            anchorY: slot.y,
+            radius: orbBaseR,
+            maxSafeRadius: slot.maxSafeRadius,
+            isSpeaker: idx === speakerIndex,
+            isFocused: Boolean(agent.isFocused),
+            hasLabel: Boolean(agent.name),
+          });
+
           return {
             agent,
             slot,
             anim,
+            orbBaseR,
             rgb: anim.rgb.map((v) => Math.round(v)) as [number, number, number],
             secRgb: anim.secRgb.map((v) => Math.round(v)) as [number, number, number],
           };
+        });
+
+        // Advance slow organic floating motion + pairwise repulsion + speaker-peer leaning
+        stepAuraPhysics({
+          bodies: physicsBodies,
+          agents: physicsAgents,
+          bounds: safeBounds,
+          timeSeconds: simTimeSeconds,
+          dtSeconds: advanceTime ? dtSeconds : 0,
+          reducedMotion,
         });
 
         // Second pass: luminous connection filaments between focus/speaker and peers
@@ -499,15 +567,17 @@ export function VoiceAuraCanvas({
           const isHubSpeaking = hub.agent.state === "speaking" || hub.agent.state === "thinking";
           const strength = isHubSpeaking ? 0.34 + hub.anim.energy * 0.25 : 0.14 + smoothLevel * 0.08;
           drawFilament(
-            hub.anim.x,
-            hub.anim.y,
-            peer.anim.x,
-            peer.anim.y,
+            hub.anim.body.x,
+            hub.anim.body.y,
+            peer.anim.body.x,
+            peer.anim.body.y,
             hub.rgb,
             peer.rgb,
             strength,
             i % 2 === 0 ? 1 : -1,
             isHubSpeaking,
+            reducedMotion,
+            peer.anim.body.seed,
           );
         }
 
@@ -517,15 +587,17 @@ export function VoiceAuraCanvas({
             const next = (i + 1) % resolvedOrbs.length;
             if (i === focusIndex || next === focusIndex) continue;
             drawFilament(
-              resolvedOrbs[i].anim.x,
-              resolvedOrbs[i].anim.y,
-              resolvedOrbs[next].anim.x,
-              resolvedOrbs[next].anim.y,
+              resolvedOrbs[i].anim.body.x,
+              resolvedOrbs[i].anim.body.y,
+              resolvedOrbs[next].anim.body.x,
+              resolvedOrbs[next].anim.body.y,
               resolvedOrbs[i].rgb,
               resolvedOrbs[next].rgb,
               0.09,
               1,
               false,
+              reducedMotion,
+              resolvedOrbs[i].anim.body.seed + resolvedOrbs[next].anim.body.seed,
             );
           }
         }
@@ -533,10 +605,9 @@ export function VoiceAuraCanvas({
         // Third pass: draw each agent's orb + orbiting particles + subtle colour-coded label
         const particlesPerOrb = Math.max(6, Math.floor(particles.length / resolvedOrbs.length));
         for (let idx = 0; idx < resolvedOrbs.length; idx++) {
-          const { agent, slot, anim, rgb, secRgb } = resolvedOrbs[idx];
+          const { agent, slot, anim, orbBaseR, rgb, secRgb } = resolvedOrbs[idx];
           const isError = agent.state === "error";
           const isSpeaking = agent.state === "speaking";
-          const orbBaseR = Math.min(slot.maxSafeRadius * 0.54, slot.baseRadius * anim.scale);
           const ambientIntensity = isError
             ? 0.38
             : isSpeaking
@@ -548,8 +619,8 @@ export function VoiceAuraCanvas({
                   : 0.84;
 
           drawSingleOrb(
-            anim.x,
-            anim.y,
+            anim.body.x,
+            anim.body.y,
             orbBaseR,
             slot.maxSafeRadius,
             rgb[0],
@@ -578,8 +649,8 @@ export function VoiceAuraCanvas({
               slot.maxSafeRadius * 0.84,
               orbBaseR * (p.radiusOffset + 0.38 + anim.energy * 0.24 + Math.sin(phase + p.wobble) * 0.05),
             );
-            const px = anim.x + Math.cos(p.angle) * orbitR;
-            const py = anim.y + Math.sin(p.angle) * orbitR;
+            const px = anim.body.x + Math.cos(p.angle) * orbitR;
+            const py = anim.body.y + Math.sin(p.angle) * orbitR;
             const alpha =
               (0.14 + anim.energy * 0.34 + Math.sin(phase * 1.4 + p.wobble) * 0.08) *
               (isError ? 0.45 : ambientIntensity);
@@ -589,9 +660,9 @@ export function VoiceAuraCanvas({
             ctx.fill();
           }
 
-          // Subtle colour-coded label below each orb
+          // Subtle colour-coded label below each orb, clamped inside safe stage bounds
           if (agent.name) {
-            const labelY = Math.min(height - 18, anim.y + orbBaseR * 1.46 + 10);
+            const labelY = Math.min(safeBounds.bottom - 8, anim.body.y + orbBaseR * 1.46 + 10);
             ctx.save();
             ctx.font = `${isSpeaking || agent.isFocused ? "600" : "500"} 11px ui-sans-serif, system-ui, -apple-system, sans-serif`;
             ctx.textAlign = "center";
@@ -600,7 +671,11 @@ export function VoiceAuraCanvas({
             const dotR = 3;
             const gap = 6;
             const totalW = dotR * 2 + gap + textW;
-            const startX = anim.x - totalW * 0.5;
+            const rawStartX = anim.body.x - totalW * 0.5;
+            const startX = Math.max(
+              safeBounds.left + 8,
+              Math.min(safeBounds.right - totalW - 8, rawStartX),
+            );
 
             ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${isSpeaking || agent.isFocused ? 0.95 : 0.7})`;
             ctx.beginPath();
@@ -618,7 +693,7 @@ export function VoiceAuraCanvas({
           }
         }
       } else {
-        // Single-agent centred aura
+        // Single-agent centred aura with gentle slow floating motion inside safe zone
         const activeAgent = propAgents?.[0];
         const singleState = activeAgent?.state ?? st;
         const singlePalette = activeAgent?.palette ?? pal;
@@ -636,10 +711,53 @@ export function VoiceAuraCanvas({
         const [r1, g1, b1] = currentRgb.map((v) => Math.round(v));
         const [r2, g2, b2] = currentSecRgb.map((v) => Math.round(v));
         const [slot] = computeAuraLayout(1, width, height);
+        const singleMargin = computeOrbSafeMargin(slot.baseRadius, false);
+
+        if (!singleBody) {
+          const initialClamped = clampPointToOrbBounds(slot.x, slot.y, safeBounds, singleMargin);
+          singleBody = createAuraPhysicsBody(
+            activeAgent?.id ?? "single",
+            initialClamped.x,
+            initialClamped.y,
+            0,
+          );
+        } else if (didResize) {
+          const nextX =
+            !reducedMotion && prevWidth > 1
+              ? (singleBody.x / prevWidth) * width
+              : slot.x;
+          const nextY =
+            !reducedMotion && prevHeight > 1
+              ? (singleBody.y / prevHeight) * height
+              : slot.y;
+          const clamped = clampPointToOrbBounds(nextX, nextY, safeBounds, singleMargin);
+          singleBody.x = clamped.x;
+          singleBody.y = clamped.y;
+        }
+
+        stepAuraPhysics({
+          bodies: [singleBody],
+          agents: [
+            {
+              id: singleBody.id,
+              anchorX: slot.x,
+              anchorY: slot.y,
+              radius: slot.baseRadius,
+              maxSafeRadius: slot.maxSafeRadius,
+              isSpeaker: singleState === "speaking" || singleState === "thinking",
+              isFocused: true,
+              hasLabel: false,
+            },
+          ],
+          bounds: safeBounds,
+          timeSeconds: simTimeSeconds,
+          dtSeconds: advanceTime ? dtSeconds : 0,
+          reducedMotion,
+        });
 
         drawSingleOrb(
-          slot.x,
-          slot.y,
+          singleBody.x,
+          singleBody.y,
           slot.baseRadius,
           slot.maxSafeRadius,
           r1,
@@ -666,8 +784,8 @@ export function VoiceAuraCanvas({
             slot.maxSafeRadius * 0.82,
             slot.baseRadius * (p.radiusOffset + 0.42 + smoothLevel * 0.28 + Math.sin(phase + p.wobble) * 0.05),
           );
-          const px = slot.x + Math.cos(p.angle) * orbitR;
-          const py = slot.y + Math.sin(p.angle) * orbitR;
+          const px = singleBody.x + Math.cos(p.angle) * orbitR;
+          const py = singleBody.y + Math.sin(p.angle) * orbitR;
           const alpha =
             (0.16 + smoothLevel * 0.38 + Math.sin(phase * 1.5 + p.wobble) * 0.1) * (isError ? 0.45 : 1);
           ctx.fillStyle = `rgba(${r1}, ${g1}, ${b1}, ${Math.max(0.04, Math.min(0.8, alpha))})`;
