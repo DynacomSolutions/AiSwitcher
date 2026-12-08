@@ -148,12 +148,15 @@ describe("the keep rule holds on every branch", () => {
   test("the journal proves an older token of the same account: the row is written over the file", async () => {
     const home = await scratch();
     const store = new FakeStore();
-    store.seed(LOGIN, OLD);
-    const stale = grant("stale", 1_900_000_000_000);
-    await put(home, LOGIN, stale);
-    const r = await hostSyncOnce(undefined, { home, store: asStore(store), lock: journalLock(refreshFingerprints(stale)), warn: () => undefined });
+    const grokLogin = ".ais/gateway-members/grok/alpha/credentials.json";
+    const grokGrant = (tag: string, expiresAt: number): string => JSON.stringify({ acct1: { key: `SYNTHETIC_FIXTURE-k-${tag}`, refresh_token: `SYNTHETIC_FIXTURE-r-${tag}`, expires_at: expiresAt } });
+    const freshGrok = grokGrant("old", 2_000_000_000);
+    const staleGrok = grokGrant("stale", 1_900_000_000);
+    store.seed(grokLogin, freshGrok, "grok/alpha");
+    await put(home, grokLogin, staleGrok);
+    const r = await hostSyncOnce(undefined, { home, store: asStore(store), lock: journalLock(refreshFingerprints(staleGrok)), warn: () => undefined });
     expect(r.wrote).toBe(1);
-    expect(await readFile(join(home, LOGIN), "utf8")).toBe(OLD);
+    expect(await readFile(join(home, grokLogin), "utf8")).toBe(freshGrok);
   });
 
   test("a placeholder file is still replaced by the row on a first pass", async () => {

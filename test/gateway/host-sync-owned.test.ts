@@ -106,6 +106,37 @@ describe("host sync and sticky ownership", () => {
     expect(memberHere(guard, entry)).toBe(true);
     expect(await isStickyOwned("claude", "acme", guard.ownedFile)).toBe(true);
   });
+
+  test("host-sync never writes gateway-rotated Claude or Codex member files onto host disks, while host-refreshed CLIs still write back", async () => {
+    const home = await tmp();
+    const store = new FakeStore();
+    const claudeMember = ".ais/gateway-members/claude/acme/.credentials.json";
+    const codexMember = ".ais/gateway-members/codex/acme/auth.json";
+    const grokMember = ".ais/gateway-members/grok/acme/credentials.json";
+    const claudeLive = JSON.stringify({ claudeAiOauth: { accessToken: "SYNTHETIC_FIXTURE-at-c", refreshToken: "SYNTHETIC_FIXTURE-rt-c-live", expiresAt: 2_100_000_000_000 } });
+    const codexLive = JSON.stringify({ tokens: { access_token: "SYNTHETIC_FIXTURE-at-x", refresh_token: "SYNTHETIC_FIXTURE-rt-x-live" }, last_refresh: "2026-12-08T00:00:00.000Z" });
+    const grokLive = JSON.stringify({ acct1: { key: "SYNTHETIC_FIXTURE-k-g", refresh_token: "SYNTHETIC_FIXTURE-rt-g-live", expires_at: 2_100_000_000 } });
+    store.seed(claudeMember, claudeLive, "claude/acme", "login");
+    store.seed(codexMember, codexLive, "codex/acme", "login");
+    store.seed(grokMember, grokLive, "grok/acme", "login");
+
+    const r = await sync(home, store);
+    // Only grok is written to disk; Claude and Codex member files are skipped.
+    expect(r.wrote).toBe(1);
+    await expect(readFile(join(home, claudeMember), "utf8")).rejects.toThrow();
+    await expect(readFile(join(home, codexMember), "utf8")).rejects.toThrow();
+    expect(await readFile(join(home, grokMember), "utf8")).toBe(grokLive);
+
+    // Even when a stale file already exists on disk, host-sync does not overwrite Claude/Codex member files.
+    const claudeStale = JSON.stringify({ claudeAiOauth: { accessToken: "SYNTHETIC_FIXTURE-at-old", refreshToken: "SYNTHETIC_FIXTURE-rt-old", expiresAt: 1_900_000_000_000 } });
+    const codexStale = JSON.stringify({ tokens: { access_token: "SYNTHETIC_FIXTURE-at-old", refresh_token: "SYNTHETIC_FIXTURE-rt-old" }, last_refresh: "2026-01-01T00:00:00.000Z" });
+    await put(home, claudeMember, claudeStale);
+    await put(home, codexMember, codexStale);
+    const r2 = await sync(home, store);
+    expect(r2.wrote).toBe(0);
+    expect(await readFile(join(home, claudeMember), "utf8")).toBe(claudeStale);
+    expect(await readFile(join(home, codexMember), "utf8")).toBe(codexStale);
+  });
 });
 
 describe("sync guard registry paths", () => {

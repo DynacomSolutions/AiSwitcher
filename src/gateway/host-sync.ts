@@ -117,11 +117,26 @@ async function recordHeld(home: string, rel: string, warn?: (m: string) => void)
   }
 }
 
+/**
+ * Gateway-managed member-store prefixes whose live refresh tokens must never be written to host disks.
+ * Only host-refreshed CLIs (grok, kimi, zai, opencode, pi) may still write back.
+ */
+const GATEWAY_ONLY_MEMBER_PREFIXES = [".ais/gateway-members/claude/", ".ais/gateway-members/codex/"] as const;
+
+export const isGatewayOnlyMemberPath = (rel: string): boolean => GATEWAY_ONLY_MEMBER_PREFIXES.some((prefix) => rel.startsWith(prefix));
+
 /** True when the refresh journal shows one of the fingerprints rotated out for `account` (`tool/identity`): an older token of that account. */
 async function journalShowsRotatedOut(lock: RefreshGuardBackend, account: string, fingerprints: string[]): Promise<boolean> {
   const [provider, ...rest] = account.split("/");
   const identity = rest.join("/");
   if (!provider || !identity) return false;
+  if (lock.findByOldFp) {
+    for (const fp of fingerprints) {
+      const rows = await lock.findByOldFp({ provider, identity }, fp);
+      if (rows.some((r) => r.provider === provider && r.identity === identity && r.outcome === "refreshed" && r.newFp !== undefined && r.newFp !== r.oldFp)) return true;
+    }
+    return false;
+  }
   const handle = await lock.acquire({ provider, identity }, 5_000);
   try {
     for (const fp of fingerprints) {
@@ -141,8 +156,9 @@ function mirrorFor(store: HomeStoreClient, home: string, lock: RefreshGuardBacke
     fileStore: true,
     ...(warn ? { warn } : {}),
     journalShowsRotatedOut: (account, fps) => journalShowsRotatedOut(lock, account, fps),
-    // A row for a login the gateway owns (member copy here, or sticky ownership) never lands in its identity folder.
+    // Live gateway Claude/Codex member tokens and owned native folders never land on host disks.
     keepHostLogin: async (rel) => {
+      if (isGatewayOnlyMemberPath(rel)) return true;
       const guard = await loadGatewayGuard(home);
       const login = guard.native.get(rel);
       return login !== undefined && memberHere(guard, login);
