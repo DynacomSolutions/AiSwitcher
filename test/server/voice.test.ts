@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import { createApp } from "../../src/server/app.ts";
 import { extractT3RpcErrorMessage } from "../../src/server/t3-client.ts";
 import { HttpError } from "../../src/server/types.ts";
-import { registerVoiceRoutes, type VoiceRoutesDeps } from "../../src/server/voice.ts";
+import { registerVoiceRoutes, type VoiceAgentRecord, type VoiceAgentsStore, type VoiceRoutesDeps } from "../../src/server/voice.ts";
 
 const CONSOLE_TOKEN = "console-SYNTHETIC_FIXTURE-token";
 const ADMIN_TOKEN = "admin-SYNTHETIC_FIXTURE-secret";
@@ -1574,5 +1577,223 @@ describe("voice console API", () => {
     const threadsBody = (await threadsRes.json()) as { threads: unknown[]; error?: string };
     expect(threadsBody.threads).toEqual([]);
     expect(threadsBody.error).toContain("non-JSON");
+  });
+
+  test("GET/POST/PUT/DELETE /api/voice/agents enforces X-AIS-Console: 1 and persists all fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-api-agents-"));
+    try {
+      const app = makeApp({
+        agentsFilePath: join(dir, "agents.json"),
+      });
+
+      // Initially empty and unseeded
+      const initialRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      expect(initialRes.status).toBe(200);
+      const initialBody = (await initialRes.json()) as {
+        agents: VoiceAgentRecord[];
+        seeded: boolean;
+        backend: string;
+      };
+      expect(initialBody.agents).toEqual([]);
+      expect(initialBody.seeded).toBe(false);
+      expect(initialBody.backend).toBe("file");
+
+      // Missing CSRF header on POST -> 403
+      const csrfPost = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          name: "Grok Reviewer",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Eve",
+        }),
+      });
+      expect(csrfPost.status).toBe(403);
+
+      // Valid POST creates agent with customPrompt and optional fields
+      const createRes = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-grok-reviewer",
+          name: "Grok Reviewer",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Eve",
+          app: "agents-grok",
+          paletteId: "ember",
+          customPrompt: "Keep answers crisp and technical.",
+          systemPrompt: "Prioritize safety.",
+          color: "#f97316",
+          t3EnvironmentId: "env-1",
+          t3ThreadId: "thr-1",
+          sortOrder: 3,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = ((await createRes.json()) as { agent: VoiceAgentRecord }).agent;
+      expect(created.id).toBe("agent-grok-reviewer");
+      expect(created.customPrompt).toBe("Keep answers crisp and technical.");
+      expect(created.systemPrompt).toBe("Prioritize safety.");
+      expect(created.app).toBe("agents-grok");
+      expect(created.t3ThreadId).toBe("thr-1");
+      expect(created.sortOrder).toBe(3);
+
+      // Missing CSRF header on PUT -> 403
+      const csrfPut = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          name: "Renamed",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Ara",
+        }),
+      });
+      expect(csrfPut.status).toBe(403);
+
+      // Valid PUT updates agent using path id
+      const updateRes = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          name: "Grok Reviewer v2",
+          provider: "grok",
+          model: "grok-voice-realtime",
+          voice: "Ara",
+          paletteId: "ember",
+          customPrompt: "Updated custom instructions.",
+          sortOrder: 1,
+        }),
+      });
+      expect(updateRes.status).toBe(200);
+      const updated = ((await updateRes.json()) as { agent: VoiceAgentRecord }).agent;
+      expect(updated.id).toBe("agent-grok-reviewer");
+      expect(updated.name).toBe("Grok Reviewer v2");
+      expect(updated.voice).toBe("Ara");
+      expect(updated.customPrompt).toBe("Updated custom instructions.");
+
+      // GET reflects updated agent
+      const listRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as { agents: VoiceAgentRecord[] };
+      expect(listBody.agents).toHaveLength(1);
+      expect(listBody.agents[0].name).toBe("Grok Reviewer v2");
+
+      // Missing CSRF header on DELETE -> 403
+      const csrfDel = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "DELETE",
+        headers: authedHeaders(),
+      });
+      expect(csrfDel.status).toBe(403);
+
+      // Valid DELETE removes agent
+      const delRes = await app.request("/api/voice/agents/agent-grok-reviewer", {
+        method: "DELETE",
+        headers: authedHeaders({ "X-AIS-Console": "1" }),
+      });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toEqual({ ok: true, deleted: true });
+
+      const afterDelRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      const afterDelBody = (await afterDelRes.json()) as { agents: VoiceAgentRecord[]; seeded: boolean };
+      expect(afterDelBody.agents).toEqual([]);
+      expect(afterDelBody.seeded).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("POST and PUT /api/voice/agents reject invalid payloads and boundary inputs with HTTP 400", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-api-validation-"));
+    try {
+      const app = makeApp({
+        agentsFilePath: join(dir, "agents.json"),
+      });
+      const valid = {
+        id: "agent-valid",
+        name: "Valid Agent",
+        provider: "grok",
+        model: "grok-voice-realtime",
+        voice: "Eve",
+      };
+      const post = (payload: unknown) =>
+        app.request("/api/voice/agents", {
+          method: "POST",
+          headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+          body: JSON.stringify(payload),
+        });
+
+      // Prompt > 16,000 chars
+      expect((await post({ ...valid, customPrompt: "x".repeat(16_001) })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: "y".repeat(16_001) })).status).toBe(400);
+
+      // Invalid id in body and in PUT path
+      expect((await post({ ...valid, id: "../bad" })).status).toBe(400);
+      const badPut = await app.request("/api/voice/agents/..%2Fbad", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify(valid),
+      });
+      expect(badPut.status).toBe(400);
+
+      // NUL bytes in name, customPrompt, systemPrompt
+      expect((await post({ ...valid, name: "Bad\x00Name" })).status).toBe(400);
+      expect((await post({ ...valid, customPrompt: "Bad\x00Prompt" })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: "Bad\x00System" })).status).toBe(400);
+
+      // Invalid provider
+      expect((await post({ ...valid, provider: "anthropic" })).status).toBe(400);
+      expect((await post({ ...valid, provider: 123 })).status).toBe(400);
+
+      // Non-string / non-number optional fields must fail with 400 instead of being silently dropped
+      expect((await post({ ...valid, app: 123 })).status).toBe(400);
+      expect((await post({ ...valid, paletteId: ["ember"] })).status).toBe(400);
+      expect((await post({ ...valid, customPrompt: { text: "nope" } })).status).toBe(400);
+      expect((await post({ ...valid, systemPrompt: 42 })).status).toBe(400);
+      expect((await post({ ...valid, color: 999 })).status).toBe(400);
+      expect((await post({ ...valid, t3EnvironmentId: true })).status).toBe(400);
+      expect((await post({ ...valid, t3ThreadId: [] })).status).toBe(400);
+      expect((await post({ ...valid, sortOrder: "first" })).status).toBe(400);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("GET/POST /api/voice/agents returns 503 without leaking connection details when Postgres fails", async () => {
+    const failingStore: VoiceAgentsStore = {
+      backend: "postgres",
+      listVoiceAgents: async () => {
+        throw new Error("postgres://user:SYNTHETIC_FIXTURE@localhost:5432/db connection refused");
+      },
+      upsertVoiceAgent: async () => {
+        throw new Error("postgres://user:SYNTHETIC_FIXTURE@localhost:5432/db timeout");
+      },
+      deleteVoiceAgent: async () => {
+        throw new Error("postgres://user:SYNTHETIC_FIXTURE@localhost:5432/db timeout");
+      },
+    };
+    const app = makeApp({ agentsStore: failingStore });
+
+    const getRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+    expect(getRes.status).toBe(503);
+    const getBody = (await getRes.json()) as { error: string };
+    expect(getBody.error).toBe("voice agents store unavailable");
+    expect(getBody.error).not.toContain("SYNTHETIC_FIXTURE");
+
+    const postRes = await app.request("/api/voice/agents", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        name: "Will Fail",
+        provider: "codex",
+        model: "gpt-realtime-1.5",
+        voice: "alloy",
+      }),
+    });
+    expect(postRes.status).toBe(503);
+    const postBody = (await postRes.json()) as { error: string };
+    expect(postBody.error).toBe("voice agents store unavailable");
   });
 });

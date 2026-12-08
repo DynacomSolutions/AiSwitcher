@@ -21,6 +21,14 @@ import { toast } from "sonner";
 import { ProviderIcon } from "@/components/provider-icon";
 import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
 import {
+  agentDtoToSlot,
+  agentSlotToUpsertBody,
+  hasVoiceAgentsCache,
+  initializeVoiceAgents,
+  readVoiceAgentsCache,
+  writeVoiceAgentsCache,
+} from "@/features/voice/agents-storage";
+import {
   endMicGesture,
   MIC_SWAP_DRAG_THRESHOLD_PX,
   moveMicGesture,
@@ -82,7 +90,10 @@ const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
 };
 
 export function VoicePage() {
-  const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => createDefaultAgents());
+  const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => {
+    if (hasVoiceAgentsCache()) return readVoiceAgentsCache();
+    return createDefaultAgents();
+  });
   const [focusedAgentId, setFocusedAgentId] = useState<string>("agent-grok-eve");
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -139,6 +150,46 @@ export function VoicePage() {
     queryFn: () => api.getVoiceConfig(),
     staleTime: 30_000,
   });
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.getVoiceAgents();
+        if (cancelled) return;
+        const remote = res.agents.map(agentDtoToSlot);
+        const init = await initializeVoiceAgents({
+          remoteAgents: remote,
+          remoteSeeded: res.seeded === true,
+          defaultAgents: createDefaultAgents(),
+          createAgent: async (body) => (await api.createVoiceAgent(body)).agent,
+        });
+        if (cancelled) return;
+        setAgents(init.agents);
+        latestContextRef.current.agents = init.agents;
+        if (init.migratedCount > 0) {
+          toast.success(
+            `Migrated ${init.migratedCount} saved voice ${init.migratedCount === 1 ? "agent" : "agents"} to the database`,
+          );
+        }
+        if (init.failedIds.length > 0) {
+          setErrorBanner(
+            `Could not save ${init.failedIds.length} voice ${init.failedIds.length === 1 ? "agent" : "agents"} to the database. Reload to retry.`,
+          );
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const detail =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : "Failed to load saved voice agents from the server.";
+        setErrorBanner(detail);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const codexVoicesQuery = useQuery({
     queryKey: ["voice-codex-voices"],
@@ -784,10 +835,70 @@ export function VoicePage() {
     engineRef.current?.setRoomMode("direct");
   };
 
-  const handleSaveNewAgent = (agent: VoiceAgentSlot) => {
-    const nextList = [...agents, agent];
-    setAgents(nextList);
-    latestContextRef.current.agents = nextList;
+  const handleSaveNewAgent = async (agent: VoiceAgentSlot): Promise<VoiceAgentSlot> => {
+    try {
+      const { agent: savedDto } = await api.createVoiceAgent(agentSlotToUpsertBody(agent));
+      const saved = agentDtoToSlot(savedDto);
+      setAgents((prev) => {
+        const idx = prev.findIndex((a) => a.id === saved.id);
+        const nextList = idx >= 0 ? prev.map((a) => (a.id === saved.id ? saved : a)) : [...prev, saved];
+        latestContextRef.current.agents = nextList;
+        writeVoiceAgentsCache(nextList);
+        return nextList;
+      });
+      toast.success(`Saved voice agent "${saved.name}"`);
+      return saved;
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : `Failed to save voice agent "${agent.name}".`;
+      toast.error(detail);
+      throw err instanceof Error ? err : new Error(detail);
+    }
+  };
+
+  const handleUpdateAgent = async (agent: VoiceAgentSlot): Promise<VoiceAgentSlot> => {
+    try {
+      const { agent: savedDto } = await api.updateVoiceAgent(agent.id, agentSlotToUpsertBody(agent));
+      const saved = agentDtoToSlot(savedDto);
+      setAgents((prev) => {
+        const idx = prev.findIndex((a) => a.id === saved.id);
+        const nextList = idx >= 0 ? prev.map((a) => (a.id === saved.id ? saved : a)) : [...prev, saved];
+        latestContextRef.current.agents = nextList;
+        writeVoiceAgentsCache(nextList);
+        return nextList;
+      });
+      toast.success(`Updated voice agent "${saved.name}"`);
+      return saved;
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : `Failed to update voice agent "${agent.name}".`;
+      toast.error(detail);
+      throw err instanceof Error ? err : new Error(detail);
+    }
+  };
+
+  const handleDeleteAgent = async (agentId: string): Promise<void> => {
+    try {
+      await api.deleteVoiceAgent(agentId);
+      setAgents((prev) => {
+        const nextList = prev.filter((a) => a.id !== agentId);
+        latestContextRef.current.agents = nextList;
+        writeVoiceAgentsCache(nextList);
+        return nextList;
+      });
+      toast.success("Deleted voice agent");
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : "Failed to delete voice agent.";
+      toast.error(detail);
+      throw err instanceof Error ? err : new Error(detail);
+    }
   };
 
   const handleConfirmCall = async (selectedAgents: VoiceAgentSlot[]) => {
@@ -1913,6 +2024,8 @@ export function VoicePage() {
         codexVoices={codexVoices}
         apps={gatewayApps}
         onSaveNewAgent={handleSaveNewAgent}
+        onUpdateAgent={handleUpdateAgent}
+        onDeleteAgent={handleDeleteAgent}
         onConfirmCall={handleConfirmCall}
         onRemoveFromCall={handleLeaveAgentById}
       />

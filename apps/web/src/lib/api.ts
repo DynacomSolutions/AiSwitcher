@@ -53,6 +53,9 @@ import type {
   UsageResponse,
   UsageSeriesResponse,
   GatewayOnlyTool,
+  VoiceAgentResponse,
+  VoiceAgentsResponse,
+  VoiceAgentUpsertBody,
   VoiceCodexOfferResponse,
   VoiceCodexVoicesResponse,
   VoiceConfigResponse,
@@ -431,6 +434,13 @@ export const api = {
     body: { sdp: string; model?: string; voice?: string; app?: string },
     signal?: AbortSignal,
   ) => request<VoiceCodexOfferResponse>("/api/voice/codex/offer", { method: "POST", body, signal }),
+  getVoiceAgents: () => request<VoiceAgentsResponse>("/api/voice/agents"),
+  createVoiceAgent: (body: VoiceAgentUpsertBody) =>
+    request<VoiceAgentResponse>("/api/voice/agents", { method: "POST", body }),
+  updateVoiceAgent: (id: string, body: VoiceAgentUpsertBody) =>
+    request<VoiceAgentResponse>(`/api/voice/agents/${encodeURIComponent(id)}`, { method: "PUT", body }),
+  deleteVoiceAgent: (id: string) =>
+    request<{ ok: true; deleted?: boolean }>(`/api/voice/agents/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */
