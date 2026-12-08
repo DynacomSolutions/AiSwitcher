@@ -2598,6 +2598,42 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     expect(activeOrbCheck.hasAddButton).toBe(true);
     expect(activeOrbCheck.dockOverlap).toBe(false);
 
+    // Live caption read-aloud highlight must change ONLY text color (zero font-weight, font-size, or padding shift).
+    const captionMetrics = await page.eval<{
+      hasActive: boolean;
+      hasUpcoming: boolean;
+      sameTypography: boolean;
+      differentColor: boolean;
+    }>(`(() => {
+      const active = document.querySelector('[data-slot="voice-caption-active"]');
+      const upcoming = document.querySelector('[data-slot="voice-caption-upcoming"]');
+      if (!active || !upcoming) {
+        return { hasActive: !!active, hasUpcoming: !!upcoming, sameTypography: false, differentColor: false };
+      }
+      const a = getComputedStyle(active);
+      const u = getComputedStyle(upcoming);
+      const sameTypography =
+        a.fontWeight === u.fontWeight &&
+        a.fontSize === u.fontSize &&
+        a.paddingLeft === u.paddingLeft &&
+        a.paddingRight === u.paddingRight &&
+        a.paddingTop === u.paddingTop &&
+        a.paddingBottom === u.paddingBottom &&
+        a.marginLeft === u.marginLeft &&
+        a.marginRight === u.marginRight &&
+        a.borderTopWidth === u.borderTopWidth;
+      return {
+        hasActive: true,
+        hasUpcoming: true,
+        sameTypography,
+        differentColor: a.color !== u.color,
+      };
+    })()`);
+    expect(captionMetrics.hasActive).toBe(true);
+    expect(captionMetrics.hasUpcoming).toBe(true);
+    expect(captionMetrics.sameTypography).toBe(true);
+    expect(captionMetrics.differentColor).toBe(true);
+
     if (evidence) {
       await mkdir(evidence, { recursive: true });
       await writeFile(join(evidence, "voice-active-call-orbs-captions.png"), await page.screenshot());

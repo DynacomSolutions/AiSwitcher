@@ -1294,9 +1294,9 @@ export function VoicePage() {
                     ) : null}
                   </div>
                 ) : null}
-                <p className="leading-relaxed text-zinc-50">
+                <p className="leading-relaxed text-white">
                   {captionHighlight.spoken ? (
-                    <span data-slot="voice-caption-spoken" className="text-zinc-100">
+                    <span data-slot="voice-caption-spoken" className="text-white transition-colors">
                       {captionHighlight.spoken}
                     </span>
                   ) : null}
@@ -1304,17 +1304,13 @@ export function VoicePage() {
                     <span
                       ref={activeCaptionSpanRef}
                       data-slot="voice-caption-active"
-                      className="rounded-md px-1.5 py-0.5 font-bold text-white transition-colors"
-                      style={{
-                        backgroundColor: `rgba(${captionPalette.rgb[0]}, ${captionPalette.rgb[1]}, ${captionPalette.rgb[2]}, 0.42)`,
-                        boxShadow: `0 0 14px ${captionPalette.glow}`,
-                      }}
+                      className="text-white transition-colors"
                     >
                       {captionHighlight.active}
                     </span>
                   ) : null}
                   {captionHighlight.upcoming ? (
-                    <span data-slot="voice-caption-upcoming" className="text-zinc-300">
+                    <span data-slot="voice-caption-upcoming" className="text-zinc-400 transition-colors">
                       {captionHighlight.upcoming}
                     </span>
                   ) : null}

@@ -2393,4 +2393,27 @@ describe("VoiceRoomEngine", () => {
     expect(feedSrc).toContain('behavior: "smooth"');
     expect(feedSrc).toContain("lastItemText");
   });
+
+  test("live caption highlight uses color-only styling with zero font-weight, size, or padding shifts", async () => {
+    const source = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
+    const spokenMatch = source.match(/data-slot="voice-caption-spoken"[^>]*>/);
+    const activeMatch = source.match(/data-slot="voice-caption-active"[^>]*>/);
+    const upcomingMatch = source.match(/data-slot="voice-caption-upcoming"[^>]*>/);
+    expect(spokenMatch).not.toBeNull();
+    expect(activeMatch).not.toBeNull();
+    expect(upcomingMatch).not.toBeNull();
+    for (const tag of [spokenMatch![0], activeMatch![0], upcomingMatch![0]]) {
+      expect(tag).not.toContain("font-bold");
+      expect(tag).not.toContain("font-semibold");
+      expect(tag).not.toContain("px-");
+      expect(tag).not.toContain("py-");
+      expect(tag).not.toContain("rounded-");
+      expect(tag).not.toContain("border");
+      expect(tag).not.toContain("backgroundColor");
+      expect(tag).not.toContain("boxShadow");
+    }
+    expect(spokenMatch![0]).toContain("text-white");
+    expect(activeMatch![0]).toContain("text-white");
+    expect(upcomingMatch![0]).toContain("text-zinc-400");
+  });
 });
