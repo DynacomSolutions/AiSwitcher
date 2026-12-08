@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import type { GatewayProvider, ToolsDailyFilter, ToolsDailyRow, ToolsDailyView, ToolsRevision } from "./types.ts";
 import { addDays, attributeShapes, capNewestDays, dayInZone, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 
@@ -76,6 +77,7 @@ async function readShapes(tx: SQL, zone: string, fromDay: string, toDay: string)
        to_char(MIN(ts) FILTER (WHERE tool_calls IS NOT NULL) AT TIME ZONE $1::text, 'YYYY-MM-DD') AS tool_day
      FROM gateway_usage
      WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
+       AND app <> '${HISTORICAL_INGEST_APP}'
      GROUP BY 1, (status = 'ok'), app, provider, identity, model, tool_calls, tool_names`,
     [zone, fromDay, toDay],
   )) as Record<string, unknown>[];

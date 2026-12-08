@@ -57,6 +57,8 @@ import usageProjectsRebackfill14d0052 from "./migrations/0052_usage_projects_reb
 import usageProjectsAttribution99pct0053 from "./migrations/0053_usage_projects_attribution_99pct.sql" with { type: "text" };
 import usageProjectsAllHistoryBackfill0054 from "./migrations/0054_usage_projects_all_history_backfill.sql" with { type: "text" };
 import usageProjectsMetadataBackfill0055 from "./migrations/0055_usage_projects_metadata_backfill.sql" with { type: "text" };
+import usageHistoricalIngest0056 from "./migrations/0056_usage_historical_ingest.sql" with { type: "text" };
+import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -128,6 +130,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0053_usage_projects_attribution_99pct", sql: usageProjectsAttribution99pct0053 },
   { version: "0054_usage_projects_all_history_backfill", sql: usageProjectsAllHistoryBackfill0054 },
   { version: "0055_usage_projects_metadata_backfill", sql: usageProjectsMetadataBackfill0055 },
+  { version: "0056_usage_historical_ingest", sql: usageHistoricalIngest0056 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -566,6 +569,7 @@ export class PgGatewayStore implements GatewayStore {
         MAX(ts) AS last_any_ts
       FROM gateway_usage
       WHERE ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+        AND app <> ${HISTORICAL_INGEST_APP}
         AND session_key IS NOT NULL AND identity <> '-'
         AND (route_kind IS NULL OR route_kind = 'model')
         AND (${filter.provider ?? null}::text IS NULL OR provider = ${filter.provider ?? null}::text)
@@ -652,13 +656,13 @@ export class PgGatewayStore implements GatewayStore {
   async usageTotalsSince(since: Date): Promise<Map<string, number>> {
     const rows = await this.sql`
       SELECT app, COALESCE(SUM(input_tokens + output_tokens + cache_write_tokens), 0) AS total
-      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz GROUP BY app`;
+      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND app <> ${HISTORICAL_INGEST_APP} GROUP BY app`;
     return new Map(rows.map((r: { app: unknown; total: unknown }) => [String(r.app), Number(r.total ?? 0)]));
   }
 
   async lastUsedSince(since: Date): Promise<Map<string, string>> {
     const rows = await this.sql`
-      SELECT app, max(ts) AS last FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz GROUP BY app`;
+      SELECT app, max(ts) AS last FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND app <> ${HISTORICAL_INGEST_APP} GROUP BY app`;
     return new Map(rows.map((r: { app: unknown; last: unknown }) => [String(r.app), new Date(r.last as string | Date).toISOString()]));
   }
 
@@ -728,7 +732,7 @@ export class PgGatewayStore implements GatewayStore {
         COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
         0 AS unpriced,
         COUNT(*) AS requests
-      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
       GROUP BY provider, identity, app ORDER BY provider, identity, app`;
     // Rows stored without a cost are priced from tokens and model at read time.
     const nulls = await this.sql`
@@ -738,7 +742,7 @@ export class PgGatewayStore implements GatewayStore {
         COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
         COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
         COUNT(*) AS requests
-      FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+      FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
       GROUP BY provider, identity, app, model`;
     const extra = new Map<string, { cost: number; unpriced: number }>();
     for (const n of nulls as Record<string, unknown>[]) {
@@ -826,7 +830,7 @@ export class PgGatewayStore implements GatewayStore {
             COUNT(*) AS requests,
             MIN(ts) AS first_ts,
             MAX(ts) AS last_ts
-          FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
           GROUP BY provider, identity, app, model, route_kind ORDER BY provider, identity, app, model, route_kind`
       : await this.sql`
           SELECT provider, identity, app, model,
@@ -839,7 +843,7 @@ export class PgGatewayStore implements GatewayStore {
             COUNT(*) AS requests,
             MIN(ts) AS first_ts,
             MAX(ts) AS last_ts
-          FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
           GROUP BY provider, identity, app, model ORDER BY provider, identity, app, model`;
     // Rows stored without a cost are priced from tokens and model at read time.
     const nulls = byRouteKind
@@ -850,7 +854,7 @@ export class PgGatewayStore implements GatewayStore {
             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
             COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
             COUNT(*) AS requests
-          FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
           GROUP BY provider, identity, app, model, route_kind`
       : await this.sql`
           SELECT provider, identity, app, model,
@@ -859,7 +863,7 @@ export class PgGatewayStore implements GatewayStore {
             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
             COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
             COUNT(*) AS requests
-          FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
           GROUP BY provider, identity, app, model`;
     const mkey = (m: unknown): string => (m === null || m === undefined ? "" : String(m));
     const gkey = (r: Record<string, unknown>): string =>
@@ -1109,7 +1113,7 @@ export class PgGatewayStore implements GatewayStore {
           COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_cache_read,
           COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_cache_write,
           COUNT(*) FILTER (WHERE est_cost_usd IS NULL) AS n_requests
-        FROM gateway_usage WHERE ts >= $2::timestamptz AND ($3::timestamptz IS NULL OR ts < $3::timestamptz)
+        FROM gateway_usage WHERE ts >= $2::timestamptz AND ($3::timestamptz IS NULL OR ts < $3::timestamptz) AND app <> '${HISTORICAL_INGEST_APP}'
         GROUP BY 1, provider, identity, app, model ORDER BY 1, provider, identity, app, model`;
       return this.dailyRows((await this.sql.unsafe(text, [tz, since.toISOString(), to])) as Record<string, unknown>[], true);
     }
@@ -1127,7 +1131,7 @@ export class PgGatewayStore implements GatewayStore {
         COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_cache_read,
         COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_cache_write,
         COUNT(*) FILTER (WHERE est_cost_usd IS NULL) AS n_requests
-      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz) AND app <> ${HISTORICAL_INGEST_APP}
       GROUP BY 1, provider, identity, model ORDER BY 1, provider, identity, model`;
     return this.dailyRows(rows, byApp);
   }
