@@ -266,10 +266,25 @@ export interface VoiceTranscriptItem {
   model?: string;
   paletteId?: string;
   sentToT3?: boolean;
+  interrupted?: boolean;
+  speakerId?: string;
+  speakerLabel?: string;
+  speakerColor?: string;
+}
+
+export type VoiceChatMessage = VoiceTranscriptItem;
+
+const INTERRUPTED_SUFFIX_RE = /\[interrupted\]\s*$/i;
+
+export function isInterruptedTranscriptItem(item: VoiceTranscriptItem): boolean {
+  if (item.role !== "assistant") return false;
+  return item.interrupted === true || INTERRUPTED_SUFFIX_RE.test(item.text.trim());
 }
 
 export interface LiveCaptionState {
   speaker?: string;
+  speakerId?: string;
+  speakerColor?: string;
   agentId?: string;
   provider?: VoiceProviderId;
   paletteId?: string;
