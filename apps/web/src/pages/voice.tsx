@@ -163,14 +163,23 @@ export function VoicePage() {
   });
 
   const environments = envsQuery.data?.environments ?? [];
+  const hasMultipleEnvs = environments.length > 1;
   const effectiveEnvId =
-    selectedEnvId && (environments.length === 0 || environments.some((env) => env.id === selectedEnvId))
-      ? selectedEnvId
-      : environments[0]?.id || "";
+    selectedEnvId === "all" && hasMultipleEnvs
+      ? "all"
+      : selectedEnvId && (environments.length === 0 || environments.some((env) => env.id === selectedEnvId))
+        ? selectedEnvId
+        : hasMultipleEnvs
+          ? "all"
+          : environments[0]?.id || "";
 
   const threadsQuery = useQuery({
     queryKey: ["voice-t3-threads", effectiveEnvId],
-    queryFn: () => api.getVoiceT3Threads({ environmentId: effectiveEnvId || undefined, limit: 40 }),
+    queryFn: () =>
+      api.getVoiceT3Threads({
+        environmentId: effectiveEnvId && effectiveEnvId !== "all" ? effectiveEnvId : undefined,
+        limit: 40,
+      }),
     enabled: t3Configured,
     refetchInterval: 15_000,
   });
@@ -184,6 +193,22 @@ export function VoicePage() {
     () => threads.find((t) => t.id === effectiveThreadId) ?? null,
     [threads, effectiveThreadId],
   );
+  const activeThreadEnvId =
+    activeThreadSummary?.environmentId || (effectiveEnvId && effectiveEnvId !== "all" ? effectiveEnvId : "");
+  const activeThreadEnvName =
+    activeThreadSummary?.environmentName ??
+    environments.find((env) => env.id === activeThreadEnvId)?.name ??
+    "";
+  const t3EnvironmentErrors = useMemo(() => {
+    const byId = new Map<string, { environmentId: string; environmentName: string; error: string }>();
+    for (const err of envsQuery.data?.environmentErrors ?? []) {
+      byId.set(err.environmentId, err);
+    }
+    for (const err of threadsQuery.data?.environmentErrors ?? []) {
+      byId.set(err.environmentId, err);
+    }
+    return Array.from(byId.values());
+  }, [envsQuery.data?.environmentErrors, threadsQuery.data?.environmentErrors]);
 
   // Derived room states (computed directly during render, no redundant effects)
   const joinedAgents = useMemo(
@@ -241,15 +266,20 @@ export function VoicePage() {
   const isSomeoneBusy = overallVoiceState === "speaking" || overallVoiceState === "thinking";
 
   const threadDetailQuery = useQuery({
-    queryKey: ["voice-t3-thread-detail", effectiveThreadId, effectiveEnvId],
+    queryKey: ["voice-t3-thread-detail", effectiveThreadId, activeThreadEnvId],
     queryFn: () =>
       api.getVoiceT3Thread(effectiveThreadId, {
-        environmentId: effectiveEnvId || undefined,
+        environmentId: activeThreadEnvId || undefined,
         limit: 30,
       }),
     enabled: t3Configured && effectiveThreadId.length > 0,
     refetchInterval: isAnyConnected ? 4_000 : 12_000,
   });
+
+  const t3TopError =
+    envsQuery.data?.error ??
+    threadsQuery.data?.error ??
+    (threadDetailQuery.error instanceof Error ? threadDetailQuery.error.message : undefined);
 
   const t3Messages: VoiceT3Message[] = threadDetailQuery.data?.messages ?? [];
   const providers = configQuery.data?.providers ?? FALLBACK_PROVIDERS;
@@ -419,7 +449,7 @@ export function VoicePage() {
     t3Messages,
     transcript,
     effectiveThreadId,
-    effectiveEnvId,
+    effectiveEnvId: activeThreadEnvId,
     t3Configured,
     roomMode,
     micMode,
@@ -432,7 +462,7 @@ export function VoicePage() {
     t3Messages,
     transcript,
     effectiveThreadId,
-    effectiveEnvId,
+    effectiveEnvId: activeThreadEnvId,
     t3Configured,
     roomMode,
     micMode,
@@ -646,7 +676,7 @@ export function VoicePage() {
     if (!effectiveThreadId || !threadDetailQuery.data || loadedThreadId !== effectiveThreadId) {
       return;
     }
-    const threadKey = `${effectiveEnvId}:${effectiveThreadId}`;
+    const threadKey = `${activeThreadEnvId}:${effectiveThreadId}`;
     if (lastThreadKeyRef.current !== threadKey) {
       lastThreadKeyRef.current = threadKey;
       seenT3MessageIdsRef.current = new Set(t3Messages.map((m) => m.id));
@@ -678,7 +708,7 @@ export function VoicePage() {
         engineRef.current?.injectContextUpdate(updatePrompt, latestContextRef.current.focusedAgent?.id);
       }
     }
-  }, [t3Messages, threadDetailQuery.data, loadedThreadId, effectiveEnvId, effectiveThreadId, isAnyConnected]);
+  }, [t3Messages, threadDetailQuery.data, loadedThreadId, activeThreadEnvId, effectiveThreadId, isAnyConnected]);
 
   // Spacebar shortcut for push-to-talk when connected in PTT mode
   useEffect(() => {
@@ -903,24 +933,33 @@ export function VoicePage() {
     t3Configured ? (
       <div className={cn("flex items-center gap-2", compact ? "flex-wrap" : "flex-col items-stretch gap-2")}>
         <select
-          aria-label="T3 machine or environment"
+          aria-label="T3 cluster environment"
           value={effectiveEnvId}
           onChange={(e) => {
             updatePanelPrefs({ selectedEnvId: e.target.value, selectedThreadId: "" });
           }}
           className={cn(
             "h-8 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30",
-            compact ? "h-7 max-w-40" : "w-full",
+            compact ? "h-7 max-w-44" : "w-full",
           )}
         >
           {environments.length === 0 ? (
-            <option value="">Local T3</option>
+            <option value="" className="bg-zinc-900">
+              {envsQuery.isLoading ? "Loading environments..." : "No T3 environments"}
+            </option>
           ) : (
-            environments.map((env) => (
-              <option key={env.id} value={env.id} className="bg-zinc-900">
-                {env.name}
-              </option>
-            ))
+            <>
+              {hasMultipleEnvs ? (
+                <option value="all" className="bg-zinc-900">
+                  All environments ({environments.length})
+                </option>
+              ) : null}
+              {environments.map((env) => (
+                <option key={env.id} value={env.id} className="bg-zinc-900">
+                  {env.status === "unreachable" ? `${env.name} (unreachable)` : env.name}
+                </option>
+              ))}
+            </>
           )}
         </select>
 
@@ -930,17 +969,23 @@ export function VoicePage() {
           onChange={(e) => updatePanelPrefs({ selectedThreadId: e.target.value })}
           className={cn(
             "h-8 rounded-lg border border-white/10 bg-white/5 px-2 text-xs text-zinc-200 outline-none focus:border-white/30",
-            compact ? "h-7 max-w-56" : "w-full",
+            compact ? "h-7 max-w-60" : "w-full",
           )}
         >
           {threads.length === 0 ? (
-            <option value="">No threads found</option>
+            <option value="" className="bg-zinc-900">
+              {threadsQuery.isLoading ? "Loading threads..." : "No threads found"}
+            </option>
           ) : (
-            threads.map((th) => (
-              <option key={th.id} value={th.id} className="bg-zinc-900">
-                {th.title}
-              </option>
-            ))
+            threads.map((th) => {
+              const showEnvPrefix = effectiveEnvId === "all" && th.environmentName;
+              const label = showEnvPrefix ? `[${th.environmentName}] ${th.title}` : th.title;
+              return (
+                <option key={`${th.environmentId ?? ""}:${th.id}`} value={th.id} className="bg-zinc-900">
+                  {label}
+                </option>
+              );
+            })
           )}
         </select>
 
@@ -1596,9 +1641,14 @@ export function VoicePage() {
           </div>
 
           <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5">
-            <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
-              <Terminal className="size-3.5 text-zinc-400" aria-hidden />
+            <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-zinc-100">
+              <Terminal className="size-3.5 shrink-0 text-zinc-400" aria-hidden />
               <span>T3 thread</span>
+              {activeThreadEnvName ? (
+                <span className="truncate rounded-full border border-white/12 bg-white/6 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                  {activeThreadEnvName}
+                </span>
+              ) : null}
               <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-zinc-300">
                 {t3Messages.length}
               </span>
@@ -1614,6 +1664,27 @@ export function VoicePage() {
           </div>
 
           <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+            {t3EnvironmentErrors.length > 0 ? (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-500/30 bg-amber-950/40 p-2.5 text-[11px] leading-relaxed text-amber-200"
+              >
+                <p className="font-medium">
+                  Unreachable T3 {t3EnvironmentErrors.length === 1 ? "environment" : "environments"}:
+                </p>
+                <p className="mt-0.5 text-amber-200/85">
+                  {t3EnvironmentErrors.map((e) => `${e.environmentName} (${e.error})`).join(", ")}
+                </p>
+              </div>
+            ) : null}
+            {t3TopError ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-500/35 bg-red-950/40 p-2.5 text-xs leading-relaxed text-red-200"
+              >
+                {t3TopError}
+              </div>
+            ) : null}
             {!t3Configured ? (
               <div className="rounded-xl border border-white/10 bg-white/4 p-3 text-xs text-zinc-400">
                 <p className="font-medium text-zinc-200">T3 Code sync is not configured</p>
@@ -1723,6 +1794,27 @@ export function VoicePage() {
           ) : null}
 
           <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+            {drawerTab === "t3" && t3EnvironmentErrors.length > 0 ? (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-500/30 bg-amber-950/40 p-2.5 text-[11px] leading-relaxed text-amber-200"
+              >
+                <p className="font-medium">
+                  Unreachable T3 {t3EnvironmentErrors.length === 1 ? "environment" : "environments"}:
+                </p>
+                <p className="mt-0.5 text-amber-200/85">
+                  {t3EnvironmentErrors.map((e) => `${e.environmentName} (${e.error})`).join(", ")}
+                </p>
+              </div>
+            ) : null}
+            {drawerTab === "t3" && t3TopError ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-500/35 bg-red-950/40 p-2.5 text-xs leading-relaxed text-red-200"
+              >
+                {t3TopError}
+              </div>
+            ) : null}
             {drawerTab === "voice" ? (
               <VoiceChatFeed
                 items={transcript}

@@ -1,7 +1,39 @@
 import type { Hono } from "hono";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { gatewayAdminConfig } from "./gateway-apps.ts";
+import {
+  createT3Thread,
+  defaultT3WsRpcCall,
+  getT3ThreadDetail,
+  isClusterInternalHost,
+  listT3Environments,
+  listT3Projects,
+  listT3Threads,
+  parseHttpBaseUrl,
+  resolveT3Nodes,
+  sanitizeHttpUrl,
+  sendT3ThreadMessage,
+  type T3WsRpcCaller,
+  type VoiceT3Config,
+  type VoiceT3Environment,
+  type VoiceT3EnvironmentError,
+  type VoiceT3Message,
+  type VoiceT3Project,
+  type VoiceT3ThreadDetail,
+  type VoiceT3ThreadSummary,
+} from "./t3-client.ts";
 import { HttpError } from "./types.ts";
+
+export type {
+  T3WsRpcCaller,
+  VoiceT3Config,
+  VoiceT3Environment,
+  VoiceT3EnvironmentError,
+  VoiceT3Message,
+  VoiceT3Project,
+  VoiceT3ThreadDetail,
+  VoiceT3ThreadSummary,
+};
 
 export type VoiceProviderId = "grok" | "gemini" | "codex";
 export type VoiceTransport = "websocket" | "webrtc";
@@ -39,47 +71,6 @@ export interface VoiceConfigDto {
   t3: VoiceT3Status;
 }
 
-export interface VoiceT3Environment {
-  id: string;
-  name: string;
-  kind?: string;
-  status?: string;
-  webUrl?: string;
-}
-
-export interface VoiceT3Project {
-  id: string;
-  name: string;
-  environmentId?: string;
-  path?: string;
-  repo?: string;
-  webUrl?: string;
-}
-
-export interface VoiceT3ThreadSummary {
-  id: string;
-  title: string;
-  environmentId?: string;
-  projectId?: string;
-  projectName?: string;
-  updatedAt?: string;
-  status?: string;
-  webUrl?: string;
-}
-
-export interface VoiceT3Message {
-  id: string;
-  role: "user" | "assistant" | "system" | "tool";
-  text: string;
-  createdAt?: string;
-  author?: string;
-}
-
-export interface VoiceT3ThreadDetail extends VoiceT3ThreadSummary {
-  messages: VoiceT3Message[];
-  cursor?: string;
-}
-
 export interface VoiceSessionInfo {
   provider: VoiceProviderId;
   transport: VoiceTransport;
@@ -92,17 +83,13 @@ export interface VoiceSessionInfo {
   expiresAt?: string;
 }
 
-export interface VoiceT3Config {
-  apiUrl: string;
-  token?: string;
-  webUrl?: string;
-}
-
 export interface VoiceRoutesDeps {
   adminConfig?: typeof gatewayAdminConfig;
   proxyUrl?: () => Promise<string | undefined>;
   publicGatewayUrl?: () => Promise<string | undefined>;
   t3Config?: () => Promise<VoiceT3Config | undefined>;
+  t3Environments?: () => Promise<readonly VoiceT3Config[] | undefined>;
+  t3WsRpcCall?: T3WsRpcCaller;
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   secretsPath?: string;
@@ -155,36 +142,6 @@ function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-function parseHttpBaseUrl(raw: string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) return undefined;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
-    if (url.username || url.password || url.search || url.hash) return undefined;
-    return trimTrailingSlash(`${url.origin}${url.pathname}`);
-  } catch {
-    return undefined;
-  }
-}
-
-function sanitizeHttpUrl(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
-    if (url.username || url.password) return undefined;
-    if (url.pathname === "/" && !url.search && !url.hash) {
-      return trimTrailingSlash(url.href);
-    }
-    return url.href;
-  } catch {
-    return undefined;
-  }
-}
-
 function validateSafeIdentifier(value: string, label: string, maxLen = MAX_IDENTIFIER_CHARS): string {
   const trimmed = value.trim();
   if (
@@ -229,11 +186,6 @@ function isLoopbackHost(hostname: string): boolean {
     bare === "::1" ||
     /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare)
   );
-}
-
-function isClusterInternalHost(hostname: string): boolean {
-  const bare = hostname.trim().toLowerCase().replace(/\.+$/, "");
-  return bare.endsWith(".svc.cluster.local") || bare.endsWith(".cluster.local") || bare.endsWith(".local");
 }
 
 function isValidHostHeader(rawHost: string): boolean {
@@ -348,30 +300,6 @@ async function resolvePublicGatewayUrl(deps: VoiceRoutesDeps): Promise<string | 
   return parseHttpBaseUrl(fromSecrets);
 }
 
-async function resolveT3Config(deps: VoiceRoutesDeps): Promise<VoiceT3Config | undefined> {
-  if (deps.t3Config) {
-    const cfg = await deps.t3Config();
-    if (!cfg) return undefined;
-    const apiUrl = parseHttpBaseUrl(cfg.apiUrl);
-    if (!apiUrl) return undefined;
-    return {
-      apiUrl,
-      token: cfg.token?.trim() || undefined,
-      webUrl: parseHttpBaseUrl(cfg.webUrl),
-    };
-  }
-  const env = deps.env ?? process.env;
-  const apiUrl = parseHttpBaseUrl(env.AIS_T3_API_URL ?? env.T3_API_URL);
-  if (!apiUrl) return undefined;
-  const token = (env.AIS_T3_API_TOKEN ?? env.T3_API_TOKEN ?? "").trim() || undefined;
-  const webUrl = parseHttpBaseUrl(env.AIS_T3_WEB_URL ?? env.T3_WEB_URL ?? apiUrl);
-  return {
-    apiUrl,
-    token,
-    webUrl,
-  };
-}
-
 function isVoiceProvider(value: unknown): value is VoiceProviderId {
   return typeof value === "string" && VOICE_PROVIDER_MAP.has(value as VoiceProviderId);
 }
@@ -460,253 +388,77 @@ async function mintInstanceToken(
   };
 }
 
-function t3Headers(cfg: VoiceT3Config, json = false): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
-  if (json) headers["content-type"] = "application/json";
-  return headers;
-}
-
-function normaliseRole(raw: unknown): VoiceT3Message["role"] {
-  if (raw === "user" || raw === "human") return "user";
-  if (raw === "system") return "system";
-  if (raw === "tool") return "tool";
-  return "assistant";
-}
-
-function extractMessageText(raw: Record<string, unknown>): string {
-  if (typeof raw.text === "string") return raw.text;
-  if (typeof raw.content === "string") return raw.content;
-  if (typeof raw.message === "string") return raw.message;
-  if (Array.isArray(raw.content)) {
-    return raw.content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-          return (part as { text: string }).text;
-        }
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
-  }
-  return "";
-}
-
-function normaliseEnvironments(payload: unknown, fallbackWebUrl?: string): VoiceT3Environment[] {
-  const rawList = Array.isArray(payload)
-    ? payload
-    : Array.isArray((payload as { environments?: unknown })?.environments)
-      ? (payload as { environments: unknown[] }).environments
-      : [];
-  const envs: VoiceT3Environment[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === "string" ? rec.id : typeof rec.environmentId === "string" ? rec.environmentId : "";
-    if (!id) continue;
-    const name = typeof rec.name === "string" ? rec.name : typeof rec.label === "string" ? rec.label : id;
-    const safeWebUrl = sanitizeHttpUrl(rec.webUrl) ?? sanitizeHttpUrl(fallbackWebUrl);
-    envs.push({
-      id,
-      name,
-      ...(typeof rec.kind === "string" ? { kind: rec.kind } : {}),
-      ...(typeof rec.status === "string" ? { status: rec.status } : {}),
-      ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
-    });
-  }
-  return envs;
-}
-
-function normaliseProjects(payload: unknown, fallbackWebUrl?: string): VoiceT3Project[] {
-  const rawList = Array.isArray(payload)
-    ? payload
-    : Array.isArray((payload as { projects?: unknown })?.projects)
-      ? (payload as { projects: unknown[] }).projects
-      : [];
-  const projects: VoiceT3Project[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === "string" ? rec.id : typeof rec.projectId === "string" ? rec.projectId : "";
-    if (!id) continue;
-    const name =
-      typeof rec.name === "string" && rec.name.trim().length > 0
-        ? rec.name.trim()
-        : typeof rec.title === "string" && rec.title.trim().length > 0
-          ? rec.title.trim()
-          : id;
-    const envId = typeof rec.environmentId === "string" ? rec.environmentId : undefined;
-    const safeWebUrl = sanitizeHttpUrl(rec.webUrl) ?? sanitizeHttpUrl(fallbackWebUrl);
-    projects.push({
-      id,
-      name,
-      ...(envId ? { environmentId: envId } : {}),
-      ...(typeof rec.path === "string" ? { path: rec.path } : {}),
-      ...(typeof rec.repo === "string" ? { repo: rec.repo } : {}),
-      ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
-    });
-  }
-  return projects;
-}
-
-function buildThreadWebUrl(webUrl: string | undefined, threadId: string, environmentId?: string): string | undefined {
-  const base = parseHttpBaseUrl(webUrl);
-  if (!base) return undefined;
-  const query = environmentId ? `?environmentId=${encodeURIComponent(environmentId)}` : "";
-  return `${base}/threads/${encodeURIComponent(threadId)}${query}`;
-}
-
-function normaliseThreads(payload: unknown, webUrl?: string): VoiceT3ThreadSummary[] {
-  const rawList = Array.isArray(payload)
-    ? payload
-    : Array.isArray((payload as { threads?: unknown })?.threads)
-      ? (payload as { threads: unknown[] }).threads
-      : [];
-  const threads: VoiceT3ThreadSummary[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === "string" ? rec.id : typeof rec.threadId === "string" ? rec.threadId : "";
-    if (!id) continue;
-    const envId = typeof rec.environmentId === "string" ? rec.environmentId : undefined;
-    const safeWebUrl = sanitizeHttpUrl(rec.webUrl) ?? buildThreadWebUrl(webUrl, id, envId);
-    threads.push({
-      id,
-      title: typeof rec.title === "string" && rec.title.trim().length > 0 ? rec.title.trim() : id,
-      ...(envId ? { environmentId: envId } : {}),
-      ...(typeof rec.projectId === "string" ? { projectId: rec.projectId } : {}),
-      ...(typeof rec.projectName === "string" ? { projectName: rec.projectName } : {}),
-      ...(typeof rec.updatedAt === "string" ? { updatedAt: rec.updatedAt } : {}),
-      ...(typeof rec.status === "string" ? { status: rec.status } : {}),
-      ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
-    });
-  }
-  return threads;
-}
-
-function normaliseMessages(payload: unknown): VoiceT3Message[] {
-  const rawList = Array.isArray(payload) ? payload : [];
-  const messages: VoiceT3Message[] = [];
-  for (let i = 0; i < rawList.length; i++) {
-    const item = rawList[i];
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const text = extractMessageText(rec).trim();
-    if (!text) continue;
-    const id = typeof rec.id === "string" ? rec.id : `msg-${i}`;
-    messages.push({
-      id,
-      role: normaliseRole(rec.role),
-      text,
-      ...(typeof rec.createdAt === "string" ? { createdAt: rec.createdAt } : {}),
-      ...(typeof rec.author === "string" ? { author: rec.author } : {}),
-    });
-  }
-  return messages;
-}
-
 export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void {
   const fetchImpl = deps.fetch ?? fetch;
+  const wsRpcCall = deps.t3WsRpcCall ?? defaultT3WsRpcCall;
   const noStore = { "cache-control": "no-store" };
 
   app.get("/api/voice/config", async (c) => {
-    const [admin, proxyUrl, t3] = await Promise.all([
+    const [admin, proxyUrl, t3Nodes] = await Promise.all([
       (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
       resolveProxyUrl(deps),
-      resolveT3Config(deps),
+      resolveT3Nodes(deps),
     ]);
     const apps = admin ? await fetchGatewayVoiceApps(admin, fetchImpl) : [];
     const gatewayConfigured = Boolean(admin && proxyUrl);
+    const primaryWebUrl = t3Nodes.map((n) => sanitizeHttpUrl(n.webUrl)).find((u): u is string => Boolean(u));
     const body: VoiceConfigDto = {
       providers: VOICE_PROVIDERS,
       gatewayConfigured,
       gatewayProxyUrl: proxyUrl ?? null,
       apps,
-      t3: t3
-        ? { configured: true, ...(sanitizeHttpUrl(t3.webUrl) ? { webUrl: sanitizeHttpUrl(t3.webUrl) } : {}) }
-        : {
-            configured: false,
-            note: "T3 Code API is not configured. Set AIS_T3_API_URL to enable live thread sync, or use standalone voice chat.",
-          },
+      t3:
+        t3Nodes.length > 0
+          ? { configured: true, ...(primaryWebUrl ? { webUrl: primaryWebUrl } : {}) }
+          : {
+              configured: false,
+              note: "T3 Code API is not configured. Set AIS_T3_ENVIRONMENTS or AIS_T3_API_URL to enable live thread sync, or use standalone voice chat.",
+            },
     };
     return c.json(body, 200, noStore);
   });
 
   app.get("/api/voice/t3/environments", async (c) => {
-    const t3 = await resolveT3Config(deps);
-    if (!t3) {
+    const nodes = await resolveT3Nodes(deps);
+    if (nodes.length === 0) {
       return c.json({ configured: false, environments: [] as VoiceT3Environment[] }, 200, noStore);
     }
-    try {
-      const response = await fetchImpl(`${t3.apiUrl}/api/environments`, {
-        headers: t3Headers(t3),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        return c.json(
-          { configured: true, environments: [] as VoiceT3Environment[], error: `T3 API answered ${response.status}` },
-          200,
-          noStore,
-        );
-      }
-      const data = await response.json().catch(() => []);
-      return c.json(
-        { configured: true, environments: normaliseEnvironments(data, t3.webUrl) },
-        200,
-        noStore,
-      );
-    } catch {
-      return c.json(
-        { configured: true, environments: [] as VoiceT3Environment[], error: "T3 Code API is unreachable" },
-        200,
-        noStore,
-      );
-    }
+    const result = await listT3Environments(nodes, fetchImpl);
+    return c.json(
+      {
+        configured: true,
+        environments: result.environments,
+        ...(result.environmentErrors ? { environmentErrors: result.environmentErrors } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      },
+      200,
+      noStore,
+    );
   });
 
   app.get("/api/voice/t3/projects", async (c) => {
-    const t3 = await resolveT3Config(deps);
-    if (!t3) {
+    const nodes = await resolveT3Nodes(deps);
+    if (nodes.length === 0) {
       return c.json({ configured: false, projects: [] as VoiceT3Project[] }, 200, noStore);
     }
     const environmentIdRaw = c.req.query("environmentId")?.trim();
     const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
-    const params = new URLSearchParams();
-    if (environmentId) params.set("environmentId", environmentId);
-    const query = params.toString();
-    try {
-      const response = await fetchImpl(`${t3.apiUrl}/api/projects${query ? `?${query}` : ""}`, {
-        headers: t3Headers(t3),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        return c.json(
-          { configured: true, projects: [] as VoiceT3Project[], error: `T3 API answered ${response.status}` },
-          200,
-          noStore,
-        );
-      }
-      const data = await response.json().catch(() => []);
-      return c.json(
-        { configured: true, projects: normaliseProjects(data, t3.webUrl) },
-        200,
-        noStore,
-      );
-    } catch {
-      return c.json(
-        { configured: true, projects: [] as VoiceT3Project[], error: "T3 Code API is unreachable" },
-        200,
-        noStore,
-      );
-    }
+    const result = await listT3Projects(nodes, { environmentId }, fetchImpl);
+    return c.json(
+      {
+        configured: true,
+        projects: result.projects,
+        ...(result.environmentErrors ? { environmentErrors: result.environmentErrors } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      },
+      200,
+      noStore,
+    );
   });
 
   app.get("/api/voice/t3/threads", async (c) => {
-    const t3 = await resolveT3Config(deps);
-    if (!t3) {
+    const nodes = await resolveT3Nodes(deps);
+    if (nodes.length === 0) {
       return c.json({ configured: false, threads: [] as VoiceT3ThreadSummary[] }, 200, noStore);
     }
     const environmentIdRaw = c.req.query("environmentId")?.trim();
@@ -716,41 +468,22 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const q = c.req.query("q")?.trim();
     const limitRaw = c.req.query("limit");
     const limit = limitRaw ? Math.min(Math.max(Number.parseInt(limitRaw, 10) || 40, 1), 100) : 40;
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (environmentId) params.set("environmentId", environmentId);
-    if (projectId) params.set("projectId", projectId);
-    if (q) params.set("q", q);
-    try {
-      const response = await fetchImpl(`${t3.apiUrl}/api/threads?${params.toString()}`, {
-        headers: t3Headers(t3),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        return c.json(
-          { configured: true, threads: [] as VoiceT3ThreadSummary[], error: `T3 API answered ${response.status}` },
-          200,
-          noStore,
-        );
-      }
-      const data = await response.json().catch(() => []);
-      return c.json(
-        { configured: true, threads: normaliseThreads(data, t3.webUrl) },
-        200,
-        noStore,
-      );
-    } catch {
-      return c.json(
-        { configured: true, threads: [] as VoiceT3ThreadSummary[], error: "T3 Code API is unreachable" },
-        200,
-        noStore,
-      );
-    }
+    const result = await listT3Threads(nodes, { environmentId, projectId, q, limit }, fetchImpl);
+    return c.json(
+      {
+        configured: true,
+        threads: result.threads,
+        ...(result.environmentErrors ? { environmentErrors: result.environmentErrors } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      },
+      200,
+      noStore,
+    );
   });
 
   app.post("/api/voice/t3/threads", async (c) => {
-    const t3 = await resolveT3Config(deps);
-    if (!t3) {
+    const nodes = await resolveT3Nodes(deps);
+    if (nodes.length === 0) {
       throw new HttpError(503, "T3 Code API is not configured");
     }
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -769,69 +502,24 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const environmentIdRaw = typeof body.environmentId === "string" ? body.environmentId.trim() : "";
     const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
     const agentName = typeof body.agentName === "string" && body.agentName.trim() ? body.agentName.trim() : undefined;
-    try {
-      const response = await fetchImpl(`${t3.apiUrl}/api/threads`, {
-        method: "POST",
-        headers: t3Headers(t3, true),
-        body: JSON.stringify({
-          projectId,
-          title,
-          ...(promptRaw ? { prompt: promptRaw } : {}),
-          ...(environmentId ? { environmentId } : {}),
-          source: agentName ? `ais-voice:${agentName}` : "ais-voice",
-        }),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        const status = [400, 403, 404, 409].includes(response.status) ? response.status : 502;
-        const errBody = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined;
-        throw new HttpError(
-          status,
-          typeof errBody?.error === "string" ? errBody.error.slice(0, 240) : `T3 API answered ${response.status}`,
-        );
-      }
-      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      const rawThread = (data.thread && typeof data.thread === "object" ? data.thread : data) as Record<string, unknown>;
-      const createdId =
-        typeof rawThread.id === "string"
-          ? rawThread.id
-          : typeof rawThread.threadId === "string"
-            ? rawThread.threadId
-            : "";
-      if (!createdId) {
-        throw new HttpError(502, "T3 API returned no thread id");
-      }
-      const envId = typeof rawThread.environmentId === "string" ? rawThread.environmentId : environmentId;
-      const safeWebUrl = sanitizeHttpUrl(rawThread.webUrl) ?? buildThreadWebUrl(t3.webUrl, createdId, envId);
-      const thread: VoiceT3ThreadSummary = {
-        id: createdId,
-        title: typeof rawThread.title === "string" && rawThread.title.trim().length > 0 ? rawThread.title.trim() : title,
-        ...(envId ? { environmentId: envId } : {}),
-        projectId: typeof rawThread.projectId === "string" ? rawThread.projectId : projectId,
-        ...(typeof rawThread.projectName === "string" ? { projectName: rawThread.projectName } : {}),
-        ...(typeof rawThread.updatedAt === "string" ? { updatedAt: rawThread.updatedAt } : {}),
-        ...(typeof rawThread.status === "string" ? { status: rawThread.status } : {}),
-        ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
-      };
-      return c.json(
-        {
-          ok: true,
-          thread,
-          createdAt: new Date().toISOString(),
-        },
-        201,
-        noStore,
-      );
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      throw new HttpError(502, "T3 Code API is unreachable");
-    }
+    const created = await createT3Thread(
+      nodes,
+      {
+        projectId,
+        title,
+        ...(promptRaw ? { prompt: promptRaw } : {}),
+        ...(environmentId ? { environmentId } : {}),
+        ...(agentName ? { agentName } : {}),
+      },
+      fetchImpl,
+      wsRpcCall,
+    );
+    return c.json(created, 201, noStore);
   });
 
   app.get("/api/voice/t3/threads/:id", async (c) => {
-    const t3 = await resolveT3Config(deps);
-    if (!t3) {
+    const nodes = await resolveT3Nodes(deps);
+    if (nodes.length === 0) {
       return c.json({ configured: false, thread: null, messages: [] as VoiceT3Message[] }, 200, noStore);
     }
     const id = validateSafeIdentifier(c.req.param("id"), "threadId");
@@ -841,54 +529,22 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const after = afterRaw ? validateSafeIdentifier(afterRaw, "after") : undefined;
     const limitRaw = c.req.query("limit");
     const limit = limitRaw ? Math.min(Math.max(Number.parseInt(limitRaw, 10) || 30, 1), 100) : 30;
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (environmentId) params.set("environmentId", environmentId);
-    if (after) params.set("after", after);
-    try {
-      const response = await fetchImpl(`${t3.apiUrl}/api/threads/${encodeURIComponent(id)}?${params.toString()}`, {
-        headers: t3Headers(t3),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (response.status === 404) {
-        throw new HttpError(404, "thread not found");
-      }
-      if (!response.ok) {
-        throw new HttpError(502, `T3 API answered ${response.status}`);
-      }
-      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      const rawThread = (data.thread && typeof data.thread === "object" ? data.thread : data) as Record<string, unknown>;
-      const messages = normaliseMessages(data.messages ?? rawThread.messages);
-      const envId = typeof rawThread.environmentId === "string" ? rawThread.environmentId : environmentId;
-      const cursor =
-        typeof data.cursor === "string"
-          ? data.cursor
-          : messages.length > 0
-            ? messages[messages.length - 1].id
-            : undefined;
-      const safeWebUrl = sanitizeHttpUrl(rawThread.webUrl) ?? buildThreadWebUrl(t3.webUrl, id, envId);
-      const thread: VoiceT3ThreadDetail = {
-        id,
-        title: typeof rawThread.title === "string" && rawThread.title.trim().length > 0 ? rawThread.title.trim() : id,
-        ...(envId ? { environmentId: envId } : {}),
-        ...(typeof rawThread.projectId === "string" ? { projectId: rawThread.projectId } : {}),
-        ...(typeof rawThread.projectName === "string" ? { projectName: rawThread.projectName } : {}),
-        ...(typeof rawThread.updatedAt === "string" ? { updatedAt: rawThread.updatedAt } : {}),
-        ...(typeof rawThread.status === "string" ? { status: rawThread.status } : {}),
-        ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
-        messages,
-        ...(cursor ? { cursor } : {}),
-      };
-      return c.json({ configured: true, thread, messages, ...(cursor ? { cursor } : {}) }, 200, noStore);
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      throw new HttpError(502, "T3 Code API is unreachable");
-    }
+    const detail = await getT3ThreadDetail(nodes, id, { environmentId, after, limit }, fetchImpl);
+    return c.json(
+      {
+        configured: true,
+        thread: detail.thread,
+        messages: detail.messages,
+        ...(detail.cursor ? { cursor: detail.cursor } : {}),
+      },
+      200,
+      noStore,
+    );
   });
 
   app.post("/api/voice/t3/threads/:id/send", async (c) => {
-    const t3 = await resolveT3Config(deps);
-    if (!t3) {
+    const nodes = await resolveT3Nodes(deps);
+    if (nodes.length === 0) {
       throw new HttpError(503, "T3 Code API is not configured");
     }
     const id = validateSafeIdentifier(c.req.param("id"), "threadId");
@@ -901,37 +557,18 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const environmentIdRaw = typeof body.environmentId === "string" ? body.environmentId.trim() : "";
     const environmentId = environmentIdRaw ? validateSafeIdentifier(environmentIdRaw, "environmentId") : undefined;
     const agentName = typeof body.agentName === "string" && body.agentName.trim() ? body.agentName.trim() : undefined;
-    try {
-      const response = await fetchImpl(`${t3.apiUrl}/api/threads/${encodeURIComponent(id)}/send`, {
-        method: "POST",
-        headers: t3Headers(t3, true),
-        body: JSON.stringify({
-          text,
-          ...(environmentId ? { environmentId } : {}),
-          ...(agentName ? { source: `ais-voice:${agentName}` } : { source: "ais-voice" }),
-        }),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        const status = [400, 403, 404, 409].includes(response.status) ? response.status : 502;
-        const errBody = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined;
-        throw new HttpError(status, typeof errBody?.error === "string" ? errBody.error.slice(0, 240) : `T3 API answered ${response.status}`);
-      }
-      const result = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      return c.json(
-        {
-          ok: true,
-          ...(typeof result.messageId === "string" ? { messageId: result.messageId } : {}),
-          sentAt: new Date().toISOString(),
-        },
-        200,
-        noStore,
-      );
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      throw new HttpError(502, "T3 Code API is unreachable");
-    }
+    const result = await sendT3ThreadMessage(
+      nodes,
+      id,
+      {
+        text,
+        ...(environmentId ? { environmentId } : {}),
+        ...(agentName ? { agentName } : {}),
+      },
+      fetchImpl,
+      wsRpcCall,
+    );
+    return c.json(result, 200, noStore);
   });
 
   app.get("/api/voice/codex/voices", async (c) => {

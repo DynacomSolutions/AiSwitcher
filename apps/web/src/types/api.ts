@@ -1519,12 +1519,20 @@ export interface VoiceT3Environment {
   kind?: string;
   status?: string;
   webUrl?: string;
+  error?: string;
+}
+
+export interface VoiceT3EnvironmentError {
+  environmentId: string;
+  environmentName: string;
+  error: string;
 }
 
 export interface VoiceT3Project {
   id: string;
   name: string;
   environmentId?: string;
+  environmentName?: string;
   path?: string;
   repo?: string;
   webUrl?: string;
@@ -1534,6 +1542,7 @@ export interface VoiceT3ThreadSummary {
   id: string;
   title: string;
   environmentId?: string;
+  environmentName?: string;
   projectId?: string;
   projectName?: string;
   updatedAt?: string;
@@ -1557,12 +1566,14 @@ export interface VoiceT3ThreadDetail extends VoiceT3ThreadSummary {
 export interface VoiceT3EnvironmentsResponse {
   configured: boolean;
   environments: VoiceT3Environment[];
+  environmentErrors?: VoiceT3EnvironmentError[];
   error?: string;
 }
 
 export interface VoiceT3ProjectsResponse {
   configured: boolean;
   projects: VoiceT3Project[];
+  environmentErrors?: VoiceT3EnvironmentError[];
   error?: string;
 }
 
@@ -1575,6 +1586,7 @@ export interface VoiceT3CreateThreadResponse {
 export interface VoiceT3ThreadsResponse {
   configured: boolean;
   threads: VoiceT3ThreadSummary[];
+  environmentErrors?: VoiceT3EnvironmentError[];
   error?: string;
 }
 

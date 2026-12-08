@@ -916,4 +916,308 @@ describe("voice console API", () => {
       expect(body.session.url).not.toContain("evil.example.com");
     }
   });
+
+  test("native multi-environment T3 discovery, cross-env threads/projects, partial outage handling, and routed detail/send/create", async () => {
+    const rpcCalls: Array<{ nodeId: string; apiUrl: string; tag: string; payload: unknown }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+
+      // Node A: healthy native T3 server
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/.well-known/t3/environment") {
+        return Response.json({
+          environmentId: "env-node-a",
+          label: "node-a",
+          platform: "linux",
+        });
+      }
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/api/projects") {
+        return Response.json({
+          projects: [
+            { id: "proj-a1", title: "AlphaRepo", workspaceRoot: "/workspace/alpha" },
+          ],
+        });
+      }
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/api/orchestration/shell") {
+        expect(headers.get("x-t3-orchestration-protocol")).toBe("2");
+        expect(headers.get("authorization")).toBe(`Bearer ${T3_TOKEN}-a`);
+        return Response.json({
+          projects: [{ id: "proj-a1", title: "AlphaRepo" }],
+          threads: [
+            {
+              id: "thr-a1",
+              projectId: "proj-a1",
+              title: "Alpha older thread",
+              status: "idle",
+              latestRunCompletedAt: "2026-12-08T08:00:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/api/orchestration/threads/thr-a1") {
+        expect(headers.get("x-t3-orchestration-protocol")).toBe("2");
+        return Response.json({
+          snapshotSequence: 10,
+          projection: {
+            thread: { id: "thr-a1", title: "Alpha older thread", projectId: "proj-a1" },
+            messages: [
+              { id: "ma-1", role: "user", text: "Hello node-a", createdAt: "2026-12-08T08:00:00.000Z" },
+              { id: "ma-2", role: "assistant", text: "Ready on node-a", createdAt: "2026-12-08T08:01:00.000Z" },
+            ],
+            updatedAt: "2026-12-08T08:01:00.000Z",
+          },
+        });
+      }
+
+      // Node B: healthy native T3 server with newer thread
+      if (url === "http://t3-node-b.t3-cluster.svc.cluster.local:3773/.well-known/t3/environment") {
+        return Response.json({
+          environmentId: "env-node-b",
+          label: "node-b",
+          platform: "linux",
+        });
+      }
+      if (url === "http://t3-node-b.t3-cluster.svc.cluster.local:3773/api/projects") {
+        return Response.json({
+          projects: [
+            { id: "proj-b1", title: "BetaRepo", workspaceRoot: "/workspace/beta" },
+          ],
+        });
+      }
+      if (url === "http://t3-node-b.t3-cluster.svc.cluster.local:3773/api/orchestration/shell") {
+        expect(headers.get("x-t3-orchestration-protocol")).toBe("2");
+        expect(headers.get("authorization")).toBe(`Bearer ${T3_TOKEN}-b`);
+        return Response.json({
+          projects: [{ id: "proj-b1", title: "BetaRepo" }],
+          threads: [
+            {
+              id: "thr-b1",
+              projectId: "proj-b1",
+              title: "Beta newest thread",
+              status: "running",
+              latestRunStartedAt: "2026-12-08T10:30:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url === "http://t3-node-b.t3-cluster.svc.cluster.local:3773/api/orchestration/threads/thr-b1") {
+        expect(headers.get("x-t3-orchestration-protocol")).toBe("2");
+        return Response.json({
+          snapshotSequence: 22,
+          projection: {
+            thread: { id: "thr-b1", title: "Beta newest thread", projectId: "proj-b1" },
+            messages: [
+              { id: "mb-1", role: "user", text: "Check beta", createdAt: "2026-12-08T10:30:00.000Z" },
+            ],
+            updatedAt: "2026-12-08T10:30:00.000Z",
+          },
+        });
+      }
+
+      // Node C: unreachable cluster node
+      if (url.startsWith("http://t3-node-c.t3-cluster.svc.cluster.local:3773")) {
+        throw new Error("ECONNREFUSED");
+      }
+
+      return new Response("<html><body>T3 SPA</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      env: {
+        AIS_T3_ENVIRONMENTS: JSON.stringify([
+          {
+            id: "node-a",
+            name: "node-a",
+            apiUrl: "http://t3-node-a.t3-cluster.svc.cluster.local:3773",
+            webUrl: "https://t3-a.example.com",
+            token: `${T3_TOKEN}-a`,
+          },
+          {
+            id: "node-b",
+            name: "node-b",
+            apiUrl: "http://t3-node-b.t3-cluster.svc.cluster.local:3773",
+            webUrl: "https://t3-b.example.com",
+            token: `${T3_TOKEN}-b`,
+          },
+          {
+            id: "node-c",
+            name: "node-c",
+            apiUrl: "http://t3-node-c.t3-cluster.svc.cluster.local:3773",
+            token: `${T3_TOKEN}-c`,
+          },
+        ]),
+      },
+      fetch: mockFetch,
+      t3WsRpcCall: async (node, tag, payload) => {
+        rpcCalls.push({ nodeId: node.id, apiUrl: node.apiUrl, tag, payload });
+        if (tag === "orchestration.launchThread") {
+          return { threadId: "thr-b-new" };
+        }
+        return { ok: true };
+      },
+    });
+
+    // 1. Environments list returns all 3 nodes with honest status and never drops unreachable nodes
+    const envsRes = await app.request("/api/voice/t3/environments", { headers: authedHeaders() });
+    expect(envsRes.status).toBe(200);
+    const envsBody = (await envsRes.json()) as {
+      configured: boolean;
+      environments: Array<{ id: string; name: string; kind?: string; status?: string; webUrl?: string; error?: string }>;
+      environmentErrors?: Array<{ environmentId: string; environmentName: string; error: string }>;
+      error?: string;
+    };
+    expect(envsBody.configured).toBe(true);
+    expect(envsBody.error).toBeUndefined();
+    expect(envsBody.environments).toEqual([
+      { id: "env-node-a", name: "node-a", kind: "linux", status: "online", webUrl: "https://t3-a.example.com" },
+      { id: "env-node-b", name: "node-b", kind: "linux", status: "online", webUrl: "https://t3-b.example.com" },
+      { id: "node-c", name: "node-c", status: "unreachable", error: "T3 Code API is unreachable" },
+    ]);
+    // Cluster-internal URL for node-c must never leak into webUrl
+    expect(envsBody.environments[2].webUrl).toBeUndefined();
+    expect(envsBody.environmentErrors).toEqual([
+      { environmentId: "node-c", environmentName: "node-c", error: "T3 Code API is unreachable" },
+    ]);
+
+    // 2. Projects across all environments include both healthy nodes and report node-c error honestly
+    const allProjectsRes = await app.request("/api/voice/t3/projects", { headers: authedHeaders() });
+    expect(allProjectsRes.status).toBe(200);
+    const allProjects = (await allProjectsRes.json()) as {
+      projects: Array<{ id: string; name: string; environmentId?: string; environmentName?: string; path?: string }>;
+      environmentErrors?: Array<{ environmentName: string }>;
+    };
+    expect(allProjects.projects).toHaveLength(2);
+    expect(allProjects.projects.map((p) => `${p.environmentName}:${p.name}:${p.path}`).sort()).toEqual([
+      "node-a:AlphaRepo:/workspace/alpha",
+      "node-b:BetaRepo:/workspace/beta",
+    ]);
+    expect(allProjects.environmentErrors?.map((e) => e.environmentName)).toEqual(["node-c"]);
+
+    // 3. Threads across all environments merge and sort newest-first while preserving node-c warning
+    const allThreadsRes = await app.request("/api/voice/t3/threads", { headers: authedHeaders() });
+    expect(allThreadsRes.status).toBe(200);
+    const allThreads = (await allThreadsRes.json()) as {
+      threads: Array<{
+        id: string;
+        title: string;
+        environmentId?: string;
+        environmentName?: string;
+        projectName?: string;
+        webUrl?: string;
+      }>;
+      environmentErrors?: Array<{ environmentName: string }>;
+    };
+    expect(allThreads.threads.map((t) => t.id)).toEqual(["thr-b1", "thr-a1"]);
+    expect(allThreads.threads[0].environmentId).toBe("env-node-b");
+    expect(allThreads.threads[0].environmentName).toBe("node-b");
+    expect(allThreads.threads[0].projectName).toBe("BetaRepo");
+    expect(allThreads.threads[0].webUrl).toBe("https://t3-b.example.com/threads/thr-b1?environmentId=env-node-b");
+    expect(allThreads.threads[1].environmentId).toBe("env-node-a");
+    expect(allThreads.threads[1].environmentName).toBe("node-a");
+    expect(allThreads.environmentErrors?.map((e) => e.environmentName)).toEqual(["node-c"]);
+
+    // 4. Per-environment filter routes only to node-a
+    const nodeAThreadsRes = await app.request("/api/voice/t3/threads?environmentId=env-node-a", {
+      headers: authedHeaders(),
+    });
+    expect(nodeAThreadsRes.status).toBe(200);
+    const nodeAThreads = (await nodeAThreadsRes.json()) as {
+      threads: Array<{ id: string }>;
+      environmentErrors?: unknown[];
+    };
+    expect(nodeAThreads.threads.map((t) => t.id)).toEqual(["thr-a1"]);
+    expect(nodeAThreads.environmentErrors).toBeUndefined();
+
+    // 5. Thread detail routes to the right node by environmentId and parses projection messages
+    const detailRes = await app.request("/api/voice/t3/threads/thr-b1?environmentId=env-node-b", {
+      headers: authedHeaders(),
+    });
+    expect(detailRes.status).toBe(200);
+    const detailBody = (await detailRes.json()) as {
+      thread: { id: string; environmentId: string; environmentName: string };
+      messages: Array<{ id: string; role: string; text: string; createdAt?: string }>;
+      cursor: string;
+    };
+    expect(detailBody.thread.id).toBe("thr-b1");
+    expect(detailBody.thread.environmentId).toBe("env-node-b");
+    expect(detailBody.thread.environmentName).toBe("node-b");
+    expect(detailBody.messages).toEqual([
+      { id: "mb-1", role: "user", text: "Check beta", createdAt: "2026-12-08T10:30:00.000Z" },
+    ]);
+    expect(detailBody.cursor).toBe("mb-1");
+
+    // 6. Send routes to node-b via native WS RPC orchestration.dispatchCommand
+    const sendRes = await app.request("/api/voice/t3/threads/thr-b1/send", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ text: "Ship the fix", environmentId: "env-node-b", agentName: "Grok Eve" }),
+    });
+    expect(sendRes.status).toBe(200);
+    const sendBody = (await sendRes.json()) as { ok: boolean; messageId?: string };
+    expect(sendBody.ok).toBe(true);
+    expect(sendBody.messageId).toBeTruthy();
+    expect(rpcCalls).toHaveLength(1);
+    expect(rpcCalls[0].nodeId).toBe("node-b");
+    expect(rpcCalls[0].tag).toBe("orchestration.dispatchCommand");
+    expect((rpcCalls[0].payload as Record<string, unknown>).type).toBe("message.dispatch");
+    expect((rpcCalls[0].payload as Record<string, unknown>).threadId).toBe("thr-b1");
+    expect((rpcCalls[0].payload as Record<string, unknown>).text).toBe("Ship the fix");
+
+    // 7. Create thread routes to node-b via native WS RPC orchestration.launchThread
+    const createRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "proj-b1",
+        title: "New cluster thread",
+        prompt: "Inspect logs",
+        environmentId: "env-node-b",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createBody = (await createRes.json()) as {
+      ok: boolean;
+      thread: { id: string; environmentId: string; environmentName: string; webUrl?: string };
+    };
+    expect(createBody.ok).toBe(true);
+    expect(createBody.thread.id).toBe("thr-b-new");
+    expect(createBody.thread.environmentId).toBe("env-node-b");
+    expect(createBody.thread.environmentName).toBe("node-b");
+    expect(createBody.thread.webUrl).toBe("https://t3-b.example.com/threads/thr-b-new?environmentId=env-node-b");
+  });
+
+  test("rejects HTML SPA responses instead of silently returning empty environment/thread lists", async () => {
+    const mockFetch = (async () =>
+      new Response("<!doctype html><html><body>T3 SPA</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      })) as unknown as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      t3Config: async () => ({
+        apiUrl: "http://t3-node-x.t3-cluster.svc.cluster.local:3773",
+        token: T3_TOKEN,
+      }),
+      fetch: mockFetch,
+    });
+
+    const envsRes = await app.request("/api/voice/t3/environments", { headers: authedHeaders() });
+    expect(envsRes.status).toBe(200);
+    const envsBody = (await envsRes.json()) as { environments: unknown[]; error?: string };
+    expect(envsBody.environments).toEqual([]);
+    expect(envsBody.error).toContain("non-JSON");
+
+    const threadsRes = await app.request("/api/voice/t3/threads", { headers: authedHeaders() });
+    expect(threadsRes.status).toBe(200);
+    const threadsBody = (await threadsRes.json()) as { threads: unknown[]; error?: string };
+    expect(threadsBody.threads).toEqual([]);
+    expect(threadsBody.error).toContain("non-JSON");
+  });
 });
