@@ -582,7 +582,7 @@ export class AcpRelay {
    * kind) whose stop reason is `rate_limit`; T3 turns it into error -32003. The reset time is in `agentResult`, or in the
    * last message chunk of the session.
    */
-  private xaiPromptComplete(msg: Json): void {
+  private async xaiPromptComplete(msg: Json): Promise<void> {
     const params = obj(msg.params);
     const update = obj(params?.update);
     if (msg.method === "session/update" && update?.sessionUpdate !== "prompt_complete") return;
@@ -593,6 +593,7 @@ export class AcpRelay {
       const result = params?.agentResult ?? update?.agent_result;
       const own = typeof result === "string" ? result : result === undefined || result === null ? "" : JSON.stringify(result);
       this.limitFailure(sessionId, `${own} ${this.lastResetText.get(sessionId) ?? ""}`.trim(), undefined, "-32003");
+      await this.opts.limit?.flushSession(sessionId);
     } else if (stop === "end_turn") this.opts.limit?.onSuccess(sessionId);
   }
 
@@ -647,10 +648,11 @@ export class AcpRelay {
   }
 
   /**
-   * Snoozes the thread, marks open prompts cancelled, cancels the sleeping turn and returns the client notice line when
-   * `failure` is a long usage limit (> IN_TURN_LIMIT_MIN_MS away) not yet snoozed for this session and reset.
+   * Snoozes the thread, waits (bounded) for the MCP snooze and resume calls to complete, marks open prompts cancelled,
+   * cancels the sleeping turn and returns the client notice line when `failure` is a long usage limit (> IN_TURN_LIMIT_MIN_MS
+   * away) not yet snoozed for this session and reset.
    */
-  private triggerInTurnLimit(sessionId: string, failure: TurnFailure, fallbackReset?: Date): string | undefined {
+  private async triggerInTurnLimit(sessionId: string, failure: TurnFailure, fallbackReset?: Date): Promise<string | undefined> {
     const limit = this.opts.limit;
     if (!limit) return undefined;
     const nowMs = this.now();
@@ -666,6 +668,7 @@ export class AcpRelay {
     if (!isLimitFailure(info)) return undefined;
     if (!limit.onInTurnLimit(sessionId, info)) return undefined;
     for (const p of this.prompts.values()) if (p.sessionId === sessionId) p.cancelled = true;
+    await limit.flushSession(sessionId);
     const resetIso = reset.toISOString();
     this.opts.log?.(`acp-relay: in-turn usage limit, thread snoozed until ${resetIso}, turn cancelled`);
     this.opts.toAgent?.(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
@@ -676,7 +679,7 @@ export class AcpRelay {
    * Checks an agent-to-client `session/update` during an open prompt for a long usage-limit retry. Handles both ACP
    * `notice` updates (`title` + `description`, as kimi-code 2.9.0 sends when notices are negotiated) and text chunks.
    */
-  private inTurnLimitFromUpdate(sessionId: string, kind: unknown, update: Json | undefined): string | undefined {
+  private async inTurnLimitFromUpdate(sessionId: string, kind: unknown, update: Json | undefined): Promise<string | undefined> {
     if (!this.opts.limit || !this.promptOpen(sessionId)) return undefined;
     if (typeof kind === "string" && NON_RETRY_UPDATES.has(kind)) return undefined;
     const text = updateText(update);
@@ -710,7 +713,7 @@ export class AcpRelay {
         continue;
       }
       if (!failure) continue;
-      const notice = this.triggerInTurnLimit(p.sessionId, failure);
+      const notice = await this.triggerInTurnLimit(p.sessionId, failure);
       if (notice !== undefined) out.push(notice);
     }
     return out;
@@ -747,11 +750,11 @@ export class AcpRelay {
           this.opts.log?.("acp-relay: the agent sent output with no prompt open (a turn it started itself)");
         }
       }
-      const notice = sessionId !== undefined ? this.inTurnLimitFromUpdate(sessionId, kind, update) : undefined;
+      const notice = sessionId !== undefined ? await this.inTurnLimitFromUpdate(sessionId, kind, update) : undefined;
       const lines = this.holdLimitChunks(sessionId, kind, params, line);
       return notice !== undefined ? [...lines, notice] : lines;
     }
-    if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit) this.xaiPromptComplete(msg);
+    if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit) await this.xaiPromptComplete(msg);
     if (msg.method === "session/request_permission") return this.permissionRequest(msg, line);
     if (msg.method === "elicitation/create") this.trackAsk(msg, "elicitation", str(obj(msg.params)?.sessionId));
     if (msg.method === "elicitation/create" && this.opts.questionForms) {
@@ -833,17 +836,22 @@ export class AcpRelay {
       const err = obj(msg.error);
       const errText = `${str(described?.message) ?? str(err?.message) ?? ""} ${errorDetail(err?.data) ?? ""}`.trim();
       this.limitFailure(prompt.sessionId, errText, undefined, err?.code !== undefined ? String(err.code) : undefined);
+      await this.opts.limit?.flushSession(prompt.sessionId);
       if (!described) return [line];
       this.opts.log?.(`acp-relay: prompt error given its reason (code ${String(described.code)})`);
       return [JSON.stringify({ ...msg, error: described })];
     }
     const tail = this.messageTail.get(prompt.sessionId);
     if (!this.promptOpen(prompt.sessionId)) this.messageTail.delete(prompt.sessionId);
-    if (obj(msg.result)?.stopReason !== "end_turn") return [line];
+    if (obj(msg.result)?.stopReason !== "end_turn") {
+      await this.opts.limit?.flushSession(prompt.sessionId);
+      return [line];
+    }
 
     const limitText = this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
     if (limitText !== undefined) {
       this.limitFailure(prompt.sessionId, limitText, 429);
+      await this.opts.limit?.flushSession(prompt.sessionId);
       this.limitAnswered = true;
       this.opts.log?.("acp-relay: a usage limit shown as the final message, the turn is reported as an error");
       const resetAt = resetFromText(limitText, this.now())?.toISOString();
@@ -864,6 +872,7 @@ export class AcpRelay {
     const failure = outcome;
     if (failure) {
       this.limitFailure(prompt.sessionId, failure.message, failure.status, failure.code);
+      await this.opts.limit?.flushSession(prompt.sessionId);
       this.opts.log?.(`acp-relay: failed turn reported as an error (${failure.code ?? "no code"}${failure.status !== undefined ? `, HTTP ${failure.status}` : ""})`);
       const data = { source: ERROR_SOURCE, ...(failure.code !== undefined ? { code: failure.code } : {}), ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}) };
       return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: failureMessage(failure), data } })];

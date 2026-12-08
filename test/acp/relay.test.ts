@@ -746,6 +746,46 @@ describe("in-turn limit from session/update stream (remote pod without wire.json
       expect(calls).toEqual([]);
     }
   });
+
+  test("awaits slow t3_thread_organize and one-shot schedule_task before sending session/cancel or returning the notice", async () => {
+    const events: string[] = [];
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const caller: McpCaller = {
+      async call(_e, tool, args) {
+        await new Promise((res) => setTimeout(res, 25));
+        calls.push([tool, args]);
+        events.push(`mcp:${tool}`);
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: null, creationSource: "web" } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, log: () => {} });
+    const r = new AcpRelay({
+      limit,
+      now: () => NOW,
+      toAgent: (l) => events.push(`toAgent:${JSON.parse(l).method}`),
+    });
+    const server = { name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: [{ name: "T3_ACP_MCP_ENDPOINT", value: EP.url }, { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization }] };
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [server] } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } }));
+    r.fromClient(prompt(1));
+    const line = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "system_notice", message: RETRY_TEXT } },
+    });
+    const out = await r.fromAgent(line);
+    events.push("returned");
+    expect(out.length).toBe(2);
+    expect(JSON.parse(out[1]!).params.update.content.text).toBe(inTurnLimitNotice(RESET));
+    expect(events).toEqual(["mcp:t3_thread_organize", "mcp:schedule_task", "mcp:t3_thread_read", "toAgent:session/cancel", "returned"]);
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: RESET });
+    expect(calls[1]![1]).toMatchObject({
+      bindToCurrentThread: true,
+      schedule: { type: "once", runAt: "2026-12-11T03:32:15.000Z" },
+    });
+  });
 });
 
 describe("a usage limit shown as the final chat message (agy, board 24.507)", () => {
