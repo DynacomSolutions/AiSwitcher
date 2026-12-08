@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { appendFile, chmod, readdir, readFile, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, readdir, readFile, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { classifyTranscript, keySegment, partObjectKey, walkTranscripts, type TranscriptFile } from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
-import { TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
+import { detectProjectFromTranscriptBytes, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
 import { AGE, CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, plainOfStored, ts, writeRel } from "./transcript-kit.ts";
 
 const roots: string[] = [];
@@ -19,6 +19,7 @@ afterEach(async () => {
 async function unlock(d: string): Promise<void> {
   await chmod(d, 0o755).catch(() => undefined);
   for (const e of await readdir(d, { withFileTypes: true }).catch(() => [])) {
+    if (e.isSymbolicLink()) continue;
     if (e.isDirectory()) await unlock(join(d, e.name));
     else await chmod(join(d, e.name), 0o644).catch(() => undefined);
   }
@@ -101,7 +102,59 @@ describe("classifyTranscript", () => {
     expect(classifyTranscript("grok/g1/sessions/b/sess-1/chat_history.jsonl")).toEqual({ tool: "grok", identity: "g1", projectKey: "b", sessionId: "sess-1" });
     expect(classifyTranscript("kimi/k1/sessions/s1/agents/agent-2/wire.jsonl")?.sessionId).toBe("s1/agent-2");
     expect(classifyTranscript("gemini/g1/sessions/b/sess-1.jsonl")).toEqual({ tool: "gemini", identity: "g1", projectKey: "b", sessionId: "sess-1" });
+    expect(classifyTranscript(`gemini/g1/agy-state/brain/${UUID_A}/.system_generated/logs/transcript.jsonl`)).toEqual({ tool: "gemini", identity: "g1", projectKey: "_", sessionId: UUID_A });
+    expect(classifyTranscript(`gemini/g1/agy-state/antigravity-cli/brain/${UUID_A}/.system_generated/logs/transcript.jsonl`)).toEqual({ tool: "gemini", identity: "g1", projectKey: "_", sessionId: UUID_A });
+    expect(classifyTranscript(`gemini/g1/agy-state/brain/${UUID_A}/.system_generated/logs/transcript_full.jsonl`)).toBeUndefined();
     expect(classifyTranscript("subq/s1/sessions/b/sess-2.jsonl")).toEqual({ tool: "subq", identity: "s1", projectKey: "b", sessionId: "sess-2" });
+  });
+
+  test("walks Antigravity Gemini brain transcripts through an in-root symlink once and skips escaping symlinks", async () => {
+    const r = await root();
+    const realBrain = join(r, "gemini/g1/agy-state/antigravity-cli/brain");
+    const relReal = `gemini/g1/agy-state/antigravity-cli/brain/${UUID_A}/.system_generated/logs/transcript.jsonl`;
+    await writeRel(r, relReal, JSON.stringify({
+      step_index: 0,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-08T05:57:14Z",
+      tool_calls: [{ name: "read_file", args: { Path: "\"/srv/repositories/.worktrees/Acme/t3-h-0123456789ab/Widget/src/app.ts\"" } }],
+    }) + "\n");
+    await symlink("antigravity-cli/brain", join(r, "gemini/g1/agy-state/brain"));
+
+    // An out-of-root brain symlink must be ignored completely.
+    const outside = await root();
+    await writeRel(outside, "44444444-4444-4444-8444-444444444444/.system_generated/logs/transcript.jsonl", "{}\n");
+    await mkdir(join(r, "gemini/g2/agy-state"), { recursive: true });
+    await symlink(outside, join(r, "gemini/g2/agy-state/brain"));
+
+    const found: TranscriptFile[] = [];
+    for await (const file of walkTranscripts(r)) found.push(file);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ tool: "gemini", identity: "g1", projectKey: "_", sessionId: UUID_A });
+
+    // Ship the file and verify created_at event times and detectedProject are persisted.
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    const shipper = new TranscriptShipper({ root: r, node: "n1", index, store, concurrency: 1, flushGapMs: 0, settleMs: 0, partBytes: 65536, retryMs: 1000, recipient: AGE.recipient, log: () => undefined });
+    const res = await shipper.scanOnce();
+    expect(res.shippedParts).toBe(1);
+    expect(res.failures).toBe(0);
+    const shipped = index.files.find((f) => f.sessionId === UUID_A);
+    expect(shipped?.detectedProject).toBe("acme/widget");
+    expect(shipped?.firstEventAtMs).toBe(Date.parse("2026-12-08T05:57:14Z"));
+  });
+
+  test("detectProjectFromTranscriptBytes matches canonical repo paths in linear time without backtracking", () => {
+    const enc = new TextEncoder();
+    const pathological = `${"/a".repeat(40)}/nope`;
+    const payload = enc.encode(`${JSON.stringify({ content: `Inspecting ${pathological} for config` })}\n`);
+    const started = performance.now();
+    expect(detectProjectFromTranscriptBytes("gemini", payload)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(100);
+
+    const wtPayload = enc.encode(`${JSON.stringify({ content: "Opened /srv/repositories/.worktrees/Acme/t3-h-123/Widget/src/app.ts" })}\n`);
+    expect(detectProjectFromTranscriptBytes("gemini", wtPayload)).toBe("acme/widget");
+    const repoPayload = enc.encode(`${JSON.stringify({ content: "Mirror /srv/repositories/Acme/Widget/README.md" })}\n`);
+    expect(detectProjectFromTranscriptBytes("gemini", repoPayload)).toBe("acme/widget");
   });
 
   test("leaves out other files, hidden paths and database tools", () => {

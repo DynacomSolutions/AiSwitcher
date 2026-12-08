@@ -84,7 +84,7 @@ export class MemoryIndex implements TranscriptIndex {
     this.check();
     let f = this.files.find((x) => x.node === node && x.tool === ref.tool && x.identity === ref.identity && x.projectKey === ref.projectKey && x.sessionId === ref.sessionId && x.generation === generation);
     if (!f) {
-      f = { id: this.nextId++, node, ...ref, generation, relPath, shippedBytes: 0, headSha256: null, headLen: 0, tailSha256: null, tailLen: 0, firstEventAtMs: null, lastEventAtMs: null, lastShippedAtMs: null, divergedAtMs: null, diverged: null };
+      f = { id: this.nextId++, node, ...ref, generation, relPath, shippedBytes: 0, headSha256: null, headLen: 0, tailSha256: null, tailLen: 0, firstEventAtMs: null, lastEventAtMs: null, lastShippedAtMs: null, divergedAtMs: null, detectedProject: null, diverged: null };
       this.files.push(f);
     }
     return { ...f };
@@ -108,6 +108,7 @@ export class MemoryIndex implements TranscriptIndex {
     f.lastShippedAtMs = Date.now();
     if (part.firstEventAtMs !== null) f.firstEventAtMs = Math.min(f.firstEventAtMs ?? Infinity, part.firstEventAtMs);
     if (part.lastEventAtMs !== null) f.lastEventAtMs = Math.max(f.lastEventAtMs ?? 0, part.lastEventAtMs);
+    if (!f.detectedProject && part.detectedProject) f.detectedProject = part.detectedProject;
     this.parts.set(fileId, [...(this.parts.get(fileId) ?? []), part]);
     return true;
   }

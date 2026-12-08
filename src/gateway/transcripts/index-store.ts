@@ -22,6 +22,8 @@ export interface TranscriptFileRow extends TranscriptRef {
   lastEventAtMs: number | null;
   lastShippedAtMs: number | null;
   divergedAtMs: number | null;
+  /** Lower-case `org/repo` detected from transcript contents when available (migration 0053). */
+  detectedProject?: string | null;
 }
 
 export interface PartRecord {
@@ -41,6 +43,8 @@ export interface PartRecord {
   objectKey: string;
   firstEventAtMs: number | null;
   lastEventAtMs: number | null;
+  /** Lower-case `org/repo` detected from this part's contents (persisted once on `ais_transcript_file`). */
+  detectedProject?: string;
 }
 
 export interface NodeProgress {
@@ -104,11 +108,12 @@ function fileRow(r: Row): TranscriptFileRow {
     lastEventAtMs: msOrNull(r.last_event_at),
     lastShippedAtMs: msOrNull(r.last_shipped_at),
     divergedAtMs: msOrNull(r.diverged_at),
+    detectedProject: r.detected_project === null || r.detected_project === undefined ? null : String(r.detected_project),
   };
 }
 
 const FILE_COLUMNS = `f.id, f.node, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.rel_path, f.shipped_bytes, f.head_sha256, f.head_len,
-  f.first_event_at, f.last_event_at, f.last_shipped_at, f.diverged_at`;
+  f.first_event_at, f.last_event_at, f.last_shipped_at, f.diverged_at, f.detected_project`;
 
 export class PgTranscriptIndex implements TranscriptIndex {
   constructor(private readonly sql: SQL) {}
@@ -161,10 +166,11 @@ export class PgTranscriptIndex implements TranscriptIndex {
                                       ELSE LEAST(COALESCE(first_event_at, to_timestamp($5::double precision / 1000)), to_timestamp($5::double precision / 1000)) END,
                 last_event_at = CASE WHEN $6::double precision IS NULL THEN last_event_at
                                      ELSE GREATEST(COALESCE(last_event_at, to_timestamp($6::double precision / 1000)), to_timestamp($6::double precision / 1000)) END,
+                detected_project = COALESCE(detected_project, $8),
                 last_shipped_at = now()
           WHERE id = $1 AND shipped_bytes = $2
           RETURNING id`,
-        [fileId, part.startOffset, part.endOffset, head?.sha256 ?? null, part.firstEventAtMs, part.lastEventAtMs, head?.len ?? null],
+        [fileId, part.startOffset, part.endOffset, head?.sha256 ?? null, part.firstEventAtMs, part.lastEventAtMs, head?.len ?? null, part.detectedProject ?? null],
       )) as Row[];
       if (moved.length === 0) return false;
       await tx.unsafe(

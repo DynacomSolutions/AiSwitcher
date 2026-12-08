@@ -16,14 +16,18 @@ export const PROJECT_ENV = "AIS_PROJECT_LABEL";
 /** Carries the label to Codex's `env_http_headers`. Its own name, so a nested launch never reads it as the pod override. */
 export const PROJECT_SENT_ENV = "AIS_PROJECT_HEADER_VALUE";
 
-const SEGMENT = "(?!\\.)[A-Za-z0-9._-]{1,100}";
-const SHAPE = new RegExp(`^${SEGMENT}(?:/${SEGMENT}){1,2}$`);
+const ORG_SEGMENT = "(?!\\.)[A-Za-z0-9._-]{1,100}";
+const REPO_SEGMENT = "(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98})";
+const SHAPE = new RegExp(`^${ORG_SEGMENT}(?:/${ORG_SEGMENT})?/${REPO_SEGMENT}$`);
 
 /** The lower-case label when `value` has the shape `org/repo` (2 to 3 segments), else undefined. */
 export function validProjectLabel(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
-  return text.length <= 310 && SHAPE.test(text) && !text.split("/").some((part) => part === "..") ? text.toLowerCase() : undefined;
+  if (text.length > 310 || !SHAPE.test(text)) return undefined;
+  const parts = text.split("/");
+  if (parts.some((part) => part === "..") || parts[parts.length - 1]!.toLowerCase() === ".git") return undefined;
+  return text.toLowerCase();
 }
 
 /**

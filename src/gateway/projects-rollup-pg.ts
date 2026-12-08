@@ -101,10 +101,10 @@ WITH raw_base AS (
       SELECT COALESCE(
         NULLIF(trim(f.project), ''),
         CASE
-          WHEN f.cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*' THEN
-            regexp_replace(f.cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/([^./][^/]*)(/.*)?$', '\\1/\\2')
-          WHEN f.cwd ~ '/repositories/[^./][^/]*/[^./][^/]*' THEN
-            regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/([^./][^/]*)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
+            regexp_replace(f.cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/repositories/[^./][^/]*/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
+            regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
           ELSE NULL
         END
       ) AS raw_proj
@@ -115,16 +115,21 @@ WITH raw_base AS (
       LIMIT 1
     ) newest
     WHERE raw_proj IS NOT NULL
-      AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99}){1,2}$'
+      AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99})?/([a-z0-9_-][a-z0-9._-]{0,99}|\\.[a-z0-9_-][a-z0-9._-]{0,98})$'
+      AND lower(trim(raw_proj)) !~ '/\\.git$'
   ) s ON true
 ), archive_projects AS (
   SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
 ), ledger_session_projects AS (
-  SELECT provider, session_key, min(project) AS project
-  FROM raw_base
-  WHERE project IS NOT NULL AND session_key IS NOT NULL
-  GROUP BY provider, session_key
-  HAVING count(DISTINCT project) = 1
+  SELECT g.provider, g.session_key, min(g.project) AS project
+  FROM gateway_usage g
+  JOIN missing_keys k ON k.provider = g.provider AND k.session_key = g.session_key
+  WHERE g.ts >= (($2::date - 7)::timestamp AT TIME ZONE $1::text)
+    AND g.ts < (($3::date + 1)::timestamp AT TIME ZONE $1::text)
+    AND g.status = 'ok'
+    AND NULLIF(g.project, '') IS NOT NULL
+  GROUP BY g.provider, g.session_key
+  HAVING count(DISTINCT g.project) = 1
 ), window_projects AS (
   SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
 ), base AS (
@@ -169,11 +174,13 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     UNION
     SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
     UNION
-    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/([^./][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
-     WHERE cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/[^./][^/]*' GROUP BY 1
+    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' GROUP BY 1
     UNION
-    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/([^./][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
-     WHERE cwd ~ '/repositories/[^./][^/]*/[^./][^/]*' GROUP BY 1`) as Array<{ project: string }>;
+    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/repositories/[^./][^/]*/(\\.?[a-zA-Z0-9_-][^/]*)' GROUP BY 1
+    UNION
+    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)`) as Array<{ project: string }>;
   const known = knownRows.map((r) => Object.values(r)[0] as string);
   const bySessionRows = (await tx`
     WITH k AS (
@@ -183,9 +190,11 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     )
     SELECT k.provider, k.session_key, f.project_key
     FROM k JOIN LATERAL (
-      SELECT project_key FROM ais_transcript_file f
-      WHERE f.tool = k.provider AND f.session_id = k.session_key AND f.project_key <> '_'
-      ORDER BY f.generation DESC LIMIT 1
+      SELECT COALESCE(NULLIF(f.detected_project, ''), NULLIF(f.project_key, '_')) AS project_key
+      FROM ais_transcript_file f
+      WHERE f.tool = k.provider AND f.session_id = k.session_key
+        AND (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_')
+      ORDER BY (COALESCE(f.detected_project, '') <> '') DESC, f.generation DESC LIMIT 1
     ) f ON true`) as ArchiveRow[];
   const bySession: unknown[] = [];
   for (const r of bySessionRows) {
@@ -198,9 +207,10 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
         AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
     )
-    SELECT b.provider, b.identity, b.bucket, array_agg(DISTINCT f.project_key) AS keys
+    SELECT b.provider, b.identity, b.bucket, array_agg(DISTINCT COALESCE(NULLIF(f.detected_project, ''), NULLIF(f.project_key, '_'))) AS keys
     FROM b JOIN ais_transcript_file f
-      ON f.tool = b.provider AND f.identity = b.identity AND f.project_key <> '_'
+      ON f.tool = b.provider AND f.identity = b.identity
+     AND (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_')
      AND f.first_event_at < b.bucket + interval '1 hour' AND f.last_event_at >= b.bucket
     GROUP BY b.provider, b.identity, b.bucket`) as WindowRow[];
   const byHour: unknown[] = [];

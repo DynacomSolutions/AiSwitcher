@@ -384,6 +384,37 @@ describe("paths and projects", () => {
     expect(badCwd.fields.project).toBeNull();
   });
 
+  test("generic indexer: indexes Antigravity Gemini brain transcript.jsonl", () => {
+    const convId = "577b4f7e-7d43-4f28-b0e1-25e487778bba";
+    const lines = jsonl([
+      { step_index: 0, type: "USER_INPUT", created_at: "2026-12-08T05:57:14Z", content: "Fix project attribution" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-08T05:57:20Z",
+        model: "gemini-4-neon-medium",
+        tool_calls: [{ name: "read_file", args: { Path: "\"/srv/repositories/.worktrees/Acme/t3-h-0123456789ab/.dotfiles/src/app.ts\"" } }],
+      },
+    ]);
+    const res = feed(
+      {
+        name: "gemini-agy",
+        kind: "gemini",
+        relPath: `agy-state/brain/${convId}/.system_generated/logs/transcript.jsonl`,
+        lines,
+      },
+      [],
+    );
+    expect(res.fields.sessionRef).toBe(convId);
+    expect(res.fields.project).toBe("acme/.dotfiles");
+    expect(res.fields.cwd).toBe("/srv/repositories/.worktrees/Acme/t3-h-0123456789ab/.dotfiles/src/app.ts");
+    expect(res.fields.model).toBe("gemini-4-neon-medium");
+    expect(res.fields.title).toBe("Fix project attribution");
+    expect(res.fields.messageCount).toBe(2);
+    expect(res.fields.startedAt).toBe(Date.parse("2026-12-08T05:57:14Z"));
+    expect(res.fields.updatedAt).toBe(Date.parse("2026-12-08T05:57:20Z"));
+  });
+
   test("refs from the path alone", () => {
     expect(claudeRefsFromPath(`-p/${SID}.jsonl`)).toEqual({ sessionRef: SID, parentRef: null, fileAgentId: null });
     expect(claudeRefsFromPath(`-p/${SID}/subagents/a/b/agent-${AGENT_ID}.jsonl`)).toEqual({ sessionRef: `${SID}/${AGENT_ID}`, parentRef: SID, fileAgentId: AGENT_ID });
