@@ -95,6 +95,68 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_identity_day_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_day_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL THEN COALESCE(aidp.project, adp.project) ELSE NULL END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("AND wp.day = r.day");
+  });
+
+  test("window_projects keys by local day in half-hour timezone (Asia/Kolkata) so one UTC hour spanning midnight never double-counts", async () => {
+    let capturedByHour: Array<{ provider: string; identity: string; bucket: string; day?: string; project: string }> = [];
+    const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03" }]);
+      if (text.includes("AS day_start")) {
+        // Asia/Kolkata (UTC+05:30): UTC hour 18:00Z spans 2026-12-03 (23:30-23:59 IST) and 2026-12-04 (00:00-00:29 IST).
+        return Promise.resolve([
+          {
+            provider: "gemini",
+            identity: "gem-1",
+            bucket: "2026-12-03T18:00:00.000Z",
+            day: "2026-12-03",
+            day_start: "2026-12-02T18:30:00.000Z",
+            day_end: "2026-12-03T18:30:00.000Z",
+          },
+          {
+            provider: "gemini",
+            identity: "gem-1",
+            bucket: "2026-12-03T18:00:00.000Z",
+            day: "2026-12-04",
+            day_start: "2026-12-03T18:30:00.000Z",
+            day_end: "2026-12-04T18:30:00.000Z",
+          },
+        ]);
+      }
+      if (text.includes("FROM ais_session_file f")) {
+        return Promise.resolve([
+          {
+            provider: "gemini",
+            identity: "agy-host",
+            pool: null,
+            project_key: "/srv/repositories/Acme/IstRepo",
+            start_ts: "2026-12-03T18:00:00.000Z",
+            end_ts: "2026-12-03T18:55:00.000Z",
+            weight: 10_000,
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    };
+    const tx = Object.assign(tag, {
+      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
+          capturedByHour = JSON.parse(String(vals[5])) as typeof capturedByHour;
+        }
+        return Promise.resolve([]);
+      },
+    });
+    const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+    await rollupProjectsDaily(sql, { zone: "Asia/Kolkata", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
+    expect(capturedByHour).toEqual([
+      { provider: "gemini", identity: "gem-1", bucket: "2026-12-03T18:00:00.000Z", day: "2026-12-03", project: "acme/istrepo" },
+      { provider: "gemini", identity: "gem-1", bucket: "2026-12-03T18:00:00.000Z", day: "2026-12-04", project: "acme/istrepo" },
+    ]);
+    const keys = new Set(capturedByHour.map((r) => `${r.provider}|${r.identity}|${r.bucket}|${r.day}`));
+    expect(keys.size).toBe(capturedByHour.length);
   });
 
   test("wide trail covers 14 days and migration 0054 indexes window lookups and rewinds full history", () => {

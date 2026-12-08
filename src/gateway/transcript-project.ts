@@ -131,6 +131,7 @@ export interface WindowBucket {
   identity: string;
   bucketMs: number;
   bucketIso: string;
+  day?: string;
   dayStartMs: number;
   dayEndMs: number;
 }
@@ -150,6 +151,7 @@ export interface ResolvedWindowProject {
   provider: string;
   identity: string;
   bucket: string;
+  day?: string;
   project: string;
 }
 
@@ -247,7 +249,15 @@ export function resolveWindowProjects(
       }
     }
 
-    if (resolved) out.push({ provider: b.provider, identity: b.identity, bucket: b.bucketIso, project: resolved });
+    if (resolved) {
+      out.push({
+        provider: b.provider,
+        identity: b.identity,
+        bucket: b.bucketIso,
+        ...(b.day !== undefined ? { day: b.day } : {}),
+        project: resolved,
+      });
+    }
   }
   return out;
 }

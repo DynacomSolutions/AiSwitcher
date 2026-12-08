@@ -140,7 +140,9 @@ WITH raw_base AS (
      OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider AND f.session_id = k.session_key)
      OR EXISTS (SELECT 1 FROM ledger_session_stats s WHERE s.provider = k.provider AND s.session_key = k.session_key AND s.project_count > 1)
 ), window_projects AS (
-  SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
+  SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)
+    x.provider, x.identity, x.bucket, x.day, x.project
+  FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, day date, project text)
 ), resolved_primary AS (
   SELECT r.day, r.provider, r.identity, r.app, r.client, r.session_key,
          COALESCE(r.project, sp.project, ap.project, lsp.project) AS exact_project,
@@ -157,7 +159,7 @@ WITH raw_base AS (
   LEFT JOIN archive_projects ap ON r.project IS NULL AND ap.provider = r.provider AND ap.session_key = r.session_key
   LEFT JOIN ledger_session_projects lsp ON r.project IS NULL AND lsp.provider = r.provider AND lsp.session_key = r.session_key
   LEFT JOIN known_sessions ks ON r.project IS NULL AND r.session_key IS NOT NULL AND ks.provider = r.provider AND ks.session_key = r.session_key
-  LEFT JOIN window_projects wp ON r.project IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts)
+  LEFT JOIN window_projects wp ON r.project IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts) AND wp.day = r.day
 ), app_identity_day_ranked AS (
   SELECT day, provider, identity, app, exact_project AS project, count(*) AS cnt,
          row_number() OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS rn,
@@ -169,17 +171,12 @@ WITH raw_base AS (
   SELECT day, provider, identity, app, project
   FROM app_identity_day_ranked
   WHERE rn = 1 AND (next_cnt IS NULL OR cnt > next_cnt)
-), app_day_ranked AS (
-  SELECT day, provider, app, exact_project AS project, count(*) AS cnt,
-         row_number() OVER (PARTITION BY day, provider, app ORDER BY count(*) DESC, exact_project) AS rn,
-         lead(count(*)) OVER (PARTITION BY day, provider, app ORDER BY count(*) DESC, exact_project) AS next_cnt
+), app_day_projects AS (
+  SELECT day, provider, app, min(exact_project) AS project
   FROM resolved_primary
   WHERE exact_project IS NOT NULL AND app <> ''
-  GROUP BY day, provider, app, exact_project
-), app_day_projects AS (
-  SELECT day, provider, app, project
-  FROM app_day_ranked
-  WHERE rn = 1 AND (next_cnt IS NULL OR cnt > next_cnt)
+  GROUP BY day, provider, app
+  HAVING count(DISTINCT exact_project) = 1
 ), base AS (
   SELECT rp.day, rp.provider, rp.identity, rp.client,
          COALESCE(
@@ -206,7 +203,7 @@ FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.i
 GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`;
 
 interface ArchiveRow { provider: string; session_key: string; project_key: string }
-interface BucketRow { provider: string; identity: string; bucket: Date | string; day_start: Date | string; day_end: Date | string }
+interface BucketRow { provider: string; identity: string; bucket: Date | string; day: string; day_start: Date | string; day_end: Date | string }
 interface ActivityRow { provider: string; identity: string | null; pool?: string | null; project_key: string | null; start_ts: Date | string | null; end_ts: Date | string | null; weight: number | string | null }
 
 const toMs = (v: Date | string | null | undefined): number =>
@@ -264,6 +261,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       provider,
       identity,
       date_trunc('hour', ts) AS bucket,
+      to_char((ts AT TIME ZONE ${zone}::text)::date, 'YYYY-MM-DD') AS day,
       ((ts AT TIME ZONE ${zone}::text)::date)::timestamp AT TIME ZONE ${zone}::text AS day_start,
       (((ts AT TIME ZONE ${zone}::text)::date + 1)::timestamp AT TIME ZONE ${zone}::text) AS day_end
     FROM gateway_usage
@@ -330,6 +328,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     identity: r.identity,
     bucketMs: toMs(r.bucket),
     bucketIso: toIso(r.bucket),
+    day: r.day,
     dayStartMs: toMs(r.day_start),
     dayEndMs: toMs(r.day_end),
   }));

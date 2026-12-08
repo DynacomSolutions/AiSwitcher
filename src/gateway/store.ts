@@ -666,14 +666,14 @@ export class MemoryGatewayStore implements GatewayStore {
       const dayStr = dayOf.format(new Date(tsMs));
       const dayStartMs = Date.parse(`${dayStr}T00:00:00Z`);
       const dayEndMs = dayStartMs + 86_400_000;
-      const bk = `${r.provider}\u0000${r.identity}\u0000${bucketMs}`;
+      const bk = `${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}`;
       if (!bucketMap.has(bk)) {
-        bucketMap.set(bk, { provider: r.provider, identity: r.identity, bucketMs, bucketIso: new Date(bucketMs).toISOString(), dayStartMs, dayEndMs });
+        bucketMap.set(bk, { provider: r.provider, identity: r.identity, bucketMs, bucketIso: new Date(bucketMs).toISOString(), day: dayStr, dayStartMs, dayEndMs });
       }
     }
     const windowProjects = new Map<string, string>();
     for (const w of resolveWindowProjects([...bucketMap.values()], activities, known, ownIds)) {
-      windowProjects.set(`${w.provider}\u0000${w.identity}\u0000${Date.parse(w.bucket)}`, w.project);
+      windowProjects.set(`${w.provider}\u0000${w.identity}\u0000${Date.parse(w.bucket)}\u0000${w.day ?? ""}`, w.project);
     }
 
     const resolveExact = (r: UsageRow): string | undefined => {
@@ -698,8 +698,10 @@ export class MemoryGatewayStore implements GatewayStore {
       if (exact) return exact;
       if (r.sessionKey && knownSessions.has(`${r.provider}\u0000${r.sessionKey}`)) return undefined;
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
-      const bucketMs = Math.floor(Date.parse(r.ts) / 3_600_000) * 3_600_000;
-      return windowProjects.get(`${r.provider}\u0000${r.identity}\u0000${bucketMs}`);
+      const tsMs = Date.parse(r.ts);
+      const bucketMs = Math.floor(tsMs / 3_600_000) * 3_600_000;
+      const dayStr = dayOf.format(new Date(tsMs));
+      return windowProjects.get(`${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}`);
     };
 
     const primaryByRow = new Map<UsageRow, string | undefined>();
@@ -725,8 +727,8 @@ export class MemoryGatewayStore implements GatewayStore {
     }
     const appDayProject = new Map<string, string>();
     for (const [k, list] of appCounts) {
-      const winner = dominantWeightedProject(list);
-      if (winner) appDayProject.set(k, winner);
+      const unique = new Set(list.map((e) => e.project));
+      if (unique.size === 1) appDayProject.set(k, unique.values().next().value!);
     }
 
     const resolvedProject = (r: UsageRow): string | undefined => {
