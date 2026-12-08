@@ -994,27 +994,30 @@ describe("asks the client never answers (agy, 2 Dec 2026)", () => {
     return { r, toAgent, logs };
   }
 
-  test("an unanswered elicitation is cancelled, with session/cancel, before the next prompt; the late answer is dropped", async () => {
+  test("an unanswered elicitation is cancelled without session/cancel before the next prompt; the late answer is dropped", async () => {
     const { r, toAgent, logs } = setup();
     expect(r.fromClient(prompt(1))).toBeUndefined();
     expect(await r.fromAgent(elicit("5"))).toEqual([elicit("5")]); // the client gets the card unchanged
     expect(toAgent).toEqual([]);
     // T3 closed the card without a response; the next message arrives.
     expect(r.fromClient(prompt(2))).toBeUndefined(); // the prompt itself passes unchanged
-    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "5", result: { action: "cancel" } }, cancelNote()]);
+    expect(r.consumeOrphanCancelled()).toBe(true);
+    expect(r.consumeOrphanCancelled()).toBe(false);
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "5", result: { action: "cancel" } }]);
     expect(logs).toContain("acp-relay: cancelled orphaned elicitation 5 of session s1 before new prompt");
     // A late answer to the cancelled id is dropped, once.
     expect(r.fromClient(elicitAnswer("5"))).toBeNull();
     expect(r.fromClient(elicitAnswer("5"))).toBeUndefined();
-    expect(toAgent.length).toBe(2);
+    expect(toAgent.length).toBe(1);
   });
 
-  test("an unanswered permission request is cancelled the same way", async () => {
+  test("an unanswered permission request is cancelled the same way without session/cancel", async () => {
     const { r, toAgent } = setup();
     r.fromClient(prompt(1));
     await r.fromAgent(askPermission(9));
     r.fromClient(prompt(2));
-    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: 9, result: { outcome: { outcome: "cancelled" } } }, cancelNote()]);
+    expect(r.consumeOrphanCancelled()).toBe(true);
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: 9, result: { outcome: { outcome: "cancelled" } } }]);
     expect(r.fromClient(answer(9, "approve"))).toBeNull();
   });
 
@@ -1047,7 +1050,7 @@ describe("asks the client never answers (agy, 2 Dec 2026)", () => {
     r.fromClient(prompt(2, "b"));
     expect(toAgent).toEqual([]);
     r.fromClient(prompt(3, "a"));
-    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "5", result: { action: "cancel" } }, cancelNote("a")]);
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "5", result: { action: "cancel" } }]);
   });
 
   test("an elicitation with no session id belongs to the only open prompt's session", async () => {
@@ -1066,6 +1069,25 @@ describe("asks the client never answers (agy, 2 Dec 2026)", () => {
     r.fromClient(prompt(2));
     expect(toAgent).toEqual([]);
     expect(r.fromClient(elicitAnswer("5"))).toBeUndefined();
+  });
+
+  test("$/cancelRequest clears pending asks and resetAfterAgentRestart marks dead-child asks stale", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(1));
+    await r.fromAgent(elicit("5"));
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id: "5" } }));
+    r.fromClient(prompt(2));
+    expect(toAgent).toEqual([]);
+
+    // Dead-child elicitation cleaned up on restart: late answer is dropped and no orphan cancel is sent.
+    await r.fromAgent(elicit("6"));
+    expect(r.takeCancelledPrompts()).toEqual([1]);
+    expect(r.hasPrompt(1)).toBe(false);
+    expect(r.hasPrompt(2)).toBe(true);
+    r.resetAfterAgentRestart();
+    expect(r.fromClient(elicitAnswer("6"))).toBeNull();
+    r.fromClient(prompt(3));
+    expect(toAgent).toEqual([]);
   });
 });
 

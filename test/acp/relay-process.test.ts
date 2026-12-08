@@ -614,3 +614,329 @@ describe("client to agent bytes", () => {
     expect(out.equals(input)).toBe(true);
   });
 });
+
+describe("agy steer orphaned-elicitation framing and exit-0 recovery", () => {
+  /**
+   * Stand-in agy-like ACP agent with per-run persistence (counter file + received-message log).
+   * - Tracks `waitingAsk` (set on prompt "ask-bg").
+   * - If `session/cancel` arrives while `waitingAsk` is true, logs "stopped due to user force cancellation" and exits 0.
+   * - If a steer prompt arrives while `waitingAsk` is still true (before elicitation cancel settles), returns -32603.
+   * - Supports modes via FAKE_MODE:
+   *   - "layer1": unwinds `waitingAsk` 20 ms after receiving elicitation cancel, then accepts steer cleanly.
+   *   - "exit0-on-steer": run 1 exits 0 when steer prompt arrives; run 2 loads session and answers steer.
+   *   - "exit0-on-elicit-cancel": run 1 exits 0 immediately when elicitation cancel arrives (while steer is deferred in settle queue); run 2 answers steer.
+   *   - "exit0-idle": run 1 completes prompt 1, then exits 0 while idle; run 2 loads session and answers prompt 2.
+   *   - "exit0-loop": every run exits 0 on `session/prompt` (tests bounded restart guard).
+   *   - "sigterm-exit0": exits 0 cleanly on SIGTERM (tests real SIGTERM does not respawn).
+   */
+  const AGY_AGENT = `
+const fs = require("node:fs");
+const countFile = process.env.FAKE_COUNT;
+const traceFile = process.env.FAKE_TRACE;
+const mode = process.env.FAKE_MODE;
+const run = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) : 0) + 1;
+fs.writeFileSync(countFile, String(run));
+const record = (ev) => fs.appendFileSync(traceFile, JSON.stringify({ run, ...ev }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+if (mode === "sigterm-exit0") {
+  process.on("SIGTERM", () => {
+    record({ event: "sigterm" });
+    process.exit(0);
+  });
+}
+
+let waitingAsk = false;
+let askId = null;
+let openPromptId = null;
+let buf = "";
+
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (line.trim() === "") continue;
+    const m = JSON.parse(line);
+    record({ method: m.method ?? null, id: m.id ?? null, hasResult: m.result !== undefined, params: m.method === "authenticate" ? { redacted: true } : m.params });
+    if (m.method === "initialize") {
+      send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    } else if (m.method === "authenticate") {
+      send({ jsonrpc: "2.0", id: m.id, result: { authenticated: true } });
+    } else if (m.method === "session/new") {
+      send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_recover" } });
+    } else if (m.method === "session/load") {
+      // Emit history replay updates before the session/load response; the relay must suppress these during recovery.
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "replayed-history-must-not-echo" } } } });
+      send({ jsonrpc: "2.0", id: m.id, result: { sessionId: m.params.sessionId } });
+    } else if (m.method === "session/cancel") {
+      if (waitingAsk) {
+        process.stderr.write("stopped due to user force cancellation\\n");
+        process.exit(0);
+      }
+      if (openPromptId !== null) {
+        send({ jsonrpc: "2.0", id: openPromptId, result: { stopReason: "cancelled" } });
+        openPromptId = null;
+      }
+    } else if (m.method === "session/prompt") {
+      const text = m.params.prompt[0].text;
+      if (mode === "exit0-loop") {
+        process.exit(0);
+      }
+      if (text === "ask-bg") {
+        openPromptId = m.id;
+        waitingAsk = true;
+        askId = "el-1";
+        send({ jsonrpc: "2.0", id: askId, method: "elicitation/create", params: { sessionId: m.params.sessionId, mode: "form", message: "SYNTHETIC_FIXTURE question" } });
+        continue;
+      }
+      if (mode === "exit0-on-steer" && run === 1 && text === "steer") {
+        process.stderr.write("stopped due to user force cancellation\\n");
+        process.exit(0);
+      }
+      if (waitingAsk) {
+        send({ jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "the running prompt is waiting for a permission or question answer" } });
+        continue;
+      }
+      if (openPromptId !== null) {
+        send({ jsonrpc: "2.0", id: openPromptId, result: { stopReason: "end_turn" } });
+        openPromptId = null;
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply:" + text + ":run" + run } } } });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      if (mode === "exit0-idle" && run === 1 && text === "first") {
+        setTimeout(() => process.exit(0), 20);
+      }
+    } else if (m.id === askId && m.result !== undefined) {
+      if (mode === "exit0-on-elicit-cancel" && run === 1) {
+        process.exit(0);
+      }
+      // Simulate async elicitation unwind: takes 20 ms before waitingAsk clears.
+      setTimeout(() => {
+        waitingAsk = false;
+      }, 20);
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+  async function startAgy(name: string, mode: string, extra: Partial<RelayProcessOptions> = {}) {
+    const dir = join(root, `agy-${name}`);
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agy-fake.cjs");
+    const countFile = join(dir, "count.txt");
+    const traceFile = join(dir, "trace.jsonl");
+    await writeFile(script, AGY_AGENT);
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      env: { ...process.env, FAKE_COUNT: countFile, FAKE_TRACE: traceFile, FAKE_MODE: mode },
+      stdin,
+      stdout,
+      stderr,
+      log: (l) => notes.push(l),
+      agentName: "agy",
+      limit: false,
+      answerIdlePermissions: false,
+      cancelOrphanedAsks: true,
+      orphanCancelSettleMs: 60,
+      restartBackoffMs: 10,
+      ...extra,
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+    const prompt = (id: number, text: string) => send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: "s_recover", prompt: [{ type: "text", text }] } });
+    const trace = async () => (await Bun.file(traceFile).text()).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>);
+    const runs = async () => Number(await Bun.file(countFile).text());
+    return { stdin, send, prompt, next, exit, notes, lines, trace, runs };
+  }
+
+  test("Layer 1: steer during open elicitation cancels ask without session/cancel, settles, and keeps ordering even with mid-line chunk", async () => {
+    const a = await startAgy("layer1", "layer1");
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.next(1);
+
+    a.prompt(2, "ask-bg");
+    const [elicit] = await a.next(1);
+    expect(elicit!.method).toBe("elicitation/create");
+
+    // Send steer prompt together with a trailing partial line so fromClient.midLine() is true during processing.
+    const steerLine = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s_recover", prompt: [{ type: "text", text: "steer" }] } });
+    a.stdin.write(`${steerLine}\n{"jsonrpc":"2.0","method":"ping"`);
+
+    // Agent unwinds elicitation (20 ms), receives steer after settle (60 ms), finishes prompt 2 and answers prompt 3.
+    const [p2End, chunk, p3End] = await a.next(3);
+    expect(p2End).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+    expect(chunk!.params.update.content.text).toBe("reply:steer:run1");
+    expect(p3End).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+
+    // Finish the partial line and close cleanly.
+    a.stdin.write("}\n");
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(1); // never exited or respawned
+
+    const events = await a.trace();
+    // No session/cancel was sent, and elicitation cancel arrived strictly before prompt 3.
+    expect(events.some((e) => e.method === "session/cancel")).toBe(false);
+    const elicitCancelIdx = events.findIndex((e) => e.id === "el-1" && e.hasResult === true);
+    const steerIdx = events.findIndex((e) => e.method === "session/prompt" && e.id === 3);
+    expect(elicitCancelIdx).toBeGreaterThan(-1);
+    expect(steerIdx).toBeGreaterThan(elicitCancelIdx);
+  }, 30_000);
+
+  test("Layer 2: unexpected exit 0 mid-steer respawns in-place, replays initialize + authenticate + session/load silently, and completes steer", async () => {
+    const a = await startAgy("exit0-steer", "exit0-on-steer");
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "t3" } } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "authenticate", params: { methodId: "token", token: "SYNTHETIC_FIXTURE_auth_secret" } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/x", mcpServers: [{ name: "t3-code" }] } });
+    await a.next(1);
+
+    a.prompt(3, "ask-bg");
+    const [elicit] = await a.next(1);
+    expect(elicit!.id).toBe("el-1");
+
+    // Steer triggers exit 0 on run 1; relay recovers in-place on run 2.
+    a.prompt(4, "steer");
+    const [p3Cancelled, chunk, p4End] = await a.next(3);
+    expect(p3Cancelled).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } });
+    expect(chunk!.params.update.content.text).toBe("reply:steer:run2");
+    expect(p4End).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
+
+    // Late client response to dead-child elicitation is dropped and never sent to run 2.
+    a.send({ jsonrpc: "2.0", id: "el-1", result: { action: "accept" } });
+    a.prompt(5, "after");
+    const [chunk5, p5End] = await a.next(2);
+    expect(chunk5!.params.update.content.text).toBe("reply:after:run2");
+    expect(p5End).toEqual({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } });
+
+    // Real client EOF ends cleanly without respawning.
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(2);
+
+    // No duplicate handshake responses or session/load history replay reached the upstream client.
+    const allOut = a.lines.join("\n");
+    expect(allOut).not.toContain("__ais_relay_recover_");
+    expect(allOut).not.toContain("replayed-history-must-not-echo");
+    // Auth secret never leaked into relay logs.
+    expect(a.notes.join("\n")).not.toContain("SYNTHETIC_FIXTURE_auth_secret");
+
+    const run2Events = (await a.trace()).filter((e) => e.run === 2);
+    expect(run2Events.slice(0, 4).map((e) => e.method)).toEqual(["initialize", "authenticate", "session/load", "session/prompt"]);
+    expect(run2Events[2]!.params).toEqual({ sessionId: "s_recover", cwd: "/x", mcpServers: [{ name: "t3-code" }] });
+    expect(run2Events.some((e) => e.id === "el-1")).toBe(false);
+  }, 30_000);
+
+  test("Layer 2: unexpected exit 0 during deferred/queued steer prompt replays prompt once on respawn", async () => {
+    const a = await startAgy("exit0-queued", "exit0-on-elicit-cancel", { orphanCancelSettleMs: 120 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.next(1);
+
+    a.prompt(2, "ask-bg");
+    await a.next(1); // elicitation/create
+
+    // Elicitation cancel hits run 1 and kills it while prompt 3 is still waiting in the Layer 1 settle queue.
+    a.prompt(3, "queued-steer");
+    const [p2Cancelled, chunk, p3End] = await a.next(3);
+    expect(p2Cancelled).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "cancelled" } });
+    expect(chunk!.params.update.content.text).toBe("reply:queued-steer:run2");
+    expect(p3End).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(2);
+
+    const run2Prompts = (await a.trace()).filter((e) => e.run === 2 && e.method === "session/prompt");
+    expect(run2Prompts.length).toBe(1);
+    expect(run2Prompts[0]!.id).toBe(3);
+  }, 30_000);
+
+  test("Layer 2: unexpected exit 0 between prompts recovers and forwards prompts arriving during recovery", async () => {
+    const a = await startAgy("exit0-idle", "exit0-idle", { restartBackoffMs: 80 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.next(1);
+
+    a.prompt(2, "first");
+    const [c1, p2] = await a.next(2);
+    expect(c1!.params.update.content.text).toBe("reply:first:run1");
+    expect(p2!.id).toBe(2);
+
+    // Wait just past the 20 ms idle exit so run 1 has exited and recovery backoff (80 ms) is in progress.
+    await new Promise((r) => setTimeout(r, 45));
+    a.prompt(3, "during-recovery");
+    const [c2, p3] = await a.next(2);
+    expect(c2!.params.update.content.text).toBe("reply:during-recovery:run2");
+    expect(p3).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(2);
+  }, 30_000);
+
+  test("Layer 2: bounded crash-loop protection stops after maxRestarts and answers open prompt with an error", async () => {
+    const a = await startAgy("exit0-loop", "exit0-loop", { maxRestarts: 2, restartBackoffMs: 10 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.next(1);
+
+    a.prompt(2, "boom");
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(3); // initial run + 2 bounded restarts
+    const [err] = await a.next(1);
+    expect(err!.id).toBe(2);
+    expect(err!.error.code).toBe(TURN_FAILED_CODE);
+    expect(err!.error.message).toContain("exited with code 0");
+    expect(a.notes.some((n) => n.includes("giving up"))).toBe(true);
+  }, 30_000);
+
+  test("Layer 2: real SIGTERM shutdown does not trigger recovery even when child exits 0", async () => {
+    const a = await startAgy("sigterm-exit0", "sigterm-exit0");
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.next(1);
+
+    process.emit("SIGTERM");
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(1);
+  }, 30_000);
+});
