@@ -38,6 +38,7 @@ import {
   providerLabel,
   shortModelName,
   stateLabel,
+  upsertUserTranscriptItem,
   type LiveCaptionState,
   type MicMode,
   type RoomMode,
@@ -86,6 +87,7 @@ export function VoicePage() {
   const [roomSnapshot, setRoomSnapshot] = useState<VoiceRoomSnapshot>(INITIAL_ROOM_SNAPSHOT);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
+  const [mutedSpeechAlert, setMutedSpeechAlert] = useState(false);
   const [pttActive, setPttActive] = useState(false);
   const [micHolding, setMicHolding] = useState(false);
   const [micDragUpPx, setMicDragUpPx] = useState(0);
@@ -525,17 +527,14 @@ export function VoicePage() {
       onError: (_agentId, agentName, msg) => {
         setErrorBanner(`${agentName}: ${msg}`);
       },
-      onUserTranscript: (text) => {
-        setLiveCaption({ speaker: "You", text, isSpeaking: false });
-        setTranscript((prev) => [
-          ...prev,
-          {
-            id: makeId("user"),
-            role: "user",
-            text,
-            createdAt: new Date().toISOString(),
-          },
-        ]);
+      onUserTranscript: (text, meta) => {
+        const isFinal = meta?.isFinal ?? true;
+        const turnId = meta?.turnId ?? makeId("user");
+        setLiveCaption({ speaker: "You", text, isSpeaking: !isFinal });
+        setTranscript((prev) => upsertUserTranscriptItem(prev, turnId, text));
+      },
+      onMutedSpeechDetected: (active) => {
+        setMutedSpeechAlert(active);
       },
       onAssistantTranscript: (agentId, text, isFinal) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
@@ -743,7 +742,7 @@ export function VoicePage() {
   const joinAgent = useCallback(
     async (
       agent: VoiceAgentSlot,
-      opts?: { roomModeOverride?: RoomMode; callAgentsOverride?: readonly VoiceAgentSlot[] },
+      opts?: { roomModeOverride?: RoomMode; callAgentsOverride?: readonly VoiceAgentSlot[]; mutedOverride?: boolean },
     ) => {
       setErrorBanner(null);
       setFocusedAgentId(agent.id);
@@ -760,6 +759,7 @@ export function VoicePage() {
       const callAgents = opts?.callAgentsOverride ?? (currentJoined.some((a) => a.id === agent.id) ? currentJoined : [...currentJoined, agent]);
       const resolvedRoomMode: RoomMode =
         opts?.roomModeOverride ?? (callAgents.length >= 2 ? "round-table" : currentRoomMode);
+      const resolvedMuted = opts?.mutedOverride ?? currentMuted;
 
       const instructions = buildThreadContextPrompt({
         activeAgent: agent,
@@ -784,7 +784,7 @@ export function VoicePage() {
         agent,
         instructions,
         micMode: currentMicMode,
-        muted: currentMuted,
+        muted: resolvedMuted,
         roomMode: resolvedRoomMode,
       });
     },
@@ -810,6 +810,7 @@ export function VoicePage() {
   }, []);
 
   const handleEndCall = () => {
+    setMutedSpeechAlert(false);
     engineRef.current?.disconnectAll();
     engineRef.current?.setRoomMode("direct");
   };
@@ -826,6 +827,14 @@ export function VoicePage() {
     const toJoin = selectedAgents.filter((a) => !existingIds.has(a.id));
     if (toJoin.length === 0) return;
 
+    const isStartingNewCall = joinedAgents.length === 0;
+    if (isStartingNewCall) {
+      setMuted(false);
+      setMutedSpeechAlert(false);
+      latestContextRef.current.muted = false;
+      engineRef.current?.setMuted(false);
+    }
+
     const nextCallAgents = [...joinedAgents, ...toJoin];
     const nextMode: RoomMode = nextCallAgents.length >= 2 ? "round-table" : "direct";
     engineRef.current?.setRoomMode(nextMode);
@@ -834,6 +843,7 @@ export function VoicePage() {
         joinAgent(agent, {
           roomModeOverride: nextMode,
           callAgentsOverride: nextCallAgents,
+          mutedOverride: isStartingNewCall ? false : undefined,
         }),
       ),
     );
@@ -842,6 +852,8 @@ export function VoicePage() {
   const handleToggleMute = () => {
     const next = !muted;
     setMuted(next);
+    latestContextRef.current.muted = next;
+    if (!next) setMutedSpeechAlert(false);
     engineRef.current?.setMuted(next);
   };
 
@@ -849,9 +861,11 @@ export function VoicePage() {
     (next: MicMode) => {
       updatePanelPrefs({ micMode: next });
       setPttActive(false);
+      setMutedSpeechAlert(false);
       engineRef.current?.setMicMode(next);
       if (next === "open") {
         setMuted(false);
+        latestContextRef.current.muted = false;
         engineRef.current?.setMuted(false);
       }
     },
@@ -1359,6 +1373,25 @@ export function VoicePage() {
               data-slot="voice-mic-control"
               className="relative flex items-center justify-center justify-self-center"
             >
+              {mutedSpeechAlert && muted && micMode === "open" && isAnyConnected && !micHolding ? (
+                <button
+                  type="button"
+                  data-slot="voice-muted-speech-pill"
+                  role="status"
+                  aria-live="polite"
+                  onClick={() => {
+                    setMuted(false);
+                    setMutedSpeechAlert(false);
+                    latestContextRef.current.muted = false;
+                    engineRef.current?.setMuted(false);
+                  }}
+                  className="absolute bottom-full left-1/2 z-30 mb-2.5 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-amber-400/50 bg-zinc-950/92 px-3 py-1 text-xs font-medium whitespace-nowrap text-amber-100 shadow-xl backdrop-blur-xl transition hover:border-amber-300/80 hover:bg-amber-500/25"
+                >
+                  <MicOff className="size-3.5 shrink-0 text-amber-300" aria-hidden />
+                  <span>Mic is muted — tap to unmute</span>
+                </button>
+              ) : null}
+
               {micHolding ? (
                 <div
                   data-slot="voice-mic-swap-pill"

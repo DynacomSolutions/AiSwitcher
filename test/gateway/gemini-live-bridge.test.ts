@@ -1196,6 +1196,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       JSON.stringify({
         setup: {
           model: GEMINI_LIVE_NATIVE_VOICE_MODEL,
+          agentName: "Gemini Live",
           generationConfig: {
             responseModalities: ["AUDIO"],
             speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } } },
@@ -1243,8 +1244,8 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       binary: "antigravity",
       os: "linux",
     });
-    expect(svRequests[0]!.setup?.agentName).toBeUndefined();
-    expect(svRequests[0]!.setup?.personaInstructions).toBeUndefined();
+    expect(svRequests[0]!.setup?.agentName).toBe("Gemini Live");
+    expect(svRequests[0]!.setup?.personaInstructions).toBe("Be helpful.");
     expect(svRequests[0]!.setup?.hostedOnProxy).toBeUndefined();
     // STREAM_AGENT_STATE_UPDATES (method 1) stays open after sending an empty response (no end).
     const streamReplies = svRequests.filter((r) => r.languageServerReply?.callId === 99);

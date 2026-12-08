@@ -6,14 +6,20 @@ import type {
 } from "../../types/api";
 
 export const MAX_AGENT_HOPS = 2;
-export const ROUND_TABLE_COOLDOWN_MS = 350;
+export const ROUND_TABLE_COOLDOWN_MS = 320;
 export const THINKING_WATCHDOG_MS = 20_000;
 export const GEMINI_KEEPALIVE_INTERVAL_MS = 20_000;
+export const USER_TURN_DISPATCH_DELAY_MS = 160;
+export const MUTED_SPEECH_RMS_THRESHOLD = 0.03;
+export const MUTED_SPEECH_SUSTAIN_MS = 350;
+export const MUTED_SPEECH_DISMISS_SILENCE_MS = 3_000;
+export const MUTED_SPEECH_POLL_MS = 70;
 
 export interface ServerVadConfig {
   type: "server_vad";
   silence_duration_ms?: number;
   interrupt_response?: boolean;
+  create_response?: boolean;
 }
 
 export const CALM_SERVER_VAD: ServerVadConfig = {
@@ -653,6 +659,48 @@ export function findMentionedAgent(
   return null;
 }
 
+export const AUTO_SCROLL_THRESHOLD_PX = 80;
+
+export function isNearFeedBottom(
+  metrics: { scrollHeight: number; scrollTop: number; clientHeight: number },
+  thresholdPx = AUTO_SCROLL_THRESHOLD_PX,
+): boolean {
+  const distanceFromBottom = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
+  return distanceFromBottom <= thresholdPx;
+}
+
+/**
+ * Upserts a single `You` transcript bubble per active spoken user turn.
+ * Updates the existing turn item in place when multiple providers refine
+ * the same spoken turn instead of appending duplicate bubbles.
+ */
+export function upsertUserTranscriptItem(
+  items: readonly VoiceTranscriptItem[],
+  turnId: string,
+  text: string,
+  createdAt?: string,
+): VoiceTranscriptItem[] {
+  const clean = text.trim();
+  if (!clean) return [...items];
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].role === "user" && items[i].id === turnId) {
+      if (items[i].text === clean) return [...items];
+      const next = [...items];
+      next[i] = { ...next[i], text: clean };
+      return next;
+    }
+  }
+  return [
+    ...items,
+    {
+      id: turnId,
+      role: "user",
+      text: clean,
+      createdAt: createdAt ?? new Date().toISOString(),
+    },
+  ];
+}
+
 export function buildThreadContextPrompt(args: {
   activeAgent: VoiceAgentSlot;
   allAgents: readonly VoiceAgentSlot[];
@@ -663,8 +711,10 @@ export function buildThreadContextPrompt(args: {
 }): string {
   const peers = args.allAgents.filter((a) => a.id !== args.activeAgent.id);
   const peerNames = peers.map((p) => `${p.name} (${providerLabel(p.provider)}, ${shortModelName(p.model)})`);
+  const peerSummary = peerNames.length > 0 ? peerNames.join(", ") : "none (only you and the user)";
 
   const lines: string[] = [
+    `Your name in this room is ${args.activeAgent.name}. Always identify yourself as ${args.activeAgent.name} (never call yourself Antigravity, ChatGPT, or another default name). Other participants in this room: ${peerSummary}.`,
     `You are "${args.activeAgent.name}" in a live group voice call inside an AIS Console voice room with the user${
       peers.length > 0 ? ` and ${peers.length === 1 ? "another voice agent" : "other named voice agents"}` : ""
     }.`,

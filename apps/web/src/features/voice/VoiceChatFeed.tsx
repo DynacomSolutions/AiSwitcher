@@ -1,8 +1,18 @@
+import { useEffect, useRef } from "react";
 import { MessageSquare, Send, Terminal } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import type { VoiceProviderId } from "@/types/api";
-import { defaultPaletteForProvider, paletteById, shortModelName, type VoiceTranscriptItem } from "./model";
+import {
+  AUTO_SCROLL_THRESHOLD_PX,
+  defaultPaletteForProvider,
+  isNearFeedBottom,
+  paletteById,
+  shortModelName,
+  type VoiceTranscriptItem,
+} from "./model";
+
+export { AUTO_SCROLL_THRESHOLD_PX, isNearFeedBottom };
 
 export interface VoiceChatFeedProps {
   items: readonly VoiceTranscriptItem[];
@@ -32,9 +42,50 @@ export function VoiceChatFeed({
   fallbackAgentName,
   onSendToT3,
 }: VoiceChatFeedProps) {
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const lastItem = items.length > 0 ? items[items.length - 1] : null;
+  const lastItemId = lastItem?.id ?? "";
+  const lastItemText = lastItem?.text ?? "";
+
+  // Track whether the user manually scrolled up (>80 px from bottom) on the scrollable parent container.
+  useEffect(() => {
+    const parent = feedRef.current?.parentElement;
+    if (!parent) return;
+    const onScroll = () => {
+      stickToBottomRef.current = isNearFeedBottom(
+        {
+          scrollHeight: parent.scrollHeight,
+          scrollTop: parent.scrollTop,
+          clientHeight: parent.clientHeight,
+        },
+        AUTO_SCROLL_THRESHOLD_PX,
+      );
+    };
+    parent.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      parent.removeEventListener("scroll", onScroll);
+    };
+  }, [items.length === 0]);
+
+  // Smoothly auto-scroll to the bottom on new messages or live streaming text deltas unless scrolled up.
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const parent = feedRef.current?.parentElement;
+    if (!parent) return;
+    if (typeof parent.scrollTo === "function") {
+      parent.scrollTo({ top: parent.scrollHeight, behavior: "smooth" });
+    } else {
+      parent.scrollTop = parent.scrollHeight;
+    }
+  }, [items.length, lastItemId, lastItemText]);
+
   if (items.length === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-zinc-500">
+      <div
+        ref={feedRef}
+        className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-zinc-500"
+      >
         <MessageSquare className="size-6 opacity-40" aria-hidden />
         <p>Live multi-agent voice turns appear here.</p>
       </div>
@@ -42,7 +93,7 @@ export function VoiceChatFeed({
   }
 
   return (
-    <div data-slot="voice-chat-feed" className="flex flex-col gap-2">
+    <div ref={feedRef} data-slot="voice-chat-feed" className="flex flex-col gap-2">
       {items.map((item) => {
         const time = formatMessageTime(item.createdAt);
 

@@ -385,11 +385,52 @@ function extractSetupVoice(setupObj: Record<string, unknown>): string {
   return typeof raw === "string" && raw.trim() ? raw.trim() : "Zephyr";
 }
 
+function extractSetupSystemInstruction(setupObj: Record<string, unknown>): string | undefined {
+  const direct = setupObj.personaInstructions ?? setupObj.persona_instructions;
+  if (typeof direct === "string" && direct.trim()) {
+    return direct.trim();
+  }
+  const sysInstr = setupObj.systemInstruction ?? setupObj.system_instruction;
+  if (typeof sysInstr === "string" && sysInstr.trim()) {
+    return sysInstr.trim();
+  }
+  if (sysInstr && typeof sysInstr === "object" && !Array.isArray(sysInstr)) {
+    const parts = (sysInstr as { parts?: unknown }).parts;
+    if (Array.isArray(parts)) {
+      const texts: string[] = [];
+      for (const part of parts) {
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          const t = (part as { text: string }).text.trim();
+          if (t) texts.push(t);
+        }
+      }
+      if (texts.length > 0) return texts.join("\n");
+    }
+  }
+  return undefined;
+}
+
+function extractSetupAgentName(setupObj: Record<string, unknown>, personaInstructions?: string): string | undefined {
+  const direct = setupObj.agentName ?? setupObj.agent_name;
+  if (typeof direct === "string" && direct.trim()) {
+    return direct.trim();
+  }
+  if (personaInstructions) {
+    const roomMatch = personaInstructions.match(/Your name in this room is\s+([^.\n]+)\./i);
+    if (roomMatch?.[1]?.trim()) return roomMatch[1].trim();
+    const quotedMatch = personaInstructions.match(/You are\s+"([^"]+)"/i);
+    if (quotedMatch?.[1]?.trim()) return quotedMatch[1].trim();
+  }
+  return undefined;
+}
+
 function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Array {
   const setupObj =
     typeof setupMsg.setup === "object" && setupMsg.setup !== null && !Array.isArray(setupMsg.setup)
       ? (setupMsg.setup as Record<string, unknown>)
       : {};
+  const personaInstructions = extractSetupSystemInstruction(setupObj);
+  const agentName = extractSetupAgentName(setupObj, personaInstructions);
   const payload = encodeStreamVoiceSetup({
     cascadeId: randomUUID(),
     voice: extractSetupVoice(setupObj),
@@ -405,6 +446,8 @@ function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Arr
     languageServerVersion: GEMINI_LIVE_STREAM_VOICE_VERSION,
     backend: STREAM_VOICE_BACKEND_LOCAL,
     callId: randomUUID(),
+    ...(agentName ? { agentName } : {}),
+    ...(personaInstructions ? { personaInstructions } : {}),
   });
   return encodeGrpcFrame(payload);
 }
