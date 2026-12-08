@@ -22,7 +22,7 @@ import {
   encodeStreamVoiceSetup,
   encodeStreamVoiceUserTranscript,
   GrpcFrameSplitter,
-  STREAM_VOICE_BACKEND_REMOTE_AICODE,
+  STREAM_VOICE_BACKEND_LOCAL,
   STREAM_VOICE_FAILURE_REASON_NAME,
   STREAM_VOICE_STATE,
 } from "./gemini-live-proto.ts";
@@ -35,6 +35,11 @@ export const GEMINI_LIVE_GRPC_PATH_V1MAIN = "/google.gca.aicode.v1main.Predictio
 /** Antigravity native bidirectional voice gRPC path on `aicode.googleapis.com`. */
 export const GEMINI_LIVE_STREAM_VOICE_GRPC_PATH =
   "/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoice";
+/** Wire User-Agent matching Antigravity Desktop 2.39.0 `StreamVoice` requests. */
+export const GEMINI_LIVE_STREAM_VOICE_USER_AGENT =
+  "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer) grpc-go/1.87.0-dev";
+/** Client and language server version sent in `VoiceClientMessage.Setup`. */
+export const GEMINI_LIVE_STREAM_VOICE_VERSION = "2.39.0";
 /** Default native bidirectional audio model routed through `StreamVoice`. */
 export const GEMINI_LIVE_NATIVE_VOICE_MODEL = "models/antigravity-voice";
 /** Default model accepted by `aicode.googleapis.com` BidiGenerateContent (`fetchAvailableModels.audioTranscriptionModelIds`). */
@@ -362,11 +367,10 @@ function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Arr
     sampleRateHertz: 16_000,
     playbackSpeed: 1.0,
     sendsUserTranscript: false,
-    clientVersion: "1.5.20",
-    languageServerVersion: "1.5.20",
-    backend: STREAM_VOICE_BACKEND_REMOTE_AICODE,
+    clientVersion: GEMINI_LIVE_STREAM_VOICE_VERSION,
+    languageServerVersion: GEMINI_LIVE_STREAM_VOICE_VERSION,
+    backend: STREAM_VOICE_BACKEND_LOCAL,
     callId: randomUUID(),
-    hostedOnProxy: true,
     agentName: "Gemini Live",
     personaInstructions: extractSetupInstructions(setupObj),
   });
@@ -843,7 +847,10 @@ function attemptUpstreamStream(
         "content-type": "application/grpc",
         te: "trailers",
         authorization: `Bearer ${accessToken}`,
-        "user-agent": geminiUserAgent("generation"),
+        "user-agent":
+          attemptOpts.protocol === "stream-voice"
+            ? GEMINI_LIVE_STREAM_VOICE_USER_AGENT
+            : geminiUserAgent("generation"),
         ...(attemptOpts.protocol === "stream-voice" ? { "x-aicode-account-track": "consumer" } : {}),
       };
       const cleanProject = attemptOpts.userProject?.trim();

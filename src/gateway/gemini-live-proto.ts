@@ -1556,6 +1556,7 @@ export function encodeServerMessage(msg: JsonObj): Uint8Array {
 
 // --- Antigravity StreamVoice (JetskiRemoteAgentProxyService) -----------------
 
+export const STREAM_VOICE_BACKEND_LOCAL = 1;
 export const STREAM_VOICE_BACKEND_REMOTE_AICODE = 2;
 
 export const STREAM_VOICE_STATE = {
