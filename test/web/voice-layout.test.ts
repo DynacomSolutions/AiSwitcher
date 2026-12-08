@@ -28,9 +28,10 @@ describe("voice mobile viewport fit layout contract", () => {
     expect(appShellSource).not.toContain("h-[calc(100vh-3.5rem)]");
   });
 
-  test("VoicePage footer keeps Connect dock above safe-area-inset-bottom and wraps cleanly", () => {
+  test("VoicePage footer keeps Connect dock above safe-area-inset-bottom with a static centred mic control", () => {
     expect(voiceSource).toContain("pb-[max(1rem,env(safe-area-inset-bottom))]");
-    expect(voiceSource).toMatch(/data-slot="voice-control-dock"[^>]*className="[^"]*\bmax-w-full\b[^"]*\bflex-wrap\b/);
+    expect(voiceSource).toMatch(/data-slot="voice-control-dock"[^>]*className="[^"]*\bgrid\b[^"]*\bgrid-cols-\[minmax\(0,1fr\)_auto_minmax\(0,1fr\)\]/);
+    expect(voiceSource).toContain('data-slot="voice-mic-control"');
   });
 
   test("VoicePage error banner and live caption are height-bounded so they never push the dock off-screen", () => {

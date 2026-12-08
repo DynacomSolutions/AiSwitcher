@@ -111,6 +111,8 @@ interface VoiceRoomEngineOptionsLike {
   thinkingTimeoutMs?: number;
   geminiInputDebounceMs?: number;
   geminiPttFlushWaitMs?: number;
+  geminiKeepaliveMs?: number;
+  geminiReconnectDelayMs?: number;
 }
 
 async function loadVoiceRoomEngineCtor(): Promise<
@@ -212,6 +214,10 @@ describe("voice room protocol and helpers", () => {
       t3Messages: [],
       voiceTranscript: [],
     });
+    expect(rtPrompt).toContain("live group voice call");
+    expect(rtPrompt).toContain("primary focus");
+    expect(rtPrompt).toContain("Other bots are secondary");
+    expect(rtPrompt).toContain("bot-to-bot loops");
     expect(rtPrompt).toContain("[AgentName]:");
     expect(rtPrompt).toContain("Round-table");
     expect(rtPrompt).toContain("NEVER ask another voice agent to execute tasks");
@@ -224,8 +230,10 @@ describe("voice room protocol and helpers", () => {
       "send_to_thread",
     ]);
     expect(SEND_TO_THREAD_TOOL.parameters.required).toEqual(["message"]);
-    expect(CALM_SERVER_VAD.silence_duration_ms).toBeGreaterThanOrEqual(900);
+    expect(CALM_SERVER_VAD.silence_duration_ms).toBeGreaterThanOrEqual(450);
+    expect(CALM_SERVER_VAD.silence_duration_ms).toBeLessThanOrEqual(650);
     expect(CALM_SERVER_VAD.interrupt_response).toBe(true);
+    expect(ROUND_TABLE_COOLDOWN_MS).toBeLessThanOrEqual(500);
 
     const directPrompt = buildThreadContextPrompt({
       activeAgent: agents[0],
@@ -1037,9 +1045,10 @@ describe("VoiceRoomEngine", () => {
     wsA.emitOpen();
     wsB.emitOpen();
 
-    // Verify calmer VAD settings with barge-in enabled were sent
+    // Verify responsive VAD settings with barge-in enabled were sent
     const setupA = wsA.sent[0] as { session: { turn_detection: { silence_duration_ms: number; interrupt_response: boolean } } };
-    expect(setupA.session.turn_detection.silence_duration_ms).toBeGreaterThanOrEqual(900);
+    expect(setupA.session.turn_detection.silence_duration_ms).toBeGreaterThanOrEqual(450);
+    expect(setupA.session.turn_detection.silence_duration_ms).toBeLessThanOrEqual(650);
     expect(setupA.session.turn_detection.interrupt_response).toBe(true);
 
     wsA.sent = [];
@@ -1738,5 +1747,175 @@ describe("VoiceRoomEngine", () => {
     expect(errors).toHaveLength(0);
 
     engine.disconnectAll();
+  });
+
+  test("PTT press immediately barges in across speaking/thinking agents and release dispatches cleanly without lock deadlocks", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const agentA = makeAgent("agent-a", "Alpha", "grok");
+    const agentB = makeAgent("agent-b", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "ptt", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "ptt", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Agent B is speaking and holding the floor
+    wsB.emitJson({ type: "response.created" });
+    wsB.emitJson({ type: "response.output_item.added", item: { id: "item-b-1", type: "message", role: "assistant" } });
+    wsB.emitJson({ type: "response.output_audio.delta", item_id: "item-b-1", delta: PCM_SAMPLE_B64 });
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-b");
+    expect(engine.getSnapshot().agents["agent-b"]?.state).toBe("speaking");
+
+    // User presses PTT -> immediately stops playback, truncates + cancels Agent B, clears floor lock
+    engine.setPttPressed(true);
+    expect(createdContexts[0].bufferSources[0].stopped).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents["agent-b"]?.state).toBe("listening");
+    expect(wsB.sent.some((m) => m.type === "conversation.item.truncate")).toBe(true);
+    expect(wsB.sent.some((m) => m.type === "response.cancel")).toBe(true);
+
+    // User releases PTT -> commits turn and immediately triggers primary agent without floor lock collision
+    wsA.sent = [];
+    wsB.sent = [];
+    engine.setPttPressed(false);
+    expect(wsA.sent.map((m) => m.type)).toEqual(["input_audio_buffer.commit", "response.create"]);
+    expect(wsB.sent.map((m) => m.type)).toEqual(["input_audio_buffer.commit"]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-a");
+    expect(engine.getSnapshot().agents["agent-a"]?.state).toBe("thinking");
+
+    engine.disconnectAll();
+  });
+
+  test("Open Mic VAD barge-in clears stuck thinking lock on another peer and unlocks follow-up response", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const agentA = makeAgent("agent-a", "Alpha", "grok");
+    const agentB = makeAgent("agent-b", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // Agent A is stuck in thinking (no audio playing) while holding speakingAgentId
+    wsA.emitJson({ type: "response.created" });
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-a");
+    expect(engine.getSnapshot().agents["agent-a"]?.state).toBe("thinking");
+
+    // User speaks and Agent B detects speech_started first -> must barge in and cancel Agent A!
+    wsB.emitJson({ type: "input_audio_buffer.speech_started" });
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents["agent-a"]?.state).toBe("listening");
+    expect(wsA.sent.some((m) => m.type === "response.cancel")).toBe(true);
+
+    // User stops speaking -> Agent B can immediately respond without being blocked
+    wsB.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsB.emitJson({ type: "response.created" });
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-b");
+    expect(engine.getSnapshot().agents["agent-b"]?.state).toBe("thinking");
+
+    engine.disconnectAll();
+  });
+
+  test("round-table hands off promptly to each peer once per user utterance, survives delayed user transcript, and caps at one round", async () => {
+    installFakeBrowser();
+    const { engine } = await createTestEngine();
+    const agentA = makeAgent("agent-a", "Alpha", "grok");
+    const agentB = makeAgent("agent-b", "Beta", "grok");
+
+    await engine.joinAgent({ agent: agentA, instructions: "A", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: agentB, instructions: "B", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsA, wsB] = FakeWebSocket.instances;
+    wsA.emitOpen();
+    wsB.emitOpen();
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // User asks a general question -> Agent A speaks and finishes
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Alpha perspective." });
+    expect(wsB.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+
+    // Delayed user transcript arrives during cooldown -> must NOT cancel Agent B's handoff!
+    wsB.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "What do you both think about this design?",
+    });
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.map((m) => m.type)).toEqual(["conversation.item.create", "response.create"]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-b");
+
+    // Agent B finishes -> everyone has spoken once this round -> must NOT loop back to Agent A!
+    wsA.sent = [];
+    wsB.emitJson({ type: "response.output_audio_transcript.done", transcript: "Beta addition." });
+    expect(wsA.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsA.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // When the user speaks again, a fresh round opens
+    wsA.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsA.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsB.sent = [];
+    wsA.emitJson({ type: "response.output_audio_transcript.done", transcript: "Next round Alpha." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(wsB.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("Gemini Live sends idle keepalive frames and cleanly reconnects after an unexpected post-setup close", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createTestEngine({
+      geminiKeepaliveMs: 40,
+      geminiReconnectDelayMs: 30,
+    });
+    const gem = makeAgent("agent-gem-ka", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: gem, instructions: "Stay connected.", micMode: "ptt", muted: false, roomMode: "round-table" });
+    const [ws1] = FakeWebSocket.instances;
+    ws1.emitOpen();
+    ws1.emitJson({ setupComplete: {} });
+    expect(engine.getSnapshot().agents["agent-gem-ka"]?.state).toBe("listening");
+
+    // Wait for idle keepalive frame while PTT is not pressed
+    ws1.sent = [];
+    await Bun.sleep(90);
+    expect(ws1.sent.some((m) => "realtimeInput" in m)).toBe(true);
+
+    // Unexpected post-setup close (e.g. proxy idle drop) -> transitions to connecting and reconnects cleanly
+    ws1.emitClose(1006, "");
+    expect(engine.getSnapshot().agents["agent-gem-ka"]?.state).toBe("connecting");
+    expect(errors).toHaveLength(0);
+
+    await Bun.sleep(80);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1];
+    ws2.emitOpen();
+    ws2.emitJson({ setupComplete: {} });
+    expect(engine.getSnapshot().agents["agent-gem-ka"]?.state).toBe("listening");
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("voice.tsx removes Let them continue button and provides static bottom-centre mic control", async () => {
+    const source = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
+    expect(source).not.toContain("Let them continue");
+    expect(source).not.toContain("continueDiscussion");
+    expect(source).toContain('data-slot="voice-mic-control"');
+    expect(source).toContain('data-slot="voice-mic-button"');
+    expect(source).toContain('data-slot="voice-mic-mode-toggle"');
   });
 });

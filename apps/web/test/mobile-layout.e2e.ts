@@ -1664,6 +1664,7 @@ const VOICE_VIEWPORTS = [
   { width: 412, height: 915, mobile: true },
   { width: 360, height: 740, mobile: true },
   { width: 1280, height: 800, mobile: false },
+  { width: 1440, height: 900, mobile: false },
 ];
 
 for (const vp of VOICE_VIEWPORTS) {
@@ -1693,6 +1694,8 @@ for (const vp of VOICE_VIEWPORTS) {
         dockLeft: number;
         dockRight: number;
         connectBottom: number;
+        micCenterDelta: number | null;
+        hasLetThemContinue: boolean;
         clippedControls: string[];
         hasAlert: boolean;
         alertBottom: number;
@@ -1700,6 +1703,14 @@ for (const vp of VOICE_VIEWPORTS) {
         const de = document.documentElement;
         const dock = document.querySelector('[data-slot="voice-control-dock"]');
         const dockRect = dock.getBoundingClientRect();
+        const micControl = document.querySelector('[data-slot="voice-mic-control"]');
+        const micRect = micControl ? micControl.getBoundingClientRect() : null;
+        const micCenterDelta = micRect
+          ? Math.abs((micRect.left + micRect.right) / 2 - (dockRect.left + dockRect.right) / 2)
+          : null;
+        const hasLetThemContinue = [...document.querySelectorAll('button')].some((b) =>
+          /let them continue/i.test(b.textContent || ''),
+        );
         const buttons = [...dock.querySelectorAll('button')];
         const connectBtn = buttons.find((b) => /connect/i.test(b.textContent || ''));
         const connectRect = connectBtn ? connectBtn.getBoundingClientRect() : dockRect;
@@ -1727,6 +1738,8 @@ for (const vp of VOICE_VIEWPORTS) {
           dockLeft: dockRect.left,
           dockRight: dockRect.right,
           connectBottom: connectRect.bottom,
+          micCenterDelta,
+          hasLetThemContinue,
           clippedControls,
           hasAlert: Boolean(alertEl),
           alertBottom: alertRect ? alertRect.bottom : 0,
@@ -1742,7 +1755,26 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(initial.connectBottom, detail).toBeLessThanOrEqual(initial.innerHeight);
     expect(initial.dockLeft, detail).toBeGreaterThanOrEqual(0);
     expect(initial.dockRight, detail).toBeLessThanOrEqual(initial.innerWidth);
+    expect(initial.micCenterDelta, detail).not.toBeNull();
+    expect(initial.micCenterDelta!, detail).toBeLessThanOrEqual(2);
+    expect(initial.hasLetThemContinue, detail).toBe(false);
     expect(initial.clippedControls, detail).toEqual([]);
+
+    // Toggle to Push-to-Talk mode and verify central mic stays centred and unclipped
+    await page.eval(`document.querySelector('[data-slot="voice-mic-mode-toggle"]')['click']()`);
+    await sleep(100);
+    const inPtt = await measureVoice();
+    const pttDetail = JSON.stringify(inPtt);
+    expect(inPtt.micCenterDelta, pttDetail).not.toBeNull();
+    expect(inPtt.micCenterDelta!, pttDetail).toBeLessThanOrEqual(2);
+    expect(inPtt.clippedControls, pttDetail).toEqual([]);
+    if (evidence && (vp.width === 390 || vp.width === 1440)) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-ptt.png`), await page.screenshot());
+    }
+    // Toggle back to Open Mic
+    await page.eval(`document.querySelector('[data-slot="voice-mic-mode-toggle"]')['click']()`);
+    await sleep(100);
 
     if (evidence) {
       await mkdir(evidence, { recursive: true });

@@ -6,8 +6,9 @@ import type {
 } from "../../types/api";
 
 export const MAX_AGENT_HOPS = 2;
-export const ROUND_TABLE_COOLDOWN_MS = 700;
+export const ROUND_TABLE_COOLDOWN_MS = 350;
 export const THINKING_WATCHDOG_MS = 20_000;
+export const GEMINI_KEEPALIVE_INTERVAL_MS = 20_000;
 
 export interface ServerVadConfig {
   type: "server_vad";
@@ -17,7 +18,7 @@ export interface ServerVadConfig {
 
 export const CALM_SERVER_VAD: ServerVadConfig = {
   type: "server_vad",
-  silence_duration_ms: 950,
+  silence_duration_ms: 550,
   interrupt_response: true,
 };
 
@@ -658,28 +659,31 @@ export function buildThreadContextPrompt(args: {
   t3Messages: readonly VoiceT3Message[];
   voiceTranscript: readonly VoiceTranscriptItem[];
 }): string {
+  const peers = args.allAgents.filter((a) => a.id !== args.activeAgent.id);
+  const peerNames = peers.map((p) => `${p.name} (${providerLabel(p.provider)}, ${shortModelName(p.model)})`);
+
   const lines: string[] = [
-    `You are "${args.activeAgent.name}", a concise real-time voice collaborator in an AIS Console multi-agent voice room.`,
-    "You are collaborating with the user and other voice agents to discuss ideas, brainstorm, answer questions, and help plan delegation.",
-    "Keep spoken replies natural, crisp, and brief unless the user asks for deep detail.",
+    `You are "${args.activeAgent.name}" in a live group voice call inside an AIS Console voice room with the user${
+      peers.length > 0 ? ` and ${peers.length === 1 ? "another voice agent" : "other named voice agents"}` : ""
+    }.`,
+    "Collaborate naturally to push forward whatever the user is asking, questioning, or trying to accomplish. The user is always the primary focus, never other bots.",
+    "Keep spoken replies crisp, natural, and concise so everyone in the call can interject freely unless the user asks for deep detail.",
     "NEVER ask another voice agent to execute tasks or take action.",
     "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
     "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
   ];
 
-  const peers = args.allAgents.filter((a) => a.id !== args.activeAgent.id);
   if (peers.length > 0) {
+    lines.push(`Other named agents currently in this same room: ${peerNames.join(", ")}.`);
     lines.push(
-      `Other voice agents live in this same room: ${peers
-        .map((p) => `${p.name} (${providerLabel(p.provider)}, ${shortModelName(p.model)})`)
-        .join(", ")}.`,
+      "Other bots are secondary: build on or refine their points, or help if another bot asks for input, without instructing other bots to perform actions or drifting into bot-to-bot loops.",
     );
     lines.push(
       "Messages prefixed with [AgentName]: come from other voice agents in this room. Build on their points concisely without repeating what was already said.",
     );
     if (args.roomMode === "round-table") {
       lines.push(
-        "Room mode is Round-table: engage constructively with both the user and other agents in short, conversational turns.",
+        "Room mode is Round-table: add concise, complementary value to help the user, then yield the floor so the user or another agent can speak.",
       );
     } else if (args.roomMode === "direct") {
       lines.push(

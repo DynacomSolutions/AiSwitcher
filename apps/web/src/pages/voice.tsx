@@ -10,11 +10,9 @@ import {
   PanelRightOpen,
   Phone,
   PhoneOff,
-  Play,
   Plus,
   Radio,
   Send,
-  Sparkles,
   Terminal,
   Trash2,
   Users,
@@ -832,6 +830,32 @@ export function VoicePage() {
     engineRef.current?.setMicMode(next);
   };
 
+  const handleMicPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (micMode !== "ptt") return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer.
+    }
+    setPttActive(true);
+    engineRef.current?.setPttPressed(true);
+  };
+
+  const handleMicPointerRelease = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (micMode !== "ptt" || !pttActive) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release errors when capture already ended.
+      }
+    }
+    setPttActive(false);
+    engineRef.current?.setPttPressed(false);
+  };
+
   const handleToggleRoomMode = () => {
     const next: RoomMode = roomMode === "round-table" ? "direct" : "round-table";
     setRoomMode(next);
@@ -1110,19 +1134,8 @@ export function VoicePage() {
             ) : null}
           </div>
 
-          {/* Live caption strip + room turn prompt */}
+          {/* Live caption strip */}
           <div className="flex w-full max-w-5xl shrink-0 flex-col items-center gap-1.5 sm:gap-2">
-            {roomSnapshot.hopsExhausted && roomMode === "round-table" && joinedAgents.length >= 2 ? (
-              <button
-                type="button"
-                onClick={() => engineRef.current?.continueDiscussion()}
-                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/12 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-xl transition hover:bg-white/20"
-              >
-                <Play className="size-3" aria-hidden />
-                Let them continue
-              </button>
-            ) : null}
-
             {liveCaption && captionHighlight ? (
               <div
                 data-slot="voice-live-caption"
@@ -1308,125 +1321,145 @@ export function VoicePage() {
             </button>
           </div>
 
-          {/* Primary floating glass control dock */}
+          {/* Primary floating glass control dock with static bottom-centre Mic control */}
           <div
             data-slot="voice-control-dock"
-            className="flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/12 bg-zinc-950/75 p-1.5 shadow-2xl backdrop-blur-2xl sm:gap-2 sm:p-2"
+            className="grid w-full max-w-2xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 rounded-2xl border border-white/12 bg-zinc-950/80 p-1.5 shadow-2xl backdrop-blur-2xl sm:gap-3 sm:px-3 sm:py-2"
           >
-            <button
-              type="button"
-              onClick={handleToggleConnect}
-              className={cn(
-                "inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition sm:h-10 sm:gap-2 sm:px-4 sm:text-sm",
-                isAnyConnected
-                  ? "bg-red-500/90 text-white hover:bg-red-500"
-                  : "bg-white text-zinc-950 hover:bg-zinc-200",
-              )}
-            >
-              {isAnyConnected ? (
-                <>
-                  <PhoneOff className="size-4" aria-hidden />
-                  {joinedAgents.length > 1 ? "Leave all" : "Disconnect"}
-                </>
-              ) : (
-                <>
-                  <Phone className="size-4" aria-hidden />
-                  Connect
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              aria-pressed={muted}
-              className={cn(
-                "inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition sm:h-10 sm:px-3",
-                muted
-                  ? "border-red-500/40 bg-red-500/20 text-red-200"
-                  : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
-              )}
-            >
-              {muted ? <MicOff className="size-4" aria-hidden /> : <Mic className="size-4" aria-hidden />}
-              <span className="hidden sm:inline">{muted ? "Muted" : "Mic on"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleRoomMode}
-              title={
-                roomMode === "round-table"
-                  ? "Round-table: agents reply to you and each other (up to 2 hops)"
-                  : "Direct: all agents listen silently; tap a pill or say a name to trigger"
-              }
-              className={cn(
-                "inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition sm:h-10 sm:px-3",
-                roomMode === "round-table"
-                  ? "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
-                  : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
-              )}
-            >
-              <Users className="size-3.5" aria-hidden />
-              {roomModeLabel(roomMode)}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleMicMode}
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/12 bg-white/6 px-2.5 text-xs font-medium text-zinc-100 transition hover:bg-white/12 sm:h-10 sm:px-3"
-            >
-              <Radio className="size-4" aria-hidden />
-              {micMode === "open" ? "Open mic" : "Push to talk"}
-            </button>
-
-            {isSomeoneBusy ? (
+            {/* Left group: Connect / Leave */}
+            <div className="flex min-w-0 items-center justify-self-start">
               <button
                 type="button"
-                onClick={() => engineRef.current?.interruptAll()}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-100 transition hover:bg-amber-500/25 sm:h-10 sm:px-3"
-              >
-                <Hand className="size-3.5" aria-hidden />
-                Interrupt
-              </button>
-            ) : null}
-
-            {micMode === "ptt" && isAnyConnected ? (
-              <button
-                type="button"
-                onMouseDown={() => {
-                  setPttActive(true);
-                  engineRef.current?.setPttPressed(true);
-                }}
-                onMouseUp={() => {
-                  setPttActive(false);
-                  engineRef.current?.setPttPressed(false);
-                }}
-                onMouseLeave={() => {
-                  if (pttActive) {
-                    setPttActive(false);
-                    engineRef.current?.setPttPressed(false);
-                  }
-                }}
-                onTouchStart={(e) => {
-                  e.preventDefault();
-                  setPttActive(true);
-                  engineRef.current?.setPttPressed(true);
-                }}
-                onTouchEnd={() => {
-                  setPttActive(false);
-                  engineRef.current?.setPttPressed(false);
-                }}
+                onClick={handleToggleConnect}
                 className={cn(
-                  "inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition select-none sm:h-10 sm:px-3.5",
-                  pttActive
-                    ? "border-emerald-400/60 bg-emerald-500/30 text-emerald-100"
-                    : "border-white/15 bg-white/10 text-zinc-100 hover:bg-white/15",
+                  "inline-flex h-9 items-center gap-1 rounded-xl px-2 text-[11px] font-medium whitespace-nowrap transition sm:h-10 sm:gap-2 sm:px-3.5 sm:text-sm",
+                  isAnyConnected
+                    ? "bg-red-500/90 text-white hover:bg-red-500"
+                    : "bg-white text-zinc-950 hover:bg-zinc-200",
                 )}
               >
-                <Sparkles className="size-3.5" aria-hidden />
-                {pttActive ? "Talking..." : "Hold to talk"}
+                {isAnyConnected ? (
+                  <>
+                    <PhoneOff className="size-3.5 sm:size-4" aria-hidden />
+                    <span className="sm:hidden">Leave</span>
+                    <span className="hidden sm:inline">{joinedAgents.length > 1 ? "Leave all" : "Disconnect"}</span>
+                  </>
+                ) : (
+                  <>
+                    <Phone className="size-3.5 sm:size-4" aria-hidden />
+                    <span>Connect</span>
+                  </>
+                )}
               </button>
-            ) : null}
+            </div>
+
+            {/* Static dead-centre Mic control (Push-to-Talk + Open Mic) */}
+            <div
+              data-slot="voice-mic-control"
+              className="inline-flex items-center gap-0.5 justify-self-center rounded-full border border-white/15 bg-white/[0.06] p-0.5 shadow-inner sm:gap-1 sm:p-1"
+            >
+              <button
+                type="button"
+                data-slot="voice-mic-button"
+                aria-pressed={micMode === "open" ? !muted : pttActive}
+                aria-label={
+                  micMode === "ptt"
+                    ? pttActive
+                      ? "Talking (release to send)"
+                      : "Hold to talk"
+                    : muted
+                      ? "Unmute open microphone"
+                      : "Mute open microphone"
+                }
+                onClick={micMode === "open" ? handleToggleMute : undefined}
+                onPointerDown={handleMicPointerDown}
+                onPointerUp={handleMicPointerRelease}
+                onPointerCancel={handleMicPointerRelease}
+                onLostPointerCapture={handleMicPointerRelease}
+                className={cn(
+                  "inline-flex h-9 min-w-[96px] touch-none items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-semibold whitespace-nowrap transition select-none sm:h-10 sm:min-w-[132px] sm:gap-2 sm:px-4 sm:text-sm",
+                  micMode === "ptt"
+                    ? pttActive
+                      ? "bg-emerald-500 text-zinc-950 shadow-[0_0_20px_rgba(16,185,129,0.55)]"
+                      : "bg-white/14 text-white hover:bg-white/20"
+                    : muted
+                      ? "bg-red-500/25 text-red-200 hover:bg-red-500/35"
+                      : "bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400/40 hover:bg-emerald-500/30",
+                )}
+              >
+                {micMode === "open" && muted ? (
+                  <MicOff className="size-3.5 shrink-0 sm:size-4" aria-hidden />
+                ) : (
+                  <Mic className="size-3.5 shrink-0 sm:size-4" aria-hidden />
+                )}
+                <span>
+                  {micMode === "ptt"
+                    ? pttActive
+                      ? "Talking..."
+                      : "Hold to talk"
+                    : muted
+                      ? "Muted"
+                      : "Open mic"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-slot="voice-mic-mode-toggle"
+                onClick={handleToggleMicMode}
+                aria-pressed={micMode === "open"}
+                aria-label={micMode === "open" ? "Switch to Push to talk" : "Switch to Open mic"}
+                title={
+                  micMode === "open"
+                    ? "Open mic active. Tap to switch to Push to talk."
+                    : "Push to talk active. Tap to switch to hands-free Open mic."
+                }
+                className={cn(
+                  "inline-flex h-8 min-w-[50px] items-center justify-center gap-1 rounded-full border px-1.5 text-[11px] font-medium whitespace-nowrap transition sm:h-9 sm:min-w-[64px] sm:px-2.5 sm:text-xs",
+                  micMode === "open"
+                    ? "border-white/12 bg-white/8 text-zinc-200 hover:bg-white/15 hover:text-white"
+                    : "border-emerald-400/35 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25",
+                )}
+              >
+                <Radio className="size-3 shrink-0 sm:size-3.5" aria-hidden />
+                <span>{micMode === "open" ? "PTT" : "Open"}</span>
+              </button>
+            </div>
+
+            {/* Right group: Room mode + optional Interrupt */}
+            <div className="flex min-w-0 items-center gap-1.5 justify-self-end">
+              <button
+                type="button"
+                onClick={handleToggleRoomMode}
+                title={
+                  roomMode === "round-table"
+                    ? "Round-table: agents collaborate in one concise round per turn"
+                    : "Direct: all agents listen silently; tap a pill or say a name to trigger"
+                }
+                className={cn(
+                  "inline-flex h-9 items-center gap-1 rounded-xl border px-2 text-[11px] font-medium whitespace-nowrap transition sm:h-10 sm:gap-1.5 sm:px-3 sm:text-xs",
+                  roomMode === "round-table"
+                    ? "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25"
+                    : "border-white/12 bg-white/6 text-zinc-100 hover:bg-white/12",
+                )}
+              >
+                <Users className="size-3.5 shrink-0" aria-hidden />
+                <span className="sm:hidden">{roomMode === "round-table" ? "Group" : "Direct"}</span>
+                <span className="hidden sm:inline">{roomModeLabel(roomMode)}</span>
+              </button>
+
+              {isSomeoneBusy ? (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.interruptAll()}
+                  aria-label="Interrupt speaking agents"
+                  className="hidden h-9 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-2.5 text-xs font-medium whitespace-nowrap text-amber-100 transition hover:bg-amber-500/25 sm:inline-flex sm:h-10 sm:px-3"
+                >
+                  <Hand className="size-3.5 shrink-0" aria-hidden />
+                  Interrupt
+                </button>
+              ) : null}
+            </div>
           </div>
         </footer>
       </div>
