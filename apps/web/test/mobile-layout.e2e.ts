@@ -1760,21 +1760,102 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(initial.hasLetThemContinue, detail).toBe(false);
     expect(initial.clippedControls, detail).toEqual([]);
 
-    // Toggle to Push-to-Talk mode and verify central mic stays centred and unclipped
-    await page.eval(`document.querySelector('[data-slot="voice-mic-mode-toggle"]')['click']()`);
+    // Verify single circular mic button (no separate mode toggle pill), Open Mic tap-to-mute,
+    // and hold + drag-up mode swap (Open Mic <-> Push-to-Talk) with persistence across reload.
+    const micShape = await page.eval<{
+      hasOldToggle: boolean;
+      width: number;
+      height: number;
+      mode: string | null;
+      state: string | null;
+      borderRadius: string;
+    }>(`(() => {
+      const btn = document.querySelector('[data-slot="voice-mic-button"]');
+      const r = btn.getBoundingClientRect();
+      return {
+        hasOldToggle: Boolean(document.querySelector('[data-slot="voice-mic-mode-toggle"]')),
+        width: r.width,
+        height: r.height,
+        mode: btn.getAttribute('data-mic-mode'),
+        state: btn.getAttribute('data-mic-state'),
+        borderRadius: getComputedStyle(btn).borderRadius,
+      };
+    })()`);
+    expect(micShape.hasOldToggle).toBe(false);
+    expect(Math.abs(micShape.width - micShape.height)).toBeLessThanOrEqual(1);
+    expect(micShape.mode).toBe("open");
+    expect(micShape.state).toBe("open-live");
+
+    if (evidence && (vp.width === 390 || vp.width === 1440)) {
+      await mkdir(evidence, { recursive: true });
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-open-live.png`), await page.screenshot());
+    }
+
+    // Tap in Open Mic mode -> toggles to muted
+    await page.eval(`(() => {
+      const btn = document.querySelector('[data-slot="voice-mic-button"]');
+      const r = btn.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r['top'] + r.height / 2;
+      btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 11, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy }));
+      btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 11, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy }));
+    })()`);
+    await sleep(100);
+    expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-state')`)).toBe("open-muted");
+    if (evidence && (vp.width === 390 || vp.width === 1440)) {
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-open-muted.png`), await page.screenshot());
+    }
+
+    // Hold + drag up >= 56px in Open Mic mode -> swaps to Push-to-Talk
+    await page.eval(`(() => {
+      const btn = document.querySelector('[data-slot="voice-mic-button"]');
+      const r = btn.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r['top'] + r.height / 2;
+      btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 12, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy }));
+      btn.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 12, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy - 60 }));
+      btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 12, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy - 60 }));
+    })()`);
     await sleep(100);
     const inPtt = await measureVoice();
     const pttDetail = JSON.stringify(inPtt);
     expect(inPtt.micCenterDelta, pttDetail).not.toBeNull();
     expect(inPtt.micCenterDelta!, pttDetail).toBeLessThanOrEqual(2);
     expect(inPtt.clippedControls, pttDetail).toEqual([]);
+    expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-mode')`)).toBe("ptt");
+    expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-state')`)).toBe("ptt-idle");
     if (evidence && (vp.width === 390 || vp.width === 1440)) {
-      await mkdir(evidence, { recursive: true });
-      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-ptt.png`), await page.screenshot());
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-ptt-idle.png`), await page.screenshot());
     }
-    // Toggle back to Open Mic
-    await page.eval(`document.querySelector('[data-slot="voice-mic-mode-toggle"]')['click']()`);
+
+    // Hold in PTT mode -> shows drag-up swap pill ("Open Mic") above the circular button
+    await page.eval(`(() => {
+      const btn = document.querySelector('[data-slot="voice-mic-button"]');
+      const r = btn.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r['top'] + r.height / 2;
+      btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 13, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy }));
+      btn.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 13, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy - 28 }));
+    })()`);
     await sleep(100);
+    const swapPillText = await page.eval<string>(`document.querySelector('[data-slot="voice-mic-swap-pill"]')?.textContent?.trim() || ''`);
+    expect(swapPillText).toContain("Open Mic");
+    if (evidence && (vp.width === 390 || vp.width === 1440)) {
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-ptt-holding.png`), await page.screenshot());
+    }
+
+    // Complete drag up past threshold -> swaps back to Open Mic live (unmuted)
+    await page.eval(`(() => {
+      const btn = document.querySelector('[data-slot="voice-mic-button"]');
+      const r = btn.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r['top'] + r.height / 2;
+      btn.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 13, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy - 64 }));
+      btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 13, pointerType: 'mouse', button: 0, clientX: cx, clientY: cy - 64 }));
+    })()`);
+    await sleep(100);
+    expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-mode')`)).toBe("open");
+    expect(await page.eval<string | null>(`document.querySelector('[data-slot="voice-mic-button"]')?.getAttribute('data-mic-state')`)).toBe("open-live");
 
     if (evidence) {
       await mkdir(evidence, { recursive: true });

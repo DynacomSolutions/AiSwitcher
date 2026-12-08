@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  endMicGesture,
+  MIC_SWAP_DRAG_THRESHOLD_PX,
+  moveMicGesture,
+  startMicGesture,
+} from "../../apps/web/src/features/voice/mic-gesture.ts";
+import {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
@@ -19,6 +25,11 @@ import {
   type VoiceAgentSlot,
   type VoiceRoomSnapshot,
 } from "../../apps/web/src/features/voice/model.ts";
+import {
+  loadVoicePanelPreferences,
+  saveVoicePanelPreferences,
+  VOICE_PANEL_PREFS_STORAGE_KEY,
+} from "../../apps/web/src/features/voice/panel-prefs.ts";
 import type {
   VoiceCodexOfferResponse,
   VoiceProviderId,
@@ -1910,12 +1921,167 @@ describe("VoiceRoomEngine", () => {
     engine.disconnectAll();
   });
 
-  test("voice.tsx removes Let them continue button and provides static bottom-centre mic control", async () => {
+  test("3-agent round-table (Codex + Grok + Gemini) hands off cleanly into Gemini with user question and 24kHz PCM audio", async () => {
+    installFakeBrowser();
+    const { engine, assistantTranscripts, errors } = await createTestEngine();
+    const codex = makeAgent("agent-codex", "Codex Voice", "codex");
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+    const gem: VoiceAgentSlot = {
+      ...makeAgent("agent-gem", "Gemini Live", "gemini"),
+      model: "models/antigravity-voice",
+      voice: "Zephyr",
+    };
+
+    await engine.joinAgent({ agent: codex, instructions: "Codex", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: grok, instructions: "Grok", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gem, instructions: "Gemini", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const dcCodex = FakeRTCPeerConnection.instances[0]!.dc!;
+    const [wsGrok, wsGem] = FakeWebSocket.instances;
+    dcCodex.emitOpen();
+    wsGrok.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+    dcCodex.sent = [];
+    wsGrok.sent = [];
+    wsGem.sent = [];
+
+    // User asks "How's it going?" -> Codex transcribes and answers first.
+    dcCodex.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "How's it going?",
+    });
+    dcCodex.emitJson({ type: "response.output_audio_transcript.done", transcript: "Doing great, ready to help!" });
+
+    // Gemini receives Codex's reply as silent context (turnComplete: false).
+    const gemCtxAfterCodex = wsGem.sent.filter((m) => "clientContent" in m);
+    expect(gemCtxAfterCodex).toHaveLength(1);
+    expect((gemCtxAfterCodex[0] as { clientContent: { turnComplete: boolean } }).clientContent.turnComplete).toBe(false);
+
+    // Grok receives handoff after cooldown and answers second.
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-grok");
+    wsGrok.emitJson({ type: "response.output_audio_transcript.done", transcript: "Going smoothly on my end too!" });
+
+    // After cooldown, engine hands the floor to Gemini with turnComplete: true + the user's question.
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("agent-gem");
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("thinking");
+
+    const gemClientContents = wsGem.sent
+      .filter((m) => "clientContent" in m)
+      .map((m) => (m as { clientContent: { turns: Array<{ parts: Array<{ text: string }> }>; turnComplete: boolean } }).clientContent);
+    expect(gemClientContents).toHaveLength(3);
+    expect(gemClientContents[0].turnComplete).toBe(false);
+    expect(gemClientContents[1].turnComplete).toBe(false);
+    expect(gemClientContents[2].turnComplete).toBe(true);
+    expect(gemClientContents[2].turns[0].parts[0].text).toContain("How's it going?");
+
+    // Gemini responds with native 24kHz PCM audio + outputTranscription + turnComplete (zero speechSynthesis).
+    wsGem.emitJson({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: PCM_SAMPLE_B64 } }],
+        },
+        outputTranscription: { text: "All systems green from Gemini!" },
+        turnComplete: true,
+      },
+    });
+
+    const ctx = createdContexts[0];
+    expect(ctx.bufferSources.length).toBeGreaterThanOrEqual(1);
+    expect(spokenUtterances).toHaveLength(0);
+    expect(
+      assistantTranscripts.some(
+        (t) => t.agentId === "agent-gem" && t.isFinal && t.text === "All systems green from Gemini!",
+      ),
+    ).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("3-agent handoff into Gemini recovers cleanly to Listening if Gemini produces zero output within watchdog", async () => {
+    installFakeBrowser();
+    const { engine, errors } = await createTestEngine({ thinkingTimeoutMs: 120 });
+    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
+    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+
+    await engine.joinAgent({ agent: grok, instructions: "Grok", micMode: "open", muted: false, roomMode: "round-table" });
+    await engine.joinAgent({ agent: gem, instructions: "Gemini", micMode: "open", muted: false, roomMode: "round-table" });
+
+    const [wsGrok, wsGem] = FakeWebSocket.instances;
+    wsGrok.emitOpen();
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    wsGrok.emitJson({ type: "response.output_audio_transcript.done", transcript: "Over to you Gemini." });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 30);
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("thinking");
+
+    // Gemini never emits audio or text -> watchdog recovers cleanly to listening.
+    await Bun.sleep(140);
+    expect(engine.getSnapshot().agents["agent-gem"]?.state).toBe("listening");
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(errors).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("single circular mic gesture swaps PTT <-> Open Mic on drag-up and toggles mute on Open Mic tap", () => {
+    // 1. PTT hold and release without dragging up commits PTT.
+    const pttHold = startMicGesture(1, 500, "ptt");
+    const pttSmallMove = moveMicGesture(pttHold, 480);
+    expect(pttSmallMove.action).toBe("none");
+    expect(endMicGesture(pttSmallMove.session, false)).toBe("ptt-end");
+
+    // 2. PTT hold + drag up past threshold swaps to Open Mic and release does not commit PTT.
+    const pttDrag = moveMicGesture(pttHold, 500 - MIC_SWAP_DRAG_THRESHOLD_PX);
+    expect(pttDrag.action).toBe("swap-to-open");
+    expect(pttDrag.session.swapped).toBe(true);
+    expect(endMicGesture(pttDrag.session, false)).toBe("none");
+
+    // 3. Open Mic clean tap (or slight jitter < 24px) toggles mute.
+    const openTap = startMicGesture(2, 500, "open");
+    const openJitter = moveMicGesture(openTap, 490);
+    expect(openJitter.action).toBe("none");
+    expect(endMicGesture(openJitter.session, false)).toBe("toggle-mute");
+
+    // 4. Open Mic mid-drag cancel (30px up then release) neither swaps nor toggles mute.
+    const openAbort = moveMicGesture(openTap, 470);
+    expect(openAbort.action).toBe("none");
+    expect(endMicGesture(openAbort.session, false)).toBe("none");
+
+    // 5. Open Mic hold + drag up past threshold swaps to PTT and release does not toggle mute.
+    const openDrag = moveMicGesture(openTap, 500 - MIC_SWAP_DRAG_THRESHOLD_PX - 4);
+    expect(openDrag.action).toBe("swap-to-ptt");
+    expect(openDrag.session.swapped).toBe(true);
+    expect(endMicGesture(openDrag.session, false)).toBe("none");
+
+    // 6. panel-prefs persists micMode across reloads.
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+    };
+    const defaults = loadVoicePanelPreferences(fakeStorage);
+    expect(defaults.micMode).toBe("open");
+    saveVoicePanelPreferences({ ...defaults, micMode: "ptt" }, fakeStorage);
+    expect(loadVoicePanelPreferences(fakeStorage).micMode).toBe("ptt");
+    backing.set(VOICE_PANEL_PREFS_STORAGE_KEY, JSON.stringify({ micMode: "invalid" }));
+    expect(loadVoicePanelPreferences(fakeStorage).micMode).toBe("open");
+  });
+
+  test("voice.tsx removes Let them continue button and provides single circular bottom-centre mic control", async () => {
     const source = await Bun.file(new URL("../../apps/web/src/pages/voice.tsx", import.meta.url)).text();
     expect(source).not.toContain("Let them continue");
     expect(source).not.toContain("continueDiscussion");
     expect(source).toContain('data-slot="voice-mic-control"');
     expect(source).toContain('data-slot="voice-mic-button"');
-    expect(source).toContain('data-slot="voice-mic-mode-toggle"');
+    expect(source).toContain('data-slot="voice-mic-swap-pill"');
+    expect(source).toContain("data-mic-mode={micMode}");
+    expect(source).not.toContain('data-slot="voice-mic-mode-toggle"');
   });
 });

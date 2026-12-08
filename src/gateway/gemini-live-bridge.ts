@@ -68,6 +68,10 @@ export const GEMINI_LIVE_MAX_PENDING_FRAMES = 32;
 export const GEMINI_LIVE_MAX_PENDING_BYTES = 4 * 1024 * 1024;
 /** Max character length of redacted gRPC diagnostic messages in logs and error frames. */
 export const GEMINI_LIVE_MAX_DIAGNOSTIC_CHARS = 180;
+/** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) used to flush `StreamVoice` text/handoff turns. */
+export const STREAM_VOICE_SILENCE_100MS_PCM = new Uint8Array(3_200);
+/** Max buffered `clientContent` (`turnComplete: false`) context entries held per `StreamVoice` session. */
+const MAX_PENDING_STREAM_VOICE_CONTEXT = 16;
 /** RFC 6455 WebSocket close reason payload limit in UTF-8 bytes. */
 const WS_CLOSE_REASON_MAX_BYTES = 123;
 const utf8Encoder = new TextEncoder();
@@ -149,6 +153,8 @@ export interface GeminiLiveSession {
   streamVoiceTurnTimer?: ReturnType<typeof setTimeout>;
   /** Last final `user_speech` emitted on `StreamVoice`, used to deduplicate repeats. */
   lastStreamVoiceUserSpeech?: { seq?: number; text: string };
+  /** Buffered `clientContent` (`turnComplete: false`) context lines awaiting a final `StreamVoice` turn. */
+  pendingStreamVoiceContext: string[];
 }
 
 const liveSessions = new Set<GeminiLiveSession>();
@@ -389,7 +395,7 @@ function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Arr
     voice: extractSetupVoice(setupObj),
     sampleRateHertz: 16_000,
     playbackSpeed: 1.0,
-    sendsUserTranscript: false,
+    sendsUserTranscript: true,
     runtimeEnvironment: {
       host: "antigravity_app",
       binary: "antigravity",
@@ -401,6 +407,27 @@ function buildStreamVoiceSetupFrame(setupMsg: Record<string, unknown>): Uint8Arr
     callId: randomUUID(),
   });
   return encodeGrpcFrame(payload);
+}
+
+function appendStreamVoiceSilencePulse(frames: Uint8Array[], s: GeminiLiveSession): void {
+  s.audioBytesIn += STREAM_VOICE_SILENCE_100MS_PCM.byteLength;
+  s.micSeq += 1;
+  frames.push(encodeGrpcFrame(encodeStreamVoiceMicAudio(STREAM_VOICE_SILENCE_100MS_PCM, s.micSeq)));
+}
+
+function flushStreamVoiceUserTurn(frames: Uint8Array[], s: GeminiLiveSession, turnTexts: string[]): void {
+  const combinedParts: string[] = [];
+  if (s.pendingStreamVoiceContext.length > 0) {
+    combinedParts.push(...s.pendingStreamVoiceContext.splice(0));
+  }
+  for (const t of turnTexts) {
+    if (t) combinedParts.push(t);
+  }
+  if (combinedParts.length === 0) return;
+  frames.push(encodeGrpcFrame(encodeStreamVoiceUserTranscript(combinedParts.join("\n"), true)));
+  // StreamVoice is audio-clocked: follow a final UserTranscript with a short 16 kHz PCM16
+  // silence pulse so upstream always receives a mic_audio + mic_seq tick to commit the turn.
+  appendStreamVoiceSilencePulse(frames, s);
 }
 
 function encodeStreamVoiceClientFrames(
@@ -429,27 +456,40 @@ function encodeStreamVoiceClientFrames(
         }
       }
     }
+    if (rt.audioStreamEnd === true || rt.audio_stream_end === true) {
+      appendStreamVoiceSilencePulse(frames, s);
+    }
     if (typeof rt.text === "string" && rt.text.trim()) {
-      frames.push(encodeGrpcFrame(encodeStreamVoiceUserTranscript(rt.text.trim(), true)));
+      flushStreamVoiceUserTurn(frames, s, [rt.text.trim()]);
     }
   }
 
   const cc = (msg.clientContent ?? msg.client_content) as Record<string, unknown> | undefined;
-  if (cc && typeof cc === "object" && Array.isArray(cc.turns)) {
+  if (cc && typeof cc === "object") {
     const texts: string[] = [];
-    for (const turn of cc.turns) {
-      if (!turn || typeof turn !== "object") continue;
-      const parts = (turn as { parts?: unknown }).parts;
-      if (!Array.isArray(parts)) continue;
-      for (const part of parts) {
-        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-          const t = (part as { text: string }).text.trim();
-          if (t) texts.push(t);
+    if (Array.isArray(cc.turns)) {
+      for (const turn of cc.turns) {
+        if (!turn || typeof turn !== "object") continue;
+        const parts = (turn as { parts?: unknown }).parts;
+        if (!Array.isArray(parts)) continue;
+        for (const part of parts) {
+          if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+            const t = (part as { text: string }).text.trim();
+            if (t) texts.push(t);
+          }
         }
       }
     }
-    if (texts.length > 0) {
-      frames.push(encodeGrpcFrame(encodeStreamVoiceUserTranscript(texts.join("\n"), true)));
+    const turnComplete = cc.turnComplete ?? cc.turn_complete;
+    if (turnComplete === false) {
+      for (const t of texts) {
+        s.pendingStreamVoiceContext.push(t);
+        if (s.pendingStreamVoiceContext.length > MAX_PENDING_STREAM_VOICE_CONTEXT) {
+          s.pendingStreamVoiceContext.shift();
+        }
+      }
+    } else if (texts.length > 0 || (turnComplete === true && s.pendingStreamVoiceContext.length > 0)) {
+      flushStreamVoiceUserTurn(frames, s, texts);
     }
   }
 
@@ -537,6 +577,7 @@ function closeSession(
   clearStreamVoiceTurnTimer(s);
   s.streamVoiceTurnActive = false;
   s.streamVoiceTurnSeq = undefined;
+  s.pendingStreamVoiceContext.length = 0;
   liveSessions.delete(s);
   teardownUpstream(s);
   if (errorFrame) {
@@ -606,6 +647,7 @@ export function createGeminiLiveSession(
     lsCallMethods: [],
     logged: false,
     streamVoiceTurnActive: false,
+    pendingStreamVoiceContext: [],
   };
 }
 
@@ -740,6 +782,7 @@ export function geminiLiveClose(ws: GeminiLiveSocket, _code?: number): void {
   clearStreamVoiceTurnTimer(s);
   s.streamVoiceTurnActive = false;
   s.streamVoiceTurnSeq = undefined;
+  s.pendingStreamVoiceContext.length = 0;
   liveSessions.delete(s);
   teardownUpstream(s);
   logSessionMetadata(s, "ok");
@@ -818,6 +861,7 @@ function attemptUpstreamStream(
       clearStreamVoiceTurnTimer(s);
       s.streamVoiceTurnActive = false;
       s.streamVoiceTurnSeq = undefined;
+      s.pendingStreamVoiceContext.length = 0;
       if (stream) {
         try {
           if (!stream.destroyed) stream.close();
@@ -867,6 +911,7 @@ function attemptUpstreamStream(
       clearStreamVoiceTurnTimer(s);
       s.streamVoiceTurnActive = false;
       s.streamVoiceTurnSeq = undefined;
+      s.pendingStreamVoiceContext.length = 0;
       s.turns += 1;
       const msg = JSON.stringify({ serverContent: { turnComplete: true } });
       if (sendNow && established && !isClosed(s)) {
@@ -1106,6 +1151,7 @@ function attemptUpstreamStream(
             clearStreamVoiceTurnTimer(s);
             s.streamVoiceTurnActive = false;
             s.streamVoiceTurnSeq = undefined;
+            s.pendingStreamVoiceContext.length = 0;
             hasAssistantOutput = false;
             outMessages.push(JSON.stringify({ serverContent: { interrupted: true } }));
           }
