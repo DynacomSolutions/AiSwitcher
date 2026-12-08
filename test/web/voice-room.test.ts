@@ -1065,6 +1065,8 @@ describe("VoiceRoomEngine", () => {
       "read_thread",
       "create_thread",
       "send_to_thread",
+      "request_interjection",
+      "render_ui",
     ]);
 
     // Mic audio must not stream before setupComplete

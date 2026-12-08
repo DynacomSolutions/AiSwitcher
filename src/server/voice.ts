@@ -11,6 +11,16 @@ import {
   type VoiceAgentsStore,
 } from "./voice-agents-store.ts";
 import {
+  createVoiceRoomStore,
+  validateVoiceRoomId,
+  type VoiceRoomCheckpoint,
+  type VoiceRoomRosterEntry,
+  type VoiceRoomSql,
+  type VoiceRoomStore,
+  type VoiceRoomTurnInput,
+  type VoiceRoomTurnRecord,
+} from "./voice-room-store.ts";
+import {
   createT3Thread,
   defaultT3WsRpcCall,
   getT3ThreadDetail,
@@ -46,6 +56,12 @@ export type {
   VoiceAgentRecord,
   VoiceAgentsSql,
   VoiceAgentsStore,
+  VoiceRoomCheckpoint,
+  VoiceRoomRosterEntry,
+  VoiceRoomSql,
+  VoiceRoomStore,
+  VoiceRoomTurnInput,
+  VoiceRoomTurnRecord,
   VoiceT3Config,
   VoiceT3Environment,
   VoiceT3EnvironmentError,
@@ -117,6 +133,9 @@ export interface VoiceRoutesDeps {
   agentsStore?: VoiceAgentsStore;
   agentsSql?: VoiceAgentsSql;
   agentsFilePath?: string;
+  roomStore?: VoiceRoomStore;
+  roomSql?: VoiceRoomSql;
+  roomFilePath?: string;
   preview?: {
     cacheDir?: string;
     timeoutMs?: number;
@@ -203,6 +222,19 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_T3_MESSAGE_CHARS = 16_000;
 const MAX_T3_TITLE_CHARS = 240;
 const MAX_IDENTIFIER_CHARS = 128;
+const MAX_INT32 = 2_147_483_647;
+
+function parseStrictNonNegativeInt32(raw: string, label: string, min = 0): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > MAX_INT32) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  return parsed;
+}
 
 function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
@@ -1091,5 +1123,84 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const store = getAgentsStore();
     const deleted = await runStoreOp(() => store.deleteVoiceAgent(id));
     return c.json({ ok: true as const, deleted }, 200, noStore);
+  });
+
+  let roomStore: VoiceRoomStore | undefined;
+  const getRoomStore = (): VoiceRoomStore => {
+    if (!roomStore) {
+      roomStore = createVoiceRoomStore({
+        store: deps.roomStore,
+        sql: deps.roomSql,
+        filePath: deps.roomFilePath,
+        env: deps.env,
+        ha: deps.ha,
+      });
+    }
+    return roomStore;
+  };
+
+  const runRoomStoreOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(503, "voice room store unavailable");
+    }
+  };
+
+  app.get("/api/voice/rooms/:roomId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const rawAfterSeq = c.req.query("afterSeq");
+    const rawLimit = c.req.query("limit");
+    let afterSeq: number | undefined;
+    if (rawAfterSeq !== undefined && rawAfterSeq.trim().length > 0) {
+      afterSeq = parseStrictNonNegativeInt32(rawAfterSeq, "afterSeq", 0);
+    }
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit.trim().length > 0) {
+      limit = parseStrictNonNegativeInt32(rawLimit, "limit", 1);
+    }
+    const store = getRoomStore();
+    const room = await runRoomStoreOp(() => store.getRoomCheckpoint(roomId, { afterSeq, limit }));
+    return c.json({ room, backend: store.backend }, 200, noStore);
+  });
+
+  app.post("/api/voice/rooms/:roomId/turns", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const raw = await c.req.json().catch(() => undefined);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const body = raw as Record<string, unknown>;
+    if (body.playedAudioMs !== undefined && body.playedAudioMs !== null) {
+      if (
+        typeof body.playedAudioMs !== "number" ||
+        !Number.isInteger(body.playedAudioMs) ||
+        body.playedAudioMs < 0 ||
+        body.playedAudioMs > MAX_INT32
+      ) {
+        throw new HttpError(400, 'invalid "playedAudioMs"');
+      }
+    }
+    const store = getRoomStore();
+    const result = await runRoomStoreOp(() =>
+      store.appendTurn(roomId, raw as VoiceRoomTurnInput),
+    );
+    return c.json(
+      {
+        seq: result.seq,
+        turn: result.turn,
+        room: result.checkpoint,
+      },
+      201,
+      noStore,
+    );
+  });
+
+  app.delete("/api/voice/rooms/:roomId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const store = getRoomStore();
+    const { cleared } = await runRoomStoreOp(() => store.clearRoom(roomId));
+    return c.json({ ok: true as const, cleared }, 200, noStore);
   });
 }

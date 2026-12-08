@@ -196,6 +196,7 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/voice/t3/threads",
   "/api/voice/t3/threads/:id",
   "/api/voice/agents",
+  "/api/voice/rooms/:roomId",
 ] as const;
 
 const readPaths = new RegExp(`^(?:${CONSOLE_HA_READ_ROUTES.map((route) => route.replace(/:\w+/g, "[^/]+")).join("|")})$`);
@@ -214,14 +215,16 @@ export function consoleHaRoute(method: string, path: string): boolean {
       path === "/api/voice/codex/offer" ||
       path === "/api/voice/t3/threads" ||
       /^\/api\/voice\/t3\/threads\/[^/]+\/send$/.test(path) ||
-      path === "/api/voice/agents";
+      path === "/api/voice/agents" ||
+      /^\/api\/voice\/rooms\/[^/]+\/turns$/.test(path);
   }
   if (method === "PUT") return /^\/api\/voice\/agents\/[^/]+$/.test(path);
   if (method === "PATCH") return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path);
   return (
     method === "DELETE" &&
     (/^\/api\/identities\/[^/]+\/[^/]+(?:\/(?:directories|aliases))?$/.test(path) ||
-      /^\/api\/voice\/agents\/[^/]+$/.test(path))
+      /^\/api\/voice\/agents\/[^/]+$/.test(path) ||
+      /^\/api\/voice\/rooms\/[^/]+$/.test(path))
   );
 }
 

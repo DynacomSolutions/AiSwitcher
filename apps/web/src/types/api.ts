@@ -1669,3 +1669,60 @@ export interface VoiceAgentsResponse {
 export interface VoiceAgentResponse {
   agent: VoiceAgentDto;
 }
+
+export interface VoiceRoomRosterEntryDto {
+  id: string;
+  name: string;
+  provider?: string;
+}
+
+export interface VoiceRoomTurnDto {
+  roomId: string;
+  turnSeq: number;
+  turnId: string;
+  speakerType: "user" | "agent" | "system";
+  speakerId: string;
+  speakerName: string;
+  text: string;
+  interrupted: boolean;
+  interruptedBy?: string;
+  playedAudioMs?: number;
+  uiSurface?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface VoiceRoomCheckpointDto {
+  roomId: string;
+  seq: number;
+  floorHolderId: string | null;
+  roster: VoiceRoomRosterEntryDto[];
+  summary: string;
+  turns: VoiceRoomTurnDto[];
+  updatedAt: string;
+}
+
+export interface VoiceRoomResponse {
+  room: VoiceRoomCheckpointDto;
+  backend?: "postgres" | "file";
+}
+
+export interface VoiceRoomAppendTurnBody {
+  turnId?: string;
+  speakerType?: "user" | "agent" | "system";
+  speakerId: string;
+  speakerName: string;
+  text: string;
+  interrupted?: boolean;
+  interruptedBy?: string;
+  playedAudioMs?: number;
+  uiSurface?: Record<string, unknown> | null;
+  floorHolderId?: string | null;
+  roster?: VoiceRoomRosterEntryDto[];
+  summary?: string;
+}
+
+export interface VoiceRoomAppendTurnResponse {
+  seq: number;
+  turn: VoiceRoomTurnDto;
+  room: VoiceRoomCheckpointDto;
+}

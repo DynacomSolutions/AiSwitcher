@@ -4,6 +4,8 @@ import type {
   VoiceT3Message,
   VoiceT3ThreadSummary,
 } from "../../types/api";
+import type { A2UISurface } from "./a2ui";
+import type { RaisedHandState } from "./interjection-gate";
 
 export const MAX_AGENT_HOPS = 2;
 export const MAX_BOT_TO_BOT_TURNS = 8;
@@ -33,12 +35,19 @@ export const CALM_SERVER_VAD: ServerVadConfig = {
   interrupt_response: true,
 };
 
+export interface VoiceToolParameterSchema {
+  type: string;
+  description: string;
+  enum?: readonly string[];
+  items?: Record<string, unknown>;
+}
+
 export interface VoiceToolDefinition {
   name: string;
   description: string;
   parameters: {
     type: "object";
-    properties: Record<string, { type: string; description: string }>;
+    properties: Record<string, VoiceToolParameterSchema>;
     required?: string[];
   };
 }
@@ -147,12 +156,69 @@ export const SEND_TO_THREAD_TOOL: VoiceToolDefinition = {
   },
 };
 
+export const REQUEST_INTERJECTION_TOOL: VoiceToolDefinition = {
+  name: "request_interjection",
+  description:
+    "Request a controlled interjection when another agent makes a critical error (error_correction) or when the user has been rambling off-track for several minutes (redirect_suggestion). Subject to strict room cooldowns; redirect_suggestion raises a subtle hand in the UI and never cuts the user off mid-sentence.",
+  parameters: {
+    type: "object",
+    properties: {
+      reason: {
+        type: "string",
+        description: "Concise reason for the correction or redirect suggestion.",
+      },
+      targetSpeaker: {
+        type: "string",
+        description: "Optional name or ID of the speaker whose claim needs correction or redirection.",
+      },
+      urgency: {
+        type: "string",
+        description: 'Either "error_correction" (critical error by another agent) or "redirect_suggestion" (gentle hand-raise for off-track monologue).',
+        enum: ["error_correction", "redirect_suggestion"],
+      },
+    },
+    required: ["reason", "urgency"],
+  },
+};
+
+export const RENDER_UI_TOOL: VoiceToolDefinition = {
+  name: "render_ui",
+  description:
+    "Render a safe declarative A2UI card alongside your spoken reply (never raw HTML or scripts). Supported component types: card, text, metrics, table, checklist, code, actions.",
+  parameters: {
+    type: "object",
+    properties: {
+      surfaceId: {
+        type: "string",
+        description: "Stable identifier for this UI surface (for example arch-compare-1).",
+      },
+      title: {
+        type: "string",
+        description: "Optional short title displayed above the surface.",
+      },
+      components: {
+        type: "array",
+        description:
+          "Ordered list of declarative A2UI components (card, text, metrics, table, checklist, code, actions).",
+        items: { type: "object" },
+      },
+    },
+    required: ["components"],
+  },
+};
+
 export const VOICE_T3_TOOLS: readonly VoiceToolDefinition[] = [
   LIST_PROJECTS_TOOL,
   LIST_THREADS_TOOL,
   READ_THREAD_TOOL,
   CREATE_THREAD_TOOL,
   SEND_TO_THREAD_TOOL,
+] as const;
+
+export const VOICE_ROOM_TOOLS: readonly VoiceToolDefinition[] = [
+  ...VOICE_T3_TOOLS,
+  REQUEST_INTERJECTION_TOOL,
+  RENDER_UI_TOOL,
 ] as const;
 
 export function buildCodexSessionUpdate(opts: {
@@ -182,7 +248,7 @@ export function buildCodexSessionUpdate(opts: {
     session.instructions = opts.instructions;
   }
   if (opts.includeTools) {
-    session.tools = VOICE_T3_TOOLS.map((tool) => ({ type: "function", ...tool }));
+    session.tools = VOICE_ROOM_TOOLS.map((tool) => ({ type: "function", ...tool }));
   }
   return {
     type: "session.update",
@@ -209,7 +275,7 @@ export function buildGrokSessionUpdate(opts: {
     };
   }
   if (opts.includeTools) {
-    session.tools = VOICE_T3_TOOLS.map((tool) => ({ type: "function", ...tool }));
+    session.tools = VOICE_ROOM_TOOLS.map((tool) => ({ type: "function", ...tool }));
   }
   return {
     type: "session.update",
@@ -251,6 +317,8 @@ export interface VoiceRoomSnapshot {
   agentHopCount: number;
   maxAgentHops: number;
   hopsExhausted: boolean;
+  raisedHand?: RaisedHandState | null;
+  interjectionsEnabled?: boolean;
 }
 
 export interface AuraPalette {
@@ -291,6 +359,7 @@ export interface CanonicalRoomTurn {
   text: string;
   interruptedBy?: string;
   playedAudioMs?: number;
+  uiSurface?: A2UISurface;
   createdAt: string;
 }
 
@@ -349,6 +418,7 @@ export interface VoiceTranscriptItem {
   speakerId?: string;
   speakerLabel?: string;
   speakerColor?: string;
+  uiSurface?: A2UISurface;
 }
 
 export type VoiceChatMessage = VoiceTranscriptItem;
@@ -976,6 +1046,7 @@ export interface UserTranscriptSpeakerMeta {
   speakerId?: string;
   speakerLabel?: string;
   speakerColor?: string;
+  uiSurface?: A2UISurface;
 }
 
 /**
