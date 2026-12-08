@@ -1095,7 +1095,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(grpcCalls).toHaveLength(1);
   });
 
-  test("models/antigravity-voice routes directly to StreamVoiceAICode and bridges native PCM audio, transcripts, barge-in, and language_server_call", async () => {
+  test("models/antigravity-voice routes directly to StreamVoice and bridges native PCM audio, transcripts, barge-in, and language_server_call", async () => {
     expect(isStreamVoiceModel(GEMINI_LIVE_NATIVE_VOICE_MODEL)).toBe(true);
     expect(isStreamVoiceModel("antigravity-voice")).toBe(true);
     expect(isStreamVoiceModel("models/proactive-observer-v10")).toBe(false);
@@ -1209,6 +1209,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     await gotAll;
 
     expect(grpcCalls).toHaveLength(1);
+    expect(grpcCalls[0]!.path).toBe("/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoice");
     expect(grpcCalls[0]!.path).toBe(GEMINI_LIVE_STREAM_VOICE_GRPC_PATH);
     expect(svRequests[0]!.setup?.voice).toBe("Zephyr");
     expect(svRequests[0]!.setup?.sampleRateHertz).toBe(16_000);

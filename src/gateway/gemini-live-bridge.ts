@@ -33,8 +33,8 @@ export const GEMINI_LIVE_GRPC_PATH = "/google.gca.aicode.v1alpha.PredictionServi
 export const GEMINI_LIVE_GRPC_PATH_V1MAIN = "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent";
 /** Antigravity native bidirectional voice gRPC path on `aicode.googleapis.com`. */
 export const GEMINI_LIVE_STREAM_VOICE_GRPC_PATH =
-  "/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoiceAICode";
-/** Default native bidirectional audio model routed through `StreamVoiceAICode`. */
+  "/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/StreamVoice";
+/** Default native bidirectional audio model routed through `StreamVoice`. */
 export const GEMINI_LIVE_NATIVE_VOICE_MODEL = "models/antigravity-voice";
 /** Default model accepted by `aicode.googleapis.com` BidiGenerateContent (`fetchAvailableModels.audioTranscriptionModelIds`). */
 export const GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL = "models/proactive-observer-v10";
@@ -98,7 +98,7 @@ export interface GeminiLiveSession {
   audioBytesOut: number;
   /** Upstream gRPC protocol selected from the setup model. */
   upstreamProtocol: "bidi" | "stream-voice";
-  /** Monotonic mic audio sequence number for `StreamVoiceAICode`. */
+  /** Monotonic mic audio sequence number for `StreamVoice`. */
   micSeq: number;
   /** Lifecycle phase. */
   phase: "awaiting-setup" | "connecting" | "open" | "closed";
@@ -295,7 +295,7 @@ export function classifyPermissionDenied(message: string): PermissionDeniedCateg
   return "other";
 }
 
-/** Returns true when `model` routes through Antigravity's native `StreamVoiceAICode` gRPC stream. */
+/** Returns true when `model` routes through Antigravity's native `StreamVoice` gRPC stream. */
 export function isStreamVoiceModel(model: string): boolean {
   const bare = model.trim().replace(/^models\//, "").toLowerCase();
   return (

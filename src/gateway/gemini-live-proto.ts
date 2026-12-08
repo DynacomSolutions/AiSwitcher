@@ -1554,7 +1554,7 @@ export function encodeServerMessage(msg: JsonObj): Uint8Array {
   return w.finish();
 }
 
-// --- Antigravity StreamVoiceAICode (JetskiRemoteAgentProxyService) -----------
+// --- Antigravity StreamVoice (JetskiRemoteAgentProxyService) -----------------
 
 export const STREAM_VOICE_BACKEND_REMOTE_AICODE = 2;
 
