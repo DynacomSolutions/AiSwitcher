@@ -1778,3 +1778,25 @@ export interface VoiceWebFetchResponse {
   content: string;
   truncated: boolean;
 }
+
+export type VoiceBridgeToolboxId = "higgsfield" | "local_llm" | "cluster_mcp";
+export type VoiceToolGrantScope = "persisted" | "session" | "once";
+
+export interface VoiceToolInvokeBody {
+  agentId: string;
+  toolbox: VoiceBridgeToolboxId;
+  action: string;
+  params?: Record<string, unknown>;
+  grantScope?: VoiceToolGrantScope;
+}
+
+export interface VoiceToolInvokeResponse {
+  ok: boolean;
+  configured: boolean;
+  toolbox: VoiceBridgeToolboxId;
+  action?: string;
+  server?: string;
+  result?: unknown;
+  message?: string;
+  error?: string;
+}

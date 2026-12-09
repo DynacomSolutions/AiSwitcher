@@ -69,6 +69,7 @@ export interface A2UIActionItem {
   id: string;
   label: string;
   variant?: A2UIActionVariant;
+  disabled?: boolean;
 }
 
 export interface A2UIActionsComponent {
@@ -569,6 +570,7 @@ function validateComponent(
           id: idRes.value,
           label: labelRes.value,
           ...(variant ? { variant } : {}),
+          ...(rec.disabled === true ? { disabled: true } : {}),
         });
       }
       return { ok: true, component: { type: "actions", items } };

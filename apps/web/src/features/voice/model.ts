@@ -270,11 +270,64 @@ export const VOICE_WEB_TOOLS: readonly VoiceToolDefinition[] = [
   WEB_FETCH_TOOL,
 ] as const;
 
+export const REQUEST_TOOL_ACCESS_TOOL: VoiceToolDefinition = {
+  name: "request_tool_access",
+  description:
+    "Request user approval to access a gated toolbox (web, t3_read, t3_write, higgsfield, local_llm, or cluster_mcp). Call this whenever a tool returns toolbox_access_required, then wait for the user's decision before retrying the action.",
+  parameters: {
+    type: "object",
+    properties: {
+      toolbox: {
+        type: "string",
+        description: "The named toolbox you need access to.",
+        enum: ["web", "t3_read", "t3_write", "higgsfield", "local_llm", "cluster_mcp"],
+      },
+      reason: {
+        type: "string",
+        description: "Short, clear reason why you need this toolbox right now.",
+      },
+      actionSummary: {
+        type: "string",
+        description: "Short summary of the exact action you want to perform once approved.",
+      },
+    },
+    required: ["toolbox", "reason", "actionSummary"],
+  },
+};
+
+export const INVOKE_TOOLBOX_TOOL: VoiceToolDefinition = {
+  name: "invoke_toolbox",
+  description:
+    "Invoke an action on a configured server-side toolbox (higgsfield, local_llm, or cluster_mcp). Requires access to that toolbox.",
+  parameters: {
+    type: "object",
+    properties: {
+      toolbox: {
+        type: "string",
+        description: "Target server-side toolbox.",
+        enum: ["higgsfield", "local_llm", "cluster_mcp"],
+      },
+      action: {
+        type: "string",
+        description: "Action or MCP tool name to invoke.",
+      },
+      params: {
+        type: "object",
+        description:
+          "Optional JSON parameters for the action. For cluster_mcp, include server (allowlisted server name) and arguments.",
+      },
+    },
+    required: ["toolbox", "action"],
+  },
+};
+
 export const VOICE_ROOM_TOOLS: readonly VoiceToolDefinition[] = [
   ...VOICE_T3_TOOLS,
   ...VOICE_WEB_TOOLS,
   REQUEST_INTERJECTION_TOOL,
   RENDER_UI_TOOL,
+  REQUEST_TOOL_ACCESS_TOOL,
+  INVOKE_TOOLBOX_TOOL,
 ] as const;
 
 export function buildCodexSessionUpdate(opts: {

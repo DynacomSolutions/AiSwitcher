@@ -69,6 +69,8 @@ import type {
   VoiceT3ProjectsResponse,
   VoiceT3ThreadDetailResponse,
   VoiceT3ThreadsResponse,
+  VoiceToolInvokeBody,
+  VoiceToolInvokeResponse,
   VoiceWebFetchBody,
   VoiceWebFetchResponse,
   VoiceWebSearchBody,
@@ -468,6 +470,8 @@ export const api = {
     request<VoiceWebSearchResponse>("/api/voice/web/search", { method: "POST", body }),
   voiceWebFetch: (body: VoiceWebFetchBody) =>
     request<VoiceWebFetchResponse>("/api/voice/web/fetch", { method: "POST", body }),
+  invokeVoiceTool: (body: VoiceToolInvokeBody) =>
+    request<VoiceToolInvokeResponse>("/api/voice/tools/invoke", { method: "POST", body }),
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */

@@ -158,6 +158,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/agents/export` | Shared Postgres voice agents store | Export shared portable agents as a versioned JSON bundle. Return HTTP 503 when Postgres is unconfigured or unavailable. |
 | `GET /api/agents/:id` | Shared Postgres voice agents store | Read one shared portable agent by ID or unambiguous name. Return HTTP 503 when Postgres is unconfigured or unavailable. |
 | `GET /api/voice/rooms/:roomId` | Shared Postgres voice room broker | Read active voice room checkpoint, roster, monotonic sequence, and recent canonical turns. Return HTTP 503 when Postgres is unconfigured or unavailable. |
+| `POST /api/voice/tools/invoke` | Server-side voice toolbox bridge | Validate agent toolbox grants and dispatch `higgsfield`, `local_llm`, and allowlisted `cluster_mcp` tool calls to configured endpoints. |
 
 The following routes use their own entry point or interim host dispatch.
 
