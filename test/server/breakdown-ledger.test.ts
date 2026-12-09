@@ -258,6 +258,46 @@ describe("GET /api/usage/breakdown/series in ledger mode", () => {
     expect(invalid.status).toBe(400);
   });
 
+  test("resolves dotted identity and pool tokens for non-legacy and dynamic ledger providers", async () => {
+    const multiView: ToolsDailyView = {
+      ...view,
+      rows: [
+        ...view.rows,
+        r({ day: "2026-11-03", provider: "localllm", identity: "cluster", model: "qwen", inputTokens: 12, outputTokens: 4, estCostUsd: 0 }),
+        r({ day: "2026-11-03", provider: "gemini", identity: "phum", model: "gemini-2.5", inputTokens: 20, outputTokens: 8, estCostUsd: 0.03 }),
+        r({ day: "2026-11-03", provider: "basalt", identity: "cluster", model: "basalt-local", inputTokens: 15, outputTokens: 5, estCostUsd: 0 }),
+        r({ day: "2026-11-03", provider: "bedrock", identity: "dev", model: "claude-sonnet-4-5", inputTokens: 9, outputTokens: 3, estCostUsd: 0.02 }),
+        r({ day: "2026-11-03", provider: "customgw", identity: "node1", model: "custom-1", inputTokens: 6, outputTokens: 2, estCostUsd: 0 }),
+      ],
+    };
+    const app = createApp({
+      ...base,
+      breakdownRollupRoot: scratch(),
+      usageZone: () => "UTC",
+      gatewayToolsRevision: async () => ({ configured: true as const, revision }),
+      gatewayToolsDaily: async () => ({ configured: true as const, view: multiView }),
+      usagePools: async () => new Map([["gemini", [{ name: "pool", members: ["phum"] }]]]),
+    });
+    for (const [provider, identity, expectedInput] of [
+      ["localllm", "cluster", 12],
+      ["gemini", "phum", 20],
+      ["basalt", "cluster", 15],
+      ["bedrock", "dev", 9],
+      ["customgw", "node1", 6],
+    ] as const) {
+      const res = await app.request(`${route}?identity=${tok(provider, identity)}`, { headers });
+      expect(res.status).toBe(200);
+      const body = await res.json() as { identities: Array<{ id: string }>; totals: { input: number } };
+      expect(body.identities.map((i) => i.id)).toEqual([tok(provider, identity)]);
+      expect(body.totals.input).toBe(expectedInput);
+    }
+    const poolRes = await app.request(`${route}?pool=${tok("gemini", "pool")}`, { headers });
+    expect(poolRes.status).toBe(200);
+    const poolBody = await poolRes.json() as { identities: Array<{ id: string }>; totals: { input: number } };
+    expect(poolBody.identities.map((i) => i.id)).toEqual([tok("gemini", "phum")]);
+    expect(poolBody.totals.input).toBe(20);
+  });
+
   test("without a gateway the transcript path answers", async () => {
     const app = createApp({ ...base, gatewayToolsRevision: async () => ({ configured: false }), breakdownRollupRoot: scratch(), breakdownSeries: { registries: async () => [], requestBuild: () => undefined } });
     const body = await (await app.request(route, { headers })).json() as { source: string };

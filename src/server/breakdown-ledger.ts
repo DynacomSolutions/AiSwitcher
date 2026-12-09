@@ -39,14 +39,27 @@ export const LEDGER_LABEL =
 const ledgerKey = (provider: string): string => TOOL_BY_PROVIDER[provider] ?? provider;
 const identityName = (name: string): string => (name === NO_ACCOUNT_LEDGER_IDENTITY ? GATEWAY_NO_ACCOUNT_NAME : name);
 
-function parseToken(token: string, field: string): { tool?: string; name: string } {
+const KNOWN_LEDGER_TOOLS = new Set<string>([
+  "claude",
+  "codex",
+  "grok",
+  "opencode",
+  "gemini",
+  "subq",
+  "localllm",
+  "basalt",
+  "bedrock",
+  ...Object.keys(TOOL_BY_PROVIDER),
+  ...Object.values(TOOL_BY_PROVIDER),
+]);
+
+function parseToken(token: string, field: string, knownTools: ReadonlySet<string>): { tool?: string; name: string } {
   const value = token.normalize("NFC").trim();
   if (!value || value.length > 256 || /[\u0000-\u001f\u007f]/u.test(value)) throw new BreakdownSeriesError(400, `invalid ${field}`);
   const dot = value.indexOf(".");
   if (dot > 0) {
     const tool = value.slice(0, dot).toLowerCase();
-    const known = tool === "claude" || tool === "codex" || Object.values(TOOL_BY_PROVIDER).includes(tool) || tool in TOOL_BY_PROVIDER;
-    if (known) {
+    if (knownTools.has(tool)) {
       const name = value.slice(dot + 1);
       if (!name) throw new BreakdownSeriesError(400, `invalid ${field}`);
       return { tool: ledgerKey(tool), name };
@@ -98,17 +111,20 @@ export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: To
   // Every account of the ledger, and the live pools that contain them.
   const accounts = new Map<string, LedgerAccount>(deps.accounts?.map((account) => [`${account.tool}.${account.identity}`, account]));
   for (const r of view.rows) if (!accounts.has(`${ledgerKey(r.provider)}.${identityName(r.identity)}`)) accounts.set(`${ledgerKey(r.provider)}.${identityName(r.identity)}`, { tool: ledgerKey(r.provider), identity: identityName(r.identity) });
+  const knownTools = new Set<string>(KNOWN_LEDGER_TOOLS);
+  for (const account of accounts.values()) knownTools.add(account.tool.toLowerCase());
+  for (const toolName of deps.pools?.keys() ?? []) knownTools.add(toolName.toLowerCase());
   const allowed = new Set<string>();
   const hasSelection = query.identity.length > 0 || query.pool.length > 0;
   for (const token of query.identity) {
-    const parsed = parseToken(token, "identity");
+    const parsed = parseToken(token, "identity", knownTools);
     const found = [...accounts.entries()].filter(([, a]) => (!parsed.tool || a.tool === parsed.tool) && (a.identity === parsed.name || a.aliases?.includes(parsed.name)));
     if (found.length === 0) throw new BreakdownSeriesError(400, `unknown identity: ${token}`);
     for (const [id] of found) allowed.add(id);
   }
   const poolsUsed: string[] = [];
   for (const token of query.pool) {
-    const parsed = parseToken(token, "pool");
+    const parsed = parseToken(token, "pool", knownTools);
     const matches = [...(deps.pools ?? new Map<string, readonly PoolMembership[]>()).entries()]
       .filter(([toolName]) => !parsed.tool || toolName === parsed.tool)
       .flatMap(([toolName, list]) => list.filter((p) => p.name === parsed.name).map((p) => ({ toolName, pool: p })));
