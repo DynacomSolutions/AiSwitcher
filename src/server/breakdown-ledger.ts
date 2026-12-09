@@ -88,10 +88,8 @@ export function ledgerEtag(rev: ToolsRevision, input: Partial<BreakdownSeriesQue
 
 /** Builds the series answer from the rollup view. Throws a 400 `BreakdownSeriesError` for a bad query. */
 export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: ToolsDailyView, deps: LedgerSeriesDeps = {}): BreakdownSeriesResponse {
-  const { tool: toolInput, ...rest } = input;
-  const query = normalizeBreakdownSeriesQuery(rest);
-  const tool = toolInput?.normalize("NFC").trim().toLowerCase() || undefined;
-  if (tool !== undefined && !/^[a-z0-9-]{1,32}$/u.test(tool)) throw new BreakdownSeriesError(400, `invalid tool: ${tool}`);
+  const query = normalizeBreakdownSeriesQuery(input, { allowAnyTool: true });
+  const tool = query.tool;
   const maxRows = deps.maxRows ?? MAX_SERIES_ROWS;
   const group = new Set(query.group ?? ["identity", "name", "model"]);
   const { from, to } = query;
@@ -124,7 +122,7 @@ export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: To
   const rows: Array<ToolsDailyRow & { id: string }> = [];
   for (const r of view.rows) {
     const id = `${ledgerKey(r.provider)}.${identityName(r.identity)}`;
-    if (tool && ledgerKey(r.provider) !== tool) continue;
+    if (tool && ledgerKey(r.provider) !== ledgerKey(tool)) continue;
     if (hasSelection && !allowed.has(id)) continue;
     if (!inRange(r.day)) continue;
     rows.push({ ...r, id });

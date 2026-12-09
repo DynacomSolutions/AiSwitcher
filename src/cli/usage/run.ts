@@ -412,11 +412,11 @@ function reportUsageWeight(result: UsageResult): number {
 function splitTotalByWeights(total: number, weights: readonly number[], unitScale = 1): number[] {
   if (weights.length === 0) return [];
   if (!Number.isFinite(total) || total <= 0) return weights.map(() => 0);
-  const sum = weights.reduce((acc, w) => acc + (w > 0 ? w : 0), 0);
+  const sum = weights.reduce((acc, w) => acc + (Number.isFinite(w) && w > 0 ? w : 0), 0);
   if (sum <= 0) return weights.map(() => 0);
   const scaled = Math.round(total * unitScale);
   if (scaled <= 0) return weights.map(() => 0);
-  const exact = weights.map((w) => (scaled * (w > 0 ? w : 0)) / sum);
+  const exact = weights.map((w) => (scaled * (Number.isFinite(w) && w > 0 ? w : 0)) / sum);
   const floors = exact.map((v) => Math.floor(v));
   const rem = scaled - floors.reduce((acc, v) => acc + v, 0);
   if (rem > 0) {
@@ -573,8 +573,20 @@ export function aggregateUsageResults(results: UsageResult[]): UsageResult[] {
 
     const dailyUsage = { ...(existing.dailyUsage ?? {}) };
     for (const [day, tokens] of Object.entries(result.dailyUsage ?? {})) dailyUsage[day] = (dailyUsage[day] ?? 0) + tokens;
-    // Preserve available per-day totals when merging with a source that lacks them.
-    const dailyTotals = mergeDailyTotals(existing.dailyTotals, result.dailyTotals);
+    // Keep dailyTotals only when every non-empty merged source supplies them;
+    // downstream snapshot/history consumers treat non-empty dailyTotals as 100% daily coverage.
+    const existingHasDailyTotals = Boolean(existing.dailyTotals && Object.keys(existing.dailyTotals).length > 0);
+    const resultHasDailyTotals = Boolean(result.dailyTotals && Object.keys(result.dailyTotals).length > 0);
+    const existingHasUsage = reportUsageWeight(existing) > 0;
+    const resultHasUsage = reportUsageWeight(result) > 0;
+    let dailyTotals: DailyTotals | undefined;
+    if (existingHasDailyTotals && resultHasDailyTotals) {
+      dailyTotals = mergeDailyTotals(existing.dailyTotals, result.dailyTotals);
+    } else if (existingHasDailyTotals && !resultHasUsage) {
+      dailyTotals = existing.dailyTotals;
+    } else if (resultHasDailyTotals && !existingHasUsage) {
+      dailyTotals = result.dailyTotals;
+    }
     let dateSpan: DateSpan | undefined;
     if (existing.dateSpan && result.dateSpan) {
       dateSpan = {

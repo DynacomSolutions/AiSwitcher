@@ -231,6 +231,33 @@ describe("GET /api/usage/breakdown/series in ledger mode", () => {
     expect(body.notes.join(" ")).toContain("console zone (Asia/Bangkok)");
   });
 
+  test("accepts any valid ledger provider in tool filter and rejects malformed tool slugs with 400", async () => {
+    const multiView: ToolsDailyView = {
+      ...view,
+      rows: [
+        ...view.rows,
+        r({ day: "2026-11-03", provider: "localllm", identity: "local-1", model: "qwen", inputTokens: 12, outputTokens: 4, estCostUsd: 0 }),
+        r({ day: "2026-11-03", provider: "gemini", identity: "gem-1", model: "gemini-2.5", inputTokens: 20, outputTokens: 8, estCostUsd: 0.03 }),
+        r({ day: "2026-11-03", provider: "basalt", identity: "basalt-1", model: "basalt-local", inputTokens: 15, outputTokens: 5, estCostUsd: 0 }),
+      ],
+    };
+    const app = createApp({
+      ...base,
+      breakdownRollupRoot: scratch(),
+      usageZone: () => "UTC",
+      gatewayToolsRevision: async () => ({ configured: true as const, revision }),
+      gatewayToolsDaily: async () => ({ configured: true as const, view: multiView }),
+    });
+    for (const [provider, expectedInput] of [["localllm", 12], ["gemini", 20], ["basalt", 15], ["bedrock", 0]] as const) {
+      const res = await app.request(`${route}?group=name&tool=${provider}`, { headers });
+      expect(res.status).toBe(200);
+      const body = await res.json() as { totals: { input: number } };
+      expect(body.totals.input).toBe(expectedInput);
+    }
+    const invalid = await app.request(`${route}?group=name&tool=bad%20tool`, { headers });
+    expect(invalid.status).toBe(400);
+  });
+
   test("without a gateway the transcript path answers", async () => {
     const app = createApp({ ...base, gatewayToolsRevision: async () => ({ configured: false }), breakdownRollupRoot: scratch(), breakdownSeries: { registries: async () => [], requestBuild: () => undefined } });
     const body = await (await app.request(route, { headers })).json() as { source: string };

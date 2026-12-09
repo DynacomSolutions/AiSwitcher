@@ -389,7 +389,7 @@ function ChartCard({ view, failed, metric, granularity, range, onMetric, onGranu
             buckets={view.chart.buckets}
             series={view.chart.series}
             colourOf={(s) => chartColour(view.chart.series.indexOf(s))}
-            formatSeriesLabel={cost ? (s) => (view.chart.zeroCostSeries.includes(s) ? `${s} ($0.00 local)` : s) : undefined}
+            formatSeriesLabel={cost ? (s) => ((s === "localllm" || s === "basalt") && view.chart.zeroCostSeries.includes(s) ? `${s} ($0.00 local)` : s) : undefined}
             granularity={granularity}
             formatValue={cost ? formatMoney : formatTokens}
             formatAxis={cost ? (v) => AXIS_MONEY.format(v) : formatTokens}

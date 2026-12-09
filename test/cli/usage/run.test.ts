@@ -228,7 +228,7 @@ describe("provider-first usage results", () => {
     expect(totalAug1Tokens).toBe(400);
   });
 
-  test("aggregateUsageResults preserves dailyTotals when merging with an undated source and refuses to stamp a tiny 1-day dateSpan onto a large undated report", () => {
+  test("aggregateUsageResults drops partial dailyTotals when an undated source carries usage, keeps them when all non-empty sources have dailyTotals, and guards dateSpan", () => {
     const datedLarge: UsageResult = {
       provider: "anthropic",
       identity: usageIdentity,
@@ -242,7 +242,7 @@ describe("provider-first usage results", () => {
       report: report([entry("anthropic", { input: 100, cost: 0.5 })]),
     };
     const mergedA = aggregateUsageResults([datedLarge, undatedSmall]);
-    expect(mergedA[0]?.dailyTotals).toEqual({ "2026-08-10": [100_000, 0, 0, 0, 10, 500] });
+    expect(mergedA[0]?.dailyTotals).toBeUndefined();
     expect(mergedA[0]?.dateSpan).toEqual(datedLarge.dateSpan);
 
     const undatedLarge: UsageResult = {
@@ -258,8 +258,29 @@ describe("provider-first usage results", () => {
       dateSpan: { firstMs: Date.parse("2026-10-18T12:00:00Z"), lastMs: Date.parse("2026-10-18T12:05:00Z") },
     };
     const mergedB = aggregateUsageResults([undatedLarge, datedTiny]);
-    expect(mergedB[0]?.dailyTotals).toEqual({ "2026-10-18": [50, 0, 0, 0, 1, 0.1] });
+    expect(mergedB[0]?.dailyTotals).toBeUndefined();
     expect(mergedB[0]?.dateSpan).toBeUndefined();
+
+    const undatedEmpty: UsageResult = {
+      provider: "anthropic",
+      identity: usageIdentity,
+      report: report([]),
+    };
+    const mergedWithEmpty = aggregateUsageResults([datedLarge, undatedEmpty]);
+    expect(mergedWithEmpty[0]?.dailyTotals).toEqual(datedLarge.dailyTotals);
+
+    const datedSecond: UsageResult = {
+      provider: "anthropic",
+      identity: usageIdentity,
+      report: report([entry("anthropic", { input: 20_000, cost: 100 })]),
+      dailyTotals: { "2026-08-11": [20_000, 0, 0, 0, 2, 100] },
+      dateSpan: { firstMs: Date.parse("2026-08-11T00:00:00Z"), lastMs: Date.parse("2026-08-11T23:59:59Z") },
+    };
+    const mergedBothDated = aggregateUsageResults([datedLarge, datedSecond]);
+    expect(mergedBothDated[0]?.dailyTotals).toEqual({
+      "2026-08-10": [100_000, 0, 0, 0, 10, 500],
+      "2026-08-11": [20_000, 0, 0, 0, 2, 100],
+    });
   });
 
   test("an empty tokscale report renders no row unless the source was explicitly asked for", () => {

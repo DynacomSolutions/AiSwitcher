@@ -587,6 +587,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     let datedOutput = 0;
     let datedCacheRead = 0;
     let datedCacheWrite = 0;
+    let datedReasoning = 0;
     let datedMessages = 0;
     let datedCost = 0;
     let hostDayCount = 0;
@@ -683,6 +684,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
             datedOutput += output;
             datedCacheRead += cacheRead;
             datedCacheWrite += cacheWrite;
+            datedReasoning += reasoning;
             datedMessages += messages;
             datedCost += cost;
             out.push({
@@ -714,13 +716,19 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
       const remOut = Math.max(0, (reportTotals?.output ?? 0) - datedOutput);
       const remCr = Math.max(0, (reportTotals?.cacheRead ?? 0) - datedCacheRead);
       const remCw = Math.max(0, (reportTotals?.cacheWrite ?? 0) - datedCacheWrite);
-      const remReas = dailyEntries.length === 0 ? (reportTotals?.reasoning ?? 0) : 0;
+      const remReas = dailyEntries.length === 0 ? Math.max(0, (reportTotals?.reasoning ?? 0) - datedReasoning) : 0;
       const remMsg = Math.max(0, (reportTotals?.messages ?? 0) - datedMessages);
       const remCost = Math.max(0, (reportTotals?.cost ?? 0) - datedCost);
       const hasResidual =
-        dailyEntries.length === 0
+        dailyEntries.length === 0 && hostDayCount === 0
           ? hasReportTotals || reportEntries.length > 0
-          : remIn > RESIDUAL_EPS || remOut > RESIDUAL_EPS || remCr > RESIDUAL_EPS || remCw > RESIDUAL_EPS || remMsg > RESIDUAL_EPS || remCost > RESIDUAL_EPS;
+          : remIn > RESIDUAL_EPS ||
+            remOut > RESIDUAL_EPS ||
+            remCr > RESIDUAL_EPS ||
+            remCw > RESIDUAL_EPS ||
+            remReas > RESIDUAL_EPS ||
+            remMsg > RESIDUAL_EPS ||
+            remCost > RESIDUAL_EPS;
 
       if (hasResidual) {
         let emittedFromEntries = 0;
