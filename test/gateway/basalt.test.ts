@@ -54,8 +54,8 @@ describe("basalt provider configuration", () => {
     expect(basaltModels({})).toEqual(DEFAULT_BASALT_MODELS);
     expect(DEFAULT_BASALT_MODEL).toBe("qwen4-35b-a3b-uncensored");
     expect(DEFAULT_BASALT_MODELS).toEqual([
-      { id: "qwen4-35b-a3b-uncensored", name: "Qwen 4 35B-A3B Uncensored", contextLimit: 65536, outputLimit: 8192, multimodal: true },
-      { id: "qwen4-35b-a3b-abliterated", name: "Qwen 4 35B-A3B Abliterated", contextLimit: 65536, outputLimit: 8192, multimodal: true },
+      { id: "qwen4-35b-a3b-uncensored", name: "Uncensored Qwen4 35B", contextLimit: 65536, outputLimit: 8192, multimodal: true },
+      { id: "qwen4-35b-a3b-abliterated", name: "Abliterated Qwen4 35B", contextLimit: 65536, outputLimit: 8192, multimodal: true },
     ]);
     expect(basaltModels({ AIS_BASALT_MODELS: "  " })).toEqual(DEFAULT_BASALT_MODELS);
     expect(basaltModels({ AIS_BASALT_MODELS: "model-a=Model A, model-b, model-a=Duplicate" })).toEqual([

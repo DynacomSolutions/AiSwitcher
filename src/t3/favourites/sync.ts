@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { watch, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
-import { FAV_PROVIDERS, favId, isChatProvider, MAX_FAVOURITES, parseFavKey, parseFavSnapshot, type FavKey, type FavProvider } from "../../browser/chat-protocol.ts";
+import { favId, isChatProvider, isFavProvider, MAX_FAVOURITES, parseFavKey, parseFavSnapshot, type FavKey, type FavProvider } from "../../browser/chat-protocol.ts";
 import type { FavouritesApi } from "./client.ts";
 import { applyGateway, localChanges, sameFavs } from "./merge.ts";
 import { mappedKeys, type MapContext, type T3Fav } from "./mapping.ts";
@@ -61,12 +61,12 @@ function cleanPending(raw: unknown): Record<string, PendingChange> {
 export async function readState(d: Pick<FavSyncDeps, "t3Home" | "stateDir" | "label">): Promise<SyncState | undefined> {
   try {
     const v = JSON.parse(await readFile(statePath(d), "utf8")) as { version?: unknown; seq?: unknown; epoch?: unknown; synced?: unknown; pending?: unknown };
-    const snapshot = parseFavSnapshot({ seq: v.seq, epoch: v.epoch, items: [] }, FAV_PROVIDERS);
+    const snapshot = parseFavSnapshot({ seq: v.seq, epoch: v.epoch, items: [] });
     if (v.version !== 1 || !snapshot || !Array.isArray(v.synced)) return undefined;
     // One bad entry is skipped: it must not make the whole list unreadable.
     const synced: FavKey[] = [];
     for (const item of v.synced) {
-      const key = parseFavKey(item, FAV_PROVIDERS);
+      const key = parseFavKey(item);
       if (key) synced.push(key);
     }
     const pending = cleanPending(v.pending);
@@ -308,9 +308,8 @@ export async function hostNames(): Promise<HostNames> {
   const { TOOL_CONFIGS } = await import("../../cli/identities/resolve-tool.ts");
   const { loadIdentitiesFile } = await import("../../identities/store.ts");
   const canon = new Map<FavProvider, Array<{ name: string; aliases: string[] }>>();
-  for (const p of FAV_PROVIDERS) {
-    const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[p];
-    if (!cfg) continue;
+  for (const [p, cfg] of Object.entries(TOOL_CONFIGS)) {
+    if (!isFavProvider(p)) continue;
     try {
       const file = await loadIdentitiesFile(cfg.identitiesJsonPath);
       canon.set(p, file.identities.map((i) => ({ name: i.name, aliases: i.aliases ?? [] })));

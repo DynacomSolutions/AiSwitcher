@@ -169,3 +169,20 @@ describe("gemini: the -acp id and the native id (no suffix) map the same way", (
     }
   });
 });
+
+describe("basalt, localllm and subq map both ways for pools and pinned identities", () => {
+  test.each([
+    ["t3-basalt-pool", "basalt", POOL_IDENTITY, "basalt/qwen4-35b-a3b-uncensored"],
+    ["t3-basalt-cluster", "basalt", "cluster", "basalt/qwen4-35b-a3b-abliterated"],
+    ["t3-localllm-pool", "localllm", POOL_IDENTITY, "localllm/qwen3.5-9b-abliterated"],
+    ["t3-localllm-cluster", "localllm", "cluster", "localllm/qwen3-14b-abliterated"],
+    ["t3-subq-pool", "subq", POOL_IDENTITY, "subq/model-a"],
+    ["t3-subq-work", "subq", "work", "subq/model-b"],
+  ])("%s maps to %s / %s and round-trips", (id, provider, identity, model) => {
+    expect(instanceToAis(id, names())).toEqual({ provider, identity });
+    const k = { provider, identity, model };
+    expect(favToKey({ provider: id, model }, names())).toEqual(k);
+    expect(instanceCandidates(provider, identity)).toEqual([id]);
+    expect(keyToFav(k, ctx([id]))).toEqual({ provider: id, model });
+  });
+});

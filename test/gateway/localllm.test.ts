@@ -49,10 +49,10 @@ describe("localllm provider configuration", () => {
     expect(localLlmModels({})).toEqual(DEFAULT_LOCALLLM_MODELS);
     expect(DEFAULT_LOCALLLM_MODEL).toBe("qwen3.5-9b-abliterated");
     expect(DEFAULT_LOCALLLM_MODELS).toEqual([
-      { id: "qwen3.5-9b-abliterated", name: "Qwen 3.5 9B Abliterated", contextLimit: 49152, outputLimit: 8192, multimodal: true },
-      { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated", contextLimit: 24576, outputLimit: 8192, multimodal: false },
-      { id: "qwen4-35b-a3b-uncensored", name: "Qwen 4 35B-A3B Uncensored", contextLimit: 65536, outputLimit: 8192, multimodal: true },
-      { id: "qwen4-35b-a3b-abliterated", name: "Qwen 4 35B-A3B Abliterated", contextLimit: 65536, outputLimit: 8192, multimodal: true },
+      { id: "qwen3.5-9b-abliterated", name: "Abliterated Qwen3.5 9B", contextLimit: 49152, outputLimit: 8192, multimodal: true },
+      { id: "qwen3-14b-abliterated", name: "Abliterated Qwen3 14B", contextLimit: 24576, outputLimit: 8192, multimodal: false },
+      { id: "qwen4-35b-a3b-uncensored", name: "Uncensored Qwen4 35B", contextLimit: 65536, outputLimit: 8192, multimodal: true },
+      { id: "qwen4-35b-a3b-abliterated", name: "Abliterated Qwen4 35B", contextLimit: 65536, outputLimit: 8192, multimodal: true },
     ]);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "  " })).toEqual(DEFAULT_LOCALLLM_MODELS);
     expect(localLlmModels({ AIS_LOCAL_LLM_MODELS: "model-a=Model A, model-b, model-a=Duplicate" })).toEqual([

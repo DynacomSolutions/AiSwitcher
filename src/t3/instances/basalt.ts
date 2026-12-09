@@ -75,7 +75,7 @@ export function basaltOpencodeText(
     [BASALT_PROVIDER_ID]: {
       npm: "@ai-sdk/openai-compatible",
       ...mine,
-      name: "Basalt (gateway)",
+      name: "Basalt",
       options,
       models: { ...existingModels, ...models },
     },

@@ -227,6 +227,58 @@ test("Gemini stars sync between native and ACP T3 homes through the gateway", as
   expect(acp.read().favorites).toEqual([legacyStar, { ...acpStar, provider: nativePool }]);
 });
 
+test("basalt, localllm and subq pool stars round-trip through scope=all and stay hidden from Chrome chat", async () => {
+  const h = await http();
+  const token = favouritesToken(ADMIN);
+  const client = createFavouritesClient({
+    url: "http://admin.test",
+    token,
+    fetch: Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => h.app.request(new URL(String(input)), init), { preconnect: fetch.preconnect }),
+  });
+
+  // POST and GET /favourites?scope=all round-trip basalt, localllm and subq pool stars.
+  const added = [
+    { provider: "basalt", identity: "@pool", model: "basalt/qwen4-35b-a3b-uncensored", op: "add" as const },
+    { provider: "localllm", identity: "@pool", model: "localllm/qwen3.5-9b-abliterated", op: "add" as const },
+    { provider: "subq", identity: "@pool", model: "subq/demo", op: "add" as const },
+    { provider: "claude", identity: "@pool", model: "claude-opus-4-6", op: "add" as const },
+  ];
+  const posted = await h.call("/favourites?scope=all", { method: "POST", token, body: JSON.stringify({ origin: "node-a", changes: added }) });
+  expect(posted.status).toBe(200);
+  const expectedAll = added.map(({ provider, identity, model }) => ({ provider, identity, model }));
+  expect(await posted.json()).toMatchObject({ scope: "all", refused: [], items: expectedAll });
+  expect(await (await h.call("/favourites?scope=all", { token })).json()).toMatchObject({ scope: "all", items: expectedAll });
+
+  // Invalid provider slugs are still rejected on scope=all, and non-chat providers require scope=all.
+  for (const badProvider of ["", "BAD", "1bad", "has_underscore", "a b"]) {
+    const r = await h.call("/favourites?scope=all", { method: "POST", token, body: JSON.stringify({ origin: "node-a", changes: [{ provider: badProvider, identity: "@pool", model: "m", op: "add" }] }) });
+    expect(r.status).toBe(400);
+  }
+  const withoutScope = await h.call("/favourites", { method: "POST", token, body: JSON.stringify({ origin: "node-a", changes: [added[0]] }) });
+  expect(withoutScope.status).toBe(400);
+
+  // Default GET /favourites and the Chrome chat panel still see only chat providers.
+  const chatOnly = [{ provider: "claude", identity: "@pool", model: "claude-opus-4-6" }];
+  expect(await (await h.call("/favourites", { token })).json()).toMatchObject({ items: chatOnly });
+  const ws = await h.connect("a");
+  expect(ws.of("chat.fav.list").at(-1)).toMatchObject({ items: chatOnly });
+
+  // Two T3 homes sync basalt, localllm and subq pool stars end to end.
+  const pools = ["t3-basalt-pool", "t3-localllm-pool", "t3-subq-pool", "claude-pool"];
+  const nodeB = makeHome({ instances: pools });
+  const stateDir = scratch();
+  cleanups.push(() => {
+    for (const dir of [nodeB.home, stateDir]) rmSync(dir, { recursive: true, force: true });
+  });
+  expect(await syncOnce({ t3Home: nodeB.home, client, stateDir, names: async () => ({}) })).toMatchObject({ status: "ok", pushed: 0, wrote: true });
+  expect(nodeB.read().favorites).toEqual([
+    { provider: "t3-basalt-pool", model: "basalt/qwen4-35b-a3b-uncensored" },
+    { provider: "t3-localllm-pool", model: "localllm/qwen3.5-9b-abliterated" },
+    { provider: "t3-subq-pool", model: "subq/demo" },
+    { provider: "claude-pool", model: "claude-opus-4-6" },
+  ]);
+});
+
 test("GET and POST /favourites need the admin token", async () => {
   const h = await http();
   expect((await h.call("/favourites", { token: null })).status).toBe(401);

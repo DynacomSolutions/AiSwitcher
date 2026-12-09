@@ -75,7 +75,7 @@ export function localllmOpencodeText(
     [LOCALLLM_PROVIDER_ID]: {
       npm: "@ai-sdk/openai-compatible",
       ...mine,
-      name: "Local LLM (gateway)",
+      name: "Llama",
       options,
       models: { ...existingModels, ...models },
     },

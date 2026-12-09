@@ -91,11 +91,11 @@ describe("sync and audit: Basalt", () => {
     const cfg = JSON.parse(text);
     expect(cfg.provider.basalt).toMatchObject({
       npm: "@ai-sdk/openai-compatible",
-      name: "Basalt (gateway)",
+      name: "Basalt",
       options: { baseURL: `${ROOT}/agents-basalt`, apiKey: "{file:token}" },
       models: {
         "qwen4-35b-a3b-uncensored": {
-          name: "Qwen 4 35B-A3B Uncensored",
+          name: "Uncensored Qwen4 35B",
           tool_call: true,
           reasoning: true,
           attachment: true,
@@ -103,7 +103,7 @@ describe("sync and audit: Basalt", () => {
           limit: { context: 65536, output: 8192 },
         },
         "qwen4-35b-a3b-abliterated": {
-          name: "Qwen 4 35B-A3B Abliterated",
+          name: "Abliterated Qwen4 35B",
           tool_call: true,
           reasoning: true,
           attachment: true,
@@ -158,7 +158,7 @@ describe("basaltOpencodeText", () => {
     expect(cfg.provider.other).toEqual({ name: "O" });
     expect(cfg.provider.basalt.options.baseURL).toBe(`${ROOT}/agents-basalt`);
     expect(cfg.provider.basalt.models["qwen4-35b-a3b-uncensored"]).toEqual({
-      name: "Qwen 4 35B-A3B Uncensored",
+      name: "Uncensored Qwen4 35B",
       tool_call: true,
       reasoning: true,
       attachment: true,
@@ -166,7 +166,7 @@ describe("basaltOpencodeText", () => {
       limit: { context: 65536, output: 8192 },
     });
     expect(cfg.provider.basalt.models["qwen4-35b-a3b-abliterated"]).toEqual({
-      name: "Qwen 4 35B-A3B Abliterated",
+      name: "Abliterated Qwen4 35B",
       tool_call: true,
       reasoning: true,
       attachment: true,
@@ -195,7 +195,7 @@ describe("basaltOpencodeText", () => {
     const cfg = JSON.parse(basaltOpencodeText(existing, `${ROOT}/agents-basalt`));
     expect(cfg.model).toBe("basalt/qwen4-35b-a3b-uncensored");
     expect(cfg.provider.basalt.models["qwen4-35b-a3b-uncensored"]).toEqual({
-      name: "Qwen 4 35B-A3B Uncensored",
+      name: "Uncensored Qwen4 35B",
       customFlag: true,
       tool_call: true,
       reasoning: true,
