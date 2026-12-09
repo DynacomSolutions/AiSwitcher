@@ -170,6 +170,30 @@ export const HELP: Record<string, HelpNode> = {
       ),
     },
   },
+  agents: {
+    usage: "ais agents <list|get|create|update|delete|export> [args] [flags]",
+    desc: "Manage shared portable agents for /voice and T3 threads",
+    examples: [
+      "ais agents list --team=game-designers",
+      "ais agents get Ara --json",
+      "ais agents create --name=Ara --team=game-designers --toolboxes=web,t3_read",
+      "ais agents export --team=game-designers",
+    ],
+    subs: {
+      list: sub("ais agents [list] [--team=<team>] [--tag=<tag>] [--q=<search>] [--json]", "List saved agents"),
+      get: sub("ais agents get <id-or-name> [--json]", "Show one agent by ID or name"),
+      create: sub(
+        "ais agents create --name=<name> [--role=<role>] [--team=<team>] [--tags=a,b] [--provider=<grok|codex|gemini>] [--voice=<voice>] [--text-model=<model>] [--text-provider=<id>] [--prompt=<text>] [--toolboxes=a,b] [--file=<path>|--stdin] [--json]",
+        "Create one agent, or a batch from a JSON file or standard input",
+      ),
+      update: sub(
+        "ais agents update <id-or-name> [--name=] [--role=] [--team=] [--tags=a,b] [--provider=] [--voice=] [--text-model=] [--text-provider=] [--prompt=] [--toolboxes=a,b] [--json]",
+        "Update an existing agent",
+      ),
+      delete: sub("ais agents delete <id-or-name> [--json]", "Delete a saved agent"),
+      export: sub("ais agents export [--team=<team>] [--tag=<tag>]", "Export agents as an Ergon-portable JSON bundle"),
+    },
+  },
   browser: {
     usage: "ais browser approve|list|revoke|agent-token|extension|headers|mcp-config|codex-config|mcp|upload ...",
     desc: "AIS Browser: bind Chrome extensions to an identity or swap pool; agent tokens",
