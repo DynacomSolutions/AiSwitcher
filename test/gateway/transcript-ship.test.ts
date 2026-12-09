@@ -649,15 +649,35 @@ describe("transcript shipper", () => {
     expect(kimiRow.detectedProject).toBe("acme/skyline");
     expect(kimiRow.firstEventAtMs).toBe(1_796_503_723_911);
     expect(kimiRow.lastEventAtMs).toBe(1_796_602_261_721);
-    expect(kimiRow.metadataVersion).toBe(1);
+    expect(kimiRow.metadataVersion).toBe(2);
     const grokRow = index.files.find((f) => f.tool === "grok")!;
     expect(grokRow.detectedProject).toBe("acme/grokrepo");
     expect(grokRow.firstEventAtMs).toBeGreaterThan(0);
     expect(grokRow.lastEventAtMs).toBeGreaterThan(0);
-    expect(grokRow.metadataVersion).toBe(1);
+    expect(grokRow.metadataVersion).toBe(2);
 
     // Next scan does not re-backfill already-upgraded rows.
     await shipper2.scanOnce();
     expect(index.metadataUpdates).toBe(2);
+  });
+
+  test("uses plurality project resolution when project_key does not decode (org root or _)", async () => {
+    const r = await root();
+    const codexRel = "codex/acct-a/sessions/2026/12/05/rollout-2026-12-05T10-00-00-sess-plur.jsonl";
+    const codexBody =
+      [
+        JSON.stringify({ timestamp: "2026-12-05T10:00:00.000Z", type: "session_meta", payload: { cwd: "/srv/repositories/acme" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/app-one/src/a.ts" }) } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/app-one/src/b.ts" }) } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/app-two/src/c.ts" }) } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/app-three/src/d.ts" }) } }),
+      ].join("\n") + "\n";
+    await writeRel(r, codexRel, codexBody);
+
+    const { shipper, index } = make(r);
+    await shipper.scanOnce();
+    const row = index.files.find((f) => f.tool === "codex")!;
+    expect(row.detectedProject).toBe("acme/app-one");
+    expect(row.metadataVersion).toBe(2);
   });
 });

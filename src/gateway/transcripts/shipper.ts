@@ -3,6 +3,7 @@ import { stat, type FileHandle } from "node:fs/promises";
 import { projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
 import { metadataFromSystemText } from "../session-key.ts";
+import { decodeProjectKey } from "../transcript-project.ts";
 import { partObjectKey, walkTranscripts, type TranscriptFile } from "./classify.ts";
 import type { NodeProgress, PartRecord, TranscriptFileRow, TranscriptIndex } from "./index-store.ts";
 import { ObjectStoreError, type ObjectStore } from "./object-store.ts";
@@ -48,7 +49,7 @@ const TIME_WINDOW_BYTES = 64 * 1024;
 /** Bytes of a part that the project detector decodes when a file has no detected project yet. */
 const PROJECT_SCAN_BYTES = 256 * 1024;
 /** Current transcript metadata extraction schema version (migration 0055). Bump to re-backfill already-shipped files. */
-export const TRANSCRIPT_METADATA_VERSION = 1;
+export const TRANSCRIPT_METADATA_VERSION = 2;
 const MAX_EVENT_MS = 4_102_444_800_000;
 const validEventMs = (ms: number): number | null => (Number.isFinite(ms) && ms > 0 && ms < MAX_EVENT_MS ? ms : null);
 /** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */
@@ -469,7 +470,11 @@ export class TranscriptProjectTracker {
  * Priority: structured `cwd`/`project` fields, `agentsMdFiles` repo paths, explicit workspace headers (`Working directory:`,
  * `Active Workspaces:`, `Workspace Path:`, `<cwd>`), and canonical repository paths in `tool_calls`/`tool_use` args or unambiguous `content` paths.
  */
-export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Array): string | undefined {
+export function detectProjectFromTranscriptBytes(
+  _tool: string,
+  plain: Uint8Array,
+  opts?: { allowPlurality?: boolean },
+): string | undefined {
   if (plain.byteLength === 0) return undefined;
   const slice = plain.byteLength <= PROJECT_SCAN_BYTES ? plain : plain.subarray(0, PROJECT_SCAN_BYTES);
   const lines = new TextDecoder().decode(slice).split("\n");
@@ -478,7 +483,7 @@ export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Arra
     const hit = tracker.observeLine(line);
     if (hit.directProject) return hit.directProject;
   }
-  return tracker.resolve({ allowPlurality: false });
+  return tracker.resolve({ allowPlurality: opts?.allowPlurality === true });
 }
 
 export function eventTimes(text: string): { first: number | null; last: number | null } {
@@ -744,10 +749,11 @@ export class TranscriptShipper {
         row = await this.pg(() => this.o.index.openFile(this.o.node, f, 0, f.relPath));
         this.tracked.set(key, { row });
       }
+      const allowPlurality = decodeProjectKey(f.projectKey) === undefined;
       if (this.needsMetadataBackfill(row) && size > 0) {
         const headBuf = await readAt(fh, 0, Math.min(size, PROJECT_SCAN_BYTES));
         const headTimes = eventTimesOfBytes(headBuf);
-        let detectedProject = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, headBuf) : undefined;
+        let detectedProject = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, headBuf, { allowPlurality }) : undefined;
         let firstEventAtMs = row.firstEventAtMs === null ? headTimes.first : null;
         let lastEventAtMs = row.lastEventAtMs === null ? headTimes.last : null;
         if (size > PROJECT_SCAN_BYTES && (row.lastEventAtMs === null || (!row.detectedProject && !detectedProject))) {
@@ -755,7 +761,7 @@ export class TranscriptShipper {
           const tailBuf = await readAt(fh, size - tailLen, tailLen);
           const tailTimes = eventTimesOfBytes(tailBuf);
           if (row.lastEventAtMs === null && tailTimes.last !== null) lastEventAtMs = tailTimes.last;
-          if (!row.detectedProject && !detectedProject) detectedProject = detectProjectFromTranscriptBytes(f.tool, tailBuf);
+          if (!row.detectedProject && !detectedProject) detectedProject = detectProjectFromTranscriptBytes(f.tool, tailBuf, { allowPlurality });
         }
         const fallbackMs = validEventMs(mtimeMs);
         if (row.firstEventAtMs === null && firstEventAtMs === null && fallbackMs !== null) firstEventAtMs = lastEventAtMs ?? fallbackMs;
@@ -795,7 +801,7 @@ export class TranscriptShipper {
           const fallbackMs = offset === 0 && end >= size && times.first === null && times.last === null ? validEventMs(mtimeMs) : null;
           const firstEventAtMs = times.first ?? fallbackMs;
           const lastEventAtMs = times.last ?? fallbackMs;
-          const detectedProject: string | undefined = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, plain) : undefined;
+          const detectedProject: string | undefined = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, plain, { allowPlurality }) : undefined;
           const metadataVersion: number = offset === 0 ? TRANSCRIPT_METADATA_VERSION : (row.metadataVersion ?? 0);
           const tailLen = Math.min(HEAD_BYTES, plain.byteLength);
           const part: PartRecord = {

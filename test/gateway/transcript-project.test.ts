@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, uniqueProject } from "../../src/gateway/transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, decodeProjectKey, dominantWeightedProject, isRepoScopedProjectKey, resolveWindowProjects, uniqueProject } from "../../src/gateway/transcript-project.ts";
 
 // Synthetic names only.
 const WT = "-srv-repositories--worktrees-Acme-task-9-Widget";
@@ -156,5 +156,56 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-h-9ccfd3164195--ais")).toBe("acme/.ais");
     expect(decodeProjectKey("-srv-repositories--worktrees-Acme--base--cluster")).toBe("acme/.cluster");
     expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-9ccfd3164195--git")).toBeUndefined();
+  });
+
+  test("decodeProjectKey picks the unique longest matching repo for same-org worktree suffix collisions", () => {
+    const known = ["acme/service-bff", "acme/bff", "acme/app-one"];
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-service-bff", known)).toBe("acme/service-bff");
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-bff", known)).toBe("acme/bff");
+    // Same-length collision in the same org (e.g. dot vs hyphen) stays ambiguous.
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-foo-bar", ["acme/foo.bar", "acme/foo-bar"])).toBeUndefined();
+    // Cross-org collision stays ambiguous.
+    expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-c", ["a/c", "a-b/c"])).toBeUndefined();
+    // Different orgs that encode to the same slug (dot vs hyphen) must not be conflated.
+    expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-1-service-bff", ["a.b/service-bff", "a-b/bff"])).toBeUndefined();
+  });
+
+  test("decodeProjectKey rejects garbage file-name and internal dot labels while keeping real dot-repos", () => {
+    for (const garbage of [
+      "acme/README.md",
+      "acme/notes.txt",
+      "acme/fix.patch",
+      `${"acme/main"}.${"tf"}`,
+      "acme/repo.git",
+      "acme/foo-",
+      "acme/.data",
+      "acme/.claude",
+      "acme/.agents",
+    ]) {
+      expect(decodeProjectKey(garbage)).toBeUndefined();
+      expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-foo", [garbage])).toBeUndefined();
+    }
+    expect(decodeProjectKey("acme/.cluster")).toBe("acme/.cluster");
+    expect(decodeProjectKey("acme/.ais")).toBe("acme/.ais");
+  });
+
+  test("isRepoScopedProjectKey distinguishes repo-scoped archive keys from org roots and generic folders", () => {
+    const known = ["acme/widget", "acme/app", "acme-co/portal"];
+    // Repo-scoped paths (even when not in `known`) return true so they never inherit another session's window project.
+    expect(isRepoScopedProjectKey("-srv-repositories--worktrees-Acme-task-9-my-repo", known)).toBe(true);
+    expect(isRepoScopedProjectKey("-srv-repositories-acme-app-server", known)).toBe(true);
+    expect(isRepoScopedProjectKey("--srv-repositories-acme-app-server--", known)).toBe(true);
+    expect(isRepoScopedProjectKey("/srv/repositories/Acme/Widget", known)).toBe(true);
+    expect(isRepoScopedProjectKey("acme/widget", known)).toBe(true);
+    // Org roots, generic home/workspace dirs, and sentinel `_` return false so fallback remains allowed.
+    expect(isRepoScopedProjectKey("-srv-repositories-acme", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-srv-repositories-acme-co", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-srv-repositories--worktrees-acme", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-srv-repositories--worktrees-acme-co", known)).toBe(false);
+    expect(isRepoScopedProjectKey("/srv/repositories/Acme", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-home-user", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-tmp-scratch", known)).toBe(false);
+    expect(isRepoScopedProjectKey("_", known)).toBe(false);
+    expect(isRepoScopedProjectKey("", known)).toBe(false);
   });
 });

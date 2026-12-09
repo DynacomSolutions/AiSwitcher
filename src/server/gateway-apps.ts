@@ -3,6 +3,7 @@ import { Admin, RevokedAppError, RotateDeliveryError, rotateApp, type GatewayCli
 import { runKubectl } from "../cli/gateway/kube-secret.ts";
 import { DEFAULT_RESERVE_PERCENT } from "../gateway/select.ts";
 import { CONSUMER_PATTERN, consumerOf } from "../gateway/types.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
 import { mapGatewayUsage } from "../gateway/usage-view.ts";
 import { loadPoolsByProvider } from "./pools-usage.ts";
 import type { PoolMembership } from "../gateway/usage-view.ts";
@@ -40,6 +41,8 @@ export interface GatewayAppDto {
   consumer: string;
   /** What `consumer` is when none is stored: the rule's result for this key name. The edit form shows it as a placeholder. */
   defaultConsumer: string;
+  /** Optional default `org/repo` project label for requests that omit `X-AIS-Project`. */
+  defaultProject?: string;
   /** The pool a pool key targets, as GET /api/pools/usage names it. Absent on a pinned key, and when the provider has no pool or more than one. */
   pool?: string;
   createdAt?: string;
@@ -81,6 +84,7 @@ export interface GatewayAppPatch {
   models?: string[] | null;
   dailyTokens?: number | null;
   consumer?: string;
+  defaultProject?: string | null;
 }
 
 export interface GatewayRotateResult {
@@ -175,6 +179,7 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
   const reservePercent = numOf(r.reservePercent);
   const dailyTokens = numOf(r.dailyTokens);
   const models = Array.isArray(r.models) ? r.models.filter((x): x is string => typeof x === "string") : undefined;
+  const defaultProject = strOf(r.defaultProject);
   return {
     name: r.name,
     owner: strOf(r.owner) ?? "",
@@ -189,6 +194,7 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
     state: r.state === "revoked" ? "revoked" : "active",
     consumer: strOf(r.consumer) ?? consumerOf(r.name),
     defaultConsumer: consumerOf(r.name),
+    ...(defaultProject ? { defaultProject } : {}),
     ...(target.kind === "pool" ? poolField(pools?.get(strOf(r.provider) ?? "")) : {}),
     ...(strOf(r.createdAt) ? { createdAt: strOf(r.createdAt)! } : {}),
     ...lastUse(strOf(r.lastUsedAt), ledgerLast?.get(r.name)),
@@ -277,6 +283,16 @@ export function parseGatewayAppPatch(raw: unknown): GatewayAppPatch {
     if (v !== null && !(Array.isArray(v) && v.every((m) => typeof m === "string" && m.trim() !== ""))) throw new HttpError(400, "models must be a list of model ids, or null for any model");
     patch.models = v === null ? null : [...new Set((v as string[]).map((m) => m.trim()))];
   }
+  if ("defaultProject" in r) {
+    const v = r.defaultProject;
+    if (v === null) {
+      patch.defaultProject = null;
+    } else {
+      const valid = validProjectLabel(v);
+      if (!valid) throw new HttpError(400, "defaultProject must be a valid org/repo label, or null to clear");
+      patch.defaultProject = valid;
+    }
+  }
   return patch;
 }
 
@@ -286,9 +302,9 @@ export async function updateGatewayApp(name: string, patch: GatewayAppPatch, dep
   try {
     const { json: cur } = await admin.call("GET", `/apps/${checkName(name)}`);
     const body: Record<string, unknown> = { owner: cur.owner, namespace: cur.namespace, provider: cur.provider, style: cur.style, target: cur.target };
-    for (const k of ["models", "dailyTokens", "reservePercent", "consumer"] as const) if (cur[k] !== undefined && cur[k] !== null) body[k] = cur[k];
+    for (const k of ["models", "dailyTokens", "reservePercent", "consumer", "defaultProject"] as const) if (cur[k] !== undefined && cur[k] !== null) body[k] = cur[k];
     if (patch.consumer !== undefined) body.consumer = patch.consumer;
-    for (const k of ["models", "dailyTokens", "reservePercent"] as const) {
+    for (const k of ["models", "dailyTokens", "reservePercent", "defaultProject"] as const) {
       if (!(k in patch)) continue;
       const v = patch[k];
       if (v === null || (Array.isArray(v) && v.length === 0)) delete body[k];

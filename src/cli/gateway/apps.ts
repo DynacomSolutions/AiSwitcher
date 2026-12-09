@@ -75,6 +75,8 @@ interface AppBody {
   reservePercent?: number;
   /** The app group; absent means the gateway derives it from the name. */
   consumer?: string;
+  /** Optional default org/repo label for requests without X-AIS-Project. */
+  defaultProject?: string;
 }
 
 /** Providers with one API style only; kimi, zai and bedrock offer both (bedrock: openai is Mantle, anthropic is the native runtime), so the caller must choose. */
@@ -308,7 +310,7 @@ export async function runAppCommand(action: string | undefined, positionals: str
         target: targetFromFlags(flags, false) ?? currentTarget(cur.target),
       };
       await rejectPoolPin(deps, body.provider, body.target, stringFlag(flags, "identity") !== undefined);
-      for (const k of ["models", "dailyTokens", "reservePercent", "consumer"] as const) if (cur[k] !== undefined) (body as unknown as Record<string, unknown>)[k] = cur[k];
+      for (const k of ["models", "dailyTokens", "reservePercent", "consumer", "defaultProject"] as const) if (cur[k] !== undefined && cur[k] !== null) (body as unknown as Record<string, unknown>)[k] = cur[k];
       applyOptional(body, flags);
       await admin.call("PUT", `/apps/${name}`, body);
       deps.out(`updated ${name}`);

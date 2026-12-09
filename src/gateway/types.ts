@@ -23,6 +23,8 @@ export interface GatewayApp {
   state: "active" | "revoked";
   /** The app group this key belongs to. Absent on old rows: read it with `appConsumer`. */
   consumer?: string;
+  /** Optional default `org/repo` project label for requests that omit `X-AIS-Project`. */
+  defaultProject?: string;
   createdAt: string;
   lastUsedAt?: string;
 }

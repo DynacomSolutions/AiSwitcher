@@ -21,6 +21,7 @@ import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
 import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
@@ -200,9 +201,9 @@ const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s)
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
 
 /** Validates a PUT body into the mutable fields of an app, or a message naming the problem. */
-function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "provider" | "style" | "target" | "models" | "dailyTokens" | "reservePercent" | "consumer"> | string {
+function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "provider" | "style" | "target" | "models" | "dailyTokens" | "reservePercent" | "consumer" | "defaultProject"> | string {
   if (!isObj(raw)) return "body must be a JSON object";
-  const { owner, namespace, provider, style, target, models, dailyTokens, reservePercent, consumer } = raw;
+  const { owner, namespace, provider, style, target, models, dailyTokens, reservePercent, consumer, defaultProject } = raw;
   if (typeof owner !== "string" || !owner) return "owner is required";
   if (typeof namespace !== "string" || !namespace) return "namespace is required";
   if (!PROVIDERS.includes(provider as GatewayProvider)) return `provider must be one of ${PROVIDERS.join(", ")}`;
@@ -229,6 +230,16 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
   if (dailyTokens !== undefined && !isPosInt(dailyTokens)) return "dailyTokens must be a positive integer";
   if (reservePercent !== undefined && !(typeof reservePercent === "number" && reservePercent >= 1 && reservePercent <= 100)) return "reservePercent must be between 1 and 100";
   if (consumer !== undefined && !(typeof consumer === "string" && CONSUMER_PATTERN.test(consumer))) return "consumer must be 1 to 64 lowercase letters, digits or -, starting with a letter or digit";
+  let normalizedDefaultProject: string | undefined;
+  if (defaultProject !== undefined && defaultProject !== null && defaultProject !== "") {
+    if (typeof defaultProject !== "string") return "defaultProject must be a valid org/repo label";
+    const trimmed = defaultProject.trim();
+    if (trimmed !== "") {
+      const valid = validProjectLabel(trimmed);
+      if (!valid) return "defaultProject must be a valid org/repo label";
+      normalizedDefaultProject = valid;
+    }
+  }
   return {
     owner,
     namespace,
@@ -239,6 +250,7 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
     ...(dailyTokens !== undefined ? { dailyTokens } : {}),
     ...(reservePercent !== undefined ? { reservePercent } : {}),
     ...(consumer !== undefined ? { consumer: consumer as string } : {}),
+    ...(normalizedDefaultProject !== undefined ? { defaultProject: normalizedDefaultProject } : {}),
   };
 }
 

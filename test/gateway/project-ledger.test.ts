@@ -533,6 +533,71 @@ describe("Gemini request body project and session extraction", () => {
     expect(await projectsOf(store)).toEqual(["acme/.dotfiles"]);
   });
 
+  test("end-to-end Claude proxy stamps app.defaultProject when header and body omit project, and header still wins", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        await req.arrayBuffer();
+        return new Response(
+          JSON.stringify({ id: "msg_dp", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, output_tokens: 5 } }),
+          { headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const store = new MemoryGatewayStore();
+    const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
+    const t = generateToken();
+    await store.putApp({
+      name: "prod-app",
+      owner: "o",
+      namespace: "ns",
+      provider: "claude",
+      style: "anthropic",
+      target: { kind: "pool" },
+      defaultProject: "acme/app-one",
+      state: "active",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    await store.addToken({ app: "prod-app", prefix: t.prefix, hash: t.hash, createdAt: new Date().toISOString() });
+    const deps: GatewayDeps = {
+      store,
+      ledger,
+      creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: "x" }), refreshAfter401: async () => ({ identity: "alice", accessToken: "y" }) } as unknown as GatewayDeps["creds"],
+      usageFor: async () => undefined,
+      poolMembers: async () => ["alice"],
+      fetch: ((input: string | URL | Request, init?: RequestInit) => fetch(`http://127.0.0.1:${upstream.port}${new URL(String(input)).pathname}`, init)) as typeof fetch,
+      now: () => new Date(),
+      metrics: noopMetrics,
+      log: () => {},
+    };
+    const gw = createGatewayApp(deps);
+    const res1 = await gw.fetch(
+      new Request("http://gw/prod-app/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      }),
+    );
+    expect(res1.status).toBe(200);
+    await res1.arrayBuffer();
+
+    const res2 = await gw.fetch(
+      new Request("http://gw/prod-app/v1/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "X-AIS-Project": "acme/override-repo" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      }),
+    );
+    expect(res2.status).toBe(200);
+    await res2.arrayBuffer();
+
+    await ledger.flush();
+    upstream.stop(true);
+    await ledger.close();
+    expect((await projectsOf(store)).sort()).toEqual(["acme/app-one", "acme/override-repo"]);
+  });
+
   test("live extraction covers Kimi, Grok, Z.AI, SubQ, OpenCode, and streamed OpenAI messages without user spoofing", () => {
     const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
 
