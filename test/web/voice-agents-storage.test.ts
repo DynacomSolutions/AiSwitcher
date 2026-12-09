@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  agentDtoToSlot,
+  agentSlotToUpsertBody,
   hasVoiceAgentsCache,
   initializeVoiceAgents,
   LEGACY_VOICE_AGENTS_KEYS,
   migrateLocalVoiceAgents,
   readVoiceAgentsCache,
   VOICE_AGENTS_MIGRATED_KEY,
+  writeVoiceAgentsCache,
   type StorageLike,
 } from "../../apps/web/src/features/voice/agents-storage";
 import {
@@ -240,5 +243,57 @@ describe("initializeVoiceAgents starter default seeding", () => {
     expect(afterDeleteAll.agents).toEqual([]);
     expect(hasVoiceAgentsCache(storage)).toBe(true);
     expect(readVoiceAgentsCache(storage)).toEqual([]);
+  });
+
+  test("preserves portable team, tags, toolboxes, textModel, textProviderInstanceId, textOptions and metadata", () => {
+    const storage = makeMemoryStorage();
+    const dto: VoiceAgentDto = {
+      id: "agent-ara",
+      name: "Ara",
+      provider: "grok",
+      model: "grok-voice-realtime",
+      voice: "Ara",
+      paletteId: "ember",
+      customPrompt: "Combat systems",
+      systemPrompt: "",
+      team: "game-designers",
+      tags: ["combat", "balance"],
+      textModel: "claude-sonnet-5-5",
+      textProviderInstanceId: "claude-pool",
+      textOptions: { thought_level: "medium" },
+      toolboxes: ["web", "t3_read"],
+      metadata: { role: "Systems Designer" },
+      sortOrder: 1,
+      createdAt: "2026-12-09T00:00:00.000Z",
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    };
+
+    const slot = agentDtoToSlot(dto);
+    expect(slot.team).toBe("game-designers");
+    expect(slot.tags).toEqual(["combat", "balance"]);
+    expect(slot.textModel).toBe("claude-sonnet-5-5");
+    expect(slot.textProviderInstanceId).toBe("claude-pool");
+    expect(slot.textOptions).toEqual({ thought_level: "medium" });
+    expect(slot.toolboxes).toEqual(["web", "t3_read"]);
+    expect(slot.metadata).toEqual({ role: "Systems Designer" });
+
+    const body = agentSlotToUpsertBody(slot);
+    expect(body.team).toBe("game-designers");
+    expect(body.tags).toEqual(["combat", "balance"]);
+    expect(body.toolboxes).toEqual(["web", "t3_read"]);
+    expect(body.textModel).toBe("claude-sonnet-5-5");
+    expect(body.textProviderInstanceId).toBe("claude-pool");
+    expect(body.textOptions).toEqual({ thought_level: "medium" });
+    expect(body.metadata).toEqual({ role: "Systems Designer" });
+
+    writeVoiceAgentsCache([slot], storage);
+    const cached = readVoiceAgentsCache(storage);
+    expect(cached).toHaveLength(1);
+    expect(cached[0]!.team).toBe("game-designers");
+    expect(cached[0]!.tags).toEqual(["combat", "balance"]);
+    expect(cached[0]!.toolboxes).toEqual(["web", "t3_read"]);
+    expect(cached[0]!.textModel).toBe("claude-sonnet-5-5");
+    expect(cached[0]!.textProviderInstanceId).toBe("claude-pool");
+    expect(cached[0]!.metadata).toEqual({ role: "Systems Designer" });
   });
 });

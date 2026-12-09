@@ -387,6 +387,17 @@ export interface AuraPalette {
   secondaryRgb: [number, number, number];
 }
 
+export const AGENT_TOOLBOX_OPTIONS = [
+  { id: "web", label: "Web" },
+  { id: "t3_read", label: "T3 Read" },
+  { id: "t3_write", label: "T3 Write" },
+  { id: "higgsfield", label: "Higgsfield" },
+  { id: "local_llm", label: "Local LLM" },
+  { id: "cluster_mcp", label: "Cluster MCP" },
+] as const;
+
+export type AgentToolboxId = (typeof AGENT_TOOLBOX_OPTIONS)[number]["id"];
+
 export interface VoiceAgentSlot {
   id: string;
   name: string;
@@ -400,6 +411,13 @@ export interface VoiceAgentSlot {
   color?: string;
   t3EnvironmentId?: string;
   t3ThreadId?: string;
+  team?: string;
+  tags?: string[];
+  textModel?: string;
+  textProviderInstanceId?: string;
+  textOptions?: Record<string, unknown>;
+  toolboxes?: string[];
+  metadata?: Record<string, unknown>;
   sortOrder?: number;
   createdAt?: string;
   updatedAt?: string;

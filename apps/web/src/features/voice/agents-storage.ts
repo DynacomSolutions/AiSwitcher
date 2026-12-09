@@ -44,6 +44,13 @@ export function agentDtoToSlot(dto: VoiceAgentDto): VoiceAgentSlot {
     ...(dto.color ? { color: dto.color } : {}),
     ...(dto.t3EnvironmentId ? { t3EnvironmentId: dto.t3EnvironmentId } : {}),
     ...(dto.t3ThreadId ? { t3ThreadId: dto.t3ThreadId } : {}),
+    ...(dto.team ? { team: dto.team } : {}),
+    tags: Array.isArray(dto.tags) ? dto.tags : [],
+    ...(dto.textModel ? { textModel: dto.textModel } : {}),
+    ...(dto.textProviderInstanceId ? { textProviderInstanceId: dto.textProviderInstanceId } : {}),
+    textOptions: dto.textOptions && typeof dto.textOptions === "object" && !Array.isArray(dto.textOptions) ? dto.textOptions : {},
+    toolboxes: Array.isArray(dto.toolboxes) ? dto.toolboxes : [],
+    metadata: dto.metadata && typeof dto.metadata === "object" && !Array.isArray(dto.metadata) ? dto.metadata : {},
     sortOrder: dto.sortOrder ?? 0,
     createdAt: dto.createdAt,
     updatedAt: dto.updatedAt,
@@ -64,6 +71,13 @@ export function agentSlotToUpsertBody(agent: VoiceAgentSlot): VoiceAgentUpsertBo
     ...(agent.color ? { color: agent.color } : {}),
     ...(agent.t3EnvironmentId ? { t3EnvironmentId: agent.t3EnvironmentId } : {}),
     ...(agent.t3ThreadId ? { t3ThreadId: agent.t3ThreadId } : {}),
+    ...(agent.team ? { team: agent.team } : {}),
+    ...(Array.isArray(agent.tags) ? { tags: agent.tags } : {}),
+    ...(agent.textModel ? { textModel: agent.textModel } : {}),
+    ...(agent.textProviderInstanceId ? { textProviderInstanceId: agent.textProviderInstanceId } : {}),
+    ...(agent.textOptions ? { textOptions: agent.textOptions } : {}),
+    ...(Array.isArray(agent.toolboxes) ? { toolboxes: agent.toolboxes } : {}),
+    ...(agent.metadata ? { metadata: agent.metadata } : {}),
     ...(typeof agent.sortOrder === "number" ? { sortOrder: agent.sortOrder } : {}),
   };
 }
@@ -102,6 +116,23 @@ function parseStoredAgent(raw: unknown): VoiceAgentSlot | null {
       : {}),
     ...(typeof rec.t3ThreadId === "string" && rec.t3ThreadId.trim()
       ? { t3ThreadId: rec.t3ThreadId.trim() }
+      : {}),
+    ...(typeof rec.team === "string" && rec.team.trim() ? { team: rec.team.trim() } : {}),
+    ...(Array.isArray(rec.tags)
+      ? { tags: rec.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim()) }
+      : {}),
+    ...(typeof rec.textModel === "string" && rec.textModel.trim() ? { textModel: rec.textModel.trim() } : {}),
+    ...(typeof rec.textProviderInstanceId === "string" && rec.textProviderInstanceId.trim()
+      ? { textProviderInstanceId: rec.textProviderInstanceId.trim() }
+      : {}),
+    ...(rec.textOptions && typeof rec.textOptions === "object" && !Array.isArray(rec.textOptions)
+      ? { textOptions: rec.textOptions as Record<string, unknown> }
+      : {}),
+    ...(Array.isArray(rec.toolboxes)
+      ? { toolboxes: rec.toolboxes.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim()) }
+      : {}),
+    ...(rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
+      ? { metadata: rec.metadata as Record<string, unknown> }
       : {}),
     ...(typeof rec.sortOrder === "number" && Number.isFinite(rec.sortOrder)
       ? { sortOrder: Math.trunc(rec.sortOrder) }

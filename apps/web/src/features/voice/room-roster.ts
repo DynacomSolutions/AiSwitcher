@@ -174,3 +174,79 @@ export function applyRosterToggle(params: {
   }
   return action;
 }
+
+export interface VoiceAgentTeamSummary {
+  team: string;
+  agents: VoiceAgentSlot[];
+  unjoinedAgents: VoiceAgentSlot[];
+  allInRoom: boolean;
+}
+
+/**
+ * Group saved agents by team name (case-insensitive, preserving first-seen casing)
+ * and compute which members are not yet joined or connecting.
+ */
+export function buildVoiceAgentTeamSummaries(
+  agents: readonly VoiceAgentSlot[],
+  inRoomAgentIds: readonly string[],
+  pendingJoinIds?: ReadonlySet<string>,
+): VoiceAgentTeamSummary[] {
+  const inRoomSet = new Set(inRoomAgentIds);
+  const byKey = new Map<string, { team: string; agents: VoiceAgentSlot[] }>();
+  const seenAgentIds = new Set<string>();
+
+  for (const agent of agents) {
+    if (seenAgentIds.has(agent.id)) continue;
+    seenAgentIds.add(agent.id);
+    const team = agent.team?.trim();
+    if (!team) continue;
+    const key = team.toLowerCase();
+    const bucket = byKey.get(key);
+    if (bucket) {
+      bucket.agents.push(agent);
+    } else {
+      byKey.set(key, { team, agents: [agent] });
+    }
+  }
+
+  return Array.from(byKey.values())
+    .sort((a, b) => a.team.localeCompare(b.team))
+    .map(({ team, agents: teamAgents }) => {
+      const unjoinedAgents = teamAgents.filter(
+        (a) => !inRoomSet.has(a.id) && !(pendingJoinIds?.has(a.id) ?? false),
+      );
+      return {
+        team,
+        agents: teamAgents,
+        unjoinedAgents,
+        allInRoom: unjoinedAgents.length === 0,
+      };
+    });
+}
+
+/** Return unique sorted team names present across saved agents (for datalist suggestions). */
+export function collectAgentTeamNames(agents: readonly VoiceAgentSlot[]): string[] {
+  const seen = new Map<string, string>();
+  for (const agent of agents) {
+    const team = agent.team?.trim();
+    if (!team) continue;
+    const key = team.toLowerCase();
+    if (!seen.has(key)) seen.set(key, team);
+  }
+  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+}
+
+/** Parse a comma-separated tag list into trimmed, case-insensitively deduplicated strings. */
+export function parseCommaSeparatedList(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
