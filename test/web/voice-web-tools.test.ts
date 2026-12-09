@@ -553,7 +553,7 @@ describe("voice web tool declarations across all providers", () => {
       text: "Codex Alloy read example.com",
     });
 
-    // 2. Barge-in during slow fetch: user interrupts before fetch resolves -> response.create must be suppressed
+    // 2. Barge-in during slow fetch: user interrupts before fetch resolves -> stale resolution is dropped completely
     dc.sent = [];
     dc.emitJson({ type: "response.created" });
     dc.emitJson({
@@ -582,7 +582,7 @@ describe("voice web tool declarations across all providers", () => {
     const secondOutput = sentAfterBargeIn.find(
       (m) => m.type === "conversation.item.create" && (m.item as Record<string, unknown>)?.call_id === "codex-fetch-2",
     );
-    expect(secondOutput).toBeDefined();
+    expect(secondOutput).toBeUndefined();
     expect(sentAfterBargeIn.filter((m) => m.type === "response.create")).toHaveLength(0);
 
     engine.disconnectAll();

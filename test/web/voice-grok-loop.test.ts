@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  findExcludedAgents,
+  findMentionedAgents,
   hasDeferredFollowUpCue,
   ROUND_TABLE_COOLDOWN_MS,
+  routeAddressees,
   type MicMode,
   type RoomMode,
   type VoiceAgentSlot,
@@ -20,6 +23,7 @@ interface VoiceRoomEngineLike {
     roomMode: RoomMode;
   }): Promise<void>;
   disconnectAll(): void;
+  interruptAll(): void;
   setRoomMode(mode: RoomMode): void;
   sendUserTextMessage(text: string, preferredAgentId?: string): boolean;
 }
@@ -967,6 +971,391 @@ describe("Bug 2: Promised follow-up handoff automatically returns floor to the w
 
     expect(engine.getSnapshot().speakingAgentId).toBeNull();
     expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    engine.disconnectAll();
+  });
+});
+
+describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGen guard", () => {
+  test("blocks duplicate tool calls in the same turn, skips network call, and forces tool_choice: none", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let projectApiCalls = 0;
+    let threadApiCalls = 0;
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket" as const,
+            model: body.model ?? "grok-voice-realtime",
+            voice: body.voice ?? "Ara",
+            app: body.app ?? "voice-app",
+            url: "wss://voice.example.invalid/ws",
+            token: "tok-SYNTHETIC_FIXTURE-dup",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+        getVoiceT3Projects: async () => {
+          projectApiCalls += 1;
+          return { configured: true, projects: [{ id: "p-1", name: "AiSwitcher" }] };
+        },
+        getVoiceT3Threads: async () => {
+          threadApiCalls += 1;
+          return { configured: true, threads: [] };
+        },
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const ara = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+    await engine.joinAgent({ agent: ara, instructions: "Test", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsAra] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+    wsAra.sent = [];
+
+    expect(engine.sendUserTextMessage("List projects and threads")).toBe(true);
+    wsAra.sent = [];
+
+    // First turn: Ara speaks filler and calls list_projects + list_threads in parallel.
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Listing projects and threads in parallel right now.",
+    });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-proj-1",
+      name: "list_projects",
+      arguments: JSON.stringify({ environmentId: "env-1" }),
+    });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-thr-1",
+      name: "list_threads",
+      arguments: JSON.stringify({ projectId: "p-1", environmentId: "env-1" }),
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(15);
+
+    expect(projectApiCalls).toBe(1);
+    expect(threadApiCalls).toBe(1);
+
+    // Verify concise count + projects/threads payload on first call.
+    const firstOutputs = wsAra.sent
+      .filter((m) => m.type === "conversation.item.create")
+      .map((m) => JSON.parse(((m.item as { output: string }).output)) as Record<string, unknown>);
+    expect(firstOutputs).toHaveLength(2);
+    expect(firstOutputs[0]).toMatchObject({ ok: true, count: 1, projects: [{ id: "p-1", name: "AiSwitcher" }] });
+    expect(firstOutputs[1]).toMatchObject({ ok: true, count: 0, threads: [] });
+
+    const firstRespCreate = wsAra.sent.filter((m) => m.type === "response.create");
+    expect(firstRespCreate).toHaveLength(1);
+    expect(firstRespCreate[0]).toEqual({ type: "response.create" });
+
+    // Second response in same turn: Ara tries to call list_threads with the same args (reordered keys!).
+    wsAra.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-thr-dup",
+      name: "list_threads",
+      arguments: JSON.stringify({ environmentId: "env-1", projectId: "p-1" }),
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(15);
+
+    // Network call must NOT be repeated.
+    expect(threadApiCalls).toBe(1);
+
+    const dupOutput = wsAra.sent.find((m) => m.type === "conversation.item.create");
+    expect(dupOutput).toBeDefined();
+    const parsedDup = JSON.parse((dupOutput!.item as { output: string }).output) as Record<string, unknown>;
+    expect(parsedDup.ok).toBe(false);
+    expect(parsedDup.duplicate).toBe(true);
+    expect(String(parsedDup.message)).toContain("already called this exact tool");
+
+    // Follow-up response.create MUST force tool_choice: "none".
+    const forcedCreate = wsAra.sent.find((m) => m.type === "response.create");
+    expect(forcedCreate).toEqual({
+      type: "response.create",
+      response: { tool_choice: "none" },
+    });
+
+    engine.disconnectAll();
+  });
+
+  test("enforces total tool-call cap (>= 4) with tool_choice: none and resets on new user turn", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let threadApiCalls = 0;
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket" as const,
+            model: body.model ?? "grok-voice-realtime",
+            voice: body.voice ?? "Ara",
+            app: body.app ?? "voice-app",
+            url: "wss://voice.example.invalid/ws",
+            token: "tok-SYNTHETIC_FIXTURE-cap",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+        getVoiceT3Threads: async () => {
+          threadApiCalls += 1;
+          return { configured: true, threads: [] };
+        },
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const ara = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+    await engine.joinAgent({ agent: ara, instructions: "Test", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsAra] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+
+    expect(engine.sendUserTextMessage("Check all projects")).toBe(true);
+
+    // Make 4 distinct tool calls in one turn.
+    for (let i = 1; i <= 4; i++) {
+      wsAra.sent = [];
+      wsAra.emitJson({ type: "response.created" });
+      wsAra.emitJson({
+        type: "response.function_call_arguments.done",
+        call_id: `call-${i}`,
+        name: "list_threads",
+        arguments: JSON.stringify({ projectId: `p-${i}` }),
+      });
+      wsAra.emitJson({ type: "response.done" });
+      await Bun.sleep(15);
+    }
+
+    expect(threadApiCalls).toBe(4);
+    // On reaching 4 calls, response.create already forces tool_choice: "none".
+    expect(wsAra.sent.find((m) => m.type === "response.create")).toEqual({
+      type: "response.create",
+      response: { tool_choice: "none" },
+    });
+
+    // A 5th distinct call in the same turn is refused without hitting the network.
+    wsAra.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-5",
+      name: "list_threads",
+      arguments: JSON.stringify({ projectId: "p-5" }),
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(15);
+
+    expect(threadApiCalls).toBe(4);
+    const capOutput = wsAra.sent.find((m) => m.type === "conversation.item.create");
+    const parsedCap = JSON.parse((capOutput!.item as { output: string }).output) as Record<string, unknown>;
+    expect(parsedCap.ok).toBe(false);
+    expect(parsedCap.capReached).toBe(true);
+    expect(wsAra.sent.find((m) => m.type === "response.create")).toEqual({
+      type: "response.create",
+      response: { tool_choice: "none" },
+    });
+
+    // A new user turn resets the tool-call cap cleanly.
+    expect(engine.sendUserTextMessage("Now check project 5")).toBe(true);
+    wsAra.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-5-fresh",
+      name: "list_threads",
+      arguments: JSON.stringify({ projectId: "p-5" }),
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(15);
+
+    expect(threadApiCalls).toBe(5);
+    expect(wsAra.sent.find((m) => m.type === "response.create")).toEqual({ type: "response.create" });
+
+    engine.disconnectAll();
+  });
+
+  test("user barge-in or interrupt during an in-flight tool call drops stale resolution completely", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let resolveSearch!: (val: { query: string; results: Array<{ title: string; url: string; snippet: string }> }) => void;
+    const toolStatuses: Array<{ agentId: string; text: string }> = [];
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolStatus: (agentId: string, text: string) => {
+          toolStatuses.push({ agentId, text });
+        },
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket" as const,
+            model: body.model ?? "grok-voice-realtime",
+            voice: body.voice ?? "Ara",
+            app: body.app ?? "voice-app",
+            url: "wss://voice.example.invalid/ws",
+            token: "tok-SYNTHETIC_FIXTURE-barge",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+        voiceWebSearch: () =>
+          new Promise((resolve) => {
+            resolveSearch = resolve;
+          }),
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const ara = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+    await engine.joinAgent({ agent: ara, instructions: "Test", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsAra] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+
+    expect(engine.sendUserTextMessage("Search for latest news")).toBe(true);
+    wsAra.sent = [];
+
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-slow-search",
+      name: "web_search",
+      arguments: JSON.stringify({ query: "latest news" }),
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(5);
+
+    // User interrupts while the web_search promise is still in flight.
+    wsAra.sent = [];
+    engine.interruptAll();
+    wsAra.sent = [];
+
+    // Now the stale search resolves.
+    resolveSearch({
+      query: "latest news",
+      results: [{ title: "Headline", url: "https://example.invalid/news", snippet: "Summary" }],
+    });
+    await Bun.sleep(20);
+
+    // Must NOT emit onToolStatus, must NOT send function_call_output, must NOT send response.create!
+    expect(toolStatuses).toHaveLength(0);
+    expect(wsAra.sent.filter((m) => m.type === "conversation.item.create")).toHaveLength(0);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+});
+
+describe("Bug 4: Negative / exclusion addressee routing", () => {
+  const seatAra = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+  const seatEve = makeGrokAgent("seat-eve", "Grok Eve", "Eve");
+
+  test("routes ONLY to Ara and excludes Eve on 'I told you Ara is finding it, not you, Eve. Eve, shut the fuck up.'", () => {
+    const text = "I told you Ara is finding it, not you, Eve. Eve, shut the fuck up.";
+    expect(findExcludedAgents(text, [seatAra, seatEve]).map((a) => a.id)).toEqual(["seat-eve"]);
+    expect(findMentionedAgents(text, [seatAra, seatEve]).map((a) => a.id)).toEqual(["seat-ara"]);
+
+    const route = routeAddressees({
+      transcript: text,
+      joinedAgents: [seatAra, seatEve],
+      lastSpeakerId: "seat-eve",
+    });
+    expect(route).toEqual({
+      kind: "mention",
+      targetIds: ["seat-ara"],
+      directOnly: true,
+    });
+  });
+
+  test("excludes Eve on 'Eve, be quiet' and 'Eve, shut up' without ever routing to Eve", () => {
+    // 2-agent room where Eve was last speaker: Eve is excluded, never routed to Eve.
+    const routeTwo = routeAddressees({
+      transcript: "Eve, be quiet",
+      joinedAgents: [seatEve, seatAra],
+      lastSpeakerId: "seat-eve",
+    });
+    expect(routeTwo.targetIds).not.toContain("seat-eve");
+    expect(routeTwo.targetIds).toEqual(["seat-ara"]);
+
+    // 1-agent room with only Eve: stays silent (empty targetIds).
+    const routeSolo = routeAddressees({
+      transcript: "Eve, shut up",
+      joinedAgents: [seatEve],
+      lastSpeakerId: "seat-eve",
+    });
+    expect(routeSolo.targetIds).toEqual([]);
+
+    // Prefix exclusion variants.
+    for (const phrase of [
+      "Shut up, Eve",
+      "I wasn't talking to Eve",
+      "I didn't ask you, Eve",
+      "Eve, stop talking",
+      "Eve, step back",
+      "Eve, back off",
+    ]) {
+      expect(findExcludedAgents(phrase, [seatAra, seatEve]).map((a) => a.id)).toEqual(["seat-eve"]);
+      expect(findMentionedAgents(phrase, [seatAra, seatEve])).toEqual([]);
+      const r = routeAddressees({
+        transcript: phrase,
+        joinedAgents: [seatEve, seatAra],
+        lastSpeakerId: "seat-eve",
+      });
+      expect(r.targetIds).not.toContain("seat-eve");
+    }
+  });
+
+  test("cancels Eve premature auto-response and routes cleanly to Ara when Eve is excluded", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 25 });
+    wsEve.sent = [];
+    wsAra.sent = [];
+
+    // User speaks, Eve (authoritative ear) starts a premature auto-response before transcription completes.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({ type: "response.created" });
+
+    // Transcription completes excluding Eve and addressing Ara.
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "I told you Ara is finding it, not you, Eve. Eve, shut up.",
+    });
+    await Bun.sleep(40);
+
+    // Eve must be cancelled and Ara must hold the floor.
+    expect(wsEve.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(wsAra.sent.some((m) => m.type === "response.create")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
     engine.disconnectAll();
   });
 });
