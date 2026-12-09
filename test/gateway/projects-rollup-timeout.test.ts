@@ -94,7 +94,9 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("known_sessions AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_identity_day_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_day_projects AS (");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL THEN COALESCE(aidp.project, adp.project) ELSE NULL END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN COALESCE(aidp.project, adp.project) ELSE NULL END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("lower(trim(ga.default_project))");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("LEFT JOIN gateway_apps ga ON rp.project IS NULL AND ga.name = rp.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("AND wp.day = r.day");
   });
@@ -261,8 +263,10 @@ describe("session-based project attribution helpers", () => {
     expect(res.rolledThrough).toBe("2026-11-27");
   });
 
-  test("PROJECTS_ROLLUP_INSERT_SQL known_sessions requires project or cwd evidence before suppressing window fallback", () => {
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.project IS NOT NULL OR f.cwd IS NOT NULL");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'");
+  test("PROJECTS_ROLLUP_INSERT_SQL known_sessions only blocks window fallback on resolved or multi-project sessions", () => {
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM session_projects WHERE project IS NOT NULL");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM archive_projects WHERE project IS NOT NULL");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM ledger_session_stats WHERE project_count > 1");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider");
   });
 });

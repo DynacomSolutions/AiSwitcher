@@ -119,6 +119,8 @@ WITH raw_base AS (
     WHERE raw_proj IS NOT NULL
       AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99})?/([a-z0-9_-][a-z0-9._-]{0,99}|\\.[a-z0-9_-][a-z0-9._-]{0,98})$'
       AND lower(trim(raw_proj)) !~ '/\\.git$'
+      AND lower(trim(raw_proj)) !~ '/\\.(data|claude|agents)$'
+      AND lower(trim(raw_proj)) !~ '(\\.(md|txt|patch|tf|git)|-)$'
   ) s ON true
 ), archive_projects AS (
   SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
@@ -136,17 +138,18 @@ WITH raw_base AS (
   FROM ledger_session_stats
   WHERE project_count = 1
 ), known_sessions AS (
-  SELECT k.provider, k.session_key
-  FROM missing_keys k
-  WHERE EXISTS (SELECT 1 FROM ais_session_file f WHERE f.kind = k.provider AND f.session_ref = k.session_key AND (f.project IS NOT NULL OR f.cwd IS NOT NULL))
-     OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider AND f.session_id = k.session_key AND (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'))
-     OR EXISTS (SELECT 1 FROM ledger_session_stats s WHERE s.provider = k.provider AND s.session_key = k.session_key AND s.project_count > 1)
+  SELECT provider, session_key FROM session_projects WHERE project IS NOT NULL
+  UNION
+  SELECT provider, session_key FROM archive_projects WHERE project IS NOT NULL
+  UNION
+  SELECT provider, session_key FROM ledger_session_stats WHERE project_count > 1
 ), window_projects AS (
   SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)
     x.provider, x.identity, x.bucket, x.day, x.project
   FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, day date, project text)
 ), resolved_primary AS (
   SELECT r.day, r.provider, r.identity, r.app, r.client, r.session_key,
+         (ks.session_key IS NOT NULL) AS is_known_session,
          COALESCE(r.project, sp.project, ap.project, lsp.project) AS exact_project,
          COALESCE(
            r.project,
@@ -183,13 +186,15 @@ WITH raw_base AS (
   SELECT rp.day, rp.provider, rp.identity, rp.client,
          COALESCE(
            rp.project,
-           CASE WHEN rp.session_key IS NULL THEN COALESCE(aidp.project, adp.project) ELSE NULL END,
+           CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN COALESCE(aidp.project, adp.project) ELSE NULL END,
+           lower(trim(ga.default_project)),
            ''
          ) AS project,
          rp.input_tokens, rp.output_tokens, rp.cache_read_tokens, rp.cache_write_tokens, rp.est_cost_usd, rp.ts
   FROM resolved_primary rp
-  LEFT JOIN app_identity_day_projects aidp ON rp.project IS NULL AND rp.session_key IS NULL AND aidp.day = rp.day AND aidp.provider = rp.provider AND aidp.identity = rp.identity AND aidp.app = rp.app
-  LEFT JOIN app_day_projects adp ON rp.project IS NULL AND rp.session_key IS NULL AND adp.day = rp.day AND adp.provider = rp.provider AND adp.app = rp.app
+  LEFT JOIN app_identity_day_projects aidp ON rp.project IS NULL AND (rp.session_key IS NULL OR NOT rp.is_known_session) AND aidp.day = rp.day AND aidp.provider = rp.provider AND aidp.identity = rp.identity AND aidp.app = rp.app
+  LEFT JOIN app_day_projects adp ON rp.project IS NULL AND (rp.session_key IS NULL OR NOT rp.is_known_session) AND adp.day = rp.day AND adp.provider = rp.provider AND adp.app = rp.app
+  LEFT JOIN gateway_apps ga ON rp.project IS NULL AND ga.name = rp.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL
 ), top AS (
   SELECT day, provider, identity, project FROM (
     SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
@@ -238,8 +243,12 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
      WHERE cwd ~ '/repositories/[^./][^/]*/(\\.?[a-zA-Z0-9_-][^/]*)' GROUP BY 1
     UNION
-    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)`) as Array<{ project: string }>;
-  const known = knownRows.map((r) => Object.values(r)[0] as string);
+    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)
+    UNION
+    SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY lower(trim(default_project))`) as Array<{ project: string }>;
+  const known = knownRows
+    .map((r) => validProjectLabel(Object.values(r)[0]))
+    .filter((p): p is string => p !== undefined);
   const bySessionRows = (await tx`
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage

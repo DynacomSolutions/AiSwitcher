@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { validProjectLabel } from "../shared/project-label.ts";
 import {
   canonicalGatewayProvider,
   createHistoricalTranscriptExtractor,
@@ -10,8 +11,10 @@ import {
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
 } from "./historical-ingest.ts";
+import { decodeProjectKey } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
+import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 /** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
@@ -58,6 +61,7 @@ export interface HistoricalIngestResult {
   filesProcessed: number;
   eventsInserted: number;
   historyEventsInserted: number;
+  detectedProjectsBackfilled?: number;
   minInsertedTs: string | null;
   behind: boolean;
   skipped: boolean;
@@ -110,8 +114,12 @@ async function loadKnownProjects(sql: SQL): Promise<string[]> {
     UNION
     SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
     UNION
-    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)`) as Array<Record<string, unknown>>;
-  return rows.map((r) => String(Object.values(r)[0] ?? "")).filter((s) => s !== "");
+    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)
+    UNION
+    SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY lower(trim(default_project))`) as Array<Record<string, unknown>>;
+  return rows
+    .map((r) => validProjectLabel(Object.values(r)[0]))
+    .filter((s): s is string => s !== undefined);
 }
 
 async function loadLiveIdentityCutoffs(sql: SQL, statementMs: number): Promise<Map<string, number>> {
@@ -190,21 +198,22 @@ async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
     WHERE s.rolled_through > (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
 }
 
-async function streamTranscriptEvents(
+async function streamTranscriptLines(
   parts: readonly PartRow[],
   shippedBytes: number,
   archive: HistoricalIngestArchive,
   objectTimeoutMs: number,
   maxLineBytes: number,
-  extractor: HistoricalTranscriptExtractor,
-): Promise<{ events: HistoricalUsageEvent[] } | { miss: string }> {
+  onLine: (line: string) => boolean | void,
+): Promise<{ ok: true } | { miss: string }> {
   if (parts.length === 0) return { miss: "no_parts" };
   const decoder = new TextDecoder("utf-8", { fatal: false });
   let carry = "";
   let discardingOversizedLine = false;
+  let stopped = false;
 
   const feedChunk = (chunk: string): void => {
-    if (chunk.length === 0) return;
+    if (chunk.length === 0 || stopped) return;
     let start = 0;
     let nl = chunk.indexOf("\n", start);
     while (nl !== -1) {
@@ -216,7 +225,10 @@ async function streamTranscriptEvents(
         if (carry.length + piece.length <= maxLineBytes) {
           const line = carry.length > 0 ? carry + piece : piece;
           carry = "";
-          extractor.pushLine(line);
+          if (onLine(line) === true) {
+            stopped = true;
+            return;
+          }
         } else {
           carry = "";
         }
@@ -224,7 +236,7 @@ async function streamTranscriptEvents(
       start = nl + 1;
       nl = chunk.indexOf("\n", start);
     }
-    if (start < chunk.length && !discardingOversizedLine) {
+    if (start < chunk.length && !discardingOversizedLine && !stopped) {
       const tail = chunk.slice(start);
       if (carry.length + tail.length > maxLineBytes) {
         carry = "";
@@ -257,12 +269,28 @@ async function streamTranscriptEvents(
     if (!plain) return { miss: "corrupt_part" };
     feedChunk(decoder.decode(plain, { stream: true }));
     end = Number(part.end_offset);
+    if (stopped) return { ok: true };
   }
   if (end !== shippedBytes) return { miss: "incomplete" };
   feedChunk(decoder.decode());
-  if (!discardingOversizedLine && carry.length > 0) {
-    extractor.pushLine(carry);
+  if (!stopped && !discardingOversizedLine && carry.length > 0) {
+    onLine(carry);
   }
+  return { ok: true };
+}
+
+async function streamTranscriptEvents(
+  parts: readonly PartRow[],
+  shippedBytes: number,
+  archive: HistoricalIngestArchive,
+  objectTimeoutMs: number,
+  maxLineBytes: number,
+  extractor: HistoricalTranscriptExtractor,
+): Promise<{ events: HistoricalUsageEvent[] } | { miss: string }> {
+  const res = await streamTranscriptLines(parts, shippedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+    extractor.pushLine(line);
+  });
+  if ("miss" in res) return res;
   return { events: extractor.finish() };
 }
 
@@ -487,6 +515,193 @@ async function reconcileHistoryPass(
   });
 }
 
+interface BackfillCandidateRow {
+  id: string;
+  tool: string;
+  project_key: string;
+  shipped_bytes: number | string;
+  event_ts?: Date | string | null;
+}
+
+export interface DetectedProjectBackfillResult {
+  filesScanned: number;
+  projectsBackfilled: number;
+  minBackfilledTs: string | null;
+  behind: boolean;
+  skipped: boolean;
+}
+
+/**
+ * Bounded console-side pass that populates `ais_transcript_file.detected_project` for already-shipped
+ * transcripts whose `project_key` does not decode cleanly (such as `_` Codex rows and org-root Claude
+ * sessions). Uses `metadata_version < TRANSCRIPT_METADATA_VERSION` so each file runs once, and rewinds
+ * `gateway_usage_projects_state` for dates that gained a detected project.
+ */
+export async function backfillTranscriptDetectedProjects(
+  sql: SQL,
+  archive: HistoricalIngestArchive,
+  opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs"> = {},
+): Promise<DetectedProjectBackfillResult> {
+  const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
+  const maxLineBytes = Math.max(1024, opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES);
+  const maxBatchBytes = Math.max(1024, opts.maxBatchBytes ?? HISTORICAL_INGEST_MAX_BATCH_BYTES);
+  const concurrency = Math.max(1, Math.min(8, Math.trunc(opts.concurrency ?? HISTORICAL_INGEST_CONCURRENCY)));
+  const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
+  const lockMs = opts.lockTimeoutMs ?? HISTORICAL_INGEST_LOCK_TIMEOUT_MS;
+  const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
+
+  const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
+  const candidates = (await sql`
+    SELECT tf.id::text, tf.tool, tf.project_key, tf.shipped_bytes,
+           COALESCE(tf.first_event_at, tf.last_event_at, tf.created_at) AS event_ts
+    FROM ais_transcript_file tf
+    WHERE tf.diverged_at IS NULL
+      AND tf.shipped_bytes > 0
+      AND tf.tool = ANY(${tools}::text[])
+      AND COALESCE(tf.detected_project, '') = ''
+      AND tf.metadata_version < ${TRANSCRIPT_METADATA_VERSION}
+    ORDER BY COALESCE(tf.last_event_at, tf.first_event_at, tf.created_at) DESC, tf.id DESC
+    LIMIT ${maxFiles + 1}`) as BackfillCandidateRow[];
+
+  let behind = candidates.length > maxFiles;
+  const batch = candidates.slice(0, maxFiles);
+  if (batch.length === 0) {
+    return { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind: false, skipped: false };
+  }
+
+  const knownProjects = await loadKnownProjects(sql);
+  interface BackfillOutcome {
+    id: string;
+    detectedProject: string | null;
+    eventTs: string | null;
+  }
+  const outcomes: BackfillOutcome[] = [];
+  const toRead: BackfillCandidateRow[] = [];
+  let batchBytes = 0;
+
+  for (const file of batch) {
+    const decoded = decodeProjectKey(file.project_key, knownProjects);
+    if (decoded !== undefined) {
+      outcomes.push({ id: file.id, detectedProject: null, eventTs: null });
+      continue;
+    }
+    const shippedBytes = Number(file.shipped_bytes);
+    if (toRead.length > 0 && batchBytes + shippedBytes > maxBatchBytes) {
+      behind = true;
+      continue;
+    }
+    toRead.push(file);
+    batchBytes += shippedBytes;
+  }
+
+  if (toRead.length > 0) {
+    const readFileIds = toRead.map((f) => f.id);
+    const allParts = (await sql`
+      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
+      FROM ais_transcript_part
+      WHERE file_id = ANY(${readFileIds}::bigint[])
+      ORDER BY file_id, start_offset`) as PartRow[];
+
+    const partsByFile = new Map<string, PartRow[]>();
+    for (const p of allParts) {
+      let list = partsByFile.get(p.file_id);
+      if (!list) {
+        list = [];
+        partsByFile.set(p.file_id, list);
+      }
+      list.push(p);
+    }
+
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIndex < toRead.length) {
+        const file = toRead[nextIndex++]!;
+        const shippedBytes = Number(file.shipped_bytes);
+        const tracker = new TranscriptProjectTracker();
+        let read: { ok: true } | { miss: string };
+        try {
+          read = await streamTranscriptLines(
+            partsByFile.get(file.id) ?? [],
+            shippedBytes,
+            archive,
+            objectTimeoutMs,
+            maxLineBytes,
+            (line) => {
+              const hit = tracker.observeLine(line);
+              return Boolean(hit.directProject);
+            },
+          );
+        } catch (err) {
+          if (err instanceof SealError && err.kind === "decrypt") throw err;
+          behind = true;
+          continue;
+        }
+        if ("miss" in read) {
+          if (read.miss === "no_parts" || read.miss === "corrupt_part" || read.miss === "part_too_large") {
+            outcomes.push({ id: file.id, detectedProject: null, eventTs: null });
+          } else {
+            behind = true;
+          }
+          continue;
+        }
+        const detected = tracker.resolve({ allowPlurality: true }) ?? null;
+        const eventTs = detected && file.event_ts ? toIso(file.event_ts) : null;
+        outcomes.push({ id: file.id, detectedProject: detected, eventTs });
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
+  }
+
+  if (outcomes.length === 0) {
+    return { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind, skipped: false };
+  }
+
+  const commit = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return { skipped: true as const, backfilled: 0, minTs: null as string | null };
+
+    let backfilled = 0;
+    let minTs: string | null = null;
+    for (const item of outcomes) {
+      if (item.detectedProject !== null) {
+        await tx`
+          UPDATE ais_transcript_file
+          SET detected_project = COALESCE(NULLIF(detected_project, ''), ${item.detectedProject}),
+              metadata_version = GREATEST(metadata_version, ${TRANSCRIPT_METADATA_VERSION}),
+              metadata_updated_at = now()
+          WHERE id = ${item.id}::bigint`;
+        backfilled += 1;
+        if (item.eventTs !== null && (minTs === null || item.eventTs < minTs)) {
+          minTs = item.eventTs;
+        }
+      } else {
+        await tx`
+          UPDATE ais_transcript_file
+          SET metadata_version = GREATEST(metadata_version, ${TRANSCRIPT_METADATA_VERSION})
+          WHERE id = ${item.id}::bigint`;
+      }
+    }
+    if (backfilled > 0 && minTs !== null) {
+      await rewindProjectsState(tx, minTs);
+    }
+    return { skipped: false as const, backfilled, minTs };
+  });
+
+  if (commit.skipped) {
+    return { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind: true, skipped: true };
+  }
+  return {
+    filesScanned: outcomes.length,
+    projectsBackfilled: commit.backfilled,
+    minBackfilledTs: commit.minTs,
+    behind,
+    skipped: false,
+  };
+}
+
 /**
  * One bounded leader pass of pre-gateway historical usage ingestion into `gateway_usage`.
  * Safe to call repeatedly on a timer: idempotent across restarts, bounded by file count and
@@ -557,12 +772,26 @@ export async function ingestHistoricalUsageBatch(
     if (historyPass.skipped) {
       return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
     }
+    const backfill = await backfillTranscriptDetectedProjects(sql, opts.archive, {
+      maxFiles,
+      maxLineBytes,
+      maxBatchBytes,
+      concurrency,
+      statementTimeoutMs: statementMs,
+      lockTimeoutMs: lockMs,
+      objectTimeoutMs,
+    });
+    let minInsertedTs: string | null = historyPass.minTs;
+    if (backfill.minBackfilledTs !== null && (minInsertedTs === null || backfill.minBackfilledTs < minInsertedTs)) {
+      minInsertedTs = backfill.minBackfilledTs;
+    }
     return {
       filesProcessed: 0,
       eventsInserted: 0,
       historyEventsInserted: historyPass.inserted,
-      minInsertedTs: historyPass.minTs,
-      behind: false,
+      ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
+      minInsertedTs,
+      behind: backfill.behind || backfill.skipped,
       skipped: false,
     };
   }
@@ -824,16 +1053,31 @@ export async function ingestHistoricalUsageBatch(
   const historyPass = behind
     ? { inserted: 0, minTs: null, skipped: false }
     : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
+  const backfill = behind || historyPass.skipped
+    ? { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind: false, skipped: false }
+    : await backfillTranscriptDetectedProjects(sql, opts.archive, {
+        maxFiles,
+        maxLineBytes,
+        maxBatchBytes,
+        concurrency,
+        statementTimeoutMs: statementMs,
+        lockTimeoutMs: lockMs,
+        objectTimeoutMs,
+      });
   let minInsertedTs: string | null = commit.minTs;
   if (historyPass.minTs !== null && (minInsertedTs === null || historyPass.minTs < minInsertedTs)) {
     minInsertedTs = historyPass.minTs;
+  }
+  if (backfill.minBackfilledTs !== null && (minInsertedTs === null || backfill.minBackfilledTs < minInsertedTs)) {
+    minInsertedTs = backfill.minBackfilledTs;
   }
   return {
     filesProcessed: prepared.length + commit.bulkMarked,
     eventsInserted: commit.inserted,
     historyEventsInserted: historyPass.inserted,
+    ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
     minInsertedTs,
-    behind: behind || historyPass.skipped,
+    behind: behind || historyPass.skipped || backfill.behind || backfill.skipped,
     skipped: false,
   };
 }

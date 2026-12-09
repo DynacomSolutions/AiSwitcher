@@ -84,7 +84,7 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
     tail = plain[1]!;
   }
 
-  const hits = new Set<string>();
+  const hits = new Map<string, { org: string; repo: string }>();
   for (const label of known) {
     const norm = validProjectLabel(label);
     if (!norm) continue;
@@ -95,10 +95,32 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
     const hit = layout === "worktree"
       ? tail.startsWith(`${org}-`) && tail.endsWith(`-${repo}`) && tail.length > org.length + repo.length + 2
       : tail === `${org}-${repo}`;
-    if (hit) hits.add(norm);
+    if (hit) hits.set(norm, { org, repo });
   }
-  if (hits.size === 1) return [...hits][0];
-  if (hits.size > 1) return undefined;
+  if (hits.size === 1) return [...hits.keys()][0];
+  if (hits.size > 1) {
+    if (layout === "worktree") {
+      // When every hit shares the same org, pick the unique longest matching repo
+      // (for example `acme/nazare-bff` beats `acme/bff` for a worktree ending in `-nazare-bff`).
+      const orgs = new Set([...hits.values()].map((h) => h.org));
+      if (orgs.size === 1) {
+        let bestLabel: string | undefined;
+        let bestLen = -1;
+        let tied = false;
+        for (const [label, { repo }] of hits) {
+          if (repo.length > bestLen) {
+            bestLabel = label;
+            bestLen = repo.length;
+            tied = false;
+          } else if (repo.length === bestLen) {
+            tied = true;
+          }
+        }
+        if (!tied && bestLabel) return bestLabel;
+      }
+    }
+    return undefined;
+  }
 
   // Unambiguous worktree fallbacks when the repo is not yet in `known`.
   if (layout === "worktree") {

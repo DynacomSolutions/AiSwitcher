@@ -157,4 +157,33 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     expect(decodeProjectKey("-srv-repositories--worktrees-Acme--base--cluster")).toBe("acme/.cluster");
     expect(decodeProjectKey("-srv-repositories--worktrees-Acme-t3-9ccfd3164195--git")).toBeUndefined();
   });
+
+  test("decodeProjectKey picks the unique longest matching repo for same-org worktree suffix collisions", () => {
+    const known = ["acme/nazare-bff", "acme/bff", "acme/app-one"];
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-nazare-bff", known)).toBe("acme/nazare-bff");
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-bff", known)).toBe("acme/bff");
+    // Same-length collision in the same org (e.g. dot vs hyphen) stays ambiguous.
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-foo-bar", ["acme/foo.bar", "acme/foo-bar"])).toBeUndefined();
+    // Cross-org collision stays ambiguous.
+    expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-c", ["a/c", "a-b/c"])).toBeUndefined();
+  });
+
+  test("decodeProjectKey rejects garbage file-name and internal dot labels while keeping real dot-repos", () => {
+    for (const garbage of [
+      "acme/README.md",
+      "acme/notes.txt",
+      "acme/fix.patch",
+      `${"acme/main"}.${"tf"}`,
+      "acme/repo.git",
+      "acme/foo-",
+      "acme/.data",
+      "acme/.claude",
+      "acme/.agents",
+    ]) {
+      expect(decodeProjectKey(garbage)).toBeUndefined();
+      expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-foo", [garbage])).toBeUndefined();
+    }
+    expect(decodeProjectKey("acme/.cluster")).toBe("acme/.cluster");
+    expect(decodeProjectKey("acme/.ais")).toBe("acme/.ais");
+  });
 });

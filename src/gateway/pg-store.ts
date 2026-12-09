@@ -64,6 +64,7 @@ import appConsumerBasalt0059 from "./migrations/0059_app_consumer_basalt.sql" wi
 import voiceAgentsRegistry0060 from "./migrations/0060_voice_agents_registry.sql" with { type: "text" };
 import usageHistoricalDailyTokensReconcile0061 from "./migrations/0061_usage_historical_daily_tokens_reconcile.sql" with { type: "text" };
 import usageHistoricalStreamReingest0062 from "./migrations/0062_usage_historical_stream_reingest.sql" with { type: "text" };
+import gatewayAppsDefaultProject0063 from "./migrations/0063_gateway_apps_default_project.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -143,6 +144,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0060_voice_agents_registry", sql: voiceAgentsRegistry0060 },
   { version: "0061_usage_historical_daily_tokens_reconcile", sql: usageHistoricalDailyTokensReconcile0061 },
   { version: "0062_usage_historical_stream_reingest", sql: usageHistoricalStreamReingest0062 },
+  { version: "0063_gateway_apps_default_project", sql: gatewayAppsDefaultProject0063 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -262,6 +264,7 @@ function toApp(r: Row): GatewayApp {
     createdAt: iso(r.created_at),
   };
   if (r.consumer !== null && r.consumer !== undefined) app.consumer = r.consumer;
+  if (r.default_project !== null && r.default_project !== undefined) app.defaultProject = r.default_project;
   if (r.models !== null) app.models = json(r.models) as string[];
   if (r.daily_tokens !== null) app.dailyTokens = Number(r.daily_tokens);
   if (r.reserve_percent !== null) app.reservePercent = Number(r.reserve_percent);
@@ -412,16 +415,17 @@ export class PgGatewayStore implements GatewayStore {
     // The WHERE keeps a revoked row untouched: a revoked app is final, whatever a stale replica sends.
     const rows = await this.sql`
       INSERT INTO gateway_apps
-        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, created_at, last_used_at)
+        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, default_project, created_at, last_used_at)
       VALUES
         (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
-         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null},
+         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null}, ${a.defaultProject ?? null},
          ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
       ON CONFLICT (name) DO UPDATE SET
         owner = EXCLUDED.owner, namespace = EXCLUDED.namespace, provider = EXCLUDED.provider,
         style = EXCLUDED.style, target = EXCLUDED.target, models = EXCLUDED.models,
         daily_tokens = EXCLUDED.daily_tokens, reserve_percent = EXCLUDED.reserve_percent,
-        state = EXCLUDED.state, consumer = COALESCE(EXCLUDED.consumer, gateway_apps.consumer), created_at = EXCLUDED.created_at, last_used_at = EXCLUDED.last_used_at
+        state = EXCLUDED.state, consumer = COALESCE(EXCLUDED.consumer, gateway_apps.consumer),
+        default_project = EXCLUDED.default_project, created_at = EXCLUDED.created_at, last_used_at = EXCLUDED.last_used_at
       WHERE gateway_apps.state <> 'revoked'
       RETURNING name`;
     if (rows.length === 0) throw new AppRevokedError(a.name);
@@ -433,10 +437,10 @@ export class PgGatewayStore implements GatewayStore {
     // DO NOTHING: of two replicas that insert the same name at once, exactly one row is written and one caller sees true.
     const rows = await this.sql`
       INSERT INTO gateway_apps
-        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, created_at, last_used_at)
+        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, default_project, created_at, last_used_at)
       VALUES
         (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
-         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null},
+         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null}, ${a.defaultProject ?? null},
          ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
       ON CONFLICT (name) DO NOTHING
       RETURNING name`;

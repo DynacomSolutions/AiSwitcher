@@ -304,4 +304,41 @@ describe("/api/gateway/apps routes", () => {
     expect(seen).toEqual(['update billing {"reservePercent":50}', "rotate billing", "revoke billing"]);
     expect((await appWith({ peerAddress: "203.0.113.9" }).request("/api/gateway/apps", { headers })).status).toBe(401);
   });
+
+  test("defaultProject validates, persists, updates and clears via gateway apps API", async () => {
+    expect(parseGatewayAppPatch({ defaultProject: "Acme/App-One" })).toEqual({ defaultProject: "acme/app-one" });
+    expect(parseGatewayAppPatch({ defaultProject: null })).toEqual({ defaultProject: null });
+    expect(() => parseGatewayAppPatch({ defaultProject: "not-a-project" })).toThrow("defaultProject");
+    expect(() => parseGatewayAppPatch({ defaultProject: "acme/README.md" })).toThrow("defaultProject");
+    expect(() => parseGatewayAppPatch({ defaultProject: "acme/.data" })).toThrow("defaultProject");
+
+    let stored: Record<string, unknown> = {
+      name: "product-claude",
+      owner: "team",
+      namespace: "ns",
+      provider: "claude",
+      style: "anthropic",
+      target: { kind: "pool" },
+      state: "active",
+      tokens: [],
+    };
+    const { doFetch, calls } = fakeAdmin({
+      "GET /apps/product-claude": () => Response.json(stored),
+      "PUT /apps/product-claude": (body) => {
+        stored = { ...stored, ...(body as Record<string, unknown>) };
+        if (!("defaultProject" in (body as Record<string, unknown>))) delete stored.defaultProject;
+        return Response.json(stored);
+      },
+    });
+    const setRes = await updateGatewayApp("product-claude", { defaultProject: "acme/app-one" }, { admin: ADMIN, fetch: doFetch });
+    expect(setRes.defaultProject).toBe("acme/app-one");
+    expect((calls[1]!.body as Record<string, unknown>).defaultProject).toBe("acme/app-one");
+
+    const preservedRes = await updateGatewayApp("product-claude", { reservePercent: 70 }, { admin: ADMIN, fetch: doFetch });
+    expect(preservedRes.defaultProject).toBe("acme/app-one");
+    expect(preservedRes.reservePercent).toBe(70);
+
+    const clearedRes = await updateGatewayApp("product-claude", { defaultProject: null }, { admin: ADMIN, fetch: doFetch });
+    expect(clearedRes.defaultProject).toBeUndefined();
+  });
 });

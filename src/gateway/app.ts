@@ -814,7 +814,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       streamed,
       ...(inference && sessionKey ? { sessionKey } : {}),
       ...(client ? { client } : {}),
-      ...(project ? { project } : {}),
+      ...(project ?? validProjectLabel(app.defaultProject) ? { project: project ?? validProjectLabel(app.defaultProject) } : {}),
       ...(ttfbMs !== undefined ? { ttfbMs } : {}),
       ...(meta?.stopReason ? { stopReason: meta.stopReason } : {}),
       ...(meta ? { toolCalls: meta.toolCalls, ...(meta.toolNames.length > 0 ? { toolNames: meta.toolNames } : {}) } : {}),
@@ -1202,6 +1202,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // inspect only system/developer instructions, never user message text.
     if (body.kind === "buffered") project = systemProjectFromBody(body.bytes);
     else if (body.kind === "stream" && body.head) project = systemProjectFromHead(body.head);
+  }
+  if (project === undefined && app.defaultProject !== undefined) {
+    project = validProjectLabel(app.defaultProject);
   }
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
     deps.metrics.rejection(app.name, "model");
@@ -2020,7 +2023,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         ...(model !== undefined ? { model } : {}),
         ...(sessionKey ? { sessionKey } : {}),
         ...(client ? { client } : {}),
-        ...(project ? { project } : {}),
+        ...(project ?? validProjectLabel(app.defaultProject) ? { project: project ?? validProjectLabel(app.defaultProject) } : {}),
       });
     } catch {
       // Observation must never affect the response.

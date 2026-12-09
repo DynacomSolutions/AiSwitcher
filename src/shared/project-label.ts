@@ -19,6 +19,8 @@ export const PROJECT_SENT_ENV = "AIS_PROJECT_HEADER_VALUE";
 const ORG_SEGMENT = "(?!\\.)[A-Za-z0-9._-]{1,100}";
 const REPO_SEGMENT = "(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98})";
 const SHAPE = new RegExp(`^${ORG_SEGMENT}(?:/${ORG_SEGMENT})?/${REPO_SEGMENT}$`);
+const GARBAGE_REPO_SUFFIX = /\.(?:md|txt|patch|tf|git)$/u;
+const INTERNAL_DOT_REPOS = new Set([".git", ".data", ".claude", ".agents"]);
 
 /** The lower-case label when `value` has the shape `org/repo` (2 to 3 segments), else undefined. */
 export function validProjectLabel(value: unknown): string | undefined {
@@ -26,7 +28,15 @@ export function validProjectLabel(value: unknown): string | undefined {
   const text = value.trim();
   if (text.length > 310 || !SHAPE.test(text)) return undefined;
   const parts = text.split("/");
-  if (parts.some((part) => part === "..") || parts[parts.length - 1]!.toLowerCase() === ".git") return undefined;
+  const repo = parts[parts.length - 1]!.toLowerCase();
+  if (
+    parts.some((part) => part === "..") ||
+    repo.endsWith("-") ||
+    GARBAGE_REPO_SUFFIX.test(repo) ||
+    INTERNAL_DOT_REPOS.has(repo)
+  ) {
+    return undefined;
+  }
   return text.toLowerCase();
 }
 

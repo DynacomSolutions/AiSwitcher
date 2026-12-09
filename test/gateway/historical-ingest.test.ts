@@ -3077,4 +3077,149 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const pgStoreSrc = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
     expect(pgStoreSrc).toContain("0062_usage_historical_stream_reingest");
   });
+
+  test("console-side detected_project backfill attributes live post-cutoff org-root Claude and Codex (_) transcripts once and rewinds rollup", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+
+    const claudePlain = new TextEncoder().encode(
+      [
+        JSON.stringify({ timestamp: "2026-12-06T09:00:00.000Z", cwd: "/srv/repositories/acme", type: "user", message: { role: "user", content: "check repos" } }),
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/srv/repositories/acme/app-one/src/a.ts" } }] } }),
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/srv/repositories/acme/app-one/src/b.ts" } }] } }),
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/srv/repositories/acme/app-two/src/c.ts" } }] } }),
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/srv/repositories/acme/app-three/src/d.ts" } }] } }),
+      ].join("\n") + "\n",
+    );
+    const codexPlain = new TextEncoder().encode(
+      [
+        JSON.stringify({ timestamp: "2026-12-05T11:30:00.000Z", type: "session_meta", payload: { cwd: "/srv/repositories/acme" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/nazare-bff/src/index.ts" }) } }),
+      ].join("\n") + "\n",
+    );
+
+    const claudeSealed = await sealPart(claudePlain, recipient);
+    const codexSealed = await sealPart(codexPlain, recipient);
+    const objectMap = new Map<string, Uint8Array>([
+      ["live/claude-org-root.age", claudeSealed.stored],
+      ["live/codex-underscore.age", codexSealed.stored],
+    ]);
+    let s3Reads = 0;
+
+    const files = [
+      { id: "501", tool: "claude", project_key: "-srv-repositories-acme", shipped_bytes: claudePlain.byteLength, event_ts: "2026-12-06T09:00:00.000Z", detected_project: null as string | null, metadata_version: 1 },
+      { id: "502", tool: "codex", project_key: "_", shipped_bytes: codexPlain.byteLength, event_ts: "2026-12-05T11:30:00.000Z", detected_project: null as string | null, metadata_version: 0 },
+      { id: "503", tool: "claude", project_key: "-srv-repositories-acme-app-one", shipped_bytes: 128, event_ts: "2026-12-06T10:00:00.000Z", detected_project: null as string | null, metadata_version: 1 },
+    ];
+    const rewound: { target: string | null } = { target: null };
+
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
+        const text = strings.join("?");
+        if (text.includes("FROM ais_transcript_file f")) return [];
+        if (text.includes("FROM gateway_usage_history")) return [];
+        if (text.includes("FROM ais_transcript_file tf")) {
+          return files
+            .filter((f) => !f.detected_project && f.metadata_version < 2)
+            .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) {
+          return [{ project: "acme/app-one" }, { project: "acme/nazare-bff" }];
+        }
+        if (text.includes("FROM ais_transcript_part")) {
+          return [
+            {
+              file_id: "501",
+              start_offset: 0,
+              end_offset: claudePlain.byteLength,
+              plain_bytes: claudePlain.byteLength,
+              object_bytes: claudeSealed.stored.byteLength,
+              sha256: sha256Hex(claudePlain),
+              stored_sha256: claudeSealed.storedSha256,
+              encrypted: true,
+              object_key: "live/claude-org-root.age",
+            },
+            {
+              file_id: "502",
+              start_offset: 0,
+              end_offset: codexPlain.byteLength,
+              plain_bytes: codexPlain.byteLength,
+              object_bytes: codexSealed.stored.byteLength,
+              sha256: sha256Hex(codexPlain),
+              stored_sha256: codexSealed.storedSha256,
+              encrypted: true,
+              object_key: "live/codex-underscore.age",
+            },
+          ];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("UPDATE ais_transcript_file")) {
+          if (text.includes("SET detected_project")) {
+            const [proj, ver, id] = values as [string, number, string];
+            const row = files.find((f) => f.id === String(id));
+            if (row) {
+              row.detected_project = proj;
+              row.metadata_version = Math.max(row.metadata_version, Number(ver));
+            }
+          } else {
+            const [ver, id] = values as [number, string];
+            const row = files.find((f) => f.id === String(id));
+            if (row) row.metadata_version = Math.max(row.metadata_version, Number(ver));
+          }
+          return [];
+        }
+        if (text.includes("UPDATE gateway_usage_projects_state")) {
+          rewound.target = String(values[0]);
+          return [];
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const archive = {
+      objects: {
+        get: async (k: string) => {
+          s3Reads += 1;
+          return objectMap.get(k);
+        },
+      },
+      ageIdentity,
+    };
+
+    const first = await ingestHistoricalUsageBatch(makeSql(), { archive });
+    expect(first.detectedProjectsBackfilled).toBe(2);
+    expect(s3Reads).toBe(2); // File 503 decoded directly and skipped S3 reads.
+    expect(files.find((f) => f.id === "501")!.detected_project).toBe("acme/app-one");
+    expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/nazare-bff");
+    expect(files.every((f) => f.metadata_version === 2)).toBe(true);
+    expect(rewound.target).toBe("2026-12-05T11:30:00.000Z");
+
+    // Second pass runs once per file: zero additional S3 reads.
+    const second = await ingestHistoricalUsageBatch(makeSql(), { archive });
+    expect(second.detectedProjectsBackfilled).toBeUndefined();
+    expect(s3Reads).toBe(2);
+  });
+
+  test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {
+    const mig = await Bun.file(
+      new URL("../../src/gateway/migrations/0063_gateway_apps_default_project.sql", import.meta.url),
+    ).text();
+    expect(mig).toContain("ALTER TABLE gateway_apps");
+    expect(mig).toContain("ADD COLUMN IF NOT EXISTS default_project text");
+    expect(mig).toContain("UPDATE gateway_usage_projects_state");
+
+    const pgStoreSrc = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
+    expect(pgStoreSrc).toContain("0063_gateway_apps_default_project");
+  });
 });
