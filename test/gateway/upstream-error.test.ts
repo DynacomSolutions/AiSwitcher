@@ -13,6 +13,16 @@ describe("summariseUpstreamError", () => {
     expect(of({ detail: { code: "deactivated_workspace", message: "no access" } })).toEqual({ code: "deactivated_workspace", message: "no access" });
     expect(of({ error: "MissingSessionID" })).toEqual({ message: "MissingSessionID" });
     expect(of({ code: 1113, message: "Insufficient balance" })).toEqual({ code: "1113", message: "Insufficient balance" });
+    expect(of({ error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" } })).toEqual({ code: "404", message: "Requested entity was not found." });
+    expect(of([{ error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" } }])).toEqual({ code: "404", message: "Requested entity was not found." });
+  });
+
+  test("redacts links and credentials inside array-wrapped Google error envelopes", () => {
+    const link = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt";
+    expect(of([{ error: { code: 404, message: `Requested entity was not found at ${link} for Bearer SYNTHETIC_FIXTURE.token`, status: "NOT_FOUND" } }])).toEqual({
+      code: "404",
+      message: "Requested entity was not found at <link> for Bearer [redacted]",
+    });
   });
 
   test("reads an error sent as an event stream", () => {

@@ -81,7 +81,8 @@ function parseBody(raw: string): unknown {
 export function summariseUpstreamError(bytes: Uint8Array): UpstreamErrorSummary | undefined {
   if (bytes.length === 0) return undefined;
   const raw = new TextDecoder().decode(bytes);
-  const top = record(parseBody(raw));
+  const parsed = parseBody(raw);
+  const top = record(Array.isArray(parsed) ? parsed[0] : parsed);
   if (top) return summariseErrorJson(top);
   // Not JSON: an edge's HTML page or plain text. Tags go, the words stay.
   const plain = redactText(redactLinks(raw.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " ")));
