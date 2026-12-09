@@ -9,6 +9,7 @@
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 //   subq:          `t3-subq-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./subq.ts`); display name `<Identity> (SubQ)`
 //   localllm:      `t3-localllm-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./localllm.ts`); display name `<Identity> (Local LLM)`
+//   basalt:        `t3-basalt-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./basalt.ts`); display name `<Identity> (Basalt)`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 import { GATEWAY_PROVIDERS, type GatewayProvider } from "../../gateway/types.ts";
@@ -31,7 +32,7 @@ export interface GatewayApp {
   models?: readonly string[];
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity" | "opencode-subq" | "opencode-localllm";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity" | "opencode-subq" | "opencode-localllm" | "opencode-basalt";
 
 /** T3 Code provider driver written into settings.json. */
 export type T3DriverName = "claudeAgent" | "codex" | "antigravity" | "grok" | "opencode" | "acpRegistry";
@@ -169,6 +170,10 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
   localllm: {
     label: "Local LLM",
     kinds: [{ kind: "opencode-localllm", suffix: "", driver: "acpRegistry" }],
+  },
+  basalt: {
+    label: "Basalt",
+    kinds: [{ kind: "opencode-basalt", suffix: "", driver: "acpRegistry" }],
   },
 };
 

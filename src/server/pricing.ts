@@ -87,6 +87,7 @@ const CORE_PROVIDERS: readonly string[] = [
   "subq",
   "bedrock",
   "localllm",
+  "basalt",
 ];
 
 const PROVIDER_ALIASES: Record<string, string> = {
@@ -444,16 +445,16 @@ export function buildPricingResponse(
       }
     }
 
-    if (provider === "localllm") {
+    if (provider === "localllm" || provider === "basalt") {
       setRow({
         model,
-        provider: "localllm",
+        provider,
         inputPer1M: 0,
         outputPer1M: 0,
         cacheReadPer1M: 0,
         cacheWritePer1M: 0,
         source: "fallback",
-        vendor: "Local LLM",
+        vendor: provider === "basalt" ? "Basalt" : "Local LLM",
         note: "Cluster-local model ($0 per token).",
       });
       continue;

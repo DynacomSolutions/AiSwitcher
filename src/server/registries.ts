@@ -31,6 +31,7 @@ import { BEDROCK_PROVIDER } from "../identities/bedrock-key.ts";
 import { GROKBUILD_PROVIDER } from "../identities/grokbuild-key.ts";
 import { SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { LOCALLLM_PROVIDER } from "../gateway/providers/localllm.ts";
+import { BASALT_PROVIDER } from "../gateway/providers/basalt.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
 import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
 
@@ -117,6 +118,8 @@ export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
   },
   // Local LLM: env-configured cluster service; exposes a synthetic "cluster" identity when AIS_LOCAL_LLM_URL is set.
   localllm: async () => ({ path: "", file: await loadRegistryFor(LOCALLLM_PROVIDER) }),
+  // Basalt: cluster-internal Basalt service; exposes a synthetic "cluster" identity while enabled.
+  basalt: async () => ({ path: "", file: await loadRegistryFor(BASALT_PROVIDER) }),
 };
 
 /** The providers of the gateway list that have no tool config, in gateway order. */

@@ -732,7 +732,7 @@ export class UsageTap {
  * providers use the chat list prices with separate cache rates.
  */
 export function estimateCost(provider: GatewayProvider, c: UsageCounts): number | undefined {
-  if (provider === "localllm") return 0;
+  if (provider === "localllm" || provider === "basalt") return 0;
   if (!c.model) return undefined;
   if (provider === "zai" && isUnknownZaiClaudeModel(c.model)) return undefined;
   // A Claude name sent to Z.ai or Kimi is what the client sent, not what ran: price the model the route serves (routeUpstreamModel).

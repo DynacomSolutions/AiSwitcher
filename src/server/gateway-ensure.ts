@@ -16,6 +16,7 @@ import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
 import { readSubqKey, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { LOCALLLM_PROVIDER, localLlmEnabled } from "../gateway/providers/localllm.ts";
+import { BASALT_PROVIDER, basaltEnabled } from "../gateway/providers/basalt.ts";
 import { loadRegistryFor } from "../gateway/credentials.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { PRODUCT_APP_OWNER } from "./gateway-product-apps.ts";
@@ -92,6 +93,8 @@ export const ENSURE_PROVIDERS: Record<string, { style: string }> = {
   subq: { style: "openai" },
   // Local LLM (8 Dec 2026): env-configured cluster service (`AIS_LOCAL_LLM_URL`). Ensures the OpenAI-style pool app while active.
   localllm: { style: "openai" },
+  // Basalt (9 Dec 2026): cluster-internal Basalt service (`AIS_BASALT_UPSTREAM`, defaults to in-cluster Service). Ensures the OpenAI-style pool app while active.
+  basalt: { style: "openai" },
 };
 
 export interface ProviderCandidates {
@@ -177,6 +180,14 @@ export async function localllmCandidates(env: Record<string, string | undefined>
 }
 
 /**
+ * Basalt eligibility: active whenever `basaltEnabled(env)` is true (defaulting to the in-cluster Basalt Service unless
+ * `AIS_BASALT_UPSTREAM` is explicitly empty). Exposes only the pool app (`agents-basalt`, which T3 sync plans as `t3-basalt-pool`).
+ */
+export async function basaltCandidates(env: Record<string, string | undefined> = process.env): Promise<ProviderCandidates> {
+  return { pins: [], pool: basaltEnabled(env) };
+}
+
+/**
  * Default eligibility: the same rules each provider already uses elsewhere. A claude or codex identity is eligible when it is live
  * (not retired, not a swap pool), holds a refreshable login in the member store and that login is not marked revoked
  * (login-revoked.json). A pool app needs at least one such live, signed-in member, by the same rule the gateway uses for the pool
@@ -185,6 +196,7 @@ export async function localllmCandidates(env: Record<string, string | undefined>
 export async function defaultCandidates(provider: string, over: { root?: string; registryPath?: string; gatewayRegistry?: GatewayRegistryDeps; env?: Record<string, string | undefined> } = {}): Promise<ProviderCandidates> {
   if (provider === SUBQ_PROVIDER) return subqCandidates(over.root, over.registryPath, over.gatewayRegistry);
   if (provider === LOCALLLM_PROVIDER) return localllmCandidates(over.env);
+  if (provider === BASALT_PROVIDER) return basaltCandidates(over.env);
   const root = over.root ?? memberStoreRoot();
   if (provider === "gemini") return geminiCandidates(root, over.registryPath ? [over.registryPath] : undefined);
   const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[provider];
@@ -459,18 +471,22 @@ export class GatewayAppsEnsurer {
     };
     const subqFromStore = !this.deps.candidates && (await gatewayModeActive(gw));
     const localllmActive = !this.deps.candidates && localLlmEnabled(this.deps.env ?? process.env);
+    const basaltActive = !this.deps.candidates && basaltEnabled(this.deps.env ?? process.env);
     const missingMemberStore = !this.deps.candidates && !existsSync(memberStoreRoot());
     // No member store means no disk-backed login can be seen: say so once, not once per provider.
-    // In gateway mode, SubQ reads directly from the PostgreSQL store and Local LLM reads from AIS_LOCAL_LLM_URL.
-    const skipMemberStoreWarning = (subqFromStore && scope.provider === SUBQ_PROVIDER) || (localllmActive && scope.provider === LOCALLLM_PROVIDER);
+    // In gateway mode, SubQ reads directly from the PostgreSQL store, Local LLM reads from AIS_LOCAL_LLM_URL, and Basalt reads from AIS_BASALT_UPSTREAM.
+    const skipMemberStoreWarning =
+      (subqFromStore && scope.provider === SUBQ_PROVIDER) ||
+      (localllmActive && scope.provider === LOCALLLM_PROVIDER) ||
+      (basaltActive && scope.provider === BASALT_PROVIDER);
     if (missingMemberStore && !skipMemberStoreWarning) {
       result.failed.push({ provider: ALL_PROVIDERS, target: { kind: "pool" }, reason: "the gateway member store is missing in this console's home, so no login can be seen and no app is created" });
-      if (!subqFromStore && !localllmActive) return result;
+      if (!subqFromStore && !localllmActive && !basaltActive) return result;
     }
 
     for (const provider of Object.keys(ENSURE_PROVIDERS)) {
       if (scope.provider !== undefined && scope.provider !== provider) continue;
-      if (missingMemberStore && provider !== SUBQ_PROVIDER && provider !== LOCALLLM_PROVIDER) continue;
+      if (missingMemberStore && provider !== SUBQ_PROVIDER && provider !== LOCALLLM_PROVIDER && provider !== BASALT_PROVIDER) continue;
       let cand: ProviderCandidates;
       try {
         cand = await (this.deps.candidates ?? ((p: string) => defaultCandidates(p, { gatewayRegistry: gw, ...(this.deps.env ? { env: this.deps.env } : {}) })))(provider);

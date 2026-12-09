@@ -53,6 +53,7 @@ import {
 } from "../identities/grokbuild-key.ts";
 import { adapterFor } from "./providers/index.ts";
 import { LOCALLLM_CLUSTER_IDENTITY, LOCALLLM_PROVIDER, localLlmBase, localLlmEnabled } from "./providers/localllm.ts";
+import { BASALT_CLUSTER_IDENTITY, BASALT_PROVIDER, basaltBase, basaltEnabled } from "./providers/basalt.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 
@@ -134,6 +135,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `set the Grok Build API key of "${identity}" again on the console Auth page`;
     case "localllm":
       return `set AIS_LOCAL_LLM_URL in the gateway environment`;
+    case "basalt":
+      return `set AIS_BASALT_UPSTREAM in the gateway environment (or unset it to use the cluster default)`;
   }
 }
 
@@ -158,7 +161,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock" | "grokbuild" | "localllm">, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock" | "grokbuild" | "localllm" | "basalt">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -186,6 +189,13 @@ export async function loadRegistryFor(provider: GatewayProvider, root: string = 
     return {
       version: 1,
       identities: localLlmEnabled() ? [{ name: LOCALLLM_CLUSTER_IDENTITY, label: "Cluster", configDir: "" }] : [],
+    };
+  }
+  // Basalt is env-configured (defaulting to the in-cluster Service): exposes one synthetic active identity ("cluster").
+  if (provider === BASALT_PROVIDER) {
+    return {
+      version: 1,
+      identities: basaltEnabled() ? [{ name: BASALT_CLUSTER_IDENTITY, label: "Cluster", configDir: "" }] : [],
     };
   }
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
@@ -286,7 +296,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
   if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE), join(dir, GEMINI_BLOCKED_FILE)];
   if (provider === "bedrock") return [join(dir, BEDROCK_KEY_FILE)];
   if (provider === GROKBUILD_PROVIDER) return [join(dir, GROKBUILD_KEY_FILE)];
-  if (provider === LOCALLLM_PROVIDER) return [];
+  if (provider === LOCALLLM_PROVIDER || provider === BASALT_PROVIDER) return [];
   return [primaryFile(provider, dir)];
 }
 
@@ -298,6 +308,7 @@ const OAUTH_PROVIDERS: ReadonlySet<GatewayProvider> = new Set(["claude", "codex"
  */
 async function mtimeSignature(provider: GatewayProvider, id: Identity, registry?: string): Promise<string | undefined> {
   if (provider === LOCALLLM_PROVIDER) return localLlmBase() || undefined;
+  if (provider === BASALT_PROVIDER) return basaltBase() || undefined;
   const files = OAUTH_PROVIDERS.has(provider)
     ? await effectiveGrantPaths(provider as RefreshableTool, id, { claudeRegistryPath: registry }).catch(() => watchedFiles(provider, id.configDir))
     : watchedFiles(provider, id.configDir);
@@ -311,7 +322,7 @@ async function mtimeSignature(provider: GatewayProvider, id: Identity, registry?
  * The start-up set-aside (home-mirror.ts) must cover each of them; test/gateway/reader-files-set-aside.test.ts walks this list.
  */
 export function readerLoginFiles(provider: GatewayProvider, dir: string): string[] {
-  if (provider === LOCALLLM_PROVIDER) return [];
+  if (provider === LOCALLLM_PROVIDER || provider === BASALT_PROVIDER) return [];
   return [...new Set([primaryFile(provider, dir), ...watchedFiles(provider, dir)])];
 }
 
@@ -337,6 +348,7 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
     case "grokbuild":
       return join(dir, GROKBUILD_KEY_FILE);
     case "localllm":
+    case "basalt":
       return "";
   }
 }
@@ -407,6 +419,8 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
     }
     case "localllm":
       return localLlmEnabled() ? { identity, accessToken: "" } : undefined;
+    case "basalt":
+      return basaltEnabled() ? { identity, accessToken: "" } : undefined;
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;
       if (nonEmpty(v2)) return { identity, accessToken: v2 };

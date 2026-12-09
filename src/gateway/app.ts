@@ -1745,7 +1745,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const injectFlag = process.env.AIS_GATEWAY_STREAM_USAGE_INJECT;
   const encoding = req.headers.get("content-encoding")?.trim().toLowerCase();
   const injectUsage = (injectFlag === "1" || injectFlag === "true") && route === undefined &&
-    (app.provider === "subq" || app.provider === "kimi" || app.provider === "localllm") && style === "openai" &&
+    (app.provider === "subq" || app.provider === "kimi" || app.provider === "localllm" || app.provider === "basalt") && style === "openai" &&
     req.method === "POST" && /^(?:\/v1)?\/chat\/completions\/?$/.test(rest) && (!encoding || encoding === "identity");
   let outgoingUsage = injectUsage && body.kind === "buffered" ? streamUsage(body.bytes, true) : undefined;
 

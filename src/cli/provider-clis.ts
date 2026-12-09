@@ -82,6 +82,8 @@ export const PROVIDER_CLIS: Record<GatewayProvider, readonly ProviderCli[]> = {
   grokbuild: [{ binary: "grok", upgradeTool: "grok", roles: ["wrapper"], pin: { kind: "latest", source: "xai-stable-channel" }, podArgs: { version: "GROK_VERSION" } }],
   // Local LLM ships no CLI of its own: OpenCode carries it, and the T3 instance `t3-localllm-<x>` runs OpenCode ACP (role `t3`).
   localllm: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: { version: "OPENCODE_VERSION" } }],
+  // Basalt ships no CLI of its own: OpenCode carries it, and the T3 instance `t3-basalt-<x>` runs OpenCode ACP (role `t3`).
+  basalt: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: { version: "OPENCODE_VERSION" } }],
   // The Gemini CLI is deprecated: the Antigravity CLI (`agy`) is the Gemini client (docs/agents/gateway.md, "Gemini").
   gemini: [
     {
@@ -106,6 +108,7 @@ export const T3_KIND_BINARIES: Record<InstanceKind, readonly string[]> = {
   antigravity: ["agy"],
   "opencode-subq": ["opencode"],
   "opencode-localllm": ["opencode"],
+  "opencode-basalt": ["opencode"],
 };
 
 /** The shape of `cli-pins.json` (and of `ais upgrade --pins`, which adds `installed` for the `latest` pins). */
