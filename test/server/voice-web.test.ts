@@ -138,6 +138,76 @@ describe("voice web search", () => {
       searchVoiceWeb({ query: "ok", timeRange: "decade" as never }, { env: {}, ha: true }),
     ).rejects.toThrow(HttpError);
   });
+
+  test("supports categories=images, returns safe https imageUrl/thumbnailUrl, and filters unsafe image URLs", async () => {
+    const requestedUrls: string[] = [];
+    const rfc1918A = [10, 0, 0, 1].join(".");
+    const mockFetch = (async (input: string | URL) => {
+      requestedUrls.push(String(input));
+      return Response.json({
+        results: [
+          {
+            title: "Mountain Lake",
+            url: "https://example.com/gallery/lake",
+            img_src: "https://images.example.com/photos/lake.jpg",
+            thumbnail_src: "https://thumbs.example.com/photos/lake-sm.jpg",
+            content: "Scenic alpine lake",
+            engine: "unsplash",
+          },
+          {
+            title: "Unsafe image links",
+            url: "https://example.org/post/2",
+            img_src: "javascript:alert(1)",
+            thumbnail_src: `https://${rfc1918A}/thumb.png`,
+            content: "Has unsafe image URLs that must be stripped",
+          },
+          {
+            title: "HTTP and data image links",
+            url: "https://example.net/post/3",
+            img_src: "http://images.example.net/insecure.jpg",
+            thumbnail_src: "data:image/png;base64,AAAA",
+            content: "Non-https image URLs must be stripped",
+          },
+          {
+            title: "Image without page url",
+            img_src: "https://images.example.org/direct.webp",
+            thumbnail_src: "https://api.default.svc.cluster.local/thumb.webp",
+            content: "Direct image result",
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const result = await searchVoiceWeb(
+      { query: "mountain lake", categories: "images", maxResults: 8 },
+      { fetch: mockFetch, ha: true, env: {} },
+    );
+
+    expect(requestedUrls).toHaveLength(1);
+    expect(new URL(requestedUrls[0]!).searchParams.get("categories")).toBe("images");
+    expect(result.results).toHaveLength(4);
+
+    expect(result.results[0]).toEqual({
+      title: "Mountain Lake",
+      url: "https://example.com/gallery/lake",
+      snippet: "Scenic alpine lake",
+      engine: "unsplash",
+      imageUrl: "https://images.example.com/photos/lake.jpg",
+      thumbnailUrl: "https://thumbs.example.com/photos/lake-sm.jpg",
+    });
+
+    expect(result.results[1]!.url).toBe("https://example.org/post/2");
+    expect(result.results[1]!.imageUrl).toBeUndefined();
+    expect(result.results[1]!.thumbnailUrl).toBeUndefined();
+
+    expect(result.results[2]!.url).toBe("https://example.net/post/3");
+    expect(result.results[2]!.imageUrl).toBeUndefined();
+    expect(result.results[2]!.thumbnailUrl).toBeUndefined();
+
+    expect(result.results[3]!.url).toBe("https://images.example.org/direct.webp");
+    expect(result.results[3]!.imageUrl).toBe("https://images.example.org/direct.webp");
+    expect(result.results[3]!.thumbnailUrl).toBeUndefined();
+  });
 });
 
 describe("voice web fetch SSRF protection and parsing", () => {

@@ -3,6 +3,8 @@ import {
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
+  CREATE_THREAD_TOOL,
+  RENDER_UI_TOOL,
   VOICE_ROOM_TOOLS,
   WEB_FETCH_TOOL,
   WEB_SEARCH_TOOL,
@@ -177,6 +179,10 @@ describe("voice web tool declarations across all providers", () => {
     expect(names).toContain("web_search");
     expect(names).toContain("web_fetch");
     expect(WEB_SEARCH_TOOL.parameters.required).toEqual(["query"]);
+    expect(WEB_SEARCH_TOOL.parameters.properties.categories?.enum).toEqual(["general", "news", "images"]);
+    expect(RENDER_UI_TOOL.description).toContain("links");
+    expect(RENDER_UI_TOOL.description).toContain("images");
+    expect(CREATE_THREAD_TOOL.parameters.required).toEqual(["title"]);
     expect(WEB_FETCH_TOOL.parameters.required).toEqual(["url"]);
 
     const codexUpdate = buildCodexSessionUpdate({
@@ -209,6 +215,9 @@ describe("voice web tool declarations across all providers", () => {
     });
     expect(prompt).toContain("web_search");
     expect(prompt).toContain("web_fetch");
+    expect(prompt).toContain('categories="images"');
+    expect(prompt).toContain("render_ui");
+    expect(prompt).toContain("NEVER spell out URLs aloud");
   });
 
   test("executes web_search and web_fetch for Grok Realtime and Gemini StreamVoice and emits status entries", async () => {
@@ -240,7 +249,7 @@ describe("voice web tool declarations across all providers", () => {
         return { session };
       },
       exchangeVoiceCodexOffer: async () => ({ sdp: "", app: "agents-codex", model: "gpt-realtime-1.5", voice: "alloy" }),
-      voiceWebSearch: async (body: { query: string; categories?: "general" | "news"; timeRange?: "day" | "week" | "month" | "year"; maxResults?: number }) => {
+      voiceWebSearch: async (body: { query: string; categories?: "general" | "news" | "images"; timeRange?: "day" | "week" | "month" | "year"; maxResults?: number }) => {
         searchCalls.push(body as unknown as Record<string, unknown>);
         return {
           query: body.query,
@@ -250,6 +259,12 @@ describe("voice web tool declarations across all providers", () => {
               url: "https://example.com/ai-news",
               snippet: "A concise summary of the latest news.",
               publishedDate: "2026-12-09",
+              ...(body.categories === "images"
+                ? {
+                    imageUrl: "https://images.example.com/ai.jpg",
+                    thumbnailUrl: "https://thumbs.example.com/ai-sm.jpg",
+                  }
+                : {}),
             },
           ],
         };
@@ -326,6 +341,26 @@ describe("voice web tool declarations across all providers", () => {
     expect(grokOutput.ok).toBe(true);
     expect(grokOutput.resultCount).toBe(1);
     expect(grokOutput.results[0]!.source).toBe("example.com");
+
+    // Image search forwards categories="images" and returns imageUrl / thumbnailUrl
+    grokWs.emitMessage({
+      type: "response.function_call_arguments.done",
+      call_id: "call-img-1",
+      name: "web_search",
+      arguments: JSON.stringify({ query: "alpine lake", categories: "images" }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(searchCalls[1]).toEqual({ query: "alpine lake", categories: "images" });
+    const imgToolOutputFrame = grokWs.sent
+      .map((s) => JSON.parse(s) as Record<string, unknown>)
+      .find((m) => m.type === "conversation.item.create" && (m.item as Record<string, unknown>)?.call_id === "call-img-1");
+    const imgOutput = JSON.parse((imgToolOutputFrame!.item as { output: string }).output) as {
+      ok: boolean;
+      results: Array<{ imageUrl?: string; thumbnailUrl?: string }>;
+    };
+    expect(imgOutput.ok).toBe(true);
+    expect(imgOutput.results[0]!.imageUrl).toBe("https://images.example.com/ai.jpg");
+    expect(imgOutput.results[0]!.thumbnailUrl).toBe("https://thumbs.example.com/ai-sm.jpg");
 
     // Now test Gemini StreamVoice setup declarations and web_fetch tool call
     const geminiAgent: VoiceAgentSlot = {

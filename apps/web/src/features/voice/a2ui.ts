@@ -4,9 +4,10 @@
  *
  * Security invariants:
  * - Only allows the explicit declarative component catalog:
- *   `card`, `text`, `metrics`, `table`, `checklist`, `code`, `actions`.
+ *   `card`, `text`, `metrics`, `table`, `checklist`, `code`, `actions`, `links`, `images`.
  * - Rejects raw HTML/script/event-handler/javascript: payloads in all strings.
  * - Enforces strict payload byte size, nesting depth, and item count ceilings.
+ * - Validates link and image URLs strictly as public HTTP(S) / HTTPS URLs.
  * - Never renders HTML via `dangerouslySetInnerHTML`.
  */
 
@@ -16,6 +17,7 @@ export const A2UI_MAX_COMPONENTS = 40;
 export const A2UI_MAX_TEXT_CHARS = 4_000;
 export const A2UI_MAX_CODE_CHARS = 12_000;
 export const A2UI_MAX_LABEL_CHARS = 240;
+export const A2UI_MAX_URL_CHARS = 2_048;
 export const A2UI_MAX_TABLE_COLS = 12;
 export const A2UI_MAX_TABLE_ROWS = 50;
 export const A2UI_MAX_LIST_ITEMS = 20;
@@ -74,6 +76,29 @@ export interface A2UIActionsComponent {
   items: A2UIActionItem[];
 }
 
+export interface A2UILinkItem {
+  label: string;
+  url: string;
+  description?: string;
+}
+
+export interface A2UILinksComponent {
+  type: "links";
+  items: A2UILinkItem[];
+}
+
+export interface A2UIImageItem {
+  url: string;
+  alt: string;
+  caption?: string;
+  sourceUrl?: string;
+}
+
+export interface A2UIImagesComponent {
+  type: "images";
+  items: A2UIImageItem[];
+}
+
 export interface A2UICardComponent {
   type: "card";
   title: string;
@@ -88,7 +113,9 @@ export type A2UIComponent =
   | A2UITableComponent
   | A2UIChecklistComponent
   | A2UICodeComponent
-  | A2UIActionsComponent;
+  | A2UIActionsComponent
+  | A2UILinksComponent
+  | A2UIImagesComponent;
 
 export interface A2UISurface {
   surfaceId: string;
@@ -128,6 +155,152 @@ const UNSAFE_HTML_PATTERNS: readonly RegExp[] = [
 
 const VALID_TEXT_TONES = new Set<A2UITextTone>(["default", "muted", "accent", "warning"]);
 const VALID_ACTION_VARIANTS = new Set<A2UIActionVariant>(["primary", "secondary", "ghost", "danger"]);
+
+const BLOCKED_URL_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".home.arpa",
+  ".cluster.local",
+  ".svc.cluster.local",
+  ".localdomain",
+  ".lan",
+  ".home",
+  ".corp",
+];
+
+export function sanitizePublicA2UIUrl(
+  raw: unknown,
+  opts: { requireHttps: boolean },
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > A2UI_MAX_URL_CHARS || trimmed.includes("\x00")) return undefined;
+  if (containsUnsafeHtmlOrScript(trimmed)) return undefined;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+
+  if (opts.requireHttps) {
+    if (parsed.protocol !== "https:") return undefined;
+  } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return undefined;
+  }
+
+  if (parsed.username || parsed.password) return undefined;
+  if (
+    parsed.port !== "" &&
+    !(parsed.protocol === "http:" && parsed.port === "80") &&
+    !(parsed.protocol === "https:" && parsed.port === "443")
+  ) {
+    return undefined;
+  }
+
+  const bareHost = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!bareHost || bareHost.includes("..") || /[\s\x00-\x1f\x7f]/.test(bareHost)) return undefined;
+  if (bareHost.includes(":") || /^\d+(?:\.\d+)*$/.test(bareHost) || /^0x[0-9a-f]+$/i.test(bareHost)) {
+    return undefined;
+  }
+  if (bareHost === "localhost" || !bareHost.includes(".")) return undefined;
+  for (const suffix of BLOCKED_URL_HOST_SUFFIXES) {
+    if (bareHost.endsWith(suffix)) return undefined;
+  }
+  const labels = bareHost.split(".");
+  const tld = labels[labels.length - 1] ?? "";
+  if (!tld || /^\d+$/.test(tld)) return undefined;
+
+  return parsed.href;
+}
+
+function validatePublicUrlField(
+  raw: unknown,
+  label: string,
+  opts: { requireHttps: boolean; required?: boolean },
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim().length === 0)) {
+    if (opts.required) {
+      return { ok: false, error: `"${label}" is required` };
+    }
+    return { ok: true, value: "" };
+  }
+  const safe = sanitizePublicA2UIUrl(raw, { requireHttps: opts.requireHttps });
+  if (!safe) {
+    return {
+      ok: false,
+      error: opts.requireHttps
+        ? `"${label}" must be a valid public https:// URL`
+        : `"${label}" must be a valid public http:// or https:// URL`,
+    };
+  }
+  return { ok: true, value: safe };
+}
+
+export type TextLinkSegment =
+  | { type: "text"; value: string }
+  | { type: "link"; value: string; href: string };
+
+const INLINE_HTTPS_URL_RE = /https:\/\/[^\s<>"'`]+/gi;
+
+function trimTrailingUrlPunctuation(raw: string): { url: string; trailing: string } {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (ch === "." || ch === "," || ch === "!" || ch === "?" || ch === ";" || ch === ":") {
+      end -= 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const open = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const slice = raw.slice(0, end);
+      let opens = 0;
+      let closes = 0;
+      for (let i = 0; i < slice.length; i++) {
+        if (slice[i] === open) opens += 1;
+        else if (slice[i] === ch) closes += 1;
+      }
+      if (closes > opens) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return { url: raw.slice(0, end), trailing: raw.slice(end) };
+}
+
+/**
+ * Splits plain text into safe text and link segments for inline `https://` URLs.
+ * Only valid public `https://` URLs are converted to link segments.
+ */
+export function splitTextWithLinks(text: string): TextLinkSegment[] {
+  if (!text) return [];
+  const segments: TextLinkSegment[] = [];
+  let cursor = 0;
+  INLINE_HTTPS_URL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = INLINE_HTTPS_URL_RE.exec(text);
+  while (match !== null) {
+    const start = match.index;
+    const rawMatch = match[0];
+    const { url, trailing } = trimTrailingUrlPunctuation(rawMatch);
+    const safeHref = sanitizePublicA2UIUrl(url, { requireHttps: true });
+    if (safeHref) {
+      if (start > cursor) {
+        segments.push({ type: "text", value: text.slice(cursor, start) });
+      }
+      segments.push({ type: "link", value: url, href: safeHref });
+      cursor = start + rawMatch.length - trailing.length;
+    }
+    match = INLINE_HTTPS_URL_RE.exec(text);
+  }
+  if (cursor < text.length) {
+    segments.push({ type: "text", value: text.slice(cursor) });
+  }
+  return segments;
+}
 
 export function containsUnsafeHtmlOrScript(value: string): boolean {
   return UNSAFE_HTML_PATTERNS.some((re) => re.test(value));
@@ -399,6 +572,86 @@ function validateComponent(
         });
       }
       return { ok: true, component: { type: "actions", items } };
+    }
+
+    case "links": {
+      if (!Array.isArray(obj.items) || obj.items.length === 0) {
+        return { ok: false, error: 'links component requires a non-empty "items" array' };
+      }
+      if (obj.items.length > A2UI_MAX_LIST_ITEMS) {
+        return { ok: false, error: `links items exceed maximum (${A2UI_MAX_LIST_ITEMS})` };
+      }
+      const items: A2UILinkItem[] = [];
+      for (const rawItem of obj.items) {
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+          return { ok: false, error: "links item must be an object" };
+        }
+        const rec = rawItem as Record<string, unknown>;
+        const labelRes = validateSafeString(rec.label ?? rec.title, "links.item.label", {
+          maxLen: A2UI_MAX_LABEL_CHARS,
+          required: true,
+        });
+        if (!labelRes.ok) return labelRes;
+        const urlRes = validatePublicUrlField(rec.url, "links.item.url", {
+          requireHttps: false,
+          required: true,
+        });
+        if (!urlRes.ok) return urlRes;
+        const descRes = validateSafeString(rec.description, "links.item.description", {
+          maxLen: A2UI_MAX_LABEL_CHARS,
+          required: false,
+        });
+        if (!descRes.ok) return descRes;
+        items.push({
+          label: labelRes.value,
+          url: urlRes.value,
+          ...(descRes.value ? { description: descRes.value } : {}),
+        });
+      }
+      return { ok: true, component: { type: "links", items } };
+    }
+
+    case "images": {
+      if (!Array.isArray(obj.items) || obj.items.length === 0) {
+        return { ok: false, error: 'images component requires a non-empty "items" array' };
+      }
+      if (obj.items.length > A2UI_MAX_LIST_ITEMS) {
+        return { ok: false, error: `images items exceed maximum (${A2UI_MAX_LIST_ITEMS})` };
+      }
+      const items: A2UIImageItem[] = [];
+      for (const rawItem of obj.items) {
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+          return { ok: false, error: "images item must be an object" };
+        }
+        const rec = rawItem as Record<string, unknown>;
+        const urlRes = validatePublicUrlField(rec.url, "images.item.url", {
+          requireHttps: true,
+          required: true,
+        });
+        if (!urlRes.ok) return urlRes;
+        const altRes = validateSafeString(rec.alt, "images.item.alt", {
+          maxLen: A2UI_MAX_LABEL_CHARS,
+          required: true,
+        });
+        if (!altRes.ok) return altRes;
+        const captionRes = validateSafeString(rec.caption, "images.item.caption", {
+          maxLen: A2UI_MAX_LABEL_CHARS,
+          required: false,
+        });
+        if (!captionRes.ok) return captionRes;
+        const sourceUrlRes = validatePublicUrlField(rec.sourceUrl, "images.item.sourceUrl", {
+          requireHttps: false,
+          required: false,
+        });
+        if (!sourceUrlRes.ok) return sourceUrlRes;
+        items.push({
+          url: urlRes.value,
+          alt: altRes.value,
+          ...(captionRes.value ? { caption: captionRes.value } : {}),
+          ...(sourceUrlRes.value ? { sourceUrl: sourceUrlRes.value } : {}),
+        });
+      }
+      return { ok: true, component: { type: "images", items } };
     }
 
     case "card": {

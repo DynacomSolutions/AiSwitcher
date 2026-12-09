@@ -762,8 +762,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         : typeof body.project === "string"
           ? body.project.trim()
           : "";
-    if (!projectIdRaw) throw new HttpError(400, '"projectId" is required');
-    const projectId = validateSafeProjectRef(projectIdRaw, "projectId");
+    const projectId = projectIdRaw ? validateSafeProjectRef(projectIdRaw, "projectId") : undefined;
     const title = typeof body.title === "string" ? body.title.trim() : "";
     if (!title) throw new HttpError(400, '"title" is required');
     if (title.length > MAX_T3_TITLE_CHARS) {
@@ -779,7 +778,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const created = await createT3Thread(
       nodes,
       {
-        projectId,
+        ...(projectId ? { projectId } : {}),
         title,
         ...(promptRaw ? { prompt: promptRaw } : {}),
         ...(environmentId ? { environmentId } : {}),

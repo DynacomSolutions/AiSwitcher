@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   A2UI_MAX_PAYLOAD_BYTES,
   formatA2UIUserActionMessage,
+  splitTextWithLinks,
   validateA2UISurface,
   type A2UISurface,
 } from "../../apps/web/src/features/voice/a2ui";
@@ -467,6 +468,94 @@ describe("A2UI validator and tool declarations", () => {
       components: [{ type: "text", content: "a".repeat(A2UI_MAX_PAYLOAD_BYTES + 100) }],
     });
     expect(oversized.ok).toBe(false);
+  });
+
+  test("validates A2UI links and images components strictly and rejects unsafe URLs", () => {
+    const valid = validateA2UISurface({
+      surfaceId: "web-results-1",
+      title: "Search Results",
+      components: [
+        {
+          type: "links",
+          items: [
+            {
+              label: "Example Docs",
+              url: "https://example.com/docs?q=voice",
+              description: "Reference documentation",
+            },
+            {
+              label: "HTTP Archive",
+              url: "http://example.org/archive",
+            },
+          ],
+        },
+        {
+          type: "images",
+          items: [
+            {
+              url: "https://images.example.com/photo-1.jpg",
+              alt: "Sunset over mountains",
+              caption: "Alpine ridge",
+              sourceUrl: "https://example.com/gallery/1",
+            },
+          ],
+        },
+      ],
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.surface.components).toHaveLength(2);
+      expect(valid.surface.components[0]?.type).toBe("links");
+      expect(valid.surface.components[1]?.type).toBe("images");
+    }
+
+    const rfc1918 = [10, 0, 0, 5].join(".");
+    const badLinkUrls = [
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "http://localhost/admin",
+      `https://${rfc1918}/internal`,
+      "https://user:pass@example.com/secret",
+      "not-a-url",
+    ];
+    for (const badUrl of badLinkUrls) {
+      const res = validateA2UISurface({
+        surfaceId: "bad-link",
+        components: [{ type: "links", items: [{ label: "Bad", url: badUrl }] }],
+      });
+      expect(res.ok).toBe(false);
+    }
+
+    const badImageUrls = [
+      "http://images.example.com/insecure.jpg",
+      "javascript:alert(1)",
+      "data:image/png;base64,AAAA",
+      `https://${rfc1918}/img.png`,
+      "https://service.cluster.local/img.png",
+      "not-a-url",
+    ];
+    for (const badUrl of badImageUrls) {
+      const res = validateA2UISurface({
+        surfaceId: "bad-img",
+        components: [{ type: "images", items: [{ url: badUrl, alt: "Bad" }] }],
+      });
+      expect(res.ok).toBe(false);
+    }
+  });
+
+  test("splitTextWithLinks auto-linkifies public https URLs cleanly and ignores unsafe or non-https links", () => {
+    const segments = splitTextWithLinks(
+      "Check https://example.com/docs?q=test (and https://example.org/guide). Ignore javascript:alert(1) and https://localhost/secret.",
+    );
+    const links = segments.filter((s) => s.type === "link");
+    expect(links).toEqual([
+      { type: "link", value: "https://example.com/docs?q=test", href: "https://example.com/docs?q=test" },
+      { type: "link", value: "https://example.org/guide", href: "https://example.org/guide" },
+    ]);
+    const reconstructed = segments.map((s) => s.value).join("");
+    expect(reconstructed).toBe(
+      "Check https://example.com/docs?q=test (and https://example.org/guide). Ignore javascript:alert(1) and https://localhost/secret.",
+    );
   });
 
   test("registers request_interjection and render_ui in Codex and Grok session updates", () => {
