@@ -2639,12 +2639,442 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
   });
 
   test("PROJECTS_ROLLUP_INSERT_SQL excludes hh:* synthesized rows from hour-window project matching and migration 0061 triggers v3 re-reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(3);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(4);
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("r.historical_key NOT LIKE 'hh:%'");
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0061_usage_historical_daily_tokens_reconcile.sql", import.meta.url),
     ).text();
     expect(mig).toContain("gateway_usage_historical_history_state");
     expect(mig).toContain("gateway_usage_projects_state");
+  });
+});
+
+describe("streaming part ingestion, org-root attribution, pool-member cutoffs, and migration 0062", () => {
+  test("ingestHistoricalUsageBatch streams >256 parts carrying split UTF-8 and JSON lines across part boundaries with zero cap skips", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+
+    const validLine1 = JSON.stringify({
+      timestamp: "2026-10-05T10:00:00.000Z",
+      cwd: "/srv/repositories/acme/ergon",
+      requestId: "req-split-1",
+      message: {
+        id: "msg-split-1",
+        model: "claude-sonnet-4-5-20250929",
+        content: [{ type: "text", text: "Euro price €100 and 日本語 text split across parts" }],
+        usage: { input_tokens: 1_200, output_tokens: 300, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    });
+    const oversizedCorruptLine = `{"corrupt":"${"x".repeat(4000)}"}`;
+    const validLine2 = JSON.stringify({
+      timestamp: "2026-10-05T10:05:00.000Z",
+      cwd: "/srv/repositories/acme/ergon",
+      requestId: "req-split-2",
+      message: {
+        id: "msg-split-2",
+        model: "claude-sonnet-4-5-20250929",
+        usage: { input_tokens: 800, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    });
+    const fullBytes = new TextEncoder().encode(`${validLine1}\n${oversizedCorruptLine}\n${validLine2}\n`);
+
+    // Split into 270 tiny parts (>256!) so both JSON and multi-byte UTF-8 sequences cross part boundaries.
+    const partCount = 270;
+    const partSize = Math.max(1, Math.floor(fullBytes.byteLength / partCount));
+    const objectMap = new Map<string, Uint8Array>();
+    const partRows: Array<{
+      file_id: string;
+      start_offset: number;
+      end_offset: number;
+      plain_bytes: number;
+      object_bytes: number;
+      sha256: string;
+      stored_sha256: string;
+      encrypted: boolean;
+      object_key: string;
+    }> = [];
+    for (let i = 0; i < partCount; i++) {
+      const start = i * partSize;
+      const end = i === partCount - 1 ? fullBytes.byteLength : Math.min(fullBytes.byteLength, (i + 1) * partSize);
+      const slice = fullBytes.subarray(start, end);
+      const sealed = await sealPart(slice, recipient);
+      const key = `claude/acct-a/proj/sess-many/${start}-${end}.jsonl.gz.age`;
+      objectMap.set(key, sealed.stored);
+      partRows.push({
+        file_id: "901",
+        start_offset: start,
+        end_offset: end,
+        plain_bytes: slice.byteLength,
+        object_bytes: sealed.stored.byteLength,
+        sha256: sha256Hex(slice),
+        stored_sha256: sealed.storedSha256,
+        encrypted: true,
+        object_key: key,
+      });
+    }
+    expect(partRows.length).toBeGreaterThan(256);
+
+    const insertedRows: Array<{ historical_key: string; project: string | null; input_tokens: number }> = [];
+    const fileStates: Array<{ status: string; error: string | null }> = [];
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("FROM ais_transcript_file f")) {
+          return [{
+            id: "901",
+            tool: "claude",
+            identity: "acct-a",
+            project_key: "-srv-repositories-acme-ergon",
+            session_id: "sess-many",
+            generation: 0,
+            shipped_bytes: fullBytes.byteLength,
+            detected_project: "acme/ergon",
+            first_event_at: "2026-10-05T10:00:00.000Z",
+          }];
+        }
+        if (text.includes("FROM ais_transcript_part")) return partRows;
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as typeof insertedRows;
+          insertedRows.push(...rows);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        if (text.includes("INSERT INTO gateway_usage_historical_file_state")) {
+          fileStates.push({ status: String(values[5]), error: values[6] === null ? null : String(values[6]) });
+          return [];
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const res = await ingestHistoricalUsageBatch(makeSql(), {
+      archive: { objects: { get: async (k) => objectMap.get(k) }, ageIdentity },
+      maxLineBytes: 2048,
+    });
+    expect(res.filesProcessed).toBe(1);
+    expect(res.eventsInserted).toBe(2);
+    expect(fileStates).toEqual([{ status: "done", error: null }]);
+    expect(insertedRows.map((r) => r.historical_key)).toEqual([
+      "tr:claude:acct-a:sess-many:msg-split-1:req-split-1",
+      "tr:claude:acct-a:sess-many:msg-split-2:req-split-2",
+    ]);
+  });
+
+  test("attributes org-root Claude and Codex sessions across full transcript beyond 256 KiB using tool_use tracking and plurality", () => {
+    const padding = "p".repeat(300 * 1024);
+    const claudeLines = [
+      // Turn 1: org-root cwd, >300 KiB payload, no repo path yet -> falls back to full-transcript plurality (acme-org/alpha: 3 vs beta: 2, gamma: 2)
+      JSON.stringify({
+        timestamp: "2026-10-12T08:00:00.000Z",
+        cwd: "/srv/repositories/acme-org",
+        requestId: "req-1",
+        message: {
+          id: "msg-1",
+          model: "claude-sonnet-4-5-20250929",
+          content: [{ type: "text", text: padding }],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        },
+      }),
+      // Turn 2: beyond 256 KiB, calls tool_use on acme-org/beta
+      JSON.stringify({
+        timestamp: "2026-10-12T08:01:00.000Z",
+        cwd: "/srv/repositories/acme-org",
+        requestId: "req-2",
+        message: {
+          id: "msg-2",
+          model: "claude-sonnet-4-5-20250929",
+          content: [
+            { type: "tool_use", id: "t1", name: "Read", input: { file_path: "/srv/repositories/acme-org/beta/src/a.ts" } },
+            { type: "tool_use", id: "t2", name: "Read", input: { file_path: "/srv/repositories/acme-org/beta/src/b.ts" } },
+          ],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        },
+      }),
+      // Turn 3: no tool_use -> inherits rolling last-seen acme-org/beta
+      JSON.stringify({
+        timestamp: "2026-10-12T08:02:00.000Z",
+        cwd: "/srv/repositories/acme-org",
+        requestId: "req-3",
+        message: {
+          id: "msg-3",
+          model: "claude-sonnet-4-5-20250929",
+          content: [{ type: "text", text: "Done checking beta." }],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        },
+      }),
+      // Turn 4: switches to acme-org/gamma (2 tool_use hits)
+      JSON.stringify({
+        timestamp: "2026-10-12T08:03:00.000Z",
+        cwd: "/srv/repositories/acme-org",
+        requestId: "req-4",
+        message: {
+          id: "msg-4",
+          model: "claude-sonnet-4-5-20250929",
+          content: [
+            { type: "tool_use", id: "t3", name: "Bash", input: { command: "cd /srv/repositories/acme-org/gamma && git status" } },
+            { type: "tool_use", id: "t4", name: "Read", input: { file_path: "/srv/repositories/acme-org/gamma/README.md" } },
+          ],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        },
+      }),
+      // Turn 5: switches to acme-org/alpha (3 tool_use hits -> plurality leader at 3/7 < 50%)
+      JSON.stringify({
+        timestamp: "2026-10-12T08:04:00.000Z",
+        cwd: "/srv/repositories/acme-org",
+        requestId: "req-5",
+        message: {
+          id: "msg-5",
+          model: "claude-sonnet-4-5-20250929",
+          content: [
+            { type: "tool_use", id: "t5", name: "Read", input: { file_path: "/srv/repositories/acme-org/alpha/src/1.ts" } },
+            { type: "tool_use", id: "t6", name: "Read", input: { file_path: "/srv/repositories/acme-org/alpha/src/2.ts" } },
+            { type: "tool_use", id: "t7", name: "Read", input: { file_path: "/srv/repositories/acme-org/alpha/src/3.ts" } },
+          ],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        },
+      }),
+    ].join("\n") + "\n";
+
+    const claudeEvents = extractHistoricalTranscriptEvents({
+      tool: "claude",
+      identity: "org-root-acct",
+      sessionId: "sess-org-root",
+      projectKey: "-srv-repositories-acme-org",
+      text: claudeLines,
+    });
+    expect(claudeEvents).toHaveLength(5);
+    expect(claudeEvents.map((e) => e.project)).toEqual([
+      "acme-org/alpha",
+      "acme-org/beta",
+      "acme-org/beta",
+      "acme-org/gamma",
+      "acme-org/alpha",
+    ]);
+
+    // Codex org-root rollout with function_call path beyond 256 KiB
+    const codexLines = [
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/srv/repositories/acme-org" } }),
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.2-codex", cwd: "/srv/repositories/acme-org" } }),
+      JSON.stringify({ type: "response_item", payload: { type: "message", content: padding } }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-10-12T09:00:00.000Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 5000, cached_input_tokens: 0, output_tokens: 200 },
+            total_token_usage: { input_tokens: 5000, cached_input_tokens: 0, output_tokens: 200 },
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          arguments: JSON.stringify({ workdir: "/srv/repositories/acme-org/delta" }),
+        },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-10-12T09:01:00.000Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 4000, cached_input_tokens: 0, output_tokens: 150 },
+            total_token_usage: { input_tokens: 9000, cached_input_tokens: 0, output_tokens: 350 },
+          },
+        },
+      }),
+    ].join("\n") + "\n";
+
+    const codexEvents = extractHistoricalTranscriptEvents({
+      tool: "codex",
+      identity: "org-root-codex",
+      sessionId: "codex-org-root",
+      projectKey: "_",
+      text: codexLines,
+    });
+    expect(codexEvents).toHaveLength(2);
+    expect(codexEvents.map((e) => e.project)).toEqual(["acme-org/delta", "acme-org/delta"]);
+  });
+
+  test("Codex session with repo cwd keeps cwdProject when reading files from another repo", () => {
+    const codexLines = [
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/srv/repositories/acme/repo-a" } }),
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.2-codex", cwd: "/srv/repositories/acme/repo-a" } }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-10-12T10:00:00.000Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 3000, cached_input_tokens: 0, output_tokens: 100 },
+            total_token_usage: { input_tokens: 3000, cached_input_tokens: 0, output_tokens: 100 },
+          },
+        },
+      }),
+      // Read a file in another repository during the repo-a session
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "read_file",
+          arguments: JSON.stringify({ path: "/srv/repositories/acme/repo-b/src/index.ts" }),
+        },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-10-12T10:01:00.000Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 2000, cached_input_tokens: 0, output_tokens: 150 },
+            total_token_usage: { input_tokens: 5000, cached_input_tokens: 0, output_tokens: 250 },
+          },
+        },
+      }),
+    ].join("\n") + "\n";
+
+    const codexEvents = extractHistoricalTranscriptEvents({
+      tool: "codex",
+      identity: "acct-codex",
+      sessionId: "codex-cwd-wins",
+      projectKey: "_",
+      text: codexLines,
+    });
+    expect(codexEvents).toHaveLength(2);
+    expect(codexEvents.map((e) => e.project)).toEqual(["acme/repo-a", "acme/repo-a"]);
+  });
+
+  test("claude/swap pool cutoff uses pool members (2026-11-03) and is not pulled early by a pinned non-member identity (2026-11-02)", async () => {
+    const ageIdentity = await generateIdentity();
+    const recipient = await identityToRecipient(ageIdentity);
+    const swapText = [
+      // Turn on 2026-11-02 (after pinned-org entered gateway, BEFORE swap pool members entered on 2026-11-03) -> MUST BE KEPT
+      JSON.stringify({
+        timestamp: "2026-11-02T14:00:00.000Z",
+        cwd: "/srv/repositories/acme/ergon",
+        requestId: "req-nov2",
+        message: {
+          id: "msg-nov2",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 200_000, output_tokens: 20_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      }),
+      // Turn on 2026-11-03 (on/after swap pool members entered gateway) -> MUST BE SKIPPED
+      JSON.stringify({
+        timestamp: "2026-11-03T06:00:00.000Z",
+        cwd: "/srv/repositories/acme/ergon",
+        requestId: "req-nov3",
+        message: {
+          id: "msg-nov3",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 200_000, output_tokens: 20_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      }),
+    ].join("\n") + "\n";
+    const plain = new TextEncoder().encode(swapText);
+    const sealed = await sealPart(plain, recipient);
+    const objectKey = "claude/swap/proj/sess-nov2/0-end.jsonl.gz.age";
+
+    const insertedRows: Array<{ ts: string; historical_key: string }> = [];
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        if (text.includes("JOIN gateway_apps a") && text.includes("target->>'kind' = 'pool'")) {
+          // Only pool-app members served pool traffic, starting 2026-11-03 (never pinned-org on 2026-11-02).
+          return [{ provider: "claude", identity: "pool-member-1", first_ts: "2026-11-03T00:00:00.000Z" }];
+        }
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+          return [
+            { provider: "claude", identity: "pinned-org", first_ts: "2026-11-02T00:00:00.000Z" },
+            { provider: "claude", identity: "pool-member-1", first_ts: "2026-11-03T00:00:00.000Z" },
+          ];
+        }
+        if (text.includes("FROM ais_transcript_file f")) {
+          return [{
+            id: "902",
+            tool: "claude",
+            identity: "swap",
+            project_key: "-srv-repositories-acme-ergon",
+            session_id: "sess-nov2",
+            generation: 0,
+            shipped_bytes: plain.byteLength,
+            detected_project: "acme/ergon",
+            first_event_at: "2026-11-02T14:00:00.000Z",
+          }];
+        }
+        if (text.includes("FROM ais_transcript_part")) {
+          return [{
+            file_id: "902",
+            start_offset: 0,
+            end_offset: plain.byteLength,
+            plain_bytes: plain.byteLength,
+            object_bytes: sealed.stored.byteLength,
+            sha256: sha256Hex(plain),
+            stored_sha256: sealed.storedSha256,
+            encrypted: true,
+            object_key: objectKey,
+          }];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage ")) {
+          const rows = values[0] as typeof insertedRows;
+          insertedRows.push(...rows);
+          return rows.map(() => ({ ok: 1 }));
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const res = await ingestHistoricalUsageBatch(makeSql(), {
+      archive: { objects: { get: async (k) => (k === objectKey ? sealed.stored : undefined) }, ageIdentity },
+    });
+    expect(res.filesProcessed).toBe(1);
+    expect(res.eventsInserted).toBe(1);
+    expect(insertedRows).toHaveLength(1);
+    expect(insertedRows[0]!.ts).toBe("2026-11-02T14:00:00.000Z");
+  });
+
+  test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(4);
+    const mig = await Bun.file(
+      new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
+    ).text();
+    expect(mig).toContain("file_too_large");
+    expect(mig).toContain("too_many_parts");
+    expect(mig).toContain("g.provider = u.tool");
+    expect(mig).toContain("g.identity = u.identity");
+    expect(mig).toContain("g.session_key = u.session_id");
+    expect(mig).toContain("starts_with(g.historical_key");
+    expect(mig).toContain("rtrim(project");
+    expect(mig).toContain("!~* '/\\.git$'");
+    expect(mig).toContain("reconcile_version = LEAST(reconcile_version, 3)");
+    expect(mig).toContain("gateway_usage_projects_state");
+
+    const pgStoreSrc = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
+    expect(pgStoreSrc).toContain("0062_usage_historical_stream_reingest");
   });
 });
