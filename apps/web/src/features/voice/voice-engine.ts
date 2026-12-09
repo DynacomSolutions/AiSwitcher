@@ -4233,14 +4233,19 @@ export class VoiceRoomEngine {
         for (const call of toolCall.functionCalls) {
           if (!call.name) continue;
           const toolTurnGen = session.toolTurnGen;
+          session.pendingToolCalls += 1;
+          let completed = false;
           const sendToolReply = (response: Record<string, unknown>) => {
-            if (
+            if (completed) return;
+            completed = true;
+            const stale =
               session.closed ||
               gen !== session.connectGen ||
-              session.toolTurnGen !== toolTurnGen ||
-              session.ws !== ws ||
-              ws.readyState !== WebSocket.OPEN
-            ) {
+              session.toolTurnGen !== toolTurnGen;
+            if (!stale) {
+              session.pendingToolCalls = Math.max(0, session.pendingToolCalls - 1);
+            }
+            if (stale || session.ws !== ws || ws.readyState !== WebSocket.OPEN) {
               if (call.name === "request_interjection" && response.granted === true) {
                 this.releaseFloor(session.agent.id);
                 this.clearThinkingTimer(session);
@@ -4477,14 +4482,6 @@ export class VoiceRoomEngine {
       if (anotherAgentHoldsFloor && this.isAnyAgentSpeaking() && !isAuthoritativeEar) {
         return;
       }
-      const startingFreshUserBurst = !this.userSpeaking;
-      this.userSpeaking = true;
-      if (startingFreshUserBurst) {
-        this.beginUserTurn();
-        if (this.userContinuousSpeechStartMs === null) {
-          this.userContinuousSpeechStartMs = this.nowFn();
-        }
-      }
       const isAnyBusy =
         this.speakingAgentId !== null ||
         this.getActiveLiveSessions().some(
@@ -4497,6 +4494,14 @@ export class VoiceRoomEngine {
             s.pendingToolCalls > 0 ||
             s.pendingToolFollowUpCreate,
         );
+      const startingFreshUserBurst = !this.userSpeaking;
+      this.userSpeaking = true;
+      if (startingFreshUserBurst) {
+        this.beginUserTurn();
+        if (this.userContinuousSpeechStartMs === null) {
+          this.userContinuousSpeechStartMs = this.nowFn();
+        }
+      }
       if (isAnyBusy) {
         // Full-duplex conversational barge-in: immediately stop all speaking/thinking agents,
         // truncate model context, cancel active responses, and open the floor to the user.
@@ -4932,6 +4937,7 @@ export class VoiceRoomEngine {
             send(this.buildToolFollowUpResponseCreatePayload(session, disableTools));
           }
         } catch {
+          session.awaitingToolFollowUpResponse = false;
           if (this.speakingAgentId === session.agent.id) {
             this.releaseFloor(session.agent.id);
             this.clearThinkingTimer(session);

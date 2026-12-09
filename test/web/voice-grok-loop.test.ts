@@ -1713,6 +1713,103 @@ describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGe
 
     engine.disconnectAll();
   });
+
+  test("Gemini in listening state with in-flight async tool call barges in on inputTranscription and interrupted and drops stale resolution", async () => {
+    for (const trigger of ["inputTranscription", "interrupted"] as const) {
+      installFakeBrowser();
+      const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+      let resolveSearch!: (val: {
+        query: string;
+        results: Array<{ title: string; url: string; snippet: string }>;
+      }) => void;
+      const toolStatuses: Array<{ agentId: string; text: string }> = [];
+
+      const engine = new VoiceRoomEngine(
+        {
+          onSnapshotChange: () => {},
+          onError: () => {},
+          onUserTranscript: () => {},
+          onAssistantTranscript: () => {},
+          onToolSendToThread: async () => ({ ok: true }),
+          onToolStatus: (agentId: string, text: string) => {
+            toolStatuses.push({ agentId, text });
+          },
+          onAnalysersReady: () => {},
+        },
+        {
+          createVoiceSession: async () => ({
+            session: {
+              provider: "gemini" as const,
+              transport: "websocket" as const,
+              model: "gemini-2.5-flash-native-audio-preview",
+              voice: "Puck",
+              app: "voice-app",
+              url: "wss://voice.example.invalid/gemini",
+              token: "tok-SYNTHETIC_FIXTURE-gemini-barge",
+            },
+          }),
+          exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+          voiceWebSearch: () =>
+            new Promise((resolve) => {
+              resolveSearch = resolve;
+            }),
+        },
+        { userTurnDispatchDelayMs: 25 },
+      );
+
+      const geminiAgent: VoiceAgentSlot = {
+        id: "seat-gem",
+        name: "Gemini Live",
+        provider: "gemini",
+        model: "gemini-2.5-flash-native-audio-preview",
+        voice: "Puck",
+        paletteId: "emerald",
+      };
+      await engine.joinAgent({
+        agent: geminiAgent,
+        instructions: "Gemini base.",
+        micMode: "open",
+        muted: false,
+        roomMode: "direct",
+      });
+      const [wsGem] = FakeWebSocket.instances;
+      wsGem.emitOpen();
+      wsGem.emitJson({ setupComplete: {} });
+
+      // Session is in "listening" state (not thinking/speaking) when the async tool call arrives.
+      expect(engine.getSnapshot().agents["seat-gem"]?.state).toBe("listening");
+      expect(engine.getSnapshot().speakingAgentId).toBeNull();
+      wsGem.sent = [];
+
+      wsGem.emitJson({
+        toolCall: {
+          functionCalls: [{ id: `gem-search-${trigger}`, name: "web_search", args: { query: "weather" } }],
+        },
+      });
+      await Bun.sleep(5);
+
+      // Barge-in arrives while session is still "listening" with pendingToolCalls === 1.
+      if (trigger === "inputTranscription") {
+        wsGem.emitJson({ serverContent: { inputTranscription: { text: "Stop searching" } } });
+      } else {
+        wsGem.emitJson({ serverContent: { interrupted: true } });
+      }
+      wsGem.sent = [];
+
+      // Stale promise resolves after handleAgentBargeIn bumped toolTurnGen.
+      resolveSearch({
+        query: "weather",
+        results: [{ title: "Sunny", url: "https://example.invalid/weather", snippet: "Clear skies" }],
+      });
+      await Bun.sleep(15);
+
+      // Must suppress stale onToolStatus and stale toolResponse.
+      expect(toolStatuses).toHaveLength(0);
+      expect(wsGem.sent.filter((m) => "toolResponse" in m)).toHaveLength(0);
+
+      engine.disconnectAll();
+    }
+  });
 });
 
 describe("Bug 4: Negative / exclusion addressee routing", () => {
