@@ -110,6 +110,7 @@ export interface VoiceRoomCallbacks {
   onMutedSpeechDetected?: (speakingWhileMuted: boolean) => void;
   onA2UISurface?: (agentId: string, surface: A2UISurface) => void;
   onHandRaised?: (hand: RaisedHandState | null) => void;
+  onToolStatus?: (agentId: string, text: string) => void;
   onToolSendToThread: (
     agentId: string,
     text: string,
@@ -134,6 +135,8 @@ export interface VoiceRoomApiClient {
   getVoiceRoom?: typeof api.getVoiceRoom;
   appendVoiceRoomTurn?: typeof api.appendVoiceRoomTurn;
   clearVoiceRoom?: typeof api.clearVoiceRoom;
+  voiceWebSearch?: typeof api.voiceWebSearch;
+  voiceWebFetch?: typeof api.voiceWebFetch;
 }
 
 export interface VoiceAgentConnectOptions {
@@ -3106,6 +3109,104 @@ export class VoiceRoomEngine {
         action: "interject_now",
         detail: `Floor granted for one concise correction: ${decision.reason}. State the correction briefly and yield.`,
       };
+    }
+
+    if (toolName === "web_search") {
+      const query = str("query");
+      if (!query) return { ok: false, detail: 'Missing required "query" argument' };
+      if (!this.apiClient.voiceWebSearch) {
+        return { ok: false, detail: "Web search API is unavailable" };
+      }
+      const rawCategory = str("categories");
+      const categories = rawCategory === "general" || rawCategory === "news" ? rawCategory : undefined;
+      const rawTimeRange = str("timeRange") || str("time_range");
+      const timeRange =
+        rawTimeRange === "day" || rawTimeRange === "week" || rawTimeRange === "month" || rawTimeRange === "year"
+          ? rawTimeRange
+          : undefined;
+      const rawMax = args.maxResults ?? args.max_results;
+      const maxResults =
+        typeof rawMax === "number" && Number.isFinite(rawMax)
+          ? Math.min(8, Math.max(1, Math.floor(rawMax)))
+          : undefined;
+      try {
+        const res = await this.apiClient.voiceWebSearch({
+          query,
+          ...(categories ? { categories } : {}),
+          ...(timeRange ? { timeRange } : {}),
+          ...(maxResults !== undefined ? { maxResults } : {}),
+        });
+        const count = res.results.length;
+        const shortQuery = query.length > 80 ? `${query.slice(0, 77)}...` : query;
+        this.callbacks.onToolStatus?.(
+          session.agent.id,
+          `${session.agent.name} searched the web: "${shortQuery}" (${count} ${count === 1 ? "result" : "results"})`,
+        );
+        return {
+          ok: true,
+          query: res.query,
+          resultCount: count,
+          results: res.results.map((item) => {
+            let source = "";
+            try {
+              source = new URL(item.url).hostname.replace(/^www\./, "");
+            } catch {
+              source = "";
+            }
+            return {
+              title: item.title,
+              url: item.url,
+              ...(source ? { source } : {}),
+              snippet: item.snippet,
+              ...(item.publishedDate ? { publishedDate: item.publishedDate } : {}),
+            };
+          }),
+        };
+      } catch {
+        return {
+          ok: false,
+          detail: "Web search failed. Try a different query or answer from existing knowledge.",
+        };
+      }
+    }
+
+    if (toolName === "web_fetch") {
+      const url = str("url");
+      if (!url) return { ok: false, detail: 'Missing required "url" argument' };
+      if (!this.apiClient.voiceWebFetch) {
+        return { ok: false, detail: "Web fetch API is unavailable" };
+      }
+      const rawMaxChars = args.maxChars ?? args.max_chars;
+      const maxChars =
+        typeof rawMaxChars === "number" && Number.isFinite(rawMaxChars)
+          ? Math.min(12_000, Math.max(500, Math.floor(rawMaxChars)))
+          : undefined;
+      try {
+        const res = await this.apiClient.voiceWebFetch({
+          url,
+          ...(maxChars !== undefined ? { maxChars } : {}),
+        });
+        let host = res.url;
+        try {
+          host = new URL(res.url).hostname.replace(/^www\./, "");
+        } catch {
+          host = res.url;
+        }
+        this.callbacks.onToolStatus?.(session.agent.id, `${session.agent.name} read ${host}`);
+        return {
+          ok: true,
+          url: res.url,
+          source: host,
+          ...(res.title ? { title: res.title } : {}),
+          content: res.content,
+          truncated: res.truncated,
+        };
+      } catch {
+        return {
+          ok: false,
+          detail: "Could not fetch that web page. Try another source or search result.",
+        };
+      }
     }
 
     if (toolName === "render_ui") {

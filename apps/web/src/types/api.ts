@@ -1726,3 +1726,39 @@ export interface VoiceRoomAppendTurnResponse {
   turn: VoiceRoomTurnDto;
   room: VoiceRoomCheckpointDto;
 }
+
+export type VoiceWebSearchCategory = "general" | "news";
+export type VoiceWebSearchTimeRange = "day" | "week" | "month" | "year";
+
+export interface VoiceWebSearchBody {
+  query: string;
+  categories?: VoiceWebSearchCategory;
+  timeRange?: VoiceWebSearchTimeRange;
+  maxResults?: number;
+}
+
+export interface VoiceWebSearchResultItem {
+  title: string;
+  url: string;
+  snippet: string;
+  engine?: string;
+  publishedDate?: string;
+}
+
+export interface VoiceWebSearchResponse {
+  query: string;
+  results: VoiceWebSearchResultItem[];
+}
+
+export interface VoiceWebFetchBody {
+  url: string;
+  maxChars?: number;
+}
+
+export interface VoiceWebFetchResponse {
+  url: string;
+  title?: string;
+  contentType: string;
+  content: string;
+  truncated: boolean;
+}

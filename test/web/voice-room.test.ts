@@ -1065,6 +1065,8 @@ describe("VoiceRoomEngine", () => {
       "read_thread",
       "create_thread",
       "send_to_thread",
+      "web_search",
+      "web_fetch",
       "request_interjection",
       "render_ui",
     ]);

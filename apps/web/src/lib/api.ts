@@ -69,6 +69,10 @@ import type {
   VoiceT3ProjectsResponse,
   VoiceT3ThreadDetailResponse,
   VoiceT3ThreadsResponse,
+  VoiceWebFetchBody,
+  VoiceWebFetchResponse,
+  VoiceWebSearchBody,
+  VoiceWebSearchResponse,
 } from "../types/api";
 
 const TOKEN_STORAGE_KEY = "ais_console_token";
@@ -460,6 +464,10 @@ export const api = {
     request<{ ok: true; cleared?: boolean }>(`/api/voice/rooms/${encodeURIComponent(roomId)}`, {
       method: "DELETE",
     }),
+  voiceWebSearch: (body: VoiceWebSearchBody) =>
+    request<VoiceWebSearchResponse>("/api/voice/web/search", { method: "POST", body }),
+  voiceWebFetch: (body: VoiceWebFetchBody) =>
+    request<VoiceWebFetchResponse>("/api/voice/web/fetch", { method: "POST", body }),
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */
