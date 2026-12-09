@@ -941,26 +941,22 @@ export function hasDeferredFollowUpCue(transcript: string): boolean {
   return DEFERRED_FOLLOW_UP_CUE_RE.test(transcript);
 }
 
-/**
- * Finds all joined agents explicitly mentioned by display name, distinctive name
- * token, voice name, or unique provider name, ordered by first appearance.
- * When multiple joined seats share a provider (for example, two Grok seats),
- * the bare provider name is treated as ambiguous and does not match.
- */
-export function findMentionedAgents(
-  transcript: string,
-  joinedAgents: readonly VoiceAgentSlot[],
-): VoiceAgentSlot[] {
-  const lower = transcript.toLowerCase();
-  if (!lower.trim() || joinedAgents.length === 0) return [];
+const UNAMBIGUOUS_EXCLUSION_PREFIX_SOURCE =
+  "(?:not\\s+you|shut\\s+up|shut\\s+the\\s+\\w+\\s+up|be\\s+quiet|stay\\s+quiet|stop\\s+(?:talking|speaking|interrupting)|hush|wasn't\\s+talking\\s+to(?:\\s+you)?|was\\s+not\\s+talking\\s+to(?:\\s+you)?|didn't\\s+ask(?:\\s+you)?|did\\s+not\\s+ask(?:\\s+you)?|don't\\s+talk|do\\s+not\\s+talk|don't\\s+speak|do\\s+not\\s+speak)";
 
+const BARE_EXCLUSION_PREFIX_SOURCE = "(?:not|stop|quiet|leave\\s+it)";
+
+const EXCLUSION_SUFFIX_SOURCE =
+  "(?:shut\\s+up\\b|shut\\s+the\\s+\\w+\\s+up\\b|be\\s+quiet\\b|stay\\s+quiet\\b|quiet(?=$|[.?!,;])|stop(?:\\s+(?:talking|speaking|interrupting)\\b|(?=$|[.?!,;]))|hush\\b|don't\\s+talk\\b|do\\s+not\\s+talk\\b|don't\\s+speak\\b|do\\s+not\\s+speak\\b|step\\s+back\\b|back\\s+off\\b)";
+
+function buildUniqueAgentTokens(joinedAgents: readonly VoiceAgentSlot[]): Map<string, string[]> {
   const providerCounts = new Map<VoiceProviderId, number>();
   for (const agent of joinedAgents) {
     providerCounts.set(agent.provider, (providerCounts.get(agent.provider) ?? 0) + 1);
   }
 
   const tokenCounts = new Map<string, number>();
-  const agentTokens = new Map<string, string[]>();
+  const rawAgentTokens = new Map<string, string[]>();
 
   for (const agent of joinedAgents) {
     const tokens = new Set<string>();
@@ -988,19 +984,88 @@ export function findMentionedAgents(
       }
     }
     const list = Array.from(tokens);
-    agentTokens.set(agent.id, list);
+    rawAgentTokens.set(agent.id, list);
     for (const tok of list) {
       tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
     }
   }
 
+  const uniqueAgentTokens = new Map<string, string[]>();
+  for (const agent of joinedAgents) {
+    const list = (rawAgentTokens.get(agent.id) ?? []).filter((tok) => (tokenCounts.get(tok) ?? 0) === 1);
+    uniqueAgentTokens.set(agent.id, list);
+  }
+  return uniqueAgentTokens;
+}
+
+/**
+ * Finds all joined agents that were explicitly excluded or told to be quiet
+ * (for example, "not you, Eve", "Eve, shut up", "Eve, be quiet").
+ */
+export function findExcludedAgents(
+  transcript: string,
+  joinedAgents: readonly VoiceAgentSlot[],
+): VoiceAgentSlot[] {
+  const lower = transcript.toLowerCase();
+  if (!lower.trim() || joinedAgents.length === 0) return [];
+
+  const agentTokens = buildUniqueAgentTokens(joinedAgents);
+  const excluded: VoiceAgentSlot[] = [];
+
+  for (const agent of joinedAgents) {
+    const tokens = agentTokens.get(agent.id) ?? [];
+    let isExcluded = false;
+    for (const token of tokens) {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const prefixRe = new RegExp(
+        `\\b${UNAMBIGUOUS_EXCLUSION_PREFIX_SOURCE}(?:\\s*,\\s*|\\s+)\\b${escaped}\\b`,
+        "i",
+      );
+      const barePrefixRe = new RegExp(
+        `(?:^|[.?!,;]\\s*)(?:please\\s+)?${BARE_EXCLUSION_PREFIX_SOURCE}(?:\\s*,\\s*|\\s+)\\b${escaped}\\b`,
+        "i",
+      );
+      const suffixRe = new RegExp(
+        `\\b${escaped}\\b(?:\\s*,\\s*|\\s+)(?:please\\s+)?${EXCLUSION_SUFFIX_SOURCE}`,
+        "i",
+      );
+      if (prefixRe.test(lower) || barePrefixRe.test(lower) || suffixRe.test(lower)) {
+        isExcluded = true;
+        break;
+      }
+    }
+    if (isExcluded) {
+      excluded.push(agent);
+    }
+  }
+
+  return excluded;
+}
+
+/**
+ * Finds all joined agents explicitly mentioned by display name, distinctive name
+ * token, voice name, or unique provider name, ordered by first appearance.
+ * Negatively mentioned / excluded agents (for example, "not you, Eve" or "Eve, shut up")
+ * are omitted.
+ * When multiple joined seats share a provider (for example, two Grok seats),
+ * the bare provider name is treated as ambiguous and does not match.
+ */
+export function findMentionedAgents(
+  transcript: string,
+  joinedAgents: readonly VoiceAgentSlot[],
+): VoiceAgentSlot[] {
+  const lower = transcript.toLowerCase();
+  if (!lower.trim() || joinedAgents.length === 0) return [];
+
+  const excludedIds = new Set(findExcludedAgents(lower, joinedAgents).map((a) => a.id));
+  const agentTokens = buildUniqueAgentTokens(joinedAgents);
+
   const matched: Array<{ agent: VoiceAgentSlot; index: number }> = [];
   for (const agent of joinedAgents) {
+    if (excludedIds.has(agent.id)) continue;
     const tokens = agentTokens.get(agent.id) ?? [];
     let earliest = Number.POSITIVE_INFINITY;
     for (const token of tokens) {
-      // Skip tokens shared by multiple seats (e.g. two seats with the same voice)
-      if ((tokenCounts.get(token) ?? 0) > 1) continue;
       const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const m = new RegExp(`\\b${escaped}\\b`, "i").exec(lower);
       if (m && m.index < earliest) {
@@ -1033,10 +1098,10 @@ export interface AddresseeRouteResult {
 
 /**
  * Deterministic multi-agent addressee routing cascade:
- * 1. Explicit agent name/alias mention(s) -> route only to named agent(s).
- * 2. Group / discussion cue ("everyone", "all of you", "discuss with each other", etc.) -> queue all joined agents.
- * 3. Unaddressed reply -> default to open question owner or last speaker instead of letting peers jump in.
- * 4. First unaddressed turn with no prior speaker -> default to room order.
+ * 1. Explicit agent name/alias mention(s) -> route only to named agent(s), excluding any negatively-mentioned agent(s).
+ * 2. Group / discussion cue ("everyone", "all of you", "discuss with each other", etc.) -> queue eligible joined agents.
+ * 3. Unaddressed reply -> default to open question owner or last speaker (if not excluded) instead of letting peers jump in.
+ * 4. First unaddressed turn with no prior speaker -> default to room order (excluding negatively-mentioned agents).
  */
 export function routeAddressees(args: {
   transcript: string;
@@ -1048,11 +1113,20 @@ export function routeAddressees(args: {
   if (joinedAgents.length === 0) {
     return { kind: "default", targetIds: [], directOnly: true };
   }
-  if (joinedAgents.length === 1) {
-    return { kind: "default", targetIds: [joinedAgents[0].id], directOnly: true };
-  }
 
   const clean = transcript.trim();
+  const excludedIds = clean ? new Set(findExcludedAgents(clean, joinedAgents).map((a) => a.id)) : new Set<string>();
+  const eligibleAgents =
+    excludedIds.size > 0 ? joinedAgents.filter((a) => !excludedIds.has(a.id)) : joinedAgents;
+
+  if (eligibleAgents.length === 0) {
+    return { kind: "mention", targetIds: [], directOnly: true };
+  }
+
+  if (joinedAgents.length === 1) {
+    return { kind: "default", targetIds: [eligibleAgents[0].id], directOnly: true };
+  }
+
   const isDiscussion = clean ? hasBotDiscussionCue(clean) : false;
   if (clean) {
     const mentioned = findMentionedAgents(clean, joinedAgents);
@@ -1068,17 +1142,17 @@ export function routeAddressees(args: {
     if (hasGroupAddresseeCue(clean) || isDiscussion) {
       return {
         kind: "group",
-        targetIds: joinedAgents.map((a) => a.id),
+        targetIds: eligibleAgents.map((a) => a.id),
         directOnly: false,
         ...(isDiscussion ? { discussionMode: true } : {}),
       };
     }
   }
 
-  const joinedIds = new Set(joinedAgents.map((a) => a.id));
+  const eligibleIds = new Set(eligibleAgents.map((a) => a.id));
   const preferredOwner =
-    (openQuestionOwnerId && joinedIds.has(openQuestionOwnerId) ? openQuestionOwnerId : null) ??
-    (lastSpeakerId && joinedIds.has(lastSpeakerId) ? lastSpeakerId : null);
+    (openQuestionOwnerId && eligibleIds.has(openQuestionOwnerId) ? openQuestionOwnerId : null) ??
+    (lastSpeakerId && eligibleIds.has(lastSpeakerId) ? lastSpeakerId : null);
 
   if (preferredOwner) {
     return {
@@ -1090,8 +1164,8 @@ export function routeAddressees(args: {
 
   return {
     kind: "default",
-    targetIds: joinedAgents.map((a) => a.id),
-    directOnly: false,
+    targetIds: eligibleAgents.map((a) => a.id),
+    directOnly: excludedIds.size > 0 && eligibleAgents.length === 1,
   };
 }
 
