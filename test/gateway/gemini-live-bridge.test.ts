@@ -15,6 +15,7 @@ import {
 import {
   classifyPermissionDenied,
   decodeGrpcMessage,
+  extractSetupVoice,
   GEMINI_LIVE_DEFAULT_UPSTREAM_MODEL,
   GEMINI_LIVE_GRPC_PATH,
   GEMINI_LIVE_GRPC_PATH_V1MAIN,
@@ -23,6 +24,7 @@ import {
   GEMINI_LIVE_STREAM_VOICE_GRPC_PATH,
   GEMINI_LIVE_STREAM_VOICE_USER_AGENT,
   GEMINI_LIVE_STREAM_VOICE_VERSION,
+  GEMINI_STREAM_VOICE_DEFAULT,
   isGeminiLiveHeld,
   isGeminiLiveInvalidModelError,
   isGeminiLiveTextOnlyModelError,
@@ -30,6 +32,7 @@ import {
   normalizeGeminiLiveModel,
   redactGrpcMessage,
   resetGeminiLiveDrain,
+  resolveGeminiStreamVoice,
 } from "../../src/gateway/gemini-live-bridge.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 import { startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
@@ -1918,5 +1921,48 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     expect(secondTranscript).toBe("Fresh round after turn-end");
 
     ws.close();
+  });
+
+  test("extractSetupVoice defaults to Fola, passes all 10 Antigravity voices verbatim, and maps legacy public-API aliases", () => {
+    expect(GEMINI_STREAM_VOICE_DEFAULT).toBe("Fola");
+    expect(extractSetupVoice({})).toBe("Fola");
+    expect(
+      extractSetupVoice({
+        generationConfig: {
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "   " } } },
+        },
+      }),
+    ).toBe("Fola");
+
+    const realVoices = ["Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari", "Zephyr"];
+    for (const voice of realVoices) {
+      expect(
+        extractSetupVoice({
+          generationConfig: {
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+          },
+        }),
+      ).toBe(voice);
+      expect(resolveGeminiStreamVoice(voice)).toBe(voice);
+    }
+
+    const legacyMap: Record<string, string> = {
+      Puck: "Finn",
+      puck: "Finn",
+      Charon: "Neno",
+      Fenrir: "Arlo",
+      Aoede: "Cleo",
+      Kore: "Fola",
+    };
+    for (const [legacy, expected] of Object.entries(legacyMap)) {
+      expect(
+        extractSetupVoice({
+          generation_config: {
+            speech_config: { voice_config: { prebuilt_voice_config: { voice_name: legacy } } },
+          },
+        }),
+      ).toBe(expected);
+      expect(resolveGeminiStreamVoice(legacy)).toBe(expected);
+    }
   });
 });

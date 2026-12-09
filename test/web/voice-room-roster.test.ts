@@ -2,7 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createDefaultAgents, type VoiceAgentSlot } from "../../apps/web/src/features/voice/model";
+import {
+  FALLBACK_PROVIDERS,
+  createDefaultAgents,
+  normalizeVoiceForProvider,
+  voiceHintForProvider,
+  type VoiceAgentSlot,
+} from "../../apps/web/src/features/voice/model";
 import {
   applyRosterToggle,
   beginPendingJoin,
@@ -313,5 +319,27 @@ describe("voice room roster popup UI wiring", () => {
       allInRoom: true,
     });
     expect(summaries[1]!.unjoinedAgents).toEqual([]);
+  });
+
+  test("exposes all 10 Antigravity Gemini voices with register hints and legacy alias normalization", () => {
+    const gemini = FALLBACK_PROVIDERS.find((p) => p.id === "gemini");
+    expect(gemini?.defaultVoice).toBe("Fola");
+    expect(gemini?.voices).toEqual(["Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari", "Zephyr"]);
+
+    expect(normalizeVoiceForProvider("gemini", "Puck")).toBe("Finn");
+    expect(normalizeVoiceForProvider("gemini", "Charon")).toBe("Neno");
+    expect(normalizeVoiceForProvider("gemini", "Fenrir")).toBe("Arlo");
+    expect(normalizeVoiceForProvider("gemini", "Aoede")).toBe("Cleo");
+    expect(normalizeVoiceForProvider("gemini", "Kore")).toBe("Fola");
+    expect(normalizeVoiceForProvider("gemini", "Zephyr")).toBe("Zephyr");
+    expect(normalizeVoiceForProvider("gemini", "unknown")).toBe("Fola");
+
+    expect(voiceHintForProvider("gemini", "Fola")).toBe("Female, default");
+    expect(voiceHintForProvider("gemini", "Neno")).toBe("Male, deep");
+    expect(voiceHintForProvider("gemini", "Gero")).toBe("Female, alto");
+    expect(voiceHintForProvider("grok", "Eve")).toBeUndefined();
+
+    const modalSource = readFileSync(voiceCallModalPath, "utf8");
+    expect(modalSource).toContain("voiceHintForProvider(provider, v)");
   });
 });
