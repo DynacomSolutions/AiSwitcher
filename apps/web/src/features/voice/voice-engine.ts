@@ -7,6 +7,7 @@ import type {
 } from "../../types/api";
 import {
   formatA2UIUserActionMessage,
+  RESERVED_TOOL_ACCESS_ACTION_PREFIX,
   validateA2UISurface,
   type A2UISurface,
   type A2UIUserActionEvent,
@@ -555,10 +556,18 @@ export class VoiceRoomEngine {
     agentId: string | undefined,
     action: { surfaceId: string; actionId: string; label: string },
   ): boolean {
-    const parsedToolAccess = parseToolAccessActionId(action.actionId);
-    if (parsedToolAccess) {
+    if (action.actionId.toLowerCase().startsWith(RESERVED_TOOL_ACCESS_ACTION_PREFIX)) {
+      const parsedToolAccess = parseToolAccessActionId(action.actionId);
+      if (!parsedToolAccess) {
+        return false;
+      }
       const pending = this.pendingToolAccessRequests.get(parsedToolAccess.requestId);
-      if (!pending || pending.status !== "pending") {
+      if (
+        !pending ||
+        pending.status !== "pending" ||
+        action.surfaceId !== pending.surfaceId ||
+        (agentId !== undefined && agentId !== pending.agentId)
+      ) {
         return false;
       }
       void this.resolveToolAccessRequest(parsedToolAccess.requestId, parsedToolAccess.decision);
@@ -634,6 +643,18 @@ export class VoiceRoomEngine {
 
   getPendingToolAccessRequests(): PendingToolAccessRequest[] {
     return Array.from(this.pendingToolAccessRequests.values()).map((r) => ({ ...r }));
+  }
+
+  private expirePendingToolAccessRequests(agentId?: string): void {
+    for (const [requestId, req] of Array.from(this.pendingToolAccessRequests.entries())) {
+      if (agentId !== undefined && req.agentId !== agentId) continue;
+      this.pendingToolAccessRequests.delete(requestId);
+      if (req.status === "pending" || req.status === "resolving") {
+        req.status = "expired";
+        req.errorMessage = undefined;
+        this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
+      }
+    }
   }
 
   private checkToolboxGrant(session: AgentSession, toolbox: AgentToolboxId): ToolGrantScope | null {
@@ -725,6 +746,13 @@ export class VoiceRoomEngine {
     }
 
     const session = this.sessions.get(req.agentId);
+    if (!session || session.closed) {
+      this.pendingToolAccessRequests.delete(requestId);
+      req.status = "expired";
+      req.errorMessage = undefined;
+      this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
+      return { ok: false, error: "Agent session is no longer active." };
+    }
     req.errorMessage = undefined;
 
     if (decision === "deny") {
@@ -736,9 +764,7 @@ export class VoiceRoomEngine {
 
     if (decision === "allow_once") {
       req.status = "approved_once";
-      if (session) {
-        session.oneShotToolboxes.set(req.toolbox, (session.oneShotToolboxes.get(req.toolbox) ?? 0) + 1);
-      }
+      session.oneShotToolboxes.set(req.toolbox, (session.oneShotToolboxes.get(req.toolbox) ?? 0) + 1);
       this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
       this.injectToolAccessNotification(session, formatToolAccessNotification(req, "allow_once"));
       return { ok: true };
@@ -746,33 +772,26 @@ export class VoiceRoomEngine {
 
     if (decision === "allow_session") {
       req.status = "approved_session";
-      if (session) {
-        session.sessionGrantedToolboxes.add(req.toolbox);
-      }
+      session.sessionGrantedToolboxes.add(req.toolbox);
       this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
       this.injectToolAccessNotification(session, formatToolAccessNotification(req, "allow_session"));
       return { ok: true };
     }
 
-    // decision === "always_allow": persist via callback or PUT /api/voice/agents/:id with rollback on failure.
+    // decision === "always_allow": persist first, then update session agent toolboxes on success.
     req.status = "resolving";
     this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
 
-    const prevAgent = session?.agent;
-    const prevHadSessionGrant = session ? session.sessionGrantedToolboxes.has(req.toolbox) : false;
-    const currentToolboxes = prevAgent ? effectivePersistedToolboxes(prevAgent) : [];
+    const prevAgent = session.agent;
+    const currentToolboxes = effectivePersistedToolboxes(prevAgent);
     const nextToolboxes: AgentToolboxId[] = currentToolboxes.includes(req.toolbox)
       ? currentToolboxes
       : [...currentToolboxes, req.toolbox];
 
-    if (session) {
-      session.sessionGrantedToolboxes.add(req.toolbox);
-    }
-
     try {
       if (this.callbacks.onPersistAgentToolboxes) {
         await this.callbacks.onPersistAgentToolboxes(req.agentId, nextToolboxes);
-      } else if (this.apiClient.updateVoiceAgent && prevAgent) {
+      } else if (this.apiClient.updateVoiceAgent) {
         await this.apiClient.updateVoiceAgent(
           req.agentId,
           agentSlotToUpsertBody({ ...prevAgent, toolboxes: nextToolboxes }),
@@ -781,22 +800,29 @@ export class VoiceRoomEngine {
         throw new Error("Agent persistence API is unavailable.");
       }
     } catch (err) {
-      // Roll back optimistic session grant and re-enable the card with an error message.
-      if (session && !prevHadSessionGrant) {
-        session.sessionGrantedToolboxes.delete(req.toolbox);
-      }
       const message =
         err instanceof Error && err.message.trim().length > 0
           ? err.message.trim()
           : "Failed to save permanent toolbox permission.";
-      req.status = "pending";
-      req.errorMessage = message;
-      this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
+      if (!session.closed && this.pendingToolAccessRequests.get(requestId) === req) {
+        req.status = "pending";
+        req.errorMessage = message;
+        this.callbacks.onA2UISurface?.(req.agentId, buildToolAccessApprovalSurface(req));
+      }
       return { ok: false, error: message };
     }
 
-    if (session) {
-      session.agent = { ...session.agent, toolboxes: nextToolboxes };
+    if (session.closed || this.pendingToolAccessRequests.get(requestId) !== req) {
+      return { ok: false, error: "Agent session is no longer active." };
+    }
+
+    const updatedAgent: VoiceAgentSlot = { ...session.agent, toolboxes: nextToolboxes };
+    session.agent = updatedAgent;
+    if (session.lastConnectOpts) {
+      session.lastConnectOpts = {
+        ...session.lastConnectOpts,
+        agent: updatedAgent,
+      };
     }
     req.status = "approved_always";
     req.errorMessage = undefined;
@@ -1433,6 +1459,7 @@ export class VoiceRoomEngine {
       this.teardownSession(agentId, false);
     }
     this.sessions.clear();
+    this.expirePendingToolAccessRequests();
     this.releaseFloor();
     this.lastSpeakerId = null;
     this.openQuestionOwnerId = null;
@@ -2223,6 +2250,9 @@ export class VoiceRoomEngine {
     session.interruptedBeforeUserTurn = false;
     session.awaitingRecoveryResponseCreated = false;
     session.pendingDeferredRecovery = false;
+    session.oneShotToolboxes.clear();
+    session.sessionGrantedToolboxes.clear();
+    this.expirePendingToolAccessRequests(agentId);
     this.resetToolState(session, true);
     this.clearThinkingTimer(session);
     this.clearSessionTimers(session);
@@ -3623,20 +3653,6 @@ export class VoiceRoomEngine {
       };
     }
 
-    const requiredToolbox = resolveRequiredToolbox(toolName, args);
-    let activeGrantScope: ToolGrantScope | null = null;
-    if (requiredToolbox !== null) {
-      activeGrantScope = this.consumeToolboxGrant(session, requiredToolbox);
-      if (!activeGrantScope) {
-        return {
-          ok: false,
-          error: "toolbox_access_required",
-          toolbox: requiredToolbox,
-          message: "Call request_tool_access with this toolbox and a short reason so the user can approve it.",
-        };
-      }
-    }
-
     if (toolName === "invoke_toolbox") {
       const rawToolbox = str("toolbox");
       if (!isBridgeToolboxId(rawToolbox)) {
@@ -3662,13 +3678,22 @@ export class VoiceRoomEngine {
       if (!this.apiClient.invokeVoiceTool) {
         return { ok: false, detail: "Voice tool bridge API is unavailable" };
       }
+      const grantScope = this.consumeToolboxGrant(session, rawToolbox);
+      if (!grantScope) {
+        return {
+          ok: false,
+          error: "toolbox_access_required",
+          toolbox: rawToolbox,
+          message: "Call request_tool_access with this toolbox and a short reason so the user can approve it.",
+        };
+      }
       try {
         const res = await this.apiClient.invokeVoiceTool({
           agentId: session.agent.id,
           toolbox: rawToolbox,
           action,
           params,
-          grantScope: activeGrantScope ?? "persisted",
+          grantScope,
         });
         if (!session.closed && session.connectGen === toolGen && session.toolTurnGen === toolTurnGen) {
           this.callbacks.onToolStatus?.(
@@ -3683,6 +3708,19 @@ export class VoiceRoomEngine {
             ? err.message.trim()
             : `Failed to invoke ${rawToolbox}.${action}.`;
         return { ok: false, toolbox: rawToolbox, action, error: detail };
+      }
+    }
+
+    const requiredToolbox = resolveRequiredToolbox(toolName, args);
+    if (requiredToolbox !== null) {
+      const activeGrantScope = this.consumeToolboxGrant(session, requiredToolbox);
+      if (!activeGrantScope) {
+        return {
+          ok: false,
+          error: "toolbox_access_required",
+          toolbox: requiredToolbox,
+          message: "Call request_tool_access with this toolbox and a short reason so the user can approve it.",
+        };
       }
     }
 
@@ -4157,6 +4195,7 @@ export class VoiceRoomEngine {
     session.interruptedBeforeUserTurn = false;
     session.awaitingRecoveryResponseCreated = false;
     session.pendingDeferredRecovery = false;
+    session.oneShotToolboxes.clear();
     this.resetToolState(session, true);
     session.assistantDraft = "";
     session.pendingFinalTranscript = null;

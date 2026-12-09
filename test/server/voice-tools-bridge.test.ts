@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
 import { consoleHaRoute } from "../../src/server/console-ha.ts";
 import type { VoiceAgentRecord, VoiceAgentsStore } from "../../src/server/voice-agents-store.ts";
+import { invokeVoiceToolBridge } from "../../src/server/voice-tools-bridge.ts";
 
 function makeFakeAgentsStore(agents: VoiceAgentRecord[]): VoiceAgentsStore {
   return {
@@ -354,5 +355,97 @@ describe("POST /api/voice/tools/invoke", () => {
       method: "tools/call",
       params: { name: "query_range", arguments: { expr: "up" } },
     });
+  });
+
+  test("surfaces response size-limit errors explicitly instead of invalid JSON", async () => {
+    const oversizedPayload = JSON.stringify({ result: "x".repeat(512) });
+    const fakeFetch = (async () =>
+      new Response(oversizedPayload, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    const mcpRes = await invokeVoiceToolBridge(
+      {
+        agentId: "agent-1",
+        toolbox: "higgsfield",
+        action: "generate_image",
+        params: { prompt: "cat" },
+      },
+      {
+        getAgentsStore: () => makeFakeAgentsStore([makeAgentRecord("agent-1", ["higgsfield", "local_llm"])]),
+        env: { AIS_HIGGSFIELD_MCP_URL: "http://higgsfield.example.test/mcp" },
+        fetch: fakeFetch,
+        maxResponseBytes: 64,
+      },
+    );
+    expect(mcpRes.ok).toBe(false);
+    expect(mcpRes.configured).toBe(true);
+    expect(mcpRes.error).toContain("exceeded size limit");
+    expect(mcpRes.error).not.toContain("invalid JSON");
+
+    const llmRes = await invokeVoiceToolBridge(
+      {
+        agentId: "agent-1",
+        toolbox: "local_llm",
+        action: "summarize",
+        params: { prompt: "hello" },
+      },
+      {
+        getAgentsStore: () => makeFakeAgentsStore([makeAgentRecord("agent-1", ["higgsfield", "local_llm"])]),
+        env: { AIS_LOCAL_LLM_URL: "http://127.0.0.1:11434" },
+        fetch: fakeFetch,
+        maxResponseBytes: 64,
+      },
+    );
+    expect(llmRes.ok).toBe(false);
+    expect(llmRes.configured).toBe(true);
+    expect(llmRes.error).toContain("exceeded size limit");
+    expect(llmRes.error).not.toContain("invalid JSON");
+  });
+
+  test("rejects empty or invalid params.messages on local_llm with HTTP 400", async () => {
+    const seen: unknown[] = [];
+    const fakeFetch = (async () => {
+      seen.push(true);
+      return new Response(
+        JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const app = makeConsoleApp({
+      agents: [makeAgentRecord("agent-1", ["local_llm"])],
+      env: { AIS_LOCAL_LLM_URL: "http://127.0.0.1:11434" },
+      fetch: fakeFetch,
+    });
+
+    for (const invalidMessages of [[], [123], [{}], [{ role: "", content: "hi" }], "not-an-array"]) {
+      const res = await app.request("/api/voice/tools/invoke", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          agentId: "agent-1",
+          toolbox: "local_llm",
+          action: "chat",
+          params: { messages: invalidMessages },
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+    expect(seen).toHaveLength(0);
+
+    const validRes = await app.request("/api/voice/tools/invoke", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        agentId: "agent-1",
+        toolbox: "local_llm",
+        action: "chat",
+        params: { messages: [{ role: "user", content: "Hello" }] },
+      }),
+    });
+    expect(validRes.status).toBe(200);
+    expect(seen).toHaveLength(1);
   });
 });

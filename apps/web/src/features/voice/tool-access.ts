@@ -20,7 +20,8 @@ export type ToolAccessRequestStatus =
   | "approved_once"
   | "approved_session"
   | "approved_always"
-  | "denied";
+  | "denied"
+  | "expired";
 
 export interface PendingToolAccessRequest {
   requestId: string;
@@ -148,6 +149,8 @@ function decisionStatusText(req: PendingToolAccessRequest): { content: string; t
       return { content: "Decision: Approved (Always allow, saved)", tone: "accent" };
     case "denied":
       return { content: "Decision: Denied", tone: "warning" };
+    case "expired":
+      return { content: "Decision: Expired (session ended)", tone: "muted" };
     default:
       return null;
   }

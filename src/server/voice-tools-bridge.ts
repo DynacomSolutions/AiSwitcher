@@ -243,8 +243,8 @@ async function postJsonRpcToolCall(opts: {
     };
   }
 
-  const rawText = await readBoundedText(response, opts.maxResponseBytes).catch(() => "");
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     return {
       ok: false,
       configured: true,
@@ -252,6 +252,22 @@ async function postJsonRpcToolCall(opts: {
       action: opts.action,
       ...(opts.server ? { server: opts.server } : {}),
       error: `Upstream MCP endpoint returned HTTP ${response.status}.`,
+    };
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readBoundedText(response, opts.maxResponseBytes);
+  } catch (err) {
+    const error =
+      err instanceof HttpError ? err.message : "Failed to read upstream MCP response.";
+    return {
+      ok: false,
+      configured: true,
+      toolbox: opts.toolbox,
+      action: opts.action,
+      ...(opts.server ? { server: opts.server } : {}),
+      error,
     };
   }
 
@@ -401,13 +417,26 @@ export async function invokeVoiceToolBridge(
         : env.AIS_LOCAL_LLM_MODEL?.trim() || "default";
 
     let messages: Array<{ role: string; content: string }>;
-    if (Array.isArray(params.messages) && params.messages.length > 0) {
-      messages = params.messages
-        .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === "object" && !Array.isArray(m))
-        .map((m) => ({
-          role: typeof m.role === "string" && m.role.trim() ? m.role.trim() : "user",
-          content: typeof m.content === "string" ? m.content : String(m.content ?? ""),
-        }));
+    if (params.messages !== undefined && params.messages !== null) {
+      if (!Array.isArray(params.messages) || params.messages.length === 0) {
+        throw new HttpError(400, '"params.messages" must be a non-empty array of message objects');
+      }
+      messages = params.messages.map((m) => {
+        if (!m || typeof m !== "object" || Array.isArray(m)) {
+          throw new HttpError(400, 'each entry in "params.messages" must be a message object');
+        }
+        const rec = m as Record<string, unknown>;
+        if (rec.role !== undefined && (typeof rec.role !== "string" || rec.role.trim().length === 0)) {
+          throw new HttpError(400, 'each entry in "params.messages" must have a non-empty string "role"');
+        }
+        if (typeof rec.content !== "string") {
+          throw new HttpError(400, 'each entry in "params.messages" must include a string "content"');
+        }
+        return {
+          role: typeof rec.role === "string" ? rec.role.trim() : "user",
+          content: rec.content,
+        };
+      });
     } else {
       const promptText =
         typeof params.prompt === "string" && params.prompt.trim().length > 0
@@ -445,14 +474,29 @@ export async function invokeVoiceToolBridge(
       };
     }
 
-    const rawText = await readBoundedText(response, maxResponseBytes).catch(() => "");
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       return {
         ok: false,
         configured: true,
         toolbox: "local_llm",
         action,
         error: `Local LLM endpoint returned HTTP ${response.status}.`,
+      };
+    }
+
+    let rawText: string;
+    try {
+      rawText = await readBoundedText(response, maxResponseBytes);
+    } catch (err) {
+      const error =
+        err instanceof HttpError ? err.message : "Failed to read local LLM response.";
+      return {
+        ok: false,
+        configured: true,
+        toolbox: "local_llm",
+        action,
+        error,
       };
     }
 
