@@ -154,6 +154,9 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/voice/t3/threads` | T3 API | List T3 threads for the selected environment or project. |
 | `GET /api/voice/t3/threads/:id` | T3 API | Read one T3 thread and its recent messages. |
 | `GET /api/voice/agents` | Shared Postgres voice agents store | List saved voice agents. Return HTTP 503 when Postgres is unconfigured or unavailable. |
+| `GET /api/agents` | Shared Postgres voice agents store | List shared portable agents with optional team, tag and search filters. Return HTTP 503 when Postgres is unconfigured or unavailable. |
+| `GET /api/agents/export` | Shared Postgres voice agents store | Export shared portable agents as a versioned JSON bundle. Return HTTP 503 when Postgres is unconfigured or unavailable. |
+| `GET /api/agents/:id` | Shared Postgres voice agents store | Read one shared portable agent by ID or unambiguous name. Return HTTP 503 when Postgres is unconfigured or unavailable. |
 | `GET /api/voice/rooms/:roomId` | Shared Postgres voice room broker | Read active voice room checkpoint, roster, monotonic sequence, and recent canonical turns. Return HTTP 503 when Postgres is unconfigured or unavailable. |
 
 The following routes use their own entry point or interim host dispatch.

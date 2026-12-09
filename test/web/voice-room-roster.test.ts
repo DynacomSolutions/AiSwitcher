@@ -6,11 +6,14 @@ import { createDefaultAgents, type VoiceAgentSlot } from "../../apps/web/src/fea
 import {
   applyRosterToggle,
   beginPendingJoin,
+  buildVoiceAgentTeamSummaries,
   buildVoiceRoomRosterItems,
   clearAllPendingJoins,
   clearPendingJoin,
+  collectAgentTeamNames,
   computeNextRoomJoinPlan,
   finishPendingJoin,
+  parseCommaSeparatedList,
   resolveRosterToggleAction,
 } from "../../apps/web/src/features/voice/room-roster";
 
@@ -257,5 +260,58 @@ describe("voice room roster popup UI wiring", () => {
     expect(modalSource).toContain('data-slot="voice-call-new-agent-toggle"');
     expect(modalSource).toContain('data-slot="voice-call-edit-agent"');
     expect(modalSource).toContain('data-slot="voice-call-delete-agent"');
+    expect(modalSource).toContain('data-slot="voice-call-add-team"');
+    expect(modalSource).toContain('data-slot="voice-call-agent-team-badge"');
+    expect(modalSource).toContain('data-slot="voice-call-toolboxes"');
+    expect(modalSource).toContain('data-slot="voice-call-text-model"');
+    expect(modalSource).toContain('data-slot="voice-call-text-provider"');
+  });
+
+  test("groups saved agents by team and computes unjoined members for one-click Add team", () => {
+    const teamAgents: VoiceAgentSlot[] = [
+      {
+        id: "agent-ara",
+        name: "Ara",
+        provider: "grok",
+        model: "grok-voice-realtime",
+        voice: "Ara",
+        paletteId: "ember",
+        team: "game-designers",
+      },
+      {
+        id: "agent-eve",
+        name: "Eve",
+        provider: "grok",
+        model: "grok-voice-realtime",
+        voice: "Eve",
+        paletteId: "sapphire",
+        team: "game-designers",
+      },
+      {
+        id: "agent-ops",
+        name: "Ops",
+        provider: "codex",
+        model: "gpt-realtime-1.5",
+        voice: "alloy",
+        paletteId: "emerald",
+        team: "platform",
+      },
+    ];
+
+    expect(collectAgentTeamNames(teamAgents)).toEqual(["game-designers", "platform"]);
+    expect(parseCommaSeparatedList(" combat, Combat , design , , UI ")).toEqual(["combat", "design", "UI"]);
+
+    const summaries = buildVoiceAgentTeamSummaries(teamAgents, ["agent-ara"], new Set(["agent-ops"]));
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]).toMatchObject({
+      team: "game-designers",
+      allInRoom: false,
+    });
+    expect(summaries[0]!.unjoinedAgents.map((a) => a.id)).toEqual(["agent-eve"]);
+    expect(summaries[1]).toMatchObject({
+      team: "platform",
+      allInRoom: true,
+    });
+    expect(summaries[1]!.unjoinedAgents).toEqual([]);
   });
 });

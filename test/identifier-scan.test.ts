@@ -124,6 +124,22 @@ describe("scannableSegments code-awareness", () => {
     expect(checkLine("src/example.ts", "`;", state)).toEqual([]);
   });
 
+  test("treats template literal ${...} interpolations as code while scanning literal text and nested strings", () => {
+    expect(checkLine("src/example.ts", "const s = `team=${agent.team}`;")).toEqual([]);
+    expect(checkLine("src/example.ts", 'const s = `host=${"evil.team"}`;')).toContain("blocked-domain");
+    expect(checkLine("src/example.ts", "const s = `https://evil.team/${agent.team}`;")).toContain("blocked-domain");
+    expect(checkLine("src/example.ts", "const s = `${({ a: agent.team }).a}`;")).toEqual([]);
+    expect(checkLine("src/example.ts", "const s = `${({ a: agent.team }).a} evil.team`;")).toContain("blocked-domain");
+    expect(checkLine("src/example.ts", "const s = `outer ${`inner ${agent.team} evil.team`} after`;")).toContain("blocked-domain");
+    expect(checkLine("src/example.ts", "const s = `outer ${`inner ${agent.team}`} after`;")).toEqual([]);
+    expect(checkLine("src/example.ts", "const s = `literal \\${evil.team}`;")).toContain("blocked-domain");
+
+    const multiState = { inBlock: false };
+    expect(checkLine("src/example.ts", "const s = `prefix ${", multiState)).toEqual([]);
+    expect(checkLine("src/example.ts", "  agent.team", multiState)).toEqual([]);
+    expect(checkLine("src/example.ts", "} suffix`;", multiState)).toEqual([]);
+  });
+
   test("plain text/config files are scanned in full", () => {
     const state = { inBlock: false };
     const segments = scannableSegments("k8s/deployment.yaml", "hostname: internal.example-corp.dev", state);

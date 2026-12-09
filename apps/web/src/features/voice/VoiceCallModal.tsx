@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Loader2, Pencil, Play, Plus, Square, Trash2, UserPlus, Volume2, X } from "lucide-react";
+import { Check, Loader2, Pencil, Play, Plus, Square, Trash2, UserPlus, Users, Volume2, X } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import { Button } from "@/components/ui/button";
@@ -20,11 +20,15 @@ import { startCodexWebRtcPreview } from "./codex-webrtc-preview";
 import {
   applyRosterToggle,
   beginPendingJoin,
+  buildVoiceAgentTeamSummaries,
   buildVoiceRoomRosterItems,
   clearPendingJoin,
+  collectAgentTeamNames,
   finishPendingJoin,
+  parseCommaSeparatedList,
 } from "./room-roster";
 import {
+  AGENT_TOOLBOX_OPTIONS,
   AURA_PALETTES,
   filterVoicesForProvider,
   normalizeVoiceForProvider,
@@ -106,6 +110,11 @@ function VoiceCallModalBody({
   const [app, setApp] = useState<string>("");
   const [name, setName] = useState<string>("");
   const [customPrompt, setCustomPrompt] = useState<string>("");
+  const [team, setTeam] = useState<string>("");
+  const [tagsInput, setTagsInput] = useState<string>("");
+  const [toolboxes, setToolboxes] = useState<string[]>([]);
+  const [textModel, setTextModel] = useState<string>("");
+  const [textProviderInstanceId, setTextProviderInstanceId] = useState<string>("");
   const [paletteId, setPaletteId] = useState<string>(() => pickNextPalette(agents, initialProvider));
 
   // Voice preview playback state (real backend audio only; never browser speechSynthesis)
@@ -243,6 +252,8 @@ function VoiceCallModalBody({
 
   const pendingJoinSet = new Set(pendingJoinIds);
   const rosterItems = buildVoiceRoomRosterItems(agents, inCallAgentIds, pendingJoinSet);
+  const teamSummaries = buildVoiceAgentTeamSummaries(agents, inCallAgentIds, pendingJoinSet);
+  const existingTeamNames = collectAgentTeamNames(agents);
 
   const handleToggleAgent = (agent: VoiceAgentSlot) => {
     if (deletingAgentId === agent.id) return;
@@ -281,6 +292,18 @@ function VoiceCallModalBody({
     });
   };
 
+  const handleAddTeam = (teamAgents: readonly VoiceAgentSlot[]) => {
+    for (const agent of teamAgents) {
+      handleToggleAgent(agent);
+    }
+  };
+
+  const handleToggleToolbox = (toolboxId: string) => {
+    setToolboxes((prev) =>
+      prev.includes(toolboxId) ? prev.filter((item) => item !== toolboxId) : [...prev, toolboxId],
+    );
+  };
+
   const handleProviderChange = (next: VoiceProviderId) => {
     if (editingInCall) return;
     stopPreview();
@@ -314,6 +337,11 @@ function VoiceCallModalBody({
     setApp("");
     setName("");
     setCustomPrompt("");
+    setTeam("");
+    setTagsInput("");
+    setToolboxes([]);
+    setTextModel("");
+    setTextProviderInstanceId("");
     setPaletteId(pickNextPalette(agents, targetProvider));
     setSaveError(null);
   };
@@ -329,6 +357,11 @@ function VoiceCallModalBody({
     setApp(agent.app ?? "");
     setName(agent.name);
     setCustomPrompt(agent.customPrompt ?? "");
+    setTeam(agent.team ?? "");
+    setTagsInput((agent.tags ?? []).join(", "));
+    setToolboxes(agent.toolboxes ?? []);
+    setTextModel(agent.textModel ?? "");
+    setTextProviderInstanceId(agent.textProviderInstanceId ?? "");
     setPaletteId(agent.paletteId);
     setShowNewAgentForm(true);
   };
@@ -364,6 +397,10 @@ function VoiceCallModalBody({
     const displayName =
       name.trim() ||
       `${lockedProvider === "grok" ? "Grok" : lockedProvider === "gemini" ? "Gemini" : "Codex"} ${effectiveVoice}`;
+    const trimmedTeam = team.trim();
+    const parsedTags = parseCommaSeparatedList(tagsInput);
+    const trimmedTextModel = textModel.trim();
+    const trimmedTextProvider = textProviderInstanceId.trim();
     const payload: VoiceAgentSlot = {
       ...(existingEditing ?? {}),
       id:
@@ -376,6 +413,11 @@ function VoiceCallModalBody({
       ...(effectiveApp ? { app: effectiveApp } : { app: undefined }),
       paletteId,
       customPrompt: customPrompt.trim(),
+      team: trimmedTeam || undefined,
+      tags: parsedTags,
+      toolboxes: [...toolboxes],
+      textModel: trimmedTextModel || undefined,
+      textProviderInstanceId: trimmedTextProvider || undefined,
     };
     try {
       const saved =
@@ -447,6 +489,40 @@ function VoiceCallModalBody({
               )}
             </button>
           </div>
+
+          {teamSummaries.length > 0 ? (
+            <div
+              data-slot="voice-call-team-actions"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {teamSummaries.map((summary) => {
+                const { team: teamName, agents: teamMembers, unjoinedAgents, allInRoom } = summary;
+                return (
+                <button
+                  key={teamName}
+                  type="button"
+                  data-slot="voice-call-add-team"
+                  data-team={teamName}
+                  disabled={allInRoom}
+                  onClick={() => handleAddTeam(unjoinedAgents)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition",
+                    allInRoom
+                      ? "cursor-default border-emerald-400/35 bg-emerald-500/12 text-emerald-200/80"
+                      : "border-sky-400/35 bg-sky-500/12 text-sky-100 hover:border-sky-300/60 hover:bg-sky-500/20",
+                  )}
+                >
+                  <Users className="size-3" aria-hidden />
+                  <span>
+                    {allInRoom
+                      ? `${teamName} (${teamMembers.length} in room)`
+                      : `Add team: ${teamName} (${unjoinedAgents.length})`}
+                  </span>
+                </button>
+                );
+              })}
+            </div>
+          ) : null}
 
           <div
             role="list"
@@ -524,6 +600,14 @@ function VoiceCallModalBody({
                           className="size-2 shrink-0 rounded-full"
                           style={{ backgroundColor: pal.primary }}
                         />
+                        {agent.team ? (
+                          <span
+                            data-slot="voice-call-agent-team-badge"
+                            className="shrink-0 rounded-full border border-sky-400/30 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-200"
+                          >
+                            {agent.team}
+                          </span>
+                        ) : null}
                       </span>
                       <span className="block truncate text-xs text-zinc-400">
                         {providerLabel(agent.provider)} &middot; {shortModelName(agent.model)} &middot;{" "}
@@ -826,6 +910,123 @@ function VoiceCallModalBody({
                 placeholder="Role, persona, domain focus, or rules for this agent..."
                 className="w-full resize-y rounded-md border border-white/15 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-white/35"
               />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="call-agent-team" className="text-xs text-zinc-300">
+                  Team <span className="font-normal text-zinc-500">(optional)</span>
+                </Label>
+                <Input
+                  id="call-agent-team"
+                  data-slot="voice-call-agent-team"
+                  list="call-agent-team-suggestions"
+                  value={team}
+                  onChange={(e) => setTeam(e.target.value)}
+                  placeholder="e.g. game-designers"
+                  className="border-white/15 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"
+                />
+                {existingTeamNames.length > 0 ? (
+                  <datalist id="call-agent-team-suggestions">
+                    {existingTeamNames.map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+                ) : null}
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="call-agent-tags" className="text-xs text-zinc-300">
+                  Tags <span className="font-normal text-zinc-500">(comma-separated)</span>
+                </Label>
+                <Input
+                  id="call-agent-tags"
+                  data-slot="voice-call-agent-tags"
+                  value={tagsInput}
+                  onChange={(e) => setTagsInput(e.target.value)}
+                  placeholder="e.g. design, combat, review"
+                  className="border-white/15 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs text-zinc-300">
+                Allowed Toolboxes <span className="font-normal text-zinc-500">(optional)</span>
+              </Label>
+              <div
+                role="group"
+                aria-label="Allowed Toolboxes"
+                data-slot="voice-call-toolboxes"
+                className="flex flex-wrap gap-1.5"
+              >
+                {AGENT_TOOLBOX_OPTIONS.map((tb) => {
+                  const isChecked = toolboxes.includes(tb.id);
+                  return (
+                    <label
+                      key={tb.id}
+                      data-slot="voice-call-toolbox-chip"
+                      data-toolbox={tb.id}
+                      data-checked={isChecked ? "true" : "false"}
+                      className={cn(
+                        "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition",
+                        isChecked
+                          ? "border-sky-400/60 bg-sky-500/20 text-sky-100"
+                          : "border-white/12 bg-white/5 text-zinc-300 hover:border-white/30",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => handleToggleToolbox(tb.id)}
+                        className="sr-only"
+                      />
+                      <span
+                        aria-hidden
+                        className={cn(
+                          "flex size-3.5 items-center justify-center rounded border",
+                          isChecked
+                            ? "border-sky-300 bg-sky-400 text-zinc-950"
+                            : "border-white/30 bg-transparent text-transparent",
+                        )}
+                      >
+                        <Check className="size-2.5 stroke-[3]" />
+                      </span>
+                      <span>{tb.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="call-agent-text-model" className="text-xs text-zinc-300">
+                  T3 Text Model <span className="font-normal text-zinc-500">(optional)</span>
+                </Label>
+                <Input
+                  id="call-agent-text-model"
+                  data-slot="voice-call-text-model"
+                  value={textModel}
+                  onChange={(e) => setTextModel(e.target.value)}
+                  placeholder="e.g. claude-sonnet-5-5"
+                  className="border-white/15 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="call-agent-text-provider" className="text-xs text-zinc-300">
+                  T3 Provider Instance <span className="font-normal text-zinc-500">(optional)</span>
+                </Label>
+                <Input
+                  id="call-agent-text-provider"
+                  data-slot="voice-call-text-provider"
+                  value={textProviderInstanceId}
+                  onChange={(e) => setTextProviderInstanceId(e.target.value)}
+                  placeholder="e.g. claude-pool"
+                  className="border-white/15 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
             </div>
 
             <div className="space-y-1.5">

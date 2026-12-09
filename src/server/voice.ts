@@ -1094,8 +1094,84 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (body.color !== undefined) candidate.color = body.color;
     if (body.t3EnvironmentId !== undefined) candidate.t3EnvironmentId = body.t3EnvironmentId;
     if (body.t3ThreadId !== undefined) candidate.t3ThreadId = body.t3ThreadId;
+    if (body.team !== undefined) candidate.team = body.team;
+    if (body.tags !== undefined) candidate.tags = body.tags;
+    if (body.textModel !== undefined) candidate.textModel = body.textModel;
+    if (body.textProviderInstanceId !== undefined) candidate.textProviderInstanceId = body.textProviderInstanceId;
+    if (body.textOptions !== undefined) candidate.textOptions = body.textOptions;
+    if (body.toolboxes !== undefined) candidate.toolboxes = body.toolboxes;
+    if (body.metadata !== undefined) {
+      if (
+        body.metadata !== null &&
+        (typeof body.metadata !== "object" || Array.isArray(body.metadata))
+      ) {
+        throw new HttpError(400, "invalid metadata");
+      }
+      candidate.metadata = body.metadata;
+    }
+    if (body.role !== undefined && body.role !== null) {
+      if (typeof body.role !== "string" || body.role.includes("\x00") || body.role.trim().length > 160) {
+        throw new HttpError(400, "invalid role");
+      }
+      const trimmedRole = body.role.trim();
+      const baseMeta =
+        candidate.metadata && typeof candidate.metadata === "object" && !Array.isArray(candidate.metadata)
+          ? { ...(candidate.metadata as Record<string, unknown>) }
+          : {};
+      if (trimmedRole.length > 0) {
+        baseMeta.role = trimmedRole;
+      } else {
+        delete baseMeta.role;
+      }
+      candidate.metadata = baseMeta;
+    }
     if (body.sortOrder !== undefined) candidate.sortOrder = body.sortOrder;
     return normalizeVoiceAgentInput(candidate as unknown as VoiceAgentInput);
+  };
+
+  const filterAgents = (
+    agents: readonly VoiceAgentRecord[],
+    query: { team?: string; tag?: string; q?: string },
+  ): VoiceAgentRecord[] => {
+    const teamFilter = query.team?.trim().toLowerCase();
+    const tagFilter = query.tag?.trim().toLowerCase();
+    const qFilter = query.q?.trim().toLowerCase();
+    return agents.filter((agent) => {
+      if (teamFilter && (agent.team?.trim().toLowerCase() ?? "") !== teamFilter) {
+        return false;
+      }
+      if (tagFilter && !agent.tags.some((t) => t.trim().toLowerCase() === tagFilter)) {
+        return false;
+      }
+      if (qFilter) {
+        const role = typeof agent.metadata?.role === "string" ? agent.metadata.role : "";
+        const haystacks = [agent.name, role, agent.team ?? ""];
+        if (!haystacks.some((h) => h.toLowerCase().includes(qFilter))) {
+          return false;
+        }
+      }
+      return true;
+    });
+  };
+
+  const resolveAgentByIdOrName = (
+    agents: readonly VoiceAgentRecord[],
+    rawIdOrName: string,
+  ): VoiceAgentRecord => {
+    const trimmed = rawIdOrName.trim();
+    if (!trimmed || trimmed.includes("\x00") || trimmed.length > 160) {
+      throw new HttpError(400, "invalid agent identifier");
+    }
+    const exactId = agents.find((a) => a.id === trimmed);
+    if (exactId) return exactId;
+    const lower = trimmed.toLowerCase();
+    const nameMatches = agents.filter((a) => a.name.trim().toLowerCase() === lower);
+    if (nameMatches.length === 1) return nameMatches[0]!;
+    if (nameMatches.length > 1) {
+      const ids = nameMatches.map((a) => a.id).join(", ");
+      throw new HttpError(409, `ambiguous agent name "${trimmed}"; matches ids: ${ids}`);
+    }
+    throw new HttpError(404, `agent "${trimmed}" not found`);
   };
 
   const runStoreOp = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -1107,37 +1183,89 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     }
   };
 
-  app.get("/api/voice/agents", async (c) => {
+  const handleListAgents = async (c: {
+    req: { query(key: string): string | undefined };
+    json: (body: unknown, status?: 200, headers?: Record<string, string>) => Response;
+  }) => {
     const store = getAgentsStore();
-    const agents = await runStoreOp(() => store.listVoiceAgents());
+    const allAgents = await runStoreOp(() => store.listVoiceAgents());
     const seeded =
-      agents.length > 0 || (store.isSeeded ? await runStoreOp(() => store.isSeeded!()) : false);
+      allAgents.length > 0 || (store.isSeeded ? await runStoreOp(() => store.isSeeded!()) : false);
+    const agents = filterAgents(allAgents, {
+      team: c.req.query("team"),
+      tag: c.req.query("tag"),
+      q: c.req.query("q"),
+    });
     return c.json({ agents, seeded, backend: store.backend }, 200, noStore);
-  });
+  };
 
-  app.post("/api/voice/agents", async (c) => {
+  const handleCreateAgent = async (c: {
+    req: { json(): Promise<unknown> };
+    json: (body: unknown, status?: 201, headers?: Record<string, string>) => Response;
+  }) => {
     const raw = await c.req.json().catch(() => undefined);
     const input = parseAgentBody(raw);
     const store = getAgentsStore();
     const agent = await runStoreOp(() => store.upsertVoiceAgent(input));
     return c.json({ agent }, 201, noStore);
-  });
+  };
 
-  app.put("/api/voice/agents/:id", async (c) => {
+  const handleUpdateAgent = async (c: {
+    req: { param(name: string): string; json(): Promise<unknown> };
+    json: (body: unknown, status?: 200, headers?: Record<string, string>) => Response;
+  }) => {
     const id = validateSafeIdentifier(c.req.param("id"), "id");
     const raw = await c.req.json().catch(() => undefined);
     const input = parseAgentBody(raw, id);
     const store = getAgentsStore();
     const agent = await runStoreOp(() => store.upsertVoiceAgent(input));
     return c.json({ agent }, 200, noStore);
-  });
+  };
 
-  app.delete("/api/voice/agents/:id", async (c) => {
+  const handleDeleteAgent = async (c: {
+    req: { param(name: string): string };
+    json: (body: unknown, status?: 200, headers?: Record<string, string>) => Response;
+  }) => {
     const id = validateSafeIdentifier(c.req.param("id"), "id");
     const store = getAgentsStore();
     const deleted = await runStoreOp(() => store.deleteVoiceAgent(id));
     return c.json({ ok: true as const, deleted }, 200, noStore);
+  };
+
+  app.get("/api/voice/agents", handleListAgents);
+  app.post("/api/voice/agents", handleCreateAgent);
+  app.put("/api/voice/agents/:id", handleUpdateAgent);
+  app.delete("/api/voice/agents/:id", handleDeleteAgent);
+
+  // Portable shared agent registry aliases (usable by both /voice and T3 threads / Ergon).
+  app.get("/api/agents", handleListAgents);
+  app.get("/api/agents/export", async (c) => {
+    const store = getAgentsStore();
+    const allAgents = await runStoreOp(() => store.listVoiceAgents());
+    const agents = filterAgents(allAgents, {
+      team: c.req.query("team"),
+      tag: c.req.query("tag"),
+      q: c.req.query("q"),
+    });
+    return c.json(
+      {
+        schemaVersion: 1 as const,
+        exportedAt: new Date().toISOString(),
+        agents,
+      },
+      200,
+      noStore,
+    );
   });
+  app.get("/api/agents/:idOrName", async (c) => {
+    const store = getAgentsStore();
+    const allAgents = await runStoreOp(() => store.listVoiceAgents());
+    const agent = resolveAgentByIdOrName(allAgents, c.req.param("idOrName"));
+    return c.json({ agent }, 200, noStore);
+  });
+  app.post("/api/agents", handleCreateAgent);
+  app.put("/api/agents/:id", handleUpdateAgent);
+  app.delete("/api/agents/:id", handleDeleteAgent);
 
   let roomStore: VoiceRoomStore | undefined;
   const getRoomStore = (): VoiceRoomStore => {

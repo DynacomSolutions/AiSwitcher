@@ -1639,6 +1639,13 @@ export interface VoiceAgentDto {
   color?: string;
   t3EnvironmentId?: string;
   t3ThreadId?: string;
+  team?: string;
+  tags?: string[];
+  textModel?: string;
+  textProviderInstanceId?: string;
+  textOptions?: Record<string, unknown>;
+  toolboxes?: string[];
+  metadata?: Record<string, unknown>;
   sortOrder: number;
   createdAt: string;
   updatedAt: string;
@@ -1657,6 +1664,13 @@ export interface VoiceAgentUpsertBody {
   color?: string;
   t3EnvironmentId?: string;
   t3ThreadId?: string;
+  team?: string;
+  tags?: string[];
+  textModel?: string;
+  textProviderInstanceId?: string;
+  textOptions?: Record<string, unknown>;
+  toolboxes?: string[];
+  metadata?: Record<string, unknown>;
   sortOrder?: number;
 }
 

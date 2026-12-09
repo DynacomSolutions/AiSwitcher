@@ -31,6 +31,13 @@ export interface VoiceAgentRecord {
   color?: string;
   t3EnvironmentId?: string;
   t3ThreadId?: string;
+  team?: string;
+  tags: string[];
+  textModel?: string;
+  textProviderInstanceId?: string;
+  textOptions: Record<string, unknown>;
+  toolboxes: string[];
+  metadata: Record<string, unknown>;
   sortOrder: number;
   createdAt: string;
   updatedAt: string;
@@ -49,6 +56,13 @@ export interface VoiceAgentInput {
   color?: string;
   t3EnvironmentId?: string;
   t3ThreadId?: string;
+  team?: string;
+  tags?: string[];
+  textModel?: string;
+  textProviderInstanceId?: string;
+  textOptions?: Record<string, unknown>;
+  toolboxes?: string[];
+  metadata?: Record<string, unknown>;
   sortOrder?: number;
 }
 
@@ -78,10 +92,19 @@ export const VOICE_AGENT_DB_URL_ENVS = [
 ] as const;
 
 const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex"]);
+const RESERVED_AGENT_IDS = new Set(["export"]);
 const MAX_ID_CHARS = 128;
 const MAX_NAME_CHARS = 160;
 const MAX_PROMPT_CHARS = 16_000;
 const MAX_COLOR_CHARS = 64;
+const MAX_TEAM_CHARS = 128;
+const MAX_TAG_CHARS = 64;
+const MAX_TAGS = 32;
+const MAX_TOOLBOX_CHARS = 64;
+const MAX_TOOLBOXES = 32;
+const MAX_TEXT_MODEL_CHARS = 160;
+const MAX_TEXT_OPTIONS_BYTES = 8_192;
+const MAX_METADATA_BYTES = 16_384;
 
 export function defaultPaletteForVoiceProvider(provider: VoiceAgentProviderId): string {
   if (provider === "grok") return "ember";
@@ -167,18 +190,134 @@ function normalizeSortOrder(value: unknown): number {
   return Math.trunc(value);
 }
 
+function optionalTeam(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new HttpError(400, "invalid team");
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.length > MAX_TEAM_CHARS ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new HttpError(400, "invalid team");
+  }
+  return trimmed;
+}
+
+function optionalTextModel(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new HttpError(400, "invalid textModel");
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.length > MAX_TEXT_MODEL_CHARS ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    /[\x00-\x1f\x7f\s?#%]/.test(trimmed)
+  ) {
+    throw new HttpError(400, "invalid textModel");
+  }
+  return trimmed;
+}
+
+function normalizeStringList(
+  value: unknown,
+  label: string,
+  opts: { maxItems: number; maxItemChars: number; disallowWhitespace?: boolean },
+): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  const maxRawItems = Math.max(opts.maxItems * 4, 256);
+  if (value.length > maxRawItems) {
+    throw new HttpError(400, `${label} exceeds ${maxRawItems} entries`);
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new HttpError(400, `invalid ${label}`);
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (
+      trimmed.length > opts.maxItemChars ||
+      /[\x00-\x1f\x7f]/.test(trimmed) ||
+      (opts.disallowWhitespace && /[\s/\\?#%]/.test(trimmed))
+    ) {
+      throw new HttpError(400, `invalid ${label}`);
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length > opts.maxItems) {
+      throw new HttpError(400, `${label} exceeds ${opts.maxItems} items`);
+    }
+  }
+  return out;
+}
+
+function normalizeJsonObject(
+  value: unknown,
+  label: string,
+  maxBytes: number,
+): Record<string, unknown> {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  if (!serialized || /(?:^|[^\\])(?:\\\\)*\\u0000/i.test(serialized)) {
+    throw new HttpError(400, `invalid ${label}`);
+  }
+  if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
+    throw new HttpError(400, `${label} exceeds ${maxBytes} bytes`);
+  }
+  return JSON.parse(serialized) as Record<string, unknown>;
+}
+
 export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
   Pick<
     VoiceAgentRecord,
-    "id" | "name" | "provider" | "model" | "voice" | "paletteId" | "customPrompt" | "systemPrompt" | "sortOrder"
+    | "id"
+    | "name"
+    | "provider"
+    | "model"
+    | "voice"
+    | "paletteId"
+    | "customPrompt"
+    | "systemPrompt"
+    | "tags"
+    | "textOptions"
+    | "toolboxes"
+    | "metadata"
+    | "sortOrder"
   >
 > &
-  Pick<VoiceAgentRecord, "app" | "color" | "t3EnvironmentId" | "t3ThreadId"> {
+  Pick<
+    VoiceAgentRecord,
+    "app" | "color" | "t3EnvironmentId" | "t3ThreadId" | "team" | "textModel" | "textProviderInstanceId"
+  > {
   if (!input || typeof input !== "object") {
     throw new HttpError(400, "voice agent payload must be an object");
   }
   if (typeof input.id !== "string") throw new HttpError(400, '"id" is required');
   const id = validateIdentifier(input.id, "id");
+  if (RESERVED_AGENT_IDS.has(id.toLowerCase())) {
+    throw new HttpError(400, `reserved id "${id}"`);
+  }
 
   if (typeof input.name !== "string" || input.name.trim().length === 0) {
     throw new HttpError(400, '"name" is required');
@@ -214,6 +353,20 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
   const color = optionalColor(input.color);
   const t3EnvironmentId = optionalIdentifier(input.t3EnvironmentId, "t3EnvironmentId");
   const t3ThreadId = optionalIdentifier(input.t3ThreadId, "t3ThreadId");
+  const team = optionalTeam(input.team);
+  const tags = normalizeStringList(input.tags, "tags", {
+    maxItems: MAX_TAGS,
+    maxItemChars: MAX_TAG_CHARS,
+  });
+  const textModel = optionalTextModel(input.textModel);
+  const textProviderInstanceId = optionalIdentifier(input.textProviderInstanceId, "textProviderInstanceId");
+  const textOptions = normalizeJsonObject(input.textOptions, "textOptions", MAX_TEXT_OPTIONS_BYTES);
+  const toolboxes = normalizeStringList(input.toolboxes, "toolboxes", {
+    maxItems: MAX_TOOLBOXES,
+    maxItemChars: MAX_TOOLBOX_CHARS,
+    disallowWhitespace: true,
+  });
+  const metadata = normalizeJsonObject(input.metadata, "metadata", MAX_METADATA_BYTES);
   const sortOrder = normalizeSortOrder(input.sortOrder);
 
   return {
@@ -229,6 +382,13 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
     ...(color ? { color } : {}),
     ...(t3EnvironmentId ? { t3EnvironmentId } : {}),
     ...(t3ThreadId ? { t3ThreadId } : {}),
+    ...(team ? { team } : {}),
+    tags,
+    ...(textModel ? { textModel } : {}),
+    ...(textProviderInstanceId ? { textProviderInstanceId } : {}),
+    textOptions,
+    toolboxes,
+    metadata,
     sortOrder,
   };
 }
@@ -240,6 +400,43 @@ function isoString(value: unknown, fallback: string): string {
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
   }
   return fallback;
+}
+
+function parsePgStringArray(raw: unknown): string[] {
+  let value: unknown = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parsePgJsonObject(raw: unknown): Record<string, unknown> {
+  let value: unknown = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return {};
+    }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return value as Record<string, unknown>;
 }
 
 interface PgVoiceAgentRow {
@@ -255,6 +452,13 @@ interface PgVoiceAgentRow {
   color?: string | null;
   t3_environment_id?: string | null;
   t3_thread_id?: string | null;
+  team?: string | null;
+  tags?: unknown;
+  text_model?: string | null;
+  text_provider_instance_id?: string | null;
+  text_options?: unknown;
+  toolboxes?: unknown;
+  metadata?: unknown;
   sort_order?: number | string | null;
   created_at?: Date | string | null;
   updated_at?: Date | string | null;
@@ -271,6 +475,13 @@ function rowToRecord(row: PgVoiceAgentRow): VoiceAgentRecord {
       : typeof row.sort_order === "string"
         ? Number.parseInt(row.sort_order, 10)
         : 0;
+  const team = typeof row.team === "string" && row.team.trim() ? row.team.trim() : undefined;
+  const textModel =
+    typeof row.text_model === "string" && row.text_model.trim() ? row.text_model.trim() : undefined;
+  const textProviderInstanceId =
+    typeof row.text_provider_instance_id === "string" && row.text_provider_instance_id.trim()
+      ? row.text_provider_instance_id.trim()
+      : undefined;
   return {
     id: String(row.id),
     name: String(row.name),
@@ -284,6 +495,13 @@ function rowToRecord(row: PgVoiceAgentRow): VoiceAgentRecord {
     ...(row.color ? { color: String(row.color) } : {}),
     ...(row.t3_environment_id ? { t3EnvironmentId: String(row.t3_environment_id) } : {}),
     ...(row.t3_thread_id ? { t3ThreadId: String(row.t3_thread_id) } : {}),
+    ...(team ? { team } : {}),
+    tags: parsePgStringArray(row.tags),
+    ...(textModel ? { textModel } : {}),
+    ...(textProviderInstanceId ? { textProviderInstanceId } : {}),
+    textOptions: parsePgJsonObject(row.text_options),
+    toolboxes: parsePgStringArray(row.toolboxes),
+    metadata: parsePgJsonObject(row.metadata),
     sortOrder: Number.isFinite(sortOrderNum) ? Math.trunc(sortOrderNum) : 0,
     createdAt: isoString(row.created_at, nowIso),
     updatedAt: isoString(row.updated_at, nowIso),
@@ -308,6 +526,13 @@ const VOICE_AGENTS_EXTRA_COLUMNS = [
   "color",
   "t3_environment_id",
   "t3_thread_id",
+  "team",
+  "tags",
+  "text_model",
+  "text_provider_instance_id",
+  "text_options",
+  "toolboxes",
+  "metadata",
   "sort_order",
   "created_at",
   "updated_at",
@@ -346,6 +571,13 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
               color TEXT,
               t3_environment_id TEXT,
               t3_thread_id TEXT,
+              team TEXT,
+              tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+              text_model TEXT,
+              text_provider_instance_id TEXT,
+              text_options JSONB NOT NULL DEFAULT '{}'::jsonb,
+              toolboxes JSONB NOT NULL DEFAULT '[]'::jsonb,
+              metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
               sort_order INTEGER NOT NULL DEFAULT 0,
               created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
               updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -383,6 +615,27 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
             }
             if (!existingCols.has("t3_thread_id")) {
               await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS t3_thread_id TEXT`;
+            }
+            if (!existingCols.has("team")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS team TEXT`;
+            }
+            if (!existingCols.has("tags")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb`;
+            }
+            if (!existingCols.has("text_model")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS text_model TEXT`;
+            }
+            if (!existingCols.has("text_provider_instance_id")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS text_provider_instance_id TEXT`;
+            }
+            if (!existingCols.has("text_options")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS text_options JSONB NOT NULL DEFAULT '{}'::jsonb`;
+            }
+            if (!existingCols.has("toolboxes")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS toolboxes JSONB NOT NULL DEFAULT '[]'::jsonb`;
+            }
+            if (!existingCols.has("metadata")) {
+              await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb`;
             }
             if (!existingCols.has("sort_order")) {
               await tx`ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0`;
@@ -449,6 +702,13 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
         color,
         t3_environment_id,
         t3_thread_id,
+        team,
+        tags,
+        text_model,
+        text_provider_instance_id,
+        text_options,
+        toolboxes,
+        metadata,
         sort_order,
         created_at,
         updated_at
@@ -460,6 +720,7 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
 
   async upsertVoiceAgent(input: VoiceAgentInput): Promise<VoiceAgentRecord> {
     const clean = normalizeVoiceAgentInput(input);
+    const teamValue = clean.team ?? null;
     await this.ensureSchema();
     const rows = (await this.sql`
       INSERT INTO voice_agents (
@@ -475,6 +736,13 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
         color,
         t3_environment_id,
         t3_thread_id,
+        team,
+        tags,
+        text_model,
+        text_provider_instance_id,
+        text_options,
+        toolboxes,
+        metadata,
         sort_order,
         created_at,
         updated_at
@@ -492,6 +760,13 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
         ${clean.color ?? null},
         ${clean.t3EnvironmentId ?? null},
         ${clean.t3ThreadId ?? null},
+        ${teamValue},
+        ${JSON.stringify(clean.tags)}::jsonb,
+        ${clean.textModel ?? null},
+        ${clean.textProviderInstanceId ?? null},
+        ${JSON.stringify(clean.textOptions)}::jsonb,
+        ${JSON.stringify(clean.toolboxes)}::jsonb,
+        ${JSON.stringify(clean.metadata)}::jsonb,
         ${clean.sortOrder},
         NOW(),
         NOW()
@@ -508,6 +783,13 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
         color = EXCLUDED.color,
         t3_environment_id = EXCLUDED.t3_environment_id,
         t3_thread_id = EXCLUDED.t3_thread_id,
+        team = EXCLUDED."team",
+        tags = EXCLUDED.tags,
+        text_model = EXCLUDED.text_model,
+        text_provider_instance_id = EXCLUDED.text_provider_instance_id,
+        text_options = EXCLUDED.text_options,
+        toolboxes = EXCLUDED.toolboxes,
+        metadata = EXCLUDED.metadata,
         sort_order = EXCLUDED.sort_order,
         updated_at = NOW()
       RETURNING
@@ -523,6 +805,13 @@ export class PostgresVoiceAgentsStore implements VoiceAgentsStore {
         color,
         t3_environment_id,
         t3_thread_id,
+        team,
+        tags,
+        text_model,
+        text_provider_instance_id,
+        text_options,
+        toolboxes,
+        metadata,
         sort_order,
         created_at,
         updated_at
@@ -614,6 +903,20 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
           color: typeof rec.color === "string" ? rec.color : undefined,
           t3EnvironmentId: typeof rec.t3EnvironmentId === "string" ? rec.t3EnvironmentId : undefined,
           t3ThreadId: typeof rec.t3ThreadId === "string" ? rec.t3ThreadId : undefined,
+          team: typeof rec.team === "string" ? rec.team : undefined,
+          tags: Array.isArray(rec.tags) ? (rec.tags as string[]) : undefined,
+          textModel: typeof rec.textModel === "string" ? rec.textModel : undefined,
+          textProviderInstanceId:
+            typeof rec.textProviderInstanceId === "string" ? rec.textProviderInstanceId : undefined,
+          textOptions:
+            rec.textOptions && typeof rec.textOptions === "object" && !Array.isArray(rec.textOptions)
+              ? (rec.textOptions as Record<string, unknown>)
+              : undefined,
+          toolboxes: Array.isArray(rec.toolboxes) ? (rec.toolboxes as string[]) : undefined,
+          metadata:
+            rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
+              ? (rec.metadata as Record<string, unknown>)
+              : undefined,
           sortOrder: typeof rec.sortOrder === "number" ? rec.sortOrder : 0,
         });
         const nowIso = new Date().toISOString();

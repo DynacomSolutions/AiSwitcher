@@ -176,6 +176,11 @@ export async function runCli(argv: string[]): Promise<void> {
         await runT3Command(rest, flags);
         break;
       }
+      case "agents": {
+        const { runAgentsCommand } = await import("./agents/dispatch.ts");
+        await runAgentsCommand(rest, flags);
+        break;
+      }
       case "browser":
         if (rest[0] === "upload") {
           // Raw argv: its valued flags take the space form, and file names may start with "-".
