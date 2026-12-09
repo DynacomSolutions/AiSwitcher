@@ -460,6 +460,26 @@ describe("HA fail-closed guard, pooler options, and validation boundaries", () =
     expect(() => normalizeVoiceAgentInput({ ...base, toolboxes: ["bad toolbox"] })).toThrow(HttpError);
     expect(() => normalizeVoiceAgentInput({ ...base, textOptions: ["bad"] as unknown as Record<string, unknown> })).toThrow(HttpError);
     expect(() => normalizeVoiceAgentInput({ ...base, metadata: "bad" as unknown as Record<string, unknown> })).toThrow(HttpError);
+
+    // Reject NUL bytes inside JSONB fields (textOptions, metadata) while allowing literal "\\u0000"
+    expect(() => normalizeVoiceAgentInput({ ...base, textOptions: { a: "foo\u0000bar" } })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, metadata: { nested: "\u0000" } })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, metadata: { nested: "\\\u0000" } })).toThrow(HttpError);
+    expect(normalizeVoiceAgentInput({ ...base, textOptions: { escaped: "\\u0000" } }).textOptions).toEqual({
+      escaped: "\\u0000",
+    });
+    expect(normalizeVoiceAgentInput({ ...base, metadata: { escaped: "\\u0000" } }).metadata).toEqual({
+      escaped: "\\u0000",
+    });
+
+    // Reject reserved agent ID "export" (case-insensitive)
+    expect(() => normalizeVoiceAgentInput({ ...base, id: "export" })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, id: "EXPORT" })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, id: " Export " })).toThrow(HttpError);
+
+    // Reject oversized raw string lists even when entries are empty or duplicates
+    expect(() => normalizeVoiceAgentInput({ ...base, tags: Array(257).fill("") })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, toolboxes: Array(257).fill("web") })).toThrow(HttpError);
   });
 
   test("persists and reads back portable team, tags, textModel, toolboxes and metadata in Postgres and File stores", async () => {

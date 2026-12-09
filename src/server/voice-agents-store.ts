@@ -92,6 +92,7 @@ export const VOICE_AGENT_DB_URL_ENVS = [
 ] as const;
 
 const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex"]);
+const RESERVED_AGENT_IDS = new Set(["export"]);
 const MAX_ID_CHARS = 128;
 const MAX_NAME_CHARS = 160;
 const MAX_PROMPT_CHARS = 16_000;
@@ -233,6 +234,10 @@ function normalizeStringList(
   if (!Array.isArray(value)) {
     throw new HttpError(400, `invalid ${label}`);
   }
+  const maxRawItems = Math.max(opts.maxItems * 4, 256);
+  if (value.length > maxRawItems) {
+    throw new HttpError(400, `${label} exceeds ${maxRawItems} entries`);
+  }
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of value) {
@@ -274,7 +279,7 @@ function normalizeJsonObject(
   } catch {
     throw new HttpError(400, `invalid ${label}`);
   }
-  if (!serialized || serialized.includes("\x00")) {
+  if (!serialized || /(?:^|[^\\])(?:\\\\)*\\u0000/i.test(serialized)) {
     throw new HttpError(400, `invalid ${label}`);
   }
   if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
@@ -310,6 +315,9 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
   }
   if (typeof input.id !== "string") throw new HttpError(400, '"id" is required');
   const id = validateIdentifier(input.id, "id");
+  if (RESERVED_AGENT_IDS.has(id.toLowerCase())) {
+    throw new HttpError(400, `reserved id "${id}"`);
+  }
 
   if (typeof input.name !== "string" || input.name.trim().length === 0) {
     throw new HttpError(400, '"name" is required');

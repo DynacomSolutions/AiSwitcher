@@ -1905,6 +1905,28 @@ describe("voice console API", () => {
       expect((await post({ ...valid, t3EnvironmentId: true })).status).toBe(400);
       expect((await post({ ...valid, t3ThreadId: [] })).status).toBe(400);
       expect((await post({ ...valid, sortOrder: "first" })).status).toBe(400);
+
+      // NUL bytes in textOptions and metadata return HTTP 400; literal "\\u0000" is allowed
+      expect((await post({ ...valid, textOptions: { a: "foo\u0000bar" } })).status).toBe(400);
+      expect((await post({ ...valid, metadata: { nested: "\u0000" } })).status).toBe(400);
+      expect((await post({ ...valid, textOptions: { escaped: "\\u0000" }, metadata: { escaped: "\\u0000" } })).status).toBe(201);
+
+      // Invalid non-object metadata is rejected with 400 even when role is also provided
+      expect((await post({ ...valid, id: "agent-bad-meta-1", metadata: "not-an-object", role: "Designer" })).status).toBe(400);
+      expect((await post({ ...valid, id: "agent-bad-meta-2", metadata: ["bad"], role: "Designer" })).status).toBe(400);
+
+      // Reserved agent ID "export" (case-insensitive) is rejected with 400 on POST and PUT
+      expect((await post({ ...valid, id: "export" })).status).toBe(400);
+      expect((await post({ ...valid, id: "Export" })).status).toBe(400);
+      const putExport = await app.request("/api/agents/EXPORT", {
+        method: "PUT",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify(valid),
+      });
+      expect(putExport.status).toBe(400);
+
+      // Oversized raw tags/toolboxes arrays are rejected with 400
+      expect((await post({ ...valid, id: "agent-many-tags", tags: Array(257).fill("") })).status).toBe(400);
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }

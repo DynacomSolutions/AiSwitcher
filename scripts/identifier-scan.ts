@@ -73,8 +73,9 @@ const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "
 
 // `python` is set for extensionless scripts with a python shebang; `.py`
 // files are recognised by extension. `triple` carries an open triple-quoted
-// string across lines.
-export interface CommentState { inBlock: boolean; python?: boolean; triple?: string }
+// string or JS/TS template literal across lines. `templateBraces` tracks open
+// brace depths for active `${...}` interpolations inside JS/TS templates.
+export interface CommentState { inBlock: boolean; python?: boolean; triple?: string; templateBraces?: number[] }
 type SegmentKind = "string" | "comment" | "text";
 interface ScannableSegment { text: string; kind: SegmentKind }
 
@@ -115,11 +116,18 @@ function scannableTaggedSegments(path: string, line: string, state: CommentState
     if (state.triple === "`") {
       const start = i;
       while (i < line.length && line[i] !== "`") {
-        if (line[i] === "\\") i += 2;
-        else i++;
+        if (line[i] === "\\") { i += 2; continue; }
+        if (line[i] === "$" && line[i + 1] === "{") break;
+        i++;
       }
-      segments.push({ text: line.slice(start, i), kind: "string" });
-      if (i === line.length) return segments;
+      if (i > start) segments.push({ text: line.slice(start, i), kind: "string" });
+      if (i >= line.length) return segments;
+      if (line[i] === "$" && line[i + 1] === "{") {
+        i += 2;
+        state.triple = undefined;
+        (state.templateBraces ??= []).push(1);
+        continue;
+      }
       i++;
       state.triple = undefined;
       continue;
@@ -147,6 +155,22 @@ function scannableTaggedSegments(path: string, line: string, state: CommentState
       segments.push({ text: line.slice(start, i), kind: "string" });
       if (i < line.length) i++;
       continue;
+    }
+    if (state.templateBraces && state.templateBraces.length > 0) {
+      if (quote === "{") {
+        state.templateBraces[state.templateBraces.length - 1]!++;
+        i++;
+        continue;
+      }
+      if (quote === "}") {
+        const depth = --state.templateBraces[state.templateBraces.length - 1]!;
+        i++;
+        if (depth === 0) {
+          state.templateBraces.pop();
+          state.triple = "`";
+        }
+        continue;
+      }
     }
     i++;
   }

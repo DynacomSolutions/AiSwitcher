@@ -1100,7 +1100,15 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (body.textProviderInstanceId !== undefined) candidate.textProviderInstanceId = body.textProviderInstanceId;
     if (body.textOptions !== undefined) candidate.textOptions = body.textOptions;
     if (body.toolboxes !== undefined) candidate.toolboxes = body.toolboxes;
-    if (body.metadata !== undefined) candidate.metadata = body.metadata;
+    if (body.metadata !== undefined) {
+      if (
+        body.metadata !== null &&
+        (typeof body.metadata !== "object" || Array.isArray(body.metadata))
+      ) {
+        throw new HttpError(400, "invalid metadata");
+      }
+      candidate.metadata = body.metadata;
+    }
     if (body.role !== undefined && body.role !== null) {
       if (typeof body.role !== "string" || body.role.includes("\x00") || body.role.trim().length > 160) {
         throw new HttpError(400, "invalid role");
