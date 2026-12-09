@@ -75,13 +75,24 @@ export interface SyncItem {
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
 /** The star puts every pool first: T3 Code sorts each driver's list by display name (docs/agents/gateway.md, "Order in T3 Code"). */
 const POOL_MARK = "★ ";
-const baseName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${providerSpecOf(p.provider)?.label ?? p.provider})`;
+const labelName = (p: PlannedInstance, label: string): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${label})`;
+const baseName = (p: PlannedInstance): string => labelName(p, providerSpecOf(p.provider)?.label ?? p.provider);
 /** The name a new instance gets. A pool carries the star, a pin does not. */
 const displayName = (p: PlannedInstance): string => `${p.who === "pool" ? POOL_MARK : ""}${baseName(p)}`;
 /** The name this tool generated before the star. An existing pool entry with exactly this name is renamed. Pins never were renamed. */
 const earlierName = (p: PlannedInstance, suffix = ""): string | undefined => (p.who === "pool" ? `${baseName(p)}${suffix}` : undefined);
-/** An existing name stays, unless it is the earlier generated name of a pool: that one becomes the starred name. */
-const keepName = (existing: string, p: PlannedInstance, suffix: string): string => (existing === earlierName(p, suffix) ? `${displayName(p)}${suffix}` : existing);
+/** Earlier names this tool generated (pre-star pool names and previous provider labels). */
+function isEarlierName(existing: string, p: PlannedInstance, suffix = ""): boolean {
+  if (existing === earlierName(p, suffix)) return true;
+  for (const oldLabel of providerSpecOf(p.provider)?.earlierLabels ?? []) {
+    const base = labelName(p, oldLabel);
+    if (existing === `${p.who === "pool" ? POOL_MARK : ""}${base}${suffix}`) return true;
+    if (p.who === "pool" && existing === `${base}${suffix}`) return true;
+  }
+  return false;
+}
+/** An existing name stays, unless it is an earlier generated name: that one becomes the current generated name. */
+const keepName = (existing: string, p: PlannedInstance, suffix: string): string => (isEarlierName(existing, p, suffix) ? `${displayName(p)}${suffix}` : existing);
 
 async function fileText(path: string): Promise<string | undefined> {
   try {

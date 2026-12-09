@@ -8,7 +8,7 @@
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 //   subq:          `t3-subq-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./subq.ts`); display name `<Identity> (SubQ)`
-//   localllm:      `t3-localllm-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./localllm.ts`); display name `<Identity> (Local LLM)`
+//   localllm:      `t3-localllm-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./localllm.ts`); display name `<Identity> (Llama)`
 //   basalt:        `t3-basalt-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./basalt.ts`); display name `<Identity> (Basalt)`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
@@ -69,6 +69,8 @@ export interface InstanceKindSpec {
 export interface T3ProviderSpec {
   /** Human-readable provider label used in generated display names. */
   readonly label: string;
+  /** Earlier generated labels that sync upgrades to `label` when an entry still uses the generated name. */
+  readonly earlierLabels?: readonly string[];
   /** Optional accent colour for newly created pinned instances. */
   readonly pinAccent?: string;
   /** The `<provider>-pool` form (claude, codex) instead of `t3-<provider>-pool`. */
@@ -168,7 +170,8 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
   bedrock: null,
   grokbuild: null,
   localllm: {
-    label: "Local LLM",
+    label: "Llama",
+    earlierLabels: ["Local LLM"],
     kinds: [{ kind: "opencode-localllm", suffix: "", driver: "acpRegistry" }],
   },
   basalt: {

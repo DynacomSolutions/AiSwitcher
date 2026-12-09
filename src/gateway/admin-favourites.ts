@@ -14,7 +14,7 @@ import type { GatewayMetrics } from "./metrics.ts";
  * - POST /favourites                `{origin, changes: [{provider, identity, model, op: "add" | "remove", at?}]}` applies the changes
  *                                   (the newest change of a model wins) and answers with the list and the changes the store refused (`{seq, epoch, items, refused: [{provider, identity, model, reason}]}`,
  *                                   `reason` is `stale` (a newer change of the same model won: the change is dead) or `cap` (an add when the list is full)).
- * - Both routes accept `scope=all` for Gemini support and echo it in the response.
+ * - Both routes accept `scope=all` for all providers and echo it in the response.
  */
 
 /** Longest a long poll waits. It is under the idle limit of the clients and proxies in front of the gateway. */

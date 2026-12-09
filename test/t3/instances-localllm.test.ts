@@ -62,7 +62,7 @@ describe("sync and audit: Local LLM", () => {
   });
   afterEach(() => rm(home, { recursive: true, force: true }));
 
-  test("creates local OpenCode ACP entries named ★ Pool (Local LLM) and Cluster (Local LLM)", async () => {
+  test("creates local OpenCode ACP entries named ★ Pool (Llama) and Cluster (Llama)", async () => {
     const items = await run();
     expect(items.filter((i) => i.status === "failed" || i.status === "skipped")).toEqual([]);
     const s = await settings();
@@ -70,7 +70,7 @@ describe("sync and audit: Local LLM", () => {
     const poolEntry = s.providerInstances["t3-localllm-pool"];
     expect(poolEntry).toMatchObject({
       driver: "acpRegistry",
-      displayName: "★ Pool (Local LLM)",
+      displayName: "★ Pool (Llama)",
       enabled: true,
       config: { source: "local", commandPath: join(home, ".local", "bin", "opencode"), commandArgs: ["acp"] },
     });
@@ -79,9 +79,26 @@ describe("sync and audit: Local LLM", () => {
       { name: "OPENCODE_CONFIG_DIR", value: folder("t3-localllm-pool"), sensitive: false },
       { name: "XDG_DATA_HOME", value: join(folder("t3-localllm-pool"), "data"), sensitive: false },
     ]);
-    expect(s.providerInstances["t3-localllm-cluster"].displayName).toBe("Cluster (Local LLM)");
+    expect(s.providerInstances["t3-localllm-cluster"].displayName).toBe("Cluster (Llama)");
     expect(s.providerInstances["t3-localllm-pool-usage"]).toBeUndefined();
     expect(JSON.stringify(s)).not.toContain(TOKEN);
+  });
+
+  test("upgrades earlier generated Local LLM display names to Llama while preserving custom names", async () => {
+    await writeFile(
+      settingsPath(),
+      `${JSON.stringify({
+        providerInstances: {
+          "t3-localllm-pool": { driver: "acpRegistry", displayName: "★ Pool (Local LLM)", enabled: true },
+          "t3-localllm-cluster": { driver: "acpRegistry", displayName: "My Custom Local", enabled: true },
+        },
+      })}\n`,
+      { mode: 0o600 },
+    );
+    await run();
+    const s = await settings();
+    expect(s.providerInstances["t3-localllm-pool"].displayName).toBe("★ Pool (Llama)");
+    expect(s.providerInstances["t3-localllm-cluster"].displayName).toBe("My Custom Local");
   });
 
   test("writes folder opencode.json targeting the gateway app URL with default and custom models", async () => {
@@ -91,11 +108,11 @@ describe("sync and audit: Local LLM", () => {
     const cfg = JSON.parse(text);
     expect(cfg.provider.localllm).toMatchObject({
       npm: "@ai-sdk/openai-compatible",
-      name: "Local LLM (gateway)",
+      name: "Llama",
       options: { baseURL: `${ROOT}/agents-localllm`, apiKey: "{file:token}" },
       models: {
         "qwen3.5-9b-abliterated": {
-          name: "Qwen 3.5 9B Abliterated",
+          name: "Abliterated Qwen3.5 9B",
           tool_call: true,
           reasoning: true,
           attachment: true,
@@ -103,7 +120,7 @@ describe("sync and audit: Local LLM", () => {
           limit: { context: 49152, output: 8192 },
         },
         "qwen3-14b-abliterated": {
-          name: "Qwen 3 14B Abliterated",
+          name: "Abliterated Qwen3 14B",
           tool_call: true,
           reasoning: true,
           attachment: false,
@@ -111,7 +128,7 @@ describe("sync and audit: Local LLM", () => {
           limit: { context: 24576, output: 8192 },
         },
         "qwen4-35b-a3b-uncensored": {
-          name: "Qwen 4 35B-A3B Uncensored",
+          name: "Uncensored Qwen4 35B",
           tool_call: true,
           reasoning: true,
           attachment: true,
@@ -119,7 +136,7 @@ describe("sync and audit: Local LLM", () => {
           limit: { context: 65536, output: 8192 },
         },
         "qwen4-35b-a3b-abliterated": {
-          name: "Qwen 4 35B-A3B Abliterated",
+          name: "Abliterated Qwen4 35B",
           tool_call: true,
           reasoning: true,
           attachment: true,
@@ -174,7 +191,7 @@ describe("localllmOpencodeText", () => {
     expect(cfg.provider.other).toEqual({ name: "O" });
     expect(cfg.provider.localllm.options.baseURL).toBe(`${ROOT}/agents-localllm`);
     expect(cfg.provider.localllm.models["qwen3.5-9b-abliterated"]).toEqual({
-      name: "Qwen 3.5 9B Abliterated",
+      name: "Abliterated Qwen3.5 9B",
       tool_call: true,
       reasoning: true,
       attachment: true,
@@ -182,7 +199,7 @@ describe("localllmOpencodeText", () => {
       limit: { context: 49152, output: 8192 },
     });
     expect(cfg.provider.localllm.models["qwen3-14b-abliterated"]).toEqual({
-      name: "Qwen 3 14B Abliterated",
+      name: "Abliterated Qwen3 14B",
       tool_call: true,
       reasoning: true,
       attachment: false,
@@ -190,7 +207,7 @@ describe("localllmOpencodeText", () => {
       limit: { context: 24576, output: 8192 },
     });
     expect(cfg.provider.localllm.models["qwen4-35b-a3b-uncensored"]).toEqual({
-      name: "Qwen 4 35B-A3B Uncensored",
+      name: "Uncensored Qwen4 35B",
       tool_call: true,
       reasoning: true,
       attachment: true,
@@ -198,7 +215,7 @@ describe("localllmOpencodeText", () => {
       limit: { context: 65536, output: 8192 },
     });
     expect(cfg.provider.localllm.models["qwen4-35b-a3b-abliterated"]).toEqual({
-      name: "Qwen 4 35B-A3B Abliterated",
+      name: "Abliterated Qwen4 35B",
       tool_call: true,
       reasoning: true,
       attachment: true,
@@ -227,7 +244,7 @@ describe("localllmOpencodeText", () => {
     const cfg = JSON.parse(localllmOpencodeText(existing, `${ROOT}/agents-localllm`));
     expect(cfg.model).toBe("localllm/qwen3.5-9b-abliterated");
     expect(cfg.provider.localllm.models["qwen3-14b-abliterated"]).toEqual({
-      name: "Qwen 3 14B Abliterated",
+      name: "Abliterated Qwen3 14B",
       customFlag: true,
       tool_call: true,
       reasoning: true,
@@ -240,7 +257,7 @@ describe("localllmOpencodeText", () => {
   test("keeps chosen localllm model when it is still present in modelsList", () => {
     const existing = JSON.stringify({ model: "localllm/llama-3-8b" });
     const models = [
-      { id: "qwen3-14b-abliterated", name: "Qwen 3 14B Abliterated" },
+      { id: "qwen3-14b-abliterated", name: "Abliterated Qwen3 14B" },
       { id: "llama-3-8b", name: "Llama 3 8B" },
     ];
     const cfg = JSON.parse(localllmOpencodeText(existing, `${ROOT}/agents-localllm`, models));

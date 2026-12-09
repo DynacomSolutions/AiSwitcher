@@ -2,10 +2,10 @@
 
 export const CHAT_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode"] as const;
 export type ChatProvider = (typeof CHAT_PROVIDERS)[number];
-export const FAV_PROVIDERS = [...CHAT_PROVIDERS, "gemini"] as const;
-export type FavProvider = (typeof FAV_PROVIDERS)[number];
+export type FavProvider = string;
+const FAV_PROVIDER_RE = /^[a-z][a-z0-9-]{0,31}$/;
 export const isChatProvider = (value: unknown): value is ChatProvider => (CHAT_PROVIDERS as readonly unknown[]).includes(value);
-export const isFavProvider = (value: unknown): value is FavProvider => (FAV_PROVIDERS as readonly unknown[]).includes(value);
+export const isFavProvider = (value: unknown): value is FavProvider => typeof value === "string" && selectable(value) && FAV_PROVIDER_RE.test(value);
 export const CHAT_STATES = ["starting", "idle", "thinking", "waiting", "failed", "closed"] as const;
 export type ChatState = (typeof CHAT_STATES)[number];
 export const CHAT_ERROR_CODES = ["pod_start", "attach", "agent_exit", "acp", "timeout", "limit", "busy", "window_cap", "bad_request", "unavailable", "resume_failed", "expired"] as const;
@@ -123,13 +123,14 @@ const models = (v: unknown): Array<{ id: string; name: string }> | undefined =>
     return mid === undefined || mname === undefined ? undefined : { id: mid, name: mname };
   });
 
-export function parseFavKey<P extends FavProvider>(v: unknown, providers: readonly P[]): FavKey<P> | undefined {
+export function parseFavKey<P extends FavProvider = FavProvider>(v: unknown, providers?: readonly P[]): FavKey<P> | undefined {
   if (!isRec(v)) return undefined;
-  const provider = oneOf(providers, v.provider), identity = sel(v.identity), model = sel(v.model);
+  const provider = providers ? oneOf(providers, v.provider) : (isFavProvider(v.provider) ? (v.provider as P) : undefined);
+  const identity = sel(v.identity), model = sel(v.model);
   return provider && identity && model ? { provider, identity, model } : undefined;
 }
 
-function favRefusal<P extends FavProvider>(v: unknown, providers: readonly P[]): FavRefusal<P> | undefined {
+function favRefusal<P extends FavProvider = FavProvider>(v: unknown, providers?: readonly P[]): FavRefusal<P> | undefined {
   const k = parseFavKey(v, providers);
   if (!k || !isRec(v)) return undefined;
   const reason = oneOf(["stale", "cap"] as const, v.reason);
@@ -143,7 +144,7 @@ function favChange(v: unknown): FavChange<ChatProvider> | undefined {
   return op && at.ok ? withOpt({ ...k, op } as FavChange<ChatProvider>, { at: at.v }) : undefined;
 }
 
-export function parseFavSnapshot<P extends FavProvider>(v: Record<string, unknown>, providers: readonly P[]): FavSnapshot<P> | undefined {
+export function parseFavSnapshot<P extends FavProvider = FavProvider>(v: Record<string, unknown>, providers?: readonly P[]): FavSnapshot<P> | undefined {
   const seq = int(v.seq), items = list(v.items, MAX_FAVOURITES, (item) => parseFavKey(item, providers));
   const epoch = typeof v.epoch === "string" && EPOCH_RE.test(v.epoch) ? v.epoch : undefined;
   const refused = Array.isArray(v.refused)

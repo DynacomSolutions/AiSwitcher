@@ -1,5 +1,5 @@
 // The gateway side of the favourites sync: GET and POST /favourites on the admin API, with the admin bearer token.
-import { FAV_PROVIDERS, parseFavSnapshot, type FavChange, type FavKey, type FavRefusal } from "../../browser/chat-protocol.ts";
+import { parseFavSnapshot, type FavChange, type FavKey, type FavRefusal } from "../../browser/chat-protocol.ts";
 import { StoreApi } from "../../gateway/home-store-http.ts";
 
 /** `epoch` names the gateway store. It is absent on a gateway from before the epoch. */
@@ -24,7 +24,7 @@ const REQUEST_MS = 15_000;
 
 function parse(status: number, json: Record<string, unknown>, what: string): FavList {
   if (status !== 200) throw new Error(`gateway favourites ${what} answered ${status}`);
-  const snapshot = parseFavSnapshot(json, FAV_PROVIDERS);
+  const snapshot = parseFavSnapshot(json);
   if (!snapshot) throw new Error(`gateway favourites ${what} answered with a list that is not valid`);
   return { ...snapshot, allProviders: json.scope === "all", ...(typeof json.changed === "boolean" ? { changed: json.changed } : {}) };
 }

@@ -1,5 +1,5 @@
 // Starred models: the service between the store, the panels and the host daemons.
-import { isChatProvider, POOL_IDENTITY, type ChatProvider, type ChatToExt, type FavChange, type FavRefusal } from "../../browser/chat-protocol.ts";
+import { isChatProvider, POOL_IDENTITY, type ChatToExt, type FavChange, type FavProvider, type FavRefusal } from "../../browser/chat-protocol.ts";
 import type { BrowserHub } from "../browser/hub.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { ChatBus } from "./bus.ts";
@@ -29,7 +29,7 @@ export interface FavouritesDeps {
   /** Most long polls held at once. Default 32. A call that needs no wait is never counted. */
   maxWaiters?: number;
   /** The real names of the pools. A star kept under a pool's name is the old form of the pool key (POOL_IDENTITY): the gateway moves it. Throws when the names are not known yet. */
-  pools?: () => Promise<Array<{ provider: ChatProvider; name: string }>>;
+  pools?: () => Promise<Array<{ provider: FavProvider; name: string }>>;
   /** Wait before the pool migration runs again after a failure. Default 60 s. */
   migrateRetryMs?: number;
 }
