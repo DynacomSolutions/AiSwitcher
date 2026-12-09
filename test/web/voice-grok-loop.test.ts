@@ -1,0 +1,972 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  hasDeferredFollowUpCue,
+  ROUND_TABLE_COOLDOWN_MS,
+  type MicMode,
+  type RoomMode,
+  type VoiceAgentSlot,
+  type VoiceRoomSnapshot,
+} from "../../apps/web/src/features/voice/model.ts";
+import type { VoiceCodexOfferResponse, VoiceProviderId, VoiceSessionInfo } from "../../apps/web/src/types/api.ts";
+
+interface VoiceRoomEngineLike {
+  getSnapshot(): VoiceRoomSnapshot;
+  getAuthoritativeEarId(): string | null;
+  joinAgent(opts: {
+    agent: VoiceAgentSlot;
+    instructions: string;
+    micMode: MicMode;
+    muted: boolean;
+    roomMode: RoomMode;
+  }): Promise<void>;
+  disconnectAll(): void;
+  setRoomMode(mode: RoomMode): void;
+  sendUserTextMessage(text: string, preferredAgentId?: string): boolean;
+}
+
+interface VoiceRoomEngineOptionsLike {
+  userTurnDispatchDelayMs?: number;
+  maxBotToBotTurns?: number;
+}
+
+const VOICE_ENGINE_MODULE = "../../apps/web/src/features/voice/voice-engine.ts";
+
+async function loadVoiceRoomEngineCtor(): Promise<
+  new (callbacks: unknown, apiClient?: unknown, options?: VoiceRoomEngineOptionsLike) => VoiceRoomEngineLike
+> {
+  const mod = (await import(VOICE_ENGINE_MODULE)) as {
+    VoiceRoomEngine: new (
+      callbacks: unknown,
+      apiClient?: unknown,
+      options?: VoiceRoomEngineOptionsLike,
+    ) => VoiceRoomEngineLike;
+  };
+  return mod.VoiceRoomEngine;
+}
+
+class FakeTrack {
+  enabled = true;
+  stop() {}
+  clone() {
+    return new FakeTrack();
+  }
+}
+
+class FakeMediaStream {
+  tracks: FakeTrack[] = [new FakeTrack()];
+  getAudioTracks() {
+    return this.tracks;
+  }
+  getTracks() {
+    return this.tracks;
+  }
+}
+
+class FakeGainNode {
+  gain = { value: 1 };
+  connect() {}
+  disconnect() {}
+}
+
+class FakeAnalyserNode {
+  fftSize = 256;
+  smoothingTimeConstant = 0.75;
+  connect() {}
+  disconnect() {}
+  getByteTimeDomainData(arr: Uint8Array) {
+    arr.fill(128);
+  }
+}
+
+class FakeBufferSource {
+  buffer: { duration: number } | null = null;
+  onended: (() => void) | null = null;
+  connect() {}
+  start() {}
+  stop() {}
+}
+
+class FakeScriptProcessor {
+  onaudioprocess: ((ev: { inputBuffer: { getChannelData: (ch: number) => Float32Array } }) => void) | null = null;
+  connect() {}
+  disconnect() {}
+}
+
+class FakeAudioContext {
+  state: "running" | "suspended" = "running";
+  sampleRate = 48_000;
+  currentTime = 0;
+  outputLatency = 0;
+  destination = {};
+  async resume() {
+    this.state = "running";
+  }
+  async close() {}
+  createGain() {
+    return new FakeGainNode();
+  }
+  createAnalyser() {
+    return new FakeAnalyserNode();
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+  createScriptProcessor() {
+    return new FakeScriptProcessor();
+  }
+  createBuffer(_ch: number, length: number, sampleRate: number) {
+    return {
+      duration: length / sampleRate,
+      copyToChannel() {},
+    };
+  }
+  createBufferSource() {
+    return new FakeBufferSource();
+  }
+}
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
+  readyState = 0;
+  sent: Record<string, unknown>[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev?: { code?: number; reason?: string }) => void) | null = null;
+
+  constructor(public url: string, public protocols?: string | string[]) {
+    FakeWebSocket.instances.push(this);
+  }
+
+  send(raw: string) {
+    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+  }
+
+  close() {
+    this.readyState = FakeWebSocket.CLOSED;
+  }
+
+  emitOpen() {
+    this.readyState = FakeWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  emitJson(payload: Record<string, unknown>) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+}
+
+const origWindow = (globalThis as Record<string, unknown>).window;
+const origNavigator = (globalThis as Record<string, unknown>).navigator;
+const origWebSocket = (globalThis as Record<string, unknown>).WebSocket;
+
+let audioContexts: FakeAudioContext[] = [];
+
+function installFakeBrowser() {
+  FakeWebSocket.instances = [];
+  audioContexts = [];
+
+  class TrackedAudioContext extends FakeAudioContext {
+    constructor() {
+      super();
+      audioContexts.push(this);
+    }
+  }
+
+  (globalThis as Record<string, unknown>).window = {
+    AudioContext: TrackedAudioContext,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+  };
+  (globalThis as Record<string, unknown>).navigator = {
+    mediaDevices: {
+      getUserMedia: async () => new FakeMediaStream(),
+    },
+  };
+  (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+}
+
+afterEach(() => {
+  (globalThis as Record<string, unknown>).window = origWindow;
+  (globalThis as Record<string, unknown>).navigator = origNavigator;
+  (globalThis as Record<string, unknown>).WebSocket = origWebSocket;
+});
+
+function makePcmBase64(sampleCount: number): string {
+  const bytes = new Uint8Array(sampleCount * 2);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function makeGrokAgent(id: string, name: string, voice: string): VoiceAgentSlot {
+  return {
+    id,
+    name,
+    provider: "grok",
+    model: "grok-voice-realtime",
+    voice,
+    paletteId: voice === "Eve" ? "ember" : "violet",
+  };
+}
+
+async function createTwoGrokRoom(options?: VoiceRoomEngineOptionsLike) {
+  installFakeBrowser();
+  const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+  let createCalls = 0;
+  const assistantTranscripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
+
+  const engine = new VoiceRoomEngine(
+    {
+      onSnapshotChange: () => {},
+      onError: () => {},
+      onUserTranscript: () => {},
+      onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) => {
+        assistantTranscripts.push({ agentId, text, isFinal });
+      },
+      onToolSendToThread: async () => ({ ok: true }),
+      onAnalysersReady: () => {},
+    },
+    {
+      createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => {
+        createCalls += 1;
+        const session: VoiceSessionInfo = {
+          provider: body.provider,
+          transport: "websocket",
+          model: body.model ?? "grok-voice-realtime",
+          voice: body.voice ?? "Eve",
+          app: body.app ?? "voice-app",
+          url: "wss://voice.example.invalid/ws",
+          token: `tok-SYNTHETIC_FIXTURE-${createCalls}`,
+        };
+        return { session };
+      },
+      exchangeVoiceCodexOffer: async (): Promise<VoiceCodexOfferResponse> => ({
+        sdp: "v=0\r\n",
+        app: "voice-app",
+        model: "gpt-realtime-1.5",
+        voice: "alloy",
+      }),
+    },
+    options,
+  );
+
+  const eve = makeGrokAgent("seat-eve", "Grok Eve", "Eve");
+  const ara = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+
+  await engine.joinAgent({
+    agent: eve,
+    instructions: "Eve base instructions.",
+    micMode: "open",
+    muted: false,
+    roomMode: "round-table",
+  });
+  await engine.joinAgent({
+    agent: ara,
+    instructions: "Ara base instructions.",
+    micMode: "open",
+    muted: false,
+    roomMode: "round-table",
+  });
+
+  const [wsEve, wsAra] = FakeWebSocket.instances;
+  wsEve!.emitOpen();
+  wsAra!.emitOpen();
+  wsEve!.sent = [];
+  wsAra!.sent = [];
+
+  return { engine, eve, ara, wsEve: wsEve!, wsAra: wsAra!, assistantTranscripts };
+}
+
+function getCreatedItemTexts(ws: FakeWebSocket): string[] {
+  return ws.sent
+    .filter((m) => m.type === "conversation.item.create")
+    .map((m) => {
+      const item = m.item as { content?: Array<{ text?: string }> } | undefined;
+      return item?.content?.[0]?.text ?? "";
+    });
+}
+
+describe("Bug 1: Grok authoritative ear prevents duplicate triggers and interrupted-turn loops", () => {
+  test("does not inject duplicate user text or double-trigger response.create when Grok ear auto-responds to a clean user turn", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 40 });
+    expect(engine.getAuthoritativeEarId()).toBe("seat-eve");
+
+    // Eve finishes her Medieval Spawn turn cleanly.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({ type: "response.output_audio_transcript.done", transcript: "Medieval Spawn was a cursed knight." });
+    wsEve.emitJson({ type: "response.done" });
+    wsEve.sent = [];
+    wsAra.sent = [];
+
+    // User asks a follow-up question; Grok ignores create_response: false and auto-creates a response on speech_stopped.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Okay, do they have, uh, any crossovers with Constantine?",
+    });
+
+    await Bun.sleep(60);
+
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    // Eve captured raw audio and already auto-started a clean response: no duplicate user text, cancel, or response.create.
+    expect(getCreatedItemTexts(wsEve)).toHaveLength(0);
+    expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    // Peer Ara receives the canonical user turn silently without being triggered.
+    expect(getCreatedItemTexts(wsAra)).toEqual([
+      "[Turn #2 · You]: Okay, do they have, uh, any crossovers with Constantine?",
+    ]);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("cancels stale Grok auto-response after interruption, injects new user question, and sends latest-only instructions", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 40 });
+
+    // Eve is mid-turn talking about Medieval Spawn.
+    const twoSecPcm = makePcmBase64(48_000);
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.delta",
+      item_id: "item-eve-1",
+      delta: "Medieval Spawn is Sir John of York who made a pact with Malebolgia in the Dark Ages.",
+    });
+    wsEve.emitJson({ type: "response.output_audio.delta", item_id: "item-eve-1", delta: twoSecPcm });
+
+    // User interrupts Eve.
+    audioContexts[0]!.currentTime = 0.82;
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+
+    // Grounding notice must explicitly forbid repeating or continuing the interrupted reply.
+    const groundingTexts = getCreatedItemTexts(wsEve);
+    expect(groundingTexts.some((t) => t.includes("[Room grounding · Turn #1]"))).toBe(true);
+    expect(groundingTexts.some((t) => t.includes("Do NOT repeat or continue your interrupted reply"))).toBe(true);
+
+    wsEve.sent = [];
+    wsAra.sent = [];
+
+    // User finishes speaking; Grok auto-starts a stale response before transcription completes.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "You just repeated yourself, Eve. I asked a question. Can you see it?",
+    });
+
+    // Engine must cancel the stale response, inject the authoritative new user turn, and instruct Eve to answer only it.
+    expect(wsEve.sent.map((m) => m.type)).toEqual([
+      "response.cancel",
+      "conversation.item.create",
+      "response.create",
+    ]);
+    expect(getCreatedItemTexts(wsEve)).toEqual([
+      "[Turn #2 · You]: You just repeated yourself, Eve. I asked a question. Can you see it?",
+    ]);
+    const respCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+      response?: { instructions?: string };
+    };
+    expect(respCreate.response?.instructions).toContain("Eve base instructions.");
+    expect(respCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+    expect(respCreate.response?.instructions).toContain("Do NOT repeat or continue");
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+
+    engine.disconnectAll();
+  });
+
+  test("ignores in-flight audio, transcript, and response.done from cancelled stale turn until recovery response.created arrives (round-table and direct)", async () => {
+    for (const mode of ["round-table", "direct"] as const) {
+      const { engine, wsEve, assistantTranscripts } = await createTwoGrokRoom({
+        userTurnDispatchDelayMs: 40,
+      });
+
+      // Eve is mid-turn and user interrupts her.
+      const twoSecPcm = makePcmBase64(48_000);
+      wsEve.emitJson({ type: "response.created" });
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.delta",
+        item_id: "item-eve-old",
+        delta: "Medieval Spawn is Sir John of York.",
+      });
+      wsEve.emitJson({ type: "response.output_audio.delta", item_id: "item-eve-old", delta: twoSecPcm });
+      audioContexts[0]!.currentTime = 0.8;
+      wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+
+      wsEve.sent = [];
+      assistantTranscripts.length = 0;
+
+      // User finishes speaking; Grok ear auto-starts a stale response before transcription completes.
+      wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+      wsEve.emitJson({ type: "response.created" });
+
+      // If testing direct mode, switch before stale recovery completes (Eve already holds floor).
+      if (mode === "direct") {
+        engine.setRoomMode("direct");
+        wsEve.sent = [];
+      }
+
+      wsEve.emitJson({
+        type: "conversation.item.input_audio_transcription.completed",
+        transcript: "Eve, can you see my new question?",
+      });
+
+      expect(wsEve.sent.map((m) => m.type)).toEqual([
+        "response.cancel",
+        "conversation.item.create",
+        "response.create",
+      ]);
+      const recoveryCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+        response?: { instructions?: string };
+      };
+      expect(recoveryCreate.response?.instructions).toContain("Eve base instructions.");
+      expect(recoveryCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+      // In-flight events from the cancelled stale response arrive BEFORE recovery response.created.
+      wsEve.sent = [];
+      wsEve.emitJson({
+        type: "response.output_audio.delta",
+        item_id: "item-eve-stale",
+        delta: makePcmBase64(24_000),
+      });
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.delta",
+        item_id: "item-eve-stale",
+        delta: "Continuing stale Medieval Spawn reply...",
+      });
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.done",
+        item_id: "item-eve-stale",
+        transcript: "Continuing stale Medieval Spawn reply...",
+      });
+      wsEve.emitJson({
+        type: "response.done",
+        response: { status: "cancelled" },
+      });
+
+      // Stale events must NOT leak transcripts, drop state to listening, or release the floor.
+      expect(assistantTranscripts).toHaveLength(0);
+      expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+      expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+      // Now the recovery response.created arrives and delivers the clean reply.
+      wsEve.emitJson({ type: "response.created" });
+      expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.done",
+        item_id: "item-eve-clean",
+        transcript: "Yes, I see your new question now!",
+      });
+      wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+
+      expect(assistantTranscripts).toEqual([
+        { agentId: "seat-eve", text: "Yes, I see your new question now!", isFinal: true },
+      ]);
+
+      engine.disconnectAll();
+    }
+  });
+
+  test("reconciles Grok ear when response.done arrives before user transcription while audio is still playing", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 40 });
+
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({ type: "response.created" });
+    // Queue 2 seconds of PCM audio so playback is still active when response.done arrives.
+    wsEve.emitJson({
+      type: "response.output_audio.delta",
+      item_id: "item-eve-early",
+      delta: makePcmBase64(48_000),
+    });
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.done",
+      item_id: "item-eve-early",
+      transcript: "Premature Eve reply before transcript.",
+    });
+    wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+
+    // Eve still holds floor while queued PCM plays.
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    wsEve.sent = [];
+    wsAra.sent = [];
+
+    // Late user transcript actually addressed Ara -> must still reroute cleanly to Ara.
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Ara, what do you think about Constantine?",
+    });
+
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    expect(getCreatedItemTexts(wsAra)).toEqual([
+      "[Turn #1 · You]: Ara, what do you think about Constantine?",
+    ]);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("preserves interruptedBeforeUserTurn when speech_stopped arrives before cancelled response.done", async () => {
+    const { engine, wsEve } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 40 });
+
+    // Eve is mid-turn and user interrupts her.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.delta",
+      item_id: "item-eve-int",
+      delta: "Medieval Spawn lore that gets interrupted.",
+    });
+    wsEve.emitJson({
+      type: "response.output_audio.delta",
+      item_id: "item-eve-int",
+      delta: makePcmBase64(48_000),
+    });
+    audioContexts[0]!.currentTime = 0.5;
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.sent = [];
+
+    // speech_stopped arrives BEFORE the interrupted response's cancelled response.done.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({ type: "response.done", response: { status: "cancelled" } });
+
+    // Next, Grok auto-creates a stale response and transcription completes.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Actually, tell me about Constantine instead.",
+    });
+
+    // interruptedBeforeUserTurn must still have been true, triggering stale recovery.
+    expect(wsEve.sent.map((m) => m.type)).toEqual([
+      "response.cancel",
+      "conversation.item.create",
+      "response.create",
+    ]);
+    const respCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+      response?: { instructions?: string };
+    };
+    expect(respCreate.response?.instructions).toContain("Eve base instructions.");
+    expect(respCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+    engine.disconnectAll();
+  });
+
+  test("dispatches immediately on speech_stopped when user transcription completes before speech_stopped", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 40 });
+
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    // Final user transcript arrives BEFORE speech_stopped.
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Ara, what do you think about Constantine?",
+    });
+
+    // Still speaking, so not dispatched yet.
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    // speech_stopped arrives -> must dispatch immediately to Ara instead of letting Eve claim floor.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    // If Grok ear still emits an unrequested response.created during a directAddressedTurn
+    // in round-table mode, it is cancelled immediately WITHOUT adding Eve to speakerQueue.
+    wsEve.sent = [];
+    wsEve.emitJson({ type: "response.created" });
+    expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
+    // Once Ara finishes, Eve must NOT be triggered from speakerQueue.
+    wsEve.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Constantine is a classic Vertigo antihero.",
+    });
+    wsAra.emitJson({ type: "response.done", response: { status: "completed" } });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("recovers when premature dispatch timer fires before Grok ear transcription completes", async () => {
+    const { engine, wsEve } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 25 });
+
+    // Eve finishes Medieval Spawn.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({ type: "response.output_audio_transcript.done", transcript: "Medieval Spawn lore." });
+    wsEve.emitJson({ type: "response.done" });
+    wsEve.sent = [];
+
+    // User stops speaking and the dispatch timer fires before transcription arrives.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    await Bun.sleep(45);
+    wsEve.emitJson({ type: "response.created" });
+
+    wsEve.sent = [];
+    // Late user transcription arrives with the actual question.
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "I also remember in one of the DC cartoon movies that Constantine had another orange demon with him.",
+    });
+
+    expect(wsEve.sent.map((m) => m.type)).toEqual([
+      "response.cancel",
+      "conversation.item.create",
+      "response.create",
+    ]);
+    expect(getCreatedItemTexts(wsEve)[0]).toContain("Constantine had another orange demon with him");
+    const respCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+      response?: { instructions?: string };
+    };
+    expect(respCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+    engine.disconnectAll();
+  });
+
+  test("cancels Eve premature auto-response and routes cleanly to Ara when user addresses Ara", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 40 });
+
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Ara, what do you think about Constantine?",
+    });
+
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(getCreatedItemTexts(wsAra)).toEqual([
+      "[Turn #1 · You]: Ara, what do you think about Constantine?",
+    ]);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+
+    engine.disconnectAll();
+  });
+
+  test("defers stale recovery when transcript arrives between premature response.create #1 and response.created #1", async () => {
+    const { engine, wsEve, assistantTranscripts } = await createTwoGrokRoom({
+      userTurnDispatchDelayMs: 25,
+    });
+
+    // Eve finishes turn 1 cleanly.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({ type: "response.output_audio_transcript.done", transcript: "Medieval Spawn lore." });
+    wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+    wsEve.sent = [];
+    assistantTranscripts.length = 0;
+
+    // User stops speaking and the dispatch timer fires response.create #1 before transcription completes.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    await Bun.sleep(45);
+    expect(wsEve.sent.map((m) => m.type)).toEqual(["response.create"]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+    // Transcription completes DURING the WebSocket RTT window BEFORE response.created #1 returns.
+    wsEve.sent = [];
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Tell me about Constantine's orange demon ally.",
+    });
+
+    // Must inject the authoritative user turn now, WITHOUT sending a colliding response.create #2 yet.
+    expect(wsEve.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+    expect(getCreatedItemTexts(wsEve)).toEqual([
+      "[Turn #2 · You]: Tell me about Constantine's orange demon ally.",
+    ]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+    // When response.created #1 arrives, cancel #1 and send recovery response.create #2 immediately.
+    wsEve.sent = [];
+    wsEve.emitJson({ type: "response.created" });
+    expect(wsEve.sent.map((m) => m.type)).toEqual(["response.cancel", "response.create"]);
+    const recoveryCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+      response?: { instructions?: string };
+    };
+    expect(recoveryCreate.response?.instructions).toContain("Eve base instructions.");
+    expect(recoveryCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+    // Late events from cancelled #1 arriving before response.created #2 must be ignored.
+    wsEve.sent = [];
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.delta",
+      item_id: "item-eve-r1",
+      delta: "Stale response from #1...",
+    });
+    wsEve.emitJson({ type: "response.done", response: { status: "cancelled" } });
+    expect(assistantTranscripts).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+    // Recovery response.created #2 arrives and delivers the clean reply.
+    wsEve.emitJson({ type: "response.created" });
+    expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.done",
+      item_id: "item-eve-r2",
+      transcript: "That is Etrigan the Demon, bound to Jason Blood.",
+    });
+    wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+    expect(assistantTranscripts).toEqual([
+      { agentId: "seat-eve", text: "That is Etrigan the Demon, bound to Jason Blood.", isFinal: true },
+    ]);
+
+    engine.disconnectAll();
+  });
+
+  test("ignores late cancelled response.done when speech_stopped dispatches immediately after interruption (round-table and direct)", async () => {
+    for (const mode of ["round-table", "direct"] as const) {
+      const { engine, wsEve, assistantTranscripts } = await createTwoGrokRoom({
+        userTurnDispatchDelayMs: 40,
+      });
+
+      // Eve is mid-turn and user interrupts her.
+      wsEve.emitJson({ type: "response.created" });
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.delta",
+        item_id: "item-eve-int",
+        delta: "Medieval Spawn lore that gets interrupted.",
+      });
+      wsEve.emitJson({
+        type: "response.output_audio.delta",
+        item_id: "item-eve-int",
+        delta: makePcmBase64(48_000),
+      });
+      audioContexts[0]!.currentTime = 0.5;
+      wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+
+      if (mode === "direct") {
+        engine.setRoomMode("direct");
+      }
+
+      wsEve.sent = [];
+      assistantTranscripts.length = 0;
+
+      // Final transcript arrives BEFORE speech_stopped; this clears suppressedTurn while interruptedBeforeUserTurn stays true.
+      wsEve.emitJson({
+        type: "conversation.item.input_audio_transcription.completed",
+        transcript: "Eve, tell me about Constantine instead.",
+      });
+      expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+      // speech_stopped dispatches immediately BEFORE the interrupted turn's late cancelled response.done arrives.
+      wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+      expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+      expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+      expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+      const respCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+        response?: { instructions?: string };
+      };
+      expect(respCreate.response?.instructions).toContain("Eve base instructions.");
+      expect(respCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+      // Late cancelled response.done (and stale transcript) from the interrupted turn arrive BEFORE new response.created.
+      wsEve.sent = [];
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.delta",
+        item_id: "item-eve-int",
+        delta: "Stale tail from interrupted turn...",
+      });
+      wsEve.emitJson({ type: "response.done", response: { status: "cancelled" } });
+
+      // Must remain guarded: no leaked transcript, floor retained, state stays thinking.
+      expect(assistantTranscripts).toHaveLength(0);
+      expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+      expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+      // Now the recovery response.created arrives and delivers the clean reply.
+      wsEve.emitJson({ type: "response.created" });
+      expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.done",
+        item_id: "item-eve-new",
+        transcript: "John Constantine is a trench-coated occult detective.",
+      });
+      wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+      expect(assistantTranscripts).toEqual([
+        {
+          agentId: "seat-eve",
+          text: "John Constantine is a trench-coated occult detective.",
+          isFinal: true,
+        },
+      ]);
+
+      engine.disconnectAll();
+    }
+  });
+});
+
+describe("Bug 2: Promised follow-up handoff automatically returns floor to the waiting agent", () => {
+  test("hasDeferredFollowUpCue detects natural turn-sharing promises without matching false positives", () => {
+    expect(
+      hasDeferredFollowUpCue(
+        "Take the medieval era, Eve - you've clearly got the passion for it. I'll jump in on Heaven's War since that's where the cosmic stakes really explode.",
+      ),
+    ).toBe(true);
+    expect(hasDeferredFollowUpCue("Go ahead, Eve, and I'll follow up right after.")).toBe(true);
+    expect(hasDeferredFollowUpCue("I'll take Heaven's War next, Eve.")).toBe(true);
+    expect(hasDeferredFollowUpCue("After you, Eve, I'll cover the cosmic arc.")).toBe(true);
+    expect(hasDeferredFollowUpCue("You go first, Eve, then I'll share my take.")).toBe(true);
+
+    // Negative cases: ordinary wrap-ups, deferrals, questions, and present-turn remarks must NOT match.
+    expect(hasDeferredFollowUpCue("I like Postgres for durability. Rex, what do you think?")).toBe(false);
+    expect(hasDeferredFollowUpCue("Good point, Eve, and I'll leave it there.")).toBe(false);
+    expect(hasDeferredFollowUpCue("Go ahead, Eve, and I'll step back.")).toBe(false);
+    expect(hasDeferredFollowUpCue("How do you start a migration, Eve?")).toBe(false);
+    expect(hasDeferredFollowUpCue("Let me add one detail: X. Eve, what do you think?")).toBe(false);
+  });
+
+  test("Ara handing off to Eve with a promise to jump in next automatically gets the floor after Eve finishes", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 25 });
+
+    // User addresses Ara first.
+    expect(engine.sendUserTextMessage("Ara, how should we split the Spawn arcs?")).toBe(true);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    wsEve.sent = [];
+    wsAra.sent = [];
+
+    // Ara hands off to Eve and promises to jump in on Heaven's War next.
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript:
+        "Take the medieval era, Eve - you've clearly got the passion for it. I'll jump in on Heaven's War since that's where the cosmic stakes really explode.",
+    });
+    wsAra.emitJson({ type: "response.done" });
+
+    // Eve receives Ara's turn and gets the floor after cooldown.
+    expect(getCreatedItemTexts(wsEve)[0]).toContain("Take the medieval era, Eve");
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+
+    // Eve completes her Medieval Spawn explanation WITHOUT naming Ara.
+    wsAra.sent = [];
+    wsEve.sent = [];
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Medieval Spawn was Sir John of York, a twelfth-century Hellspawn bound by honor and dark magic.",
+    });
+    wsEve.emitJson({ type: "response.done" });
+
+    // Ara must receive Eve's completed turn BEFORE response.create fires.
+    expect(getCreatedItemTexts(wsAra)).toEqual([
+      "[Turn #3 · Grok Eve]: Medieval Spawn was Sir John of York, a twelfth-century Hellspawn bound by honor and dark magic.",
+    ]);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+    expect(wsAra.sent.map((m) => m.type)).toEqual(["conversation.item.create", "response.create"]);
+
+    // Once Ara finishes Heaven's War, the room yields cleanly back to the user (no endless loop).
+    wsEve.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Now in Heaven's War, Spawn faces both angelic and demonic armies across cosmic realms.",
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("promised follow-up yields immediately when the user speaks and respects maxBotToBotTurns cap", async () => {
+    // 1. User speaks while Eve is finishing -> cancels Ara's pending follow-up immediately.
+    const room1 = await createTwoGrokRoom({ userTurnDispatchDelayMs: 25 });
+    expect(room1.engine.sendUserTextMessage("Ara, split the topic with Eve.")).toBe(true);
+    room1.wsAra.emitJson({ type: "response.created" });
+    room1.wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Take the medieval era, Eve. I'll jump in on Heaven's War right after.",
+    });
+    room1.wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(room1.engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+
+    room1.wsEve.emitJson({ type: "response.created" });
+    room1.wsEve.emitJson({ type: "response.output_audio_transcript.done", transcript: "Medieval Spawn details." });
+    room1.wsEve.emitJson({ type: "response.done" });
+
+    // User speaks during cooldown -> Ara must NOT be triggered.
+    room1.wsAra.sent = [];
+    room1.wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(room1.wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    room1.engine.disconnectAll();
+
+    // 2. maxBotToBotTurns = 1: Ara -> Eve uses the 1 allowed bot turn, so Ara's follow-up stops at the cap.
+    const room2 = await createTwoGrokRoom({ userTurnDispatchDelayMs: 25, maxBotToBotTurns: 1 });
+    expect(room2.engine.sendUserTextMessage("Ara, split the topic with Eve.")).toBe(true);
+    room2.wsAra.emitJson({ type: "response.created" });
+    room2.wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Take the medieval era, Eve. I'll jump in on Heaven's War right after.",
+    });
+    room2.wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(room2.engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+
+    room2.wsAra.sent = [];
+    room2.wsEve.emitJson({ type: "response.created" });
+    room2.wsEve.emitJson({ type: "response.output_audio_transcript.done", transcript: "Medieval Spawn details." });
+    room2.wsEve.emitJson({ type: "response.done" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(room2.engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(room2.engine.getSnapshot().hopsExhausted).toBe(true);
+    expect(room2.wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    room2.engine.disconnectAll();
+  });
+
+  test("switching to direct mode clears pendingFollowUpSpeakerId and prevents automatic follow-up", async () => {
+    const { engine, wsEve, wsAra } = await createTwoGrokRoom({ userTurnDispatchDelayMs: 25 });
+    expect(engine.sendUserTextMessage("Ara, split the topic with Eve.")).toBe(true);
+
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Take the medieval era, Eve. I'll jump in on Heaven's War right after.",
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+
+    // Switch room mode to direct while Eve is speaking.
+    engine.setRoomMode("direct");
+    wsAra.sent = [];
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Medieval Spawn details.",
+    });
+    wsEve.emitJson({ type: "response.done" });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    engine.disconnectAll();
+  });
+});
