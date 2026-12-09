@@ -18,6 +18,7 @@ import {
   findMentionedAgent,
   isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
+  isFeedScrollable,
   isNearFeedBottom,
   joinTranscriptChunks,
   resolveSelectedThreadId,
@@ -2462,6 +2463,98 @@ describe("VoiceRoomEngine", () => {
     ctrl.onTouchStart(200);
     expect(ctrl.onTouchMove(220)).toBe(false);
     expect(ctrl.shouldAutoScroll()).toBe(false);
+  });
+
+  test("createFeedAutoScrollController stays pinned on layout shrink clamping at the bottom", () => {
+    const ctrl = createFeedAutoScrollController(CHAT_FEED_PIN_THRESHOLD_PX);
+    ctrl.noteProgrammaticScroll(600);
+    expect(ctrl.onScroll({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 })).toBe(true);
+
+    // Layout shrinks (e.g. panel widens, interrupted turn collapses, or mobile keyboard closes)
+    // and the browser clamps scrollTop downward while remaining at distanceFromBottom === 0.
+    expect(ctrl.onScroll({ scrollHeight: 920, scrollTop: 520, clientHeight: 400 })).toBe(true);
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+    expect(ctrl.isPinnedToBottom()).toBe(true);
+
+    // Even sub-pixel clamping within 1px of bottom stays pinned.
+    expect(ctrl.onScroll({ scrollHeight: 900, scrollTop: 499.4, clientHeight: 400 })).toBe(true);
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+  });
+
+  test("createFeedAutoScrollController keeps upward unpin on stale programmatic scroll and small streaming deltas until downward scroll", () => {
+    const ctrl = createFeedAutoScrollController(CHAT_FEED_PIN_THRESHOLD_PX);
+    ctrl.noteProgrammaticScroll(600);
+    expect(ctrl.onScroll({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 })).toBe(true);
+
+    // Upward wheel unpins immediately.
+    expect(ctrl.onWheel(-20, true)).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // Stale programmatic scroll event with unchanged scrollTop at bottom must NOT re-pin.
+    expect(ctrl.onScroll({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 })).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // Small streaming growth keeping distanceFromBottom within 48px with unchanged scrollTop must NOT re-pin.
+    expect(ctrl.onScroll({ scrollHeight: 1024, scrollTop: 600, clientHeight: 400 })).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // Active downward scroll into nearBottom re-pins.
+    expect(ctrl.onScroll({ scrollHeight: 1024, scrollTop: 620, clientHeight: 400 })).toBe(true);
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+  });
+
+  test("createFeedAutoScrollController ignores wheel/touch on non-scrollable feeds and resets to pinned when cleared", async () => {
+    expect(isFeedScrollable({ scrollHeight: 400, clientHeight: 400 })).toBe(false);
+    expect(isFeedScrollable({ scrollHeight: 401, clientHeight: 400 })).toBe(false);
+    expect(isFeedScrollable({ scrollHeight: 402, clientHeight: 400 })).toBe(true);
+
+    const ctrl = createFeedAutoScrollController(CHAT_FEED_PIN_THRESHOLD_PX);
+    const scrollable = isFeedScrollable({ scrollHeight: 320, clientHeight: 400 });
+    expect(scrollable).toBe(false);
+
+    // Upward wheel and downward finger drag on non-scrollable feed stay pinned.
+    expect(ctrl.onWheel(-40, scrollable)).toBe(true);
+    ctrl.onTouchStart(200);
+    expect(ctrl.onTouchMove(260, scrollable)).toBe(true);
+    ctrl.onTouchEnd();
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+
+    // Unpin on a scrollable feed, then reset as when clearing the transcript (items.length === 0).
+    expect(ctrl.onWheel(-40, true)).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+    expect(ctrl.reset()).toBe(true);
+    expect(ctrl.isPinnedToBottom()).toBe(true);
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+
+    const feedSrc = await Bun.file(
+      new URL("../../apps/web/src/features/voice/VoiceChatFeed.tsx", import.meta.url),
+    ).text();
+    expect(feedSrc).toContain("isFeedScrollable(parent)");
+    expect(feedSrc).toContain("controller.reset()");
+    expect(feedSrc).toContain("h-0 overflow-visible");
+    expect(feedSrc).toContain('"touchend"');
+    expect(feedSrc).toContain('"touchcancel"');
+  });
+
+  test("createFeedAutoScrollController accumulates slow 1px multi-frame touch drags and clears anchor on touch end", () => {
+    const ctrl = createFeedAutoScrollController(CHAT_FEED_PIN_THRESHOLD_PX);
+
+    // Dragging finger upward first advances the anchor upward, then slow 1px frames downward accumulate to unpin.
+    ctrl.onTouchStart(200);
+    expect(ctrl.onTouchMove(195, true)).toBe(true);
+    expect(ctrl.onTouchMove(196, true)).toBe(true);
+    expect(ctrl.onTouchMove(197, true)).toBe(true);
+    expect(ctrl.onTouchMove(198, true)).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // Ending touch clears the anchor so a fresh gesture starts cleanly.
+    ctrl.onTouchEnd();
+    ctrl.reset();
+    expect(ctrl.onTouchMove(300, true)).toBe(true);
+    expect(ctrl.onTouchMove(301, true)).toBe(true);
+    expect(ctrl.onTouchMove(302, true)).toBe(true);
+    expect(ctrl.onTouchMove(303, true)).toBe(false);
+    ctrl.onTouchEnd();
   });
 
   test("live caption highlight uses color-only styling with zero font-weight, size, or padding shifts", async () => {
