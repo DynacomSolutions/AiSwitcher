@@ -207,6 +207,56 @@ export const RENDER_UI_TOOL: VoiceToolDefinition = {
   },
 };
 
+export const WEB_SEARCH_TOOL: VoiceToolDefinition = {
+  name: "web_search",
+  description:
+    "Search the live web for current news, articles, documentation, and up-to-date facts. Use categories='news' and timeRange='day' or 'week' for recent news.",
+  parameters: {
+    type: "object",
+    properties: {
+      query: {
+        type: "string",
+        description: "Clear search query (up to 500 characters).",
+      },
+      categories: {
+        type: "string",
+        description: 'Search category: "general" for web research or "news" for current news articles.',
+        enum: ["general", "news"],
+      },
+      timeRange: {
+        type: "string",
+        description: 'Optional recency filter: "day", "week", "month", or "year".',
+        enum: ["day", "week", "month", "year"],
+      },
+      maxResults: {
+        type: "number",
+        description: "Optional number of results to return (1 to 8, default 5).",
+      },
+    },
+    required: ["query"],
+  },
+};
+
+export const WEB_FETCH_TOOL: VoiceToolDefinition = {
+  name: "web_fetch",
+  description:
+    "Fetch and read the plain-text content of a public web page or news article URL for deeper research.",
+  parameters: {
+    type: "object",
+    properties: {
+      url: {
+        type: "string",
+        description: "Public http:// or https:// URL to fetch and read.",
+      },
+      maxChars: {
+        type: "number",
+        description: "Optional maximum characters of extracted text to return (500 to 12000, default 6000).",
+      },
+    },
+    required: ["url"],
+  },
+};
+
 export const VOICE_T3_TOOLS: readonly VoiceToolDefinition[] = [
   LIST_PROJECTS_TOOL,
   LIST_THREADS_TOOL,
@@ -215,8 +265,14 @@ export const VOICE_T3_TOOLS: readonly VoiceToolDefinition[] = [
   SEND_TO_THREAD_TOOL,
 ] as const;
 
+export const VOICE_WEB_TOOLS: readonly VoiceToolDefinition[] = [
+  WEB_SEARCH_TOOL,
+  WEB_FETCH_TOOL,
+] as const;
+
 export const VOICE_ROOM_TOOLS: readonly VoiceToolDefinition[] = [
   ...VOICE_T3_TOOLS,
+  ...VOICE_WEB_TOOLS,
   REQUEST_INTERJECTION_TOOL,
   RENDER_UI_TOOL,
 ] as const;
@@ -1145,6 +1201,7 @@ export function buildThreadContextPrompt(args: {
     "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
     "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
     "When creating a T3 thread, pass the project or repo name directly to create_thread or call list_projects first; never ask the user for a raw project ID.",
+    "You have live web tools (web_search for current news and research, web_fetch to read full public articles). Cite source names briefly when answering from web results.",
   ];
 
   const systemPrompt = args.activeAgent.systemPrompt?.trim();

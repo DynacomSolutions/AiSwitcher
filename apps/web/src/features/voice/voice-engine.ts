@@ -110,6 +110,7 @@ export interface VoiceRoomCallbacks {
   onMutedSpeechDetected?: (speakingWhileMuted: boolean) => void;
   onA2UISurface?: (agentId: string, surface: A2UISurface) => void;
   onHandRaised?: (hand: RaisedHandState | null) => void;
+  onToolStatus?: (agentId: string, text: string) => void;
   onToolSendToThread: (
     agentId: string,
     text: string,
@@ -134,6 +135,8 @@ export interface VoiceRoomApiClient {
   getVoiceRoom?: typeof api.getVoiceRoom;
   appendVoiceRoomTurn?: typeof api.appendVoiceRoomTurn;
   clearVoiceRoom?: typeof api.clearVoiceRoom;
+  voiceWebSearch?: typeof api.voiceWebSearch;
+  voiceWebFetch?: typeof api.voiceWebFetch;
 }
 
 export interface VoiceAgentConnectOptions {
@@ -230,6 +233,7 @@ interface AgentSession {
   pcmRate: number | null;
   onPcmChunk: ((pcm16Base64: string) => void) | null;
   suppressedTurn: boolean;
+  pendingToolCalls: number;
   setupComplete: boolean;
   micTrack: MediaStreamTrack | null;
   ownsMicTrack: boolean;
@@ -293,6 +297,7 @@ export class VoiceRoomEngine {
   private queuedGroupTurn = false;
   private roundDispatched = false;
   private userSpeaking = false;
+  private bargeInSeq = 0;
   private roundTableTimer: number | null = null;
   private roundDispatchTimer: number | null = null;
   private agentHopCount = 0;
@@ -764,6 +769,7 @@ export class VoiceRoomEngine {
   }
 
   private bargeInForUserTurn(triggeringSession?: AgentSession): void {
+    this.bargeInSeq += 1;
     this.clearRoundTableTimer();
     this.clearRoundDispatchTimer();
     this.speakerQueue = [];
@@ -1034,6 +1040,7 @@ export class VoiceRoomEngine {
       pcmRate: null,
       onPcmChunk: null,
       suppressedTurn: false,
+      pendingToolCalls: 0,
       setupComplete: false,
       micTrack: null,
       ownsMicTrack: false,
@@ -1830,6 +1837,7 @@ export class VoiceRoomEngine {
     session.pcmRate = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
+    session.pendingToolCalls = 0;
     this.clearThinkingTimer(session);
     this.clearSessionTimers(session);
     if (session.micTrack) {
@@ -2904,6 +2912,7 @@ export class VoiceRoomEngine {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    const toolGen = session.connectGen;
     const str = (key: string): string => (typeof args[key] === "string" ? (args[key] as string).trim() : "");
     const defaultEnvId = this.callbacks.getDefaultEnvironmentId?.()?.trim() || undefined;
     const environmentId = str("environmentId") || defaultEnvId;
@@ -3108,6 +3117,108 @@ export class VoiceRoomEngine {
       };
     }
 
+    if (toolName === "web_search") {
+      const query = str("query");
+      if (!query) return { ok: false, detail: 'Missing required "query" argument' };
+      if (!this.apiClient.voiceWebSearch) {
+        return { ok: false, detail: "Web search API is unavailable" };
+      }
+      const rawCategory = str("categories");
+      const categories = rawCategory === "general" || rawCategory === "news" ? rawCategory : undefined;
+      const rawTimeRange = str("timeRange") || str("time_range");
+      const timeRange =
+        rawTimeRange === "day" || rawTimeRange === "week" || rawTimeRange === "month" || rawTimeRange === "year"
+          ? rawTimeRange
+          : undefined;
+      const rawMax = args.maxResults ?? args.max_results;
+      const maxResults =
+        typeof rawMax === "number" && Number.isFinite(rawMax)
+          ? Math.min(8, Math.max(1, Math.floor(rawMax)))
+          : undefined;
+      try {
+        const res = await this.apiClient.voiceWebSearch({
+          query,
+          ...(categories ? { categories } : {}),
+          ...(timeRange ? { timeRange } : {}),
+          ...(maxResults !== undefined ? { maxResults } : {}),
+        });
+        const count = res.results.length;
+        const shortQuery = query.length > 80 ? `${query.slice(0, 77)}...` : query;
+        if (!session.closed && session.connectGen === toolGen) {
+          this.callbacks.onToolStatus?.(
+            session.agent.id,
+            `${session.agent.name} searched the web: "${shortQuery}" (${count} ${count === 1 ? "result" : "results"})`,
+          );
+        }
+        return {
+          ok: true,
+          query: res.query,
+          resultCount: count,
+          results: res.results.map((item) => {
+            let source = "";
+            try {
+              source = new URL(item.url).hostname.replace(/^www\./, "");
+            } catch {
+              source = "";
+            }
+            return {
+              title: item.title,
+              url: item.url,
+              ...(source ? { source } : {}),
+              snippet: item.snippet,
+              ...(item.publishedDate ? { publishedDate: item.publishedDate } : {}),
+            };
+          }),
+        };
+      } catch {
+        return {
+          ok: false,
+          detail: "Web search failed. Try a different query or answer from existing knowledge.",
+        };
+      }
+    }
+
+    if (toolName === "web_fetch") {
+      const url = str("url");
+      if (!url) return { ok: false, detail: 'Missing required "url" argument' };
+      if (!this.apiClient.voiceWebFetch) {
+        return { ok: false, detail: "Web fetch API is unavailable" };
+      }
+      const rawMaxChars = args.maxChars ?? args.max_chars;
+      const maxChars =
+        typeof rawMaxChars === "number" && Number.isFinite(rawMaxChars)
+          ? Math.min(12_000, Math.max(500, Math.floor(rawMaxChars)))
+          : undefined;
+      try {
+        const res = await this.apiClient.voiceWebFetch({
+          url,
+          ...(maxChars !== undefined ? { maxChars } : {}),
+        });
+        let host = res.url;
+        try {
+          host = new URL(res.url).hostname.replace(/^www\./, "");
+        } catch {
+          host = res.url;
+        }
+        if (!session.closed && session.connectGen === toolGen) {
+          this.callbacks.onToolStatus?.(session.agent.id, `${session.agent.name} read ${host}`);
+        }
+        return {
+          ok: true,
+          url: res.url,
+          source: host,
+          ...(res.title ? { title: res.title } : {}),
+          content: res.content,
+          truncated: res.truncated,
+        };
+      } catch {
+        return {
+          ok: false,
+          detail: "Could not fetch that web page. Try another source or search result.",
+        };
+      }
+    }
+
     if (toolName === "render_ui") {
       const validated = validateA2UISurface(args);
       if (!validated.ok) {
@@ -3257,6 +3368,7 @@ export class VoiceRoomEngine {
     session.pcmRate = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
+    session.pendingToolCalls = 0;
     session.assistantDraft = "";
     session.pendingFinalTranscript = null;
     session.pendingAudioOnlyAdvance = false;
@@ -3975,6 +4087,11 @@ export class VoiceRoomEngine {
       }
     } else if (type === "response.done" || type === "response.cancelled" || type === "response.canceled") {
       session.hasActiveResponse = false;
+      if (type === "response.done" && session.pendingToolCalls > 0 && !session.suppressedTurn && !anotherAgentHoldsFloor) {
+        this.enterThinking(session);
+        this.emitSnapshot();
+        return;
+      }
       this.clearThinkingTimer(session);
       if (session.suppressedTurn) {
         session.suppressedTurn = false;
@@ -4078,8 +4195,20 @@ export class VoiceRoomEngine {
     } else if (type === "response.function_call_arguments.done" && typeof msg.name === "string") {
       const callId = typeof msg.call_id === "string" ? msg.call_id : "";
       const toolName = msg.name;
+      const toolGen = session.connectGen;
+      const startBargeInSeq = this.bargeInSeq;
+      session.pendingToolCalls += 1;
+      if (!session.suppressedTurn && !anotherAgentHoldsFloor && (session.state === "thinking" || this.speakingAgentId === session.agent.id)) {
+        this.enterThinking(session);
+      }
+      let completed = false;
       const sendToolOutput = (result: Record<string, unknown>) => {
-        if (session.closed) {
+        if (completed) return;
+        completed = true;
+        if (session.connectGen === toolGen) {
+          session.pendingToolCalls = Math.max(0, session.pendingToolCalls - 1);
+        }
+        if (session.closed || session.connectGen !== toolGen) {
           if (toolName === "request_interjection" && result.granted === true) {
             this.releaseFloor(session.agent.id);
             this.clearThinkingTimer(session);
@@ -4102,7 +4231,33 @@ export class VoiceRoomEngine {
             if (session.outputGain) session.outputGain.gain.value = 0;
             return;
           }
-          send({ type: "response.create" });
+          const anotherAgentHoldsFloorNow =
+            this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id;
+          const bargedIn = this.bargeInSeq !== startBargeInSeq;
+          if (
+            this.userSpeaking ||
+            this.pttPressed ||
+            anotherAgentHoldsFloorNow ||
+            session.suppressedTurn ||
+            bargedIn
+          ) {
+            if (session.pendingToolCalls === 0 && this.speakingAgentId === session.agent.id) {
+              this.releaseFloor(session.agent.id);
+              this.clearThinkingTimer(session);
+              if (session.state === "thinking") {
+                session.state = "listening";
+              }
+              this.syncTrackEnabled();
+              this.emitSnapshot();
+            }
+            return;
+          }
+          if (session.pendingToolCalls === 0) {
+            if (session.state === "thinking" || this.speakingAgentId === session.agent.id) {
+              this.enterThinking(session);
+            }
+            send({ type: "response.create" });
+          }
         } catch {
           if (this.speakingAgentId === session.agent.id) {
             this.releaseFloor(session.agent.id);

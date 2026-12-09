@@ -739,6 +739,22 @@ export function VoicePage() {
           ];
         });
       },
+      onToolStatus: (agentId, text) => {
+        const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
+        setTranscript((prev) => [
+          ...prev,
+          {
+            id: makeId("tool-status"),
+            role: "system",
+            text,
+            createdAt: new Date().toISOString(),
+            agentId,
+            agentName: speaker?.name,
+            provider: speaker?.provider,
+            paletteId: speaker?.paletteId,
+          },
+        ]);
+      },
       onToolSendToThread: async (agentId, text, opts) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
         return postToT3ThreadRef.current(text, speaker?.name, opts);
