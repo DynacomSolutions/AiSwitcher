@@ -30,8 +30,8 @@ import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/form
 import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
 import { decodeUsageSeries } from "@/lib/usage-cube";
 import {
-  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterCounterEvidence, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
-  type UsageMetric, type UsageState, type UsageView,
+  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterCounterEvidence, filterSources, gatewayUsageDays, tokenSegments, usageOptions, USAGE_SCHEMA,
+  type UsageMetric, type UsagePeriod, type UsageState, type UsageView,
 } from "@/lib/usage-view";
 import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
 import { exclusionBadge } from "@/lib/exclusion";
@@ -230,7 +230,7 @@ function sumReport(results: UsageResult[], pick: (report: NonNullable<UsageResul
 }
 
 /** The text of the reserved note slot. Empty when there is nothing to say. */
-function noteText(view: UsageView, errorCount: number): string {
+function noteText(view: UsageView, errorCount: number, since: UsagePeriod): string {
   const parts: string[] = [];
   if (view.modelLeftOut !== null && view.modelLeftOut > 0) {
     parts.push(`Model filter on: usage with no model reported is left out (${formatCount(view.modelLeftOut)} tokens).`);
@@ -242,7 +242,11 @@ function noteText(view: UsageView, errorCount: number): string {
     parts.push(`App filter on: host usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
   }
   if (view.undatedLeftOut !== null) {
-    parts.push(`Period filter on: legacy host totals have no per-day split and are left out (${formatCount(view.undatedLeftOut)} tokens).`);
+    parts.push(
+      since > 0
+        ? `Period filter on: legacy host totals have no per-day split and are left out (${formatCount(view.undatedLeftOut)} tokens).`
+        : `Undated legacy host totals (${formatCount(view.undatedLeftOut)} tokens) count in the summary totals, not in the time-series chart.`,
+    );
   }
   if (errorCount > 0) parts.push(`${errorCount} usage ${errorCount === 1 ? "source" : "sources"} could not be read, so totals may be partial.`);
   return parts.join(" ");
@@ -385,6 +389,7 @@ function ChartCard({ view, failed, metric, granularity, range, onMetric, onGranu
             buckets={view.chart.buckets}
             series={view.chart.series}
             colourOf={(s) => chartColour(view.chart.series.indexOf(s))}
+            formatSeriesLabel={cost ? (s) => ((s === "localllm" || s === "basalt") && view.chart.zeroCostSeries.includes(s) ? `${s} ($0.00 local)` : s) : undefined}
             granularity={granularity}
             formatValue={cost ? formatMoney : formatTokens}
             formatAxis={cost ? (v) => AXIS_MONEY.format(v) : formatTokens}
@@ -451,7 +456,11 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
                     <TableCell className="text-right tabular-nums">{formatCount(row.totals.output)}</TableCell>
                     <TableCell className="text-right tabular-nums">{formatCount(row.totals.cacheRead + row.totals.cacheWrite)}</TableCell>
                     <TableCell className="text-right tabular-nums">{formatCount(row.totals.messages)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{formatMoney(row.totals.costEstimate)}</TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {row.totals.costEstimate === 0 && row.totals.tokens > 0 && row.providers.some((p) => p === "localllm" || p === "basalt")
+                        ? "$0.00 (local)"
+                        : formatMoney(row.totals.costEstimate)}
+                    </TableCell>
                     <TableCell>
                       <ShareBar share={total > 0 ? row.totals.tokens / total : 0} />
                     </TableCell>
@@ -595,7 +604,8 @@ export function UsagePage() {
   const [state, update] = useUrlState(USAGE_SCHEMA, { canonical: true });
   const series = useUsageSeriesQuery();
   const usage = useUsageQuery();
-  const gateway = useGatewayUsageQuery(7);
+  const gatewayDays = gatewayUsageDays(state.since);
+  const gateway = useGatewayUsageQuery(gatewayDays);
   const { tree } = useAccountTree();
   const { search } = useLocation();
   const { active, invalid } = usePageTab(TABS);
@@ -662,7 +672,7 @@ export function UsagePage() {
               {() => (view ? <SummaryCards view={view} period={period} /> : <SummarySkeleton />)}
             </QueryBoundary>
             <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
-              {view ? noteText(view, errorCount) : ""}
+              {view ? noteText(view, errorCount, state.since) : ""}
             </p>
             <ChartCard
               view={view}
@@ -711,7 +721,7 @@ export function UsagePage() {
 
         {active === "gateway" ? (
           gateway.data?.configured ? (
-            <GatewayAppsCard data={gateway.data} days={7} />
+            <GatewayAppsCard data={gateway.data} days={gatewayDays} />
           ) : gateway.data?.configured === false ? (
             <EmptyState title="Gateway not configured" description="This console has no gateway admin access, so per-app usage is not available." />
           ) : gateway.isError ? (

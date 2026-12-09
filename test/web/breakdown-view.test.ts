@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import type { AccountTree } from "../../apps/web/src/lib/account-tree.ts";
 import {
-  BREAKDOWN_SCHEMA, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownTree, buildBreakdownChart, decodeBreakdownSeries,
-  effectiveGranularity, filterRows, isBuilding, labelChart, mapLegacyBreakdownParams, metricValue, rankConsumers, seriesStatus, statusText,
-  sourceLabel, sourceNotes, totalsByKind, totalsOfRows, type BreakdownState,
+  BREAKDOWN_SCHEMA, BREAKDOWN_TOOLS, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownToolOptions, breakdownTree,
+  buildBreakdownChart, decodeBreakdownSeries, effectiveGranularity, filterRows, isBuilding, labelChart, mapLegacyBreakdownParams,
+  metricValue, rankConsumers, seriesStatus, statusText, sourceLabel, sourceNotes, totalsByKind, totalsOfRows, type BreakdownState,
 } from "../../apps/web/src/lib/breakdown-view.ts";
 import { parseUrlState, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../../apps/web/src/types/api.ts";
@@ -157,9 +157,35 @@ test("the server query: nothing selected means all, a tool filter drops other to
   expect(q).toEqual({ empty: false, identity: [tok("claude", "a"), tok("claude", "b")], pool: [tok("claude", "p")], tool: "claude", from: "2026-11-01" });
   expect(breakdownParams(q)).toEqual({ group: "name", identity: `${tok("claude", "a")},${tok("claude", "b")}`, pool: tok("claude", "p"), tool: "claude", from: "2026-11-01" });
 
-  // Two tools set no tool parameter. A selection that the tool excludes matches nothing.
-  expect(breakdownQuery({ ...STATE, tool: ["claude", "codex"] }, "2026-11-10").tool).toBe("");
+  // Two tools request identity grouping so the client can filter by tool. A selection that the tool excludes matches nothing.
+  const multi = breakdownQuery({ ...STATE, tool: ["claude", "codex"] }, "2026-11-10");
+  expect(multi.tool).toBe("");
+  expect(multi.includeIdentity).toBe(true);
+  expect(breakdownParams(multi)).toEqual({ group: "identity,name" });
   expect(breakdownQuery({ ...STATE, tool: ["codex"], identity: [tok("claude", "a")] }, "2026-11-10").empty).toBe(true);
+  expect(breakdownQuery({ ...STATE, tool: ["claude", "codex"], identity: [tok("gemini", "g")] }, "2026-11-10").empty).toBe(true);
+});
+
+test("multi-tool filter keeps only rows belonging to the selected tools", () => {
+  const identities: BreakdownSeriesIdentity[] = [
+    { id: tok("claude", "a"), tool: "claude", identity: "a", kind: "identity", state: "ready" },
+    { id: tok("codex", "b"), tool: "codex", identity: "b", kind: "identity", state: "ready" },
+    { id: tok("localllm", "c"), tool: "localllm", identity: "c", kind: "identity", state: "ready" },
+  ];
+  const base = answer(
+    [
+      { day: "2026-11-02", kind: "conversation", name: "conversation", calls: 1, input: 100, output: 10, cost: 1 },
+      { day: "2026-11-02", kind: "tool", name: "Bash", calls: 2, input: 0, output: 20, cost: 0.5 },
+      { day: "2026-11-02", kind: "conversation", name: "conversation", calls: 3, input: 300, output: 30, cost: 0 },
+    ],
+    identities,
+  );
+  base.columns.identity = [0, 1, 2];
+  const decoded = decodeBreakdownSeries(base);
+  expect(decoded.rows.map((r) => r.tool)).toEqual(["claude", "codex", "localllm"]);
+  const kept = filterRows(decoded.rows, { tool: ["claude", "localllm"], kind: [], since: 0 }, "2026-11-10");
+  expect(kept.map((r) => r.tool)).toEqual(["claude", "localllm"]);
+  expect(totalsOfRows(kept).input).toBe(400);
 });
 
 test("kind, bucketing and ranking never change the server query", () => {
@@ -200,8 +226,17 @@ test("URL schema round trip, defaults removed, keys sorted", () => {
   expect([...written.keys()]).toEqual([...written.keys()].sort());
   expect(parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams(written.toString()))).toEqual(state);
   // Invalid values fall back to the defaults.
-  const bad = parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams("tool=grok&since=5&g=year&metric=x&from=2026-13-40"));
+  const bad = parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams("tool=bad%20tool&since=5&g=year&metric=x&from=2026-13-40"));
   expect(bad).toEqual({ ...STATE });
+  // All catalog providers and dynamic provider slugs round-trip cleanly.
+  expect(parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams("tool=grok,gemini,localllm,basalt,bedrock,custom-provider")).tool).toEqual([
+    "basalt",
+    "bedrock",
+    "custom-provider",
+    "gemini",
+    "grok",
+    "localllm",
+  ]);
 });
 
 const TREE: AccountTree = {
@@ -212,8 +247,28 @@ const TREE: AccountTree = {
   ],
 };
 
-test("the breakdown tree keeps only providers with per-call data", () => {
-  expect(breakdownTree(TREE).providers.map((p) => p.provider)).toEqual(["claude", "codex"]);
+test("the breakdown tree and tool options include the full provider catalog plus dynamic series providers", () => {
+  expect(breakdownTree(TREE).providers.map((p) => p.provider)).toEqual(["claude", "codex", "gemini"]);
+  expect([...BREAKDOWN_TOOLS]).toEqual([
+    "claude",
+    "codex",
+    "gemini",
+    "grok",
+    "kimi",
+    "opencode",
+    "zai",
+    "subq",
+    "localllm",
+    "basalt",
+    "bedrock",
+  ]);
+  const opts = breakdownToolOptions([
+    { id: tok("custom", "acct"), tool: "custom", identity: "acct", kind: "identity", state: "ready" },
+  ]).map((o) => o.value);
+  expect(opts).toContain("basalt");
+  expect(opts).toContain("localllm");
+  expect(opts).toContain("bedrock");
+  expect(opts).toContain("custom");
 });
 
 test("old links: days maps to the period, a bare name to every tool that has it", () => {

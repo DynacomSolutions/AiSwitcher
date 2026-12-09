@@ -38,6 +38,38 @@ describe("filterProjectRows", () => {
     expect(filterProjectRows(rows, filters, periodRange(7, dayInZone(before, "Asia/Bangkok")))).toEqual(rows.slice(0, 3));
     expect(filterProjectRows(rows, filters, periodRange(7, dayInZone(after, "Asia/Bangkok")))).toEqual(rows.slice(1, 4));
   });
+
+  test("normalises provider aliases in both directions across Usage UI and gateway projects", () => {
+    const aliasRows = [
+      row({ provider: "claude" }),
+      row({ provider: "codex" }),
+      row({ provider: "bedrock" }),
+      row({ provider: "gemini" }),
+      row({ provider: "grok" }),
+      row({ provider: "opencode" }),
+    ];
+    expect(filterProjectRows(aliasRows, { provider: "anthropic", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(aliasRows, { provider: "openai", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(aliasRows, { provider: "aws-bedrock", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(aliasRows, { provider: "google", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(aliasRows, { provider: "xai", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(aliasRows, { provider: "opencode-go", identity: "all" }, {})).toHaveLength(1);
+
+    const uiRows = [
+      row({ provider: "anthropic" }),
+      row({ provider: "openai" }),
+      row({ provider: "aws-bedrock" }),
+      row({ provider: "google" }),
+      row({ provider: "xai" }),
+      row({ provider: "opencode-go" }),
+    ];
+    expect(filterProjectRows(uiRows, { provider: "claude", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(uiRows, { provider: "codex", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(uiRows, { provider: "bedrock", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(uiRows, { provider: "gemini", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(uiRows, { provider: "grok", identity: "all" }, {})).toHaveLength(1);
+    expect(filterProjectRows(uiRows, { provider: "opencode", identity: "all" }, {})).toHaveLength(1);
+  });
 });
 
 describe("groupProjects", () => {

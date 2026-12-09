@@ -645,3 +645,77 @@ test("the split time does not grow with the token size", () => {
   cubeOf(results);
   expect(performance.now() - t0).toBeLessThan(200);
 });
+
+test("distributes dailyUsage (host-snapshot-daily-tokens) into real dated points with zero undated rows", () => {
+  const payload = {
+    results: [
+      {
+        provider: "aws-bedrock",
+        identity: { name: "aws-main" },
+        dailyUsage: {
+          "2026-08-01": 1000,
+          "2026-08-02": 3000,
+          "2026-08-03": 6000,
+        },
+        report: {
+          entries: [
+            { model: "claude-sonnet-4-5", input: 10_000, output: 2_000, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 20, cost: 100 },
+          ],
+          totalInput: 10_000,
+          totalOutput: 2_000,
+          totalCacheRead: 0,
+          totalCacheWrite: 0,
+          totalReasoning: 0,
+          totalMessages: 20,
+          totalCost: 100,
+        },
+      },
+    ],
+  };
+  const cube = buildUsageSeries({ payload, zone: "Asia/Bangkok", now: new Date("2026-12-01T00:00:00Z") });
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows;
+  expect(rows.filter((r) => r.day === null)).toEqual([]);
+  expect(rows.map((r) => r.day).sort()).toEqual(["2026-08-01", "2026-08-02", "2026-08-03"]);
+  expect(totalsOf(rows).input).toBe(10_000);
+  expect(totalsOf(rows).output).toBe(2_000);
+  expect(totalsOf(rows).costEstimate).toBeCloseTo(100, 6);
+  expect(rows.find((r) => r.day === "2026-08-01")!.cost).toBeCloseTo(10, 6);
+  expect(rows.find((r) => r.day === "2026-08-02")!.cost).toBeCloseTo(30, 6);
+  expect(rows.find((r) => r.day === "2026-08-03")!.cost).toBeCloseTo(60, 6);
+});
+
+test("distributes dailyUsage with reasoning > 0 without double-counting reasoning or emitting a spurious day: null row", () => {
+  const payload = {
+    results: [
+      {
+        provider: "openai",
+        identity: { name: "reason-main" },
+        dailyUsage: {
+          "2026-08-01": 1000,
+          "2026-08-02": 2000,
+          "2026-08-03": 4000,
+        },
+        report: {
+          entries: [
+            { model: "gpt-5", input: 7_000, output: 1_400, cacheRead: 0, cacheWrite: 0, reasoning: 3_500, messageCount: 14, cost: 100.1234567 },
+          ],
+          totalInput: 7_000,
+          totalOutput: 1_400,
+          totalCacheRead: 0,
+          totalCacheWrite: 0,
+          totalReasoning: 3_500,
+          totalMessages: 14,
+          totalCost: 100.1234567,
+        },
+      },
+    ],
+  };
+  const cube = buildUsageSeries({ payload, zone: "Asia/Bangkok", now: new Date("2026-12-01T00:00:00Z") });
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows;
+  expect(rows.filter((r) => r.day === null)).toEqual([]);
+  expect(rows.map((r) => r.day).sort()).toEqual(["2026-08-01", "2026-08-02", "2026-08-03"]);
+  expect(totalsOf(rows).reasoning).toBe(3_500);
+  expect(totalsOf(rows).input).toBe(7_000);
+  expect(totalsOf(rows).output).toBe(1_400);
+  expect(totalsOf(rows).costEstimate).toBeCloseTo(100.1234567, 5);
+});

@@ -21,7 +21,7 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 2;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 3;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -279,7 +279,7 @@ async function reconcileHistoryPass(
   const latest = (await sql`
     SELECT h.source, max(h.generation) AS generation
     FROM gateway_usage_history h
-    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-models')
+    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
     GROUP BY h.source`) as Array<{ source: string; generation: Date | string }>;
   if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
 
@@ -315,7 +315,7 @@ async function reconcileHistoryPass(
       h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
       to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
     FROM gateway_usage_history h
-    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-models')
+    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
       AND h.generation = (SELECT max(m.generation) FROM gateway_usage_history m WHERE m.source = h.source)`) as Record<string, unknown>[];
 
   const mapped: UsageHistoryStored[] = historyRows.map((r) => ({

@@ -2496,4 +2496,155 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
       await loop.stop();
     }
   });
+
+  test("distributes host-snapshot-models across host-snapshot-daily-tokens days with exact sum preservation and zero single-day collapse", () => {
+    const gen = "2026-11-20T00:00:00.000Z";
+    const augustDays = Array.from({ length: 29 }, (_, i) => `2026-08-${String(i + 1).padStart(2, "0")}`);
+    const rows: UsageHistoryStored[] = [
+      {
+        source: "host-snapshot-models",
+        generation: gen,
+        provider: "codex",
+        identity: "personal",
+        day: null,
+        model: "gpt-5.2-codex",
+        inputTokens: 1_000_003,
+        outputTokens: 250_007,
+        cacheReadTokens: 5_000_011,
+        cacheWriteTokens: 0,
+        messages: 290,
+        estCostUsd: 1234.56,
+        firstDay: "2026-08-01",
+        lastDay: "2026-08-29",
+        zone: "Asia/Bangkok",
+        importedAt: gen,
+      },
+      ...augustDays.map((day, idx) => ({
+        source: "host-snapshot-daily-tokens",
+        generation: gen,
+        provider: "codex",
+        identity: "personal",
+        day,
+        model: null,
+        inputTokens: (idx + 1) * 10_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 0,
+        estCostUsd: 0,
+        firstDay: "2026-08-01",
+        lastDay: "2026-08-29",
+        zone: "Asia/Bangkok",
+        importedAt: gen,
+      })),
+    ];
+
+    const events = extractHistoricalHistoryEvents(rows, new Map([["codex\u0000personal", "2026-11-18"]]));
+    expect(events).toHaveLength(29);
+    const days = events.map((e) => e.ts.slice(0, 10)).sort();
+    expect(days).toEqual(augustDays);
+    expect(events.reduce((s, e) => s + e.inputTokens, 0)).toBe(1_000_003);
+    expect(events.reduce((s, e) => s + e.outputTokens, 0)).toBe(250_007);
+    expect(events.reduce((s, e) => s + e.cacheReadTokens, 0)).toBe(5_000_011);
+    expect(events.reduce((s, e) => s + (e.estCostUsd ?? 0), 0)).toBeCloseTo(1234.56, 6);
+    // Larger-weight day receives a proportionally larger share than day 1.
+    expect(events.find((e) => e.ts.startsWith("2026-08-29"))!.estCostUsd!).toBeGreaterThan(
+      events.find((e) => e.ts.startsWith("2026-08-01"))!.estCostUsd! * 20,
+    );
+  });
+
+  test("zai historical ingestion avoids 2x double-counting across provider aliases and shared transcripts", () => {
+    const gen = "2026-11-20T00:00:00.000Z";
+    const rows: UsageHistoryStored[] = [
+      {
+        source: "host-snapshot-models",
+        generation: gen,
+        provider: "zai",
+        identity: "dynacom",
+        day: null,
+        model: "glm-4.7",
+        inputTokens: 500_000,
+        outputTokens: 100_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 40,
+        estCostUsd: 56.27,
+        firstDay: "2026-10-15",
+        lastDay: "2026-10-18",
+        zone: "Asia/Bangkok",
+        importedAt: gen,
+      },
+      // Duplicate alias row with identical totals must be deduplicated instead of summed to $112.54.
+      {
+        source: "host-snapshot-models",
+        generation: gen,
+        provider: "z-ai",
+        identity: "dynacom",
+        day: null,
+        model: "glm-4.7",
+        inputTokens: 500_000,
+        outputTokens: 100_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 40,
+        estCostUsd: 56.27,
+        firstDay: "2026-10-15",
+        lastDay: "2026-10-18",
+        zone: "Asia/Bangkok",
+        importedAt: gen,
+      },
+      {
+        source: "host-snapshot-daily-tokens",
+        generation: gen,
+        provider: "zai",
+        identity: "dynacom",
+        day: "2026-10-15",
+        model: null,
+        inputTokens: 200_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 0,
+        estCostUsd: 0,
+        firstDay: "2026-10-15",
+        lastDay: "2026-10-18",
+        zone: "Asia/Bangkok",
+        importedAt: gen,
+      },
+      {
+        source: "host-snapshot-daily-tokens",
+        generation: gen,
+        provider: "zai",
+        identity: "dynacom",
+        day: "2026-10-18",
+        model: null,
+        inputTokens: 400_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        messages: 0,
+        estCostUsd: 0,
+        firstDay: "2026-10-15",
+        lastDay: "2026-10-18",
+        zone: "Asia/Bangkok",
+        importedAt: gen,
+      },
+    ];
+
+    const events = extractHistoricalHistoryEvents(rows, new Map([["zai\u0000dynacom", "2026-11-01"]]));
+    expect(events).toHaveLength(2);
+    expect(events.map((e) => e.ts.slice(0, 10)).sort()).toEqual(["2026-10-15", "2026-10-18"]);
+    const totalCost = events.reduce((s, e) => s + (e.estCostUsd ?? 0), 0);
+    expect(totalCost).toBeCloseTo(56.27, 6);
+  });
+
+  test("PROJECTS_ROLLUP_INSERT_SQL excludes hh:* synthesized rows from hour-window project matching and migration 0061 triggers v3 re-reconcile", async () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(3);
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("r.historical_key NOT LIKE 'hh:%'");
+    const mig = await Bun.file(
+      new URL("../../src/gateway/migrations/0061_usage_historical_daily_tokens_reconcile.sql", import.meta.url),
+    ).text();
+    expect(mig).toContain("gateway_usage_historical_history_state");
+    expect(mig).toContain("gateway_usage_projects_state");
+  });
 });

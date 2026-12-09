@@ -167,11 +167,15 @@ export function appLeftOut(rows: readonly CubeRow[], filter: CubeFilter): number
   return totalsOf(filterCube(rows, { ...filter, apps: undefined }).filter((r) => r.app === null)).tokens;
 }
 
-/** Tokens that an active date-range filter leaves out because the row has no date (legacy host snapshot). Null when no date range is active or none are left out. */
+/** Tokens omitted from the time-series chart because the row has no date (legacy host snapshot). Null when none are left out. */
 export function undatedLeftOut(rows: readonly CubeRow[], filter: CubeFilter): number | null {
-  if (filter.from === undefined && filter.to === undefined) return null;
   const tokens = totalsOf(filterCube(rows, { ...filter, from: undefined, to: undefined }).filter((r) => r.day === null)).tokens;
   return tokens > 0 ? tokens : null;
+}
+
+/** Gateway admin `/usage?days=` window for the active Usage period (capped at the 90-day admin maximum). */
+export function gatewayUsageDays(since: UsagePeriod): number {
+  return since > 0 ? Math.min(since, 90) : 90;
 }
 
 export interface ChartBucket {
@@ -186,6 +190,8 @@ export interface ChartData {
   buckets: ChartBucket[];
   /** Provider ids, biggest first. */
   series: string[];
+  /** Active providers with non-zero tokens and $0 estimated cost in cost mode. */
+  zeroCostSeries: string[];
 }
 
 /** The key of the bucket after `key`. */
@@ -207,18 +213,24 @@ export function buildChartData(rows: readonly CubeRow[], by: BucketGranularity, 
   const perBucket = new Map<string, Map<string, number>>();
   const coarse = new Set<string>();
   const totals = new Map<string, number>();
+  const tokensByProvider = new Map<string, number>();
   for (const r of rows) {
     if (r.day === null) continue;
-    const value = metric === "cost" ? (r.costKind === "real" ? 0 : r.cost) : r.input + r.output + r.cacheRead + r.cacheWrite;
-    if (!Number.isFinite(value) || value === 0) continue;
+    const tokens = r.input + r.output + r.cacheRead + r.cacheWrite;
+    const value = metric === "cost" ? (r.costKind === "real" ? 0 : r.cost) : tokens;
+    const hasCost = metric === "cost" && Number.isFinite(value) && value > 0;
+    const hasTokens = Number.isFinite(tokens) && tokens > 0;
+    if (metric === "cost" ? !hasCost && !hasTokens : !hasTokens) continue;
     const key = bucketStart(r.day, by);
     let bucket = perBucket.get(key);
     if (!bucket) perBucket.set(key, (bucket = new Map()));
-    bucket.set(r.provider, (bucket.get(r.provider) ?? 0) + value);
-    totals.set(r.provider, (totals.get(r.provider) ?? 0) + value);
+    const add = Number.isFinite(value) && value > 0 ? value : 0;
+    bucket.set(r.provider, (bucket.get(r.provider) ?? 0) + add);
+    totals.set(r.provider, (totals.get(r.provider) ?? 0) + add);
+    if (hasTokens) tokensByProvider.set(r.provider, (tokensByProvider.get(r.provider) ?? 0) + tokens);
     if (r.grain === "week" && by === "day") coarse.add(key);
   }
-  if (perBucket.size === 0) return { buckets: [], series: [] };
+  if (perBucket.size === 0) return { buckets: [], series: [], zeroCostSeries: [] };
   const keys = [...perBucket.keys()].sort();
   const first = keys[0]!;
   const last = keys[keys.length - 1]!;
@@ -226,14 +238,20 @@ export function buildChartData(rows: readonly CubeRow[], by: BucketGranularity, 
   const dense: string[] = [];
   for (let key = first; key <= last; key = nextBucketKey(key, by)) dense.push(key);
   const kept = dense.length > MAX_BUCKETS ? dense.slice(dense.length - MAX_BUCKETS) : dense;
-  const series = [...totals.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([provider]) => provider);
+  const series = [...totals.entries()]
+    .sort((a, b) => b[1] - a[1] || (tokensByProvider.get(b[0]) ?? 0) - (tokensByProvider.get(a[0]) ?? 0) || a[0].localeCompare(b[0]))
+    .map(([provider]) => provider);
+  const zeroCostSeries =
+    metric === "cost"
+      ? series.filter((provider) => (totals.get(provider) ?? 0) === 0 && (tokensByProvider.get(provider) ?? 0) > 0)
+      : [];
   const buckets = kept.map((key) => {
     const values: Record<string, number> = {};
     const bucket = perBucket.get(key);
     for (const provider of series) values[provider] = bucket?.get(provider) ?? 0;
     return { key, values, coarse: coarse.has(key) };
   });
-  return { buckets, series };
+  return { buckets, series, zeroCostSeries };
 }
 
 export interface ModelRow {

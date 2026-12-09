@@ -48,6 +48,8 @@ export interface TimeSeriesChartProps {
   /** The visible bucket range kept in the URL. Null is the default view: narrowest zoom at the newest bucket. */
   range: VisibleRange | null;
   onRangeChange: (range: VisibleRange | null) => void;
+  /** Optional formatter for legend labels (defaults to the raw series id). */
+  formatSeriesLabel?: (series: string) => string;
   /** The note for a bucket that holds a whole week. */
   coarseNote?: string;
 }
@@ -198,7 +200,7 @@ function Tooltip({ x, y, children }: { x: number; y: number; children: React.Rea
  * `onRangeChange`. The props are generic, so other pages can reuse it.
  */
 export function TimeSeriesChart({
-  buckets, series, colourOf, granularity, formatValue, formatAxis, totalSuffix = "", ariaLabel, range, onRangeChange, coarseNote = "Whole week",
+  buckets, series, colourOf, granularity, formatValue, formatAxis, formatSeriesLabel, totalSuffix = "", ariaLabel, range, onRangeChange, coarseNote = "Whole week",
 }: TimeSeriesChartProps) {
   const touch = useIsTouch();
   const minBar = touch ? MIN_BAR_TOUCH : MIN_BAR_DESKTOP;
@@ -411,7 +413,7 @@ export function TimeSeriesChart({
           {series.map((s) => (
             <li key={s} className="flex shrink-0 items-center gap-1.5">
               <span className="size-2 rounded-full" style={{ background: colourOf(s) }} aria-hidden />
-              {s}
+              {formatSeriesLabel ? formatSeriesLabel(s) : s}
             </li>
           ))}
         </ul>

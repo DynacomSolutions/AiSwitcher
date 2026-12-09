@@ -191,9 +191,15 @@ function parseToken(token: string, field: string): { tool?: RollupTool; name: st
 }
 
 /** Validates and normalises the query. Throws a 400 error for a malformed field. */
-export function normalizeBreakdownSeriesQuery(input: Partial<BreakdownSeriesQuery>): BreakdownSeriesQuery {
+export function normalizeBreakdownSeriesQuery(
+  input: Partial<BreakdownSeriesQuery>,
+  options: { allowAnyTool?: boolean } = {},
+): BreakdownSeriesQuery {
   const tool = input.tool?.normalize("NFC").trim().toLowerCase();
-  if (tool !== undefined && tool !== "" && !hasRollupReader(tool)) throw new BreakdownSeriesError(400, `invalid tool: ${tool}`);
+  if (tool !== undefined && tool !== "") {
+    const valid = options.allowAnyTool ? /^[a-z0-9-]{1,32}$/u.test(tool) : hasRollupReader(tool);
+    if (!valid) throw new BreakdownSeriesError(400, `invalid tool: ${tool}`);
+  }
   const { from, to } = input;
   for (const [field, value] of [["from", from], ["to", to]] as const) {
     if (value !== undefined && (!DAY_KEY.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`)))) {

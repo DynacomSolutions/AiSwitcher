@@ -1,7 +1,7 @@
 import { identityToken, splitToken, type AccountTree } from "./account-tree";
 import { dayField, GRANULARITIES, MAX_BUCKETS, nextBucketKey, periodRange, type UsagePeriod } from "./usage-view";
 import { bucketStart, type BucketGranularity } from "./usage-cube";
-import { enumField, sortedListField, numberEnumField } from "./url-state-core";
+import { enumField, sortedListField, numberEnumField, type UrlField } from "./url-state-core";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../types/api";
 
 /**
@@ -9,18 +9,51 @@ import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../types/
  * page. No React, no DOM and no alias imports, so unit tests run in plain bun. Every figure is an ESTIMATE.
  */
 
-/** The wrapped tools that have per-call local data. Other providers have no breakdown source. */
-export const BREAKDOWN_TOOLS = ["claude", "codex"] as const;
+/** Full provider catalog for the Breakdown tool filter; dynamic providers from the series also merge in. */
+export const BREAKDOWN_TOOLS = [
+  "claude",
+  "codex",
+  "gemini",
+  "grok",
+  "kimi",
+  "opencode",
+  "zai",
+  "subq",
+  "localllm",
+  "basalt",
+  "bedrock",
+] as const;
 export const BREAKDOWN_METRICS = ["cost", "tokens", "calls"] as const;
 export type BreakdownMetric = (typeof BREAKDOWN_METRICS)[number];
+
+/** Build Tool filter options from the full provider catalog plus any providers present in the breakdown series. */
+export function breakdownToolOptions(identities: readonly BreakdownSeriesIdentity[] | undefined): Array<{ value: string; label: string }> {
+  const seen = new Set<string>(BREAKDOWN_TOOLS);
+  for (const item of identities ?? []) {
+    const tool = item.tool?.trim() || splitToken(item.id)?.provider || "";
+    if (tool) seen.add(tool);
+  }
+  return [...seen].map((t) => ({ value: t, label: t }));
+}
 
 /** Kinds in stack order, bottom first. A kind the server adds later is appended in sorted order. */
 export const KIND_ORDER = ["conversation", "mcp", "edit", "web", "tool", "other"] as const;
 export const KIND_LABELS: Record<string, string> = { conversation: "chat", mcp: "mcp", edit: "edit", web: "web", tool: "tool", other: "other" };
 export const kindLabel = (kind: string): string => KIND_LABELS[kind] ?? kind;
 
+const PROVIDER_SLUG = /^[a-z0-9-]{1,32}$/;
+
+function toolListField(): UrlField<string[]> {
+  const sorted = (items: readonly string[]) => [...new Set(items)].sort();
+  return {
+    default: [],
+    parse: (raw) => sorted(raw.split(",").map((s) => s.trim()).filter((s) => PROVIDER_SLUG.test(s))),
+    format: (value) => sorted(value.filter((s) => PROVIDER_SLUG.test(s))).join(","),
+  };
+}
+
 export const BREAKDOWN_SCHEMA = {
-  tool: sortedListField(BREAKDOWN_TOOLS),
+  tool: toolListField(),
   kind: sortedListField(),
   identity: sortedListField(),
   pool: sortedListField(),
@@ -94,6 +127,8 @@ export interface BreakdownQuery {
   pool: string[];
   tool: string;
   from: string;
+  /** True when 2+ tools are selected so the server includes the identity column for client-side tool filtering. */
+  includeIdentity?: boolean;
 }
 
 /**
@@ -101,21 +136,29 @@ export interface BreakdownQuery {
  * client. A selection with a tool filter drops tokens of other tools. Nothing selected means all, so the lists stay empty.
  */
 export function breakdownQuery(state: BreakdownState, today: string): BreakdownQuery {
-  const tools = state.tool.length === 1 ? state.tool[0]! : "";
+  const singleTool = state.tool.length === 1 ? state.tool[0]! : "";
+  const selectedTools = new Set(state.tool);
   const keep = (token: string) => {
     const tool = splitToken(token)?.provider;
-    return tools === "" || tool === tools;
+    return selectedTools.size === 0 || (tool !== undefined && selectedTools.has(tool));
   };
   const identity = [...new Set(state.identity)].filter(keep).sort();
   const pool = [...new Set(state.pool)].filter(keep).sort();
   const asked = state.identity.length + state.pool.length > 0;
-  return { empty: asked && identity.length + pool.length === 0, identity, pool, tool: tools, from: periodRange(state.since, today).from ?? "" };
+  return {
+    empty: asked && identity.length + pool.length === 0,
+    identity,
+    pool,
+    tool: singleTool,
+    from: periodRange(state.since, today).from ?? "",
+    ...(state.tool.length > 1 ? { includeIdentity: true } : {}),
+  };
 }
 
 /** The query as URL parameters, stable for one view. */
 export function breakdownParams(q: BreakdownQuery): Record<string, string> {
   return {
-    group: "name",
+    group: q.includeIdentity ? "identity,name" : "name",
     ...(q.identity.length ? { identity: q.identity.join(",") } : {}),
     ...(q.pool.length ? { pool: q.pool.join(",") } : {}),
     ...(q.tool ? { tool: q.tool } : {}),
@@ -126,6 +169,8 @@ export function breakdownParams(q: BreakdownQuery): Record<string, string> {
 export interface BreakdownRow {
   /** Day key, or "" for an undated event (all-time answers only). */
   day: string;
+  /** Provider/tool key when the server included the identity column. */
+  tool?: string;
   kind: string;
   name: string;
   calls: number;
@@ -157,8 +202,12 @@ export function decodeBreakdownSeries(r: BreakdownSeriesResponse): DecodedBreakd
     const kind = r.kinds[c.kind[i]!] ?? "other";
     const nameIndex = c.name?.[i];
     const dayIndex = c.day[i]!;
+    const identityIndex = c.identity?.[i];
+    const identityMeta = identityIndex !== undefined ? r.identities[identityIndex] : undefined;
+    const tool = identityMeta?.tool?.trim() || (identityMeta ? splitToken(identityMeta.id)?.provider : undefined);
     rows.push({
       day: dayIndex < 0 ? "" : (r.days[dayIndex] ?? ""),
+      ...(tool ? { tool } : {}),
       kind,
       name: nameIndex === undefined ? kind : (r.names[nameIndex] ?? kind),
       calls: c.calls[i] ?? 0,
@@ -179,11 +228,17 @@ export function orderKinds(kinds: readonly string[]): string[] {
   return [...known, ...extra];
 }
 
-/** The rows that pass the kind filter and the period. Undated rows only pass with no period. */
-export function filterRows(rows: readonly BreakdownRow[], state: Pick<BreakdownState, "kind" | "since">, today: string): BreakdownRow[] {
+/** The rows that pass the tool filter, kind filter and the period. Undated rows only pass with no period. */
+export function filterRows(
+  rows: readonly BreakdownRow[],
+  state: Pick<BreakdownState, "kind" | "since"> & { tool?: readonly string[] },
+  today: string,
+): BreakdownRow[] {
   const kinds = new Set(state.kind);
+  const tools = new Set(state.tool ?? []);
   const { from } = periodRange(state.since, today);
   return rows.filter((r) => {
+    if (tools.size > 0 && r.tool !== undefined && !tools.has(r.tool)) return false;
     if (kinds.size > 0 && !kinds.has(r.kind)) return false;
     if (from !== undefined && (r.day === "" || r.day < from)) return false;
     return true;

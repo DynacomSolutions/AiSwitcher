@@ -1021,7 +1021,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         const kept = ledgerBodies.get(etag);
         if (kept) return c.json(kept);
         // Reads only the requested range, with apps summed. A bad query is a 400 before any read.
-        normalizeBreakdownSeriesQuery(query);
+        normalizeBreakdownSeriesQuery(query, { allowAnyTool: true });
         const rows = await (portable?.breakdownDaily ?? deps.gatewayToolsDaily ?? ((q: GatewayToolsQuery) => loadGatewayToolsDaily(q)))({ ...(query.from ? { from: query.from } : {}), ...(query.to ? { to: query.to } : {}) });
         if (rows.error || !rows.view) throw new HttpError(rows.outdated ? 503 : 502, `gateway tool rollup unavailable: ${rows.error ?? "empty answer"}`);
         const body = buildLedgerSeries(query, rows.view, { ...(pools ? { pools } : {}), consoleZone, ...(accounts ? { accounts } : {}) });
