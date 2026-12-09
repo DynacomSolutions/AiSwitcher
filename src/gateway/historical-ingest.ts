@@ -1,8 +1,12 @@
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { decodeProjectKey } from "./transcript-project.ts";
-import { kimiSteps } from "./transcripts/kimi-usage.ts";
-import { detectProjectFromTranscriptBytes } from "./transcripts/shipper.ts";
+import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
+import {
+  stripTrailingRepoPunctuation,
+  TranscriptProjectTracker,
+  type TranscriptLineProjects,
+} from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 import { estimateCost, type UsageCounts } from "./usage.ts";
 
@@ -89,13 +93,12 @@ export interface HistoricalUsageEvent {
   historicalKey: string;
 }
 
-export interface TranscriptExtractInput {
+export interface TranscriptStreamExtractInput {
   tool: string;
   identity: string;
   sessionId: string;
   projectKey: string;
   detectedProject?: string | null;
-  text: string;
   knownProjects?: Iterable<string>;
   /** Exclusive upper bound (ms since epoch): events with `ts >= cutoffMs` are skipped. */
   cutoffMs?: number;
@@ -107,7 +110,16 @@ export interface TranscriptExtractInput {
   cutoffForProvider?: (provider: GatewayProvider) => number | undefined;
 }
 
-function effectiveCutoffMs(input: TranscriptExtractInput, provider: GatewayProvider): number | undefined {
+export interface TranscriptExtractInput extends TranscriptStreamExtractInput {
+  text: string;
+}
+
+export interface HistoricalTranscriptExtractor {
+  pushLine(line: string): void;
+  finish(): HistoricalUsageEvent[];
+}
+
+function effectiveCutoffMs(input: TranscriptStreamExtractInput, provider: GatewayProvider): number | undefined {
   const perProvider = input.cutoffForProvider?.(provider);
   if (input.cutoffMs !== undefined && perProvider !== undefined) {
     return Math.min(input.cutoffMs, perProvider);
@@ -131,17 +143,12 @@ function parseTimestampMs(raw: unknown): number | undefined {
 
 function projectFromCwdSafe(cwd: unknown): string | null {
   if (typeof cwd !== "string" || cwd.trim() === "") return null;
-  return validProjectLabel(projectFromCwd(cwd)) ?? null;
+  return validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(cwd))) ?? null;
 }
 
-function resolveFileProject(input: TranscriptExtractInput): string | null {
+function resolveExplicitProject(input: TranscriptStreamExtractInput): string | null {
   if (input.detectedProject) {
-    const valid = validProjectLabel(input.detectedProject);
-    if (valid) return valid;
-  }
-  const fromBytes = detectProjectFromTranscriptBytes(input.tool, new TextEncoder().encode(input.text));
-  if (fromBytes) {
-    const valid = validProjectLabel(fromBytes);
+    const valid = validProjectLabel(stripTrailingRepoPunctuation(input.detectedProject));
     if (valid) return valid;
   }
   if (input.projectKey && input.projectKey !== "_") {
@@ -149,6 +156,34 @@ function resolveFileProject(input: TranscriptExtractInput): string | null {
     if (decoded) return decoded;
   }
   return null;
+}
+
+/** Fast check for whether an unparsed JSONL line could possibly contain a repo path or structured project field. */
+function lineMayContainProject(line: string): boolean {
+  return line.includes("repositories") || line.includes(".worktrees") || line.includes('"project"');
+}
+
+function pickLineProject(hit: TranscriptLineProjects): string | undefined {
+  if (hit.directProject) return hit.directProject;
+  if (hit.toolProjects.length === 1) return hit.toolProjects[0];
+  if (hit.toolProjects.length > 1) {
+    const counts = new Map<string, number>();
+    for (const p of hit.toolProjects) counts.set(p, (counts.get(p) ?? 0) + 1);
+    let best = hit.toolProjects[hit.toolProjects.length - 1]!;
+    let bestCount = 0;
+    for (const [p, c] of counts) {
+      if (c >= bestCount) {
+        bestCount = c;
+        best = p;
+      }
+    }
+    return best;
+  }
+  if (hit.contentProjects.length > 0) {
+    const unique = new Set(hit.contentProjects);
+    if (unique.size === 1) return hit.contentProjects[0];
+  }
+  return undefined;
 }
 
 function makeEvent(params: {
@@ -197,7 +232,10 @@ function makeEvent(params: {
   };
 }
 
-function extractClaude(input: TranscriptExtractInput, fileProject: string | null): HistoricalUsageEvent[] {
+function createClaudeExtractor(
+  input: TranscriptStreamExtractInput,
+  explicitProject: string | null,
+): HistoricalTranscriptExtractor {
   interface ClaudeRec {
     tsMs: number;
     model: string | null;
@@ -210,316 +248,462 @@ function extractClaude(input: TranscriptExtractInput, fileProject: string | null
   }
   const recs: ClaudeRec[] = [];
   const byMessage = new Map<string, number>();
+  const tracker = new TranscriptProjectTracker();
+  let lastSeenProject: string | null = null;
   let fallbackIdx = 0;
 
-  for (const line of input.text.split("\n")) {
-    if (!line.includes('"usage"')) continue;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const msg = parsed.message as Record<string, unknown> | undefined;
-    const usage = msg?.usage as Record<string, unknown> | undefined;
-    if (!usage || typeof usage !== "object") continue;
-    const tsMs = parseTimestampMs(parsed.timestamp);
-    if (tsMs === undefined) continue;
+  return {
+    pushLine(line: string): void {
+      const hasUsage = line.includes('"usage"');
+      if (!hasUsage) {
+        if (explicitProject === null && lineMayContainProject(line)) {
+          const lineProj = pickLineProject(tracker.observeLine(line));
+          if (lineProj) lastSeenProject = lineProj;
+        }
+        return;
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        const raw = JSON.parse(line);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+        parsed = raw as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      let lineProj: string | null = null;
+      if (explicitProject === null) {
+        const hit = tracker.observeEntry(parsed);
+        const picked = pickLineProject(hit);
+        if (picked) {
+          lastSeenProject = picked;
+          lineProj = picked;
+        }
+      }
+      const msg = parsed.message as Record<string, unknown> | undefined;
+      const usage = msg?.usage as Record<string, unknown> | undefined;
+      if (!usage || typeof usage !== "object") return;
+      const tsMs = parseTimestampMs(parsed.timestamp);
+      if (tsMs === undefined) return;
 
-    const messageId = typeof msg?.id === "string" && msg.id.length > 0 ? msg.id : undefined;
-    const reqId = typeof parsed.requestId === "string" ? parsed.requestId : "";
-    const dedupeKey = messageId !== undefined ? `${messageId}:${reqId}` : undefined;
-    const model = typeof msg?.model === "string" && msg.model.trim() !== "" ? msg.model.trim() : null;
-    const cwdProj = projectFromCwdSafe(parsed.cwd);
+      const messageId = typeof msg?.id === "string" && msg.id.length > 0 ? msg.id : undefined;
+      const reqId = typeof parsed.requestId === "string" ? parsed.requestId : "";
+      const dedupeKey = messageId !== undefined ? `${messageId}:${reqId}` : undefined;
+      const model = typeof msg?.model === "string" && msg.model.trim() !== "" ? msg.model.trim() : null;
+      const cwdProj = projectFromCwdSafe(parsed.cwd);
+      if (cwdProj) lastSeenProject = cwdProj;
+      const turnProj = cwdProj ?? explicitProject ?? lineProj ?? lastSeenProject;
 
-    const rec: ClaudeRec = {
-      tsMs,
-      model,
-      inputTokens: nonNegInt(usage.input_tokens),
-      outputTokens: nonNegInt(usage.output_tokens),
-      cacheReadTokens: nonNegInt(usage.cache_read_input_tokens),
-      cacheWriteTokens: nonNegInt(usage.cache_creation_input_tokens),
-      project: cwdProj ?? fileProject,
-      keySuffix: dedupeKey ?? `i:${fallbackIdx++}`,
-    };
+      const rec: ClaudeRec = {
+        tsMs,
+        model,
+        inputTokens: nonNegInt(usage.input_tokens),
+        outputTokens: nonNegInt(usage.output_tokens),
+        cacheReadTokens: nonNegInt(usage.cache_read_input_tokens),
+        cacheWriteTokens: nonNegInt(usage.cache_creation_input_tokens),
+        project: turnProj,
+        keySuffix: dedupeKey ?? `i:${fallbackIdx++}`,
+      };
 
-    const seenAt = dedupeKey !== undefined ? byMessage.get(dedupeKey) : undefined;
-    if (seenAt !== undefined) {
-      rec.project = cwdProj ?? recs[seenAt]!.project ?? fileProject;
-      recs[seenAt] = rec;
-    } else {
-      if (dedupeKey !== undefined) byMessage.set(dedupeKey, recs.length);
-      recs.push(rec);
-    }
-  }
-
-  const cutoff = effectiveCutoffMs(input, "claude");
-  const out: HistoricalUsageEvent[] = [];
-  for (const r of recs) {
-    if (cutoff !== undefined && r.tsMs >= cutoff) continue;
-    const ev = makeEvent({
-      tsMs: r.tsMs,
-      provider: "claude",
-      identity: input.identity,
-      model: r.model,
-      inputTokens: r.inputTokens,
-      outputTokens: r.outputTokens,
-      cacheReadTokens: r.cacheReadTokens,
-      cacheWriteTokens: r.cacheWriteTokens,
-      sessionKey: input.sessionId || null,
-      client: "claude",
-      project: r.project,
-      historicalKey: `tr:claude:${input.identity}:${input.sessionId}:${r.keySuffix}`,
-    });
-    if (ev) out.push(ev);
-  }
-  return out;
+      const seenAt = dedupeKey !== undefined ? byMessage.get(dedupeKey) : undefined;
+      if (seenAt !== undefined) {
+        rec.project = cwdProj ?? lineProj ?? recs[seenAt]!.project ?? explicitProject ?? lastSeenProject;
+        recs[seenAt] = rec;
+      } else {
+        if (dedupeKey !== undefined) byMessage.set(dedupeKey, recs.length);
+        recs.push(rec);
+      }
+    },
+    finish(): HistoricalUsageEvent[] {
+      const fallbackProject = explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
+      const cutoff = effectiveCutoffMs(input, "claude");
+      const out: HistoricalUsageEvent[] = [];
+      for (const r of recs) {
+        if (cutoff !== undefined && r.tsMs >= cutoff) continue;
+        const ev = makeEvent({
+          tsMs: r.tsMs,
+          provider: "claude",
+          identity: input.identity,
+          model: r.model,
+          inputTokens: r.inputTokens,
+          outputTokens: r.outputTokens,
+          cacheReadTokens: r.cacheReadTokens,
+          cacheWriteTokens: r.cacheWriteTokens,
+          sessionKey: input.sessionId || null,
+          client: "claude",
+          project: r.project ?? fallbackProject,
+          historicalKey: `tr:claude:${input.identity}:${input.sessionId}:${r.keySuffix}`,
+        });
+        if (ev) out.push(ev);
+      }
+      return out;
+    },
+  };
 }
 
-function extractCodex(input: TranscriptExtractInput, fileProject: string | null): HistoricalUsageEvent[] {
+function createCodexExtractor(
+  input: TranscriptStreamExtractInput,
+  explicitProject: string | null,
+): HistoricalTranscriptExtractor {
   const cutoff = effectiveCutoffMs(input, "codex");
   const out: HistoricalUsageEvent[] = [];
+  const tracker = new TranscriptProjectTracker();
   let model: string | null = null;
-  let currentProject: string | null = fileProject;
+  let currentProject: string | null = explicitProject;
   let lastTotalSig: string | undefined;
   let idx = 0;
 
-  for (const line of input.text.split("\n")) {
-    if (!line.includes("token_count") && !line.includes("turn_context") && !line.includes("session_meta")) continue;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const payload = parsed.payload as Record<string, unknown> | undefined;
-    if (!payload || typeof payload !== "object") continue;
-
-    if (parsed.type === "session_meta") {
-      const p = projectFromCwdSafe(payload.cwd);
-      if (p) currentProject = p;
-      continue;
-    }
-    if (parsed.type === "turn_context") {
-      const p = projectFromCwdSafe(payload.cwd);
-      if (p) currentProject = p;
-      if (typeof payload.model === "string" && payload.model.trim() !== "") model = payload.model.trim();
-      continue;
-    }
-    if (parsed.type === "event_msg" && payload.type === "token_count") {
-      const info = payload.info as Record<string, unknown> | undefined;
-      const usage = info?.last_token_usage as Record<string, unknown> | undefined;
-      if (!usage || typeof usage !== "object") continue;
-      // Codex can emit repeated token_count heartbeats with unchanged total_token_usage.
-      const total = info?.total_token_usage as Record<string, unknown> | undefined;
-      if (total && typeof total === "object") {
-        const sig = `${nonNegInt(total.input_tokens)}:${nonNegInt(total.cached_input_tokens)}:${nonNegInt(total.output_tokens)}`;
-        if (sig === lastTotalSig) continue;
-        lastTotalSig = sig;
+  return {
+    pushLine(line: string): void {
+      const relevant = line.includes("token_count") || line.includes("turn_context") || line.includes("session_meta");
+      if (!relevant) {
+        if (explicitProject === null && lineMayContainProject(line)) {
+          const lineProj = pickLineProject(tracker.observeLine(line));
+          if (lineProj) currentProject = lineProj;
+        }
+        return;
       }
-      const tsMs = parseTimestampMs(parsed.timestamp);
-      if (tsMs === undefined) continue;
-      const eventIdx = idx++;
-      if (cutoff !== undefined && tsMs >= cutoff) continue;
+      let parsed: Record<string, unknown>;
+      try {
+        const raw = JSON.parse(line);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+        parsed = raw as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (explicitProject === null) {
+        const lineProj = pickLineProject(tracker.observeEntry(parsed));
+        if (lineProj) currentProject = lineProj;
+      }
+      const payload = parsed.payload as Record<string, unknown> | undefined;
+      if (!payload || typeof payload !== "object") return;
 
-      const rawInput = nonNegInt(usage.input_tokens);
-      const cached = Math.min(nonNegInt(usage.cached_input_tokens), rawInput);
-      const cacheWrite = Math.min(nonNegInt(usage.cache_write_input_tokens), rawInput - cached);
-      const uncachedInput = Math.max(0, rawInput - cached - cacheWrite);
-      const output = nonNegInt(usage.output_tokens);
+      if (parsed.type === "session_meta") {
+        const p = projectFromCwdSafe(payload.cwd);
+        if (p) currentProject = p;
+        return;
+      }
+      if (parsed.type === "turn_context") {
+        const p = projectFromCwdSafe(payload.cwd);
+        if (p) currentProject = p;
+        if (typeof payload.model === "string" && payload.model.trim() !== "") model = payload.model.trim();
+        return;
+      }
+      if (parsed.type === "event_msg" && payload.type === "token_count") {
+        const info = payload.info as Record<string, unknown> | undefined;
+        const usage = info?.last_token_usage as Record<string, unknown> | undefined;
+        if (!usage || typeof usage !== "object") return;
+        // Codex can emit repeated token_count heartbeats with unchanged total_token_usage.
+        const total = info?.total_token_usage as Record<string, unknown> | undefined;
+        if (total && typeof total === "object") {
+          const sig = `${nonNegInt(total.input_tokens)}:${nonNegInt(total.cached_input_tokens)}:${nonNegInt(total.output_tokens)}`;
+          if (sig === lastTotalSig) return;
+          lastTotalSig = sig;
+        }
+        const tsMs = parseTimestampMs(parsed.timestamp);
+        if (tsMs === undefined) return;
+        const eventIdx = idx++;
+        if (cutoff !== undefined && tsMs >= cutoff) return;
+
+        const rawInput = nonNegInt(usage.input_tokens);
+        const cached = Math.min(nonNegInt(usage.cached_input_tokens), rawInput);
+        const cacheWrite = Math.min(nonNegInt(usage.cache_write_input_tokens), rawInput - cached);
+        const uncachedInput = Math.max(0, rawInput - cached - cacheWrite);
+        const output = nonNegInt(usage.output_tokens);
+
+        const ev = makeEvent({
+          tsMs,
+          provider: "codex",
+          identity: input.identity,
+          model,
+          inputTokens: uncachedInput,
+          outputTokens: output,
+          cacheReadTokens: cached,
+          cacheWriteTokens: cacheWrite,
+          sessionKey: input.sessionId || null,
+          client: "codex",
+          project: currentProject,
+          historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
+        });
+        if (ev) out.push(ev);
+      }
+    },
+    finish(): HistoricalUsageEvent[] {
+      const fallbackProject = explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? currentProject ?? null;
+      if (fallbackProject !== null) {
+        for (const ev of out) {
+          if (ev.project === null) ev.project = fallbackProject;
+        }
+      }
+      return out;
+    },
+  };
+}
+
+function createKimiExtractor(
+  input: TranscriptStreamExtractInput,
+  explicitProject: string | null,
+): HistoricalTranscriptExtractor {
+  const stepTracker = createKimiStepTracker();
+  const projectTracker = new TranscriptProjectTracker();
+  let model: string | null = "kimi-for-coding";
+  let foundModel = false;
+
+  return {
+    pushLine(line: string): void {
+      stepTracker.pushLine(line);
+      if (explicitProject === null && lineMayContainProject(line)) {
+        projectTracker.observeLine(line);
+      }
+      if (!foundModel && line.includes('"model"')) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const m =
+            (typeof parsed.model === "string" && parsed.model) ||
+            (typeof (parsed.event as Record<string, unknown> | undefined)?.model === "string" &&
+              String((parsed.event as Record<string, unknown>).model));
+          if (m && m.trim() !== "") {
+            model = m.trim();
+            foundModel = true;
+          }
+        } catch {
+          // Ignore malformed JSON line.
+        }
+      }
+    },
+    finish(): HistoricalUsageEvent[] {
+      const steps = stepTracker.finish();
+      if (!steps || steps.length === 0) return [];
+      const fileProject = explicitProject ?? projectTracker.resolve({ allowPlurality: true }) ?? null;
+      const cutoff = effectiveCutoffMs(input, "kimi");
+      const out: HistoricalUsageEvent[] = [];
+      for (const step of steps) {
+        if (!step.counts || !Number.isFinite(step.end)) continue;
+        if (cutoff !== undefined && step.end >= cutoff) continue;
+        const ev = makeEvent({
+          tsMs: step.end,
+          provider: "kimi",
+          identity: input.identity,
+          model,
+          inputTokens: step.counts.inputTokens,
+          outputTokens: step.counts.outputTokens,
+          cacheReadTokens: step.counts.cacheReadTokens,
+          cacheWriteTokens: step.counts.cacheWriteTokens,
+          sessionKey: input.sessionId || null,
+          client: "kimi",
+          project: fileProject,
+          historicalKey: `tr:kimi:${input.identity}:${input.sessionId}:${step.start}:${step.end}`,
+        });
+        if (ev) out.push(ev);
+      }
+      return out;
+    },
+  };
+}
+
+function createPiExtractor(
+  input: TranscriptStreamExtractInput,
+  explicitProject: string | null,
+): HistoricalTranscriptExtractor {
+  const out: HistoricalUsageEvent[] = [];
+  const seen = new Set<string>();
+  const tracker = new TranscriptProjectTracker();
+  let lastSeenProject: string | null = null;
+  let idx = 0;
+
+  return {
+    pushLine(line: string): void {
+      if (!line.trim()) return;
+      let entry: Record<string, unknown>;
+      try {
+        const raw = JSON.parse(line);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+        entry = raw as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      let lineProj: string | null = null;
+      if (explicitProject === null) {
+        const picked = pickLineProject(tracker.observeEntry(entry));
+        if (picked) {
+          lastSeenProject = picked;
+          lineProj = picked;
+        }
+      }
+      if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return;
+      const msg = entry.message as Record<string, unknown>;
+      if (msg.role !== "assistant") return;
+
+      const rawProvider = typeof msg.provider === "string" ? msg.provider.trim().toLowerCase() : "";
+      // Skip native CLI adapters whose turns are already recorded in claude/codex transcripts.
+      if (rawProvider === "claude-cli" || rawProvider === "codex-cli" || rawProvider === "party-cli") return;
+      const provider = canonicalGatewayProvider(rawProvider);
+      if (!provider) return;
+
+      const tsMs = parseTimestampMs(entry.timestamp);
+      if (tsMs === undefined) return;
+      const model = typeof msg.model === "string" && msg.model.trim() !== "" ? msg.model.trim() : null;
+      const id = typeof entry.id === "string" ? entry.id : "";
+      const dedupeKey = `${id}\u0000${entry.timestamp}\u0000${rawProvider}\u0000${model ?? ""}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+
+      const eventIdx = idx++;
+      const cutoff = effectiveCutoffMs(input, provider);
+      if (cutoff !== undefined && tsMs >= cutoff) return;
+
+      const usage = msg.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : {};
+      const costObj = usage.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>) : {};
+      const recordedCost = typeof costObj.total === "number" && Number.isFinite(costObj.total) && costObj.total > 0 ? costObj.total : null;
 
       const ev = makeEvent({
         tsMs,
-        provider: "codex",
+        provider,
         identity: input.identity,
         model,
-        inputTokens: uncachedInput,
-        outputTokens: output,
-        cacheReadTokens: cached,
-        cacheWriteTokens: cacheWrite,
+        inputTokens: nonNegInt(usage.input),
+        outputTokens: nonNegInt(usage.output),
+        cacheReadTokens: nonNegInt(usage.cacheRead),
+        cacheWriteTokens: nonNegInt(usage.cacheWrite),
         sessionKey: input.sessionId || null,
-        client: "codex",
-        project: currentProject,
-        historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
+        client: "pi",
+        project: explicitProject ?? lineProj ?? lastSeenProject,
+        historicalKey: `tr:pi:${provider}:${input.identity}:${id || `${input.sessionId}:${eventIdx}`}`,
+        explicitCost: recordedCost,
       });
       if (ev) out.push(ev);
-    }
-  }
-  return out;
-}
-
-function extractKimi(input: TranscriptExtractInput, fileProject: string | null): HistoricalUsageEvent[] {
-  const lines = input.text.split("\n");
-  const steps = kimiSteps(lines);
-  if (!steps || steps.length === 0) return [];
-
-  let model: string | null = "kimi-for-coding";
-  for (const line of lines) {
-    if (!line.includes('"model"')) continue;
-    try {
-      const parsed = JSON.parse(line) as Record<string, unknown>;
-      const m =
-        (typeof parsed.model === "string" && parsed.model) ||
-        (typeof (parsed.event as Record<string, unknown> | undefined)?.model === "string" &&
-          String((parsed.event as Record<string, unknown>).model));
-      if (m && m.trim() !== "") {
-        model = m.trim();
-        break;
+    },
+    finish(): HistoricalUsageEvent[] {
+      const fallbackProject = explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
+      if (fallbackProject !== null) {
+        for (const ev of out) {
+          if (ev.project === null) ev.project = fallbackProject;
+        }
       }
-    } catch {
-      continue;
-    }
-  }
-
-  const cutoff = effectiveCutoffMs(input, "kimi");
-  const out: HistoricalUsageEvent[] = [];
-  for (const step of steps) {
-    if (!step.counts || !Number.isFinite(step.end)) continue;
-    if (cutoff !== undefined && step.end >= cutoff) continue;
-    const ev = makeEvent({
-      tsMs: step.end,
-      provider: "kimi",
-      identity: input.identity,
-      model,
-      inputTokens: step.counts.inputTokens,
-      outputTokens: step.counts.outputTokens,
-      cacheReadTokens: step.counts.cacheReadTokens,
-      cacheWriteTokens: step.counts.cacheWriteTokens,
-      sessionKey: input.sessionId || null,
-      client: "kimi",
-      project: fileProject,
-      historicalKey: `tr:kimi:${input.identity}:${input.sessionId}:${step.start}:${step.end}`,
-    });
-    if (ev) out.push(ev);
-  }
-  return out;
+      return out;
+    },
+  };
 }
 
-function extractPi(input: TranscriptExtractInput, fileProject: string | null): HistoricalUsageEvent[] {
-  const out: HistoricalUsageEvent[] = [];
-  const seen = new Set<string>();
-  let idx = 0;
-
-  for (const line of input.text.split("\n")) {
-    if (!line.trim()) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
-    const msg = entry.message as Record<string, unknown>;
-    if (msg.role !== "assistant") continue;
-
-    const rawProvider = typeof msg.provider === "string" ? msg.provider.trim().toLowerCase() : "";
-    // Skip native CLI adapters whose turns are already recorded in claude/codex transcripts.
-    if (rawProvider === "claude-cli" || rawProvider === "codex-cli" || rawProvider === "party-cli") continue;
-    const provider = canonicalGatewayProvider(rawProvider);
-    if (!provider) continue;
-
-    const tsMs = parseTimestampMs(entry.timestamp);
-    if (tsMs === undefined) continue;
-    const model = typeof msg.model === "string" && msg.model.trim() !== "" ? msg.model.trim() : null;
-    const id = typeof entry.id === "string" ? entry.id : "";
-    const dedupeKey = `${id}\u0000${entry.timestamp}\u0000${rawProvider}\u0000${model ?? ""}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-
-    const eventIdx = idx++;
-    const cutoff = effectiveCutoffMs(input, provider);
-    if (cutoff !== undefined && tsMs >= cutoff) continue;
-
-    const usage = msg.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : {};
-    const costObj = usage.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>) : {};
-    const recordedCost = typeof costObj.total === "number" && Number.isFinite(costObj.total) && costObj.total > 0 ? costObj.total : null;
-
-    const ev = makeEvent({
-      tsMs,
-      provider,
-      identity: input.identity,
-      model,
-      inputTokens: nonNegInt(usage.input),
-      outputTokens: nonNegInt(usage.output),
-      cacheReadTokens: nonNegInt(usage.cacheRead),
-      cacheWriteTokens: nonNegInt(usage.cacheWrite),
-      sessionKey: input.sessionId || null,
-      client: "pi",
-      project: fileProject,
-      historicalKey: `tr:pi:${provider}:${input.identity}:${id || `${input.sessionId}:${eventIdx}`}`,
-      explicitCost: recordedCost,
-    });
-    if (ev) out.push(ev);
-  }
-  return out;
-}
-
-function extractGenericJsonl(
+function createGenericJsonlExtractor(
   provider: GatewayProvider,
-  input: TranscriptExtractInput,
-  fileProject: string | null,
-): HistoricalUsageEvent[] {
+  input: TranscriptStreamExtractInput,
+  explicitProject: string | null,
+): HistoricalTranscriptExtractor {
   const cutoff = effectiveCutoffMs(input, provider);
   const out: HistoricalUsageEvent[] = [];
+  const tracker = new TranscriptProjectTracker();
+  let lastSeenProject: string | null = null;
   let idx = 0;
 
-  for (const line of input.text.split("\n")) {
-    if (!line.includes("usage")) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const tsMs = parseTimestampMs(entry.timestamp ?? entry.ts ?? entry.time);
-    if (tsMs === undefined) continue;
-    const msg = entry.message && typeof entry.message === "object" ? (entry.message as Record<string, unknown>) : undefined;
-    const usageMeta = (entry.usageMetadata ?? msg?.usageMetadata) as Record<string, unknown> | undefined;
-    const usage = (entry.usage ?? msg?.usage) as Record<string, unknown> | undefined;
-    if (!usageMeta && !usage) continue;
+  return {
+    pushLine(line: string): void {
+      if (!line.includes("usage")) {
+        if (explicitProject === null && lineMayContainProject(line)) {
+          const picked = pickLineProject(tracker.observeLine(line));
+          if (picked) lastSeenProject = picked;
+        }
+        return;
+      }
+      let entry: Record<string, unknown>;
+      try {
+        const raw = JSON.parse(line);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+        entry = raw as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      let lineProj: string | null = null;
+      if (explicitProject === null) {
+        const picked = pickLineProject(tracker.observeEntry(entry));
+        if (picked) {
+          lastSeenProject = picked;
+          lineProj = picked;
+        }
+      }
+      const tsMs = parseTimestampMs(entry.timestamp ?? entry.ts ?? entry.time);
+      if (tsMs === undefined) return;
+      const msg = entry.message && typeof entry.message === "object" ? (entry.message as Record<string, unknown>) : undefined;
+      const usageMeta = (entry.usageMetadata ?? msg?.usageMetadata) as Record<string, unknown> | undefined;
+      const usage = (entry.usage ?? msg?.usage) as Record<string, unknown> | undefined;
+      if (!usageMeta && !usage) return;
 
-    const eventIdx = idx++;
-    const cutoff = effectiveCutoffMs(input, provider);
-    if (cutoff !== undefined && tsMs >= cutoff) continue;
+      const eventIdx = idx++;
+      if (cutoff !== undefined && tsMs >= cutoff) return;
 
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    if (usageMeta && typeof usageMeta === "object") {
-      const prompt = nonNegInt(usageMeta.promptTokenCount);
-      cacheReadTokens = Math.min(nonNegInt(usageMeta.cachedContentTokenCount), prompt);
-      inputTokens = Math.max(0, prompt - cacheReadTokens);
-      outputTokens = nonNegInt(usageMeta.candidatesTokenCount) + nonNegInt(usageMeta.thoughtsTokenCount);
-    } else if (usage && typeof usage === "object") {
-      inputTokens = nonNegInt(usage.input_tokens ?? usage.prompt_tokens);
-      outputTokens = nonNegInt(usage.output_tokens ?? usage.completion_tokens);
-      cacheReadTokens = nonNegInt(usage.cache_read_input_tokens ?? usage.cached_tokens);
-      cacheWriteTokens = nonNegInt(usage.cache_creation_input_tokens);
-    }
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheWriteTokens = 0;
+      if (usageMeta && typeof usageMeta === "object") {
+        const prompt = nonNegInt(usageMeta.promptTokenCount);
+        cacheReadTokens = Math.min(nonNegInt(usageMeta.cachedContentTokenCount), prompt);
+        inputTokens = Math.max(0, prompt - cacheReadTokens);
+        outputTokens = nonNegInt(usageMeta.candidatesTokenCount) + nonNegInt(usageMeta.thoughtsTokenCount);
+      } else if (usage && typeof usage === "object") {
+        inputTokens = nonNegInt(usage.input_tokens ?? usage.prompt_tokens);
+        outputTokens = nonNegInt(usage.output_tokens ?? usage.completion_tokens);
+        cacheReadTokens = nonNegInt(usage.cache_read_input_tokens ?? usage.cached_tokens);
+        cacheWriteTokens = nonNegInt(usage.cache_creation_input_tokens);
+      }
 
-    const model =
-      (typeof entry.model === "string" && entry.model.trim()) ||
-      (typeof msg?.model === "string" && msg.model.trim()) ||
-      null;
-    const cwdProj = projectFromCwdSafe(entry.cwd);
-    const ev = makeEvent({
-      tsMs,
-      provider,
-      identity: input.identity,
-      model,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      sessionKey: input.sessionId || null,
-      client: input.tool,
-      project: cwdProj ?? fileProject,
-      historicalKey: `tr:${provider}:${input.identity}:${input.sessionId}:${eventIdx}`,
-    });
-    if (ev) out.push(ev);
+      const model =
+        (typeof entry.model === "string" && entry.model.trim()) ||
+        (typeof msg?.model === "string" && msg.model.trim()) ||
+        null;
+      const cwdProj = projectFromCwdSafe(entry.cwd);
+      if (cwdProj) lastSeenProject = cwdProj;
+      const ev = makeEvent({
+        tsMs,
+        provider,
+        identity: input.identity,
+        model,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        sessionKey: input.sessionId || null,
+        client: input.tool,
+        project: cwdProj ?? explicitProject ?? lineProj ?? lastSeenProject,
+        historicalKey: `tr:${provider}:${input.identity}:${input.sessionId}:${eventIdx}`,
+      });
+      if (ev) out.push(ev);
+    },
+    finish(): HistoricalUsageEvent[] {
+      const fallbackProject = explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
+      if (fallbackProject !== null) {
+        for (const ev of out) {
+          if (ev.project === null) ev.project = fallbackProject;
+        }
+      }
+      return out;
+    },
+  };
+}
+
+/**
+ * Creates a streaming line-by-line extractor for one archived transcript file.
+ * Keeps memory bounded regardless of transcript byte size or part count.
+ */
+export function createHistoricalTranscriptExtractor(
+  input: TranscriptStreamExtractInput,
+): HistoricalTranscriptExtractor {
+  const explicitProject = resolveExplicitProject(input);
+  switch (input.tool) {
+    case "claude":
+      return createClaudeExtractor(input, explicitProject);
+    case "codex":
+      return createCodexExtractor(input, explicitProject);
+    case "kimi":
+      return createKimiExtractor(input, explicitProject);
+    case "pi":
+      return createPiExtractor(input, explicitProject);
+    case "gemini":
+      return createGenericJsonlExtractor("gemini", input, explicitProject);
+    case "subq":
+      return createGenericJsonlExtractor("subq", input, explicitProject);
+    default:
+      return { pushLine: () => {}, finish: () => [] };
   }
-  return out;
 }
 
 /**
@@ -527,23 +711,11 @@ function extractGenericJsonl(
  * archived transcript file. Pure function (no DB or filesystem I/O).
  */
 export function extractHistoricalTranscriptEvents(input: TranscriptExtractInput): HistoricalUsageEvent[] {
-  const fileProject = resolveFileProject(input);
-  switch (input.tool) {
-    case "claude":
-      return extractClaude(input, fileProject);
-    case "codex":
-      return extractCodex(input, fileProject);
-    case "kimi":
-      return extractKimi(input, fileProject);
-    case "pi":
-      return extractPi(input, fileProject);
-    case "gemini":
-      return extractGenericJsonl("gemini", input, fileProject);
-    case "subq":
-      return extractGenericJsonl("subq", input, fileProject);
-    default:
-      return [];
+  const extractor = createHistoricalTranscriptExtractor(input);
+  for (const line of input.text.split("\n")) {
+    extractor.pushLine(line);
   }
+  return extractor.finish();
 }
 
 export interface HistoricalTranscriptTotal {
@@ -562,6 +734,8 @@ export interface ExtractHistoricalHistoryOptions {
   transcriptTotals?: readonly HistoricalTranscriptTotal[];
   /** Optional per-`(provider\0identity)` live gateway first instant (ms since epoch) for zone-accurate day cutoffs. */
   liveFirstMsByKey?: ReadonlyMap<string, number>;
+  /** Optional per-provider pool-member live gateway first instant (ms since epoch) for pool transcript cutoffs. */
+  poolLiveFirstMsByProvider?: ReadonlyMap<GatewayProvider, number>;
 }
 
 interface UsageTotals {
@@ -785,6 +959,10 @@ export function extractHistoricalHistoryEvents(
   };
 
   const providerCutoffDay = (provider: GatewayProvider): string | undefined => {
+    const poolMs = opts.poolLiveFirstMsByProvider?.get(provider);
+    if (poolMs !== undefined && Number.isFinite(poolMs)) {
+      return dayInZoneSafe(poolMs, provZone.get(provider) ?? "UTC");
+    }
     const prefix = `${provider}\u0000`;
     if (opts.liveFirstMsByKey) {
       let minMs: number | undefined;

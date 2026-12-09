@@ -28,36 +28,66 @@ function stepCounts(value: unknown): UsageCounts | undefined {
   return { inputTokens: inputOther, outputTokens: output, cacheReadTokens: inputCacheRead ?? 0, cacheWriteTokens: inputCacheCreation };
 }
 
-/** Returns only timestamps and counters. An incomplete or failed step still blocks an ambiguous time match. */
-export function kimiSteps(lines: Iterable<string>): KimiStep[] | undefined {
+export interface KimiStepTracker {
+  pushLine(line: string): void;
+  finish(): KimiStep[] | undefined;
+}
+
+/** Streaming line-by-line accumulator for Kimi wire steps with bounded memory. */
+export function createKimiStepTracker(): KimiStepTracker {
   const open = new Map<string, number>();
   const result: KimiStep[] = [];
-  for (const line of lines) {
-    if (!line.includes('"step.begin"') && !line.includes('"step.end"')) continue;
-    let record: Record<string, unknown> | undefined;
-    try {
-      record = object(JSON.parse(line));
-    } catch {
-      return undefined;
-    }
-    if (record?.type !== "context.append_loop_event") continue;
-    const event = object(record.event);
-    if (event?.type !== "step.begin" && event?.type !== "step.end") continue;
-    if (!count(record.time) || record.time < 1_000_000_000_000 || typeof event.uuid !== "string") return undefined;
-    if (event.type === "step.begin") {
-      if (open.has(event.uuid)) return undefined;
-      open.set(event.uuid, record.time);
-      continue;
-    }
-    const start = open.get(event.uuid);
-    if (start === undefined || record.time < start) return undefined;
-    open.delete(event.uuid);
-    const failed = typeof event.finishReason === "string" && ["error", "aborted", "cancelled", "interrupted"].includes(event.finishReason);
-    const counts = typeof event.finishReason === "string" && !failed ? stepCounts(event.usage) : undefined;
-    result.push({ start, end: record.time, ...(counts ? { counts } : {}), ...(failed ? { failed: true as const } : {}) });
-  }
-  for (const start of open.values()) result.push({ start, end: Number.POSITIVE_INFINITY });
-  return result;
+  let invalid = false;
+
+  return {
+    pushLine(line: string): void {
+      if (invalid) return;
+      if (!line.includes('"step.begin"') && !line.includes('"step.end"')) return;
+      let record: Record<string, unknown> | undefined;
+      try {
+        record = object(JSON.parse(line));
+      } catch {
+        invalid = true;
+        return;
+      }
+      if (record?.type !== "context.append_loop_event") return;
+      const event = object(record.event);
+      if (event?.type !== "step.begin" && event?.type !== "step.end") return;
+      if (!count(record.time) || record.time < 1_000_000_000_000 || typeof event.uuid !== "string") {
+        invalid = true;
+        return;
+      }
+      if (event.type === "step.begin") {
+        if (open.has(event.uuid)) {
+          invalid = true;
+          return;
+        }
+        open.set(event.uuid, record.time);
+        return;
+      }
+      const start = open.get(event.uuid);
+      if (start === undefined || record.time < start) {
+        invalid = true;
+        return;
+      }
+      open.delete(event.uuid);
+      const failed = typeof event.finishReason === "string" && ["error", "aborted", "cancelled", "interrupted"].includes(event.finishReason);
+      const counts = typeof event.finishReason === "string" && !failed ? stepCounts(event.usage) : undefined;
+      result.push({ start, end: record.time, ...(counts ? { counts } : {}), ...(failed ? { failed: true as const } : {}) });
+    },
+    finish(): KimiStep[] | undefined {
+      if (invalid) return undefined;
+      for (const start of open.values()) result.push({ start, end: Number.POSITIVE_INFINITY });
+      return result;
+    },
+  };
+}
+
+/** Returns only timestamps and counters. An incomplete or failed step still blocks an ambiguous time match. */
+export function kimiSteps(lines: Iterable<string>): KimiStep[] | undefined {
+  const tracker = createKimiStepTracker();
+  for (const line of lines) tracker.pushLine(line);
+  return tracker.finish();
 }
 
 /** Must cover the whole gateway request. A small clock allowance covers clocks on different nodes. */

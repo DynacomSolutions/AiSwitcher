@@ -157,6 +157,35 @@ describe("classifyTranscript", () => {
     expect(detectProjectFromTranscriptBytes("gemini", repoPayload)).toBe("acme/widget");
   });
 
+  test("detectProjectFromTranscriptBytes strips trailing prose punctuation from repo paths and reads Claude tool_use blocks", () => {
+    const enc = new TextEncoder();
+    const cases: Array<[string, string]> = [
+      ["Check /srv/repositories/Acme/Ergon.", "acme/ergon"],
+      ["Check /srv/repositories/Acme/Beacon.,;:", "acme/beacon"],
+      ["See (/srv/repositories/Acme/Widget).", "acme/widget"],
+      ["Link [/srv/repositories/Acme/Portal]", "acme/portal"],
+      ["Repo /srv/repositories/Acme/My.Repo.", "acme/my.repo"],
+      ["Dot repo /srv/repositories/Acme/.cluster.", "acme/.cluster"],
+    ];
+    for (const [text, expected] of cases) {
+      const payload = enc.encode(`${JSON.stringify({ content: text })}\n`);
+      expect(detectProjectFromTranscriptBytes("claude", payload)).toBe(expected);
+    }
+
+    const claudeToolUse = enc.encode(
+      `${JSON.stringify({
+        type: "assistant",
+        cwd: "/srv/repositories/Acme",
+        message: {
+          content: [
+            { type: "tool_use", id: "t1", name: "Read", input: { file_path: "/srv/repositories/Acme/Ergon/src/index.ts" } },
+          ],
+        },
+      })}\n`,
+    );
+    expect(detectProjectFromTranscriptBytes("claude", claudeToolUse)).toBe("acme/ergon");
+  });
+
   test("leaves out other files, hidden paths and database tools", () => {
     expect(classifyTranscript("claude/alpha/history.jsonl")).toBeUndefined();
     expect(classifyTranscript("claude/alpha/projects/key/notes/readme.jsonl")).toBeUndefined();

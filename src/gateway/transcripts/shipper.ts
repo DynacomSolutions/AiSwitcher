@@ -157,8 +157,25 @@ function eventTimeOf(lines: string[]): number | null {
 
 const TRANSCRIPT_CWD_KEYS = ["cwd", "workingDirectory", "working_directory", "workdir", "workDir", "workspace", "workspacePath", "projectRoot", "repoRoot"] as const;
 const TRANSCRIPT_NESTED_KEYS = ["payload", "info", "meta", "metadata", "session", "context", "environment", "event"] as const;
-const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory"] as const;
-const CANONICAL_REPO_PATH_RE = /\/(?:\.worktrees\/[^./\s"'<>()`]+\/[^/\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*|repositories\/[^./\s"'<>()`]+\/\.?[A-Za-z0-9_-][^/\s"'<>()`]*)/g;
+const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory", "notebook_path", "workdir", "workDir", "target_file"] as const;
+export const CANONICAL_REPO_PATH_RE = /\/(?:\.worktrees\/[^./\s"'<>()[\]`,;:]+\/[^/\s"'<>()[\]`,;:]+\/\.?[A-Za-z0-9_-][^/\s"'<>()[\]`,;:]*|repositories\/[^./\s"'<>()[\]`,;:]+\/\.?[A-Za-z0-9_-][^/\s"'<>()[\]`,;:]*)/g;
+
+/** Strips trailing prose punctuation (`.`, `,`, `;`, `:`, `)`, `]`, `'`, `"`) from an extracted repo path or label. */
+export function stripTrailingRepoPunctuation(raw: string): string {
+  return raw.replace(/[.,;:)\]'"]+$/u, "");
+}
+
+/** Extracts normalized `org/repo` labels from canonical repository/worktree paths embedded in text. */
+export function extractCanonicalRepoProjects(rawText: string): string[] {
+  if (!rawText.includes("/repositories/") && !rawText.includes("/.worktrees/")) return [];
+  const out: string[] = [];
+  for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
+    const cleaned = stripTrailingRepoPunctuation(m[0]);
+    const p = validProjectLabel(projectFromCwd(cleaned));
+    if (p) out.push(p);
+  }
+  return out;
+}
 
 function unquoteArgValue(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -178,41 +195,91 @@ function projectFromStructuredEntry(obj: Record<string, unknown>): string | unde
   for (const key of TRANSCRIPT_CWD_KEYS) {
     const val = obj[key];
     if (typeof val !== "string" || !val.startsWith("/")) continue;
-    const p = validProjectLabel(projectFromCwd(val));
+    const p = validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(val)));
     if (p) return p;
   }
   if (typeof obj.project === "string") {
-    const p = obj.project.startsWith("/") ? validProjectLabel(projectFromCwd(obj.project)) : validProjectLabel(obj.project);
+    const cleaned = stripTrailingRepoPunctuation(obj.project);
+    const p = cleaned.startsWith("/") ? validProjectLabel(projectFromCwd(cleaned)) : validProjectLabel(cleaned);
     if (p) return p;
   }
   return undefined;
 }
 
-function collectToolCallPaths(tc: unknown, toolCallCounts: Map<string, number>): void {
-  if (!tc || typeof tc !== "object") return;
-  const obj = tc as { args?: unknown; arguments?: unknown; function?: { arguments?: unknown } };
-  let argsObj: Record<string, unknown> | undefined;
-  if (obj.args && typeof obj.args === "object" && !Array.isArray(obj.args)) {
-    argsObj = obj.args as Record<string, unknown>;
-  } else {
-    const rawArgs = obj.arguments ?? obj.function?.arguments;
-    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
-      argsObj = rawArgs as Record<string, unknown>;
-    } else if (typeof rawArgs === "string" && rawArgs.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(rawArgs);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) argsObj = parsed as Record<string, unknown>;
-      } catch {
-        // Ignore malformed JSON arguments.
-      }
-    }
-  }
-  if (!argsObj) return;
+function recordProjectHit(counts: Map<string, number>, list: string[], project: string): void {
+  counts.set(project, (counts.get(project) ?? 0) + 1);
+  list.push(project);
+}
+
+function collectToolArgsObject(
+  argsObj: Record<string, unknown>,
+  toolCallCounts: Map<string, number>,
+  lineToolProjects: string[],
+): void {
+  const checkedPathKeys = new Set<string>();
   for (const k of TOOL_PATH_ARG_KEYS) {
+    checkedPathKeys.add(k);
     const pth = unquoteArgValue(argsObj[k]);
     if (!pth) continue;
-    const p = validProjectLabel(projectFromCwd(pth));
-    if (p) toolCallCounts.set(p, (toolCallCounts.get(p) ?? 0) + 1);
+    const p = validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(pth)));
+    if (p) recordProjectHit(toolCallCounts, lineToolProjects, p);
+  }
+  for (const [k, val] of Object.entries(argsObj)) {
+    if (checkedPathKeys.has(k) || typeof val !== "string" || val.length === 0) continue;
+    for (const p of extractCanonicalRepoProjects(val)) {
+      recordProjectHit(toolCallCounts, lineToolProjects, p);
+    }
+  }
+}
+
+function parseArgsRecord(rawArgs: unknown): Record<string, unknown> | undefined {
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, unknown>;
+  }
+  if (typeof rawArgs === "string" && rawArgs.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {
+      // Ignore malformed JSON arguments.
+    }
+  }
+  return undefined;
+}
+
+function collectToolCallPaths(
+  tc: unknown,
+  toolCallCounts: Map<string, number>,
+  lineToolProjects: string[],
+): void {
+  if (!tc || typeof tc !== "object") return;
+  const obj = tc as { args?: unknown; arguments?: unknown; input?: unknown; function?: { arguments?: unknown } };
+  const argsObj =
+    parseArgsRecord(obj.args) ??
+    parseArgsRecord(obj.input) ??
+    parseArgsRecord(obj.arguments) ??
+    parseArgsRecord(obj.function?.arguments);
+  if (argsObj) {
+    collectToolArgsObject(argsObj, toolCallCounts, lineToolProjects);
+  } else if (typeof obj.input === "string") {
+    for (const p of extractCanonicalRepoProjects(obj.input)) {
+      recordProjectHit(toolCallCounts, lineToolProjects, p);
+    }
+  }
+}
+
+function collectContentBlockToolUses(
+  raw: unknown,
+  toolCallCounts: Map<string, number>,
+  lineToolProjects: string[],
+): void {
+  if (!Array.isArray(raw)) return;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { type?: unknown; input?: unknown };
+    if (rec.type === "tool_use" && rec.input !== undefined) {
+      collectToolCallPaths({ input: rec.input }, toolCallCounts, lineToolProjects);
+    }
   }
 }
 
@@ -232,61 +299,93 @@ function textStringsFromCandidate(raw: unknown): string[] {
   return out;
 }
 
-/**
- * Extracts a lower-case `org/repo` project label from the plaintext bytes of a transcript part, or undefined.
- * Priority: structured `cwd`/`project` fields, `agentsMdFiles` repo paths, explicit workspace headers (`Working directory:`,
- * `Active Workspaces:`, `Workspace Path:`, `<cwd>`), and canonical repository paths in `tool_calls` args or unambiguous `content` paths.
- */
-export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Array): string | undefined {
-  if (plain.byteLength === 0) return undefined;
-  const slice = plain.byteLength <= PROJECT_SCAN_BYTES ? plain : plain.subarray(0, PROJECT_SCAN_BYTES);
-  const lines = new TextDecoder().decode(slice).split("\n");
-  const toolCallCounts = new Map<string, number>();
-  const contentProjects = new Set<string>();
-  for (const line of lines) {
-    if (line.trim() === "") continue;
-    let entry: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(line);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      entry = parsed as Record<string, unknown>;
-    } catch {
-      continue;
+export interface TranscriptLineProjects {
+  directProject?: string;
+  toolProjects: string[];
+  contentProjects: string[];
+}
+
+function pickPlurality(
+  counts: ReadonlyMap<string, number>,
+  tieBreaker?: ReadonlyMap<string, number>,
+): string | undefined {
+  if (counts.size === 0) return undefined;
+  if (counts.size === 1) return counts.keys().next().value;
+  let bestCount = 0;
+  let leaders: string[] = [];
+  for (const [proj, count] of counts) {
+    if (count > bestCount) {
+      bestCount = count;
+      leaders = [proj];
+    } else if (count === bestCount) {
+      leaders.push(proj);
     }
-    const direct = projectFromStructuredEntry(entry);
-    if (direct) return direct;
-    if (entry.agentsMdFiles && typeof entry.agentsMdFiles === "object" && !Array.isArray(entry.agentsMdFiles)) {
-      for (const filePath of Object.keys(entry.agentsMdFiles as Record<string, unknown>)) {
-        if (!filePath.startsWith("/")) continue;
-        const p = validProjectLabel(projectFromCwd(filePath));
-        if (p) return p;
+  }
+  if (leaders.length === 1) return leaders[0];
+  if (tieBreaker && leaders.length > 1) {
+    let bestTie = -1;
+    let tieLeaders: string[] = [];
+    for (const proj of leaders) {
+      const score = tieBreaker.get(proj) ?? 0;
+      if (score > bestTie) {
+        bestTie = score;
+        tieLeaders = [proj];
+      } else if (score === bestTie) {
+        tieLeaders.push(proj);
       }
     }
-    for (const nk of TRANSCRIPT_NESTED_KEYS) {
-      const nested = entry[nk];
-      if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
-      const found = projectFromStructuredEntry(nested as Record<string, unknown>);
-      if (found) return found;
-    }
-    const msg = entry.message && typeof entry.message === "object" && !Array.isArray(entry.message) ? (entry.message as Record<string, unknown>) : undefined;
-    const ev = entry.event && typeof entry.event === "object" && !Array.isArray(entry.event) ? (entry.event as Record<string, unknown>) : undefined;
-    const textCandidates = [
-      entry.content,
-      entry.systemPrompt,
-      msg?.content,
-      (entry.payload as { content?: unknown } | undefined)?.content,
-      ev?.content,
-    ];
-    for (const candidate of textCandidates) {
-      for (const rawText of textStringsFromCandidate(candidate)) {
-        const fromHeader = metadataFromSystemText(rawText).project;
-        if (fromHeader) return fromHeader;
-        for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
-          const p = validProjectLabel(projectFromCwd(m[0]));
-          if (p) contentProjects.add(p);
+    if (tieLeaders.length === 1 && bestTie > 0) return tieLeaders[0];
+  }
+  return undefined;
+}
+
+/**
+ * Streaming project tracker over parsed JSONL transcript entries.
+ * Tracks structured `cwd`/`project` headers, `tool_use` / `tool_calls` repo paths, and canonical
+ * repository paths in text content across an entire transcript with bounded memory.
+ */
+export class TranscriptProjectTracker {
+  private directProject: string | undefined;
+  private readonly toolCallCounts = new Map<string, number>();
+  private readonly contentCounts = new Map<string, number>();
+
+  observeEntry(entry: Record<string, unknown>): TranscriptLineProjects {
+    const toolProjects: string[] = [];
+    const contentProjects: string[] = [];
+
+    let direct = projectFromStructuredEntry(entry);
+    if (!direct && entry.agentsMdFiles && typeof entry.agentsMdFiles === "object" && !Array.isArray(entry.agentsMdFiles)) {
+      for (const filePath of Object.keys(entry.agentsMdFiles as Record<string, unknown>)) {
+        if (!filePath.startsWith("/")) continue;
+        const p = validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(filePath)));
+        if (p) {
+          direct = p;
+          break;
         }
       }
     }
+    if (!direct) {
+      for (const nk of TRANSCRIPT_NESTED_KEYS) {
+        const nested = entry[nk];
+        if (!nested || typeof nested !== "object" || Array.isArray(nested)) continue;
+        const found = projectFromStructuredEntry(nested as Record<string, unknown>);
+        if (found) {
+          direct = found;
+          break;
+        }
+      }
+    }
+
+    const msg = entry.message && typeof entry.message === "object" && !Array.isArray(entry.message) ? (entry.message as Record<string, unknown>) : undefined;
+    const ev = entry.event && typeof entry.event === "object" && !Array.isArray(entry.event) ? (entry.event as Record<string, unknown>) : undefined;
+    const payload = entry.payload && typeof entry.payload === "object" && !Array.isArray(entry.payload) ? (entry.payload as Record<string, unknown>) : undefined;
+
+    // Anthropic `tool_use` content blocks (Claude transcripts).
+    collectContentBlockToolUses(entry.content, this.toolCallCounts, toolProjects);
+    collectContentBlockToolUses(msg?.content, this.toolCallCounts, toolProjects);
+    collectContentBlockToolUses(payload?.content, this.toolCallCounts, toolProjects);
+
+    // OpenAI / Kimi / Grok `tool_calls` arrays.
     const calls = Array.isArray(entry.tool_calls)
       ? entry.tool_calls
       : Array.isArray(msg?.tool_calls)
@@ -295,21 +394,91 @@ export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Arra
           ? ev.tool_calls
           : undefined;
     if (calls) {
-      for (const tc of calls) collectToolCallPaths(tc, toolCallCounts);
+      for (const tc of calls) collectToolCallPaths(tc, this.toolCallCounts, toolProjects);
+    }
+
+    // Codex `response_item` function_call / custom_tool_call payloads.
+    if (payload && (payload.type === "function_call" || payload.type === "custom_tool_call")) {
+      collectToolCallPaths(payload, this.toolCallCounts, toolProjects);
+    }
+
+    const textCandidates = [
+      entry.content,
+      entry.systemPrompt,
+      msg?.content,
+      payload?.content,
+      ev?.content,
+    ];
+    for (const candidate of textCandidates) {
+      for (const rawText of textStringsFromCandidate(candidate)) {
+        if (!direct) {
+          const fromHeader = metadataFromSystemText(rawText).project;
+          if (fromHeader) direct = fromHeader;
+        }
+        for (const p of extractCanonicalRepoProjects(rawText)) {
+          recordProjectHit(this.contentCounts, contentProjects, p);
+        }
+      }
+    }
+
+    if (direct && !this.directProject) this.directProject = direct;
+    return { ...(direct ? { directProject: direct } : {}), toolProjects, contentProjects };
+  }
+
+  observeLine(line: string): TranscriptLineProjects {
+    if (line.trim() === "") return { toolProjects: [], contentProjects: [] };
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { toolProjects: [], contentProjects: [] };
+      }
+      return this.observeEntry(parsed as Record<string, unknown>);
+    } catch {
+      return { toolProjects: [], contentProjects: [] };
     }
   }
-  if (toolCallCounts.size === 1) return [...toolCallCounts.keys()][0];
-  if (toolCallCounts.size > 1) {
-    let total = 0;
-    let best: [string, number] = ["", 0];
-    for (const [proj, count] of toolCallCounts) {
-      total += count;
-      if (count > best[1]) best = [proj, count];
+
+  resolve(opts?: { allowPlurality?: boolean }): string | undefined {
+    if (this.directProject) return this.directProject;
+    const allowPlurality = opts?.allowPlurality === true;
+    if (this.toolCallCounts.size > 0) {
+      if (allowPlurality) {
+        const leader = pickPlurality(this.toolCallCounts, this.contentCounts);
+        if (leader) return leader;
+      } else {
+        if (this.toolCallCounts.size === 1) return [...this.toolCallCounts.keys()][0];
+        let total = 0;
+        let best: [string, number] = ["", 0];
+        for (const [proj, count] of this.toolCallCounts) {
+          total += count;
+          if (count > best[1]) best = [proj, count];
+        }
+        if (best[1] * 2 > total) return best[0];
+      }
     }
-    if (best[1] * 2 > total) return best[0];
+    if (this.contentCounts.size === 1) return [...this.contentCounts.keys()][0];
+    if (allowPlurality && this.contentCounts.size > 1) {
+      return pickPlurality(this.contentCounts);
+    }
+    return undefined;
   }
-  if (contentProjects.size === 1) return [...contentProjects][0];
-  return undefined;
+}
+
+/**
+ * Extracts a lower-case `org/repo` project label from the plaintext bytes of a transcript part, or undefined.
+ * Priority: structured `cwd`/`project` fields, `agentsMdFiles` repo paths, explicit workspace headers (`Working directory:`,
+ * `Active Workspaces:`, `Workspace Path:`, `<cwd>`), and canonical repository paths in `tool_calls`/`tool_use` args or unambiguous `content` paths.
+ */
+export function detectProjectFromTranscriptBytes(_tool: string, plain: Uint8Array): string | undefined {
+  if (plain.byteLength === 0) return undefined;
+  const slice = plain.byteLength <= PROJECT_SCAN_BYTES ? plain : plain.subarray(0, PROJECT_SCAN_BYTES);
+  const lines = new TextDecoder().decode(slice).split("\n");
+  const tracker = new TranscriptProjectTracker();
+  for (const line of lines) {
+    const hit = tracker.observeLine(line);
+    if (hit.directProject) return hit.directProject;
+  }
+  return tracker.resolve({ allowPlurality: false });
 }
 
 export function eventTimes(text: string): { first: number | null; last: number | null } {

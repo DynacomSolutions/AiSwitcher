@@ -63,6 +63,7 @@ import usageHistoricalReconcileVersion0058 from "./migrations/0058_usage_histori
 import appConsumerBasalt0059 from "./migrations/0059_app_consumer_basalt.sql" with { type: "text" };
 import voiceAgentsRegistry0060 from "./migrations/0060_voice_agents_registry.sql" with { type: "text" };
 import usageHistoricalDailyTokensReconcile0061 from "./migrations/0061_usage_historical_daily_tokens_reconcile.sql" with { type: "text" };
+import usageHistoricalStreamReingest0062 from "./migrations/0062_usage_historical_stream_reingest.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -141,6 +142,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0059_app_consumer_basalt", sql: appConsumerBasalt0059 },
   { version: "0060_voice_agents_registry", sql: voiceAgentsRegistry0060 },
   { version: "0061_usage_historical_daily_tokens_reconcile", sql: usageHistoricalDailyTokensReconcile0061 },
+  { version: "0062_usage_historical_stream_reingest", sql: usageHistoricalStreamReingest0062 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
