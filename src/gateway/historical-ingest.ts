@@ -160,7 +160,14 @@ function resolveExplicitProject(input: TranscriptStreamExtractInput): string | n
 
 /** Fast check for whether an unparsed JSONL line could possibly contain a repo path or structured project field. */
 function lineMayContainProject(line: string): boolean {
-  return line.includes("repositories") || line.includes(".worktrees") || line.includes('"project"');
+  return (
+    line.includes("repositories") ||
+    line.includes(".worktrees") ||
+    line.includes('"project"') ||
+    line.includes("Repo:") ||
+    line.includes("Repository:") ||
+    line.includes("Project:")
+  );
 }
 
 function pickLineProject(hit: TranscriptLineProjects): string | undefined {
@@ -348,7 +355,8 @@ function createCodexExtractor(
   const out: HistoricalUsageEvent[] = [];
   const tracker = new TranscriptProjectTracker();
   let model: string | null = null;
-  let currentProject: string | null = explicitProject;
+  let cwdProject: string | null = null;
+  let lastSeenProject: string | null = null;
   let lastTotalSig: string | undefined;
   let idx = 0;
 
@@ -358,7 +366,7 @@ function createCodexExtractor(
       if (!relevant) {
         if (explicitProject === null && lineMayContainProject(line)) {
           const lineProj = pickLineProject(tracker.observeLine(line));
-          if (lineProj) currentProject = lineProj;
+          if (lineProj) lastSeenProject = lineProj;
         }
         return;
       }
@@ -372,19 +380,19 @@ function createCodexExtractor(
       }
       if (explicitProject === null) {
         const lineProj = pickLineProject(tracker.observeEntry(parsed));
-        if (lineProj) currentProject = lineProj;
+        if (lineProj) lastSeenProject = lineProj;
       }
       const payload = parsed.payload as Record<string, unknown> | undefined;
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
         const p = projectFromCwdSafe(payload.cwd);
-        if (p) currentProject = p;
+        if (p) cwdProject = p;
         return;
       }
       if (parsed.type === "turn_context") {
         const p = projectFromCwdSafe(payload.cwd);
-        if (p) currentProject = p;
+        if (p) cwdProject = p;
         if (typeof payload.model === "string" && payload.model.trim() !== "") model = payload.model.trim();
         return;
       }
@@ -421,14 +429,15 @@ function createCodexExtractor(
           cacheWriteTokens: cacheWrite,
           sessionKey: input.sessionId || null,
           client: "codex",
-          project: currentProject,
+          project: cwdProject ?? explicitProject ?? lastSeenProject,
           historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
         });
         if (ev) out.push(ev);
       }
     },
     finish(): HistoricalUsageEvent[] {
-      const fallbackProject = explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? currentProject ?? null;
+      const fallbackProject =
+        cwdProject ?? explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
       if (fallbackProject !== null) {
         for (const ev of out) {
           if (ev.project === null) ev.project = fallbackProject;

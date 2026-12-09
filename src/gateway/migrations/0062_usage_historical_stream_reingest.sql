@@ -26,7 +26,10 @@ deleted_rows AS (
   DELETE FROM gateway_usage g
   USING unattributed_files u
   WHERE g.app = 'historical-ingest'
-    AND g.historical_key LIKE ('tr:' || u.tool || ':' || u.identity || ':' || u.session_id || ':%')
+    AND g.provider = u.tool
+    AND g.identity = u.identity
+    AND g.session_key = u.session_id
+    AND starts_with(g.historical_key, 'tr:' || u.tool || ':' || u.identity || ':' || u.session_id || ':')
     AND COALESCE(g.project, '') = ''
 )
 DELETE FROM gateway_usage_historical_file_state s
@@ -53,19 +56,22 @@ UPDATE gateway_usage
 SET project = rtrim(project, '.,;:)]''"')
 WHERE project IS NOT NULL
   AND right(project, 1) IN ('.', ',', ';', ':', ')', ']', '''', '"')
-  AND rtrim(project, '.,;:)]''"') ~ '^[^/]+(/[^/]+){1,2}$';
+  AND rtrim(project, '.,;:)]''"') ~ '^[^/]+(/[^/]+){1,2}$'
+  AND rtrim(project, '.,;:)]''"') !~* '/\.git$';
 
 UPDATE ais_transcript_file
 SET detected_project = rtrim(detected_project, '.,;:)]''"')
 WHERE detected_project IS NOT NULL
   AND right(detected_project, 1) IN ('.', ',', ';', ':', ')', ']', '''', '"')
-  AND rtrim(detected_project, '.,;:)]''"') ~ '^[^/]+(/[^/]+){1,2}$';
+  AND rtrim(detected_project, '.,;:)]''"') ~ '^[^/]+(/[^/]+){1,2}$'
+  AND rtrim(detected_project, '.,;:)]''"') !~* '/\.git$';
 
 UPDATE gateway_usage_historical_file_state
 SET project = rtrim(project, '.,;:)]''"')
 WHERE project IS NOT NULL
   AND right(project, 1) IN ('.', ',', ';', ':', ')', ']', '''', '"')
-  AND rtrim(project, '.,;:)]''"') ~ '^[^/]+(/[^/]+){1,2}$';
+  AND rtrim(project, '.,;:)]''"') ~ '^[^/]+(/[^/]+){1,2}$'
+  AND rtrim(project, '.,;:)]''"') !~* '/\.git$';
 
 -- 5. Trigger v4 host-history reconciliation and rewind the projects rollup.
 UPDATE gateway_usage_historical_history_state

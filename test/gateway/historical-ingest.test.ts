@@ -2909,6 +2909,54 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(codexEvents.map((e) => e.project)).toEqual(["acme-org/delta", "acme-org/delta"]);
   });
 
+  test("Codex session with repo cwd keeps cwdProject when reading files from another repo", () => {
+    const codexLines = [
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/srv/repositories/acme/repo-a" } }),
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.2-codex", cwd: "/srv/repositories/acme/repo-a" } }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-10-12T10:00:00.000Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 3000, cached_input_tokens: 0, output_tokens: 100 },
+            total_token_usage: { input_tokens: 3000, cached_input_tokens: 0, output_tokens: 100 },
+          },
+        },
+      }),
+      // Read a file in another repository during the repo-a session
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "read_file",
+          arguments: JSON.stringify({ path: "/srv/repositories/acme/repo-b/src/index.ts" }),
+        },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-10-12T10:01:00.000Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 2000, cached_input_tokens: 0, output_tokens: 150 },
+            total_token_usage: { input_tokens: 5000, cached_input_tokens: 0, output_tokens: 250 },
+          },
+        },
+      }),
+    ].join("\n") + "\n";
+
+    const codexEvents = extractHistoricalTranscriptEvents({
+      tool: "codex",
+      identity: "acct-codex",
+      sessionId: "codex-cwd-wins",
+      projectKey: "_",
+      text: codexLines,
+    });
+    expect(codexEvents).toHaveLength(2);
+    expect(codexEvents.map((e) => e.project)).toEqual(["acme/repo-a", "acme/repo-a"]);
+  });
+
   test("claude/swap pool cutoff uses pool members (2026-11-03) and is not pulled early by a pinned non-member identity (2026-11-02)", async () => {
     const ageIdentity = await generateIdentity();
     const recipient = await identityToRecipient(ageIdentity);
@@ -3017,7 +3065,12 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     ).text();
     expect(mig).toContain("file_too_large");
     expect(mig).toContain("too_many_parts");
+    expect(mig).toContain("g.provider = u.tool");
+    expect(mig).toContain("g.identity = u.identity");
+    expect(mig).toContain("g.session_key = u.session_id");
+    expect(mig).toContain("starts_with(g.historical_key");
     expect(mig).toContain("rtrim(project");
+    expect(mig).toContain("!~* '/\\.git$'");
     expect(mig).toContain("reconcile_version = LEAST(reconcile_version, 3)");
     expect(mig).toContain("gateway_usage_projects_state");
 

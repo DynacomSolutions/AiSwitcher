@@ -307,6 +307,7 @@ async function loadLivePoolCutoffs(
       FROM gateway_usage u
       JOIN gateway_apps a ON a.name = u.app
       WHERE u.app <> ${HISTORICAL_INGEST_APP}
+        AND u.identity <> '-'
         AND a.target->>'kind' = 'pool'
       GROUP BY u.provider, u.identity`) as CutoffRow[];
   });
