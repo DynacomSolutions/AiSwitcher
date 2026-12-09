@@ -150,7 +150,7 @@ test("the documented portable GET templates match the HA allowlist", async () =>
     const admitted = routes.includes(route) || route === "/api/widgets/:id";
     expect(consoleHaRoute("GET", concrete)).toBe(admitted);
     expect(consoleHaRoute("HEAD", concrete)).toBe(admitted);
-    if (admitted) expect(consoleHaRoute("PUT", concrete)).toBe(false);
+    if (admitted && route !== "/api/agents/:id") expect(consoleHaRoute("PUT", concrete)).toBe(false);
   }
   expect(consoleHostRoute("GET", "/api/widgets/claude-swap")).toBeDefined();
   expect(consoleHostRoute("GET", "/api/widgets/spend-guard")).toBeDefined();
@@ -757,4 +757,25 @@ test("HA mode allowlists POST /api/voice/web/search and POST /api/voice/web/fetc
   expect(consoleHaRoute("POST", "/api/voice/web/fetch")).toBe(true);
   expect(consoleHaRoute("GET", "/api/voice/web/search")).toBe(false);
   expect(consoleHaRoute("GET", "/api/voice/web/fetch")).toBe(false);
+});
+
+test("HA Console admits /api/agents portable registry routes and fails closed with 503 without Postgres URL", async () => {
+  expect(consoleHaRoute("GET", "/api/agents")).toBe(true);
+  expect(consoleHaRoute("GET", "/api/agents/export")).toBe(true);
+  expect(consoleHaRoute("GET", "/api/agents/Ara")).toBe(true);
+  expect(consoleHaRoute("POST", "/api/agents")).toBe(true);
+  expect(consoleHaRoute("PUT", "/api/agents/agent-1")).toBe(true);
+  expect(consoleHaRoute("DELETE", "/api/agents/agent-1")).toBe(true);
+  expect(consoleHaRoute("PUT", "/api/agents")).toBe(false);
+  expect(consoleHaRoute("DELETE", "/api/agents")).toBe(false);
+
+  const server = app({
+    ha: shared,
+    env: { AIS_CONSOLE_HA: "1" },
+  });
+
+  const getRes = await server.request("/api/agents", { headers });
+  expect(getRes.status).toBe(503);
+  const exportRes = await server.request("/api/agents/export", { headers });
+  expect(exportRes.status).toBe(503);
 });

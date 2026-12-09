@@ -27,6 +27,13 @@ interface FakePgRow {
   color: string | null;
   t3_environment_id: string | null;
   t3_thread_id: string | null;
+  team: string | null;
+  tags: string;
+  text_model: string | null;
+  text_provider_instance_id: string | null;
+  text_options: string;
+  toolboxes: string;
+  metadata: string;
   sort_order: number;
   created_at: Date;
   updated_at: Date;
@@ -45,6 +52,13 @@ const ALL_VOICE_AGENT_COLUMNS = [
   "color",
   "t3_environment_id",
   "t3_thread_id",
+  "team",
+  "tags",
+  "text_model",
+  "text_provider_instance_id",
+  "text_options",
+  "toolboxes",
+  "metadata",
   "sort_order",
   "created_at",
   "updated_at",
@@ -115,6 +129,13 @@ function createInMemoryPgFake(opts: { failFirstDdl?: boolean; existingColumns?: 
         color,
         t3EnvironmentId,
         t3ThreadId,
+        team,
+        tags,
+        textModel,
+        textProviderInstanceId,
+        textOptions,
+        toolboxes,
+        metadata,
         sortOrder,
       ] = values as [
         string,
@@ -129,6 +150,13 @@ function createInMemoryPgFake(opts: { failFirstDdl?: boolean; existingColumns?: 
         string | null,
         string | null,
         string | null,
+        string | null,
+        string,
+        string | null,
+        string | null,
+        string,
+        string,
+        string,
         number,
       ];
       const existing = rows.get(id);
@@ -147,6 +175,13 @@ function createInMemoryPgFake(opts: { failFirstDdl?: boolean; existingColumns?: 
         color,
         t3_environment_id: t3EnvironmentId,
         t3_thread_id: t3ThreadId,
+        team,
+        tags,
+        text_model: textModel,
+        text_provider_instance_id: textProviderInstanceId,
+        text_options: textOptions,
+        toolboxes,
+        metadata,
         sort_order: sortOrder,
         created_at: existing?.created_at ?? now,
         updated_at: now,
@@ -277,7 +312,7 @@ describe("PostgresVoiceAgentsStore", () => {
     const alterCalls = fake.queries.filter((q) =>
       q.startsWith("ALTER TABLE voice_agents ADD COLUMN IF NOT EXISTS"),
     );
-    expect(alterCalls).toHaveLength(10);
+    expect(alterCalls).toHaveLength(17);
   });
 
   test("retries schema bootstrap after a transient startup error", async () => {
@@ -399,6 +434,85 @@ describe("HA fail-closed guard, pooler options, and validation boundaries", () =
     expect(() =>
       normalizeVoiceAgentInput({ ...base, sortOrder: "first" as unknown as number }),
     ).toThrow(HttpError);
+
+    // Portable registry fields: trim, deduplicate, and validate
+    const portable = normalizeVoiceAgentInput({
+      ...base,
+      team: "  game-designers  ",
+      tags: [" Combat ", "combat", "UI", "", "  "],
+      textModel: " claude-sonnet-5-5 ",
+      textProviderInstanceId: " claude-pool ",
+      textOptions: { thought_level: "medium" },
+      toolboxes: ["web", "t3_read", "WEB", ""],
+      metadata: { role: "Lead Designer", version: 1 },
+    });
+    expect(portable.team).toBe("game-designers");
+    expect(portable.tags).toEqual(["Combat", "UI"]);
+    expect(portable.textModel).toBe("claude-sonnet-5-5");
+    expect(portable.textProviderInstanceId).toBe("claude-pool");
+    expect(portable.textOptions).toEqual({ thought_level: "medium" });
+    expect(portable.toolboxes).toEqual(["web", "t3_read"]);
+    expect(portable.metadata).toEqual({ role: "Lead Designer", version: 1 });
+
+    // Reject invalid portable fields
+    expect(() => normalizeVoiceAgentInput({ ...base, team: "../evil" })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, tags: "not-an-array" as unknown as string[] })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, toolboxes: ["bad toolbox"] })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, textOptions: ["bad"] as unknown as Record<string, unknown> })).toThrow(HttpError);
+    expect(() => normalizeVoiceAgentInput({ ...base, metadata: "bad" as unknown as Record<string, unknown> })).toThrow(HttpError);
+  });
+
+  test("persists and reads back portable team, tags, textModel, toolboxes and metadata in Postgres and File stores", async () => {
+    const fake = createInMemoryPgFake();
+    const pgStore = new PostgresVoiceAgentsStore(fake.sql);
+    const saved = await pgStore.upsertVoiceAgent({
+      id: "agent-ara",
+      name: "Ara",
+      provider: "grok",
+      model: "grok-voice-realtime",
+      voice: "Ara",
+      team: "game-designers",
+      tags: ["design", "combat"],
+      textModel: "claude-sonnet-5-5",
+      textProviderInstanceId: "claude-pool",
+      textOptions: { thought_level: "medium" },
+      toolboxes: ["web", "t3_read"],
+      metadata: { role: "Systems Designer" },
+    });
+    expect(saved.team).toBe("game-designers");
+    expect(saved.tags).toEqual(["design", "combat"]);
+    expect(saved.textModel).toBe("claude-sonnet-5-5");
+    expect(saved.textProviderInstanceId).toBe("claude-pool");
+    expect(saved.textOptions).toEqual({ thought_level: "medium" });
+    expect(saved.toolboxes).toEqual(["web", "t3_read"]);
+    expect(saved.metadata).toEqual({ role: "Systems Designer" });
+
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-agents-portable-"));
+    tempDirs.push(dir);
+    const fileStore = new FileVoiceAgentsStore(join(dir, "agents.json"));
+    await fileStore.upsertVoiceAgent({
+      id: "agent-eve",
+      name: "Eve",
+      provider: "grok",
+      model: "grok-voice-realtime",
+      voice: "Eve",
+      team: "game-designers",
+      tags: ["narrative"],
+      textModel: "gpt-6.2-sol",
+      textProviderInstanceId: "codex-pool",
+      textOptions: { effort: "high" },
+      toolboxes: ["web", "t3_read", "t3_write"],
+      metadata: { role: "Narrative Lead" },
+    });
+    const loaded = await fileStore.listVoiceAgents();
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]!.team).toBe("game-designers");
+    expect(loaded[0]!.tags).toEqual(["narrative"]);
+    expect(loaded[0]!.textModel).toBe("gpt-6.2-sol");
+    expect(loaded[0]!.textProviderInstanceId).toBe("codex-pool");
+    expect(loaded[0]!.textOptions).toEqual({ effort: "high" });
+    expect(loaded[0]!.toolboxes).toEqual(["web", "t3_read", "t3_write"]);
+    expect(loaded[0]!.metadata).toEqual({ role: "Narrative Lead" });
   });
 });
 

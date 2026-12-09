@@ -1945,4 +1945,142 @@ describe("voice console API", () => {
     const postBody = (await postRes.json()) as { error: string };
     expect(postBody.error).toBe("voice agents store unavailable");
   });
+
+  test("portable /api/agents routes support CRUD, filters (?team=, ?tag=, ?q=), lookup by idOrName, and /api/agents/export", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-agents-api-"));
+    try {
+      const app = makeApp({ agentsFilePath: join(dir, "agents.json") });
+
+      const createAra = await app.request("/api/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-ara",
+          name: "Ara",
+          provider: "grok",
+          voice: "Ara",
+          team: "game-designers",
+          role: "Systems Designer",
+          tags: ["combat", "balance"],
+          textModel: "claude-sonnet-5-5",
+          textProviderInstanceId: "claude-pool",
+          textOptions: { thought_level: "medium" },
+          toolboxes: ["web", "t3_read"],
+        }),
+      });
+      expect(createAra.status).toBe(201);
+      const araCreated = (await createAra.json()) as { agent: Record<string, unknown> };
+      expect(araCreated.agent.team).toBe("game-designers");
+      expect(araCreated.agent.tags).toEqual(["combat", "balance"]);
+      expect(araCreated.agent.toolboxes).toEqual(["web", "t3_read"]);
+      expect(araCreated.agent.metadata).toEqual({ role: "Systems Designer" });
+
+      const createEve = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-eve",
+          name: "Eve",
+          provider: "grok",
+          voice: "Eve",
+          team: "game-designers",
+          role: "Narrative Lead",
+          tags: ["story"],
+          toolboxes: ["web"],
+        }),
+      });
+      expect(createEve.status).toBe(201);
+
+      const createOther = await app.request("/api/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-ops",
+          name: "Ops Bot",
+          provider: "codex",
+          voice: "alloy",
+          team: "platform",
+          tags: ["infra", "balance"],
+        }),
+      });
+      expect(createOther.status).toBe(201);
+
+      // Filter by team
+      const byTeamRes = await app.request("/api/agents?team=game-designers", { headers: authedHeaders() });
+      expect(byTeamRes.status).toBe(200);
+      const byTeam = (await byTeamRes.json()) as { agents: Array<{ id: string }> };
+      expect(byTeam.agents.map((a) => a.id)).toEqual(["agent-ara", "agent-eve"]);
+
+      // Filter by tag
+      const byTagRes = await app.request("/api/agents?tag=balance", { headers: authedHeaders() });
+      expect(byTagRes.status).toBe(200);
+      const byTag = (await byTagRes.json()) as { agents: Array<{ id: string }> };
+      expect(byTag.agents.map((a) => a.id)).toEqual(["agent-ara", "agent-ops"]);
+
+      // Search by q (matches role, name, or team case-insensitively)
+      const byRoleRes = await app.request("/api/agents?q=narrative", { headers: authedHeaders() });
+      expect(byRoleRes.status).toBe(200);
+      const byRole = (await byRoleRes.json()) as { agents: Array<{ id: string }> };
+      expect(byRole.agents.map((a) => a.id)).toEqual(["agent-eve"]);
+
+      // Lookup by case-insensitive name and exact ID
+      const byNameRes = await app.request("/api/agents/ara", { headers: authedHeaders() });
+      expect(byNameRes.status).toBe(200);
+      const byName = (await byNameRes.json()) as { agent: { id: string; name: string } };
+      expect(byName.agent.id).toBe("agent-ara");
+
+      const byIdRes = await app.request("/api/agents/agent-eve", { headers: authedHeaders() });
+      expect(byIdRes.status).toBe(200);
+      const byId = (await byIdRes.json()) as { agent: { id: string; name: string } };
+      expect(byId.agent.name).toBe("Eve");
+
+      // Missing agent -> 404
+      const missingRes = await app.request("/api/agents/does-not-exist", { headers: authedHeaders() });
+      expect(missingRes.status).toBe(404);
+
+      // Export bundle
+      const exportRes = await app.request("/api/agents/export?team=game-designers", { headers: authedHeaders() });
+      expect(exportRes.status).toBe(200);
+      const exported = (await exportRes.json()) as {
+        schemaVersion: number;
+        exportedAt: string;
+        agents: Array<{ id: string }>;
+      };
+      expect(exported.schemaVersion).toBe(1);
+      expect(typeof exported.exportedAt).toBe("string");
+      expect(exported.agents.map((a) => a.id)).toEqual(["agent-ara", "agent-eve"]);
+
+      // Ambiguous name -> 409
+      await app.request("/api/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-ara-2",
+          name: "Ara",
+          provider: "gemini",
+          voice: "Zephyr",
+        }),
+      });
+      const ambiguousRes = await app.request("/api/agents/Ara", { headers: authedHeaders() });
+      expect(ambiguousRes.status).toBe(409);
+
+      // Backward compat on /api/voice/agents returns all new fields too
+      const legacyListRes = await app.request("/api/voice/agents", { headers: authedHeaders() });
+      expect(legacyListRes.status).toBe(200);
+      const legacyList = (await legacyListRes.json()) as { agents: Array<{ id: string; team?: string; toolboxes?: string[] }> };
+      const araLegacy = legacyList.agents.find((a) => a.id === "agent-ara");
+      expect(araLegacy?.team).toBe("game-designers");
+      expect(araLegacy?.toolboxes).toEqual(["web", "t3_read"]);
+
+      // Delete via /api/agents/:id
+      const delRes = await app.request("/api/agents/agent-ara-2", {
+        method: "DELETE",
+        headers: authedHeaders({ "X-AIS-Console": "1" }),
+      });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toEqual({ ok: true, deleted: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
