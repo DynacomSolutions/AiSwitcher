@@ -885,7 +885,8 @@ const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALI
 function parseGoogleErrorBody(text: string): Json | undefined {
   try {
     const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
-    return isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
+    const root = Array.isArray(parsed) ? parsed[0] : parsed;
+    return isObj(root) && isObj(root.error) ? root.error : undefined;
   } catch {
     return undefined;
   }
@@ -1025,6 +1026,15 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
     return { kind: "capacity", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
   }
   return { kind: "other" };
+}
+
+/** True when a Google 404 error body is a `NOT_FOUND` error (object or array-wrapped). */
+export function isGeminiNotFoundError(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return false;
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  if (!err) return false;
+  if (err.status === "NOT_FOUND") return true;
+  return typeof err.message === "string" && /requested entity was not found/i.test(err.message);
 }
 
 /** True when Google's error response indicates a missing or unknown model (HTTP 404 or a NOT_FOUND / model_not_found payload). */
