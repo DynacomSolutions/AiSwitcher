@@ -7,13 +7,13 @@ import {
   MessageSquare,
   Mic,
   MicOff,
-  Minus,
   PanelRightClose,
   PanelRightOpen,
   PhoneOff,
   Plus,
   Send,
   Terminal,
+  Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -1557,18 +1557,18 @@ export function VoicePage() {
             {liveCaption && captionHighlight ? (
               <div
                 data-slot="voice-live-caption"
-                className="pointer-events-auto w-full max-h-24 overflow-y-auto rounded-2xl border border-white/22 bg-zinc-950/92 px-4 py-3 text-left text-[15px] leading-relaxed font-medium break-words text-white shadow-2xl backdrop-blur-2xl sm:max-h-32 sm:px-5 sm:py-3.5 sm:text-base md:max-h-52 md:text-[17px] lg:max-h-60"
+                className="pointer-events-auto w-full max-h-44 overflow-y-auto border-0 bg-transparent px-1 py-1 text-left text-[15px] leading-relaxed font-medium break-words text-white shadow-none [text-shadow:0_1px_10px_rgba(0,0,0,0.92),0_1px_2px_rgba(0,0,0,0.95)] sm:max-h-48 sm:px-2 sm:py-1.5 sm:text-base md:max-h-56 md:text-[17px] lg:max-h-64"
               >
                 {liveCaption.speaker ? (
                   <div
                     data-slot="voice-caption-speaker"
                     data-speaker-id={liveCaption.speakerId ?? undefined}
-                    className="mb-1.5 inline-flex items-center gap-2 rounded-full border border-white/18 bg-white/10 px-2.5 py-1 text-xs font-semibold text-white"
+                    className="mb-1 inline-flex items-center gap-2 text-xs font-semibold text-white/95"
                   >
                     {captionProvider ? (
                       <span
                         data-slot="voice-caption-provider-icon"
-                        className="flex size-5 shrink-0 items-center justify-center rounded-full bg-zinc-900/90 ring-1 ring-white/20"
+                        className="flex size-5 shrink-0 items-center justify-center rounded-full bg-zinc-950/70"
                         style={{ boxShadow: `0 0 10px ${captionPalette.glow}` }}
                       >
                         <ProviderIcon provider={captionProvider} bare size={13} />
@@ -1627,7 +1627,7 @@ export function VoicePage() {
                     ? "Hold Space or Push to Talk to speak. Click an orb or open the room roster to manage agents."
                     : joinedAgents.length > 1
                       ? "Group room active. Speak naturally or click any orb to manage."
-                      : "Room active. Speak naturally or press Add to connect more agents."
+                      : "Room active. Speak naturally or open Agents to add or remove agents."
                   : "Press Add to tick agents and connect them to the voice room"}
               </p>
             )}
@@ -1792,36 +1792,33 @@ export function VoicePage() {
               </button>
             </div>
 
-            {/* Right group: Add / Remove room roster triggers + optional Interrupt */}
+            {/* Right group: single Add/Remove room roster trigger + optional Interrupt */}
             <div className="flex min-w-0 items-center gap-1 justify-self-end @[620px]:gap-1.5">
               <button
                 type="button"
                 data-slot="voice-room-add-button"
-                aria-label="Add agents to room"
+                aria-label="Add or remove agents in room"
+                title="Add or remove agents in room"
                 onClick={() => setCallModalOpen(true)}
                 className={cn(
                   "inline-flex h-9 items-center justify-center gap-1 rounded-xl text-[11px] font-semibold whitespace-nowrap transition @[540px]:h-10",
                   isAnyConnected
-                    ? "w-9 border border-white/18 bg-white/10 text-zinc-100 hover:border-white/35 hover:bg-white/18 hover:text-white @[540px]:w-10 @[620px]:w-auto @[620px]:gap-1.5 @[620px]:px-2.5 @[620px]:text-xs @[680px]:px-3.5"
+                    ? "w-9 border border-white/18 bg-white/10 text-zinc-100 hover:border-white/35 hover:bg-white/18 hover:text-white @[540px]:w-auto @[540px]:gap-1.5 @[540px]:px-3 @[540px]:text-xs @[620px]:px-3.5"
                     : "bg-emerald-500 px-3 text-zinc-950 shadow-lg hover:bg-emerald-400 @[540px]:gap-1.5 @[540px]:px-4 @[540px]:text-sm",
                 )}
               >
-                <Plus className="size-4 shrink-0" aria-hidden />
-                <span className={cn(isAnyConnected ? "hidden @[620px]:inline" : "")}>Add</span>
+                {isAnyConnected ? (
+                  <>
+                    <Users className="size-4 shrink-0" aria-hidden />
+                    <span className="hidden @[540px]:inline">Agents</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="size-4 shrink-0" aria-hidden />
+                    <span>Add</span>
+                  </>
+                )}
               </button>
-
-              {isAnyConnected ? (
-                <button
-                  type="button"
-                  data-slot="voice-room-remove-button"
-                  aria-label="Remove agents from room"
-                  onClick={() => setCallModalOpen(true)}
-                  className="inline-flex h-9 w-9 items-center justify-center gap-1 rounded-xl border border-white/18 bg-white/10 text-[11px] font-semibold whitespace-nowrap text-zinc-100 transition hover:border-red-400/45 hover:bg-red-500/15 hover:text-red-100 @[540px]:h-10 @[540px]:w-10 @[620px]:w-auto @[620px]:gap-1.5 @[620px]:px-2.5 @[620px]:text-xs @[680px]:px-3.5"
-                >
-                  <Minus className="size-4 shrink-0" aria-hidden />
-                  <span className="hidden @[620px]:inline">Remove</span>
-                </button>
-              ) : null}
 
               {isSomeoneBusy ? (
                 <button

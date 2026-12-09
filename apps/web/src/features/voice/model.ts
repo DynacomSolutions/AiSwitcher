@@ -1089,13 +1089,137 @@ export function routeAddressees(args: {
 }
 
 export const AUTO_SCROLL_THRESHOLD_PX = 80;
+export const CHAT_FEED_PIN_THRESHOLD_PX = 48;
+
+export interface FeedScrollMetrics {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}
 
 export function isNearFeedBottom(
-  metrics: { scrollHeight: number; scrollTop: number; clientHeight: number },
+  metrics: FeedScrollMetrics,
   thresholdPx = AUTO_SCROLL_THRESHOLD_PX,
 ): boolean {
   const distanceFromBottom = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
   return distanceFromBottom <= thresholdPx;
+}
+
+export function isFeedScrollable(
+  metrics: Pick<FeedScrollMetrics, "scrollHeight" | "clientHeight">,
+): boolean {
+  return metrics.scrollHeight > metrics.clientHeight + 1;
+}
+
+export interface FeedAutoScrollController {
+  isPinnedToBottom: () => boolean;
+  onWheel: (deltaY: number, isScrollable?: boolean) => boolean;
+  onTouchStart: (clientY: number) => void;
+  onTouchMove: (clientY: number, isScrollable?: boolean) => boolean;
+  onTouchEnd: () => void;
+  onScroll: (metrics: FeedScrollMetrics) => boolean;
+  shouldAutoScroll: () => boolean;
+  noteProgrammaticScroll: (scrollTop: number) => void;
+  startJumpToLatest: () => boolean;
+  reset: () => boolean;
+}
+
+/**
+ * Tracks whether the voice chat feed is pinned to the bottom.
+ * Immediately unpins on any upward scroll intent (wheel up, touch drag down,
+ * or scrollTop decreasing while away from the bottom) so live streaming chunks
+ * never yank the user back down.
+ * Re-pins only when the user actively scrolls back within `thresholdPx` of the
+ * bottom, triggers "Jump to latest", or resets an empty feed.
+ */
+export function createFeedAutoScrollController(
+  thresholdPx = CHAT_FEED_PIN_THRESHOLD_PX,
+): FeedAutoScrollController {
+  let pinned = true;
+  let jumpingToLatest = false;
+  let lastScrollTop = 0;
+  let touchAnchorY: number | null = null;
+
+  return {
+    isPinnedToBottom: () => pinned,
+    onWheel: (deltaY: number, isScrollable = true) => {
+      if (isScrollable && deltaY < 0) {
+        pinned = false;
+        jumpingToLatest = false;
+      }
+      return pinned;
+    },
+    onTouchStart: (clientY: number) => {
+      touchAnchorY = clientY;
+    },
+    onTouchMove: (clientY: number, isScrollable = true) => {
+      if (!isScrollable) {
+        return pinned;
+      }
+      if (touchAnchorY === null) {
+        touchAnchorY = clientY;
+        return pinned;
+      }
+      if (clientY < touchAnchorY) {
+        // Finger moved upward (scrolling content downward); move anchor upward.
+        touchAnchorY = clientY;
+        return pinned;
+      }
+      if (clientY > touchAnchorY + 2) {
+        // Dragging finger down scrolls content upward.
+        pinned = false;
+        jumpingToLatest = false;
+      }
+      return pinned;
+    },
+    onTouchEnd: () => {
+      touchAnchorY = null;
+    },
+    onScroll: (metrics: FeedScrollMetrics) => {
+      const distanceFromBottom = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
+      const movedUp = metrics.scrollTop < lastScrollTop - 1;
+      const movedDown = metrics.scrollTop > lastScrollTop + 1;
+      lastScrollTop = metrics.scrollTop;
+
+      if (movedUp && distanceFromBottom > 1) {
+        pinned = false;
+        jumpingToLatest = false;
+        return pinned;
+      }
+
+      const nearBottom = distanceFromBottom <= thresholdPx;
+      if (nearBottom) {
+        if (pinned || jumpingToLatest || movedDown) {
+          pinned = true;
+          jumpingToLatest = false;
+        }
+        return pinned;
+      }
+
+      if (jumpingToLatest) {
+        return pinned;
+      }
+
+      pinned = false;
+      return pinned;
+    },
+    shouldAutoScroll: () => pinned,
+    noteProgrammaticScroll: (scrollTop: number) => {
+      lastScrollTop = scrollTop;
+    },
+    startJumpToLatest: () => {
+      pinned = true;
+      jumpingToLatest = true;
+      return pinned;
+    },
+    reset: () => {
+      pinned = true;
+      jumpingToLatest = false;
+      lastScrollTop = 0;
+      touchAnchorY = null;
+      return pinned;
+    },
+  };
 }
 
 export interface UserTranscriptSpeakerMeta {

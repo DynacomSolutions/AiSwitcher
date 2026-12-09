@@ -222,11 +222,11 @@ describe("voice room roster popup UI wiring", () => {
   const voiceSource = readFileSync(voicePagePath, "utf8");
   const modalSource = readFileSync(voiceCallModalPath, "utf8");
 
-  test("removes the standalone Call button and opens the same roster popup from Add and Remove", () => {
+  test("removes the standalone Call and duplicate Remove buttons and opens the roster popup from a single button", () => {
     expect(voiceSource).not.toContain('data-slot="voice-call-button"');
     expect(voiceSource).not.toContain("handleConfirmCall");
     expect(voiceSource).toContain('data-slot="voice-room-add-button"');
-    expect(voiceSource).toContain('data-slot="voice-room-remove-button"');
+    expect(voiceSource).not.toContain('data-slot="voice-room-remove-button"');
     expect(voiceSource).toContain("onJoinAgent={handleJoinAgentFromRoster}");
     expect(voiceSource).toContain("onLeaveAgent={handleLeaveAgentById}");
   });
