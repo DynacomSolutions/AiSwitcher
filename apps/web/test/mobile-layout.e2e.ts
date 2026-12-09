@@ -2614,20 +2614,34 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     expect(activeOrbCheck.hasCaptionIcon).toBe(true);
     expect(activeOrbCheck.hasEndCall).toBe(true);
     expect(activeOrbCheck.hasAddButton).toBe(true);
-    expect(activeOrbCheck.hasRemoveButton).toBe(true);
+    expect(activeOrbCheck.hasRemoveButton).toBe(false);
     expect(activeOrbCheck.dockOverlap).toBe(false);
 
-    // Live caption read-aloud highlight must change ONLY text color (zero font-weight, font-size, or padding shift).
+    // Live caption must be borderless with transparent background and taller multi-line max-height,
+    // and read-aloud highlight must change ONLY text color (zero font-weight, font-size, or padding shift).
     const captionMetrics = await page.eval<{
       hasActive: boolean;
       hasUpcoming: boolean;
       sameTypography: boolean;
       differentColor: boolean;
+      borderWidth: string;
+      backgroundColor: string;
+      maxHeightPx: number;
     }>(`(() => {
+      const box = document.querySelector('[data-slot="voice-live-caption"]');
       const active = document.querySelector('[data-slot="voice-caption-active"]');
       const upcoming = document.querySelector('[data-slot="voice-caption-upcoming"]');
+      const boxStyle = box ? getComputedStyle(box) : null;
       if (!active || !upcoming) {
-        return { hasActive: !!active, hasUpcoming: !!upcoming, sameTypography: false, differentColor: false };
+        return {
+          hasActive: !!active,
+          hasUpcoming: !!upcoming,
+          sameTypography: false,
+          differentColor: false,
+          borderWidth: boxStyle?.borderTopWidth ?? '',
+          backgroundColor: boxStyle?.backgroundColor ?? '',
+          maxHeightPx: boxStyle ? parseFloat(boxStyle.maxHeight) || 0 : 0,
+        };
       }
       const a = getComputedStyle(active);
       const u = getComputedStyle(upcoming);
@@ -2646,12 +2660,18 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
         hasUpcoming: true,
         sameTypography,
         differentColor: a.color !== u.color,
+        borderWidth: boxStyle?.borderTopWidth ?? '',
+        backgroundColor: boxStyle?.backgroundColor ?? '',
+        maxHeightPx: boxStyle ? parseFloat(boxStyle.maxHeight) || 0 : 0,
       };
     })()`);
     expect(captionMetrics.hasActive).toBe(true);
     expect(captionMetrics.hasUpcoming).toBe(true);
     expect(captionMetrics.sameTypography).toBe(true);
     expect(captionMetrics.differentColor).toBe(true);
+    expect(captionMetrics.borderWidth).toBe("0px");
+    expect(captionMetrics.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    expect(captionMetrics.maxHeightPx).toBeGreaterThanOrEqual(176);
 
     if (evidence) {
       await mkdir(evidence, { recursive: true });

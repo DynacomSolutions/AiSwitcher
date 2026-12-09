@@ -1089,13 +1089,103 @@ export function routeAddressees(args: {
 }
 
 export const AUTO_SCROLL_THRESHOLD_PX = 80;
+export const CHAT_FEED_PIN_THRESHOLD_PX = 48;
+
+export interface FeedScrollMetrics {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}
 
 export function isNearFeedBottom(
-  metrics: { scrollHeight: number; scrollTop: number; clientHeight: number },
+  metrics: FeedScrollMetrics,
   thresholdPx = AUTO_SCROLL_THRESHOLD_PX,
 ): boolean {
   const distanceFromBottom = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
   return distanceFromBottom <= thresholdPx;
+}
+
+export interface FeedAutoScrollController {
+  isPinnedToBottom: () => boolean;
+  onWheel: (deltaY: number) => boolean;
+  onTouchStart: (clientY: number) => void;
+  onTouchMove: (clientY: number) => boolean;
+  onScroll: (metrics: FeedScrollMetrics) => boolean;
+  shouldAutoScroll: () => boolean;
+  noteProgrammaticScroll: (scrollTop: number) => void;
+  startJumpToLatest: () => boolean;
+}
+
+/**
+ * Tracks whether the voice chat feed is pinned to the bottom.
+ * Immediately unpins on any upward scroll intent (wheel up, touch drag down,
+ * or scrollTop decreasing) so live streaming chunks never yank the user back down.
+ * Re-pins only when the user scrolls back within `thresholdPx` of the bottom
+ * or explicitly triggers "Jump to latest".
+ */
+export function createFeedAutoScrollController(
+  thresholdPx = CHAT_FEED_PIN_THRESHOLD_PX,
+): FeedAutoScrollController {
+  let pinned = true;
+  let jumpingToLatest = false;
+  let lastScrollTop = 0;
+  let lastTouchY: number | null = null;
+
+  return {
+    isPinnedToBottom: () => pinned,
+    onWheel: (deltaY: number) => {
+      if (deltaY < 0) {
+        pinned = false;
+        jumpingToLatest = false;
+      }
+      return pinned;
+    },
+    onTouchStart: (clientY: number) => {
+      lastTouchY = clientY;
+    },
+    onTouchMove: (clientY: number) => {
+      if (lastTouchY !== null && clientY > lastTouchY + 2) {
+        // Dragging finger down scrolls content upward.
+        pinned = false;
+        jumpingToLatest = false;
+      }
+      lastTouchY = clientY;
+      return pinned;
+    },
+    onScroll: (metrics: FeedScrollMetrics) => {
+      const movedUp = metrics.scrollTop < lastScrollTop - 1;
+      lastScrollTop = metrics.scrollTop;
+
+      if (movedUp) {
+        pinned = false;
+        jumpingToLatest = false;
+        return pinned;
+      }
+
+      const nearBottom = isNearFeedBottom(metrics, thresholdPx);
+      if (nearBottom) {
+        pinned = true;
+        jumpingToLatest = false;
+        return pinned;
+      }
+
+      if (jumpingToLatest) {
+        return pinned;
+      }
+
+      pinned = false;
+      return pinned;
+    },
+    shouldAutoScroll: () => pinned,
+    noteProgrammaticScroll: (scrollTop: number) => {
+      lastScrollTop = scrollTop;
+    },
+    startJumpToLatest: () => {
+      pinned = true;
+      jumpingToLatest = true;
+      return pinned;
+    },
+  };
 }
 
 export interface UserTranscriptSpeakerMeta {

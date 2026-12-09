@@ -50,11 +50,12 @@ describe("voice mobile viewport fit layout contract", () => {
     expect(voiceSource).toContain("min-w-0 flex-1 leading-relaxed break-words");
   });
 
-  test("VoicePage live caption spans wide on desktop while remaining height-bounded on mobile with read-aloud highlight slots", () => {
+  test("VoicePage live caption is borderless, spans wide on desktop, and allows 4-5+ lines on mobile with read-aloud highlight slots", () => {
     expect(voiceSource).toContain("max-w-5xl");
     expect(voiceSource).toMatch(
-      /data-slot="voice-live-caption"[^>]*className="[^"]*\bw-full\b[^"]*\bmax-h-24\b[^"]*\boverflow-y-auto\b[^"]*\bsm:max-h-32\b[^"]*\bmd:max-h-52\b[^"]*\blg:max-h-60\b/,
+      /data-slot="voice-live-caption"[^>]*className="[^"]*\bw-full\b[^"]*\bmax-h-44\b[^"]*\boverflow-y-auto\b[^"]*\bborder-0\b[^"]*\bbg-transparent\b[^"]*\bshadow-none\b[^"]*\bsm:max-h-48\b[^"]*\bmd:max-h-56\b[^"]*\blg:max-h-64\b/,
     );
+    expect(voiceSource).not.toMatch(/data-slot="voice-live-caption"[^>]*\bborder-white\b/);
     expect(voiceSource).toContain('data-slot="voice-caption-spoken"');
     expect(voiceSource).toContain('data-slot="voice-caption-active"');
     expect(voiceSource).toContain('data-slot="voice-caption-upcoming"');
@@ -186,11 +187,11 @@ describe("voice call-app flow and Direct/Group removal contract", () => {
     expect(voiceSource).toContain('joinedAgents.length >= 2 ? "round-table" : "direct"');
   });
 
-  test("exposes Add, Remove, and red End Call controls without a separate Call button", () => {
+  test("exposes a single Add/Remove roster button and red End Call control without separate Call or Remove buttons", () => {
     expect(voiceSource).not.toContain('data-slot="voice-call-button"');
+    expect(voiceSource).not.toContain('data-slot="voice-room-remove-button"');
     expect(voiceSource).toContain('data-slot="voice-end-call-button"');
     expect(voiceSource).toContain('data-slot="voice-room-add-button"');
-    expect(voiceSource).toContain('data-slot="voice-room-remove-button"');
     expect(voiceSource).toContain('data-slot="voice-mic-control"');
     expect(voiceSource).toContain("<VoiceCallModal");
   });

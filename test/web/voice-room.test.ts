@@ -7,6 +7,8 @@ import {
 } from "../../apps/web/src/features/voice/mic-gesture.ts";
 import {
   AUTO_SCROLL_THRESHOLD_PX,
+  CHAT_FEED_PIN_THRESHOLD_PX,
+  createFeedAutoScrollController,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildThreadContextPrompt,
@@ -2418,8 +2420,48 @@ describe("VoiceRoomEngine", () => {
       new URL("../../apps/web/src/features/voice/VoiceChatFeed.tsx", import.meta.url),
     ).text();
     expect(feedSrc).toContain("isNearFeedBottom");
+    expect(feedSrc).toContain("createFeedAutoScrollController");
     expect(feedSrc).toContain('behavior: "smooth"');
     expect(feedSrc).toContain("lastItemText");
+    expect(feedSrc).toContain('data-slot="voice-chat-jump-latest"');
+  });
+
+  test("createFeedAutoScrollController stays unpinned when user scrolls up during streaming and re-pins at bottom", () => {
+    expect(CHAT_FEED_PIN_THRESHOLD_PX).toBe(48);
+    const ctrl = createFeedAutoScrollController(CHAT_FEED_PIN_THRESHOLD_PX);
+    expect(ctrl.isPinnedToBottom()).toBe(true);
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+
+    // Programmatic scroll to bottom at initial height 1000, viewport 400 (scrollTop = 600)
+    ctrl.noteProgrammaticScroll(600);
+    expect(ctrl.onScroll({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 })).toBe(true);
+
+    // User scrolls up slightly (only 20px, still within 48px of bottom) -> scrollTop decreasing must immediately unpin
+    expect(ctrl.onScroll({ scrollHeight: 1000, scrollTop: 580, clientHeight: 400 })).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // Streaming chunks arrive and grow scrollHeight while scrollTop stays at 580 -> stays unpinned
+    expect(ctrl.onScroll({ scrollHeight: 1120, scrollTop: 580, clientHeight: 400 })).toBe(false);
+    expect(ctrl.onScroll({ scrollHeight: 1300, scrollTop: 580, clientHeight: 400 })).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // User scrolls back down within 48px of bottom (1300 - 860 - 400 = 40 <= 48) -> re-pins
+    expect(ctrl.onScroll({ scrollHeight: 1300, scrollTop: 860, clientHeight: 400 })).toBe(true);
+    expect(ctrl.shouldAutoScroll()).toBe(true);
+
+    // Upward wheel intent immediately unpins even before a scroll event fires
+    expect(ctrl.onWheel(-24)).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
+
+    // Clicking "Jump to latest" re-pins and stays pinned through intermediate downward scroll frames
+    expect(ctrl.startJumpToLatest()).toBe(true);
+    expect(ctrl.onScroll({ scrollHeight: 1600, scrollTop: 950, clientHeight: 400 })).toBe(true);
+    expect(ctrl.onScroll({ scrollHeight: 1600, scrollTop: 1180, clientHeight: 400 })).toBe(true);
+
+    // Touch drag downward (scrolling content upward) immediately unpins
+    ctrl.onTouchStart(200);
+    expect(ctrl.onTouchMove(220)).toBe(false);
+    expect(ctrl.shouldAutoScroll()).toBe(false);
   });
 
   test("live caption highlight uses color-only styling with zero font-weight, size, or padding shifts", async () => {
