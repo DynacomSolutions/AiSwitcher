@@ -11,10 +11,39 @@ export interface ProjectFilters {
   identity: string;
 }
 
+const PROJECT_PROVIDER_ALIASES: Record<string, string> = {
+  anthropic: "claude",
+  claude: "claude",
+  openai: "codex",
+  codex: "codex",
+  "aws-bedrock": "bedrock",
+  aws_bedrock: "bedrock",
+  bedrock: "bedrock",
+  google: "gemini",
+  gemini: "gemini",
+  xai: "grok",
+  grok: "grok",
+  "opencode-go": "opencode",
+  opencode_go: "opencode",
+  opencode: "opencode",
+  moonshot: "kimi",
+  kimi: "kimi",
+  "z-ai": "zai",
+  "z.ai": "zai",
+  zai: "zai",
+};
+
+/** Normalises Usage UI and gateway provider names so filters match across aliases. */
+export function normalizeProjectProvider(provider: string): string {
+  const key = provider.trim().toLowerCase();
+  return PROJECT_PROVIDER_ALIASES[key] ?? key;
+}
+
 /** Filter the rows by provider, identity and the inclusive usage range. */
 export function filterProjectRows(rows: UsageProjectRow[], filters: ProjectFilters, range: UsageDayRange): UsageProjectRow[] {
+  const targetProvider = filters.provider === "all" ? "all" : normalizeProjectProvider(filters.provider);
   return rows.filter((row) =>
-    (filters.provider === "all" || row.provider === filters.provider) &&
+    (targetProvider === "all" || normalizeProjectProvider(row.provider) === targetProvider) &&
     (filters.identity === "all" || row.identity === filters.identity) &&
     withinRange(row.date, range));
 }

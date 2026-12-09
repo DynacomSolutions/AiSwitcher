@@ -9,10 +9,32 @@ import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../types/
  * page. No React, no DOM and no alias imports, so unit tests run in plain bun. Every figure is an ESTIMATE.
  */
 
-/** The wrapped tools that have per-call local data. Other providers have no breakdown source. */
-export const BREAKDOWN_TOOLS = ["claude", "codex"] as const;
+/** Full provider catalog for the Breakdown tool filter; dynamic providers from the series also merge in. */
+export const BREAKDOWN_TOOLS = [
+  "claude",
+  "codex",
+  "gemini",
+  "grok",
+  "kimi",
+  "opencode",
+  "zai",
+  "subq",
+  "localllm",
+  "basalt",
+  "bedrock",
+] as const;
 export const BREAKDOWN_METRICS = ["cost", "tokens", "calls"] as const;
 export type BreakdownMetric = (typeof BREAKDOWN_METRICS)[number];
+
+/** Build Tool filter options from the full provider catalog plus any providers present in the breakdown series. */
+export function breakdownToolOptions(identities: readonly BreakdownSeriesIdentity[] | undefined): Array<{ value: string; label: string }> {
+  const seen = new Set<string>(BREAKDOWN_TOOLS);
+  for (const item of identities ?? []) {
+    const tool = item.tool?.trim() || splitToken(item.id)?.provider || "";
+    if (tool) seen.add(tool);
+  }
+  return [...seen].map((t) => ({ value: t, label: t }));
+}
 
 /** Kinds in stack order, bottom first. A kind the server adds later is appended in sorted order. */
 export const KIND_ORDER = ["conversation", "mcp", "edit", "web", "tool", "other"] as const;

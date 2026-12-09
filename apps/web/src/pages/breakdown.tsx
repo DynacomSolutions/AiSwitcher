@@ -20,7 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useBreakdownSeriesQuery } from "@/hooks/queries";
 import {
-  BREAKDOWN_METRICS, BREAKDOWN_SCHEMA, BREAKDOWN_TOOLS, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownTree,
+  BREAKDOWN_METRICS, BREAKDOWN_SCHEMA, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownToolOptions, breakdownTree,
   buildBreakdownChart, decodeBreakdownSeries, effectiveGranularity, filterRows, isBuilding, KIND_ORDER, kindLabel, labelChart,
   mapLegacyBreakdownParams, metricValue, sourceNotes, orderKinds, rankConsumers, seriesStatus, statusText, totalsByKind, totalsOfRows,
   type BreakdownMetric, type BreakdownState,
@@ -51,7 +51,6 @@ const METRICS: { value: BreakdownMetric; label: string }[] = [
 ];
 
 const AXIS_MONEY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2 });
-const TOOL_OPTIONS = BREAKDOWN_TOOLS.map((t) => ({ value: t, label: t }));
 const KIND_OPTIONS = KIND_ORDER.filter((k) => k !== "other").map((k) => ({ value: k, label: kindLabel(k) }));
 /** The table shows this many rows initially and expands up to MAX_CONSUMER_ROWS on click. */
 const INITIAL_CONSUMER_ROWS = 25;
@@ -338,6 +337,7 @@ export function BreakdownPage() {
   const data = asked.empty ? undefined : series.data;
 
   const decoded = useMemo(() => (data ? decodeBreakdownSeries(data) : undefined), [data]);
+  const toolOptions = useMemo(() => breakdownToolOptions(decoded?.identities), [decoded?.identities]);
   const today = useMemo(() => dayInZone(Date.now(), decoded?.zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone), [decoded]);
   const rows = useMemo(() => (decoded ? filterRows(decoded.rows, state, today) : []), [decoded, state, today]);
   const status = useMemo(() => seriesStatus(decoded?.identities ?? []), [decoded]);
@@ -400,7 +400,7 @@ export function BreakdownPage() {
         activeCount={breakdownFilterCount(state)}
         onClear={() => update({ tool: [], kind: [], identity: [], pool: [], since: 0, from: "", to: "" })}
       >
-        <MultiSelect label="Tool" options={TOOL_OPTIONS} selected={state.tool} onChange={(tool) => change({ tool })} />
+        <MultiSelect label="Tool" options={toolOptions} selected={state.tool} onChange={(tool) => change({ tool })} />
         <IdentityTreeSelect tree={tree} selection={{ identity: state.identity, pool: state.pool }} onChange={(s) => change({ identity: s.identity, pool: s.pool })} />
         <MultiSelect label="Kind" options={KIND_OPTIONS} selected={state.kind} onChange={(kind) => change({ kind })} />
         <PeriodSelect value={state.since} onChange={(since) => change({ since })} />

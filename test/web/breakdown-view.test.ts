@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import type { AccountTree } from "../../apps/web/src/lib/account-tree.ts";
 import {
-  BREAKDOWN_SCHEMA, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownTree, buildBreakdownChart, decodeBreakdownSeries,
-  effectiveGranularity, filterRows, isBuilding, labelChart, mapLegacyBreakdownParams, metricValue, rankConsumers, seriesStatus, statusText,
-  sourceLabel, sourceNotes, totalsByKind, totalsOfRows, type BreakdownState,
+  BREAKDOWN_SCHEMA, BREAKDOWN_TOOLS, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownToolOptions, breakdownTree,
+  buildBreakdownChart, decodeBreakdownSeries, effectiveGranularity, filterRows, isBuilding, labelChart, mapLegacyBreakdownParams,
+  metricValue, rankConsumers, seriesStatus, statusText, sourceLabel, sourceNotes, totalsByKind, totalsOfRows, type BreakdownState,
 } from "../../apps/web/src/lib/breakdown-view.ts";
 import { parseUrlState, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../../apps/web/src/types/api.ts";
@@ -200,8 +200,16 @@ test("URL schema round trip, defaults removed, keys sorted", () => {
   expect([...written.keys()]).toEqual([...written.keys()].sort());
   expect(parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams(written.toString()))).toEqual(state);
   // Invalid values fall back to the defaults.
-  const bad = parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams("tool=grok&since=5&g=year&metric=x&from=2026-13-40"));
+  const bad = parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams("tool=unknown-tool&since=5&g=year&metric=x&from=2026-13-40"));
   expect(bad).toEqual({ ...STATE });
+  // All catalog providers round-trip cleanly.
+  expect(parseUrlState(BREAKDOWN_SCHEMA, new URLSearchParams("tool=grok,gemini,localllm,basalt,bedrock")).tool).toEqual([
+    "basalt",
+    "bedrock",
+    "gemini",
+    "grok",
+    "localllm",
+  ]);
 });
 
 const TREE: AccountTree = {
@@ -212,8 +220,28 @@ const TREE: AccountTree = {
   ],
 };
 
-test("the breakdown tree keeps only providers with per-call data", () => {
-  expect(breakdownTree(TREE).providers.map((p) => p.provider)).toEqual(["claude", "codex"]);
+test("the breakdown tree and tool options include the full provider catalog plus dynamic series providers", () => {
+  expect(breakdownTree(TREE).providers.map((p) => p.provider)).toEqual(["claude", "codex", "gemini"]);
+  expect([...BREAKDOWN_TOOLS]).toEqual([
+    "claude",
+    "codex",
+    "gemini",
+    "grok",
+    "kimi",
+    "opencode",
+    "zai",
+    "subq",
+    "localllm",
+    "basalt",
+    "bedrock",
+  ]);
+  const opts = breakdownToolOptions([
+    { id: tok("custom", "acct"), tool: "custom", identity: "acct", kind: "identity", state: "ready" },
+  ]).map((o) => o.value);
+  expect(opts).toContain("basalt");
+  expect(opts).toContain("localllm");
+  expect(opts).toContain("bedrock");
+  expect(opts).toContain("custom");
 });
 
 test("old links: days maps to the period, a bare name to every tool that has it", () => {

@@ -4,7 +4,7 @@ import { identityToken } from "../../apps/web/src/lib/account-tree.ts";
 import { decodeUsageSeries, identityKey } from "../../apps/web/src/lib/usage-cube.ts";
 import { parseUrlState, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 import {
-  activeFilterCount, buildChartData, buildUsageView, cubeToken, dayInZone, filterSources, periodRange, tokenSegments, usageOptions, USAGE_SCHEMA,
+  activeFilterCount, buildChartData, buildUsageView, cubeToken, dayInZone, filterSources, gatewayUsageDays, periodRange, tokenSegments, usageOptions, USAGE_SCHEMA,
   type UsageState,
 } from "../../apps/web/src/lib/usage-view.ts";
 import type { UsageSeriesResponse } from "../../apps/web/src/types/api.ts";
@@ -224,7 +224,7 @@ test("UsageView includes undated legacy rows in all-time KPIs and breakdowns, om
   expect(allTime.totals.cacheWrite).toBe(500);
   expect(allTime.totals.messages).toBe(8 + 120 + 30);
   expect(allTime.totals.costEstimate).toBeCloseTo(1 + 0.06 + 0.5 + 0.15 + 0.04 + 0.01 + 25000 + 5000, 9);
-  expect(allTime.undatedLeftOut).toBeNull();
+  expect(allTime.undatedLeftOut).toBe(17500 + 5000);
   // Model table shows legacy-sonnet and puts the model-less openai undated row into the no-model row.
   expect(allTime.models.find((m) => m.model === "legacy-sonnet")?.totals.tokens).toBe(17500);
   expect(allTime.models.find((m) => m.model === null)?.totals.tokens).toBe(1150 + 5000);
@@ -244,6 +244,26 @@ test("UsageView includes undated legacy rows in all-time KPIs and breakdowns, om
   expect(last30.undatedLeftOut).toBe(17500 + 5000);
   // When another filter leaves no undated rows, undatedLeftOut is null.
   expect(buildUsageView(withLegacy, state({ since: 30, model: ["sonnet-x"] }), TREE, TODAY).undatedLeftOut).toBeNull();
+});
+
+test("cost chart keeps $0 active local providers visible and flags them in zeroCostSeries", () => {
+  const localCube = decodeUsageSeries(cube([
+    { day: "2026-11-18", provider: "anthropic", identity: "a", model: "sonnet-x", source: "gateway", input: 1000, output: 200, cost: 2.5 },
+    { day: "2026-11-18", provider: "localllm", identity: "local", model: "qwen-32b", source: "gateway", input: 50_000, output: 5_000, cost: 0 },
+    { day: "2026-11-18", provider: "basalt", identity: "local", model: "gemma-4", source: "gateway", input: 20_000, output: 1_000, cost: 0 },
+  ]));
+  const chart = buildChartData(localCube.rows, "day", "cost");
+  expect(chart.series).toEqual(["anthropic", "localllm", "basalt"]);
+  expect(chart.zeroCostSeries).toEqual(["localllm", "basalt"]);
+  expect(chart.buckets).toHaveLength(1);
+  expect(chart.buckets[0]!.values).toEqual({ anthropic: 2.5, localllm: 0, basalt: 0 });
+});
+
+test("gatewayUsageDays maps the active Usage period to a valid gateway admin window", () => {
+  expect(gatewayUsageDays(7)).toBe(7);
+  expect(gatewayUsageDays(30)).toBe(30);
+  expect(gatewayUsageDays(90)).toBe(90);
+  expect(gatewayUsageDays(0)).toBe(90);
 });
 
 test("cubeToken maps Gemini, Grok, OpenCode, SubQ and Bedrock tool tokens to their upstream cube keys", () => {
