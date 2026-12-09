@@ -751,3 +751,10 @@ test("HA Console admits /api/voice/agents CRUD routes and fails closed with 503 
   expect(delRes.status).toBe(503);
   expect(await delRes.json()).toEqual({ error: "voice agents database URL is required in console HA mode" });
 });
+
+test("HA mode allowlists POST /api/voice/web/search and POST /api/voice/web/fetch", () => {
+  expect(consoleHaRoute("POST", "/api/voice/web/search")).toBe(true);
+  expect(consoleHaRoute("POST", "/api/voice/web/fetch")).toBe(true);
+  expect(consoleHaRoute("GET", "/api/voice/web/search")).toBe(false);
+  expect(consoleHaRoute("GET", "/api/voice/web/fetch")).toBe(false);
+});

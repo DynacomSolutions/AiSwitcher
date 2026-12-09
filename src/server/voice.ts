@@ -49,6 +49,15 @@ import {
   type ConnectPreviewWebSocket,
   type VoicePreviewServiceDeps,
 } from "./voice-preview.ts";
+import {
+  fetchVoiceWebPage,
+  searchVoiceWeb,
+  type VoiceWebDeps,
+  type VoiceWebFetchInput,
+  type VoiceWebFetchResponse,
+  type VoiceWebSearchInput,
+  type VoiceWebSearchResponse,
+} from "./voice-web.ts";
 
 export type {
   T3WsRpcCaller,
@@ -69,6 +78,11 @@ export type {
   VoiceT3Project,
   VoiceT3ThreadDetail,
   VoiceT3ThreadSummary,
+  VoiceWebDeps,
+  VoiceWebFetchInput,
+  VoiceWebFetchResponse,
+  VoiceWebSearchInput,
+  VoiceWebSearchResponse,
 };
 
 export type VoiceProviderId = "grok" | "gemini" | "codex";
@@ -142,6 +156,7 @@ export interface VoiceRoutesDeps {
     connectWebSocket?: ConnectPreviewWebSocket;
     synthesize?: VoicePreviewServiceDeps["synthesize"];
   };
+  web?: VoiceWebDeps;
 }
 
 export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
@@ -1202,5 +1217,33 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     const store = getRoomStore();
     const { cleared } = await runRoomStoreOp(() => store.clearRoom(roomId));
     return c.json({ ok: true as const, cleared }, 200, noStore);
+  });
+
+  const webDeps: VoiceWebDeps = {
+    fetch: deps.web?.fetch ?? fetchImpl,
+    env: deps.web?.env ?? deps.env,
+    ha: deps.web?.ha ?? deps.ha,
+    ...(deps.web?.searchUrl !== undefined ? { searchUrl: deps.web.searchUrl } : {}),
+    ...(deps.web?.searchTimeoutMs !== undefined ? { searchTimeoutMs: deps.web.searchTimeoutMs } : {}),
+    ...(deps.web?.fetchTimeoutMs !== undefined ? { fetchTimeoutMs: deps.web.fetchTimeoutMs } : {}),
+    ...(deps.web?.maxFetchBytes !== undefined ? { maxFetchBytes: deps.web.maxFetchBytes } : {}),
+  };
+
+  app.post("/api/voice/web/search", async (c) => {
+    const raw = await c.req.json().catch(() => undefined);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const result = await searchVoiceWeb(raw as VoiceWebSearchInput, webDeps);
+    return c.json(result, 200, noStore);
+  });
+
+  app.post("/api/voice/web/fetch", async (c) => {
+    const raw = await c.req.json().catch(() => undefined);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const result = await fetchVoiceWebPage(raw as VoiceWebFetchInput, webDeps);
+    return c.json(result, 200, noStore);
   });
 }

@@ -216,7 +216,9 @@ export function consoleHaRoute(method: string, path: string): boolean {
       path === "/api/voice/t3/threads" ||
       /^\/api\/voice\/t3\/threads\/[^/]+\/send$/.test(path) ||
       path === "/api/voice/agents" ||
-      /^\/api\/voice\/rooms\/[^/]+\/turns$/.test(path);
+      /^\/api\/voice\/rooms\/[^/]+\/turns$/.test(path) ||
+      path === "/api/voice/web/search" ||
+      path === "/api/voice/web/fetch";
   }
   if (method === "PUT") return /^\/api\/voice\/agents\/[^/]+$/.test(path);
   if (method === "PATCH") return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path);
