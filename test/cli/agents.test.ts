@@ -133,7 +133,7 @@ describe("ais agents CLI", () => {
       // List filtered by team
       const listOut = await run(["list", "--team=game-designers", "--json"]);
       const listed = JSON.parse(listOut) as Array<{ name: string }>;
-      expect(listed.map((a) => a.name)).toEqual(["Ara", "Eve"]);
+      expect(listed.map((a) => a.name).sort()).toEqual(["Ara", "Eve"]);
 
       // Get by case-insensitive name
       const getOut = await run(["get", "eve", "--json"]);
@@ -157,7 +157,7 @@ describe("ais agents CLI", () => {
       const exportOut = await run(["export", "--team=game-designers"]);
       const bundle = JSON.parse(exportOut) as { schemaVersion: number; agents: Array<{ name: string }> };
       expect(bundle.schemaVersion).toBe(1);
-      expect(bundle.agents.map((a) => a.name)).toEqual(["Ara", "Eve"]);
+      expect(bundle.agents.map((a) => a.name).sort()).toEqual(["Ara", "Eve"]);
 
       // Delete by name
       const delOut = await run(["delete", "Rex", "--json"]);

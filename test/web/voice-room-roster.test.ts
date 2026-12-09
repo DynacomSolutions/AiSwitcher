@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   FALLBACK_PROVIDERS,
   createDefaultAgents,
+  filterVoicesForProvider,
   normalizeVoiceForProvider,
   voiceHintForProvider,
   type VoiceAgentSlot,
@@ -338,6 +339,12 @@ describe("voice room roster popup UI wiring", () => {
     expect(voiceHintForProvider("gemini", "Neno")).toBe("Male, deep");
     expect(voiceHintForProvider("gemini", "Gero")).toBe("Female, alto");
     expect(voiceHintForProvider("grok", "Eve")).toBeUndefined();
+
+    for (const protoKey of ["constructor", "__proto__", "toString"]) {
+      expect(normalizeVoiceForProvider("gemini", protoKey)).toBe("Fola");
+      expect(voiceHintForProvider("gemini", protoKey)).toBeUndefined();
+    }
+    expect(filterVoicesForProvider("gemini", ["constructor", "__proto__", "toString", "Fola"])).toEqual(["Fola"]);
 
     const modalSource = readFileSync(voiceCallModalPath, "utf8");
     expect(modalSource).toContain("voiceHintForProvider(provider, v)");

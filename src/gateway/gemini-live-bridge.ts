@@ -397,7 +397,10 @@ export const GEMINI_LEGACY_VOICE_ALIASES: Readonly<Record<string, string>> = {
 export function resolveGeminiStreamVoice(raw: string | undefined): string {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
   if (!trimmed) return GEMINI_STREAM_VOICE_DEFAULT;
-  return GEMINI_LEGACY_VOICE_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+  const lower = trimmed.toLowerCase();
+  return Object.hasOwn(GEMINI_LEGACY_VOICE_ALIASES, lower)
+    ? GEMINI_LEGACY_VOICE_ALIASES[lower]!
+    : trimmed;
 }
 
 export function extractSetupVoice(setupObj: Record<string, unknown>): string {

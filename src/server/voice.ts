@@ -229,7 +229,8 @@ export function canonicalVoiceForProvider(provider: VoiceProviderId, voice: stri
   const lower = trimmed.toLowerCase();
   const direct = spec.voices.find((candidate) => candidate.toLowerCase() === lower);
   if (direct) return direct;
-  const aliased = LEGACY_VOICE_ALIASES[provider]?.[lower];
+  const aliases = Object.hasOwn(LEGACY_VOICE_ALIASES, provider) ? LEGACY_VOICE_ALIASES[provider] : undefined;
+  const aliased = aliases && Object.hasOwn(aliases, lower) ? aliases[lower] : undefined;
   if (aliased) {
     return spec.voices.find((candidate) => candidate.toLowerCase() === aliased.toLowerCase());
   }

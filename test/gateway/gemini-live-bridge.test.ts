@@ -1964,5 +1964,16 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
       ).toBe(expected);
       expect(resolveGeminiStreamVoice(legacy)).toBe(expected);
     }
+
+    for (const protoKey of ["constructor", "__proto__", "toString"]) {
+      expect(resolveGeminiStreamVoice(protoKey)).toBe(protoKey);
+      expect(
+        extractSetupVoice({
+          generationConfig: {
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: protoKey } } },
+          },
+        }),
+      ).toBe(protoKey);
+    }
   });
 });

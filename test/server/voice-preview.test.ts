@@ -243,6 +243,24 @@ describe("Voice catalogs and legacy normalisation", () => {
     expect(aliasRes.status).toBe(200);
     expect(aliasRes.headers.get("x-voice-preview-cache")).toBe("hit");
     expect(synthesized).toHaveLength(EXPECTED_GEMINI_VOICES.length);
+
+    // Object.prototype property names must be rejected cleanly without throwing.
+    for (const protoKey of ["constructor", "__proto__", "toString"]) {
+      expect(canonicalVoiceForProvider("gemini", protoKey)).toBeUndefined();
+      expect(isValidVoiceForProvider("gemini", protoKey)).toBe(false);
+      expect(normalizeVoiceForProvider("gemini", protoKey)).toBe("Fola");
+      expect(normalizeFrontendVoiceForProvider("gemini", protoKey)).toBe("Fola");
+      const res = await app.request(`/api/voice/preview?provider=gemini&voice=${encodeURIComponent(protoKey)}`, {
+        headers: authedHeaders(),
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("unsupported voice");
+    }
+    expect(filterVoicesForProvider("gemini", ["constructor", "__proto__", "toString", "Fola"])).toEqual(["Fola"]);
+    expect(filterFrontendVoicesForProvider("gemini", ["constructor", "__proto__", "toString", "Fola"])).toEqual([
+      "Fola",
+    ]);
   });
 
   test("legacy invalid voice 'ember' falls back cleanly to provider default in backend and frontend", () => {

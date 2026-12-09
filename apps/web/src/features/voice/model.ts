@@ -835,7 +835,7 @@ export const GEMINI_VOICE_DESCRIPTORS: Readonly<Record<string, VoiceDescriptor>>
 
 export function voiceHintForProvider(provider: VoiceProviderId, voice: string): string | undefined {
   if (provider !== "gemini") return undefined;
-  return GEMINI_VOICE_DESCRIPTORS[voice]?.hint;
+  return Object.hasOwn(GEMINI_VOICE_DESCRIPTORS, voice) ? GEMINI_VOICE_DESCRIPTORS[voice]?.hint : undefined;
 }
 
 /**
@@ -858,7 +858,8 @@ export function normalizeVoiceForProvider(
     const lower = trimmed.toLowerCase();
     const matched = spec.voices.find((candidate) => candidate.toLowerCase() === lower);
     if (matched) return matched;
-    const aliased = LEGACY_VOICE_ALIASES[provider]?.[lower];
+    const aliases = Object.hasOwn(LEGACY_VOICE_ALIASES, provider) ? LEGACY_VOICE_ALIASES[provider] : undefined;
+    const aliased = aliases && Object.hasOwn(aliases, lower) ? aliases[lower] : undefined;
     if (aliased) {
       const canonicalAlias = spec.voices.find((candidate) => candidate.toLowerCase() === aliased.toLowerCase());
       if (canonicalAlias) return canonicalAlias;
@@ -878,12 +879,12 @@ export function filterVoicesForProvider(
     FALLBACK_PROVIDERS.find((p) => p.id === provider);
   if (!spec) return [];
   const byLower = new Map(spec.voices.map((v) => [v.toLowerCase(), v]));
-  const aliases = LEGACY_VOICE_ALIASES[provider];
+  const aliases = Object.hasOwn(LEGACY_VOICE_ALIASES, provider) ? LEGACY_VOICE_ALIASES[provider] : undefined;
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of voices) {
     const lower = raw.trim().toLowerCase();
-    const aliased = aliases?.[lower];
+    const aliased = aliases && Object.hasOwn(aliases, lower) ? aliases[lower] : undefined;
     const canonical = byLower.get(lower) ?? (aliased ? byLower.get(aliased.toLowerCase()) : undefined);
     if (canonical && !seen.has(canonical)) {
       seen.add(canonical);
