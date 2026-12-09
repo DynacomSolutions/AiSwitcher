@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { REPLAY_LIMIT_BYTES } from "../../src/gateway/app.ts";
+import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
 import { isGeminiNotFoundError } from "../../src/gateway/gemini-wire.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
-import { answerBody, envelope, ok, projectOf, rig, T0 } from "./helpers/gemini-rig.ts";
+import { answerBody, envelope, errBody, INFO, limitBody, ok, projectOf, RETRY, rig, T0 } from "./helpers/gemini-rig.ts";
 
 const enc = new TextEncoder();
 const LIVE_MODEL = "gemini-4-neon-medium";
@@ -259,5 +260,241 @@ describe("gateway: transient Gemini 404 NOT_FOUND retry and logging", () => {
     expect(await res.text()).toBe(NOT_FOUND_OBJECT);
     expect(r.who()).toEqual(["a"]);
     expect(r.logs.some((l) => l.event === "gemini_transient_404_retry")).toBe(false);
+  });
+
+  test("3-member pool after 404 -> 429 fails over to c without re-picking a (and leaves no cross-request hold on a)", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    let aCalls = 0;
+    const r = await rig(
+      (_c, who) => {
+        if (who === "a" && aCalls++ === 0) return notFound(NOT_FOUND_OBJECT);
+        if (who === "b") return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: LIVE_MODEL, quotaResetDelay: "1h" })]);
+        return ok(`from ${who}`);
+      },
+      { members: ["a", "b", "c"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from c");
+    expect(r.who()).toEqual(["a", "b", "c"]);
+
+    // Member a still has no cross-request hold on the next request.
+    r.calls.length = 0;
+    const next = await r.call(LIVE_MODEL);
+    expect(next.status).toBe(200);
+    expect(await answerBody(next)).toBe("from a");
+    expect(r.who()).toEqual(["a"]);
+  });
+
+  test("3-member pool after 404 -> 403 suspension fails over to c without re-picking a", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const r = await rig(
+      (_c, who) => {
+        if (who === "a") return notFound(NOT_FOUND_OBJECT);
+        if (who === "b") return limitBody(403, "PERMISSION_DENIED", [INFO("TOS_VIOLATION")]);
+        return ok(`from ${who}`);
+      },
+      { members: ["a", "b", "c"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from c");
+    expect(r.who()).toEqual(["a", "b", "c"]);
+  });
+
+  test("3-member pool after 404 -> short 503 capacity retry excludes both a and b and picks c", async () => {
+    const waits: number[] = [];
+    const state = seededState("gem", [LIVE_MODEL]);
+    const r = await rig(
+      (_c, who) => {
+        if (who === "a") return notFound(NOT_FOUND_OBJECT);
+        if (who === "b") return limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED", { model: LIVE_MODEL }), RETRY("5s")]);
+        return ok(`from ${who}`);
+      },
+      {
+        members: ["a", "b", "c"],
+        sleep: async (_r, ms) => { waits.push(ms); },
+        extraDeps: { geminiState: state },
+      },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from c");
+    expect(r.who()).toEqual(["a", "b", "c"]);
+    expect(waits).toEqual([5_000]);
+  });
+
+  test("3-member pool after 404 -> long 503 capacity failover picks c without re-picking a", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const r = await rig(
+      (_c, who) => {
+        if (who === "a") return notFound(NOT_FOUND_OBJECT);
+        if (who === "b") return limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED", { model: LIVE_MODEL }), RETRY("120s")]);
+        return ok(`from ${who}`);
+      },
+      { members: ["a", "b", "c"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from c");
+    expect(r.who()).toEqual(["a", "b", "c"]);
+  });
+
+  test("404 retry hitting a credential failure on b returns a's 404 with a single ledger row and scrubs a's project ID", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const body = JSON.stringify({
+      error: {
+        code: 404,
+        message: `Requested entity was not found for ${projectOf("a")}`,
+        status: "NOT_FOUND",
+      },
+    });
+    const blocked: string[] = [];
+    const r = await rig(
+      () => notFound(body),
+      {
+        members: ["a", "b"],
+        creds: {
+          get: async (_p: string, identity: string) => {
+            if (identity === "b") throw new GatewayCredentialError("login-dead", "gemini", "b");
+            return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) };
+          },
+          refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
+          markBlocked: async (_p: string, identity: string) => { blocked.push(identity); },
+          loggedOut: async (_p: string, identity: string) => blocked.includes(identity),
+        } as unknown as Parameters<typeof rig>[1] extends { creds?: infer C } ? C : never,
+        extraDeps: { geminiState: state },
+      },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe(body);
+
+    const rows = await r.rows();
+    expect(rows.map((row) => [row.identity, row.status, row.httpStatus])).toEqual([
+      ["a", "upstream_error", 404],
+    ]);
+
+    const reqLog = r.logs.find((l) => l.event === "request")!;
+    expect(reqLog).toMatchObject({
+      http: 404,
+      upstream: { code: "404", message: "Requested entity was not found for <project>" },
+    });
+    expect(JSON.stringify(r.logs)).not.toContain(projectOf("a"));
+  });
+
+  test("delayMs > 0 retry hitting a credential failure falls back to the original 404 cleanly", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    let getCalls = 0;
+    const r = await rig(
+      () => notFound(NOT_FOUND_OBJECT),
+      {
+        members: ["a"],
+        app: { target: { kind: "pin", identity: "a" } },
+        creds: {
+          get: async (_p: string, identity: string) => {
+            if (getCalls++ > 0) throw new GatewayCredentialError("login-dead", "gemini", identity);
+            return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) };
+          },
+          refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
+          markBlocked: async () => undefined,
+          loggedOut: async () => false,
+        } as unknown as Parameters<typeof rig>[1] extends { creds?: infer C } ? C : never,
+        extraDeps: { geminiState: state },
+      },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe(NOT_FOUND_OBJECT);
+    const rows = await r.rows();
+    expect(rows.map((row) => [row.identity, row.status, row.httpStatus])).toEqual([
+      ["a", "upstream_error", 404],
+    ]);
+  });
+
+  test("failover-loop 404 retry (a -> 429, b -> 404) retries on c and succeeds", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const r = await rig(
+      (_c, who) => {
+        if (who === "a") return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: LIVE_MODEL, quotaResetDelay: "1h" })]);
+        if (who === "b") return notFound(NOT_FOUND_OBJECT);
+        return ok(`from ${who}`);
+      },
+      { members: ["a", "b", "c"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from c");
+    expect(r.who()).toEqual(["a", "b", "c"]);
+  });
+
+  test("failover-loop 404 retry (a -> 429, b -> 404, c -> 429) marks b tried so d serves next without re-picking b", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const r = await rig(
+      (_c, who) => {
+        if (who === "a" || who === "c") return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: LIVE_MODEL, quotaResetDelay: "1h" })]);
+        if (who === "b") return notFound(NOT_FOUND_OBJECT);
+        return ok(`from ${who}`);
+      },
+      { members: ["a", "b", "c", "d"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from d");
+    expect(r.who()).toEqual(["a", "b", "c", "d"]);
+  });
+
+  test("failover-loop 404 retry error continues failover to d or preserves cur (a's 429) when no member remains", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const rWithD = await rig(
+      (_c, who) => {
+        if (who === "a") return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: LIVE_MODEL, quotaResetDelay: "1h" })]);
+        if (who === "b") return notFound(NOT_FOUND_OBJECT);
+        if (who === "c") throw new Error("connect ECONNRESET");
+        return ok(`from ${who}`);
+      },
+      { members: ["a", "b", "c", "d"], extraDeps: { geminiState: state } },
+    );
+
+    const resWithD = await rWithD.call(LIVE_MODEL);
+    expect(resWithD.status).toBe(200);
+    expect(await answerBody(resWithD)).toBe("from d");
+    expect(rWithD.who()).toEqual(["a", "b", "c", "d"]);
+
+    const rNoD = await rig(
+      (_c, who) => {
+        if (who === "a") return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: LIVE_MODEL, quotaResetDelay: "1h" })]);
+        if (who === "b") return notFound(NOT_FOUND_OBJECT);
+        throw new Error("connect ECONNRESET");
+      },
+      { members: ["a", "b", "c"], extraDeps: { geminiState: state } },
+    );
+
+    const resNoD = await rNoD.call(LIVE_MODEL);
+    expect(resNoD.status).toBe(429);
+    expect(rNoD.who()).toEqual(["a", "b", "c"]);
+  });
+
+  test("Gemini 403 request log omits raw upstream.message", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const body = errBody(403, "PERMISSION_DENIED", [INFO("OTHER")], "sensitive upstream 403 detail");
+    const r = await rig(
+      () => new Response(body, { status: 403, headers: { "content-type": "application/json" } }),
+      { members: ["a"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(403);
+    const reqLog = r.logs.find((l) => l.event === "request")!;
+    expect(reqLog.upstream).toEqual({ code: "403" });
+    expect(JSON.stringify(r.logs)).not.toContain("sensitive upstream 403 detail");
   });
 });

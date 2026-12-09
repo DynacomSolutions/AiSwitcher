@@ -2122,8 +2122,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     memberIdentity: string,
     extraExcluded?: ReadonlySet<string>,
     signal?: AbortSignal,
+    onTarget?: (targetName: string) => void,
   ): Promise<{ res: Response; memberName: string; memberIdentity: string; retried: boolean }> => {
-    if (transient404Retried || app.provider !== "gemini" || side || !replayable || !isModelCall(req.method, rest) || res.status !== 404 || model === undefined) {
+    if (
+      transient404Retried ||
+      app.provider !== "gemini" ||
+      side ||
+      !replayable ||
+      !isModelCall(req.method, rest) ||
+      res.status !== 404 ||
+      model === undefined ||
+      refusals.has(res) ||
+      res.headers.has(GATEWAY_ERROR_HEADER)
+    ) {
       return { res, memberName, memberIdentity, retried: false };
     }
     const p = await peek(res, ERROR_PEEK_BYTES, signal);
@@ -2163,7 +2174,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     } else {
       delayMs = GEMINI_TRANSIENT_404_SLEEP_MS;
     }
-    noteRefusedAttempt(memberIdentity, 404);
+    onTarget?.(targetName);
     try {
       log(JSON.stringify({
         event: "gemini_transient_404_retry",
@@ -2177,18 +2188,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     } catch {
       // Observation must never affect the response.
     }
-    if (delayMs > 0) {
-      await discard(p.res);
-      await waitForModelCapacity(delayMs);
-      const retryRes = await attempt(targetIdentity, signal ?? ctrl.signal, targetName);
-      return { res: retryRes, memberName: targetName, memberIdentity: targetIdentity, retried: true };
-    }
+    const prevProject = geminiCall.project;
     try {
+      if (delayMs > 0) {
+        await waitForModelCapacity(delayMs);
+      }
       const retryRes = await attempt(targetIdentity, signal ?? ctrl.signal, targetName);
+      noteRefusedAttempt(memberIdentity, 404);
       await discard(p.res);
       return { res: retryRes, memberName: targetName, memberIdentity: targetIdentity, retried: true };
     } catch (err) {
-      if (ctrl.signal.aborted || req.signal.aborted || signal?.aborted) {
+      geminiCall.project = prevProject;
+      if (ctrl.signal.aborted || req.signal.aborted || signal?.aborted || err === shortWaitDrained) {
         void discard(p.res);
         throw err;
       }
@@ -2483,9 +2494,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       let capacityLongUntil: number | undefined;
       /** Members that answered an overload or server error: not asked again for this request, whatever a short-hold wait clears. */
       const overloaded = new Set<string>();
+      const tried = new Set<string>();
       if (cur) {
         if (cur.status === 404) {
+          const prevServedBy = servedBy;
           const r404 = await retryGeminiTransient404(cur, servedBy, identity);
+          if (r404.memberName !== prevServedBy) tried.add(prevServedBy);
           cur = r404.res;
           servedBy = r404.memberName;
           identity = r404.memberIdentity;
@@ -2499,9 +2513,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               await discard(cur);
               cur = undefined;
               await waitForModelCapacity(cap.delayMs);
-              const excluded = new Set([...(await exhaustedNames()), pick.identity]);
+              const excluded = new Set([...(await exhaustedNames()), ...tried, servedBy]);
               const alt = await pickIdentity(app, deps, excluded, model);
-              const retryName = "identity" in alt ? alt.identity : pick.identity;
+              const retryName = "identity" in alt ? alt.identity : servedBy;
               cur = await attempt(retryName, ctrl.signal, retryName);
               servedBy = retryName;
               identity = await canon(retryName);
@@ -2539,7 +2553,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Every quota answer before the first byte marks that member exhausted until its reset (or briefly for a burst
       // 429), and a credential failure holds the member back; then the next eligible member gets the replayed body,
       // until one answers or none is left (the last answer then stands, or the credential error if there was none).
-      const tried = new Set<string>();
       let name = servedBy;
       const whileRecovering = <T>(work: () => Promise<T>): Promise<T> => recoverySignal ? untilStopped(recoverySignal, work) : work();
       try {
@@ -2585,11 +2598,41 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             continue;
           }
           if (second.status === 404) {
-            const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
-            const r404 = await retryGeminiTransient404(second, name, secondIdentity, new Set([...tried, ...overloaded]), recoverySignal);
-            second = r404.res;
-            name = r404.memberName;
-            next.identity = r404.memberName;
+            const prevName = name;
+            let attemptedTarget = prevName;
+            try {
+              const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+              const r404 = await whileRecovering(() => retryGeminiTransient404(
+                second,
+                name,
+                secondIdentity,
+                new Set([...tried, ...overloaded]),
+                recoverySignal,
+                (target) => { attemptedTarget = target; },
+              ));
+              if (r404.memberName !== prevName) tried.add(prevName);
+              second = r404.res;
+              name = r404.memberName;
+              next.identity = r404.memberName;
+            } catch (err) {
+              if (err === shortWaitDrained) {
+                throw err;
+              }
+              if (req.signal.aborted || ctrl.signal.aborted) {
+                if (cur) void discard(cur);
+                throw new DOMException("aborted", "AbortError");
+              }
+              if (recoverySignal?.aborted) {
+                throw err;
+              }
+              if (isCredentialFailure(err)) {
+                credErr = err;
+                await whileRecovering(() => holdCredentialFailure(attemptedTarget, err));
+              }
+              tried.add(prevName);
+              tried.add(attemptedTarget);
+              continue;
+            }
           }
           // Check for Gemini 503 MODEL_CAPACITY_EXHAUSTED on the failover response.
           if (app.provider === "gemini" && !side && isModelCall(req.method, rest) && second.status === 503) {
