@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { consumerOf } from "../gateway/types.ts";
+import { distributeByWeights } from "../gateway/historical-ingest.ts";
 import type { GatewayModelUsageView, PoolMembership } from "../gateway/usage-view.ts";
 import { isRemovedUsageProvider } from "../cli/usage/providers.ts";
 import { estimateChatModelTokenCost } from "../identities/model-pricing.ts";
@@ -233,6 +234,7 @@ interface ResultLike {
   provider?: unknown;
   identity?: { name?: unknown };
   dailyTotals?: Record<string, number[]>;
+  dailyUsage?: Record<string, number>;
   report?: ReportLike;
   error?: unknown;
   pending?: unknown;
@@ -631,6 +633,78 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
           day, provider: providerId, identity: identityId, pool, app: -1, consumer: -1, model: -1, source: hostId, costKind: estimate,
           input, output, cacheRead, cacheWrite, reasoning: 0, messages, cost,
         });
+      }
+    }
+
+    // Host daily token weights (`host-snapshot-daily-tokens` -> `dailyUsage`) when `dailyTotals` has no host days:
+    // distribute the pre-gateway host residual across those real daily dates instead of emitting `day: null`.
+    if (report && hostDayCount === 0 && raw.dailyUsage) {
+      const remIn = Math.max(0, (reportTotals?.input ?? 0) - datedInput);
+      const remOut = Math.max(0, (reportTotals?.output ?? 0) - datedOutput);
+      const remCr = Math.max(0, (reportTotals?.cacheRead ?? 0) - datedCacheRead);
+      const remCw = Math.max(0, (reportTotals?.cacheWrite ?? 0) - datedCacheWrite);
+      const remReas = dailyEntries.length === 0 ? (reportTotals?.reasoning ?? 0) : 0;
+      const remMsg = Math.max(0, (reportTotals?.messages ?? 0) - datedMessages);
+      const remCost = Math.max(0, (reportTotals?.cost ?? 0) - datedCost);
+      const hasResidual =
+        remIn > RESIDUAL_EPS ||
+        remOut > RESIDUAL_EPS ||
+        remCr > RESIDUAL_EPS ||
+        remCw > RESIDUAL_EPS ||
+        remReas > RESIDUAL_EPS ||
+        remMsg > RESIDUAL_EPS ||
+        remCost > RESIDUAL_EPS;
+      if (hasResidual) {
+        const coveredDays = new Set<string>(dailyEntries.map(([d]) => d));
+        const hostTokenDays = Object.entries(raw.dailyUsage)
+          .filter(([d, tokens]) => /^\d{4}-\d{2}-\d{2}$/.test(d) && num(tokens) > 0 && !coveredDays.has(d) && !gatewayDays?.has(d))
+          .sort((a, b) => a[0].localeCompare(b[0]));
+        if (hostTokenDays.length > 0) {
+          const weights = hostTokenDays.map(([, tokens]) => num(tokens));
+          const inParts = distributeByWeights(remIn, weights, 1);
+          const outParts = distributeByWeights(remOut, weights, 1);
+          const crParts = distributeByWeights(remCr, weights, 1);
+          const cwParts = distributeByWeights(remCw, weights, 1);
+          const reasParts = distributeByWeights(remReas, weights, 1);
+          const msgParts = distributeByWeights(remMsg, weights, 1);
+          const costParts = distributeByWeights(remCost, weights, COST_UNIT);
+          for (let i = 0; i < hostTokenDays.length; i++) {
+            const day = hostTokenDays[i]![0];
+            const input = inParts[i]!;
+            const output = outParts[i]!;
+            const cacheRead = crParts[i]!;
+            const cacheWrite = cwParts[i]!;
+            const reasoning = reasParts[i]!;
+            const messages = msgParts[i]!;
+            const cost = costParts[i]!;
+            if (input + output + cacheRead + cacheWrite + reasoning + messages + cost <= 0) continue;
+            hostDayCount += 1;
+            datedInput += input;
+            datedOutput += output;
+            datedCacheRead += cacheRead;
+            datedCacheWrite += cacheWrite;
+            datedMessages += messages;
+            datedCost += cost;
+            out.push({
+              day,
+              provider: providerId,
+              identity: identityId,
+              pool,
+              app: -1,
+              consumer: -1,
+              model: -1,
+              source: hostId,
+              costKind: estimate,
+              input,
+              output,
+              cacheRead,
+              cacheWrite,
+              reasoning,
+              messages,
+              cost,
+            });
+          }
+        }
       }
     }
 

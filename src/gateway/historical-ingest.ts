@@ -39,6 +39,11 @@ export function isPoolIdentity(identity: string): boolean {
   return lower === "swap" || lower === "pool" || lower.endsWith("-pool");
 }
 
+function isSharedTranscriptIdentity(identity: string): boolean {
+  const lower = identity.trim().toLowerCase();
+  return isPoolIdentity(lower) || lower === "shared" || lower === "default";
+}
+
 const PROVIDER_MAP: Record<string, GatewayProvider> = {
   claude: "claude",
   anthropic: "claude",
@@ -672,26 +677,91 @@ function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefi
 }
 
 /**
+ * Distributes `total` across `weights` using deterministic largest-remainder rounding at `unitScale`
+ * precision (1 for integer tokens, 1e6 for USD micro-dollars) so the sum of parts equals `total`.
+ */
+export function distributeByWeights(total: number, weights: readonly number[], unitScale = 1): number[] {
+  if (weights.length === 0) return [];
+  if (!Number.isFinite(total) || total <= 0) return weights.map(() => 0);
+  const weightSum = weights.reduce((s, w) => s + (Number.isFinite(w) && w > 0 ? w : 0), 0);
+  if (weightSum <= 0) return weights.map(() => 0);
+  const scaledTotal = Math.round(total * unitScale);
+  if (scaledTotal <= 0) return weights.map(() => 0);
+  const exact = weights.map((w) => (scaledTotal * (Number.isFinite(w) && w > 0 ? w : 0)) / weightSum);
+  const floors = exact.map((v) => Math.floor(v));
+  const remainder = scaledTotal - floors.reduce((s, v) => s + v, 0);
+  if (remainder > 0) {
+    const order = exact
+      .map((v, i) => ({ i, frac: v - floors[i]! }))
+      .sort((a, b) => b.frac - a.frac || a.i - b.i);
+    for (let k = 0; k < remainder; k++) {
+      floors[order[k % order.length]!.i]! += 1;
+    }
+  }
+  return unitScale === 1 ? floors : floors.map((v) => v / unitScale);
+}
+
+/**
+ * Drops duplicate alias rows when two raw provider spellings (for example `zai` and `z-ai`) map to
+ * the same canonical provider and carry identical totals for the same `(day, model)`.
+ */
+function dedupeAliasRows(rows: readonly UsageHistoryStored[], canonicalProvider: GatewayProvider): UsageHistoryStored[] {
+  if (rows.length <= 1) return [...rows];
+  const ordered = [...rows].sort((a, b) => {
+    const aCanon = a.provider.trim().toLowerCase() === canonicalProvider ? 0 : 1;
+    const bCanon = b.provider.trim().toLowerCase() === canonicalProvider ? 0 : 1;
+    return aCanon - bCanon || a.provider.localeCompare(b.provider);
+  });
+  const seen = new Map<string, string>();
+  const out: UsageHistoryStored[] = [];
+  for (const r of ordered) {
+    const rawProv = r.provider.trim().toLowerCase();
+    const sig = [
+      r.day ?? "",
+      r.model ?? "",
+      nonNegInt(r.inputTokens),
+      nonNegInt(r.outputTokens),
+      nonNegInt(r.cacheReadTokens),
+      nonNegInt(r.cacheWriteTokens),
+      Number.isFinite(r.estCostUsd) && r.estCostUsd > 0 ? r.estCostUsd.toFixed(6) : "0",
+    ].join("\u0000");
+    const prevProv = seen.get(sig);
+    if (prevProv !== undefined && prevProv !== rawProv) continue;
+    if (prevProv === undefined) seen.set(sig, rawProv);
+    out.push(r);
+  }
+  return out;
+}
+
+const COST_UNIT_SCALE = 1_000_000;
+
+/**
  * Converts `gateway_usage_history` rows for ALL canonical gateway providers into idempotent
  * `HistoricalUsageEvent` rows strictly before each `(provider, identity)`'s first live gateway day
  * (`liveFirstDayByKey`, keyed by `provider\0identity` -> `YYYY-MM-DD`).
  *
  * Uses `host-snapshot-daily` when available for a `(provider, identity)`, and falls back to
- * `host-snapshot-models` (with the same `preCoverageShare` time-ratio as `/api/usage`) only when
- * no daily cost rows exist for that `(provider, identity)`, so the two sources are never added together.
+ * `host-snapshot-models` only when no daily cost rows exist for that `(provider, identity)`, so
+ * the two sources are never added together. When `host-snapshot-daily-tokens` holds daily token
+ * weights for a models-only `(provider, identity)`, each model's residual is distributed across
+ * those real daily dates by token share using deterministic largest-remainder rounding instead of
+ * collapsing onto one anchor day.
  *
  * When `opts.transcriptTotals` is supplied, already-ingested transcript (`tr:...`) totals are
  * subtracted per `(provider, identity, day)` (and for models-only identities, across pre-cutoff days),
- * plus provider-level pool transcript totals (`swap`, `pool`, `*-pool`) proportionally across that
- * provider's history identities on the same day. This preserves 100% of transcript project attribution
- * while ensuring zero dropped dollars and zero double-counting.
+ * plus provider-level pool/shared transcript totals (`swap`, `pool`, `*-pool`, `shared`, `default`)
+ * proportionally across that provider's history identities on the same day. This preserves 100% of
+ * transcript project attribution while ensuring zero dropped dollars and zero double-counting.
  */
 export function extractHistoricalHistoryEvents(
   rows: readonly UsageHistoryStored[],
   liveFirstDayByKey: ReadonlyMap<string, string>,
   opts: ExtractHistoricalHistoryOptions = {},
 ): HistoricalUsageEvent[] {
-  const byKey = new Map<string, { zone: string; daily: UsageHistoryStored[]; models: UsageHistoryStored[] }>();
+  const byKey = new Map<
+    string,
+    { zone: string; daily: UsageHistoryStored[]; dailyTokens: UsageHistoryStored[]; models: UsageHistoryStored[] }
+  >();
   const provZone = new Map<GatewayProvider, string>();
   for (const r of rows) {
     const provider = canonicalGatewayProvider(r.provider);
@@ -700,10 +770,11 @@ export function extractHistoricalHistoryEvents(
     const key = `${provider}\u0000${r.identity}`;
     let bucket = byKey.get(key);
     if (!bucket) {
-      bucket = { zone: r.zone || "UTC", daily: [], models: [] };
+      bucket = { zone: r.zone || "UTC", daily: [], dailyTokens: [], models: [] };
       byKey.set(key, bucket);
     }
     if (r.source === "host-snapshot-daily" && r.day) bucket.daily.push(r);
+    else if (r.source === "host-snapshot-daily-tokens" && r.day) bucket.dailyTokens.push(r);
     else if (r.source === "host-snapshot-models") bucket.models.push(r);
   }
 
@@ -757,7 +828,7 @@ export function extractHistoricalHistoryEvents(
       trByIdPreCutoff.set(idKey, existingAll);
     }
 
-    if (isPoolIdentity(t.identity) && !byKey.has(idKey)) {
+    if (isSharedTranscriptIdentity(t.identity) && !byKey.has(idKey)) {
       const provDayKey = `${t.provider}\u0000${t.day}`;
       const existingPool = poolTrByProvDay.get(provDayKey) ?? emptyTotals();
       addTotals(existingPool, totals);
@@ -787,12 +858,16 @@ export function extractHistoricalHistoryEvents(
     const [provider, identity] = key.split("\u0000") as [GatewayProvider, string];
     const cutoffDay = cutoffFor(key, bucket.zone);
 
-    const dailyHasCost = bucket.daily.some((r) => Number.isFinite(r.estCostUsd) && r.estCostUsd > 0);
-    const modelsHasCost = bucket.models.some((r) => Number.isFinite(r.estCostUsd) && r.estCostUsd > 0);
-    if (bucket.daily.length > 0 && (dailyHasCost || !modelsHasCost)) {
+    const dailyRows = dedupeAliasRows(bucket.daily, provider);
+    const modelRows = dedupeAliasRows(bucket.models, provider);
+    const dailyTokenRows = dedupeAliasRows(bucket.dailyTokens, provider);
+
+    const dailyHasCost = dailyRows.some((r) => Number.isFinite(r.estCostUsd) && r.estCostUsd > 0);
+    const modelsHasCost = modelRows.some((r) => Number.isFinite(r.estCostUsd) && r.estCostUsd > 0);
+    if (dailyRows.length > 0 && (dailyHasCost || !modelsHasCost)) {
       // Aggregate daily rows by (day, model) in case provider aliases map to the same canonical provider.
       const aggByDay = new Map<string, Map<string, PendingDaily>>();
-      for (const r of bucket.daily) {
+      for (const r of dailyRows) {
         if (!r.day) continue;
         if (cutoffDay !== undefined && r.day >= cutoffDay) continue;
         let byModel = aggByDay.get(r.day);
@@ -826,7 +901,7 @@ export function extractHistoricalHistoryEvents(
       continue;
     }
 
-    if (bucket.models.length === 0) continue;
+    if (modelRows.length === 0) continue;
 
     // Aggregate models rows by model and compute overall span matching `historyHostRows` in gateway-usage.ts.
     interface PendingModel extends UsageTotals {
@@ -837,7 +912,7 @@ export function extractHistoricalHistoryEvents(
     const byModel = new Map<string, PendingModel>();
     let groupFirst: string | null = null;
     let groupLast: string | null = null;
-    for (const r of bucket.models) {
+    for (const r of modelRows) {
       if (r.firstDay && (groupFirst === null || r.firstDay < groupFirst)) groupFirst = r.firstDay;
       if (r.lastDay && (groupLast === null || r.lastDay > groupLast)) groupLast = r.lastDay;
       const mKey = r.model ?? "";
@@ -858,7 +933,31 @@ export function extractHistoricalHistoryEvents(
       });
     }
 
-    const fraction = preCoverageFraction(groupFirst, groupLast, cutoffDay, bucket.zone);
+    // Collect daily token weights from `host-snapshot-daily-tokens` when available.
+    const allTokenWeightByDay = new Map<string, number>();
+    const preTokenWeightByDay = new Map<string, number>();
+    let allTokenWeightSum = 0;
+    let preTokenWeightSum = 0;
+    for (const r of dailyTokenRows) {
+      if (!r.day) continue;
+      const w =
+        nonNegInt(r.inputTokens) +
+        nonNegInt(r.outputTokens) +
+        nonNegInt(r.cacheReadTokens) +
+        nonNegInt(r.cacheWriteTokens);
+      if (w <= 0) continue;
+      allTokenWeightByDay.set(r.day, (allTokenWeightByDay.get(r.day) ?? 0) + w);
+      allTokenWeightSum += w;
+      if (cutoffDay === undefined || r.day < cutoffDay) {
+        preTokenWeightByDay.set(r.day, (preTokenWeightByDay.get(r.day) ?? 0) + w);
+        preTokenWeightSum += w;
+      }
+    }
+
+    const fraction =
+      allTokenWeightSum > 0
+        ? Math.min(1, Math.max(0, preTokenWeightSum / allTokenWeightSum))
+        : preCoverageFraction(groupFirst, groupLast, cutoffDay, bucket.zone);
     if (fraction <= 0) continue;
 
     const scaledItems = [...byModel.values()].map((item) => ({
@@ -872,8 +971,47 @@ export function extractHistoricalHistoryEvents(
 
     deductProportionally(scaledItems, trByIdPreCutoff.get(key));
 
+    const sortedPreTokenDays = [...preTokenWeightByDay.entries()].sort((a, b) => a[0].localeCompare(b[0]));
     const provModels = modelsByProv.get(provider) ?? [];
     for (const item of scaledItems) {
+      if (sortedPreTokenDays.length > 0) {
+        const spanFiltered = sortedPreTokenDays.filter(
+          ([day]) =>
+            (item.firstDay === null || day >= item.firstDay) &&
+            (item.lastDay === null || day <= item.lastDay),
+        );
+        const dayEntries = spanFiltered.length > 0 ? spanFiltered : sortedPreTokenDays;
+        const weights = dayEntries.map(([, w]) => w);
+        const inParts = distributeByWeights(item.inputTokens, weights, 1);
+        const outParts = distributeByWeights(item.outputTokens, weights, 1);
+        const crParts = distributeByWeights(item.cacheReadTokens, weights, 1);
+        const cwParts = distributeByWeights(item.cacheWriteTokens, weights, 1);
+        const costParts = distributeByWeights(item.estCostUsd, weights, COST_UNIT_SCALE);
+        for (let i = 0; i < dayEntries.length; i++) {
+          const day = dayEntries[i]![0];
+          const inputTokens = inParts[i]!;
+          const outputTokens = outParts[i]!;
+          const cacheReadTokens = crParts[i]!;
+          const cacheWriteTokens = cwParts[i]!;
+          const estCostUsd = costParts[i]!;
+          if (estCostUsd <= 1e-6 && inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens <= 0) {
+            continue;
+          }
+          provModels.push({
+            provider,
+            identity,
+            model: item.model,
+            effectiveDay: day,
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            estCostUsd,
+          });
+        }
+        continue;
+      }
+
       const anchorDay = item.lastDay ?? item.firstDay ?? groupLast ?? groupFirst ?? "2026-11-01";
       const effectiveDay = cutoffDay !== undefined && anchorDay >= cutoffDay ? shiftDay(cutoffDay, -1) : anchorDay;
       provModels.push({

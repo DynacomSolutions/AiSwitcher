@@ -85,6 +85,7 @@ export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_da
 WITH raw_base AS (
   SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(app, '') AS app, COALESCE(client, '') AS client,
          NULLIF(project, '') AS project, NULLIF(session_key, '') AS session_key,
+         COALESCE(historical_key, '') AS historical_key,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
   FROM gateway_usage
   WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
@@ -152,7 +153,7 @@ WITH raw_base AS (
            sp.project,
            ap.project,
            lsp.project,
-           CASE WHEN r.session_key IS NULL OR ks.session_key IS NULL THEN wp.project ELSE NULL END
+           CASE WHEN (r.session_key IS NULL OR ks.session_key IS NULL) AND r.historical_key NOT LIKE 'hh:%' THEN wp.project ELSE NULL END
          ) AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
   FROM raw_base r
@@ -270,7 +271,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     FROM gateway_usage
     WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
       AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
-      AND COALESCE(project, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))`) as BucketRow[];
+      AND COALESCE(project, '') = '' AND COALESCE(historical_key, '') NOT LIKE 'hh:%' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))`) as BucketRow[];
   if (bucketRows.length === 0) return { bySession, byHour: [] };
 
   const ownIdRows = (await tx`
