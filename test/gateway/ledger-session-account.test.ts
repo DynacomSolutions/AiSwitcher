@@ -73,6 +73,7 @@ const CASES: Case[] = [
   { provider: "gemini", style: "gemini", path: "/v1internal:generateContent", body: geminiEnvelope({ session_id: SID }), answer: GEMINI_ANSWER },
   { provider: "grokbuild", style: "cursor", path: "/agent.v1.AgentService/RunSSE", headers: { "x-request-id": SID }, body: { requestId: SID }, answer: '{"tokenUsage":{"inputTokens":2,"outputTokens":1}}' },
   { provider: "localllm", style: "openai", path: "/chat/completions", body: { model: "m-synthetic", messages: [], prompt_cache_key: SID }, answer: OPENAI_ANSWER },
+  { provider: "basalt", style: "openai", path: "/chat/completions", body: { model: "m-synthetic", messages: [], prompt_cache_key: SID }, answer: OPENAI_ANSWER },
 ];
 
 async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ rows: UsageRow[]; logs: Array<Record<string, unknown>> }> {

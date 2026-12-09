@@ -200,6 +200,9 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
     case "localllm":
       // Local LLM is OpenAI-compatible (`GET /v1/models`); the one style is openai.
       return { kind: "upstream", url: `${adapterFor("localllm").upstreamBase(style)}/models${id}`, side: true, models };
+    case "basalt":
+      // Basalt is OpenAI-compatible (`GET /v1/models`); the one style is openai.
+      return { kind: "upstream", url: `${adapterFor("basalt").upstreamBase(style)}/models${id}`, side: true, models };
     case "bedrock":
       // One list for both styles, like Z.ai: the Mantle list. The URL is a shape only: the adapter's `listRequest` asks the host of each
       // member's own region (the host never comes from the client or from the app).

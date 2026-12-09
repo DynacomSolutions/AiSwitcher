@@ -1,4 +1,5 @@
 import type { GatewayProvider } from "../types.ts";
+import { basaltAdapter } from "./basalt.ts";
 import { bedrockAdapter } from "./bedrock.ts";
 import { claudeAdapter } from "./claude.ts";
 import { codexAdapter } from "./codex.ts";
@@ -26,6 +27,7 @@ const ADAPTERS: Record<GatewayProvider, ProviderAdapter> = {
   bedrock: bedrockAdapter,
   grokbuild: grokbuildAdapter,
   localllm: localllmAdapter,
+  basalt: basaltAdapter,
 };
 
 export function adapterFor(provider: GatewayProvider): ProviderAdapter {

@@ -177,6 +177,14 @@ const CONTRACT_CASES: Record<GatewayProvider, ProviderContractCase> = {
     usage: standardUsage,
     rawUpstream429: () => rawJson429({ error: { type: "rate_limit_error", message: KIMI_RAW_WEEKLY_MESSAGE } }),
   },
+  basalt: {
+    style: "openai",
+    path: "/v1/chat/completions",
+    body: JSON.stringify({ model: "qwen4-35b-a3b-uncensored", messages: [] }),
+    contentType: "application/json",
+    usage: standardUsage,
+    rawUpstream429: () => rawJson429({ error: { type: "rate_limit_error", message: KIMI_RAW_WEEKLY_MESSAGE } }),
+  },
 };
 
 function extractErrorMessage(style: ApiStyle, parsed: unknown): string {

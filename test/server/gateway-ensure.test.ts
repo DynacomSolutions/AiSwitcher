@@ -718,10 +718,11 @@ describe("ensureGatewayApps", () => {
     expect(again.existing.map((x) => x.name)).toEqual(["t3-gemini-alice"]);
   });
 
-  test("ENSURE_PROVIDERS names claude, codex, gemini, localllm and subq", () => {
-    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["claude", "codex", "gemini", "localllm", "subq"]);
+  test("ENSURE_PROVIDERS names basalt, claude, codex, gemini, localllm and subq", () => {
+    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["basalt", "claude", "codex", "gemini", "localllm", "subq"]);
     expect(ENSURE_PROVIDERS.subq).toEqual({ style: "openai" });
     expect(ENSURE_PROVIDERS.localllm).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.basalt).toEqual({ style: "openai" });
   });
 
   test("creates t3-subq-<identity> and agents-subq as OpenAI-style apps with the T3 consumers", async () => {
@@ -956,5 +957,26 @@ describe("localllm ensure", () => {
     expect(on.failed).toEqual([]);
     const created = apps.find((a) => a.name === "agents-localllm");
     expect(created).toMatchObject({ provider: "localllm", style: "openai", target: { kind: "pool" }, consumer: "agents" });
+  });
+});
+
+describe("basalt ensure", () => {
+  test("ENSURE_PROVIDERS includes basalt with openai style and defaultCandidates defaults on unless AIS_BASALT_UPSTREAM is empty", async () => {
+    expect(ENSURE_PROVIDERS.basalt).toEqual({ style: "openai" });
+    expect(await defaultCandidates("basalt", { env: {} })).toEqual({ pins: [], pool: true });
+    expect(await defaultCandidates("basalt", { env: { AIS_BASALT_UPSTREAM: "" } })).toEqual({ pins: [], pool: false });
+    expect(await defaultCandidates("basalt", { env: { AIS_BASALT_UPSTREAM: "http://basalt.example.invalid:8080" } })).toEqual({ pins: [], pool: true });
+  });
+
+  test("ensures agents-basalt pool app when basalt is active and skips when disabled", async () => {
+    const off = await ensurer({ basalt: { pins: [], pool: false } }).run({ provider: "basalt" });
+    expect(off.created).toEqual([]);
+    expect(off.failed).toEqual([]);
+
+    const on = await ensurer({ basalt: { pins: [], pool: true } }).run({ provider: "basalt" });
+    expect(on.created).toEqual([{ name: "agents-basalt", provider: "basalt", target: { kind: "pool" } }]);
+    expect(on.failed).toEqual([]);
+    const created = apps.find((a) => a.name === "agents-basalt");
+    expect(created).toMatchObject({ provider: "basalt", style: "openai", target: { kind: "pool" }, consumer: "agents" });
   });
 });

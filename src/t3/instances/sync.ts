@@ -22,6 +22,8 @@ import { GEMINI_QUOTA_MARKER, GEMINI_QUOTA_SOURCE_ID, planQuotaSource, planQuota
 import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { LOCALLLM_TOKEN_FILE, localllmOpencodeText } from "./localllm.ts";
 import { localLlmContextLimit, localLlmModels, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
+import { BASALT_TOKEN_FILE, basaltOpencodeText } from "./basalt.ts";
+import { basaltContextLimit, basaltModels, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -266,6 +268,10 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
   "opencode-localllm": {
     isLegacyEntry: (entry) => isLegacySubqEntry(entry),
     apply: applyOpencodeLocalllm,
+  },
+  "opencode-basalt": {
+    isLegacyEntry: (entry) => isLegacySubqEntry(entry),
+    apply: applyOpencodeBasalt,
   },
 };
 
@@ -624,6 +630,35 @@ async function applyOpencodeLocalllm(c: Ctx, p: PlannedInstance, url: string, to
   }
   if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
   if (await putFile(join(folder, LOCALLLM_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
+}
+
+/**
+ * Basalt (host and pod alike): a local OpenCode ACP entry (`source: "local"`, `commandArgs: ["acp"]`, no `agentId`) with a folder
+ * holding `opencode.json` (one `basalt` provider on the gateway app URL) and the app token file. Isolated as `source: "local"` so
+ * T3 Code does not share the `opencode` registry model cache between `t3-basalt-*` and `t3-opencode-*`.
+ */
+async function applyOpencodeBasalt(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
+  const folder = folderOf(c, p.id);
+  const env = (name: string, value: string) => ({ name, value, sensitive: false });
+  let existed = false;
+  let changed = await putEntry(c, p.id, (existing) => {
+    existed = existing !== undefined;
+    const { agentId: _agentId, ...rest } = obj(existing?.config) ?? {};
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...rest, source: "local", commandPath: c.bin("opencode"), commandArgs: ["acp"] }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
+  });
+  const cfgPath = join(folder, "opencode.json");
+  const syncEnv = c.o.env ?? process.env;
+  const text = basaltOpencodeText(await fileText(cfgPath), url, basaltModels(syncEnv), {
+    context: basaltContextLimit(syncEnv),
+    output: basaltOutputLimit(syncEnv),
+  });
+  if (!c.check) {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await chmod(folder, 0o700);
+  }
+  if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
+  if (await putFile(join(folder, BASALT_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
 }
 

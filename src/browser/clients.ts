@@ -207,6 +207,8 @@ export const BROWSER_CLIENTS: Record<BrowserTool, BrowserClient[]> = {
   grokbuild: [],
   // Local LLM has no browser client of its own (its CLI is OpenCode).
   localllm: [],
+  // Basalt has no browser client of its own (its CLI is OpenCode).
+  basalt: [],
 };
 
 export const fileClients = (tool: BrowserTool): FileClient[] => BROWSER_CLIENTS[tool].filter((c): c is FileClient => c.kind === "file");

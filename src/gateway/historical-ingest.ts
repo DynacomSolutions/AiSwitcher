@@ -60,6 +60,7 @@ const PROVIDER_MAP: Record<string, GatewayProvider> = {
   "aws-bedrock": "bedrock",
   grokbuild: "grokbuild",
   localllm: "localllm",
+  basalt: "basalt",
 };
 
 /** Maps a tool or canonical usage provider name to its gateway provider, or undefined. */

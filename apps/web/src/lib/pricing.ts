@@ -55,6 +55,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   opencode: "OpenCode",
   bedrock: "Bedrock",
   localllm: "Local LLM",
+  basalt: "Basalt",
   deepseek: "DeepSeek",
   qwen: "Qwen",
   mistral: "Mistral",
