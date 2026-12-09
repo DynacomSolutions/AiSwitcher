@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, MessageSquare, Send, Terminal } from "lucide-react";
+import { ArrowDown, ChevronRight, MessageSquare, Send, Terminal } from "lucide-react";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import type { VoiceProviderId } from "@/types/api";
 import { A2UISurfaceView, type A2UIActionPayload } from "./A2UISurface";
+import { splitTextWithLinks } from "./a2ui";
 import {
   AUTO_SCROLL_THRESHOLD_PX,
+  CHAT_FEED_PIN_THRESHOLD_PX,
+  createFeedAutoScrollController,
   defaultPaletteForProvider,
+  isFeedScrollable,
   isInterruptedTranscriptItem,
   isNearFeedBottom,
   paletteById,
@@ -14,7 +18,13 @@ import {
   type VoiceTranscriptItem,
 } from "./model";
 
-export { AUTO_SCROLL_THRESHOLD_PX, isInterruptedTranscriptItem, isNearFeedBottom };
+export {
+  AUTO_SCROLL_THRESHOLD_PX,
+  CHAT_FEED_PIN_THRESHOLD_PX,
+  createFeedAutoScrollController,
+  isInterruptedTranscriptItem,
+  isNearFeedBottom,
+};
 
 export interface VoiceChatFeedProps {
   items: readonly VoiceTranscriptItem[];
@@ -38,6 +48,29 @@ function shortProviderLabel(provider?: VoiceProviderId): string | null {
   return null;
 }
 
+function LinkedMessageText({ text }: { text: string }) {
+  const segments = splitTextWithLinks(text);
+  return (
+    <>
+      {segments.map((segment, idx) =>
+        segment.type === "link" ? (
+          <a
+            key={`link-${idx}`}
+            href={segment.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-all text-sky-300 underline decoration-sky-400/60 underline-offset-2 transition hover:text-sky-200"
+          >
+            {segment.value}
+          </a>
+        ) : (
+          <span key={`text-${idx}`}>{segment.value}</span>
+        ),
+      )}
+    </>
+  );
+}
+
 export function VoiceChatFeed({
   items,
   canSendToT3,
@@ -47,8 +80,10 @@ export function VoiceChatFeed({
   onA2UIAction,
 }: VoiceChatFeedProps) {
   const feedRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
+  const scrollControllerRef = useRef(createFeedAutoScrollController(CHAT_FEED_PIN_THRESHOLD_PX));
+  const [isPinnedToBottom, setIsPinnedToBottom] = useState(true);
   const [expandedInterrupted, setExpandedInterrupted] = useState<Record<string, boolean>>({});
+  const isEmpty = items.length === 0;
   const lastItem = items.length > 0 ? items[items.length - 1] : null;
   const lastItemId = lastItem?.id ?? "";
   const lastItemText = lastItem?.text ?? "";
@@ -57,29 +92,10 @@ export function VoiceChatFeed({
     setExpandedInterrupted((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  // Track whether the user manually scrolled up (>80 px from bottom) on the scrollable parent container.
-  useEffect(() => {
-    const parent = feedRef.current?.parentElement;
-    if (!parent) return;
-    const onScroll = () => {
-      stickToBottomRef.current = isNearFeedBottom(
-        {
-          scrollHeight: parent.scrollHeight,
-          scrollTop: parent.scrollTop,
-          clientHeight: parent.clientHeight,
-        },
-        AUTO_SCROLL_THRESHOLD_PX,
-      );
-    };
-    parent.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      parent.removeEventListener("scroll", onScroll);
-    };
-  }, [items.length === 0]);
-
-  // Smoothly auto-scroll to the bottom on new messages or live streaming text deltas unless scrolled up.
-  useEffect(() => {
-    if (!stickToBottomRef.current) return;
+  const handleJumpToLatest = () => {
+    const controller = scrollControllerRef.current;
+    controller.startJumpToLatest();
+    setIsPinnedToBottom(true);
     const parent = feedRef.current?.parentElement;
     if (!parent) return;
     if (typeof parent.scrollTo === "function") {
@@ -87,6 +103,75 @@ export function VoiceChatFeed({
     } else {
       parent.scrollTop = parent.scrollHeight;
     }
+    controller.noteProgrammaticScroll(parent.scrollTop);
+  };
+
+  // Track user scroll position and upward scroll intent on the scrollable parent container.
+  useEffect(() => {
+    const controller = scrollControllerRef.current;
+    if (isEmpty) {
+      controller.reset();
+      setIsPinnedToBottom(true);
+      return;
+    }
+    const parent = feedRef.current?.parentElement;
+    if (!parent) return;
+    controller.noteProgrammaticScroll(parent.scrollTop);
+
+    const syncPinnedState = (nextPinned: boolean) => {
+      setIsPinnedToBottom((prev) => (prev === nextPinned ? prev : nextPinned));
+    };
+
+    const onScroll = () => {
+      const nextPinned = controller.onScroll({
+        scrollHeight: parent.scrollHeight,
+        scrollTop: parent.scrollTop,
+        clientHeight: parent.clientHeight,
+      });
+      syncPinnedState(nextPinned);
+    };
+    const onWheel = (event: WheelEvent) => {
+      const nextPinned = controller.onWheel(event.deltaY, isFeedScrollable(parent));
+      syncPinnedState(nextPinned);
+    };
+    const onTouchStart = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (touch) controller.onTouchStart(touch.clientY);
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!touch) return;
+      const nextPinned = controller.onTouchMove(touch.clientY, isFeedScrollable(parent));
+      syncPinnedState(nextPinned);
+    };
+    const onTouchEnd = () => {
+      controller.onTouchEnd();
+    };
+
+    parent.addEventListener("scroll", onScroll, { passive: true });
+    parent.addEventListener("wheel", onWheel, { passive: true });
+    parent.addEventListener("touchstart", onTouchStart, { passive: true });
+    parent.addEventListener("touchmove", onTouchMove, { passive: true });
+    parent.addEventListener("touchend", onTouchEnd, { passive: true });
+    parent.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      parent.removeEventListener("scroll", onScroll);
+      parent.removeEventListener("wheel", onWheel);
+      parent.removeEventListener("touchstart", onTouchStart);
+      parent.removeEventListener("touchmove", onTouchMove);
+      parent.removeEventListener("touchend", onTouchEnd);
+      parent.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [isEmpty]);
+
+  // Keep pinned to the bottom on new messages or live streaming deltas unless the user scrolled up.
+  useEffect(() => {
+    const controller = scrollControllerRef.current;
+    if (!controller.shouldAutoScroll()) return;
+    const parent = feedRef.current?.parentElement;
+    if (!parent) return;
+    parent.scrollTop = parent.scrollHeight;
+    controller.noteProgrammaticScroll(parent.scrollTop);
   }, [items.length, lastItemId, lastItemText]);
 
   if (items.length === 0) {
@@ -149,7 +234,9 @@ export function VoiceChatFeed({
                   {time ? <span className="text-[10px] text-zinc-500">{time}</span> : null}
                 </div>
                 <div className="flex items-stretch justify-end gap-2">
-                  <p className="whitespace-pre-wrap break-words text-zinc-100">{item.text}</p>
+                  <p className="whitespace-pre-wrap break-words text-zinc-100">
+                    <LinkedMessageText text={item.text} />
+                  </p>
                   {speakerColor ? (
                     <span
                       aria-hidden
@@ -247,7 +334,7 @@ export function VoiceChatFeed({
                 {isExpanded ? (
                   <div data-slot="voice-interrupted-content" className="mt-1.5">
                     <p data-slot="voice-interrupted-body" className="whitespace-pre-wrap break-words text-zinc-100/90">
-                      {item.text}
+                      <LinkedMessageText text={item.text} />
                     </p>
                     {item.uiSurface ? (
                       <A2UISurfaceView
@@ -301,7 +388,9 @@ export function VoiceChatFeed({
                 ) : null}
                 {time ? <span className="ml-auto pl-2 text-[10px] text-zinc-500">{time}</span> : null}
               </div>
-              <p className="whitespace-pre-wrap break-words text-zinc-100/95">{item.text}</p>
+              <p className="whitespace-pre-wrap break-words text-zinc-100/95">
+                <LinkedMessageText text={item.text} />
+              </p>
               {item.uiSurface ? (
                 <A2UISurfaceView
                   surface={item.uiSurface}
@@ -325,6 +414,21 @@ export function VoiceChatFeed({
           </div>
         );
       })}
+      {!isPinnedToBottom ? (
+        <div className="pointer-events-none sticky bottom-2 z-10 -mt-2 h-0 overflow-visible">
+          <div className="absolute inset-x-0 bottom-0 flex justify-center">
+            <button
+              type="button"
+              data-slot="voice-chat-jump-latest"
+              onClick={handleJumpToLatest}
+              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-zinc-900/95 px-3 py-1 text-[11px] font-medium text-zinc-100 shadow-lg ring-1 ring-white/18 backdrop-blur-xl transition hover:bg-zinc-800 hover:ring-white/35"
+            >
+              <ArrowDown className="size-3 shrink-0" aria-hidden />
+              <span>Jump to latest</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

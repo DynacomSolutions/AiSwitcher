@@ -1,6 +1,14 @@
-import { CheckSquare, Square } from "lucide-react";
+import { CheckSquare, ExternalLink, Square } from "lucide-react";
 
 import type { A2UIActionVariant, A2UIComponent, A2UISurface, A2UITextTone } from "./a2ui";
+
+function displayHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, "");
+  } catch {
+    return rawUrl;
+  }
+}
 
 export interface A2UIActionPayload {
   surfaceId: string;
@@ -206,6 +214,70 @@ function A2UIComponentNode({
             >
               {action.label}
             </button>
+          ))}
+        </div>
+      );
+
+    case "links":
+      return (
+        <div data-a2ui-type="links" className="flex flex-col gap-1.5">
+          {component.items.map((link, idx) => (
+            <a
+              key={`${surfaceId}-link-${idx}`}
+              href={link.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group flex items-start justify-between gap-2 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-left transition hover:border-sky-400/40 hover:bg-sky-500/10"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[11px] font-medium text-sky-200 group-hover:text-sky-100">
+                  {link.label}
+                </div>
+                {link.description ? (
+                  <div className="mt-0.5 line-clamp-2 text-[10px] text-zinc-400">
+                    {link.description}
+                  </div>
+                ) : null}
+                <div className="mt-0.5 truncate text-[10px] text-zinc-500">
+                  {displayHostname(link.url)}
+                </div>
+              </div>
+              <ExternalLink
+                className="mt-0.5 size-3 shrink-0 text-zinc-400 transition group-hover:text-sky-200"
+                aria-hidden
+              />
+            </a>
+          ))}
+        </div>
+      );
+
+    case "images":
+      return (
+        <div
+          data-a2ui-type="images"
+          className={`grid gap-2 ${component.items.length === 1 ? "grid-cols-1" : "grid-cols-2 sm:grid-cols-3"}`}
+        >
+          {component.items.map((img, idx) => (
+            <a
+              key={`${surfaceId}-image-${idx}`}
+              href={img.sourceUrl ?? img.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group overflow-hidden rounded-md border border-white/10 bg-zinc-950/70 transition hover:border-sky-400/40"
+            >
+              <img
+                src={img.url}
+                alt={img.alt}
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                className="aspect-video w-full bg-zinc-900 object-cover transition duration-200 group-hover:scale-[1.02]"
+              />
+              {img.caption ? (
+                <div className="truncate px-2 py-1 text-[10px] text-zinc-300">
+                  {img.caption}
+                </div>
+              ) : null}
+            </a>
           ))}
         </div>
       );

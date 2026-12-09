@@ -412,7 +412,7 @@ export const api = {
       }),
     ),
   createVoiceT3Thread: (body: {
-    projectId: string;
+    projectId?: string;
     title: string;
     prompt?: string;
     environmentId?: string;

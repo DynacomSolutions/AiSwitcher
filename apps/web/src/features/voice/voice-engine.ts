@@ -122,7 +122,7 @@ export interface VoiceRoomCallbacks {
   ) => Promise<{ ok: boolean; detail?: string }>;
   onToolCreateThread?: (
     agentId: string,
-    opts: { projectId: string; title: string; prompt?: string; environmentId?: string },
+    opts: { projectId?: string; title: string; prompt?: string; environmentId?: string },
   ) => Promise<{ ok: boolean; thread?: unknown; detail?: string }>;
   getDefaultEnvironmentId?: () => string | undefined;
   onAnalysersReady: (input: AnalyserNode | null, output: AnalyserNode | null) => void;
@@ -3161,19 +3161,13 @@ export class VoiceRoomEngine {
     }
 
     if (toolName === "create_thread" || toolName === "create_t3_thread") {
-      const projectId = str("projectId") || str("project") || str("projectName");
+      const projectId = str("projectId") || str("project") || str("projectName") || undefined;
       const title = str("title");
       const prompt = str("prompt") || undefined;
-      if (!projectId) {
-        return {
-          ok: false,
-          detail: 'Missing required "projectId" argument (pass a project ID, name, or org/repo, or call list_projects first)',
-        };
-      }
       if (!title) return { ok: false, detail: 'Missing required "title" argument' };
       if (this.callbacks.onToolCreateThread) {
         const res = await this.callbacks.onToolCreateThread(session.agent.id, {
-          projectId,
+          ...(projectId ? { projectId } : {}),
           title,
           prompt,
           environmentId,
@@ -3188,7 +3182,7 @@ export class VoiceRoomEngine {
         return { ok: false, detail: "T3 thread creation API is unavailable" };
       }
       const created = await this.apiClient.createVoiceT3Thread({
-        projectId,
+        ...(projectId ? { projectId } : {}),
         title,
         prompt,
         environmentId,
@@ -3334,7 +3328,10 @@ export class VoiceRoomEngine {
         return { ok: false, detail: "Web search API is unavailable" };
       }
       const rawCategory = str("categories");
-      const categories = rawCategory === "general" || rawCategory === "news" ? rawCategory : undefined;
+      const categories =
+        rawCategory === "general" || rawCategory === "news" || rawCategory === "images"
+          ? rawCategory
+          : undefined;
       const rawTimeRange = str("timeRange") || str("time_range");
       const timeRange =
         rawTimeRange === "day" || rawTimeRange === "week" || rawTimeRange === "month" || rawTimeRange === "year"
@@ -3377,6 +3374,8 @@ export class VoiceRoomEngine {
               ...(source ? { source } : {}),
               snippet: item.snippet,
               ...(item.publishedDate ? { publishedDate: item.publishedDate } : {}),
+              ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
+              ...(item.thumbnailUrl ? { thumbnailUrl: item.thumbnailUrl } : {}),
             };
           }),
         };
