@@ -87,12 +87,17 @@ export interface HttpKubeOptions {
   watchGraceMs?: number;
 }
 
+/** Builds the Kubernetes API path for `AgentSession` resources in the given API group and namespace. */
+export function agentSessionsPath(group: string, namespace: string, name?: string): string {
+  return `/apis/${group}/v1alpha1/namespaces/${encodeURIComponent(namespace)}/agentsessions${name ? `/${encodeURIComponent(name)}` : ""}`;
+}
+
 export class HttpKubeApi implements KubeApi {
   constructor(private readonly o: HttpKubeOptions) {}
 
   private sessionsPath(name?: string): string {
     const { group, namespace } = this.o.env;
-    return `/apis/${group}/v1alpha1/namespaces/${encodeURIComponent(namespace)}/agentsessions${name ? `/${encodeURIComponent(name)}` : ""}`;
+    return agentSessionsPath(group, namespace, name);
   }
 
   private init(method: string, signal: AbortSignal | undefined, extra: Record<string, string> = {}, body?: string): RequestInit {

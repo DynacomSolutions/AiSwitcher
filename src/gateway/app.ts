@@ -57,6 +57,17 @@ import type { ResetLogger } from "./reset-log.ts";
 import { countToolErrors } from "./request-meta.ts";
 import { streamUsage, type StreamFlags } from "./stream-usage.ts";
 import { usageLogContentType, usageLogMethod, usageLogPath, type UsageShape } from "./usage-shape.ts";
+import {
+  createLocalGpuWaitState,
+  gpuPreempted503,
+  isLocalGpuProvider,
+  isTransientGpuError,
+  startLocalGpuWaitHold,
+  wantsStream,
+  type LocalGpuProvider,
+  type LocalGpuWaitConfig,
+  type LocalGpuWaitState,
+} from "./local-gpu-wait.ts";
 
 export interface GatewayDeps {
   store: GatewayStore;
@@ -116,6 +127,8 @@ export interface GatewayDeps {
   runaway?: RunawayTracker;
   /** Optional metadata-only OTLP/HTTP span exporter (otel.ts). Absent when disabled (zero overhead). */
   otel?: OtelExporter;
+  /** Optional configuration for local GPU preemption waiting (basalt / localllm). */
+  localGpuWait?: LocalGpuWaitConfig;
 }
 
 /** Side-count database calls in flight at once for the whole gateway process (all apps share one gate); the rest queue for a slot. */
@@ -605,8 +618,12 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
   const geminiState = deps.geminiState ?? new GeminiState(undefined, deps.kvCache);
+  const localGpuWait = createLocalGpuWaitState({
+    ...deps.localGpuWait,
+    now: deps.localGpuWait?.now ?? (() => deps.now().getTime()),
+  });
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, settlingResets, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic)
+    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, settlingResets, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic, localGpuWait)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -626,7 +643,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, settlingResets: Map<string, LimitCandidate>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, settlingResets: Map<string, LimitCandidate>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, localGpuWait: LocalGpuWaitState): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -2410,6 +2427,58 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   identity = await canon(pick.identity);
   /** The pool member (as named in the pool) whose answer the client gets. */
   let servedBy = pick.identity;
+  const handleLocalGpuPreempted = async (provider: LocalGpuProvider): Promise<Response> => {
+    const statusMessage = await localGpuWait.getStatus(provider, ctrl.signal).catch(() =>
+      provider === "basalt"
+        ? "Waiting for Basalt on hq RTX 5080: reloading model weights; resumes automatically in ~20s."
+        : "Waiting for Local LLM on hq0/hq1: reloading model weights; resumes automatically in ~20s.",
+    );
+    if (
+      body.kind === "buffered" &&
+      wantsStream(body.bytes) &&
+      !req.signal.aborted &&
+      !ctrl.signal.aborted &&
+      !deps.drainSignal?.aborted &&
+      localGpuWait.gate.tryEnter(body.bytes.length)
+    ) {
+      const bytesLen = body.bytes.length;
+      const ownedReleaseBody = releaseBody;
+      releaseBody = undefined;
+      req.signal.removeEventListener("abort", onAbort);
+      const usageStyle = adapter.usageStyle(style, rest);
+      const tap = new UsageTap(usageStyle, "text/event-stream");
+      return startLocalGpuWaitHold({
+        provider,
+        model,
+        bytesLen,
+        gate: localGpuWait.gate,
+        limits: localGpuWait.limits,
+        releaseBody: ownedReleaseBody,
+        initialStatus: statusMessage,
+        getStatus: (signal) => localGpuWait.getStatus(provider, signal),
+        replay: (signal) => attempt(identity, signal, pick.identity),
+        clientSignal: req.signal,
+        drainSignal: deps.drainSignal,
+        now: deps.localGpuWait?.now ?? (() => deps.now().getTime()),
+        onReplayAccepted: () => {
+          outgoingUsage = undefined;
+          body = { kind: "none" };
+        },
+        onChunk: (chunk) => {
+          if (ttfbMs === undefined && chunk.length > 0) ttfbMs = Math.round(performance.now() - started);
+          tap.write(chunk);
+        },
+        onFinish: ({ status, httpStatus, reason }) => {
+          const counts = status === "ok" ? tap.result() : undefined;
+          const tapStatus = status === "ok" ? tap.status() : undefined;
+          record(identity, status, httpStatus, counts, true, tapStatus, model, reason);
+        },
+      });
+    }
+    req.signal.removeEventListener("abort", onAbort);
+    record(identity, "upstream_error", 503, undefined, false, undefined, model, "gpu_preempted");
+    return gpuPreempted503(statusMessage);
+  };
   let up: Response;
   try {
     // Every Code Assist call of Gemini gets the failover, model method or not.
@@ -2801,6 +2870,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (!cur) throw credErr;
     up = cur;
+    if (isLocalGpuProvider(app.provider) && !side && route === undefined && up.status === 503 && !refusals.has(up) && !up.headers.has(GATEWAY_ERROR_HEADER)) {
+      await discard(up);
+      return await handleLocalGpuPreempted(app.provider);
+    }
     if (app.target.kind === "pool" && !side && up.status < 400) {
       releaseHolds(servedBy);
       clearFullPoolProbe(); // The provider accepted the request: the pool has room, so no wait.
@@ -2863,6 +2936,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // The stable code (login-dead, refresh-failed, ...) goes in the log row, so a 502 names its cause.
       record(identity, "credential_error", credentialStatus(), undefined, false, undefined, model, `credential:${err.code}`);
       return providerError(style, credentialStatus(), err.clientMessage, "credential_unavailable");
+    }
+    if (isLocalGpuProvider(app.provider) && !side && route === undefined && isTransientGpuError(err)) {
+      return await handleLocalGpuPreempted(app.provider);
     }
     // Never echo the error: it may carry paths or provider text.
     const credential = err instanceof RefreshCooldownError || err instanceof NotRefreshableError || (err as { name?: string } | null)?.name === "SwapLockError";
