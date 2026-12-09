@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { inClusterKube } from "./chat/kube-http.ts";
+import { agentSessionsPath, inClusterKube } from "./chat/kube-http.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX, GATEWAY_UPSTREAM_HEADER } from "./errors.ts";
 import { skipJsonWhitespace } from "./model-scan.ts";
 import type { GatewayProvider } from "./types.ts";
@@ -113,7 +113,7 @@ const LOCALLLM_NODES = new Set(["hq0", "hq1"]);
 
 const DEFAULT_CACHE_MS = 5_000;
 const DEFAULT_KUBE_TIMEOUT_MS = 2_000;
-const AGENT_SESSIONS_PATH = "/apis/agents.dynacom.dev/v1alpha1/namespaces/agents/agentsessions";
+const DEFAULT_AGENT_SESSIONS_NAMESPACE = "agents";
 
 const TRANSIENT_CODES = new Set([
   "ECONNREFUSED",
@@ -220,6 +220,9 @@ export function createKubeSessionLister(options?: Pick<LocalGpuWaitConfig, "cach
   const env = options?.env ?? process.env;
   const readFile = options?.readFile ?? ((p: string) => readFileSync(p, "utf8"));
   const now = options?.now ?? Date.now;
+  const group = env.AIS_GATEWAY_CHAT_GROUP?.trim() || env.AIS_AGENT_PODS_GROUP?.trim() || "";
+  const namespace = env.AIS_GATEWAY_CHAT_NAMESPACE?.trim() || DEFAULT_AGENT_SESSIONS_NAMESPACE;
+  const sessionsPath = group ? agentSessionsPath(group, namespace) : undefined;
 
   let kube: ReturnType<typeof inClusterKube> | null | undefined;
   let cached: readonly GpuAgentSession[] = [];
@@ -242,6 +245,11 @@ export function createKubeSessionLister(options?: Pick<LocalGpuWaitConfig, "cach
       return cached;
     }
     if (inflight) return inflight;
+    if (!sessionsPath) {
+      cached = [];
+      cachedAt = t;
+      return cached;
+    }
     const client = getKube();
     if (!client) {
       cached = [];
@@ -261,7 +269,7 @@ export function createKubeSessionLister(options?: Pick<LocalGpuWaitConfig, "cach
           signal: combined,
         };
         if (client.ca) init.tls = { ca: client.ca };
-        const res = await fetchFn(`${client.baseUrl}${AGENT_SESSIONS_PATH}`, init as RequestInit);
+        const res = await fetchFn(`${client.baseUrl}${sessionsPath}`, init as RequestInit);
         if (!res.ok) {
           await res.body?.cancel().catch(() => undefined);
           return cached;

@@ -147,6 +147,12 @@ describe("local GPU wait helpers", () => {
     const outside = createKubeSessionLister({ env: {} });
     expect(await outside()).toEqual([]);
 
+    const noGroup = createKubeSessionLister({
+      env: { KUBERNETES_SERVICE_HOST: "192.0.2.1", KUBERNETES_SERVICE_PORT: "443" },
+      readFile: (p) => (p.endsWith("/token") ? "cluster-sa-stub\n" : "FAKE-CA"),
+    });
+    expect(await noGroup()).toEqual([]);
+
     let calls = 0;
     let nowMs = 1_000;
     const seenUrls: string[] = [];
@@ -155,7 +161,11 @@ describe("local GPU wait helpers", () => {
     const lister = createKubeSessionLister({
       cacheMs: 5_000,
       now: () => nowMs,
-      env: { KUBERNETES_SERVICE_HOST: "10.96.0.1", KUBERNETES_SERVICE_PORT: "443" },
+      env: {
+        KUBERNETES_SERVICE_HOST: "192.0.2.1",
+        KUBERNETES_SERVICE_PORT: "443",
+        AIS_GATEWAY_CHAT_GROUP: "agents.example.test",
+      },
       readFile: (p) => (p.endsWith("/token") ? `${stubCred}\n` : "FAKE-CA"),
       kubeFetch: (async (input: string | URL | Request, init?: RequestInit) => {
         calls++;
@@ -177,7 +187,7 @@ describe("local GPU wait helpers", () => {
     expect(first).toHaveLength(1);
     expect(first[0]?.metadata?.name).toBe("media-job-1");
     expect(calls).toBe(1);
-    expect(seenUrls[0]).toBe("https://10.96.0.1:443/apis/agents.dynacom.dev/v1alpha1/namespaces/agents/agentsessions");
+    expect(seenUrls[0]).toBe("https://192.0.2.1:443/apis/agents.example.test/v1alpha1/namespaces/agents/agentsessions");
     expect(seenAuth[0]).toBe(`Bearer ${stubCred}`);
 
     // Cached within 5s
