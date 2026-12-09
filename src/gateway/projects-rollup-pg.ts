@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, isRepoScopedProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
@@ -140,7 +140,7 @@ WITH raw_base AS (
 ), known_sessions AS (
   SELECT provider, session_key FROM session_projects WHERE project IS NOT NULL
   UNION
-  SELECT provider, session_key FROM archive_projects WHERE project IS NOT NULL
+  SELECT provider, session_key FROM archive_projects
   UNION
   SELECT provider, session_key FROM ledger_session_stats WHERE project_count > 1
 ), window_projects AS (
@@ -264,10 +264,14 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
         AND (COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_')
       ORDER BY (COALESCE(f.detected_project, '') <> '') DESC, f.generation DESC LIMIT 1
     ) f ON true`) as ArchiveRow[];
-  const bySession: unknown[] = [];
+  const bySession: Array<{ provider: string; session_key: string; project: string | null }> = [];
   for (const r of bySessionRows) {
     const project = decodeProjectKey(r.project_key, known);
-    if (project) bySession.push({ provider: r.provider, session_key: r.session_key, project });
+    if (project) {
+      bySession.push({ provider: r.provider, session_key: r.session_key, project });
+    } else if (isRepoScopedProjectKey(r.project_key, known)) {
+      bySession.push({ provider: r.provider, session_key: r.session_key, project: null });
+    }
   }
   const bucketRows = (await tx`
     SELECT DISTINCT

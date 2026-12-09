@@ -263,10 +263,48 @@ describe("session-based project attribution helpers", () => {
     expect(res.rolledThrough).toBe("2026-11-27");
   });
 
-  test("PROJECTS_ROLLUP_INSERT_SQL known_sessions only blocks window fallback on resolved or multi-project sessions", () => {
+  test("PROJECTS_ROLLUP_INSERT_SQL known_sessions blocks window fallback on resolved, repo-scoped archive, or multi-project sessions", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM session_projects WHERE project IS NOT NULL");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM archive_projects WHERE project IS NOT NULL");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM archive_projects");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("SELECT provider, session_key FROM archive_projects WHERE project IS NOT NULL");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM ledger_session_stats WHERE project_count > 1");
     expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider");
+  });
+
+  test("archiveProjects marks unresolved repo-scoped archive sessions with project null while leaving org roots open for fallback", async () => {
+    let capturedBySession: Array<{ provider: string; session_key: string; project: string | null }> = [];
+    const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03" }]);
+      if (text.includes("SELECT project FROM gateway_usage_projects_daily")) {
+        return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app" }]);
+      }
+      if (text.includes("FROM k JOIN LATERAL")) {
+        return Promise.resolve([
+          { provider: "claude", session_key: "sess-known", project_key: "-srv-repositories--worktrees-Acme-task-9-Widget" },
+          { provider: "claude", session_key: "sess-unknown-repo", project_key: "-srv-repositories--worktrees-Acme-task-9-my-repo" },
+          { provider: "claude", session_key: "sess-prefix", project_key: "-srv-repositories-acme-app-server" },
+          { provider: "claude", session_key: "sess-org-root", project_key: "-srv-repositories-acme" },
+          { provider: "claude", session_key: "sess-home", project_key: "-home-user" },
+        ]);
+      }
+      return Promise.resolve([]);
+    };
+    const tx = Object.assign(tag, {
+      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
+          capturedBySession = JSON.parse(String(vals[4])) as typeof capturedBySession;
+        }
+        return Promise.resolve([]);
+      },
+    });
+    const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+    await rollupProjectsDaily(sql, { zone: "UTC", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
+    expect(capturedBySession).toEqual([
+      { provider: "claude", session_key: "sess-known", project: "acme/widget" },
+      { provider: "claude", session_key: "sess-unknown-repo", project: null },
+      { provider: "claude", session_key: "sess-prefix", project: null },
+    ]);
   });
 });

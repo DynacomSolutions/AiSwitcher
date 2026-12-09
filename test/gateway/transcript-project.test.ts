@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, uniqueProject } from "../../src/gateway/transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, decodeProjectKey, dominantWeightedProject, isRepoScopedProjectKey, resolveWindowProjects, uniqueProject } from "../../src/gateway/transcript-project.ts";
 
 // Synthetic names only.
 const WT = "-srv-repositories--worktrees-Acme-task-9-Widget";
@@ -187,5 +187,25 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     }
     expect(decodeProjectKey("acme/.cluster")).toBe("acme/.cluster");
     expect(decodeProjectKey("acme/.ais")).toBe("acme/.ais");
+  });
+
+  test("isRepoScopedProjectKey distinguishes repo-scoped archive keys from org roots and generic folders", () => {
+    const known = ["acme/widget", "acme/app", "acme-co/portal"];
+    // Repo-scoped paths (even when not in `known`) return true so they never inherit another session's window project.
+    expect(isRepoScopedProjectKey("-srv-repositories--worktrees-Acme-task-9-my-repo", known)).toBe(true);
+    expect(isRepoScopedProjectKey("-srv-repositories-acme-app-server", known)).toBe(true);
+    expect(isRepoScopedProjectKey("--srv-repositories-acme-app-server--", known)).toBe(true);
+    expect(isRepoScopedProjectKey("/srv/repositories/Acme/Widget", known)).toBe(true);
+    expect(isRepoScopedProjectKey("acme/widget", known)).toBe(true);
+    // Org roots, generic home/workspace dirs, and sentinel `_` return false so fallback remains allowed.
+    expect(isRepoScopedProjectKey("-srv-repositories-acme", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-srv-repositories-acme-co", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-srv-repositories--worktrees-acme", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-srv-repositories--worktrees-acme-co", known)).toBe(false);
+    expect(isRepoScopedProjectKey("/srv/repositories/Acme", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-home-user", known)).toBe(false);
+    expect(isRepoScopedProjectKey("-tmp-scratch", known)).toBe(false);
+    expect(isRepoScopedProjectKey("_", known)).toBe(false);
+    expect(isRepoScopedProjectKey("", known)).toBe(false);
   });
 });

@@ -133,6 +133,64 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
   return undefined;
 }
 
+/**
+ * True when an archive `project_key` points to a specific repository folder rather than a generic
+ * home/workspace directory or an org root. Used to stop unresolved repo-scoped sessions from
+ * falling back to another concurrent session's window or app-day project.
+ */
+export function isRepoScopedProjectKey(projectKey: string, known: Iterable<string> = []): boolean {
+  const trimmed = projectKey.trim();
+  if (trimmed === "" || trimmed === "_") return false;
+
+  // 1. Direct `org/repo` label.
+  if (!trimmed.startsWith("/") && !trimmed.startsWith("-") && !trimmed.includes("%")) {
+    return validProjectLabel(trimmed) !== undefined;
+  }
+
+  // 2. Raw or percent-encoded filesystem path.
+  if (trimmed.includes("/") || /%2f/iu.test(trimmed)) {
+    let decoded = trimmed;
+    if (trimmed.includes("%")) {
+      try {
+        decoded = decodeURIComponent(trimmed);
+      } catch {
+        decoded = trimmed;
+      }
+    }
+    if (decoded.includes("/")) {
+      const fromPath = projectFromCwd(decoded);
+      return fromPath ? validProjectLabel(fromPath) !== undefined : false;
+    }
+  }
+
+  // 3. Lossy `-`-encoded path (Claude `-srv-...`, Pi `--srv-...--`).
+  let key = trimmed.toLowerCase();
+  if (key.startsWith("--") && key.endsWith("--") && key.length > 4) {
+    key = `-${key.slice(2, -2)}`;
+  }
+
+  let tail: string;
+  const wt = /--worktrees-([^-].*)$/u.exec(key);
+  if (wt) {
+    tail = wt[1]!;
+  } else {
+    const plain = /-repositories-([^-].*)$/u.exec(key);
+    if (!plain) return false;
+    tail = plain[1]!;
+  }
+  if (!tail.includes("-")) return false;
+
+  // An org root whose org name contains a hyphen (e.g. `acme-co`) is not a repository path.
+  for (const label of known) {
+    const norm = validProjectLabel(label);
+    if (!norm) continue;
+    const slash = norm.indexOf("/");
+    if (slash <= 0) continue;
+    if (tail === enc(norm.slice(0, slash))) return false;
+  }
+  return true;
+}
+
 /** Alias kept for existing callers and tests. */
 export const decodeClaudeProjectKey = decodeProjectKey;
 
