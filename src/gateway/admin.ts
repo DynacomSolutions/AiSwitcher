@@ -231,10 +231,14 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
   if (reservePercent !== undefined && !(typeof reservePercent === "number" && reservePercent >= 1 && reservePercent <= 100)) return "reservePercent must be between 1 and 100";
   if (consumer !== undefined && !(typeof consumer === "string" && CONSUMER_PATTERN.test(consumer))) return "consumer must be 1 to 64 lowercase letters, digits or -, starting with a letter or digit";
   let normalizedDefaultProject: string | undefined;
-  if (defaultProject !== undefined) {
-    const valid = validProjectLabel(defaultProject);
-    if (!valid) return "defaultProject must be a valid org/repo label";
-    normalizedDefaultProject = valid;
+  if (defaultProject !== undefined && defaultProject !== null && defaultProject !== "") {
+    if (typeof defaultProject !== "string") return "defaultProject must be a valid org/repo label";
+    const trimmed = defaultProject.trim();
+    if (trimmed !== "") {
+      const valid = validProjectLabel(trimmed);
+      if (!valid) return "defaultProject must be a valid org/repo label";
+      normalizedDefaultProject = valid;
+    }
   }
   return {
     owner,

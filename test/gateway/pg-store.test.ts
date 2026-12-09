@@ -34,6 +34,69 @@ describe("MemoryGatewayStore contract", () => {
   storeContract(async () => new MemoryGatewayStore());
 });
 
+describe("PgGatewayStore.putApp default_project rewind (mock SQL)", () => {
+  test("rewinds gateway_usage_projects_state only when default_project changes", async () => {
+    let storedDefaultProject: string | null = null;
+    const rewindApps: string[] = [];
+
+    const handler = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("SELECT default_project FROM gateway_apps")) {
+        return [{ default_project: storedDefaultProject }];
+      }
+      if (text.includes("INSERT INTO gateway_apps")) {
+        storedDefaultProject = (values[11] as string | null) ?? null;
+        return [{ name: values[0] }];
+      }
+      if (text.includes("UPDATE gateway_usage_projects_state")) {
+        rewindApps.push(String(values[0]));
+        return [];
+      }
+      return [];
+    };
+
+    const mockSql = Object.assign(
+      (first: TemplateStringsArray, ...rest: unknown[]) => handler(first, ...rest),
+      {
+        begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(mockSql as unknown as SQL),
+        close: async () => undefined,
+      },
+    ) as unknown as SQL;
+
+    const pgStore = new PgGatewayStore("postgres://localhost/test", { sql: mockSql });
+    const baseApp = {
+      name: "svc-claude",
+      owner: "o",
+      namespace: "ns",
+      provider: "claude" as const,
+      style: "anthropic" as const,
+      target: { kind: "pool" as const },
+      state: "active" as const,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+
+    // NULL -> NULL: unchanged, no rewind.
+    await pgStore.putApp(baseApp);
+    expect(rewindApps).toEqual([]);
+
+    // NULL -> acme/alpha: changed, rewinds.
+    await pgStore.putApp({ ...baseApp, defaultProject: "acme/alpha" });
+    expect(rewindApps).toEqual(["svc-claude"]);
+
+    // acme/alpha -> acme/alpha: unchanged, no rewind.
+    await pgStore.putApp({ ...baseApp, defaultProject: "acme/alpha" });
+    expect(rewindApps).toEqual(["svc-claude"]);
+
+    // acme/alpha -> acme/beta: changed, rewinds.
+    await pgStore.putApp({ ...baseApp, defaultProject: "acme/beta" });
+    expect(rewindApps).toEqual(["svc-claude", "svc-claude"]);
+
+    // acme/beta -> NULL: cleared, rewinds.
+    await pgStore.putApp(baseApp);
+    expect(rewindApps).toEqual(["svc-claude", "svc-claude", "svc-claude"]);
+  });
+});
+
 const optOut = process.env.AIS_GATEWAY_TEST_NO_DATABASE === "1";
 
 if (!url && process.env.CI && !optOut) {

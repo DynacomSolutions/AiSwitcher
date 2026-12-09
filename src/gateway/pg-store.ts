@@ -412,23 +412,41 @@ export class PgGatewayStore implements GatewayStore {
 
   async putApp(a: GatewayApp): Promise<void> {
     const models = a.models === undefined ? null : JSON.stringify(a.models);
+    const nextDefaultProject = a.defaultProject ?? null;
     // The WHERE keeps a revoked row untouched: a revoked app is final, whatever a stale replica sends.
-    const rows = await this.sql`
-      INSERT INTO gateway_apps
-        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, default_project, created_at, last_used_at)
-      VALUES
-        (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
-         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null}, ${a.defaultProject ?? null},
-         ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
-      ON CONFLICT (name) DO UPDATE SET
-        owner = EXCLUDED.owner, namespace = EXCLUDED.namespace, provider = EXCLUDED.provider,
-        style = EXCLUDED.style, target = EXCLUDED.target, models = EXCLUDED.models,
-        daily_tokens = EXCLUDED.daily_tokens, reserve_percent = EXCLUDED.reserve_percent,
-        state = EXCLUDED.state, consumer = COALESCE(EXCLUDED.consumer, gateway_apps.consumer),
-        default_project = EXCLUDED.default_project, created_at = EXCLUDED.created_at, last_used_at = EXCLUDED.last_used_at
-      WHERE gateway_apps.state <> 'revoked'
-      RETURNING name`;
-    if (rows.length === 0) throw new AppRevokedError(a.name);
+    await this.sql.begin(async (tx) => {
+      const prev = await tx`SELECT default_project FROM gateway_apps WHERE name = ${a.name} FOR UPDATE`;
+      const prevDefaultProject: string | null = prev[0]?.default_project ?? null;
+      const rows = await tx`
+        INSERT INTO gateway_apps
+          (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, default_project, created_at, last_used_at)
+        VALUES
+          (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
+           ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null}, ${nextDefaultProject},
+           ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
+        ON CONFLICT (name) DO UPDATE SET
+          owner = EXCLUDED.owner, namespace = EXCLUDED.namespace, provider = EXCLUDED.provider,
+          style = EXCLUDED.style, target = EXCLUDED.target, models = EXCLUDED.models,
+          daily_tokens = EXCLUDED.daily_tokens, reserve_percent = EXCLUDED.reserve_percent,
+          state = EXCLUDED.state, consumer = COALESCE(EXCLUDED.consumer, gateway_apps.consumer),
+          default_project = EXCLUDED.default_project, created_at = EXCLUDED.created_at, last_used_at = EXCLUDED.last_used_at
+        WHERE gateway_apps.state <> 'revoked'
+        RETURNING name`;
+      if (rows.length === 0) throw new AppRevokedError(a.name);
+      if (prevDefaultProject !== nextDefaultProject) {
+        await tx`
+          UPDATE gateway_usage_projects_state s
+          SET rolled_through = LEAST(
+                s.rolled_through,
+                COALESCE(
+                  (SELECT (min(ts) AT TIME ZONE s.zone)::date FROM gateway_usage WHERE app = ${a.name}),
+                  s.rolled_through
+                )
+              ),
+              complete = false
+          WHERE EXISTS (SELECT 1 FROM gateway_usage WHERE app = ${a.name})`;
+      }
+    });
     await this.notifyApp(a.name);
   }
 

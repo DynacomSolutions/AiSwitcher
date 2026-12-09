@@ -637,7 +637,13 @@ export async function backfillTranscriptDetectedProjects(
           continue;
         }
         if ("miss" in read) {
-          if (read.miss === "no_parts" || read.miss === "corrupt_part" || read.miss === "part_too_large") {
+          if (
+            read.miss === "no_parts" ||
+            read.miss === "corrupt_part" ||
+            read.miss === "part_too_large" ||
+            read.miss === "gap" ||
+            read.miss === "missing_object"
+          ) {
             outcomes.push({ id: file.id, detectedProject: null, eventTs: null });
           } else {
             behind = true;

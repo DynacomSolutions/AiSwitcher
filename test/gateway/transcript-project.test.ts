@@ -159,13 +159,15 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
   });
 
   test("decodeProjectKey picks the unique longest matching repo for same-org worktree suffix collisions", () => {
-    const known = ["acme/nazare-bff", "acme/bff", "acme/app-one"];
-    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-nazare-bff", known)).toBe("acme/nazare-bff");
+    const known = ["acme/service-bff", "acme/bff", "acme/app-one"];
+    expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-service-bff", known)).toBe("acme/service-bff");
     expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-bff", known)).toBe("acme/bff");
     // Same-length collision in the same org (e.g. dot vs hyphen) stays ambiguous.
     expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-foo-bar", ["acme/foo.bar", "acme/foo-bar"])).toBeUndefined();
     // Cross-org collision stays ambiguous.
     expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-c", ["a/c", "a-b/c"])).toBeUndefined();
+    // Different orgs that encode to the same slug (dot vs hyphen) must not be conflated.
+    expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-1-service-bff", ["a.b/service-bff", "a-b/bff"])).toBeUndefined();
   });
 
   test("decodeProjectKey rejects garbage file-name and internal dot labels while keeping real dot-repos", () => {

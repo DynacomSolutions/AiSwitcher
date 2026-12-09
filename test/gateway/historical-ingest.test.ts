@@ -3094,7 +3094,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const codexPlain = new TextEncoder().encode(
       [
         JSON.stringify({ timestamp: "2026-12-05T11:30:00.000Z", type: "session_meta", payload: { cwd: "/srv/repositories/acme" } }),
-        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/nazare-bff/src/index.ts" }) } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", arguments: JSON.stringify({ file_path: "/srv/repositories/acme/service-bff/src/index.ts" }) } }),
       ].join("\n") + "\n",
     );
 
@@ -3124,7 +3124,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
             .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
         }
         if (text.includes("FROM gateway_usage_projects_daily")) {
-          return [{ project: "acme/app-one" }, { project: "acme/nazare-bff" }];
+          return [{ project: "acme/app-one" }, { project: "acme/service-bff" }];
         }
         if (text.includes("FROM ais_transcript_part")) {
           return [
@@ -3201,7 +3201,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(first.detectedProjectsBackfilled).toBe(2);
     expect(s3Reads).toBe(2); // File 503 decoded directly and skipped S3 reads.
     expect(files.find((f) => f.id === "501")!.detected_project).toBe("acme/app-one");
-    expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/nazare-bff");
+    expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/service-bff");
     expect(files.every((f) => f.metadata_version === 2)).toBe(true);
     expect(rewound.target).toBe("2026-12-05T11:30:00.000Z");
 
@@ -3209,6 +3209,59 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const second = await ingestHistoricalUsageBatch(makeSql(), { archive });
     expect(second.detectedProjectsBackfilled).toBeUndefined();
     expect(s3Reads).toBe(2);
+  });
+
+  test("console-side detected_project backfill marks gap and missing_object misses as metadata_version 2 without spinning", async () => {
+    const ageIdentity = await generateIdentity();
+    const files = [
+      { id: "601", tool: "codex", project_key: "_", shipped_bytes: 128, event_ts: "2026-12-05T11:30:00.000Z", detected_project: null as string | null, metadata_version: 0 },
+      { id: "602", tool: "codex", project_key: "_", shipped_bytes: 128, event_ts: "2026-12-05T11:35:00.000Z", detected_project: null as string | null, metadata_version: 0 },
+    ];
+    const makeSql = (): SQL => {
+      const handler = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
+        const text = strings.join("?");
+        if (text.includes("FROM ais_transcript_file f")) return [];
+        if (text.includes("FROM gateway_usage_history")) return [];
+        if (text.includes("FROM ais_transcript_file tf")) {
+          return files
+            .filter((f) => !f.detected_project && f.metadata_version < 2)
+            .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
+        }
+        if (text.includes("FROM gateway_usage_projects_daily")) return [];
+        if (text.includes("FROM ais_transcript_part")) {
+          return [
+            // File 601: non-zero start_offset -> "gap"
+            { file_id: "601", start_offset: 64, end_offset: 128, plain_bytes: 64, object_bytes: 64, sha256: "a", stored_sha256: "a", encrypted: false, object_key: "missing/gap.jsonl" },
+            // File 602: object not found in S3 -> "missing_object"
+            { file_id: "602", start_offset: 0, end_offset: 128, plain_bytes: 128, object_bytes: 128, sha256: "b", stored_sha256: "b", encrypted: false, object_key: "missing/gone.jsonl" },
+          ];
+        }
+        if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("UPDATE ais_transcript_file")) {
+          const [ver, id] = values as [number, string];
+          const row = files.find((f) => f.id === String(id));
+          if (row) row.metadata_version = Math.max(row.metadata_version, Number(ver));
+          return [];
+        }
+        return [];
+      };
+      const fn = Object.assign(
+        (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+          if (Array.isArray(first) && !("raw" in first)) return first;
+          return handler(first as TemplateStringsArray, ...rest);
+        },
+        {
+          unsafe: async () => [],
+          begin: async <T,>(cb: (tx: SQL) => Promise<T>): Promise<T> => cb(fn as unknown as SQL),
+        },
+      );
+      return fn as unknown as SQL;
+    };
+
+    const archive = { objects: { get: async () => undefined }, ageIdentity };
+    const res = await ingestHistoricalUsageBatch(makeSql(), { archive });
+    expect(res.behind).toBe(false);
+    expect(files.every((f) => f.metadata_version === 2)).toBe(true);
   });
 
   test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {

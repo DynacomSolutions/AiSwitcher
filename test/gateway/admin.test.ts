@@ -272,4 +272,25 @@ describe("admin api", () => {
     expect(msg).toContain("identity registry unreadable");
     expect(msg).not.toContain("identities.json");
   });
+
+  test("PUT /apps/:name accepts defaultProject: null and empty string to clear defaultProject cleanly", async () => {
+    const created = await put("projapp", { defaultProject: "Acme/Widget" });
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as { defaultProject?: string }).defaultProject).toBe("acme/widget");
+
+    const clearedNull = await put("projapp", { defaultProject: null });
+    expect(clearedNull.status).toBe(200);
+    expect(((await clearedNull.json()) as { defaultProject?: string }).defaultProject).toBeUndefined();
+
+    const setAgain = await put("projapp", { defaultProject: "acme/other" });
+    expect(setAgain.status).toBe(200);
+    expect(((await setAgain.json()) as { defaultProject?: string }).defaultProject).toBe("acme/other");
+
+    const clearedEmpty = await put("projapp", { defaultProject: "" });
+    expect(clearedEmpty.status).toBe(200);
+    expect(((await clearedEmpty.json()) as { defaultProject?: string }).defaultProject).toBeUndefined();
+
+    const invalid = await put("projapp", { defaultProject: "not-a-valid-label" });
+    expect(invalid.status).toBe(400);
+  });
 });

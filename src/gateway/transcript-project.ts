@@ -101,8 +101,8 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
   if (hits.size > 1) {
     if (layout === "worktree") {
       // When every hit shares the same org, pick the unique longest matching repo
-      // (for example `acme/nazare-bff` beats `acme/bff` for a worktree ending in `-nazare-bff`).
-      const orgs = new Set([...hits.values()].map((h) => h.org));
+      // (for example `acme/service-bff` beats `acme/bff` for a worktree ending in `-service-bff`).
+      const orgs = new Set([...hits.keys()].map((label) => label.split("/")[0]));
       if (orgs.size === 1) {
         let bestLabel: string | undefined;
         let bestLen = -1;
