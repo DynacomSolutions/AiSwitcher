@@ -927,7 +927,7 @@ const BOT_DISCUSSION_CUE_RE =
   /\b(discuss|debate|brainstorm|talk to each other|talk amongst yourselves|talk among yourselves|amongst yourselves|among yourselves|with each other|between yourselves|chat with each other|converse with each other|back and forth|go back and forth|play a game|keep talking|keep discussing)\b/i;
 
 const DEFERRED_FOLLOW_UP_CUE_RE =
-  /\b(?:i(?:'ll| will)\s+(?:jump in|chime in|follow up|step in|weigh in|pick up|pick that up|take|cover|handle|add|go next|go second|go after|dive in|dive into|tackle|build on|do the rest|bring in)|let me\s+(?:jump in|chime in|follow up|add|cover|handle|take)\b|(?:then|and)\s+i(?:'ll| will)\b|after\s+you\b|you\s+(?:go\s+first|start)\b|(?:once|when)\s+you(?:'re| are)\s+done\b|i(?:'m| am)\s+up\s+next\b)/i;
+  /\b(?:i(?:'ll| will)\s+(?:jump in|chime in|follow up|step in|weigh in|pick up|pick that up|go next|go second|go after|dive in|dive into|build on|do the rest)\b|i(?:'ll| will)\s+(?:take|cover|handle|add|tackle|bring in)\b[^.?!]{0,60}\b(?:next|second|after(?:\s+you|\s+that)?|once\s+you(?:'re| are)\s+done)\b|(?:after\s+you|(?:once|when)\s+you(?:'re| are)\s+done|you\s+go\s+first)\b[^.?!]{0,40}\b(?:then\s+)?i(?:'ll| will)\s+(?!leave\b|step\s+back\b|stay\s+quiet\b|sit\s+back\b|pass\b|stop\b|defer\b)[a-z]+|i(?:'m| am)\s+up\s+next\b)/i;
 
 export function hasGroupAddresseeCue(transcript: string): boolean {
   return GROUP_ADDRESSEE_CUE_RE.test(transcript);
