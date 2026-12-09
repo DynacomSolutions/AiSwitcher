@@ -1220,7 +1220,12 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   });
 
   const webDeps: VoiceWebDeps = {
-    fetch: deps.web?.fetch ?? fetchImpl,
+    ...(deps.web?.fetch !== undefined
+      ? { fetch: deps.web.fetch }
+      : deps.fetch !== undefined
+        ? { fetch: deps.fetch }
+        : {}),
+    ...(deps.web?.lookup !== undefined ? { lookup: deps.web.lookup } : {}),
     env: deps.web?.env ?? deps.env,
     ha: deps.web?.ha ?? deps.ha,
     ...(deps.web?.searchUrl !== undefined ? { searchUrl: deps.web.searchUrl } : {}),

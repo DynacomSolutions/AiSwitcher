@@ -233,6 +233,7 @@ interface AgentSession {
   pcmRate: number | null;
   onPcmChunk: ((pcm16Base64: string) => void) | null;
   suppressedTurn: boolean;
+  pendingToolCalls: number;
   setupComplete: boolean;
   micTrack: MediaStreamTrack | null;
   ownsMicTrack: boolean;
@@ -296,6 +297,7 @@ export class VoiceRoomEngine {
   private queuedGroupTurn = false;
   private roundDispatched = false;
   private userSpeaking = false;
+  private bargeInSeq = 0;
   private roundTableTimer: number | null = null;
   private roundDispatchTimer: number | null = null;
   private agentHopCount = 0;
@@ -767,6 +769,7 @@ export class VoiceRoomEngine {
   }
 
   private bargeInForUserTurn(triggeringSession?: AgentSession): void {
+    this.bargeInSeq += 1;
     this.clearRoundTableTimer();
     this.clearRoundDispatchTimer();
     this.speakerQueue = [];
@@ -1037,6 +1040,7 @@ export class VoiceRoomEngine {
       pcmRate: null,
       onPcmChunk: null,
       suppressedTurn: false,
+      pendingToolCalls: 0,
       setupComplete: false,
       micTrack: null,
       ownsMicTrack: false,
@@ -1833,6 +1837,7 @@ export class VoiceRoomEngine {
     session.pcmRate = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
+    session.pendingToolCalls = 0;
     this.clearThinkingTimer(session);
     this.clearSessionTimers(session);
     if (session.micTrack) {
@@ -2907,6 +2912,7 @@ export class VoiceRoomEngine {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    const toolGen = session.connectGen;
     const str = (key: string): string => (typeof args[key] === "string" ? (args[key] as string).trim() : "");
     const defaultEnvId = this.callbacks.getDefaultEnvironmentId?.()?.trim() || undefined;
     const environmentId = str("environmentId") || defaultEnvId;
@@ -3138,10 +3144,12 @@ export class VoiceRoomEngine {
         });
         const count = res.results.length;
         const shortQuery = query.length > 80 ? `${query.slice(0, 77)}...` : query;
-        this.callbacks.onToolStatus?.(
-          session.agent.id,
-          `${session.agent.name} searched the web: "${shortQuery}" (${count} ${count === 1 ? "result" : "results"})`,
-        );
+        if (!session.closed && session.connectGen === toolGen) {
+          this.callbacks.onToolStatus?.(
+            session.agent.id,
+            `${session.agent.name} searched the web: "${shortQuery}" (${count} ${count === 1 ? "result" : "results"})`,
+          );
+        }
         return {
           ok: true,
           query: res.query,
@@ -3192,7 +3200,9 @@ export class VoiceRoomEngine {
         } catch {
           host = res.url;
         }
-        this.callbacks.onToolStatus?.(session.agent.id, `${session.agent.name} read ${host}`);
+        if (!session.closed && session.connectGen === toolGen) {
+          this.callbacks.onToolStatus?.(session.agent.id, `${session.agent.name} read ${host}`);
+        }
         return {
           ok: true,
           url: res.url,
@@ -3358,6 +3368,7 @@ export class VoiceRoomEngine {
     session.pcmRate = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
+    session.pendingToolCalls = 0;
     session.assistantDraft = "";
     session.pendingFinalTranscript = null;
     session.pendingAudioOnlyAdvance = false;
@@ -4076,6 +4087,11 @@ export class VoiceRoomEngine {
       }
     } else if (type === "response.done" || type === "response.cancelled" || type === "response.canceled") {
       session.hasActiveResponse = false;
+      if (type === "response.done" && session.pendingToolCalls > 0 && !session.suppressedTurn && !anotherAgentHoldsFloor) {
+        this.enterThinking(session);
+        this.emitSnapshot();
+        return;
+      }
       this.clearThinkingTimer(session);
       if (session.suppressedTurn) {
         session.suppressedTurn = false;
@@ -4179,8 +4195,20 @@ export class VoiceRoomEngine {
     } else if (type === "response.function_call_arguments.done" && typeof msg.name === "string") {
       const callId = typeof msg.call_id === "string" ? msg.call_id : "";
       const toolName = msg.name;
+      const toolGen = session.connectGen;
+      const startBargeInSeq = this.bargeInSeq;
+      session.pendingToolCalls += 1;
+      if (!session.suppressedTurn && !anotherAgentHoldsFloor && (session.state === "thinking" || this.speakingAgentId === session.agent.id)) {
+        this.enterThinking(session);
+      }
+      let completed = false;
       const sendToolOutput = (result: Record<string, unknown>) => {
-        if (session.closed) {
+        if (completed) return;
+        completed = true;
+        if (session.connectGen === toolGen) {
+          session.pendingToolCalls = Math.max(0, session.pendingToolCalls - 1);
+        }
+        if (session.closed || session.connectGen !== toolGen) {
           if (toolName === "request_interjection" && result.granted === true) {
             this.releaseFloor(session.agent.id);
             this.clearThinkingTimer(session);
@@ -4203,7 +4231,33 @@ export class VoiceRoomEngine {
             if (session.outputGain) session.outputGain.gain.value = 0;
             return;
           }
-          send({ type: "response.create" });
+          const anotherAgentHoldsFloorNow =
+            this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id;
+          const bargedIn = this.bargeInSeq !== startBargeInSeq;
+          if (
+            this.userSpeaking ||
+            this.pttPressed ||
+            anotherAgentHoldsFloorNow ||
+            session.suppressedTurn ||
+            bargedIn
+          ) {
+            if (session.pendingToolCalls === 0 && this.speakingAgentId === session.agent.id) {
+              this.releaseFloor(session.agent.id);
+              this.clearThinkingTimer(session);
+              if (session.state === "thinking") {
+                session.state = "listening";
+              }
+              this.syncTrackEnabled();
+              this.emitSnapshot();
+            }
+            return;
+          }
+          if (session.pendingToolCalls === 0) {
+            if (session.state === "thinking" || this.speakingAgentId === session.agent.id) {
+              this.enterThinking(session);
+            }
+            send({ type: "response.create" });
+          }
         } catch {
           if (this.speakingAgentId === session.agent.id) {
             this.releaseFloor(session.agent.id);

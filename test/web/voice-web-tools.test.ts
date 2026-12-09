@@ -58,9 +58,78 @@ const origWindow = g.window;
 const origWebSocket = g.WebSocket;
 const origNavigator = g.navigator;
 const origAudioContext = g.AudioContext;
+const origRTCPeerConnection = g.RTCPeerConnection;
+
+class FakeDataChannel {
+  readyState: "connecting" | "open" | "closed" = "connecting";
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.readyState = "closed";
+  }
+
+  emitOpen(): void {
+    this.readyState = "open";
+    this.onopen?.();
+  }
+
+  emitJson(payload: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+}
+
+class FakeRTCPeerConnection {
+  static instances: FakeRTCPeerConnection[] = [];
+  iceGatheringState = "complete";
+  connectionState = "connected";
+  iceConnectionState = "connected";
+  localDescription: { sdp: string } | null = null;
+  dc: FakeDataChannel | null = null;
+  ontrack: ((ev: { streams: unknown[] }) => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+  oniceconnectionstatechange: (() => void) | null = null;
+
+  constructor() {
+    FakeRTCPeerConnection.instances.push(this);
+  }
+
+  addTrack(): void {}
+
+  createDataChannel(): FakeDataChannel {
+    this.dc = new FakeDataChannel();
+    queueMicrotask(() => {
+      this.dc?.emitOpen();
+    });
+    return this.dc;
+  }
+
+  async createOffer() {
+    return { type: "offer", sdp: "v=0\r\n" };
+  }
+
+  async setLocalDescription(desc: { sdp: string }) {
+    this.localDescription = desc;
+  }
+
+  async setRemoteDescription() {}
+  addEventListener() {}
+  removeEventListener() {}
+  close() {
+    this.connectionState = "closed";
+  }
+}
 
 function installBrowserMocks() {
   MockWebSocket.instances = [];
+  FakeRTCPeerConnection.instances = [];
   class FakeAudioContext {
     sampleRate = 24000;
     currentTime = 0;
@@ -75,6 +144,7 @@ function installBrowserMocks() {
   }
   (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
   (globalThis as Record<string, unknown>).AudioContext = FakeAudioContext;
+  (globalThis as Record<string, unknown>).RTCPeerConnection = FakeRTCPeerConnection;
   (globalThis as Record<string, unknown>).window = {
     setTimeout,
     clearTimeout,
@@ -98,6 +168,7 @@ afterEach(() => {
   (globalThis as Record<string, unknown>).WebSocket = origWebSocket;
   (globalThis as Record<string, unknown>).navigator = origNavigator;
   (globalThis as Record<string, unknown>).AudioContext = origAudioContext;
+  (globalThis as Record<string, unknown>).RTCPeerConnection = origRTCPeerConnection;
 });
 
 describe("voice web tool declarations across all providers", () => {
@@ -316,6 +387,168 @@ describe("voice web tool declarations across all providers", () => {
       source: "example.com",
       title: "AI Breakthrough",
     });
+
+    engine.disconnectAll();
+  });
+
+  test("Codex WebRTC retains floor during slow web_fetch and suppresses response.create on user barge-in", async () => {
+    installBrowserMocks();
+
+    const statusEvents: Array<{ agentId: string; text: string }> = [];
+    let resolveSlowFetch:
+      | ((val: {
+          url: string;
+          title?: string;
+          contentType: string;
+          content: string;
+          truncated: boolean;
+        }) => void)
+      | null = null;
+
+    const makeFetchPromise = () =>
+      new Promise<{
+        url: string;
+        title?: string;
+        contentType: string;
+        content: string;
+        truncated: boolean;
+      }>((resolve) => {
+        resolveSlowFetch = resolve;
+      });
+
+    const apiClient = {
+      createVoiceSession: async ({
+        provider,
+        model,
+        voice,
+      }: {
+        provider: "grok" | "gemini" | "codex";
+        model?: string;
+        voice?: string;
+      }) => {
+        const session: VoiceSessionInfo = {
+          provider,
+          transport: provider === "codex" ? "webrtc" : "websocket",
+          model: model ?? "gpt-realtime-1.5",
+          voice: voice ?? "alloy",
+          app: `agents-${provider}`,
+          url: "https://console.example.test/api/voice/codex/offer",
+          token: "SYNTHETIC_FIXTURE_SESSION_TOKEN",
+        };
+        return { session };
+      },
+      exchangeVoiceCodexOffer: async () => ({
+        sdp: "v=0\r\n",
+        app: "agents-codex",
+        model: "gpt-realtime-1.5",
+        voice: "alloy",
+      }),
+      voiceWebFetch: async () => makeFetchPromise(),
+    };
+
+    const { VoiceRoomEngine } = await import(VOICE_ENGINE_MODULE);
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolStatus: (agentId: string, text: string) => statusEvents.push({ agentId, text }),
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      apiClient,
+    );
+
+    const codexAgent: VoiceAgentSlot = {
+      id: "agent-codex-alloy",
+      name: "Codex Alloy",
+      provider: "codex",
+      model: "gpt-realtime-1.5",
+      voice: "alloy",
+      paletteId: "jade",
+    };
+
+    await engine.joinAgent({
+      agent: codexAgent,
+      instructions: "Test",
+      micMode: "open",
+      muted: true,
+      roomMode: "round-table",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const pc = FakeRTCPeerConnection.instances[0]!;
+    const dc = pc.dc!;
+    expect(dc.readyState).toBe("open");
+
+    // 1. Normal slow fetch: response.created -> response.function_call_arguments.done -> response.done
+    dc.emitJson({ type: "response.created" });
+    dc.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "codex-fetch-1",
+      name: "web_fetch",
+      arguments: JSON.stringify({ url: "https://example.com/slow-page" }),
+    });
+    dc.emitJson({ type: "response.done" });
+
+    // Floor must be retained and state must remain "thinking" while slow fetch runs
+    const midSnapshot = engine.getSnapshot();
+    expect(midSnapshot.speakingAgentId).toBe("agent-codex-alloy");
+    expect(midSnapshot.agents["agent-codex-alloy"]?.state).toBe("thinking");
+
+    // Resolve slow fetch -> both function_call_output and response.create must be sent
+    resolveSlowFetch!({
+      url: "https://example.com/slow-page",
+      title: "Slow Page",
+      contentType: "text/html",
+      content: "Fetched content.",
+      truncated: false,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const sentAfterFirst = dc.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+    const firstOutput = sentAfterFirst.find(
+      (m) => m.type === "conversation.item.create" && (m.item as Record<string, unknown>)?.call_id === "codex-fetch-1",
+    );
+    expect(firstOutput).toBeDefined();
+    expect(sentAfterFirst.filter((m) => m.type === "response.create")).toHaveLength(1);
+    expect(statusEvents).toContainEqual({
+      agentId: "agent-codex-alloy",
+      text: "Codex Alloy read example.com",
+    });
+
+    // 2. Barge-in during slow fetch: user interrupts before fetch resolves -> response.create must be suppressed
+    dc.sent = [];
+    dc.emitJson({ type: "response.created" });
+    dc.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "codex-fetch-2",
+      name: "web_fetch",
+      arguments: JSON.stringify({ url: "https://example.com/barge-in-page" }),
+    });
+    dc.emitJson({ type: "response.done" });
+
+    // User barges in while fetch is still in flight
+    dc.emitJson({ type: "input_audio_buffer.speech_started" });
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+
+    // Now the delayed fetch resolves
+    resolveSlowFetch!({
+      url: "https://example.com/barge-in-page",
+      title: "Barge-In Page",
+      contentType: "text/html",
+      content: "Delayed content.",
+      truncated: false,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const sentAfterBargeIn = dc.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+    const secondOutput = sentAfterBargeIn.find(
+      (m) => m.type === "conversation.item.create" && (m.item as Record<string, unknown>)?.call_id === "codex-fetch-2",
+    );
+    expect(secondOutput).toBeDefined();
+    expect(sentAfterBargeIn.filter((m) => m.type === "response.create")).toHaveLength(0);
 
     engine.disconnectAll();
   });
