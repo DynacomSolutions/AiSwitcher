@@ -1727,7 +1727,7 @@ export interface VoiceRoomAppendTurnResponse {
   room: VoiceRoomCheckpointDto;
 }
 
-export type VoiceWebSearchCategory = "general" | "news";
+export type VoiceWebSearchCategory = "general" | "news" | "images";
 export type VoiceWebSearchTimeRange = "day" | "week" | "month" | "year";
 
 export interface VoiceWebSearchBody {
@@ -1743,6 +1743,8 @@ export interface VoiceWebSearchResultItem {
   snippet: string;
   engine?: string;
   publishedDate?: string;
+  imageUrl?: string;
+  thumbnailUrl?: string;
 }
 
 export interface VoiceWebSearchResponse {

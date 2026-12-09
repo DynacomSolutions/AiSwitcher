@@ -765,7 +765,7 @@ export function VoicePage() {
         if (!hasT3) return { ok: false, detail: "T3 Code API is not configured" };
         try {
           const created = await api.createVoiceT3Thread({
-            projectId: opts.projectId,
+            ...(opts.projectId ? { projectId: opts.projectId } : {}),
             title: opts.title,
             prompt: opts.prompt,
             environmentId: opts.environmentId || effectiveEnvId || undefined,

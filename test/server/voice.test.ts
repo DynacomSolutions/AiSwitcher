@@ -1384,6 +1384,155 @@ describe("voice console API", () => {
     expect(ambiguousBody.error).toContain("proj-shared-b");
   });
 
+  test("supports fuzzy project matching (spaces/hyphens/underscores/case) and creating a T3 thread with no projectId", async () => {
+    const rpcCalls: Array<{ nodeId: string; tag: string; payload: unknown }> = [];
+    let rejectOmittedProject = false;
+
+    const mockFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/.well-known/t3/environment") {
+        return Response.json({ environmentId: "env-node-a", label: "node-a", platform: "linux" });
+      }
+      if (url === "http://t3-node-a.t3-cluster.svc.cluster.local:3773/api/orchestration/shell") {
+        return Response.json({
+          projects: [
+            {
+              id: "proj-sample-zone",
+              title: "SampleZone",
+              workspaceRoot: "/workspace/SampleZone",
+              repositoryIdentity: { owner: "ExampleOrg", name: "SampleZone", canonicalKey: "ExampleOrg/SampleZone" },
+              defaultModelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+            {
+              id: "proj-aiswitcher",
+              title: "AiSwitcher",
+              workspaceRoot: "/workspace/AiSwitcher",
+              repositoryIdentity: { owner: "ExampleOrg", name: "AiSwitcher", canonicalKey: "ExampleOrg/AiSwitcher" },
+              defaultModelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+            {
+              id: "proj-scratch",
+              title: "Scratch",
+              workspaceRoot: "/workspace/Scratch",
+              defaultModelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+          ],
+          threads: [
+            {
+              id: "thr-existing",
+              title: "Recent thread",
+              projectId: "proj-aiswitcher",
+              updatedAt: "2026-12-09T10:00:00Z",
+              modelSelection: { instanceId: "claude-pool", model: "claude-sonnet-4-6" },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => undefined,
+      proxyUrl: async () => undefined,
+      env: {
+        AIS_T3_ENVIRONMENTS: JSON.stringify([
+          {
+            id: "node-a",
+            name: "node-a",
+            apiUrl: "http://t3-node-a.t3-cluster.svc.cluster.local:3773",
+            webUrl: "https://t3-a.example.com",
+            token: `${T3_TOKEN}-a`,
+          },
+        ]),
+      },
+      fetch: mockFetch,
+      t3WsRpcCall: async (node, tag, payload) => {
+        rpcCalls.push({ nodeId: node.id, tag, payload });
+        if (tag === "orchestration.launchThread") {
+          const rec = payload as Record<string, unknown>;
+          if (rejectOmittedProject && !rec.projectId) {
+            throw new HttpError(502, 'T3 RPC orchestration.launchThread failed: "projectId" is required');
+          }
+          return { threadId: `thr-created-${rpcCalls.length}` };
+        }
+        return { ok: true };
+      },
+    });
+
+    // 1. Fuzzy match "Sample Zone" -> "SampleZone"
+    const fuzzySpaceRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "Sample Zone",
+        title: "Fuzzy space match",
+      }),
+    });
+    expect(fuzzySpaceRes.status).toBe(201);
+    const fuzzySpaceBody = (await fuzzySpaceRes.json()) as {
+      ok: boolean;
+      thread: { projectId?: string; projectName?: string };
+    };
+    expect(fuzzySpaceBody.thread.projectId).toBe("proj-sample-zone");
+    expect(fuzzySpaceBody.thread.projectName).toBe("SampleZone");
+
+    // 2. Fuzzy match "ai-switcher" / "ai_switcher" -> "AiSwitcher"
+    const fuzzyHyphenRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        projectId: "ai-switcher",
+        title: "Fuzzy hyphen match",
+      }),
+    });
+    expect(fuzzyHyphenRes.status).toBe(201);
+    const fuzzyHyphenBody = (await fuzzyHyphenRes.json()) as {
+      ok: boolean;
+      thread: { projectId?: string; projectName?: string };
+    };
+    expect(fuzzyHyphenBody.thread.projectId).toBe("proj-aiswitcher");
+    expect(fuzzyHyphenBody.thread.projectName).toBe("AiSwitcher");
+
+    // 3. Create thread with NO projectId -> omits projectId and workspaceStrategy on launchThread
+    const noProjectRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        title: "Quick standalone brainstorm",
+        prompt: "Outline release checklist",
+      }),
+    });
+    expect(noProjectRes.status).toBe(201);
+    const noProjectBody = (await noProjectRes.json()) as {
+      ok: boolean;
+      thread: { id: string; title: string; projectId?: string; projectName?: string };
+    };
+    expect(noProjectBody.thread.title).toBe("Quick standalone brainstorm");
+    expect(noProjectBody.thread.projectId).toBeUndefined();
+    expect(noProjectBody.thread.projectName).toBeUndefined();
+    const noProjectRpc = rpcCalls[rpcCalls.length - 1]!.payload as Record<string, unknown>;
+    expect(noProjectRpc.projectId).toBeUndefined();
+    expect(noProjectRpc.workspaceStrategy).toBeUndefined();
+    expect(noProjectRpc.modelSelection).toEqual({ instanceId: "claude-pool", model: "claude-sonnet-4-6" });
+
+    // 4. If T3 rejects omitted projectId, falls back cleanly to Scratch project when present
+    rejectOmittedProject = true;
+    const scratchFallbackRes = await app.request("/api/voice/t3/threads", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        title: "Scratch fallback thread",
+      }),
+    });
+    expect(scratchFallbackRes.status).toBe(201);
+    const scratchFallbackBody = (await scratchFallbackRes.json()) as {
+      ok: boolean;
+      thread: { projectId?: string; projectName?: string };
+    };
+    expect(scratchFallbackBody.thread.projectId).toBe("proj-scratch");
+    expect(scratchFallbackBody.thread.projectName).toBe("Scratch");
+  });
+
   test("extractT3RpcErrorMessage surfaces nested Effect-TS Exit.Failure/Defect causes and redacts secrets", () => {
     // Effect v4 Cause with failures array
     const v4Frame = {

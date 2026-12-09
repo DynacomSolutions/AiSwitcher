@@ -5,7 +5,7 @@ import { isIP, type LookupFunction } from "node:net";
 import { isClusterInternalHost } from "./t3-client.ts";
 import { HttpError } from "./types.ts";
 
-export type VoiceWebSearchCategory = "general" | "news";
+export type VoiceWebSearchCategory = "general" | "news" | "images";
 export type VoiceWebSearchTimeRange = "day" | "week" | "month" | "year";
 
 export interface VoiceWebSearchInput {
@@ -21,6 +21,8 @@ export interface VoiceWebSearchResultItem {
   snippet: string;
   engine?: string;
   publishedDate?: string;
+  imageUrl?: string;
+  thumbnailUrl?: string;
 }
 
 export interface VoiceWebSearchResponse {
@@ -77,7 +79,7 @@ const MAX_FETCH_BYTES = 1_048_576; // 1 MiB
 const FETCH_TIMEOUT_MS = 12_000;
 const MAX_REDIRECTS = 3;
 
-const VALID_CATEGORIES = new Set<VoiceWebSearchCategory>(["general", "news"]);
+const VALID_CATEGORIES = new Set<VoiceWebSearchCategory>(["general", "news", "images"]);
 const VALID_TIME_RANGES = new Set<VoiceWebSearchTimeRange>(["day", "week", "month", "year"]);
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -501,6 +503,19 @@ function sanitizeResultUrl(raw: unknown): string | undefined {
   }
 }
 
+function sanitizePublicHttpsImageUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_URL_CHARS) return undefined;
+  try {
+    const parsed = assertPublicWebUrl(trimmed);
+    if (parsed.protocol !== "https:") return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function searchVoiceWeb(
   input: VoiceWebSearchInput,
   deps: VoiceWebDeps = {},
@@ -516,7 +531,7 @@ export async function searchVoiceWeb(
   let categories: VoiceWebSearchCategory | undefined;
   if (input.categories !== undefined) {
     if (typeof input.categories !== "string" || !VALID_CATEGORIES.has(input.categories as VoiceWebSearchCategory)) {
-      throw new HttpError(400, '"categories" must be "general" or "news"');
+      throw new HttpError(400, '"categories" must be "general", "news", or "images"');
     }
     categories = input.categories as VoiceWebSearchCategory;
   }
@@ -593,7 +608,14 @@ export async function searchVoiceWeb(
     if (results.length >= maxResults) break;
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
-    const url = sanitizeResultUrl(rec.url);
+    const imageUrl = sanitizePublicHttpsImageUrl(rec.img_src);
+    const thumbnailUrl = sanitizePublicHttpsImageUrl(rec.thumbnail_src ?? rec.thumbnail);
+    const hasRawUrl = typeof rec.url === "string" && rec.url.trim().length > 0;
+    const url = hasRawUrl
+      ? sanitizeResultUrl(rec.url)
+      : categories === "images"
+        ? imageUrl ?? thumbnailUrl
+        : undefined;
     if (!url || seenUrls.has(url)) continue;
     seenUrls.add(url);
 
@@ -630,6 +652,8 @@ export async function searchVoiceWeb(
       snippet,
       ...(engine ? { engine } : {}),
       ...(publishedDate ? { publishedDate } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
+      ...(thumbnailUrl ? { thumbnailUrl } : {}),
     });
   }
 

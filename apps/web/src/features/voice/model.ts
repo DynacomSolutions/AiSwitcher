@@ -106,14 +106,14 @@ export const READ_THREAD_TOOL: VoiceToolDefinition = {
 export const CREATE_THREAD_TOOL: VoiceToolDefinition = {
   name: "create_thread",
   description:
-    "Create a new T3 Code thread in a project. Accepts a project ID, project name, or org/repo name (or call list_projects first if unsure; never ask the user for a raw project ID). NEVER call this unless the user explicitly asks you to create a thread.",
+    "Create a new T3 Code thread, either inside a project or with no project attached (omit projectId). When attaching a project, pass a project ID, project name, or org/repo name (fuzzy matching handles spaces, hyphens, and case, or call list_projects first; never ask the user for a raw project ID). NEVER call this unless the user explicitly asks you to create a thread.",
   parameters: {
     type: "object",
     properties: {
       projectId: {
         type: "string",
         description:
-          'T3 project ID, project name, or org/repo name (for example "AiSwitcher" or "ExampleOrg/AiSwitcher").',
+          'Optional T3 project ID, project name, or org/repo name (for example "AiSwitcher" or "ExampleOrg/AiSwitcher"). Omit to create a thread with no project attached.',
       },
       title: {
         type: "string",
@@ -128,7 +128,7 @@ export const CREATE_THREAD_TOOL: VoiceToolDefinition = {
         description: "Optional T3 environment ID.",
       },
     },
-    required: ["projectId", "title"],
+    required: ["title"],
   },
 };
 
@@ -184,7 +184,7 @@ export const REQUEST_INTERJECTION_TOOL: VoiceToolDefinition = {
 export const RENDER_UI_TOOL: VoiceToolDefinition = {
   name: "render_ui",
   description:
-    "Render a safe declarative A2UI card alongside your spoken reply (never raw HTML or scripts). Supported component types: card, text, metrics, table, checklist, code, actions.",
+    'Render a safe declarative A2UI card alongside your spoken reply (never raw HTML or scripts). Supported component types: card, text, metrics, table, checklist, code, actions, links ({ type: "links", items: [{ label, url, description? }] }), and images ({ type: "images", items: [{ url, alt, caption?, sourceUrl? }] }). Use links and images to show clickable URLs and image grids in the chat feed instead of reading URLs aloud.',
   parameters: {
     type: "object",
     properties: {
@@ -199,7 +199,7 @@ export const RENDER_UI_TOOL: VoiceToolDefinition = {
       components: {
         type: "array",
         description:
-          "Ordered list of declarative A2UI components (card, text, metrics, table, checklist, code, actions).",
+          "Ordered list of declarative A2UI components (card, text, metrics, table, checklist, code, actions, links, images).",
         items: { type: "object" },
       },
     },
@@ -210,7 +210,7 @@ export const RENDER_UI_TOOL: VoiceToolDefinition = {
 export const WEB_SEARCH_TOOL: VoiceToolDefinition = {
   name: "web_search",
   description:
-    "Search the live web for current news, articles, documentation, and up-to-date facts. Use categories='news' and timeRange='day' or 'week' for recent news.",
+    'Search the live web for current news, articles, documentation, images, and up-to-date facts. Use categories="news" with timeRange="day" or "week" for recent news, or categories="images" to find images you can display with render_ui.',
   parameters: {
     type: "object",
     properties: {
@@ -220,8 +220,8 @@ export const WEB_SEARCH_TOOL: VoiceToolDefinition = {
       },
       categories: {
         type: "string",
-        description: 'Search category: "general" for web research or "news" for current news articles.',
-        enum: ["general", "news"],
+        description: 'Search category: "general" for web research, "news" for current news articles, or "images" for image results.',
+        enum: ["general", "news", "images"],
       },
       timeRange: {
         type: "string",
@@ -1324,8 +1324,9 @@ export function buildThreadContextPrompt(args: {
     "Keep spoken replies crisp, natural, and concise so everyone in the call can interject freely unless the user asks for deep detail.",
     "You have read-only T3 Code tools (list_projects, list_threads, read_thread) to inspect projects and threads when helpful.",
     "You also have write tools (create_thread, send_to_thread), but you must NEVER call send_to_thread or create_thread unless the user explicitly asks you to send, create, or run it.",
-    "When creating a T3 thread, pass the project or repo name directly to create_thread or call list_projects first; never ask the user for a raw project ID.",
-    "You have live web tools (web_search for current news and research, web_fetch to read full public articles). Cite source names briefly when answering from web results.",
+    "When creating a T3 thread, pass the project or repo name directly to create_thread or call list_projects first; omit projectId to create a thread with no project attached; never ask the user for a raw project ID.",
+    'You have live web tools (web_search with categories "general", "news", or "images", and web_fetch to read full public articles). You CAN search for images using web_search with categories="images" and display clickable links and inline image galleries in the chat feed using render_ui ("links" and "images" components).',
+    'NEVER spell out URLs aloud (never say "dot com slash" or "question mark q equals"). Always send clickable links and image cards via render_ui and mention only the title or source name briefly in speech.',
   ];
 
   const systemPrompt = args.activeAgent.systemPrompt?.trim();

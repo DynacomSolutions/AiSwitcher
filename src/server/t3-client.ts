@@ -1267,7 +1267,12 @@ async function fetchNodeProjectsAndModels(
   desc: NodeDescriptor,
   opts: { environmentId?: string },
   fetchImpl: typeof fetch,
-): Promise<{ candidates: ResolvedProjectCandidate[]; failed: boolean }> {
+): Promise<{
+  target: NodeDescriptor;
+  candidates: ResolvedProjectCandidate[];
+  nodeFallbackModelSelection?: VoiceT3ModelSelection;
+  failed: boolean;
+}> {
   const node = desc.node;
   const envContext = {
     id: desc.resolvedId,
@@ -1323,7 +1328,9 @@ async function fetchNodeProjectsAndModels(
 
         const normalised = normaliseProjectsList(shellData, envContext);
         return {
+          target: desc,
           failed: false,
+          ...(nodeFallback?.ms ? { nodeFallbackModelSelection: nodeFallback.ms } : {}),
           candidates: normalised.map((project) => ({
             project,
             target: desc,
@@ -1352,13 +1359,14 @@ async function fetchNodeProjectsAndModels(
       const data = await res.json().catch(() => []);
       const normalised = normaliseProjectsList(data, envContext);
       return {
+        target: desc,
         failed: false,
         candidates: normalised.map((project) => ({ project, target: desc })),
       };
     }
-    return { failed: true, candidates: [] };
+    return { target: desc, failed: true, candidates: [] };
   } catch {
-    return { failed: true, candidates: [] };
+    return { target: desc, failed: true, candidates: [] };
   }
 }
 
@@ -1392,12 +1400,23 @@ function repoShortName(repo: string | undefined): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
+function normaliseProjectLookupKey(value: string | undefined): string {
+  if (!value) return "";
+  return value
+    .trim()
+    .toLowerCase()
+    .split("/")
+    .map((segment) => segment.replace(/[\s_-]+/g, ""))
+    .join("/");
+}
+
 function matchProjectCandidate(
   query: string,
   candidates: readonly ResolvedProjectCandidate[],
 ): { match?: ResolvedProjectCandidate; error?: string } {
   const raw = query.trim();
   const lower = raw.toLowerCase();
+  const fuzzy = normaliseProjectLookupKey(raw);
 
   const tiers: Array<(c: ResolvedProjectCandidate) => boolean> = [
     (c) => c.project.id === raw,
@@ -1406,6 +1425,15 @@ function matchProjectCandidate(
     (c) => c.project.name.toLowerCase() === lower,
     (c) => pathBasename(c.project.path).toLowerCase() === lower || (c.project.path?.toLowerCase() ?? "") === lower,
     (c) => repoShortName(c.project.repo).toLowerCase() === lower,
+    ...(fuzzy
+      ? [
+          (c: ResolvedProjectCandidate) => normaliseProjectLookupKey(c.project.id) === fuzzy,
+          (c: ResolvedProjectCandidate) => normaliseProjectLookupKey(c.project.repo) === fuzzy,
+          (c: ResolvedProjectCandidate) => normaliseProjectLookupKey(c.project.name) === fuzzy,
+          (c: ResolvedProjectCandidate) => normaliseProjectLookupKey(pathBasename(c.project.path)) === fuzzy,
+          (c: ResolvedProjectCandidate) => normaliseProjectLookupKey(repoShortName(c.project.repo)) === fuzzy,
+        ]
+      : []),
   ];
 
   for (const predicate of tiers) {
@@ -1431,7 +1459,12 @@ function matchProjectCandidate(
 }
 
 async function resolveModelSelectionForNativeNode(
-  candidate: ResolvedProjectCandidate,
+  candidate: {
+    target: NodeDescriptor;
+    project?: { id: string; name: string };
+    defaultModelSelection?: VoiceT3ModelSelection;
+    nodeFallbackModelSelection?: VoiceT3ModelSelection;
+  },
   explicit: VoiceT3ModelSelection | undefined,
   fetchImpl: typeof fetch,
   wsRpcCall: T3WsRpcCaller,
@@ -1483,7 +1516,9 @@ async function resolveModelSelectionForNativeNode(
 
   throw new HttpError(
     400,
-    `T3 environment "${candidate.target.resolvedName}" has no default model configured for project "${candidate.project.name}"`,
+    candidate.project?.name
+      ? `T3 environment "${candidate.target.resolvedName}" has no default model configured for project "${candidate.project.name}"`
+      : `T3 environment "${candidate.target.resolvedName}" has no default model configured`,
   );
 }
 
@@ -1592,7 +1627,7 @@ export async function sendT3ThreadMessage(
 export async function createT3Thread(
   nodes: readonly ResolvedT3Node[],
   opts: {
-    projectId: string;
+    projectId?: string;
     title: string;
     prompt?: string;
     environmentId?: string;
@@ -1616,15 +1651,16 @@ export async function createT3Thread(
   const allCandidates = projectResults.flatMap((r) => r.candidates);
   const allProjectFetchesFailed = projectResults.length > 0 && projectResults.every((r) => r.failed);
 
-  let target = targets[0];
-  let resolvedProjectId = opts.projectId.trim();
+  const requestedProjectId = opts.projectId?.trim() ?? "";
+  let target = targets.find((desc) => desc.status === "online") ?? targets[0];
+  let resolvedProjectId: string | undefined = requestedProjectId || undefined;
   let resolvedProjectName: string | undefined;
   let matchedCandidate: ResolvedProjectCandidate | undefined;
 
-  if (!allProjectFetchesFailed) {
-    const matched = matchProjectCandidate(opts.projectId, allCandidates);
+  if (requestedProjectId && !allProjectFetchesFailed) {
+    const matched = matchProjectCandidate(requestedProjectId, allCandidates);
     if (!matched.match) {
-      throw new HttpError(400, matched.error ?? `T3 project "${opts.projectId}" not found`);
+      throw new HttpError(400, matched.error ?? `T3 project "${requestedProjectId}" not found`);
     }
     matchedCandidate = matched.match;
     target = matched.match.target;
@@ -1632,13 +1668,15 @@ export async function createT3Thread(
     resolvedProjectName = matched.match.project.name;
   }
 
+  const targetProjectResult = projectResults.find((r) => r.target === target);
+
   if (!target.isNativeT3) {
     try {
       const response = await fetchImpl(`${target.node.apiUrl}/api/threads`, {
         method: "POST",
         headers: t3Headers(target.node, { json: true }),
         body: JSON.stringify({
-          projectId: resolvedProjectId,
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
           title: opts.title,
           ...(opts.prompt ? { prompt: opts.prompt } : {}),
           ...(opts.environmentId && opts.environmentId !== "all" ? { environmentId: opts.environmentId } : {}),
@@ -1668,12 +1706,16 @@ export async function createT3Thread(
       }
       const envId = typeof rawThread.environmentId === "string" ? rawThread.environmentId : opts.environmentId ?? target.resolvedId;
       const safeWebUrl = sanitizeBrowserWebUrl(rawThread.webUrl) ?? buildThreadWebUrl(target.node.webUrl, createdId, envId);
+      const finalProjectId =
+        typeof rawThread.projectId === "string" && rawThread.projectId.trim().length > 0
+          ? rawThread.projectId
+          : resolvedProjectId;
       const thread: VoiceT3ThreadSummary = {
         id: createdId,
         title: typeof rawThread.title === "string" && rawThread.title.trim().length > 0 ? rawThread.title.trim() : opts.title,
         ...(envId ? { environmentId: envId } : {}),
         environmentName: target.resolvedName,
-        projectId: typeof rawThread.projectId === "string" ? rawThread.projectId : resolvedProjectId,
+        ...(finalProjectId ? { projectId: finalProjectId } : {}),
         ...(typeof rawThread.projectName === "string"
           ? { projectName: rawThread.projectName }
           : resolvedProjectName
@@ -1697,39 +1739,68 @@ export async function createT3Thread(
   // Native T3 Code server: launchThread via WebSocket RPC
   const modelSelection = await resolveModelSelectionForNativeNode(
     matchedCandidate ?? {
-      project: { id: resolvedProjectId, name: resolvedProjectName ?? resolvedProjectId },
+      ...(resolvedProjectId
+        ? { project: { id: resolvedProjectId, name: resolvedProjectName ?? resolvedProjectId } }
+        : {}),
       target,
+      nodeFallbackModelSelection: targetProjectResult?.nodeFallbackModelSelection,
     },
     opts.modelSelection,
     fetchImpl,
     wsRpcCall,
   );
 
-  const commandId = crypto.randomUUID();
-  const result = (await wsRpcCall(
-    target.node,
-    "orchestration.launchThread",
-    {
-      commandId,
-      creationSource: "web",
-      projectId: resolvedProjectId,
-      title: opts.title,
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      workspaceStrategy: { type: "root" },
-      ...(opts.prompt
-        ? {
-            initialMessage: {
-              messageId: crypto.randomUUID(),
-              text: opts.prompt,
-              attachments: [],
-            },
-          }
-        : {}),
-    },
-    fetchImpl,
-  )) as Record<string, unknown> | undefined;
+  const buildLaunchPayload = (projectId?: string) => ({
+    commandId: crypto.randomUUID(),
+    creationSource: "web",
+    ...(projectId ? { projectId } : {}),
+    title: opts.title,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    ...(projectId ? { workspaceStrategy: { type: "root" } } : {}),
+    ...(opts.prompt
+      ? {
+          initialMessage: {
+            messageId: crypto.randomUUID(),
+            text: opts.prompt,
+            attachments: [],
+          },
+        }
+      : {}),
+  });
+
+  let result: Record<string, unknown> | undefined;
+  try {
+    result = (await wsRpcCall(
+      target.node,
+      "orchestration.launchThread",
+      buildLaunchPayload(resolvedProjectId),
+      fetchImpl,
+    )) as Record<string, unknown> | undefined;
+  } catch (err) {
+    // If T3 requires a projectId when launching without a project, fall back to a dedicated Scratch project if present on the node.
+    const msg = err instanceof Error ? err.message : "";
+    const scratchCandidate =
+      !resolvedProjectId && /projectId/i.test(msg)
+        ? targetProjectResult?.candidates.find(
+            (c) =>
+              normaliseProjectLookupKey(c.project.name) === "scratch" ||
+              normaliseProjectLookupKey(c.project.id) === "scratch",
+          )
+        : undefined;
+    if (!scratchCandidate) {
+      throw err;
+    }
+    resolvedProjectId = scratchCandidate.project.id;
+    resolvedProjectName = scratchCandidate.project.name;
+    result = (await wsRpcCall(
+      target.node,
+      "orchestration.launchThread",
+      buildLaunchPayload(resolvedProjectId),
+      fetchImpl,
+    )) as Record<string, unknown> | undefined;
+  }
 
   const createdId = typeof result?.threadId === "string" ? result.threadId : "";
   if (!createdId) {
@@ -1743,7 +1814,7 @@ export async function createT3Thread(
       title: opts.title,
       environmentId: target.resolvedId,
       environmentName: target.resolvedName,
-      projectId: resolvedProjectId,
+      ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
       ...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
       ...(safeWebUrl ? { webUrl: safeWebUrl } : {}),
     },

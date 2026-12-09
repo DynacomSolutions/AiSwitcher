@@ -4,6 +4,7 @@ import { ArrowDown, ChevronRight, MessageSquare, Send, Terminal } from "lucide-r
 import { ProviderIcon } from "@/components/provider-icon";
 import type { VoiceProviderId } from "@/types/api";
 import { A2UISurfaceView, type A2UIActionPayload } from "./A2UISurface";
+import { splitTextWithLinks } from "./a2ui";
 import {
   AUTO_SCROLL_THRESHOLD_PX,
   CHAT_FEED_PIN_THRESHOLD_PX,
@@ -45,6 +46,29 @@ function shortProviderLabel(provider?: VoiceProviderId): string | null {
   if (provider === "gemini") return "Gemini";
   if (provider === "codex") return "Codex";
   return null;
+}
+
+function LinkedMessageText({ text }: { text: string }) {
+  const segments = splitTextWithLinks(text);
+  return (
+    <>
+      {segments.map((segment, idx) =>
+        segment.type === "link" ? (
+          <a
+            key={`link-${idx}`}
+            href={segment.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-all text-sky-300 underline decoration-sky-400/60 underline-offset-2 transition hover:text-sky-200"
+          >
+            {segment.value}
+          </a>
+        ) : (
+          <span key={`text-${idx}`}>{segment.value}</span>
+        ),
+      )}
+    </>
+  );
 }
 
 export function VoiceChatFeed({
@@ -210,7 +234,9 @@ export function VoiceChatFeed({
                   {time ? <span className="text-[10px] text-zinc-500">{time}</span> : null}
                 </div>
                 <div className="flex items-stretch justify-end gap-2">
-                  <p className="whitespace-pre-wrap break-words text-zinc-100">{item.text}</p>
+                  <p className="whitespace-pre-wrap break-words text-zinc-100">
+                    <LinkedMessageText text={item.text} />
+                  </p>
                   {speakerColor ? (
                     <span
                       aria-hidden
@@ -308,7 +334,7 @@ export function VoiceChatFeed({
                 {isExpanded ? (
                   <div data-slot="voice-interrupted-content" className="mt-1.5">
                     <p data-slot="voice-interrupted-body" className="whitespace-pre-wrap break-words text-zinc-100/90">
-                      {item.text}
+                      <LinkedMessageText text={item.text} />
                     </p>
                     {item.uiSurface ? (
                       <A2UISurfaceView
@@ -362,7 +388,9 @@ export function VoiceChatFeed({
                 ) : null}
                 {time ? <span className="ml-auto pl-2 text-[10px] text-zinc-500">{time}</span> : null}
               </div>
-              <p className="whitespace-pre-wrap break-words text-zinc-100/95">{item.text}</p>
+              <p className="whitespace-pre-wrap break-words text-zinc-100/95">
+                <LinkedMessageText text={item.text} />
+              </p>
               {item.uiSurface ? (
                 <A2UISurfaceView
                   surface={item.uiSurface}
