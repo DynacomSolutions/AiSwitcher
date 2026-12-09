@@ -374,7 +374,36 @@ export function isStreamVoiceModel(model: string): boolean {
   );
 }
 
-function extractSetupVoice(setupObj: Record<string, unknown>): string {
+/** Default Antigravity StreamVoice voice (matches Antigravity Hub default). */
+export const GEMINI_STREAM_VOICE_DEFAULT = "Fola";
+
+/**
+ * Legacy public Gemini Live API voice names mapped to their closest real Antigravity
+ * `StreamVoice` voice (male -> male, female -> female) so saved agents continue working.
+ */
+export const GEMINI_LEGACY_VOICE_ALIASES: Readonly<Record<string, string>> = {
+  puck: "Finn",
+  charon: "Neno",
+  fenrir: "Arlo",
+  aoede: "Cleo",
+  kore: "Fola",
+};
+
+/**
+ * Resolves a Gemini `StreamVoice` voice name: defaults to `"Fola"` when omitted,
+ * maps legacy public-API names (`Puck`, `Charon`, `Fenrir`, `Aoede`, `Kore`) to
+ * real Antigravity voices, and passes all other names (including `"Zephyr"`) through verbatim.
+ */
+export function resolveGeminiStreamVoice(raw: string | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return GEMINI_STREAM_VOICE_DEFAULT;
+  const lower = trimmed.toLowerCase();
+  return Object.hasOwn(GEMINI_LEGACY_VOICE_ALIASES, lower)
+    ? GEMINI_LEGACY_VOICE_ALIASES[lower]!
+    : trimmed;
+}
+
+export function extractSetupVoice(setupObj: Record<string, unknown>): string {
   const genCfg = (setupObj.generationConfig ?? setupObj.generation_config) as Record<string, unknown> | undefined;
   const speechCfg = (genCfg?.speechConfig ?? genCfg?.speech_config) as Record<string, unknown> | undefined;
   const voiceCfg = (speechCfg?.voiceConfig ?? speechCfg?.voice_config) as Record<string, unknown> | undefined;
@@ -382,7 +411,7 @@ function extractSetupVoice(setupObj: Record<string, unknown>): string {
     | Record<string, unknown>
     | undefined;
   const raw = prebuilt?.voiceName ?? prebuilt?.voice_name;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : "Zephyr";
+  return resolveGeminiStreamVoice(typeof raw === "string" ? raw : undefined);
 }
 
 function extractSetupSystemInstruction(setupObj: Record<string, unknown>): string | undefined {

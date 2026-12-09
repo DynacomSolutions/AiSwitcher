@@ -786,8 +786,8 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     transport: "websocket",
     defaultModel: "models/antigravity-voice",
     models: ["models/antigravity-voice"],
-    defaultVoice: "Zephyr",
-    voices: ["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"],
+    defaultVoice: "Fola",
+    voices: ["Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari", "Zephyr"],
     pathSuffix: "/v1beta/live",
   },
   {
@@ -803,10 +803,46 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
   },
 ];
 
+/** Legacy voice names mapped to canonical voices so saved configs remain valid. */
+export const LEGACY_VOICE_ALIASES: Partial<Record<VoiceProviderId, Readonly<Record<string, string>>>> = {
+  gemini: {
+    puck: "Finn",
+    charon: "Neno",
+    fenrir: "Arlo",
+    aoede: "Cleo",
+    kore: "Fola",
+  },
+};
+
+export interface VoiceDescriptor {
+  gender: "female" | "male";
+  hint: string;
+}
+
+/** Register and gender hints for Antigravity StreamVoice voices. */
+export const GEMINI_VOICE_DESCRIPTORS: Readonly<Record<string, VoiceDescriptor>> = {
+  Fola: { gender: "female", hint: "Female, default" },
+  Arlo: { gender: "male", hint: "Male, deep" },
+  Cleo: { gender: "female", hint: "Female" },
+  Finn: { gender: "male", hint: "Male" },
+  Gero: { gender: "female", hint: "Female, alto" },
+  Lora: { gender: "female", hint: "Female" },
+  Neno: { gender: "male", hint: "Male, deep" },
+  Olin: { gender: "male", hint: "Male" },
+  Tari: { gender: "female", hint: "Female" },
+  Zephyr: { gender: "female", hint: "Female, legacy" },
+};
+
+export function voiceHintForProvider(provider: VoiceProviderId, voice: string): string | undefined {
+  if (provider !== "gemini") return undefined;
+  return Object.hasOwn(GEMINI_VOICE_DESCRIPTORS, voice) ? GEMINI_VOICE_DESCRIPTORS[voice]?.hint : undefined;
+}
+
 /**
- * Resolves a voice against a provider's valid voice catalog (case-insensitive).
- * Falls back to the provider's default voice when the saved value is missing or
- * invalid (for example, legacy consumer voices such as "ember").
+ * Resolves a voice against a provider's valid voice catalog (case-insensitive,
+ * including legacy aliases). Falls back to the provider's default voice when
+ * the saved value is missing or invalid (for example, legacy consumer voices
+ * such as "ember").
  */
 export function normalizeVoiceForProvider(
   provider: VoiceProviderId,
@@ -822,6 +858,12 @@ export function normalizeVoiceForProvider(
     const lower = trimmed.toLowerCase();
     const matched = spec.voices.find((candidate) => candidate.toLowerCase() === lower);
     if (matched) return matched;
+    const aliases = Object.hasOwn(LEGACY_VOICE_ALIASES, provider) ? LEGACY_VOICE_ALIASES[provider] : undefined;
+    const aliased = aliases && Object.hasOwn(aliases, lower) ? aliases[lower] : undefined;
+    if (aliased) {
+      const canonicalAlias = spec.voices.find((candidate) => candidate.toLowerCase() === aliased.toLowerCase());
+      if (canonicalAlias) return canonicalAlias;
+    }
   }
   return spec.defaultVoice;
 }
@@ -837,10 +879,13 @@ export function filterVoicesForProvider(
     FALLBACK_PROVIDERS.find((p) => p.id === provider);
   if (!spec) return [];
   const byLower = new Map(spec.voices.map((v) => [v.toLowerCase(), v]));
+  const aliases = Object.hasOwn(LEGACY_VOICE_ALIASES, provider) ? LEGACY_VOICE_ALIASES[provider] : undefined;
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of voices) {
-    const canonical = byLower.get(raw.trim().toLowerCase());
+    const lower = raw.trim().toLowerCase();
+    const aliased = aliases && Object.hasOwn(aliases, lower) ? aliases[lower] : undefined;
+    const canonical = byLower.get(lower) ?? (aliased ? byLower.get(aliased.toLowerCase()) : undefined);
     if (canonical && !seen.has(canonical)) {
       seen.add(canonical);
       out.push(canonical);
@@ -882,7 +927,7 @@ export function createDefaultAgents(): VoiceAgentSlot[] {
       name: "Gemini Live",
       provider: "gemini",
       model: "models/antigravity-voice",
-      voice: "Zephyr",
+      voice: "Fola",
       paletteId: "sapphire",
     },
     {

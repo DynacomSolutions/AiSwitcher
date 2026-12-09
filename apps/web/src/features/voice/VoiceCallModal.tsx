@@ -36,6 +36,7 @@ import {
   pickNextPalette,
   providerLabel,
   shortModelName,
+  voiceHintForProvider,
   type VoiceAgentSlot,
 } from "./model";
 
@@ -781,6 +782,7 @@ function VoiceCallModalBody({
                   const itemKey = `${provider}:${v}`;
                   const isLoading = previewKey === itemKey && previewStatus === "loading";
                   const isPlaying = previewKey === itemKey && previewStatus === "playing";
+                  const hint = voiceHintForProvider(provider, v);
                   return (
                     <div
                       key={v}
@@ -814,7 +816,14 @@ function VoiceCallModalBody({
                         >
                           <Check className="size-2.5 stroke-[3]" />
                         </span>
-                        <span className="truncate">{v}</span>
+                        <span className="min-w-0 flex-1 truncate">
+                          <span>{v}</span>
+                          {hint && (
+                            <span className="ml-1.5 text-[10px] font-normal text-zinc-400">
+                              {hint}
+                            </span>
+                          )}
+                        </span>
                       </button>
 
                       <button

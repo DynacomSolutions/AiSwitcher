@@ -188,8 +188,8 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
     transport: "websocket",
     defaultModel: "models/antigravity-voice",
     models: ["models/antigravity-voice"],
-    defaultVoice: "Zephyr",
-    voices: ["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"],
+    defaultVoice: "Fola",
+    voices: ["Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari", "Zephyr"],
     pathSuffix: "/v1beta/live",
   },
   {
@@ -209,14 +209,32 @@ const VOICE_PROVIDER_MAP = new Map<VoiceProviderId, VoiceProviderSpec>(
   VOICE_PROVIDERS.map((p) => [p.id, p]),
 );
 
-/** Returns the canonical voice name if `voice` is supported by `provider` (case-insensitive), else undefined. */
+/** Legacy voice names mapped to canonical voices so existing saved agents continue working. */
+export const LEGACY_VOICE_ALIASES: Partial<Record<VoiceProviderId, Readonly<Record<string, string>>>> = {
+  gemini: {
+    puck: "Finn",
+    charon: "Neno",
+    fenrir: "Arlo",
+    aoede: "Cleo",
+    kore: "Fola",
+  },
+};
+
+/** Returns the canonical voice name if `voice` is supported by `provider` (case-insensitive, including legacy aliases), else undefined. */
 export function canonicalVoiceForProvider(provider: VoiceProviderId, voice: string | undefined): string | undefined {
   const spec = VOICE_PROVIDER_MAP.get(provider);
   if (!spec || typeof voice !== "string") return undefined;
   const trimmed = voice.trim();
   if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
-  return spec.voices.find((candidate) => candidate.toLowerCase() === lower);
+  const direct = spec.voices.find((candidate) => candidate.toLowerCase() === lower);
+  if (direct) return direct;
+  const aliases = Object.hasOwn(LEGACY_VOICE_ALIASES, provider) ? LEGACY_VOICE_ALIASES[provider] : undefined;
+  const aliased = aliases && Object.hasOwn(aliases, lower) ? aliases[lower] : undefined;
+  if (aliased) {
+    return spec.voices.find((candidate) => candidate.toLowerCase() === aliased.toLowerCase());
+  }
+  return undefined;
 }
 
 /** Returns true when `voice` is in the valid voice catalog for `provider`. */

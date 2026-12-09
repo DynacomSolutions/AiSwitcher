@@ -7,6 +7,7 @@ import {
   VOICE_PROVIDERS,
   canonicalVoiceForProvider,
   filterVoicesForProvider,
+  isValidVoiceForProvider,
   normalizeVoiceForProvider,
   type VoiceRoutesDeps,
 } from "../../src/server/voice.ts";
@@ -33,13 +34,28 @@ import {
 import {
   FALLBACK_PROVIDERS,
   buildCodexSessionUpdate,
+  createDefaultAgents,
   filterVoicesForProvider as filterFrontendVoicesForProvider,
   normalizeVoiceForProvider as normalizeFrontendVoiceForProvider,
+  voiceHintForProvider,
 } from "../../apps/web/src/features/voice/model.ts";
 
 const CONSOLE_TOKEN = "console-test-token-SYNTHETIC_FIXTURE";
 const ADMIN_TOKEN = "admin-test-token-SYNTHETIC_FIXTURE";
 const INSTANCE_TOKEN = "aisg_instance-token-SYNTHETIC_FIXTURE";
+
+const EXPECTED_GEMINI_VOICES = [
+  "Fola",
+  "Arlo",
+  "Cleo",
+  "Finn",
+  "Gero",
+  "Lora",
+  "Neno",
+  "Olin",
+  "Tari",
+  "Zephyr",
+] as const;
 
 const EXPECTED_CODEX_VOICES = [
   "alloy",
@@ -152,8 +168,99 @@ describe("Voice catalogs and legacy normalisation", () => {
 
     const backendGemini = VOICE_PROVIDERS.find((p) => p.id === "gemini");
     const frontendGemini = FALLBACK_PROVIDERS.find((p) => p.id === "gemini");
-    expect(backendGemini?.voices).toEqual(["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"]);
-    expect(frontendGemini?.voices).toEqual(["Zephyr", "Aoede", "Puck", "Charon", "Kore", "Fenrir"]);
+    expect(backendGemini?.defaultVoice).toBe("Fola");
+    expect(frontendGemini?.defaultVoice).toBe("Fola");
+    expect(backendGemini?.voices).toEqual([...EXPECTED_GEMINI_VOICES]);
+    expect(frontendGemini?.voices).toEqual([...EXPECTED_GEMINI_VOICES]);
+    const defaultGeminiAgent = createDefaultAgents().find((a) => a.provider === "gemini");
+    expect(defaultGeminiAgent?.voice).toBe("Fola");
+    for (const voice of EXPECTED_GEMINI_VOICES) {
+      expect(voiceHintForProvider("gemini", voice)).toBeTruthy();
+    }
+  });
+
+  test("all 10 Antigravity Gemini voices are allowed and legacy public-API aliases map cleanly", async () => {
+    for (const voice of EXPECTED_GEMINI_VOICES) {
+      expect(canonicalVoiceForProvider("gemini", voice)).toBe(voice);
+      expect(canonicalVoiceForProvider("gemini", voice.toLowerCase())).toBe(voice);
+      expect(isValidVoiceForProvider("gemini", voice)).toBe(true);
+      expect(normalizeVoiceForProvider("gemini", voice)).toBe(voice);
+      expect(normalizeFrontendVoiceForProvider("gemini", voice)).toBe(voice);
+    }
+
+    const legacyMap: Record<string, string> = {
+      Puck: "Finn",
+      Charon: "Neno",
+      Fenrir: "Arlo",
+      Aoede: "Cleo",
+      Kore: "Fola",
+    };
+    for (const [legacy, expected] of Object.entries(legacyMap)) {
+      expect(canonicalVoiceForProvider("gemini", legacy)).toBe(expected);
+      expect(canonicalVoiceForProvider("gemini", legacy.toLowerCase())).toBe(expected);
+      expect(normalizeVoiceForProvider("gemini", legacy)).toBe(expected);
+      expect(normalizeFrontendVoiceForProvider("gemini", legacy)).toBe(expected);
+    }
+
+    expect(filterVoicesForProvider("gemini", ["Puck", "Fola", "Kore", "Charon", "Neno", "Zephyr"])).toEqual([
+      "Finn",
+      "Fola",
+      "Neno",
+      "Zephyr",
+    ]);
+    expect(filterFrontendVoicesForProvider("gemini", ["Fenrir", "Aoede", "Arlo", "Zephyr"])).toEqual([
+      "Arlo",
+      "Cleo",
+      "Zephyr",
+    ]);
+
+    const cacheDir = await makeTempCacheDir();
+    const synthesized: string[] = [];
+    const app = makeApp({
+      preview: {
+        cacheDir,
+        synthesize: async (req) => {
+          synthesized.push(req.voice);
+          return encodePcm16Wav(new Uint8Array(64));
+        },
+      },
+    });
+
+    for (const voice of EXPECTED_GEMINI_VOICES) {
+      const res = await app.request(`/api/voice/preview?provider=gemini&voice=${encodeURIComponent(voice)}`, {
+        headers: authedHeaders(),
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("audio/wav");
+      expect(res.headers.get("x-voice-preview-cache")).toBe("miss");
+    }
+    expect(synthesized).toEqual([...EXPECTED_GEMINI_VOICES]);
+
+    // Legacy alias hits the mapped canonical voice cache entry.
+    const aliasRes = await app.request("/api/voice/preview?provider=gemini&voice=Puck", {
+      headers: authedHeaders(),
+    });
+    expect(aliasRes.status).toBe(200);
+    expect(aliasRes.headers.get("x-voice-preview-cache")).toBe("hit");
+    expect(synthesized).toHaveLength(EXPECTED_GEMINI_VOICES.length);
+
+    // Object.prototype property names must be rejected cleanly without throwing.
+    for (const protoKey of ["constructor", "__proto__", "toString"]) {
+      expect(canonicalVoiceForProvider("gemini", protoKey)).toBeUndefined();
+      expect(isValidVoiceForProvider("gemini", protoKey)).toBe(false);
+      expect(normalizeVoiceForProvider("gemini", protoKey)).toBe("Fola");
+      expect(normalizeFrontendVoiceForProvider("gemini", protoKey)).toBe("Fola");
+      const res = await app.request(`/api/voice/preview?provider=gemini&voice=${encodeURIComponent(protoKey)}`, {
+        headers: authedHeaders(),
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("unsupported voice");
+    }
+    expect(filterVoicesForProvider("gemini", ["constructor", "__proto__", "toString", "Fola"])).toEqual(["Fola"]);
+    expect(filterFrontendVoicesForProvider("gemini", ["constructor", "__proto__", "toString", "Fola"])).toEqual([
+      "Fola",
+    ]);
   });
 
   test("legacy invalid voice 'ember' falls back cleanly to provider default in backend and frontend", () => {
@@ -162,7 +269,7 @@ describe("Voice catalogs and legacy normalisation", () => {
     expect(normalizeVoiceForProvider("codex", "ember")).toBe("alloy");
     expect(normalizeVoiceForProvider("codex", "cedar")).toBe("cedar");
     expect(normalizeVoiceForProvider("grok", "unknown-voice")).toBe("Eve");
-    expect(normalizeVoiceForProvider("gemini", "ember")).toBe("Zephyr");
+    expect(normalizeVoiceForProvider("gemini", "ember")).toBe("Fola");
 
     expect(filterVoicesForProvider("codex", ["ember", "breeze", "marin", "CEDAR", "marin"])).toEqual([
       "marin",
