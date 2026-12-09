@@ -21,6 +21,8 @@ export const A2UI_MAX_URL_CHARS = 2_048;
 export const A2UI_MAX_TABLE_COLS = 12;
 export const A2UI_MAX_TABLE_ROWS = 50;
 export const A2UI_MAX_LIST_ITEMS = 20;
+export const RESERVED_TOOL_ACCESS_SURFACE_PREFIX = "tool-access-";
+export const RESERVED_TOOL_ACCESS_ACTION_PREFIX = "tool_access:";
 
 export type A2UITextTone = "default" | "muted" | "accent" | "warning";
 export type A2UIActionVariant = "primary" | "secondary" | "ghost" | "danger";
@@ -69,6 +71,7 @@ export interface A2UIActionItem {
   id: string;
   label: string;
   variant?: A2UIActionVariant;
+  disabled?: boolean;
 }
 
 export interface A2UIActionsComponent {
@@ -553,6 +556,12 @@ function validateComponent(
         const rec = rawItem as Record<string, unknown>;
         const idRes = validateIdString(rec.id, "actions.item.id");
         if (!idRes.ok) return idRes;
+        if (idRes.value.toLowerCase().startsWith(RESERVED_TOOL_ACCESS_ACTION_PREFIX)) {
+          return {
+            ok: false,
+            error: `actions.item.id "${idRes.value}" uses the reserved "${RESERVED_TOOL_ACCESS_ACTION_PREFIX}" prefix`,
+          };
+        }
         if (seenIds.has(idRes.value)) continue;
         seenIds.add(idRes.value);
         const labelRes = validateSafeString(rec.label, "actions.item.label", {
@@ -569,6 +578,7 @@ function validateComponent(
           id: idRes.value,
           label: labelRes.value,
           ...(variant ? { variant } : {}),
+          ...(rec.disabled === true ? { disabled: true } : {}),
         });
       }
       return { ok: true, component: { type: "actions", items } };
@@ -716,6 +726,12 @@ export function validateA2UISurface(raw: unknown): A2UIValidationResult {
         : `surface-${Date.now().toString(36)}`;
   const surfaceIdRes = validateIdString(rawSurfaceId, "surfaceId");
   if (!surfaceIdRes.ok) return surfaceIdRes;
+  if (surfaceIdRes.value.toLowerCase().startsWith(RESERVED_TOOL_ACCESS_SURFACE_PREFIX)) {
+    return {
+      ok: false,
+      error: `surfaceId "${surfaceIdRes.value}" uses the reserved "${RESERVED_TOOL_ACCESS_SURFACE_PREFIX}" prefix`,
+    };
+  }
 
   const titleRes = validateSafeString(obj.title, "title", {
     maxLen: A2UI_MAX_LABEL_CHARS,

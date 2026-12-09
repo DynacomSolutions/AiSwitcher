@@ -1072,6 +1072,8 @@ describe("VoiceRoomEngine", () => {
       "web_fetch",
       "request_interjection",
       "render_ui",
+      "request_tool_access",
+      "invoke_toolbox",
     ]);
 
     // Mic audio must not stream before setupComplete
@@ -1314,8 +1316,8 @@ describe("VoiceRoomEngine", () => {
       apiClient,
     );
 
-    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
-    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+    const grok = { ...makeAgent("agent-grok", "Grok Eve", "grok"), toolboxes: ["web", "t3_read", "t3_write"] };
+    const gem = { ...makeAgent("agent-gem", "Gemini Live", "gemini"), toolboxes: ["web", "t3_read", "t3_write"] };
     await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "direct" });
     await engine.joinAgent({ agent: gem, instructions: "M", micMode: "open", muted: false, roomMode: "direct" });
 
@@ -2057,8 +2059,8 @@ describe("VoiceRoomEngine", () => {
   test("3-agent handoff into Gemini recovers cleanly to Listening if Gemini produces zero output within watchdog", async () => {
     installFakeBrowser();
     const { engine, errors } = await createTestEngine({ thinkingTimeoutMs: 120 });
-    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
-    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+    const grok = { ...makeAgent("agent-grok", "Grok Eve", "grok"), toolboxes: ["web", "t3_read", "t3_write"] };
+    const gem = { ...makeAgent("agent-gem", "Gemini Live", "gemini"), toolboxes: ["web", "t3_read", "t3_write"] };
 
     await engine.joinAgent({ agent: grok, instructions: "Grok", micMode: "open", muted: false, roomMode: "round-table" });
     await engine.joinAgent({ agent: gem, instructions: "Gemini", micMode: "open", muted: false, roomMode: "round-table" });
@@ -2294,8 +2296,8 @@ describe("VoiceRoomEngine", () => {
     installFakeBrowser();
     const { engine, userTranscriptEvents } = await createTestEngine({ userTurnDispatchDelayMs: 500 });
     const codex = makeAgent("agent-codex", "Codex Voice", "codex");
-    const grok = makeAgent("agent-grok", "Grok Eve", "grok");
-    const gem = makeAgent("agent-gem", "Gemini Live", "gemini");
+    const grok = { ...makeAgent("agent-grok", "Grok Eve", "grok"), toolboxes: ["web", "t3_read", "t3_write"] };
+    const gem = { ...makeAgent("agent-gem", "Gemini Live", "gemini"), toolboxes: ["web", "t3_read", "t3_write"] };
 
     await engine.joinAgent({ agent: codex, instructions: "C", micMode: "open", muted: false, roomMode: "round-table" });
     await engine.joinAgent({ agent: grok, instructions: "G", micMode: "open", muted: false, roomMode: "round-table" });
@@ -2871,7 +2873,7 @@ describe("VoiceRoomEngine", () => {
       },
     );
 
-    const grok = makeAgent("agent-grok-tools", "Grok Eve", "grok");
+    const grok = { ...makeAgent("agent-grok-tools", "Grok Eve", "grok"), toolboxes: ["web", "t3_read", "t3_write"] };
     await engine.joinAgent({ agent: grok, instructions: "Hi", micMode: "open", muted: false, roomMode: "direct" });
     const [wsGrok] = FakeWebSocket.instances;
     wsGrok.emitOpen();

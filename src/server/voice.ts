@@ -58,9 +58,18 @@ import {
   type VoiceWebSearchInput,
   type VoiceWebSearchResponse,
 } from "./voice-web.ts";
+import {
+  invokeVoiceToolBridge,
+  type BridgeToolboxId,
+  type ToolGrantScope,
+  type VoiceToolInvokeInput,
+  type VoiceToolInvokeResponse,
+} from "./voice-tools-bridge.ts";
 
 export type {
+  BridgeToolboxId,
   T3WsRpcCaller,
+  ToolGrantScope,
   VoiceAgentInput,
   VoiceAgentRecord,
   VoiceAgentsSql,
@@ -78,6 +87,8 @@ export type {
   VoiceT3Project,
   VoiceT3ThreadDetail,
   VoiceT3ThreadSummary,
+  VoiceToolInvokeInput,
+  VoiceToolInvokeResponse,
   VoiceWebDeps,
   VoiceWebFetchInput,
   VoiceWebFetchResponse,
@@ -157,6 +168,7 @@ export interface VoiceRoutesDeps {
     synthesize?: VoicePreviewServiceDeps["synthesize"];
   };
   web?: VoiceWebDeps;
+  toolBridgeTimeoutMs?: number;
 }
 
 export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
@@ -1376,6 +1388,20 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(400, "request body must be a JSON object");
     }
     const result = await fetchVoiceWebPage(raw as VoiceWebFetchInput, webDeps);
+    return c.json(result, 200, noStore);
+  });
+
+  app.post("/api/voice/tools/invoke", async (c) => {
+    const raw = await c.req.json().catch(() => undefined);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const result = await invokeVoiceToolBridge(raw, {
+      fetch: fetchImpl,
+      env: deps.env,
+      timeoutMs: deps.toolBridgeTimeoutMs,
+      getAgentsStore,
+    });
     return c.json(result, 200, noStore);
   });
 }

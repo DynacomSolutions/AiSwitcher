@@ -22,6 +22,7 @@ import { ProviderIcon } from "@/components/provider-icon";
 import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
 import { validateA2UISurface } from "@/features/voice/a2ui";
 import type { A2UIActionPayload } from "@/features/voice/A2UISurface";
+import { isToolAccessSurfaceId } from "@/features/voice/tool-access";
 import {
   agentDtoToSlot,
   agentSlotToUpsertBody,
@@ -608,9 +609,20 @@ export function VoicePage() {
       onA2UISurface: (agentId, surface) => {
         const speaker = latestContextRef.current.agents.find((a) => a.id === agentId);
         const resolvedAgentId = speaker?.id ?? agentId;
-        const existingInFlightId = pendingA2UITurnIdsRef.current.get(resolvedAgentId);
+        const isApprovalCard = isToolAccessSurfaceId(surface.surfaceId);
+        const existingInFlightId = isApprovalCard
+          ? undefined
+          : pendingA2UITurnIdsRef.current.get(resolvedAgentId);
         const fallbackId = makeId("assistant-ui");
         setTranscript((prev) => {
+          const existingSurfaceIdx = prev.findIndex(
+            (item) => item.uiSurface?.surfaceId === surface.surfaceId,
+          );
+          if (existingSurfaceIdx !== -1) {
+            const next = [...prev];
+            next[existingSurfaceIdx] = { ...prev[existingSurfaceIdx], uiSurface: surface };
+            return next;
+          }
           if (existingInFlightId) {
             const idx = prev.findIndex((item) => item.id === existingInFlightId && item.agentId === resolvedAgentId);
             if (idx !== -1 && !prev[idx].uiSurface) {
@@ -619,7 +631,9 @@ export function VoicePage() {
               return next;
             }
           }
-          pendingA2UITurnIdsRef.current.set(resolvedAgentId, fallbackId);
+          if (!isApprovalCard) {
+            pendingA2UITurnIdsRef.current.set(resolvedAgentId, fallbackId);
+          }
           return [
             ...prev,
             {
@@ -635,6 +649,23 @@ export function VoicePage() {
               uiSurface: surface,
             },
           ];
+        });
+      },
+      onPersistAgentToolboxes: async (agentId, nextToolboxes) => {
+        const current = latestContextRef.current.agents.find((a) => a.id === agentId);
+        if (!current) {
+          throw new Error("Agent not found.");
+        }
+        const { agent: savedDto } = await api.updateVoiceAgent(
+          agentId,
+          agentSlotToUpsertBody({ ...current, toolboxes: nextToolboxes }),
+        );
+        const saved = agentDtoToSlot(savedDto);
+        setAgents((prev) => {
+          const nextList = prev.map((a) => (a.id === saved.id ? saved : a));
+          latestContextRef.current.agents = nextList;
+          writeVoiceAgentsCache(nextList);
+          return nextList;
         });
       },
       onAssistantTranscript: (agentId, text, isFinal) => {

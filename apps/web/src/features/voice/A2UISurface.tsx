@@ -202,15 +202,17 @@ function A2UIComponentNode({
             <button
               key={action.id}
               type="button"
+              disabled={action.disabled === true}
               data-a2ui-action-id={action.id}
-              onClick={() =>
+              onClick={() => {
+                if (action.disabled === true) return;
                 onAction?.({
                   surfaceId,
                   actionId: action.id,
                   label: action.label,
-                })
-              }
-              className={`inline-flex items-center rounded-md border px-2 py-1 text-[11px] font-medium transition ${actionVariantClass(action.variant)}`}
+                });
+              }}
+              className={`inline-flex items-center rounded-md border px-2 py-1 text-[11px] font-medium transition disabled:pointer-events-none disabled:opacity-45 ${actionVariantClass(action.variant)}`}
             >
               {action.label}
             </button>

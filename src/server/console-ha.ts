@@ -222,7 +222,8 @@ export function consoleHaRoute(method: string, path: string): boolean {
       path === "/api/agents" ||
       /^\/api\/voice\/rooms\/[^/]+\/turns$/.test(path) ||
       path === "/api/voice/web/search" ||
-      path === "/api/voice/web/fetch";
+      path === "/api/voice/web/fetch" ||
+      path === "/api/voice/tools/invoke";
   }
   if (method === "PUT") {
     return (
