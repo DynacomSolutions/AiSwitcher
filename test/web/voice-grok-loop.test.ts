@@ -580,11 +580,24 @@ describe("Bug 1: Grok authoritative ear prevents duplicate triggers and interrup
     expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
     expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
 
-    // If Grok ear still emits an unrequested response.created, it is cancelled immediately.
+    // If Grok ear still emits an unrequested response.created during a directAddressedTurn
+    // in round-table mode, it is cancelled immediately WITHOUT adding Eve to speakerQueue.
     wsEve.sent = [];
     wsEve.emitJson({ type: "response.created" });
     expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(1);
     expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
+    // Once Ara finishes, Eve must NOT be triggered from speakerQueue.
+    wsEve.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.output_audio_transcript.done",
+      transcript: "Constantine is a classic Vertigo antihero.",
+    });
+    wsAra.emitJson({ type: "response.done", response: { status: "completed" } });
+    await Bun.sleep(ROUND_TABLE_COOLDOWN_MS + 60);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
 
     engine.disconnectAll();
   });
@@ -645,6 +658,160 @@ describe("Bug 1: Grok authoritative ear prevents duplicate triggers and interrup
     expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
 
     engine.disconnectAll();
+  });
+
+  test("defers stale recovery when transcript arrives between premature response.create #1 and response.created #1", async () => {
+    const { engine, wsEve, assistantTranscripts } = await createTwoGrokRoom({
+      userTurnDispatchDelayMs: 25,
+    });
+
+    // Eve finishes turn 1 cleanly.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({ type: "response.output_audio_transcript.done", transcript: "Medieval Spawn lore." });
+    wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+    wsEve.sent = [];
+    assistantTranscripts.length = 0;
+
+    // User stops speaking and the dispatch timer fires response.create #1 before transcription completes.
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    await Bun.sleep(45);
+    expect(wsEve.sent.map((m) => m.type)).toEqual(["response.create"]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+    // Transcription completes DURING the WebSocket RTT window BEFORE response.created #1 returns.
+    wsEve.sent = [];
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Tell me about Constantine's orange demon ally.",
+    });
+
+    // Must inject the authoritative user turn now, WITHOUT sending a colliding response.create #2 yet.
+    expect(wsEve.sent.map((m) => m.type)).toEqual(["conversation.item.create"]);
+    expect(getCreatedItemTexts(wsEve)).toEqual([
+      "[Turn #2 · You]: Tell me about Constantine's orange demon ally.",
+    ]);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+    // When response.created #1 arrives, cancel #1 and send recovery response.create #2 immediately.
+    wsEve.sent = [];
+    wsEve.emitJson({ type: "response.created" });
+    expect(wsEve.sent.map((m) => m.type)).toEqual(["response.cancel", "response.create"]);
+    const recoveryCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+      response?: { instructions?: string };
+    };
+    expect(recoveryCreate.response?.instructions).toContain("Eve base instructions.");
+    expect(recoveryCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+    // Late events from cancelled #1 arriving before response.created #2 must be ignored.
+    wsEve.sent = [];
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.delta",
+      item_id: "item-eve-r1",
+      delta: "Stale response from #1...",
+    });
+    wsEve.emitJson({ type: "response.done", response: { status: "cancelled" } });
+    expect(assistantTranscripts).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+    // Recovery response.created #2 arrives and delivers the clean reply.
+    wsEve.emitJson({ type: "response.created" });
+    expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+    wsEve.emitJson({
+      type: "response.output_audio_transcript.done",
+      item_id: "item-eve-r2",
+      transcript: "That is Etrigan the Demon, bound to Jason Blood.",
+    });
+    wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+    expect(assistantTranscripts).toEqual([
+      { agentId: "seat-eve", text: "That is Etrigan the Demon, bound to Jason Blood.", isFinal: true },
+    ]);
+
+    engine.disconnectAll();
+  });
+
+  test("ignores late cancelled response.done when speech_stopped dispatches immediately after interruption (round-table and direct)", async () => {
+    for (const mode of ["round-table", "direct"] as const) {
+      const { engine, wsEve, assistantTranscripts } = await createTwoGrokRoom({
+        userTurnDispatchDelayMs: 40,
+      });
+
+      // Eve is mid-turn and user interrupts her.
+      wsEve.emitJson({ type: "response.created" });
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.delta",
+        item_id: "item-eve-int",
+        delta: "Medieval Spawn lore that gets interrupted.",
+      });
+      wsEve.emitJson({
+        type: "response.output_audio.delta",
+        item_id: "item-eve-int",
+        delta: makePcmBase64(48_000),
+      });
+      audioContexts[0]!.currentTime = 0.5;
+      wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+
+      if (mode === "direct") {
+        engine.setRoomMode("direct");
+      }
+
+      wsEve.sent = [];
+      assistantTranscripts.length = 0;
+
+      // Final transcript arrives BEFORE speech_stopped; this clears suppressedTurn while interruptedBeforeUserTurn stays true.
+      wsEve.emitJson({
+        type: "conversation.item.input_audio_transcription.completed",
+        transcript: "Eve, tell me about Constantine instead.",
+      });
+      expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+      // speech_stopped dispatches immediately BEFORE the interrupted turn's late cancelled response.done arrives.
+      wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+      expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+      expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+      expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(1);
+      const respCreate = wsEve.sent.find((m) => m.type === "response.create") as {
+        response?: { instructions?: string };
+      };
+      expect(respCreate.response?.instructions).toContain("Eve base instructions.");
+      expect(respCreate.response?.instructions).toContain("Answer ONLY the latest user message");
+
+      // Late cancelled response.done (and stale transcript) from the interrupted turn arrive BEFORE new response.created.
+      wsEve.sent = [];
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.delta",
+        item_id: "item-eve-int",
+        delta: "Stale tail from interrupted turn...",
+      });
+      wsEve.emitJson({ type: "response.done", response: { status: "cancelled" } });
+
+      // Must remain guarded: no leaked transcript, floor retained, state stays thinking.
+      expect(assistantTranscripts).toHaveLength(0);
+      expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+      expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("thinking");
+
+      // Now the recovery response.created arrives and delivers the clean reply.
+      wsEve.emitJson({ type: "response.created" });
+      expect(wsEve.sent.filter((m) => m.type === "response.cancel")).toHaveLength(0);
+      wsEve.emitJson({
+        type: "response.output_audio_transcript.done",
+        item_id: "item-eve-new",
+        transcript: "John Constantine is a trench-coated occult detective.",
+      });
+      wsEve.emitJson({ type: "response.done", response: { status: "completed" } });
+      expect(assistantTranscripts).toEqual([
+        {
+          agentId: "seat-eve",
+          text: "John Constantine is a trench-coated occult detective.",
+          isFinal: true,
+        },
+      ]);
+
+      engine.disconnectAll();
+    }
   });
 });
 

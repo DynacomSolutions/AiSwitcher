@@ -256,6 +256,7 @@ interface AgentSession {
   grokAutoResponseBeforeTranscript: boolean;
   interruptedBeforeUserTurn: boolean;
   awaitingRecoveryResponseCreated: boolean;
+  pendingDeferredRecovery: boolean;
 }
 
 export interface VoiceRoomEngineOptions {
@@ -774,6 +775,7 @@ export class VoiceRoomEngine {
       s.userTranscriptDraft = "";
       s.grokAutoResponseBeforeTranscript = false;
       s.awaitingRecoveryResponseCreated = false;
+      s.pendingDeferredRecovery = false;
     }
     return turnId;
   }
@@ -1078,6 +1080,7 @@ export class VoiceRoomEngine {
       grokAutoResponseBeforeTranscript: false,
       interruptedBeforeUserTurn: false,
       awaitingRecoveryResponseCreated: false,
+      pendingDeferredRecovery: false,
     };
     const gen = session.connectGen;
     this.sessions.set(agent.id, session);
@@ -1596,6 +1599,7 @@ export class VoiceRoomEngine {
       if (session.closed || session.connectGen !== gen || session.state !== "thinking") return;
       this.cancelAgentResponse(session);
       session.awaitingRecoveryResponseCreated = false;
+      session.pendingDeferredRecovery = false;
       session.suppressedTurn = false;
       session.assistantDraft = "";
       session.pendingFinalTranscript = null;
@@ -1626,11 +1630,13 @@ export class VoiceRoomEngine {
     }
     if (!session.hasActiveResponse) {
       session.awaitingRecoveryResponseCreated = false;
+      session.pendingDeferredRecovery = false;
       return;
     }
     session.hasActiveResponse = false;
     session.grokAutoResponseBeforeTranscript = false;
     session.awaitingRecoveryResponseCreated = false;
+    session.pendingDeferredRecovery = false;
     if (session.agent.provider === "codex" && session.dc?.readyState === "open") {
       session.dc.send(JSON.stringify({ type: "response.cancel" }));
     } else if (session.agent.provider === "grok" && session.ws?.readyState === WebSocket.OPEN) {
@@ -1795,6 +1801,7 @@ export class VoiceRoomEngine {
     session.lastFinalizedTranscript = null;
     session.currentAssistantItemId = null;
     session.awaitingRecoveryResponseCreated = false;
+    session.pendingDeferredRecovery = false;
 
     if (draftText.trim()) {
       const cleanDraft = draftText.trim();
@@ -1891,6 +1898,7 @@ export class VoiceRoomEngine {
     session.grokAutoResponseBeforeTranscript = false;
     session.interruptedBeforeUserTurn = false;
     session.awaitingRecoveryResponseCreated = false;
+    session.pendingDeferredRecovery = false;
     session.pendingToolCalls = 0;
     this.clearThinkingTimer(session);
     this.clearSessionTimers(session);
@@ -2201,7 +2209,7 @@ export class VoiceRoomEngine {
     session.suppressedTurn = true;
     if (session.outputGain) session.outputGain.gain.value = 0;
     this.cancelAgentResponse(session);
-    if (this.roomMode === "round-table" && !this.speakerQueue.includes(id)) {
+    if (this.roomMode === "round-table" && !this.directAddressedTurn && !this.speakerQueue.includes(id)) {
       this.speakerQueue.push(id);
     }
     return false;
@@ -2360,6 +2368,7 @@ export class VoiceRoomEngine {
     session.grokAutoResponseBeforeTranscript = false;
     session.interruptedBeforeUserTurn = false;
     session.awaitingRecoveryResponseCreated = false;
+    session.pendingDeferredRecovery = false;
     if (wasSpeaker) {
       this.roundDispatchedWithoutTranscript = false;
       this.lastSpeakerId = session.agent.id;
@@ -2822,6 +2831,7 @@ export class VoiceRoomEngine {
       this.stopAgentPlayback(other);
       this.cancelAgentResponse(other);
       other.interruptedBeforeUserTurn = false;
+      other.pendingDeferredRecovery = false;
       other.suppressedTurn = true;
       if (other.outputGain) other.outputGain.gain.value = 0;
       if (other.state === "speaking" || other.state === "thinking") {
@@ -2839,10 +2849,11 @@ export class VoiceRoomEngine {
     if (wasGrokInterrupted) {
       first.interruptedBeforeUserTurn = false;
     }
+    first.pendingDeferredRecovery = false;
     if (hadActiveResponse) {
       this.cancelAgentResponse(first);
     }
-    if (first.agent.provider === "grok" && (hadActiveResponse || wasSuppressed)) {
+    if (first.agent.provider === "grok" && (hadActiveResponse || wasSuppressed || wasGrokInterrupted)) {
       first.awaitingRecoveryResponseCreated = true;
     }
     const prompt =
@@ -2885,6 +2896,8 @@ export class VoiceRoomEngine {
       this.clearThinkingTimer(other);
       this.stopAgentPlayback(other);
       this.cancelAgentResponse(other);
+      other.interruptedBeforeUserTurn = false;
+      other.pendingDeferredRecovery = false;
       other.suppressedTurn = true;
       if (other.outputGain) other.outputGain.gain.value = 0;
       if (other.state === "speaking" || other.state === "thinking") {
@@ -3047,6 +3060,7 @@ export class VoiceRoomEngine {
           ear.assistantDraft = "";
           ear.pendingFinalTranscript = null;
           ear.interruptedBeforeUserTurn = false;
+          ear.pendingDeferredRecovery = false;
           ear.suppressedTurn = true;
           if (ear.outputGain) ear.outputGain.gain.value = 0;
           ear.state = "listening";
@@ -3057,9 +3071,12 @@ export class VoiceRoomEngine {
         }
 
         if (needsStaleRecoveryOnEar) {
+          const isInFlightResponseCreate = ear.state === "thinking" && !ear.hasActiveResponse;
           this.clearThinkingTimer(ear);
           this.stopAgentPlayback(ear);
-          this.cancelAgentResponse(ear);
+          if (!isInFlightResponseCreate) {
+            this.cancelAgentResponse(ear);
+          }
           ear.assistantDraft = "";
           ear.pendingFinalTranscript = null;
           ear.interruptedBeforeUserTurn = false;
@@ -3070,8 +3087,13 @@ export class VoiceRoomEngine {
           this.grantFloor(ear.agent.id, { forceReset: true });
           ear.suppressedTurn = false;
           if (ear.outputGain) ear.outputGain.gain.value = 1;
-          ear.awaitingRecoveryResponseCreated = true;
-          this.sendResponseTrigger(ear, undefined, this.buildGrokAnswerLatestOnlyInstructions(ear));
+          if (isInFlightResponseCreate) {
+            ear.pendingDeferredRecovery = true;
+            this.enterThinking(ear);
+          } else {
+            ear.awaitingRecoveryResponseCreated = true;
+            this.sendResponseTrigger(ear, undefined, this.buildGrokAnswerLatestOnlyInstructions(ear));
+          }
           this.syncTrackEnabled();
           this.emitSnapshot();
           return;
@@ -3598,6 +3620,7 @@ export class VoiceRoomEngine {
     session.grokAutoResponseBeforeTranscript = false;
     session.interruptedBeforeUserTurn = false;
     session.awaitingRecoveryResponseCreated = false;
+    session.pendingDeferredRecovery = false;
     session.pendingToolCalls = 0;
     session.assistantDraft = "";
     session.pendingFinalTranscript = null;
@@ -4302,12 +4325,27 @@ export class VoiceRoomEngine {
       session.lastFinalizedTranscript = null;
       session.playbackLedger.clear();
       if (this.pttPressed || (this.userSpeaking && this.isMultiAgentRoom())) {
+        session.pendingDeferredRecovery = false;
         session.suppressedTurn = true;
         if (session.outputGain) session.outputGain.gain.value = 0;
         this.cancelAgentResponse(session);
         return;
       }
-      if (session.suppressedTurn && !anotherAgentHoldsFloor) {
+      if (session.pendingDeferredRecovery) {
+        session.pendingDeferredRecovery = false;
+        if (session.suppressedTurn || anotherAgentHoldsFloor) {
+          this.cancelAgentResponse(session);
+          return;
+        }
+        this.cancelAgentResponse(session);
+        session.assistantDraft = "";
+        session.pendingFinalTranscript = null;
+        session.awaitingRecoveryResponseCreated = true;
+        this.sendResponseTrigger(session, undefined, this.buildGrokAnswerLatestOnlyInstructions(session));
+        this.emitSnapshot();
+        return;
+      }
+      if (session.suppressedTurn && (!anotherAgentHoldsFloor || this.directAddressedTurn)) {
         this.cancelAgentResponse(session);
         return;
       }
