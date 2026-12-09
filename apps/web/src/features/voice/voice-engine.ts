@@ -83,6 +83,8 @@ export {
 const SILENT_PCM16_20MS_BASE64 = float32ToPcm16Base64(new Float32Array(320));
 const GROK_ANSWER_LATEST_ONLY_INSTRUCTIONS =
   "Answer ONLY the latest user message above. Do NOT repeat or continue your previous reply.";
+const GROK_NO_MORE_TOOLS_INSTRUCTIONS =
+  "IMPORTANT: You have reached the tool-call limit for this turn. Do NOT call any more tools. Answer the user directly in speech right now using the results you already have.";
 const MAX_TOOL_CALLS_PER_TURN = 4;
 
 function stableStringify(value: unknown): string {
@@ -259,6 +261,8 @@ interface AgentSession {
   toolTurnGen: number;
   forceNoToolsNextResponse: boolean;
   awaitingToolFollowUpResponse: boolean;
+  pendingToolFollowUpCreate: boolean;
+  pendingToolFollowUpDisableTools: boolean;
   setupComplete: boolean;
   micTrack: MediaStreamTrack | null;
   ownsMicTrack: boolean;
@@ -807,6 +811,8 @@ export class VoiceRoomEngine {
     session.totalToolCallsThisTurn = 0;
     session.forceNoToolsNextResponse = false;
     session.awaitingToolFollowUpResponse = false;
+    session.pendingToolFollowUpCreate = false;
+    session.pendingToolFollowUpDisableTools = false;
     if (invalidateInFlight) {
       session.toolTurnGen += 1;
       session.pendingToolCalls = 0;
@@ -884,7 +890,8 @@ export class VoiceRoomEngine {
         session.activeSources.size > 0 ||
         session.webrtcSpeaking ||
         session.hasActiveResponse ||
-        session.pendingToolCalls > 0;
+        session.pendingToolCalls > 0 ||
+        session.pendingToolFollowUpCreate;
       this.resetToolState(session, true);
       if (wasActive) {
         const isTriggeringVad = Boolean(triggeringSession && session.agent.id === triggeringSession.agent.id);
@@ -1138,6 +1145,8 @@ export class VoiceRoomEngine {
       toolTurnGen: 0,
       forceNoToolsNextResponse: false,
       awaitingToolFollowUpResponse: false,
+      pendingToolFollowUpCreate: false,
+      pendingToolFollowUpDisableTools: false,
       setupComplete: false,
       micTrack: null,
       ownsMicTrack: false,
@@ -1290,7 +1299,8 @@ export class VoiceRoomEngine {
         session.state === "thinking" ||
         session.activeSources.size > 0 ||
         session.webrtcSpeaking ||
-        session.pendingToolCalls > 0;
+        session.pendingToolCalls > 0 ||
+        session.pendingToolFollowUpCreate;
       this.resetToolState(session, true);
       this.clearThinkingTimer(session);
       if (wasActive) {
@@ -1424,7 +1434,32 @@ export class VoiceRoomEngine {
     }
 
     const [speaker, ...rest] = ordered;
-    if (!speaker) return false;
+    if (!speaker) {
+      this.directAddressedTurn = route.directOnly;
+      this.queuedGroupTurn = false;
+      this.botToBotDiscussionActive = false;
+      this.speakerQueue = [];
+      this.releaseFloor();
+      for (const session of live) {
+        this.resetToolState(session, true);
+        this.clearThinkingTimer(session);
+        this.stopAgentPlayback(session);
+        this.cancelAgentResponse(session);
+        session.assistantDraft = "";
+        session.pendingFinalTranscript = null;
+        session.interruptedBeforeUserTurn = false;
+        session.suppressedTurn = true;
+        if (session.outputGain) {
+          session.outputGain.gain.value = 0;
+        }
+        if (session.state === "speaking" || session.state === "thinking") {
+          session.state = "listening";
+        }
+      }
+      this.syncTrackEnabled();
+      this.emitSnapshot();
+      return true;
+    }
 
     this.directAddressedTurn = route.directOnly;
     this.queuedGroupTurn = route.kind === "group" && rest.length > 0;
@@ -2451,7 +2486,12 @@ export class VoiceRoomEngine {
     session.interruptedBeforeUserTurn = false;
     session.awaitingRecoveryResponseCreated = false;
     session.pendingDeferredRecovery = false;
-    if (session.pendingToolCalls === 0 && !session.awaitingToolFollowUpResponse && !session.hasActiveResponse) {
+    if (
+      session.pendingToolCalls === 0 &&
+      !session.awaitingToolFollowUpResponse &&
+      !session.pendingToolFollowUpCreate &&
+      !session.hasActiveResponse
+    ) {
       this.resetToolState(session, false);
     }
     if (wasSpeaker) {
@@ -2503,7 +2543,11 @@ export class VoiceRoomEngine {
     this.roundDispatchedWithoutTranscript = false;
     session.interruptedBeforeUserTurn = false;
     session.grokAutoResponseBeforeTranscript = false;
-    if (session.pendingToolCalls === 0 && !session.awaitingToolFollowUpResponse) {
+    if (
+      session.pendingToolCalls === 0 &&
+      !session.awaitingToolFollowUpResponse &&
+      !session.pendingToolFollowUpCreate
+    ) {
       this.resetToolState(session, false);
     }
 
@@ -2582,6 +2626,27 @@ export class VoiceRoomEngine {
     return base
       ? `${base}\n\n${GROK_ANSWER_LATEST_ONLY_INSTRUCTIONS}`
       : GROK_ANSWER_LATEST_ONLY_INSTRUCTIONS;
+  }
+
+  private buildGrokNoMoreToolsInstructions(session: AgentSession): string {
+    const base = this.buildSessionInstructionsWithCheckpoint(session, false).trim();
+    return base ? `${base}\n\n${GROK_NO_MORE_TOOLS_INSTRUCTIONS}` : GROK_NO_MORE_TOOLS_INSTRUCTIONS;
+  }
+
+  private buildToolFollowUpResponseCreatePayload(
+    session: AgentSession,
+    disableTools: boolean,
+  ): Record<string, unknown> {
+    if (!disableTools) {
+      return { type: "response.create" };
+    }
+    if (session.agent.provider === "codex") {
+      return { type: "response.create", response: { tool_choice: "none" } };
+    }
+    return {
+      type: "response.create",
+      response: { instructions: this.buildGrokNoMoreToolsInstructions(session) },
+    };
   }
 
   private pushSessionInstructionRefresh(session: AgentSession): void {
@@ -3105,6 +3170,41 @@ export class VoiceRoomEngine {
         }
         this.sendTextContext(peer, formattedUserTurn, false);
         peer.lastSyncedSeq = turn.seq;
+      }
+    }
+
+    // Handle single-agent exclusion cleanly: if the sole live agent is explicitly
+    // excluded by the user's message, cancel any in-flight response and keep it silent.
+    const activeSessions = this.getActiveLiveSessions();
+    if (isFinal && activeSessions.length === 1 && !this.userSpeaking) {
+      const solo = activeSessions[0]!;
+      const finalText = this.activeUserTurnBestText || clean;
+      const route = routeAddressees({
+        transcript: finalText,
+        joinedAgents: [solo.agent],
+        lastSpeakerId: this.lastSpeakerId,
+        openQuestionOwnerId: this.openQuestionOwnerId,
+      });
+      if (route.targetIds.length === 0) {
+        this.clearRoundTableTimer();
+        this.clearRoundDispatchTimer();
+        this.speakerQueue = [];
+        this.roundDispatched = true;
+        this.roundDispatchedWithoutTranscript = false;
+        this.clearThinkingTimer(solo);
+        this.stopAgentPlayback(solo);
+        this.cancelAgentResponse(solo);
+        solo.assistantDraft = "";
+        solo.pendingFinalTranscript = null;
+        solo.interruptedBeforeUserTurn = false;
+        solo.pendingDeferredRecovery = false;
+        solo.suppressedTurn = true;
+        if (solo.outputGain) solo.outputGain.gain.value = 0;
+        solo.state = "listening";
+        this.releaseFloor(solo.agent.id);
+        this.syncTrackEnabled();
+        this.emitSnapshot();
+        return;
       }
     }
 
@@ -4008,7 +4108,8 @@ export class VoiceRoomEngine {
             (this.speakingAgentId === session.agent.id ||
               session.state === "speaking" ||
               session.state === "thinking" ||
-              session.activeSources.size > 0);
+              session.activeSources.size > 0 ||
+              session.pendingToolCalls > 0);
           if (isSpeakingOrBusy) {
             this.handleAgentBargeIn(session, { serverConfirmed: true });
           } else {
@@ -4056,7 +4157,12 @@ export class VoiceRoomEngine {
           if (!anotherAgentHoldsFloor || isAuthoritativeEar) {
             if (anotherAgentHoldsFloor && isAuthoritativeEar) {
               this.bargeInForUserTurn(session);
-            } else if (session.state === "speaking" || session.activeSources.size > 0) {
+            } else if (
+              session.state === "speaking" ||
+              session.state === "thinking" ||
+              session.activeSources.size > 0 ||
+              session.pendingToolCalls > 0
+            ) {
               this.handleAgentBargeIn(session, { serverConfirmed: true });
             } else {
               session.suppressedTurn = false;
@@ -4103,6 +4209,7 @@ export class VoiceRoomEngine {
             (session.state === "thinking" || this.speakingAgentId === session.agent.id) &&
             !anotherAgentHoldsFloor
           ) {
+            this.resetToolState(session, false);
             session.state = "listening";
             this.spokenInCurrentRound.add(session.agent.id);
             this.releaseFloor(session.agent.id);
@@ -4386,7 +4493,9 @@ export class VoiceRoomEngine {
             s.state === "thinking" ||
             s.activeSources.size > 0 ||
             s.webrtcSpeaking ||
-            s.hasActiveResponse,
+            s.hasActiveResponse ||
+            s.pendingToolCalls > 0 ||
+            s.pendingToolFollowUpCreate,
         );
       if (isAnyBusy) {
         // Full-duplex conversational barge-in: immediately stop all speaking/thinking agents,
@@ -4583,6 +4692,46 @@ export class VoiceRoomEngine {
         this.emitSnapshot();
         return;
       }
+      if (
+        !isCancelledOrIncompleteDone &&
+        session.pendingToolCalls === 0 &&
+        session.pendingToolFollowUpCreate &&
+        !session.suppressedTurn &&
+        !anotherAgentHoldsFloor &&
+        !this.userSpeaking &&
+        !this.pttPressed
+      ) {
+        session.pendingToolFollowUpCreate = false;
+        const forceNoTools =
+          session.pendingToolFollowUpDisableTools ||
+          session.forceNoToolsNextResponse ||
+          session.totalToolCallsThisTurn >= MAX_TOOL_CALLS_PER_TURN;
+        session.pendingToolFollowUpDisableTools = false;
+        session.forceNoToolsNextResponse = false;
+        session.awaitingToolFollowUpResponse = true;
+        if (session.state === "thinking" || this.speakingAgentId === session.agent.id) {
+          this.enterThinking(session);
+        }
+        try {
+          send(this.buildToolFollowUpResponseCreatePayload(session, forceNoTools));
+        } catch {
+          session.awaitingToolFollowUpResponse = false;
+          if (this.speakingAgentId === session.agent.id) {
+            this.releaseFloor(session.agent.id);
+            this.clearThinkingTimer(session);
+            if (!session.closed && (session.state === "thinking" || session.state === "speaking")) {
+              session.state = "listening";
+            }
+            this.syncTrackEnabled();
+            this.emitSnapshot();
+          }
+          return;
+        }
+        this.emitSnapshot();
+        return;
+      }
+      session.pendingToolFollowUpCreate = false;
+      session.pendingToolFollowUpDisableTools = false;
       if (!isCancelledOrIncompleteDone && session.pendingToolCalls === 0) {
         session.awaitingToolFollowUpResponse = false;
       }
@@ -4753,6 +4902,8 @@ export class VoiceRoomEngine {
             session.suppressedTurn ||
             bargedIn
           ) {
+            session.pendingToolFollowUpCreate = false;
+            session.pendingToolFollowUpDisableTools = false;
             if (session.pendingToolCalls === 0 && this.speakingAgentId === session.agent.id) {
               this.releaseFloor(session.agent.id);
               this.clearThinkingTimer(session);
@@ -4764,19 +4915,21 @@ export class VoiceRoomEngine {
             }
             return;
           }
-          if (session.pendingToolCalls === 0) {
+          const disableTools =
+            session.pendingToolFollowUpDisableTools ||
+            session.forceNoToolsNextResponse ||
+            session.totalToolCallsThisTurn >= MAX_TOOL_CALLS_PER_TURN;
+          session.forceNoToolsNextResponse = false;
+          session.pendingToolFollowUpCreate = true;
+          session.pendingToolFollowUpDisableTools = disableTools;
+          if (session.pendingToolCalls === 0 && !session.hasActiveResponse) {
+            session.pendingToolFollowUpCreate = false;
+            session.pendingToolFollowUpDisableTools = false;
             if (session.state === "thinking" || this.speakingAgentId === session.agent.id) {
               this.enterThinking(session);
             }
-            const forceNoTools =
-              session.forceNoToolsNextResponse || session.totalToolCallsThisTurn >= MAX_TOOL_CALLS_PER_TURN;
-            session.forceNoToolsNextResponse = false;
             session.awaitingToolFollowUpResponse = true;
-            send(
-              forceNoTools
-                ? { type: "response.create", response: { tool_choice: "none" } }
-                : { type: "response.create" },
-            );
+            send(this.buildToolFollowUpResponseCreatePayload(session, disableTools));
           }
         } catch {
           if (this.speakingAgentId === session.agent.id) {

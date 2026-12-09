@@ -162,14 +162,77 @@ class FakeWebSocket {
   }
 }
 
+class FakeRTCDataChannel {
+  readyState: "connecting" | "open" | "closed" = "connecting";
+  sent: Record<string, unknown>[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+
+  send(raw: string) {
+    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+  }
+
+  close() {
+    this.readyState = "closed";
+  }
+
+  emitOpen() {
+    this.readyState = "open";
+    this.onopen?.();
+  }
+
+  emitJson(payload: Record<string, unknown>) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+}
+
+class FakeRTCPeerConnection {
+  static instances: FakeRTCPeerConnection[] = [];
+  iceGatheringState = "complete";
+  connectionState = "connected";
+  localDescription: { sdp?: string } | null = null;
+  remoteDescription: unknown = null;
+  dc: FakeRTCDataChannel | null = null;
+  ontrack: ((ev: { streams: unknown[] }) => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+
+  constructor() {
+    FakeRTCPeerConnection.instances.push(this);
+  }
+
+  addTrack() {}
+  createDataChannel() {
+    this.dc = new FakeRTCDataChannel();
+    return this.dc;
+  }
+  async createOffer() {
+    return { type: "offer", sdp: "v=0" };
+  }
+  async setLocalDescription(desc: { sdp?: string }) {
+    this.localDescription = desc;
+  }
+  async setRemoteDescription(desc: unknown) {
+    this.remoteDescription = desc;
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  close() {
+    this.connectionState = "closed";
+  }
+}
+
 const origWindow = (globalThis as Record<string, unknown>).window;
 const origNavigator = (globalThis as Record<string, unknown>).navigator;
 const origWebSocket = (globalThis as Record<string, unknown>).WebSocket;
+const origRTCPeerConnection = (globalThis as Record<string, unknown>).RTCPeerConnection;
 
 let audioContexts: FakeAudioContext[] = [];
 
 function installFakeBrowser() {
   FakeWebSocket.instances = [];
+  FakeRTCPeerConnection.instances = [];
   audioContexts = [];
 
   class TrackedAudioContext extends FakeAudioContext {
@@ -192,12 +255,14 @@ function installFakeBrowser() {
     },
   };
   (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+  (globalThis as Record<string, unknown>).RTCPeerConnection = FakeRTCPeerConnection;
 }
 
 afterEach(() => {
   (globalThis as Record<string, unknown>).window = origWindow;
   (globalThis as Record<string, unknown>).navigator = origNavigator;
   (globalThis as Record<string, unknown>).WebSocket = origWebSocket;
+  (globalThis as Record<string, unknown>).RTCPeerConnection = origRTCPeerConnection;
 });
 
 function makePcmBase64(sampleCount: number): string {
@@ -976,7 +1041,7 @@ describe("Bug 2: Promised follow-up handoff automatically returns floor to the w
 });
 
 describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGen guard", () => {
-  test("blocks duplicate tool calls in the same turn, skips network call, and forces tool_choice: none", async () => {
+  test("blocks duplicate tool calls in the same turn, skips network call, defers response.create until response.done, and uses Grok instructions (no tool_choice)", async () => {
     installFakeBrowser();
     const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
     let projectApiCalls = 0;
@@ -1070,11 +1135,18 @@ describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGe
       name: "list_threads",
       arguments: JSON.stringify({ environmentId: "env-1", projectId: "p-1" }),
     });
+
+    // While hasActiveResponse is still true (before response.done), function_call_output is sent
+    // but response.create MUST be deferred to avoid conversation_already_has_active_response!
+    expect(wsAra.sent.filter((m) => m.type === "conversation.item.create")).toHaveLength(1);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
     wsAra.emitJson({ type: "response.done" });
     await Bun.sleep(15);
 
-    // Network call must NOT be repeated.
+    // Network call must NOT be repeated and floor must remain held by Ara.
     expect(threadApiCalls).toBe(1);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
 
     const dupOutput = wsAra.sent.find((m) => m.type === "conversation.item.create");
     expect(dupOutput).toBeDefined();
@@ -1083,17 +1155,19 @@ describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGe
     expect(parsedDup.duplicate).toBe(true);
     expect(String(parsedDup.message)).toContain("already called this exact tool");
 
-    // Follow-up response.create MUST force tool_choice: "none".
-    const forcedCreate = wsAra.sent.find((m) => m.type === "response.create");
-    expect(forcedCreate).toEqual({
-      type: "response.create",
-      response: { tool_choice: "none" },
-    });
+    // Follow-up response.create for Grok MUST use response.instructions and NEVER send tool_choice.
+    const forcedCreates = wsAra.sent.filter((m) => m.type === "response.create");
+    expect(forcedCreates).toHaveLength(1);
+    const forcedResp = (forcedCreates[0] as { response?: Record<string, unknown> }).response;
+    expect(forcedResp).toBeDefined();
+    expect(forcedResp).not.toHaveProperty("tool_choice");
+    expect(String(forcedResp?.instructions)).toContain("Test");
+    expect(String(forcedResp?.instructions)).toContain("Do NOT call any more tools");
 
     engine.disconnectAll();
   });
 
-  test("enforces total tool-call cap (>= 4) with tool_choice: none and resets on new user turn", async () => {
+  test("enforces total tool-call cap (>= 4) with Grok instructions (no tool_choice) and resets on new user turn", async () => {
     installFakeBrowser();
     const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
     let threadApiCalls = 0;
@@ -1150,13 +1224,17 @@ describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGe
     }
 
     expect(threadApiCalls).toBe(4);
-    // On reaching 4 calls, response.create already forces tool_choice: "none".
-    expect(wsAra.sent.find((m) => m.type === "response.create")).toEqual({
-      type: "response.create",
-      response: { tool_choice: "none" },
-    });
+    // On reaching 4 calls, Grok response.create uses response.instructions (no tool_choice).
+    const fourthCreate = wsAra.sent.find((m) => m.type === "response.create") as {
+      response?: Record<string, unknown>;
+    };
+    expect(fourthCreate).toBeDefined();
+    expect(fourthCreate.response).not.toHaveProperty("tool_choice");
+    expect(String(fourthCreate.response?.instructions)).toContain("Test");
+    expect(String(fourthCreate.response?.instructions)).toContain("Do NOT call any more tools");
 
-    // A 5th distinct call in the same turn is refused without hitting the network.
+    // A 5th distinct call in the same turn is refused without hitting the network,
+    // and its response.create is deferred until response.done while keeping turn counters intact.
     wsAra.sent = [];
     wsAra.emitJson({ type: "response.created" });
     wsAra.emitJson({
@@ -1165,18 +1243,35 @@ describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGe
       name: "list_threads",
       arguments: JSON.stringify({ projectId: "p-5" }),
     });
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
     wsAra.emitJson({ type: "response.done" });
     await Bun.sleep(15);
 
     expect(threadApiCalls).toBe(4);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
     const capOutput = wsAra.sent.find((m) => m.type === "conversation.item.create");
     const parsedCap = JSON.parse((capOutput!.item as { output: string }).output) as Record<string, unknown>;
     expect(parsedCap.ok).toBe(false);
     expect(parsedCap.capReached).toBe(true);
-    expect(wsAra.sent.find((m) => m.type === "response.create")).toEqual({
-      type: "response.create",
-      response: { tool_choice: "none" },
+    const fifthCreate = wsAra.sent.find((m) => m.type === "response.create") as {
+      response?: Record<string, unknown>;
+    };
+    expect(fifthCreate).toBeDefined();
+    expect(fifthCreate.response).not.toHaveProperty("tool_choice");
+    expect(String(fifthCreate.response?.instructions)).toContain("Do NOT call any more tools");
+
+    // A 6th distinct call in the same turn is STILL blocked (turn counters were NOT wiped on response.done!).
+    wsAra.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-6",
+      name: "list_threads",
+      arguments: JSON.stringify({ projectId: "p-6" }),
     });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(15);
+    expect(threadApiCalls).toBe(4);
 
     // A new user turn resets the tool-call cap cleanly.
     expect(engine.sendUserTextMessage("Now check project 5")).toBe(true);
@@ -1273,6 +1368,351 @@ describe("Bug 3: Tool-call deduplication, per-turn cap, and interrupt toolTurnGe
 
     engine.disconnectAll();
   });
+
+  test("handles parallel tool calls (sync duplicate rejection + async allowed call) without premature response.create", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let resolveThreads!: (val: { configured: boolean; threads: unknown[] }) => void;
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket" as const,
+            model: body.model ?? "grok-voice-realtime",
+            voice: body.voice ?? "Ara",
+            app: body.app ?? "voice-app",
+            url: "wss://voice.example.invalid/ws",
+            token: "tok-SYNTHETIC_FIXTURE-parallel",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+        getVoiceT3Projects: async () => ({ configured: true, projects: [{ id: "p-1", name: "AiSwitcher" }] }),
+        getVoiceT3Threads: () =>
+          new Promise((resolve) => {
+            resolveThreads = resolve;
+          }),
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const ara = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+    await engine.joinAgent({ agent: ara, instructions: "Parallel base.", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsAra] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+
+    expect(engine.sendUserTextMessage("Check projects")).toBe(true);
+    wsAra.sent = [];
+
+    // First response calls list_projects once.
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-p1",
+      name: "list_projects",
+      arguments: JSON.stringify({ environmentId: "env-1" }),
+    });
+    wsAra.emitJson({ type: "response.done" });
+    await Bun.sleep(15);
+
+    // Second response calls duplicate list_projects (rejected synchronously) AND new list_threads (async) in parallel.
+    wsAra.sent = [];
+    wsAra.emitJson({ type: "response.created" });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-p1-dup",
+      name: "list_projects",
+      arguments: JSON.stringify({ environmentId: "env-1" }),
+    });
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-t1",
+      name: "list_threads",
+      arguments: JSON.stringify({ projectId: "p-1" }),
+    });
+
+    // Duplicate output sent, but NO response.create yet.
+    expect(wsAra.sent.filter((m) => m.type === "conversation.item.create")).toHaveLength(1);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    // response.done arrives while call-t1 is still in flight -> STILL no response.create!
+    wsAra.emitJson({ type: "response.done" });
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
+    // Now call-t1 resolves -> single response.create emitted with Grok no-more-tools instructions.
+    resolveThreads({ configured: true, threads: [] });
+    await Bun.sleep(15);
+
+    expect(wsAra.sent.filter((m) => m.type === "conversation.item.create")).toHaveLength(2);
+    const creates = wsAra.sent.filter((m) => m.type === "response.create");
+    expect(creates).toHaveLength(1);
+    const resp = (creates[0] as { response?: Record<string, unknown> }).response;
+    expect(resp).not.toHaveProperty("tool_choice");
+    expect(String(resp?.instructions)).toContain("Parallel base.");
+    expect(String(resp?.instructions)).toContain("Do NOT call any more tools");
+
+    engine.disconnectAll();
+  });
+
+  test("Codex sends tool_choice: none on follow-up after 4th allowed call and defers sync rejection until response.done", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let threadApiCalls = 0;
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async () => ({
+          session: {
+            provider: "codex" as const,
+            transport: "webrtc" as const,
+            model: "gpt-realtime-1.5",
+            voice: "alloy",
+            app: "voice-app",
+          },
+        }),
+        exchangeVoiceCodexOffer: async (): Promise<VoiceCodexOfferResponse> => ({
+          sdp: "v=0\r\n",
+          app: "voice-app",
+          model: "gpt-realtime-1.5",
+          voice: "alloy",
+        }),
+        getVoiceT3Threads: async () => {
+          threadApiCalls += 1;
+          return { configured: true, threads: [] };
+        },
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const codexAgent: VoiceAgentSlot = {
+      id: "seat-codex",
+      name: "Codex Voice",
+      provider: "codex",
+      model: "gpt-realtime-1.5",
+      voice: "alloy",
+      paletteId: "cyan",
+    };
+    await engine.joinAgent({
+      agent: codexAgent,
+      instructions: "Codex base.",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+    const pc = FakeRTCPeerConnection.instances[0]!;
+    const dc = pc.dc!;
+    dc.emitOpen();
+
+    expect(engine.sendUserTextMessage("Check all projects")).toBe(true);
+
+    for (let i = 1; i <= 4; i++) {
+      dc.sent = [];
+      dc.emitJson({ type: "response.created" });
+      dc.emitJson({
+        type: "response.function_call_arguments.done",
+        call_id: `codex-call-${i}`,
+        name: "list_threads",
+        arguments: JSON.stringify({ projectId: `p-${i}` }),
+      });
+      dc.emitJson({ type: "response.done" });
+      await Bun.sleep(15);
+    }
+
+    expect(threadApiCalls).toBe(4);
+    expect(dc.sent.find((m) => m.type === "response.create")).toEqual({
+      type: "response.create",
+      response: { tool_choice: "none" },
+    });
+
+    // 5th call is rejected synchronously while hasActiveResponse is true; deferred until response.done.
+    dc.sent = [];
+    dc.emitJson({ type: "response.created" });
+    dc.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "codex-call-5",
+      name: "list_threads",
+      arguments: JSON.stringify({ projectId: "p-5" }),
+    });
+    expect(dc.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    dc.emitJson({ type: "response.done" });
+    expect(dc.sent.filter((m) => m.type === "response.create")).toEqual([
+      { type: "response.create", response: { tool_choice: "none" } },
+    ]);
+
+    engine.disconnectAll();
+  });
+
+  test("input_audio_buffer.speech_started interrupts an agent with pendingToolCalls > 0 and drops stale resolution", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let resolveSearch!: (val: { query: string; results: Array<{ title: string; url: string; snippet: string }> }) => void;
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket" as const,
+            model: body.model ?? "grok-voice-realtime",
+            voice: body.voice ?? "Ara",
+            app: body.app ?? "voice-app",
+            url: "wss://voice.example.invalid/ws",
+            token: "tok-SYNTHETIC_FIXTURE-vad-barge",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+        voiceWebSearch: () =>
+          new Promise((resolve) => {
+            resolveSearch = resolve;
+          }),
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const ara = makeGrokAgent("seat-ara", "Grok Ara", "Ara");
+    await engine.joinAgent({ agent: ara, instructions: "Test", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsAra] = FakeWebSocket.instances;
+    wsAra.emitOpen();
+
+    // Trigger a tool call without holding speakingAgentId / thinking state explicitly.
+    wsAra.sent = [];
+    wsAra.emitJson({
+      type: "response.function_call_arguments.done",
+      call_id: "call-vad-search",
+      name: "web_search",
+      arguments: JSON.stringify({ query: "weather" }),
+    });
+    await Bun.sleep(5);
+
+    // User begins speaking -> speech_started sees pendingToolCalls > 0 in isAnyBusy and barges in.
+    wsAra.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsAra.sent = [];
+
+    resolveSearch({
+      query: "weather",
+      results: [{ title: "Sunny", url: "https://example.invalid/weather", snippet: "Clear skies" }],
+    });
+    await Bun.sleep(15);
+
+    expect(wsAra.sent.filter((m) => m.type === "conversation.item.create")).toHaveLength(0);
+    expect(wsAra.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+
+    engine.disconnectAll();
+  });
+
+  test("Gemini inputTranscription barges in while thinking and empty turnComplete resets per-turn tool state", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    let threadApiCalls = 0;
+
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async () => ({
+          session: {
+            provider: "gemini" as const,
+            transport: "websocket" as const,
+            model: "gemini-2.5-flash-native-audio-preview",
+            voice: "Puck",
+            app: "voice-app",
+            url: "wss://voice.example.invalid/gemini",
+            token: "tok-SYNTHETIC_FIXTURE-gemini",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+        getVoiceT3Threads: async () => {
+          threadApiCalls += 1;
+          return { configured: true, threads: [] };
+        },
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const geminiAgent: VoiceAgentSlot = {
+      id: "seat-gem",
+      name: "Gemini Live",
+      provider: "gemini",
+      model: "gemini-2.5-flash-native-audio-preview",
+      voice: "Puck",
+      paletteId: "emerald",
+    };
+    await engine.joinAgent({
+      agent: geminiAgent,
+      instructions: "Gemini base.",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+    const [wsGem] = FakeWebSocket.instances;
+    wsGem.emitOpen();
+    wsGem.emitJson({ setupComplete: {} });
+
+    expect(engine.sendUserTextMessage("Check threads")).toBe(true);
+    expect(engine.getSnapshot().agents["seat-gem"]?.state).toBe("thinking");
+
+    // Call list_threads once during this turn.
+    wsGem.emitJson({
+      toolCall: {
+        functionCalls: [{ id: "gem-1", name: "list_threads", args: { projectId: "p-1" } }],
+      },
+    });
+    await Bun.sleep(15);
+    expect(threadApiCalls).toBe(1);
+
+    // Empty turnComplete must reset per-turn tool state so the same call works on the next turn.
+    wsGem.emitJson({ serverContent: { turnComplete: true } });
+    expect(engine.getSnapshot().agents["seat-gem"]?.state).toBe("listening");
+
+    // Next turn: enter thinking, then user interrupts via inputTranscription while state === "thinking".
+    expect(engine.sendUserTextMessage("Check again")).toBe(true);
+    expect(engine.getSnapshot().agents["seat-gem"]?.state).toBe("thinking");
+    wsGem.emitJson({ serverContent: { inputTranscription: { text: "Wait hold on" } } });
+    expect(engine.getSnapshot().agents["seat-gem"]?.state).toBe("listening");
+
+    // Same tool call is allowed because tool state was reset cleanly.
+    wsGem.emitJson({
+      toolCall: {
+        functionCalls: [{ id: "gem-2", name: "list_threads", args: { projectId: "p-1" } }],
+      },
+    });
+    await Bun.sleep(15);
+    expect(threadApiCalls).toBe(2);
+
+    engine.disconnectAll();
+  });
 });
 
 describe("Bug 4: Negative / exclusion addressee routing", () => {
@@ -1355,6 +1795,98 @@ describe("Bug 4: Negative / exclusion addressee routing", () => {
     expect(wsEve.sent.some((m) => m.type === "response.cancel")).toBe(true);
     expect(wsAra.sent.some((m) => m.type === "response.create")).toBe(true);
     expect(engine.getSnapshot().speakingAgentId).toBe("seat-ara");
+
+    engine.disconnectAll();
+  });
+
+  test("guards findExcludedAgents against conversational false positives while matching valid exclusions", () => {
+    for (const safePhrase of [
+      "Don't stop, Eve",
+      "Do not stop, Eve",
+      "Why not, Eve?",
+      "It's very quiet, Eve",
+      "Eve, stop the timer",
+      "Eve, quiet the music",
+    ]) {
+      expect(findExcludedAgents(safePhrase, [seatAra, seatEve])).toEqual([]);
+      expect(findMentionedAgents(safePhrase, [seatAra, seatEve]).map((a) => a.id)).toEqual(["seat-eve"]);
+    }
+
+    for (const excludePhrase of [
+      "Ara is finding it, not you, Eve. Eve, shut up.",
+      "not Eve",
+      "stop, Eve",
+      "quiet, Eve",
+      "be quiet, Eve",
+      "stay quiet, Eve",
+      "Eve, stop!",
+      "Eve, quiet.",
+    ]) {
+      expect(findExcludedAgents(excludePhrase, [seatAra, seatEve]).map((a) => a.id)).toEqual(["seat-eve"]);
+    }
+
+    // Linear-time regression check on long whitespace input (no quadratic ReDoS).
+    const start = performance.now();
+    const longSpaces = `Eve${" ".repeat(25_000)}hello`;
+    expect(findExcludedAgents(longSpaces, [seatEve])).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(200);
+  });
+
+  test("cancels in-flight response and stays silent on single-agent exclusion in handleUserTranscript and sendUserTextMessage", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: () => {},
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) => ({
+          session: {
+            provider: body.provider,
+            transport: "websocket" as const,
+            model: body.model ?? "grok-voice-realtime",
+            voice: body.voice ?? "Eve",
+            app: body.app ?? "voice-app",
+            url: "wss://voice.example.invalid/ws",
+            token: "tok-SYNTHETIC_FIXTURE-solo-excl",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => ({ answerSdp: "" }),
+      },
+      { userTurnDispatchDelayMs: 25 },
+    );
+
+    const eve = makeGrokAgent("seat-eve", "Grok Eve", "Eve");
+    await engine.joinAgent({ agent: eve, instructions: "Solo Eve.", micMode: "open", muted: false, roomMode: "direct" });
+    const [wsEve] = FakeWebSocket.instances;
+    wsEve.emitOpen();
+    wsEve.sent = [];
+
+    // 1. Voice transcript excludes the sole agent while a server-VAD response is in flight.
+    wsEve.emitJson({ type: "response.created" });
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "Eve, shut up.",
+    });
+
+    expect(wsEve.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("listening");
+
+    // 2. Typed text message excludes the sole agent while a response is in flight.
+    wsEve.sent = [];
+    wsEve.emitJson({ type: "response.created" });
+    expect(engine.sendUserTextMessage("Eve, be quiet")).toBe(true);
+    expect(wsEve.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(wsEve.sent.filter((m) => m.type === "response.create")).toHaveLength(0);
+    expect(engine.getSnapshot().speakingAgentId).toBeNull();
+    expect(engine.getSnapshot().agents["seat-eve"]?.state).toBe("listening");
 
     engine.disconnectAll();
   });

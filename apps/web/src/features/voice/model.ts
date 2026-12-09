@@ -941,11 +941,13 @@ export function hasDeferredFollowUpCue(transcript: string): boolean {
   return DEFERRED_FOLLOW_UP_CUE_RE.test(transcript);
 }
 
-const EXCLUSION_PREFIX_SOURCE =
-  "(?:not\\s+you|not|shut\\s+up|shut\\s+the\\s+\\w+\\s+up|be\\s+quiet|quiet|stop(?:\\s+talking|\\s+speaking)?|hush|leave\\s+it|wasn't\\s+talking\\s+to(?:\\s+you)?|was\\s+not\\s+talking\\s+to(?:\\s+you)?|didn't\\s+ask(?:\\s+you)?|did\\s+not\\s+ask(?:\\s+you)?|don't\\s+talk|do\\s+not\\s+talk|don't\\s+speak|do\\s+not\\s+speak)";
+const UNAMBIGUOUS_EXCLUSION_PREFIX_SOURCE =
+  "(?:not\\s+you|shut\\s+up|shut\\s+the\\s+\\w+\\s+up|be\\s+quiet|stay\\s+quiet|stop\\s+(?:talking|speaking|interrupting)|hush|wasn't\\s+talking\\s+to(?:\\s+you)?|was\\s+not\\s+talking\\s+to(?:\\s+you)?|didn't\\s+ask(?:\\s+you)?|did\\s+not\\s+ask(?:\\s+you)?|don't\\s+talk|do\\s+not\\s+talk|don't\\s+speak|do\\s+not\\s+speak)";
+
+const BARE_EXCLUSION_PREFIX_SOURCE = "(?:not|stop|quiet|leave\\s+it)";
 
 const EXCLUSION_SUFFIX_SOURCE =
-  "(?:shut\\s+up|shut\\s+the\\s+\\w+\\s+up|be\\s+quiet|quiet|stop(?:\\s+talking|\\s+speaking|\\s+interrupting)?|hush|stay\\s+quiet|don't\\s+talk|do\\s+not\\s+talk|don't\\s+speak|do\\s+not\\s+speak|step\\s+back|back\\s+off)";
+  "(?:shut\\s+up\\b|shut\\s+the\\s+\\w+\\s+up\\b|be\\s+quiet\\b|stay\\s+quiet\\b|quiet(?=$|[.?!,;])|stop(?:\\s+(?:talking|speaking|interrupting)\\b|(?=$|[.?!,;]))|hush\\b|don't\\s+talk\\b|do\\s+not\\s+talk\\b|don't\\s+speak\\b|do\\s+not\\s+speak\\b|step\\s+back\\b|back\\s+off\\b)";
 
 function buildUniqueAgentTokens(joinedAgents: readonly VoiceAgentSlot[]): Map<string, string[]> {
   const providerCounts = new Map<VoiceProviderId, number>();
@@ -1015,9 +1017,19 @@ export function findExcludedAgents(
     let isExcluded = false;
     for (const token of tokens) {
       const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const prefixRe = new RegExp(`\\b${EXCLUSION_PREFIX_SOURCE}\\s*,?\\s*\\b${escaped}\\b`, "i");
-      const suffixRe = new RegExp(`\\b${escaped}\\b\\s*,?\\s*(?:please\\s+)?${EXCLUSION_SUFFIX_SOURCE}\\b`, "i");
-      if (prefixRe.test(lower) || suffixRe.test(lower)) {
+      const prefixRe = new RegExp(
+        `\\b${UNAMBIGUOUS_EXCLUSION_PREFIX_SOURCE}(?:\\s*,\\s*|\\s+)\\b${escaped}\\b`,
+        "i",
+      );
+      const barePrefixRe = new RegExp(
+        `(?:^|[.?!,;]\\s*)(?:please\\s+)?${BARE_EXCLUSION_PREFIX_SOURCE}(?:\\s*,\\s*|\\s+)\\b${escaped}\\b`,
+        "i",
+      );
+      const suffixRe = new RegExp(
+        `\\b${escaped}\\b(?:\\s*,\\s*|\\s+)(?:please\\s+)?${EXCLUSION_SUFFIX_SOURCE}`,
+        "i",
+      );
+      if (prefixRe.test(lower) || barePrefixRe.test(lower) || suffixRe.test(lower)) {
         isExcluded = true;
         break;
       }
