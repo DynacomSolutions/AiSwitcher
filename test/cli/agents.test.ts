@@ -169,7 +169,7 @@ describe("ais agents CLI", () => {
       });
 
       const afterList = JSON.parse(await run(["list", "--json"])) as Array<{ name: string }>;
-      expect(afterList.map((a) => a.name)).toEqual(["Ara", "Eve"]);
+      expect(afterList.map((a) => a.name).sort()).toEqual(["Ara", "Eve"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
