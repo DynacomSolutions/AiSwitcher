@@ -398,12 +398,120 @@ export async function reuseNativeReportRows(target: UsageTarget, rows: UsageResu
   return attachExtraCost(target, rows.map((row) => ({ ...row, identity: target.identity })), await targetExtraCost(target, deps));
 }
 
-/** Attaches one source's daily usage to its report row. Only a single-row
- * source gets it: daily figures carry no provider, so they cannot be split
- * across several provider rows. */
+function reportTokens(report: TokscaleReport | undefined): number {
+  if (!report) return 0;
+  return report.totalInput + report.totalOutput + report.totalCacheRead + report.totalCacheWrite;
+}
+
+function reportUsageWeight(result: UsageResult): number {
+  const tokens = reportTokens(result.report);
+  const cost = result.report?.totalCost ?? 0;
+  return tokens > 0 ? tokens : cost;
+}
+
+function splitTotalByWeights(total: number, weights: readonly number[], unitScale = 1): number[] {
+  if (weights.length === 0) return [];
+  if (!Number.isFinite(total) || total <= 0) return weights.map(() => 0);
+  const sum = weights.reduce((acc, w) => acc + (w > 0 ? w : 0), 0);
+  if (sum <= 0) return weights.map(() => 0);
+  const scaled = Math.round(total * unitScale);
+  if (scaled <= 0) return weights.map(() => 0);
+  const exact = weights.map((w) => (scaled * (w > 0 ? w : 0)) / sum);
+  const floors = exact.map((v) => Math.floor(v));
+  const rem = scaled - floors.reduce((acc, v) => acc + v, 0);
+  if (rem > 0) {
+    const order = exact.map((v, i) => ({ i, frac: v - floors[i]! })).sort((a, b) => b.frac - a.frac || a.i - b.i);
+    for (let k = 0; k < rem; k++) floors[order[k % order.length]!.i]! += 1;
+  }
+  return unitScale === 1 ? floors : floors.map((v) => v / unitScale);
+}
+
+/** Attaches one source's daily usage to its report rows. Single-row sources
+ * receive the daily maps directly; multi-provider sources split daily usage
+ * and daily totals proportionally across active provider rows so daily data
+ * is never discarded. */
 export function withDailyUsage(results: UsageResult[], daily: DailyUsage | undefined): UsageResult[] {
-  if (!daily || results.length !== 1) return results;
-  return [{ ...results[0]!, dateSpan: daily.dateSpan, dailyUsage: daily.daily, dailyTotals: daily.totals }];
+  if (!daily || results.length === 0) return results;
+  if (results.length === 1) {
+    return [{ ...results[0]!, dateSpan: daily.dateSpan, dailyUsage: daily.daily, dailyTotals: daily.totals }];
+  }
+
+  const activeIndices: number[] = [];
+  for (let i = 0; i < results.length; i++) {
+    if (reportUsageWeight(results[i]!) > 0) activeIndices.push(i);
+  }
+  if (activeIndices.length === 0) {
+    const primaryTool = results.find((r) => r.sourceTool && r.sourceTool !== "pi" && r.sourceTool !== "opencode")?.sourceTool;
+    const primaryProvider = primaryTool ? providerForTool(primaryTool) : undefined;
+    const matchIndex = primaryProvider ? results.findIndex((r) => canonicalUsageProvider(r.provider) === primaryProvider) : -1;
+    if (matchIndex < 0) return results;
+    return results.map((r, i) =>
+      i === matchIndex ? { ...r, dateSpan: daily.dateSpan, dailyUsage: daily.daily, dailyTotals: daily.totals } : r,
+    );
+  }
+  if (activeIndices.length === 1) {
+    const only = activeIndices[0]!;
+    return results.map((r, i) =>
+      i === only ? { ...r, dateSpan: daily.dateSpan, dailyUsage: daily.daily, dailyTotals: daily.totals } : r,
+    );
+  }
+
+  const tokenWeights = activeIndices.map((i) => {
+    const rep = results[i]!.report;
+    const tok = reportTokens(rep);
+    return tok > 0 ? tok : (rep?.totalCost ?? 0);
+  });
+  const fieldWeights = (pick: (rep: TokscaleReport) => number): number[] => {
+    const raw = activeIndices.map((i) => {
+      const rep = results[i]!.report;
+      return rep ? Math.max(0, pick(rep)) : 0;
+    });
+    return raw.some((w) => w > 0) ? raw : tokenWeights;
+  };
+  const wIn = fieldWeights((r) => r.totalInput);
+  const wOut = fieldWeights((r) => r.totalOutput);
+  const wCr = fieldWeights((r) => r.totalCacheRead);
+  const wCw = fieldWeights((r) => r.totalCacheWrite);
+  const wMsg = fieldWeights((r) => r.totalMessages);
+  const wCost = fieldWeights((r) => r.totalCost);
+
+  const perActiveDaily: Array<Record<string, number>> = activeIndices.map(() => ({}));
+  for (const [day, tokens] of Object.entries(daily.daily)) {
+    const parts = splitTotalByWeights(tokens, tokenWeights, 1);
+    for (let k = 0; k < activeIndices.length; k++) {
+      if (parts[k]! > 0) perActiveDaily[k]![day] = parts[k]!;
+    }
+  }
+
+  const perActiveTotals: Array<DailyTotals | undefined> = daily.totals ? activeIndices.map(() => ({})) : activeIndices.map(() => undefined);
+  if (daily.totals) {
+    for (const [day, v] of Object.entries(daily.totals)) {
+      const pIn = splitTotalByWeights(v[0], wIn, 1);
+      const pOut = splitTotalByWeights(v[1], wOut, 1);
+      const pCr = splitTotalByWeights(v[2], wCr, 1);
+      const pCw = splitTotalByWeights(v[3], wCw, 1);
+      const pMsg = splitTotalByWeights(v[4], wMsg, 1);
+      const pCost = splitTotalByWeights(v[5], wCost, 1_000_000);
+      for (let k = 0; k < activeIndices.length; k++) {
+        if (pIn[k]! + pOut[k]! + pCr[k]! + pCw[k]! + pMsg[k]! + pCost[k]! > 0) {
+          perActiveTotals[k]![day] = [pIn[k]!, pOut[k]!, pCr[k]!, pCw[k]!, pMsg[k]!, pCost[k]!];
+        }
+      }
+    }
+  }
+
+  const activeMap = new Map<number, number>(activeIndices.map((idx, k) => [idx, k]));
+  return results.map((r, i) => {
+    const k = activeMap.get(i);
+    if (k === undefined) return r;
+    const totals = perActiveTotals[k];
+    return {
+      ...r,
+      dateSpan: daily.dateSpan,
+      dailyUsage: perActiveDaily[k]!,
+      ...(totals ? { dailyTotals: totals } : {}),
+    };
+  });
 }
 
 function mergeExtraCost(a: OverageInfo | undefined, b: OverageInfo | undefined): OverageInfo | undefined {
@@ -465,10 +573,19 @@ export function aggregateUsageResults(results: UsageResult[]): UsageResult[] {
 
     const dailyUsage = { ...(existing.dailyUsage ?? {}) };
     for (const [day, tokens] of Object.entries(result.dailyUsage ?? {})) dailyUsage[day] = (dailyUsage[day] ?? 0) + tokens;
-    // Exact per-day figures only survive a merge when every merged part has them.
-    const dailyTotals = existing.dailyTotals && result.dailyTotals ? mergeDailyTotals(existing.dailyTotals, result.dailyTotals) : undefined;
-    const firstMs = [existing.dateSpan?.firstMs, result.dateSpan?.firstMs].filter((v): v is number => v !== undefined);
-    const lastMs = [existing.dateSpan?.lastMs, result.dateSpan?.lastMs].filter((v): v is number => v !== undefined);
+    // Preserve available per-day totals when merging with a source that lacks them.
+    const dailyTotals = mergeDailyTotals(existing.dailyTotals, result.dailyTotals);
+    let dateSpan: DateSpan | undefined;
+    if (existing.dateSpan && result.dateSpan) {
+      dateSpan = {
+        firstMs: Math.min(existing.dateSpan.firstMs, result.dateSpan.firstMs),
+        lastMs: Math.max(existing.dateSpan.lastMs, result.dateSpan.lastMs),
+      };
+    } else if (existing.dateSpan) {
+      if (reportUsageWeight(existing) >= reportUsageWeight(result)) dateSpan = existing.dateSpan;
+    } else if (result.dateSpan) {
+      if (reportUsageWeight(result) >= reportUsageWeight(existing)) dateSpan = result.dateSpan;
+    }
     const errors = [...new Set([existing.error, result.error].filter((v): v is string => Boolean(v)))];
     const report = mergeReports(existing.report, result.report);
     const extraCost = mergeExtraCost(existing.extraCost, result.extraCost);
@@ -481,7 +598,7 @@ export function aggregateUsageResults(results: UsageResult[]): UsageResult[] {
       ...(errors.length ? { error: errors.join("; ") } : {}),
       ...(extraCost ? { extraCost } : {}),
       ...(realCost ? { realCost } : {}),
-      ...(firstMs.length && lastMs.length ? { dateSpan: { firstMs: Math.min(...firstMs), lastMs: Math.max(...lastMs) } } : {}),
+      ...(dateSpan ? { dateSpan } : {}),
       ...(Object.keys(dailyUsage).length ? { dailyUsage } : {}),
       ...(dailyTotals ? { dailyTotals } : {}),
       ...(existing.pending && result.pending ? { pending: true as const } : {}),
