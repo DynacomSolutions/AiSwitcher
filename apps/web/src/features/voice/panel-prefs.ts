@@ -19,7 +19,7 @@ export const VOICE_PANEL_PREFS_STORAGE_KEY = "ais.voice.panelPrefs";
 export const VOICE_PANEL_PREFS_VERSION = 1;
 export const MAX_SAVED_PANEL_WIDTH = 1600;
 
-export type VoiceDrawerTab = "voice" | "t3";
+export type VoiceDrawerTab = "voice" | "t3" | "debug";
 
 export interface VoicePanelPreferences {
   voicePanelOpen: boolean;
@@ -30,6 +30,8 @@ export interface VoicePanelPreferences {
   selectedEnvId: string;
   selectedThreadId: string;
   micMode: MicMode;
+  /** Live Voice Debug Drawer visibility (desktop footer toggle and mobile drawer tab). */
+  debugOpen: boolean;
 }
 
 interface StoredVoicePanelPreferencesV1 extends VoicePanelPreferences {
@@ -45,6 +47,7 @@ export const DEFAULT_VOICE_PANEL_PREFS: Readonly<VoicePanelPreferences> = Object
   selectedEnvId: "",
   selectedThreadId: "",
   micMode: "open",
+  debugOpen: false,
 });
 
 function defaultStorage(): StorageLike | null {
@@ -65,7 +68,7 @@ export function clampSavedPanelWidth(value: unknown, fallback: number = DEFAULT_
 }
 
 function normalizeDrawerTab(value: unknown, fallback: VoiceDrawerTab = DEFAULT_VOICE_PANEL_PREFS.drawerTab): VoiceDrawerTab {
-  return value === "voice" || value === "t3" ? value : fallback;
+  return value === "voice" || value === "t3" || value === "debug" ? value : fallback;
 }
 
 function normalizeMicMode(value: unknown, fallback: MicMode = DEFAULT_VOICE_PANEL_PREFS.micMode): MicMode {
@@ -100,6 +103,7 @@ export function sanitizeVoicePanelPreferences(
     selectedThreadId:
       input.selectedThreadId === undefined ? fallback.selectedThreadId : normalizeSelectionId(input.selectedThreadId),
     micMode: normalizeMicMode(input.micMode, fallback.micMode),
+    debugOpen: typeof input.debugOpen === "boolean" ? input.debugOpen : fallback.debugOpen,
   };
 }
 

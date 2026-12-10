@@ -1926,6 +1926,73 @@ for (const vp of VOICE_VIEWPORTS) {
     expect(withAlert.dockBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
     expect(withAlert.callBottom, alertDetail).toBeLessThanOrEqual(withAlert.innerHeight);
     expect(withAlert.clippedControls, alertDetail).toEqual([]);
+
+    // Live voice debug drawer: the footer Bug button opens it (desktop side panel, phone drawer tab)
+    // with zero horizontal overflow, inside the viewport, and with its controls reachable.
+    // The open state persists in the panel prefs, so an earlier viewport may have left it open: click only when closed.
+    const debugVisible = () => page.eval<boolean>(`!!document.querySelector('[data-slot="voice-debug-drawer"]')`);
+    if (!(await debugVisible())) {
+      await page.eval(`document.querySelector('[data-slot="voice-debug-toggle"]')['click']()`);
+    }
+    await waitFor("voice debug drawer", 5_000, debugVisible);
+    await sleep(200);
+    const debugDrawer = await page.eval<{
+      innerWidth: number;
+      scrollWidth: number;
+      clientWidth: number;
+      drawerLeft: number;
+      drawerRight: number;
+      drawerScrollWidth: number;
+      drawerClientWidth: number;
+      overflowingChildren: string[];
+      buttons: string[];
+    }>(`(() => {
+      const de = document.documentElement;
+      const drawer = document.querySelector('[data-slot="voice-debug-drawer"]');
+      const r = drawer.getBoundingClientRect();
+      const overflowingChildren = [];
+      for (const el of drawer.querySelectorAll('*')) {
+        const c = el.getBoundingClientRect();
+        if (c.width === 0 && c.height === 0) continue;
+        if (c.right > r.right + 0.5 || c.left < r.left - 0.5) {
+          overflowingChildren.push(el.tagName.toLowerCase() + ':' + (el.textContent || '').trim().slice(0, 24));
+        }
+      }
+      const buttons = [...drawer.querySelectorAll('button')].map((b) => (b.textContent || b.getAttribute('aria-label') || '').trim());
+      return {
+        innerWidth: window.innerWidth,
+        scrollWidth: de.scrollWidth,
+        clientWidth: de.clientWidth,
+        drawerLeft: r.left,
+        drawerRight: r.right,
+        drawerScrollWidth: drawer.scrollWidth,
+        drawerClientWidth: drawer.clientWidth,
+        overflowingChildren,
+        buttons,
+      };
+    })()`);
+    const debugDetail = JSON.stringify(debugDrawer);
+    expect(debugDrawer.scrollWidth, debugDetail).toBeLessThanOrEqual(debugDrawer.clientWidth);
+    expect(debugDrawer.drawerLeft, debugDetail).toBeGreaterThanOrEqual(-0.5);
+    expect(debugDrawer.drawerRight, debugDetail).toBeLessThanOrEqual(debugDrawer.innerWidth + 0.5);
+    expect(debugDrawer.drawerScrollWidth, debugDetail).toBeLessThanOrEqual(debugDrawer.drawerClientWidth);
+    expect(debugDrawer.overflowingChildren, debugDetail).toEqual([]);
+    expect(debugDrawer.buttons.some((b) => /copy debug json/i.test(b)), debugDetail).toBe(true);
+    expect(debugDrawer.buttons.some((b) => /^clear$/i.test(b)), debugDetail).toBe(true);
+    expect(debugDrawer.buttons.some((b) => /pause/i.test(b)), debugDetail).toBe(true);
+    if (evidence && (vp.width === 360 || vp.width === 1440)) {
+      await writeFile(join(evidence, `voice-${vp.width}x${vp.height}-debug-drawer.png`), await page.screenshot());
+    }
+
+    // Close it again: the toggle is a real control, and later layout checks must not start with it open.
+    await page.eval(`document.querySelector('[data-slot="voice-debug-toggle"]')?.['click']()`).catch(() => undefined);
+    if (await debugVisible()) {
+      await page.eval(`(() => {
+        const closeBtn = document.querySelector('[aria-label="Close voice debug"], [aria-label="Close activity panel"]');
+        if (closeBtn) closeBtn['click']();
+      })()`);
+    }
+    await waitFor("voice debug drawer closed", 5_000, async () => !(await debugVisible()));
   }, 40_000);
 }
 
