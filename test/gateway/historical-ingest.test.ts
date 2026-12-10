@@ -2992,7 +2992,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("JOIN gateway_apps a") && text.includes("->>'kind' = 'pool'")) {
+        if (text.includes("FROM gateway_apps a") && text.includes("->>'kind' = 'pool'")) {
           // Only pool-app members served pool traffic, starting 2026-11-03 (never pinned-org on 2026-11-02).
           return [{ provider: "claude", identity: "pool-member-1", first_ts: "2026-11-03T00:00:00.000Z" }];
         }
@@ -3059,7 +3059,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
   });
 
   test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(6);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(7);
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
     ).text();
