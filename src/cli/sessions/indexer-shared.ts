@@ -63,7 +63,7 @@ const ORG_SEGMENT = /^(?!\.)[A-Za-z0-9._-]{1,100}$/;
 const REPO_SEGMENT = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98})$/;
 
 const validPair = (org: string | undefined, repo: string | undefined): string | null =>
-  org && repo && repo.toLowerCase() !== ".git" && ORG_SEGMENT.test(org) && REPO_SEGMENT.test(repo) ? `${org}/${repo}` : null;
+  org && repo && !org.includes(".") && ![".git", "node_modules", ".worktrees", ".base"].includes(repo.toLowerCase()) && ORG_SEGMENT.test(org) && REPO_SEGMENT.test(repo) ? `${org}/${repo}` : null;
 
 /**
  * `org/repo` from a working folder of the repository layout: a task worktree

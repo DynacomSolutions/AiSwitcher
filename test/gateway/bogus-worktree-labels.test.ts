@@ -50,3 +50,18 @@ describe("rollup SQL", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("(\\.base|\\.worktrees|node_modules");
   });
 });
+
+describe("repositories branch and migration 0068", () => {
+  test("dotted orgs and tooling repos are rejected on the repositories branch", () => {
+    expect(projectFromCwd("/srv/repositories/registry.example.test/pkg")).toBeNull();
+    expect(projectFromCwd("/srv/repositories/acme/node_modules")).toBeNull();
+    expect(projectFromCwd("/srv/repositories/acme/.worktrees")).toBeNull();
+  });
+  test("0068 is registered and rewinds the roll-up state", async () => {
+    const src = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
+    expect(src).toContain("0068_usage_projects_bogus_label_rewind");
+    const sql = await Bun.file(new URL("../../src/gateway/migrations/0068_usage_projects_bogus_label_rewind.sql", import.meta.url)).text();
+    expect(sql).toContain("UPDATE gateway_usage_projects_state");
+    expect(sql).toContain("complete = false");
+  });
+});
