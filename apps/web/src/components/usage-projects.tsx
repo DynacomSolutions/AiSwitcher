@@ -1,6 +1,7 @@
 import { ShareBar } from "@/components/data/share-bar";
 import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { EmptyState, ErrorBanner } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -13,15 +14,148 @@ import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/form
 import { filterProjectRows, groupProjects, ledgerNotes, projectTotals, type ProjectGrouping } from "@/lib/usage-projects";
 import { type UsageDayRange } from "@/lib/usage-period";
 import type { CubeTotals } from "@/lib/usage-cube";
+import { buildOrgTree, collapseAll, avatarView, toggleCollapsed, type OrgNode, type OrgTree } from "@/lib/usage-org-tree";
 import { cn } from "@/lib/utils";
 
 const ROW_LIMIT = 25;
+/** Most skeleton rows the Repos tree reserves (org parents, repos and unattributed rows together). */
+const TREE_ROW_CAP = 100;
+
+/** The GitHub avatar of an org. A name GitHub cannot serve, or a failed load, shows a quiet monogram: never a broken image. */
+export function OrgAvatar({ org, size = 20 }: { org: string; size?: number }) {
+  const [failed, setFailed] = useState(false);
+  const view = avatarView(org, failed);
+  const box = { width: size, height: size };
+  if (view.kind === "image") {
+    return (
+      <img
+        src={view.url}
+        alt=""
+        width={size}
+        height={size}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="shrink-0 rounded-full bg-muted"
+        style={box}
+        data-testid="org-avatar"
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden
+      style={box}
+      data-testid="org-monogram"
+      className="inline-flex shrink-0 items-center justify-center rounded-full bg-muted text-[9px] font-medium text-muted-foreground"
+    >
+      {view.text}
+    </span>
+  );
+}
+
+type Cells = { turns: number; input: number; output: number; cache: number; cost: number; lastUsedAt: string | null };
+
+/** The metric cells of a row, shared by org parents, repos and unattributed rows. */
+function MetricCells({ row, totalCost, strong }: { row: Cells; totalCost: number; strong?: boolean }) {
+  return (
+    <>
+      <TableCell className="text-right tabular-nums">{formatCount(row.turns)}</TableCell>
+      <TableCell className="text-right tabular-nums" title={formatCount(row.input)}>{formatTokens(row.input)}</TableCell>
+      <TableCell className="text-right tabular-nums" title={formatCount(row.output)}>{formatTokens(row.output)}</TableCell>
+      <TableCell className="text-right tabular-nums text-muted-foreground" title={formatCount(row.cache)}>{formatTokens(row.cache)}</TableCell>
+      <TableCell className={cn("text-right tabular-nums", strong && "font-medium")}>{formatMoney(row.cost)}</TableCell>
+      <TableCell>
+        <ShareBar share={totalCost > 0 ? row.cost / totalCost : 0} />
+      </TableCell>
+      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+        {row.lastUsedAt ? formatDateMs(Date.parse(row.lastUsedAt)) : "-"}
+      </TableCell>
+    </>
+  );
+}
+
+/** Orgs as parent rows, repos as indented children. Every org starts expanded. */
+function OrgTreeRows({ tree, collapsed, onToggle, totalCost }: { tree: OrgTree; collapsed: ReadonlySet<string>; onToggle: (key: string) => void; totalCost: number }) {
+  return (
+    <>
+      {tree.orgs.map((node: OrgNode) => {
+        const open = !collapsed.has(node.key);
+        const Chevron = open ? ChevronDown : ChevronRight;
+        return (
+          <OrgRows key={node.key} node={node} open={open} Chevron={Chevron} onToggle={onToggle} totalCost={totalCost} />
+        );
+      })}
+      {tree.unattributed.map((row) => (
+        <TableRow key={row.key} data-testid="unattributed-row">
+          <TableCell className="max-w-72">
+            <span className="flex flex-wrap items-center gap-2 pl-6">
+              <span className="truncate font-mono text-xs" title={row.title ?? row.label}>{row.label}</span>
+              {row.noRemote ? <Badge variant="muted">no remote</Badge> : null}
+              {row.missing ? <Badge variant="muted">not on this host</Badge> : null}
+            </span>
+          </TableCell>
+          <MetricCells row={row} totalCost={totalCost} />
+        </TableRow>
+      ))}
+    </>
+  );
+}
+
+/** The Expand all / Collapse all bar. It has one fixed height and renders in the skeleton too (disabled), so the table never moves when data arrives. */
+function TreeToolbar({ onExpand, onCollapse, canExpand, canCollapse }: { onExpand: () => void; onCollapse: () => void; canExpand: boolean; canCollapse: boolean }) {
+  return (
+    <div className="flex h-10 items-center gap-1 px-6" data-testid="tree-toolbar">
+      <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={onExpand} disabled={!canExpand}>
+        Expand all
+      </Button>
+      <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={onCollapse} disabled={!canCollapse}>
+        Collapse all
+      </Button>
+    </div>
+  );
+}
+
+function OrgRows({ node, open, Chevron, onToggle, totalCost }: { node: OrgNode; open: boolean; Chevron: typeof ChevronDown; onToggle: (key: string) => void; totalCost: number }) {
+  return (
+    <>
+      <TableRow className="bg-muted/30" data-testid="org-row" data-expanded={open}>
+        <TableCell className="max-w-72">
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 text-left"
+            aria-expanded={open}
+            aria-label={`${open ? "Collapse" : "Expand"} ${node.org}`}
+            onClick={() => onToggle(node.key)}
+          >
+            <Chevron className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <OrgAvatar org={node.org} />
+            <span className="truncate font-mono text-xs font-medium" title={node.org}>{node.org}</span>
+            <Badge variant="muted" className="py-px">{node.repos.length} {node.repos.length === 1 ? "repo" : "repos"}</Badge>
+          </button>
+        </TableCell>
+        <MetricCells row={node} totalCost={totalCost} strong />
+      </TableRow>
+      {open ? node.repos.map((row) => (
+        <TableRow key={row.key} data-testid="repo-row">
+          <TableCell className="max-w-72">
+            <span className="flex flex-wrap items-center gap-2 border-l border-border pl-3 ml-2">
+              <span className="truncate font-mono text-xs" title={row.title ?? row.label}>{row.label}</span>
+              {row.missing ? <Badge variant="muted">not on this host</Badge> : null}
+            </span>
+          </TableCell>
+          <MetricCells row={row} totalCost={totalCost} />
+        </TableRow>
+      )) : null}
+    </>
+  );
+}
 
 export type { ProjectGrouping };
 
 const COPY: Record<ProjectGrouping, { title: string; noun: string; head: string }> = {
   project: { title: "By project", noun: "working directory", head: "Project" },
-  repo: { title: "By repository", noun: "repository", head: "Repository" },
+  repo: { title: "By repository", noun: "repository", head: "Org / repository" },
   org: { title: "By GitHub org", noun: "remote owner", head: "Org" },
 };
 
@@ -42,7 +176,8 @@ function readShape(): Shape {
       if (raw.ledger === false) shape.ledger = false;
       for (const g of ["project", "repo", "org"] as const) {
         const n = raw.rows?.[g];
-        if (typeof n === "number" && n >= 1 && n <= ROW_LIMIT) shape.rows[g] = Math.floor(n);
+        // The Repos tree shows every org and repo, so its stored count is not held to the flat-table row limit.
+        if (typeof n === "number" && n >= 1 && n <= (g === "repo" ? TREE_ROW_CAP : ROW_LIMIT)) shape.rows[g] = Math.floor(n);
       }
     }
   } catch {
@@ -157,6 +292,11 @@ export function UsageProjects({
   // Long tails (hundreds of task folders) would make the tab as long as the old page.
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? rows : rows.slice(0, ROW_LIMIT);
+  // Repos view: an org tree. The set holds the collapsed orgs, so the default (empty) is every org expanded.
+  const isTree = grouping === "repo";
+  const tree = useMemo(() => buildOrgTree(filtered), [filtered]);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const allCollapsed = tree.orgs.every((o) => collapsed.has(o.key));
 
   // Before the answer, the frame follows the last answer of this session (see SHAPE_KEY).
   const [shape] = useState(readShape);
@@ -191,12 +331,21 @@ export function UsageProjects({
   useEffect(() => {
     if (!query.data) return;
     const stored = readShape();
-    writeShape({ ledger: query.data.source === "gateway-ledger", rows: { ...stored.rows, [grouping]: Math.min(Math.max(rows.length, 1), ROW_LIMIT) } });
-  }, [query.data, rows.length, grouping]);
+    // The tree paints every org, repo and unattributed row, so its count is the tree size. A flat table paints at most ROW_LIMIT rows.
+    const treeRows = tree.orgs.reduce((n, o) => n + 1 + o.repos.length, 0) + tree.unattributed.length;
+    const count = isTree ? Math.min(Math.max(treeRows, 1), TREE_ROW_CAP) : Math.min(Math.max(rows.length, 1), ROW_LIMIT);
+    writeShape({ ledger: query.data.source === "gateway-ledger", rows: { ...stored.rows, [grouping]: count } });
+  }, [query.data, rows.length, grouping, isTree, tree]);
 
   let body: React.ReactNode;
   if (query.isLoading || (!range && !usageSettled) || (query.data?.pending && (query.data.rows.length === 0))) {
-    body = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} ledger={ledger} />;
+    const skeleton = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} ledger={ledger} />;
+    body = isTree ? (
+      <>
+        <TreeToolbar onExpand={() => undefined} onCollapse={() => undefined} canExpand={false} canCollapse={false} />
+        {skeleton}
+      </>
+    ) : skeleton;
   } else if (query.isError && !query.data) {
     body = (
       <div className="px-6">
@@ -212,7 +361,23 @@ export function UsageProjects({
       </div>
     );
   } else {
-    body = (
+    body = isTree ? (
+      <>
+        <TreeToolbar
+          onExpand={() => setCollapsed(new Set())}
+          onCollapse={() => setCollapsed(collapseAll(tree))}
+          canExpand={collapsed.size > 0}
+          canCollapse={!allCollapsed}
+        />
+        <Table className="table-fixed">
+          <ColumnGroup />
+          <ProjectsHead head={copy.head} ledger={ledger} />
+          <TableBody>
+            <OrgTreeRows tree={tree} collapsed={collapsed} onToggle={(key) => setCollapsed((c) => toggleCollapsed(c, key))} totalCost={totals.cost} />
+          </TableBody>
+        </Table>
+      </>
+    ) : (
       <Table className="table-fixed">
         <ColumnGroup />
         <ProjectsHead head={copy.head} ledger={ledger} />
@@ -233,23 +398,13 @@ export function UsageProjects({
                   </span>
                 ) : null}
               </TableCell>
-              <TableCell className="text-right tabular-nums">{formatCount(row.turns)}</TableCell>
-              <TableCell className="text-right tabular-nums" title={formatCount(row.input)}>{formatTokens(row.input)}</TableCell>
-              <TableCell className="text-right tabular-nums" title={formatCount(row.output)}>{formatTokens(row.output)}</TableCell>
-              <TableCell className="text-right tabular-nums text-muted-foreground" title={formatCount(row.cache)}>{formatTokens(row.cache)}</TableCell>
-              <TableCell className="text-right tabular-nums">{formatMoney(row.cost)}</TableCell>
-              <TableCell>
-                <ShareBar share={totals.cost > 0 ? row.cost / totals.cost : 0} />
-              </TableCell>
-              <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                {row.lastUsedAt ? formatDateMs(Date.parse(row.lastUsedAt)) : "-"}
-              </TableCell>
+              <MetricCells row={row} totalCost={totals.cost} />
             </TableRow>
           ))}
         </TableBody>
       </Table>
     );
-    if (rows.length > ROW_LIMIT) {
+    if (!isTree && rows.length > ROW_LIMIT) {
       body = (
         <>
           {body}
