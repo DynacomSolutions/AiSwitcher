@@ -73,6 +73,26 @@ export interface VoiceRoomAppendResult {
   checkpoint: VoiceRoomCheckpoint;
 }
 
+export interface VoiceRoomArchiveMeta {
+  id: string;
+  roomId: string;
+  title: string;
+  summary: string;
+  turnCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceRoomArchive extends VoiceRoomArchiveMeta {
+  roster: VoiceRoomRosterEntry[];
+  turns: VoiceRoomTurnRecord[];
+}
+
+export interface VoiceRoomArchiveResult {
+  archive: VoiceRoomArchiveMeta | null;
+  checkpoint: VoiceRoomCheckpoint;
+}
+
 export interface VoiceRoomStore {
   readonly backend: "postgres" | "file";
   getRoomCheckpoint(
@@ -81,6 +101,11 @@ export interface VoiceRoomStore {
   ): Promise<VoiceRoomCheckpoint>;
   appendTurn(roomId: string, input: VoiceRoomTurnInput): Promise<VoiceRoomAppendResult>;
   clearRoom(roomId: string): Promise<{ cleared: boolean }>;
+  archiveRoom(roomId: string, opts?: { title?: string }): Promise<VoiceRoomArchiveResult>;
+  listArchives(roomId: string): Promise<VoiceRoomArchiveMeta[]>;
+  getArchive(roomId: string, archiveId: string): Promise<VoiceRoomArchive>;
+  renameArchive(roomId: string, archiveId: string, title: unknown): Promise<VoiceRoomArchiveMeta>;
+  deleteArchive(roomId: string, archiveId: string): Promise<{ deleted: boolean }>;
   close?(): Promise<void>;
 }
 
@@ -103,6 +128,10 @@ const MAX_ROSTER_ENTRIES = 32;
 const DEFAULT_TURN_LIMIT = 100;
 const MAX_TURN_LIMIT = 500;
 const MAX_FILE_TURNS_PER_ROOM = 500;
+const MAX_ARCHIVE_TITLE_CHARS = 160;
+const MAX_ARCHIVE_LIST = 100;
+const MAX_FILE_ARCHIVES_PER_ROOM = 200;
+const DEFAULT_ARCHIVE_TITLE = "Archive chat";
 
 /** Arbitrary constant key serialising concurrent voice_rooms schema bootstraps. */
 const VOICE_ROOMS_SCHEMA_LOCK_KEY = 7_410_201;
@@ -414,6 +443,99 @@ function turnRowToRecord(row: PgVoiceRoomTurnRow): VoiceRoomTurnRecord {
   };
 }
 
+function validateArchiveId(value: string): string {
+  return validateIdentifier(value, "archiveId");
+}
+
+export function normalizeArchiveTitle(value: unknown): string {
+  if (typeof value !== "string") throw new HttpError(400, '"title" is required');
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("\x00") || trimmed.length > MAX_ARCHIVE_TITLE_CHARS) {
+    throw new HttpError(400, "invalid title");
+  }
+  return trimmed;
+}
+
+function archiveTitleOrDefault(value: unknown): string {
+  if (typeof value === "string" && value.trim()) return normalizeArchiveTitle(value);
+  return DEFAULT_ARCHIVE_TITLE;
+}
+
+function newArchiveId(): string {
+  return `arc-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
+}
+
+function archiveMeta(a: VoiceRoomArchive | VoiceRoomArchiveMeta): VoiceRoomArchiveMeta {
+  return {
+    id: a.id,
+    roomId: a.roomId,
+    title: a.title,
+    summary: a.summary,
+    turnCount: a.turnCount,
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  };
+}
+
+function emptyCheckpoint(roomId: string): VoiceRoomCheckpoint {
+  return {
+    roomId,
+    seq: 0,
+    floorHolderId: null,
+    roster: [],
+    summary: "",
+    turns: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function jsonColumn<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return raw as T;
+}
+
+interface PgArchiveRow {
+  id: string;
+  room_id: string;
+  title: string;
+  summary?: string | null;
+  roster?: unknown;
+  turns?: unknown;
+  turn_count?: number | string | null;
+  created_at?: Date | string | null;
+  updated_at?: Date | string | null;
+}
+
+function archiveRowToMeta(row: PgArchiveRow): VoiceRoomArchiveMeta {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(row.id),
+    roomId: String(row.room_id),
+    title: String(row.title),
+    summary: typeof row.summary === "string" ? row.summary : "",
+    turnCount: toInt(row.turn_count, 0),
+    createdAt: isoString(row.created_at, nowIso),
+    updatedAt: isoString(row.updated_at, nowIso),
+  };
+}
+
+function archiveRowToFull(row: PgArchiveRow): VoiceRoomArchive {
+  const roster = jsonColumn<unknown>(row.roster, []);
+  const turns = jsonColumn<unknown>(row.turns, []);
+  return {
+    ...archiveRowToMeta(row),
+    roster: Array.isArray(roster) ? (roster as VoiceRoomRosterEntry[]) : [],
+    turns: Array.isArray(turns) ? (turns as VoiceRoomTurnRecord[]) : [],
+  };
+}
+
 /**
  * Postgres-backed durable room broker for `/voice` multi-agent rooms.
  * Transaction-pooler safe: uses only DDL inside a transaction with advisory xact lock
@@ -465,6 +587,23 @@ export class PostgresVoiceRoomStore implements VoiceRoomStore {
           await tx`
             CREATE INDEX IF NOT EXISTS voice_room_turns_room_seq_idx
             ON voice_room_turns (room_id, turn_seq DESC)
+          `;
+          await tx`
+            CREATE TABLE IF NOT EXISTS voice_room_archives (
+              id TEXT PRIMARY KEY,
+              room_id TEXT NOT NULL,
+              title TEXT NOT NULL,
+              summary TEXT NOT NULL DEFAULT '',
+              roster JSONB NOT NULL DEFAULT '[]'::jsonb,
+              turns JSONB NOT NULL DEFAULT '[]'::jsonb,
+              turn_count INT NOT NULL DEFAULT 0,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+          `;
+          await tx`
+            CREATE INDEX IF NOT EXISTS voice_room_archives_room_created_idx
+            ON voice_room_archives (room_id, created_at DESC)
           `;
         };
         if (typeof this.sql.begin === "function") {
@@ -696,6 +835,119 @@ export class PostgresVoiceRoomStore implements VoiceRoomStore {
     return await runClear(this.sql);
   }
 
+  async archiveRoom(roomId: string, opts?: { title?: string }): Promise<VoiceRoomArchiveResult> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const title = archiveTitleOrDefault(opts?.title);
+    await this.ensureSchema();
+    const runArchive = async (tx: VoiceRoomSql): Promise<VoiceRoomArchiveResult> => {
+      const roomRows = (await tx`
+        SELECT room_id, seq, floor_holder_id, roster_json, summary, updated_at
+        FROM voice_rooms
+        WHERE room_id = ${cleanRoomId}
+        FOR UPDATE
+      `) as PgVoiceRoomRow[];
+      const roomRow = roomRows[0];
+      if (!roomRow) return { archive: null, checkpoint: emptyCheckpoint(cleanRoomId) };
+      const turnRows = (await tx`
+        SELECT
+          room_id,
+          turn_seq,
+          turn_id,
+          speaker_type,
+          speaker_id,
+          speaker_name,
+          text,
+          interrupted,
+          interrupted_by,
+          played_audio_ms,
+          ui_surface_json,
+          created_at
+        FROM voice_room_turns
+        WHERE room_id = ${cleanRoomId}
+        ORDER BY turn_seq ASC
+      `) as PgVoiceRoomTurnRow[];
+      const turns = turnRows.map(turnRowToRecord);
+      const summary = typeof roomRow.summary === "string" ? roomRow.summary : "";
+      let archive: VoiceRoomArchiveMeta | null = null;
+      if (turns.length > 0 || summary.trim().length > 0) {
+        const roster = parseRosterJson(roomRow.roster_json);
+        const inserted = (await tx`
+          INSERT INTO voice_room_archives (id, room_id, title, summary, roster, turns, turn_count)
+          VALUES (
+            ${newArchiveId()},
+            ${cleanRoomId},
+            ${title},
+            ${summary},
+            ${JSON.stringify(roster)}::jsonb,
+            ${JSON.stringify(turns)}::jsonb,
+            ${turns.length}
+          )
+          RETURNING id, room_id, title, summary, turn_count, created_at, updated_at
+        `) as PgArchiveRow[];
+        if (!inserted[0]) throw new HttpError(500, "voice room archive insert returned no row");
+        archive = archiveRowToMeta(inserted[0]);
+      }
+      await tx`DELETE FROM voice_room_turns WHERE room_id = ${cleanRoomId}`;
+      await tx`DELETE FROM voice_rooms WHERE room_id = ${cleanRoomId}`;
+      return { archive, checkpoint: emptyCheckpoint(cleanRoomId) };
+    };
+    if (typeof this.sql.begin === "function") return await this.sql.begin(runArchive);
+    return await runArchive(this.sql);
+  }
+
+  async listArchives(roomId: string): Promise<VoiceRoomArchiveMeta[]> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    await this.ensureSchema();
+    const rows = (await this.sql`
+      SELECT id, room_id, title, summary, turn_count, created_at, updated_at
+      FROM voice_room_archives
+      WHERE room_id = ${cleanRoomId}
+      ORDER BY created_at DESC
+      LIMIT ${MAX_ARCHIVE_LIST}
+    `) as PgArchiveRow[];
+    return rows.map(archiveRowToMeta);
+  }
+
+  async getArchive(roomId: string, archiveId: string): Promise<VoiceRoomArchive> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const cleanId = validateArchiveId(archiveId);
+    await this.ensureSchema();
+    const rows = (await this.sql`
+      SELECT id, room_id, title, summary, roster, turns, turn_count, created_at, updated_at
+      FROM voice_room_archives
+      WHERE room_id = ${cleanRoomId} AND id = ${cleanId}
+    `) as PgArchiveRow[];
+    if (!rows[0]) throw new HttpError(404, "archive not found");
+    return archiveRowToFull(rows[0]);
+  }
+
+  async renameArchive(roomId: string, archiveId: string, title: unknown): Promise<VoiceRoomArchiveMeta> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const cleanId = validateArchiveId(archiveId);
+    const cleanTitle = normalizeArchiveTitle(title);
+    await this.ensureSchema();
+    const rows = (await this.sql`
+      UPDATE voice_room_archives
+      SET title = ${cleanTitle}, updated_at = now()
+      WHERE room_id = ${cleanRoomId} AND id = ${cleanId}
+      RETURNING id, room_id, title, summary, turn_count, created_at, updated_at
+    `) as PgArchiveRow[];
+    if (!rows[0]) throw new HttpError(404, "archive not found");
+    return archiveRowToMeta(rows[0]);
+  }
+
+  async deleteArchive(roomId: string, archiveId: string): Promise<{ deleted: boolean }> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const cleanId = validateArchiveId(archiveId);
+    await this.ensureSchema();
+    const rows = (await this.sql`
+      DELETE FROM voice_room_archives
+      WHERE room_id = ${cleanRoomId} AND id = ${cleanId}
+      RETURNING id
+    `) as Array<{ id?: string }>;
+    return { deleted: rows.length > 0 };
+  }
+
   async close(): Promise<void> {
     await this.closeFn?.();
   }
@@ -704,6 +956,7 @@ export class PostgresVoiceRoomStore implements VoiceRoomStore {
 interface StoredRoomsFilePayload {
   version: 1;
   rooms: Record<string, VoiceRoomCheckpoint>;
+  archives: VoiceRoomArchive[];
 }
 
 /**
@@ -770,9 +1023,44 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
     return out;
   }
 
-  private async writeAllUnsafe(rooms: Record<string, VoiceRoomCheckpoint>): Promise<void> {
+  private async readArchivesUnsafe(): Promise<VoiceRoomArchive[]> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(this.filePath, "utf8"));
+    } catch {
+      return [];
+    }
+    const raw = (parsed as { archives?: unknown } | null)?.archives;
+    if (!Array.isArray(raw)) return [];
+    const out: VoiceRoomArchive[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id !== "string" || typeof rec.roomId !== "string") continue;
+      const nowIso = new Date().toISOString();
+      const turns = Array.isArray(rec.turns) ? (rec.turns as VoiceRoomTurnRecord[]) : [];
+      out.push({
+        id: rec.id,
+        roomId: rec.roomId,
+        title: typeof rec.title === "string" ? rec.title : DEFAULT_ARCHIVE_TITLE,
+        summary: typeof rec.summary === "string" ? rec.summary : "",
+        turnCount: toInt(rec.turnCount as number | string, turns.length),
+        roster: Array.isArray(rec.roster) ? (rec.roster as VoiceRoomRosterEntry[]) : [],
+        turns,
+        createdAt: isoString(rec.createdAt, nowIso),
+        updatedAt: isoString(rec.updatedAt, nowIso),
+      });
+    }
+    return out;
+  }
+
+  private async writeAllUnsafe(
+    rooms: Record<string, VoiceRoomCheckpoint>,
+    archivesIn?: VoiceRoomArchive[],
+  ): Promise<void> {
+    const archives = archivesIn ?? (await this.readArchivesUnsafe());
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const payload: StoredRoomsFilePayload = { version: 1, rooms };
+    const payload: StoredRoomsFilePayload = { version: 1, rooms, archives };
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
     await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
     try {
@@ -883,6 +1171,101 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
       delete rooms[cleanRoomId];
       await this.writeAllUnsafe(rooms);
       return { cleared: true };
+    });
+  }
+
+  async archiveRoom(roomId: string, opts?: { title?: string }): Promise<VoiceRoomArchiveResult> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const title = archiveTitleOrDefault(opts?.title);
+    return await this.runSerialized(async () => {
+      const rooms = await this.readAllUnsafe();
+      const existing = Object.hasOwn(rooms, cleanRoomId) ? rooms[cleanRoomId] : undefined;
+      if (!existing) return { archive: null, checkpoint: emptyCheckpoint(cleanRoomId) };
+      let archive: VoiceRoomArchiveMeta | null = null;
+      let archives = await this.readArchivesUnsafe();
+      if (existing.turns.length > 0 || existing.summary.trim().length > 0) {
+        const nowIso = new Date().toISOString();
+        const full: VoiceRoomArchive = {
+          id: newArchiveId(),
+          roomId: cleanRoomId,
+          title,
+          summary: existing.summary,
+          turnCount: existing.turns.length,
+          roster: existing.roster,
+          turns: existing.turns,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        archive = archiveMeta(full);
+        archives = [...archives, full];
+        const forRoom = archives.filter((a) => a.roomId === cleanRoomId);
+        if (forRoom.length > MAX_FILE_ARCHIVES_PER_ROOM) {
+          const drop = new Set(
+            forRoom
+              .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+              .slice(0, forRoom.length - MAX_FILE_ARCHIVES_PER_ROOM)
+              .map((a) => a.id),
+          );
+          archives = archives.filter((a) => !drop.has(a.id));
+        }
+      }
+      delete rooms[cleanRoomId];
+      await this.writeAllUnsafe(rooms, archives);
+      return { archive, checkpoint: emptyCheckpoint(cleanRoomId) };
+    });
+  }
+
+  async listArchives(roomId: string): Promise<VoiceRoomArchiveMeta[]> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    return await this.runSerialized(async () =>
+      (await this.readArchivesUnsafe())
+        .filter((a) => a.roomId === cleanRoomId)
+        .map((a, index) => ({ a, index }))
+        .sort((x, y) => y.a.createdAt.localeCompare(x.a.createdAt) || y.index - x.index)
+        .map(({ a }) => a)
+        .slice(0, MAX_ARCHIVE_LIST)
+        .map(archiveMeta),
+    );
+  }
+
+  async getArchive(roomId: string, archiveId: string): Promise<VoiceRoomArchive> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const cleanId = validateArchiveId(archiveId);
+    return await this.runSerialized(async () => {
+      const found = (await this.readArchivesUnsafe()).find(
+        (a) => a.roomId === cleanRoomId && a.id === cleanId,
+      );
+      if (!found) throw new HttpError(404, "archive not found");
+      return found;
+    });
+  }
+
+  async renameArchive(roomId: string, archiveId: string, title: unknown): Promise<VoiceRoomArchiveMeta> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const cleanId = validateArchiveId(archiveId);
+    const cleanTitle = normalizeArchiveTitle(title);
+    return await this.runSerialized(async () => {
+      const rooms = await this.readAllUnsafe();
+      const archives = await this.readArchivesUnsafe();
+      const found = archives.find((a) => a.roomId === cleanRoomId && a.id === cleanId);
+      if (!found) throw new HttpError(404, "archive not found");
+      found.title = cleanTitle;
+      found.updatedAt = new Date().toISOString();
+      await this.writeAllUnsafe(rooms, archives);
+      return archiveMeta(found);
+    });
+  }
+
+  async deleteArchive(roomId: string, archiveId: string): Promise<{ deleted: boolean }> {
+    const cleanRoomId = validateVoiceRoomId(roomId);
+    const cleanId = validateArchiveId(archiveId);
+    return await this.runSerialized(async () => {
+      const rooms = await this.readAllUnsafe();
+      const archives = await this.readArchivesUnsafe();
+      const next = archives.filter((a) => !(a.roomId === cleanRoomId && a.id === cleanId));
+      if (next.length === archives.length) return { deleted: false };
+      await this.writeAllUnsafe(rooms, next);
+      return { deleted: true };
     });
   }
 }

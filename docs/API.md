@@ -1878,6 +1878,30 @@ Credential renewal (`AuthRefreshScheduler`, daemon-side; OAuth grants):
 |---|---|---|
 | `POST /api/auth/refresh` | `{ tool, identity }` | runs that tool's refresher now and returns the updated row; failures never throw, they land in `lastError` |
 
+### Voice room archives
+
+Archived Voice chats keep a finished conversation out of the live agent context.
+Every mutating route needs `X-AIS-Console: 1`. Every answer sends `Cache-Control: no-store`.
+`:roomId` is the Voice room id (the page uses `default`). The console stores archives in
+Postgres (`voice_room_archives`) or in the local rooms file (`archives` array).
+
+- `POST /api/voice/rooms/<roomId>/archive` with optional `{ "title": string }`
+  (1 to 160 characters, default `Archive chat`). It copies the turns, summary and roster
+  into a new archive, then clears the active room. It answers
+  `{ ok: true, archive: ArchiveMeta | null, room: Checkpoint }`. The `room` is empty.
+  A room with no turns and no summary creates no archive (`archive: null`).
+- `GET /api/voice/rooms/<roomId>/archives` answers `{ archives: ArchiveMeta[], backend }`,
+  newest first, at most 100.
+- `GET /api/voice/rooms/<roomId>/archives/<archiveId>` answers `{ archive }` with `roster`
+  and `turns` added. A missing archive answers `404`.
+- `PATCH /api/voice/rooms/<roomId>/archives/<archiveId>` with `{ "title": string }`
+  renames the archive (trimmed, 1 to 160 characters). It answers `{ archive: ArchiveMeta }`.
+  An empty or long title answers `400`. A missing archive answers `404`.
+- `DELETE /api/voice/rooms/<roomId>/archives/<archiveId>` answers `{ ok: true, deleted }`.
+
+`ArchiveMeta` is `{ id, roomId, title, summary, turnCount, createdAt, updatedAt }`.
+The page shows archived turns read-only. It never sends them to a live agent.
+
 ### Files
 
 Whitelisted editable roots:

@@ -37,10 +37,23 @@ interface FakePgTurn {
   created_at: Date;
 }
 
+interface FakePgArchive {
+  id: string;
+  room_id: string;
+  title: string;
+  summary: string;
+  roster: unknown;
+  turns: unknown;
+  turn_count: number;
+  created_at: Date;
+  updated_at: Date;
+}
+
 function createFakeRoomSql() {
   const rooms = new Map<string, FakePgRoom>();
   const turns: FakePgTurn[] = [];
   const queries: string[] = [];
+  const archives: FakePgArchive[] = [];
 
   const exec = (async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown[]> => {
     const query = strings.join("?").replace(/\s+/g, " ").trim();
@@ -51,9 +64,66 @@ function createFakeRoomSql() {
       query.startsWith("SELECT pg_advisory_xact_lock") ||
       query.startsWith("CREATE TABLE IF NOT EXISTS voice_rooms") ||
       query.startsWith("CREATE TABLE IF NOT EXISTS voice_room_turns") ||
-      query.startsWith("CREATE INDEX IF NOT EXISTS voice_room_turns_room_seq_idx")
+      query.startsWith("CREATE INDEX IF NOT EXISTS voice_room_turns_room_seq_idx") ||
+      query.startsWith("CREATE TABLE IF NOT EXISTS voice_room_archives") ||
+      query.startsWith("CREATE INDEX IF NOT EXISTS voice_room_archives_room_created_idx")
     ) {
       return [];
+    }
+
+    if (query.startsWith("SELECT room_id, seq, floor_holder_id, roster_json, summary, updated_at FROM voice_rooms") && query.endsWith("FOR UPDATE")) {
+      const row = rooms.get(String(values[0]));
+      return row ? [{ ...row }] : [];
+    }
+
+    if (query.startsWith("SELECT room_id, turn_seq, turn_id, speaker_type") && query.includes("ORDER BY turn_seq ASC")) {
+      return turns
+        .filter((t) => t.room_id === String(values[0]))
+        .sort((a, b) => a.turn_seq - b.turn_seq)
+        .map((t) => ({ ...t }));
+    }
+
+    if (query.startsWith("INSERT INTO voice_room_archives")) {
+      const now = new Date(Date.UTC(2026, 0, 1) + archives.length * 1000);
+      const row: FakePgArchive = {
+        id: String(values[0]),
+        room_id: String(values[1]),
+        title: String(values[2]),
+        summary: String(values[3]),
+        roster: JSON.parse(String(values[4])),
+        turns: JSON.parse(String(values[5])),
+        turn_count: Number(values[6]),
+        created_at: now,
+        updated_at: now,
+      };
+      archives.push(row);
+      return [{ ...row }];
+    }
+
+    if (query.startsWith("SELECT id, room_id, title, summary, turn_count")) {
+      return archives
+        .filter((a) => a.room_id === String(values[0]))
+        .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+        .map((a) => ({ ...a }));
+    }
+
+    if (query.startsWith("SELECT id, room_id, title, summary, roster, turns")) {
+      return archives.filter((a) => a.room_id === String(values[0]) && a.id === String(values[1])).map((a) => ({ ...a }));
+    }
+
+    if (query.startsWith("UPDATE voice_room_archives")) {
+      const row = archives.find((a) => a.room_id === String(values[1]) && a.id === String(values[2]));
+      if (!row) return [];
+      row.title = String(values[0]);
+      row.updated_at = new Date();
+      return [{ ...row }];
+    }
+
+    if (query.startsWith("DELETE FROM voice_room_archives")) {
+      const idx = archives.findIndex((a) => a.room_id === String(values[0]) && a.id === String(values[1]));
+      if (idx < 0) return [];
+      const [gone] = archives.splice(idx, 1);
+      return [{ id: gone.id }];
     }
 
     if (query.startsWith("SELECT room_id, seq, floor_holder_id, roster_json, summary, updated_at FROM voice_rooms")) {
@@ -147,7 +217,7 @@ function createFakeRoomSql() {
 
   exec.begin = async <T>(fn: (tx: VoiceRoomSql) => Promise<T>): Promise<T> => fn(exec);
 
-  return { sql: exec, queries, rooms, turns };
+  return { sql: exec, queries, rooms, turns, archives };
 }
 
 const tempDirs: string[] = [];
@@ -455,5 +525,140 @@ describe("Voice room REST endpoints and HA allowlist", () => {
       });
       expect(res.status).toBe(400);
     }
+  });
+});
+
+const TURN = (text: string, speakerType: "user" | "agent" = "user") => ({
+  speakerType,
+  speakerId: speakerType === "user" ? "user" : "agent-a",
+  speakerName: speakerType === "user" ? "You" : "Agent A",
+  text,
+});
+
+async function exerciseArchiveLifecycle(store: PostgresVoiceRoomStore | FileVoiceRoomStore) {
+  // Empty room: no archive record is created.
+  const empty = await store.archiveRoom("room-1");
+  expect(empty.archive).toBeNull();
+  expect(empty.checkpoint.turns).toHaveLength(0);
+  expect(await store.listArchives("room-1")).toHaveLength(0);
+
+  await store.appendTurn("room-1", { ...TURN("hello"), roster: [{ id: "agent-a", name: "Agent A" }], summary: "greeting" });
+  await store.appendTurn("room-1", TURN("hi there", "agent"));
+
+  const result = await store.archiveRoom("room-1");
+  expect(result.archive?.title).toBe("Archive chat");
+  expect(result.archive?.turnCount).toBe(2);
+  expect(result.archive?.summary).toBe("greeting");
+  expect(result.checkpoint.turns).toHaveLength(0);
+  expect(result.checkpoint.summary).toBe("");
+
+  // Active room is empty: fresh context.
+  const live = await store.getRoomCheckpoint("room-1");
+  expect(live.turns).toHaveLength(0);
+  expect(live.summary).toBe("");
+  expect(live.seq).toBe(0);
+
+  const id = result.archive!.id;
+  const full = await store.getArchive("room-1", id);
+  expect(full.turns.map((t) => t.text)).toEqual(["hello", "hi there"]);
+  expect(full.roster).toEqual([{ id: "agent-a", name: "Agent A" }]);
+
+  // A second archive uses a custom title and lists newest first.
+  await store.appendTurn("room-1", TURN("second chat"));
+  const second = await store.archiveRoom("room-1", { title: "  Planning  " });
+  expect(second.archive?.title).toBe("Planning");
+  const list = await store.listArchives("room-1");
+  expect(list.map((a) => a.title)).toEqual(["Planning", "Archive chat"]);
+  expect(list[0]).not.toHaveProperty("turns");
+  expect(await store.listArchives("other-room")).toHaveLength(0);
+
+  const renamed = await store.renameArchive("room-1", id, "  Renamed  ");
+  expect(renamed.title).toBe("Renamed");
+  await expect(store.renameArchive("room-1", id, "   ")).rejects.toBeInstanceOf(HttpError);
+  await expect(store.renameArchive("room-1", id, "x".repeat(161))).rejects.toBeInstanceOf(HttpError);
+  await expect(store.renameArchive("room-1", "missing", "ok")).rejects.toMatchObject({ status: 404 });
+  await expect(store.getArchive("other-room", id)).rejects.toMatchObject({ status: 404 });
+
+  expect(await store.deleteArchive("room-1", id)).toEqual({ deleted: true });
+  expect(await store.deleteArchive("room-1", id)).toEqual({ deleted: false });
+  expect(await store.listArchives("room-1")).toHaveLength(1);
+}
+
+describe("Voice room archives", () => {
+  test("Postgres backend bootstraps the archive table and runs the full lifecycle", async () => {
+    const fake = createFakeRoomSql();
+    const store = new PostgresVoiceRoomStore(fake.sql);
+    await exerciseArchiveLifecycle(store);
+    expect(fake.queries.some((q) => q.startsWith("CREATE TABLE IF NOT EXISTS voice_room_archives"))).toBe(true);
+    expect(fake.queries.some((q) => q.includes("jsonb"))).toBe(true);
+  });
+
+  test("file backend stores archives next to rooms and keeps them across turn writes", async () => {
+    const filePath = makeTempFile();
+    const store = new FileVoiceRoomStore(filePath);
+    await exerciseArchiveLifecycle(store);
+    // Appending to the active room must not drop archives.
+    await store.appendTurn("room-1", TURN("after archive"));
+    expect(await store.listArchives("room-1")).toHaveLength(1);
+    expect(await new FileVoiceRoomStore(filePath).listArchives("room-1")).toHaveLength(1);
+  });
+
+  test("REST routes enforce X-AIS-Console and validate input", async () => {
+    const fake = createFakeRoomSql();
+    const token = "SYNTHETIC_FIXTURE_console_token_0123456789abcdef";
+    const app = createApp({ token, port: 47120, startedAt: 1_765_238_400_000, voice: { roomSql: fake.sql } });
+    const base = "http://127.0.0.1:47120/api/voice/rooms/default";
+    const auth = { host: "127.0.0.1:47120", authorization: `Bearer ${token}` };
+    const mut = { ...auth, "content-type": "application/json", "x-ais-console": "1" };
+
+    const noCsrf = await app.request(`${base}/archive`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" });
+    expect(noCsrf.status).toBe(403);
+
+    // Empty room archives cleanly with no record.
+    const emptyRes = await app.request(`${base}/archive`, { method: "POST", headers: mut, body: "{}" });
+    expect(emptyRes.status).toBe(200);
+    expect(((await emptyRes.json()) as { archive: unknown }).archive).toBeNull();
+
+    await app.request(`${base}/turns`, { method: "POST", headers: mut, body: JSON.stringify(TURN("hello")) });
+    const badTitle = await app.request(`${base}/archive`, { method: "POST", headers: mut, body: JSON.stringify({ title: 5 }) });
+    expect(badTitle.status).toBe(400);
+
+    const archRes = await app.request(`${base}/archive`, { method: "POST", headers: mut, body: "{}" });
+    const arch = (await archRes.json()) as { archive: { id: string; title: string }; room: { turns: unknown[] } };
+    expect(arch.archive.title).toBe("Archive chat");
+    expect(arch.room.turns).toHaveLength(0);
+    expect(archRes.headers.get("cache-control")).toBe("no-store");
+
+    const listRes = await app.request(`${base}/archives`, { headers: auth });
+    expect(((await listRes.json()) as { archives: unknown[] }).archives).toHaveLength(1);
+
+    const getRes = await app.request(`${base}/archives/${arch.archive.id}`, { headers: auth });
+    expect(((await getRes.json()) as { archive: { turns: unknown[] } }).archive.turns).toHaveLength(1);
+    expect((await app.request(`${base}/archives/nope`, { headers: auth })).status).toBe(404);
+
+    const patchNoCsrf = await app.request(`${base}/archives/${arch.archive.id}`, {
+      method: "PATCH",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ title: "X" }),
+    });
+    expect(patchNoCsrf.status).toBe(403);
+    const patchBad = await app.request(`${base}/archives/${arch.archive.id}`, { method: "PATCH", headers: mut, body: JSON.stringify({ title: "  " }) });
+    expect(patchBad.status).toBe(400);
+    const patchOk = await app.request(`${base}/archives/${arch.archive.id}`, { method: "PATCH", headers: mut, body: JSON.stringify({ title: "Kickoff" }) });
+    expect(((await patchOk.json()) as { archive: { title: string } }).archive.title).toBe("Kickoff");
+
+    const delNoCsrf = await app.request(`${base}/archives/${arch.archive.id}`, { method: "DELETE", headers: auth });
+    expect(delNoCsrf.status).toBe(403);
+    const delOk = await app.request(`${base}/archives/${arch.archive.id}`, { method: "DELETE", headers: mut });
+    expect(await delOk.json()).toEqual({ ok: true, deleted: true });
+  });
+
+  test("allowlists archive routes in consoleHaRoute", () => {
+    expect(consoleHaRoute("GET", "/api/voice/rooms/default/archives")).toBe(true);
+    expect(consoleHaRoute("GET", "/api/voice/rooms/default/archives/arc-1")).toBe(true);
+    expect(consoleHaRoute("POST", "/api/voice/rooms/default/archive")).toBe(true);
+    expect(consoleHaRoute("PATCH", "/api/voice/rooms/default/archives/arc-1")).toBe(true);
+    expect(consoleHaRoute("DELETE", "/api/voice/rooms/default/archives/arc-1")).toBe(true);
+    expect(consoleHaRoute("PUT", "/api/voice/rooms/default/archives/arc-1")).toBe(false);
   });
 });
