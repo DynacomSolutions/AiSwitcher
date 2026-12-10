@@ -69,7 +69,7 @@ const restoreDotPrefix = (repo: string): string => (repo.startsWith("-") ? `.${r
  *  - Raw or percent-encoded filesystem paths (lossless; does not require `known`), via `projectFromCwd`
  *    (strictly canonical `.worktrees/<org>/<task>/<repo>` and `repositories/<org>/<repo>` layouts).
  *  - Lossy `-`-encoded paths (Claude `-srv-...`, Pi `--srv-...--`):
- *    1. Matches `--worktrees-` first, then `-repositories-` second.
+ *    1. Matches a repo-local `-repositories-<org>-<repo>--worktrees-...` first, then `--worktrees-`, then `-repositories-`.
  *    2. Matches full segments against `known` labels first (returns undefined when two known labels collide).
  *    3. When no known label matches, falls back only to unambiguous structural worktree forms with a single-token
  *       repo name (`.base` worktrees `<org>--base-<repo>` and T3 worktrees `<org>-t3-<c>-<hex>-<repo>`), so
@@ -109,8 +109,13 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
 
   let layout: "worktree" | "plain";
   let tail: string;
+  // A repo-local worktree (`-repositories-<org>-<repo>--worktrees-<branch>-<subdir>`) names the repository before `--worktrees-`.
   const wt = /--worktrees-(.+)$/u.exec(key);
-  if (wt) {
+  const repoLocal = wt ? /-repositories-([^-].*)$/u.exec(key.slice(0, wt.index)) : null;
+  if (repoLocal) {
+    layout = "plain";
+    tail = repoLocal[1]!;
+  } else if (wt) {
     layout = "worktree";
     tail = wt[1]!;
   } else {
@@ -207,7 +212,10 @@ export function isRepoScopedProjectKey(projectKey: string, known: Iterable<strin
 
   let tail: string;
   const wt = /--worktrees-([^-].*)$/u.exec(key);
-  if (wt) {
+  const repoLocal = wt ? /-repositories-([^-].*)$/u.exec(key.slice(0, wt.index)) : null;
+  if (repoLocal) {
+    tail = repoLocal[1]!;
+  } else if (wt) {
     tail = wt[1]!;
   } else {
     const plain = /-repositories-([^-].*)$/u.exec(key);

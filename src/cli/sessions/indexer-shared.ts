@@ -73,13 +73,18 @@ const validPair = (org: string | undefined, repo: string | undefined): string | 
 export function projectFromCwd(cwd: string | null | undefined): string | null {
   if (!cwd) return null;
   const parts = cwd.split("/").filter((part) => part !== "");
-  const wt = parts.indexOf(".worktrees");
-  if (wt !== -1) {
-    return validPair(parts[wt + 1], parts[wt + 3]);
-  }
+  // `repositories` first: a repo-local `.../repositories/<org>/<repo>/.worktrees/<branch>/<subdir>` still names the repository.
   const repos = parts.indexOf("repositories");
   if (repos !== -1) {
-    return validPair(parts[repos + 1], parts[repos + 2]);
+    const org = parts[repos + 1];
+    const repo = parts[repos + 2];
+    if (org && !org.startsWith(".") && repo && repo !== ".base" && repo !== ".worktrees") return validPair(org, repo);
+  }
+  const wt = parts.indexOf(".worktrees");
+  if (wt !== -1) {
+    const [org, task, repo] = [parts[wt + 1], parts[wt + 2], parts[wt + 3]];
+    if (!org || !task || !repo || org.startsWith(".") || repo === ".base" || repo === ".worktrees" || repo === "node_modules") return null;
+    return validPair(org, repo);
   }
   return null;
 }

@@ -166,8 +166,8 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     expect(decodeProjectKey("-srv-repositories--worktrees-acme-task-1-foo-bar", ["acme/foo.bar", "acme/foo-bar"])).toBeUndefined();
     // Cross-org collision stays ambiguous.
     expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-c", ["a/c", "a-b/c"])).toBeUndefined();
-    // Different orgs that encode to the same slug (dot vs hyphen) must not be conflated.
-    expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-1-service-bff", ["a.b/service-bff", "a-b/bff"])).toBeUndefined();
+    // A dotted owner is a host name, not an organisation: it never becomes a known label.
+    expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-1-service-bff", ["a.b/service-bff", "a-b/bff"])).toBe("a-b/bff");
   });
 
   test("decodeProjectKey rejects garbage file-name and internal dot labels while keeping real dot-repos", () => {

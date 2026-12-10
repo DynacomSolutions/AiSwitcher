@@ -84,7 +84,8 @@ export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_da
   (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
 WITH raw_base AS (
   SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(app, '') AS app, COALESCE(client, '') AS client,
-         NULLIF(project, '') AS project, NULLIF(session_key, '') AS session_key,
+         CASE WHEN project ~* '/(\\.base|\\.worktrees|node_modules|\\.git)$' OR project ~ '^[^/]*\\.[^/]*/' THEN NULL ELSE NULLIF(project, '') END AS project,
+         NULLIF(session_key, '') AS session_key,
          COALESCE(historical_key, '') AS historical_key,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
   FROM gateway_usage
@@ -103,10 +104,10 @@ WITH raw_base AS (
       SELECT COALESCE(
         NULLIF(trim(f.project), ''),
         CASE
-          WHEN f.cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
-            regexp_replace(f.cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
           WHEN f.cwd ~ '/repositories/[^./][^/]*/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
             regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
+            regexp_replace(f.cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
           ELSE NULL
         END
       ) AS raw_proj
@@ -119,6 +120,8 @@ WITH raw_base AS (
     WHERE raw_proj IS NOT NULL
       AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99})?/([a-z0-9_-][a-z0-9._-]{0,99}|\\.[a-z0-9_-][a-z0-9._-]{0,98})$'
       AND lower(trim(raw_proj)) !~ '/\\.git$'
+      AND lower(trim(raw_proj)) !~ '/(\\.base|\\.worktrees|node_modules)$'
+      AND lower(trim(raw_proj)) !~ '^[^/]*\\.[^/]*/'
       AND lower(trim(raw_proj)) !~ '/\\.(data|claude|agents)$'
       AND lower(trim(raw_proj)) !~ '(\\.(md|txt|patch|tf|git)|-)$'
   ) s ON true
