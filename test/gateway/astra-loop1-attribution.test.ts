@@ -1,0 +1,338 @@
+import { describe, expect, test } from "bun:test";
+import type { SQL } from "bun";
+import { createAdminApp } from "../../src/gateway/admin.ts";
+import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
+import {
+  HISTORICAL_HISTORY_RECONCILE_VERSION,
+  HISTORICAL_INGEST_MAX_LINE_BYTES,
+  loadLiveIdentityCutoffs,
+  loadLivePoolCutoffs,
+} from "../../src/gateway/historical-ingest-pg.ts";
+import { PgGatewayStore } from "../../src/gateway/pg-store.ts";
+import { DIAGNOSTICS_MAX_BUCKETS, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { TranscriptProjectTracker } from "../../src/gateway/transcripts/shipper.ts";
+import { decodeProjectKey, matchProjectFromLegacyCwd } from "../../src/gateway/transcript-project.ts";
+import type { GatewayApp } from "../../src/gateway/types.ts";
+import { ConsoleHistoricalIngestLoop } from "../../src/server/historical-ingest.ts";
+import { createApp } from "../../src/server/app.ts";
+
+const ADMIN = "adm-test-value-0001-0123456789abcdef";
+
+/** A mock SQL that records every statement text and answers by a matcher. */
+function mockSql(answer: (text: string, values: unknown[]) => unknown[]): { sql: SQL; texts: string[] } {
+  const texts: string[] = [];
+  const run = (text: string, values: unknown[]): unknown[] => {
+    texts.push(text);
+    return answer(text, values);
+  };
+  const sql = Object.assign(
+    (first: TemplateStringsArray, ...rest: unknown[]) => Promise.resolve(run(first.join("?"), rest)),
+    {
+      unsafe: (text: string) => Promise.resolve(run(text, [])),
+      begin: async (...args: unknown[]) => {
+        const cb = args[args.length - 1] as (tx: SQL) => Promise<unknown>;
+        return cb(sql as unknown as SQL);
+      },
+      close: async () => undefined,
+    },
+  );
+  return { sql: sql as unknown as SQL, texts };
+}
+
+describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () => {
+  const FILTERS = [
+    "NOT LIKE 'e2e-%'",
+    "NOT LIKE 'smoke-%'",
+    "status = 'ok'",
+    "input_tokens > 0 OR",
+    "est_cost_usd > 0",
+  ];
+
+  test("the identity cutoff query carries every filter", async () => {
+    const { sql, texts } = mockSql(() => []);
+    await loadLiveIdentityCutoffs(sql, 1000);
+    const query = texts.find((t) => t.includes("FROM gateway_usage"))!;
+    for (const f of FILTERS) expect(query).toContain(f);
+  });
+
+  test("the pool cutoff query carries every filter on the joined usage alias", async () => {
+    const { sql, texts } = mockSql(() => []);
+    await loadLivePoolCutoffs(sql, new Map(), 1000);
+    const query = texts.find((t) => t.includes("JOIN gateway_apps"))!;
+    expect(query).toContain("u.app NOT LIKE 'e2e-%'");
+    expect(query).toContain("u.app NOT LIKE 'smoke-%'");
+    expect(query).toContain("u.status = 'ok'");
+    expect(query).toContain("u.est_cost_usd > 0");
+  });
+
+  test("the reconcile version is 5 and the line limit is 16 MiB", () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(5);
+    expect(HISTORICAL_INGEST_MAX_LINE_BYTES).toBe(16 * 1024 * 1024);
+  });
+
+  test("migration 0064 resets skipped and post_cutoff file states and is registered", async () => {
+    const mig = await Bun.file(new URL("../../src/gateway/migrations/0064_usage_historical_smoke_cutoff_reset.sql", import.meta.url)).text();
+    expect(mig).toContain("DELETE FROM gateway_usage_historical_file_state");
+    expect(mig).toContain("status = 'skipped'");
+    expect(mig).toContain("error = 'post_cutoff'");
+    expect(mig).toContain("UPDATE gateway_usage_projects_state");
+    const pgSrc = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
+    expect(pgSrc).toContain("0064_usage_historical_smoke_cutoff_reset");
+  });
+});
+
+describe("item 2: backfill rollup trigger", () => {
+  test("a metadata-only backfill logs and triggers the projects rollup", async () => {
+    const lines: string[] = [];
+    let rollups = 0;
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => ({ filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, detectedProjectsBackfilled: 3, minInsertedTs: null, behind: false, skipped: false }),
+      runProjectsRollup: async () => {
+        rollups += 1;
+        return undefined;
+      },
+      info: (l) => lines.push(l),
+      warn: () => undefined,
+      firstDelayMs: 1_000_000,
+    });
+    // Tick twice: the first tick rolls up because it is the first batch, the second only because of the backfill.
+    await loop.tick();
+    await loop.tick();
+    await loop.stop?.();
+    expect(rollups).toBe(2);
+    expect(lines.some((l) => l.includes("backfilled=3"))).toBe(true);
+  });
+
+  test("an idle batch with no backfill does not roll up after the first tick", async () => {
+    let rollups = 0;
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => ({ filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: false }),
+      runProjectsRollup: async () => {
+        rollups += 1;
+        return undefined;
+      },
+      info: () => undefined,
+      warn: () => undefined,
+      firstDelayMs: 1_000_000,
+    });
+    await loop.tick();
+    await loop.tick();
+    await loop.stop?.();
+    expect(rollups).toBe(1);
+  });
+});
+
+describe("item 2: legacy cwd matching against known labels", () => {
+  const known = ["acme/widget", "acme/gadget", "other/gadget", "solo/uniquerepo"];
+
+  test("an exact consecutive org/repo pair wins", () => {
+    expect(matchProjectFromLegacyCwd("/srv/old/Acme/Widget/src", known)).toBe("acme/widget");
+    expect(matchProjectFromLegacyCwd("/srv/old/other/gadget", known)).toBe("other/gadget");
+  });
+
+  test("a bare repo segment matches only when one known label owns that repo name", () => {
+    expect(matchProjectFromLegacyCwd("/srv/old/uniquerepo/lib", known)).toBe("solo/uniquerepo");
+    expect(matchProjectFromLegacyCwd("/srv/old/gadget/lib", known)).toBeUndefined();
+  });
+
+  test("no match, no known labels, and two different exact matches give undefined", () => {
+    expect(matchProjectFromLegacyCwd("/srv/old/nothing/here", known)).toBeUndefined();
+    expect(matchProjectFromLegacyCwd("/srv/old/acme/widget", [])).toBeUndefined();
+    expect(matchProjectFromLegacyCwd("/a/acme/widget/other/gadget", known)).toBeUndefined();
+  });
+
+  test("decodeProjectKey uses it for raw and percent-encoded paths that projectFromCwd rejects", () => {
+    expect(decodeProjectKey("/srv/old/acme/widget", [])).toBeUndefined();
+    expect(decodeProjectKey("/srv/old/acme/widget", known)).toBe("acme/widget");
+    expect(decodeProjectKey("%2Fsrv%2Fold%2Fsolo%2Funiquerepo%2Fsrc", known)).toBe("solo/uniquerepo");
+  });
+
+  test("the tracker resolves a legacy cwd only when it knows the labels", () => {
+    const line = JSON.stringify({ type: "user", cwd: "/srv/old/acme/widget/src" });
+    const without = new TranscriptProjectTracker();
+    without.observeLine(line);
+    expect(without.resolve()).toBeUndefined();
+    const withKnown = new TranscriptProjectTracker(known);
+    withKnown.observeLine(line);
+    expect(withKnown.resolve()).toBe("acme/widget");
+  });
+});
+
+describe("item 3: setAppDefaultProject", () => {
+  const app: GatewayApp = {
+    name: "svc-claude",
+    owner: "o",
+    namespace: "ns",
+    provider: "claude",
+    style: "anthropic",
+    target: { kind: "pool" },
+    state: "active",
+    createdAt: "2026-12-01T00:00:00.000Z",
+  };
+
+  test("memory store: false for a missing app; revoked app keeps its state", async () => {
+    const s = new MemoryGatewayStore();
+    expect(await s.setAppDefaultProject("nope", "acme/widget")).toBe(false);
+    await s.createApp(app);
+    await s.revokeApp(app.name);
+    expect(await s.setAppDefaultProject(app.name, "acme/widget")).toBe(true);
+    expect(await s.getApp(app.name)).toMatchObject({ state: "revoked", defaultProject: "acme/widget" });
+    expect(await s.setAppDefaultProject(app.name, null)).toBe(true);
+    expect((await s.getApp(app.name))?.defaultProject).toBeUndefined();
+  });
+
+  test("pg store: updates only default_project, rewinds on change only, notifies, false when missing", async () => {
+    let stored: string | null = null;
+    let exists = true;
+    const rewinds: string[] = [];
+    const notified: string[] = [];
+    const updates: string[] = [];
+    const { sql } = mockSql((text, values) => {
+      if (text.includes("SELECT default_project FROM gateway_apps")) return exists ? [{ default_project: stored }] : [];
+      if (text.includes("UPDATE gateway_apps SET default_project")) {
+        updates.push(text);
+        stored = values[0] as string | null;
+        return [];
+      }
+      if (text.includes("UPDATE gateway_usage_projects_state")) {
+        rewinds.push(String(values[0]));
+        return [];
+      }
+      if (text.includes("pg_notify")) notified.push(String(values[1] ?? values[0]));
+      return [];
+    });
+    const pg = new PgGatewayStore("postgres://localhost/test", { sql });
+    expect(await pg.setAppDefaultProject("svc-claude", "acme/widget")).toBe(true);
+    expect(rewinds).toEqual(["svc-claude"]);
+    expect(await pg.setAppDefaultProject("svc-claude", "acme/widget")).toBe(true);
+    expect(rewinds).toEqual(["svc-claude"]);
+    expect(await pg.setAppDefaultProject("svc-claude", null)).toBe(true);
+    expect(rewinds).toEqual(["svc-claude", "svc-claude"]);
+    // The statement never writes `state`.
+    for (const u of updates) expect(u).not.toContain("state");
+    expect(notified.length).toBe(3);
+    exists = false;
+    expect(await pg.setAppDefaultProject("gone", "acme/widget")).toBe(false);
+    expect(notified.length).toBe(3);
+  });
+
+  describe("admin PATCH /apps/:name/default-project", () => {
+    const setup = async () => {
+      const store = new CachedGatewayStore(new MemoryGatewayStore());
+      await store.warm();
+      const admin = createAdminApp({ store, adminToken: ADMIN, now: () => new Date("2026-12-10T00:00:00.000Z") });
+      const call = (path: string, init: RequestInit = {}) =>
+        admin.request(`http://admin.test${path}`, { ...init, headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" } });
+      return { store, call };
+    };
+    const create = (call: Awaited<ReturnType<typeof setup>>["call"], name: string) =>
+      call(`/apps/${name}`, { method: "PUT", body: JSON.stringify({ owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" } }) });
+
+    test("sets, normalises and clears the label; 404 for a missing app; 400 for a bad label", async () => {
+      const { store, call } = await setup();
+      expect((await create(call, "web")).status).toBe(201);
+      const set = await call("/apps/web/default-project", { method: "PATCH", body: JSON.stringify({ defaultProject: "Acme/Widget" }) });
+      expect(set.status).toBe(200);
+      expect(((await set.json()) as { defaultProject?: string }).defaultProject).toBe("acme/widget");
+      expect((await call("/apps/web/default-project", { method: "PATCH", body: JSON.stringify({ defaultProject: "not a label" }) })).status).toBe(400);
+      expect((await call("/apps/web/default-project", { method: "PATCH", body: JSON.stringify({}) })).status).toBe(400);
+      expect((await call("/apps/missing/default-project", { method: "PATCH", body: JSON.stringify({ defaultProject: "acme/widget" }) })).status).toBe(404);
+      const cleared = await call("/apps/web/default-project", { method: "PATCH", body: JSON.stringify({ defaultProject: null }) });
+      expect(((await cleared.json()) as { defaultProject?: string }).defaultProject).toBeUndefined();
+      store.stop();
+    });
+
+    test("a revoked app takes the update and stays revoked", async () => {
+      const { store, call } = await setup();
+      await create(call, "old");
+      expect((await call("/apps/old/revoke", { method: "POST" })).status).toBe(200);
+      const res = await call("/apps/old/default-project", { method: "PATCH", body: JSON.stringify({ defaultProject: "acme/widget" }) });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ state: "revoked", defaultProject: "acme/widget" });
+      // A full PUT still refuses a revoked app.
+      expect((await create(call, "old")).status).toBe(409);
+      store.stop();
+    });
+
+    test("needs the admin token", async () => {
+      const { store } = await setup();
+      const admin = createAdminApp({ store, adminToken: ADMIN, now: () => new Date() });
+      const res = await admin.request("http://admin.test/apps/web/default-project", { method: "PATCH", body: "{}" });
+      expect(res.status).toBe(401);
+      store.stop();
+    });
+  });
+
+  describe("console PATCH /api/gateway/apps/:name/default-project", () => {
+    const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
+    const headers = { Host: "127.0.0.1:47129" };
+    const mutating = { ...headers, "X-AIS-Console": "1", "content-type": "application/json" };
+
+    test("reaches the seam, needs the console header and validates the body", async () => {
+      const seen: string[] = [];
+      const consoleApp = createApp({
+        ...base,
+        gatewayApps: { setDefaultProject: async (name, v) => (seen.push(`${name} ${JSON.stringify(v)}`), { name } as never) },
+      });
+      const url = "/api/gateway/apps/billing/default-project";
+      expect((await consoleApp.request(url, { method: "PATCH", headers: mutating, body: JSON.stringify({ defaultProject: "acme/widget" }) })).status).toBe(200);
+      expect((await consoleApp.request(url, { method: "PATCH", headers: mutating, body: JSON.stringify({ defaultProject: null }) })).status).toBe(200);
+      expect((await consoleApp.request(url, { method: "PATCH", headers, body: JSON.stringify({ defaultProject: null }) })).status).toBe(403);
+      expect((await consoleApp.request(url, { method: "PATCH", headers: mutating, body: JSON.stringify({ defaultProject: 5 }) })).status).toBe(400);
+      expect((await consoleApp.request(url, { method: "PATCH", headers: mutating, body: "{}" })).status).toBe(400);
+      expect(seen).toEqual(['billing "acme/widget"', "billing null"]);
+    });
+  });
+});
+
+describe("item 4: attribution diagnostics", () => {
+  test("reads bounded, read-only counts and cutoffs", async () => {
+    const buckets = Array.from({ length: DIAGNOSTICS_MAX_BUCKETS + 1 }, (_, i) => ({
+      month: "2026-11", source: i === 0 ? "tr" : "live", provider: "claude", identity: `id${i}`, app: "svc", requests: "2", cost: "1.5", tokens: "10",
+    }));
+    const { sql, texts } = mockSql((text) => {
+      if (text.includes("GROUP BY 1, 2, 3, 4, 5")) return buckets;
+      if (text.includes("GROUP BY 1, 2 ORDER BY 1 DESC")) return [{ month: "2026-11", source: "hh", requests: "4", cost: "2" }];
+      if (text.includes("FROM ais_transcript_file")) return [{ tool: "claude", has_project: false, stale: true, files: "7" }];
+      if (text.includes("gateway_usage_historical_file_state")) return [{ status: "skipped", error: "post_cutoff", files: "3" }];
+      if (text.includes("JOIN gateway_apps")) return [];
+      if (text.includes("GROUP BY provider, identity")) return [{ provider: "claude", identity: "id1", first_ts: new Date("2026-11-05T00:00:00.000Z") }];
+      return [];
+    });
+    const out = await readProjectsDiagnostics(sql, new Date("2026-12-10T00:00:00.000Z"));
+    expect(out.unattributedByMonthSource.length).toBe(DIAGNOSTICS_MAX_BUCKETS);
+    expect(out.unattributedTruncated).toBe(true);
+    expect(out.unattributedByMonthSource[0]).toMatchObject({ month: "2026-11", source: "tr", requests: 2, estCostUsd: 1.5, tokens: 10 });
+    expect(out.unattributedTotals).toEqual([{ month: "2026-11", source: "hh", requests: 4, estCostUsd: 2 }]);
+    expect(out.transcriptFileStats).toEqual([{ tool: "claude", hasProject: false, staleMetadata: true, files: 7 }]);
+    expect(out.historicalFileStateStats).toEqual([{ status: "skipped", error: "post_cutoff", files: 3 }]);
+    expect(out.liveCutoffs.identities).toEqual([{ provider: "claude", identity: "id1", cutoff: "2026-11-05T00:00:00.000Z" }]);
+    const all = texts.join("\n");
+    expect(all).toContain("historical_key LIKE 'tr:%'");
+    expect(all).toContain("historical_key LIKE 'hh:%'");
+    expect(all).toContain("ORDER BY cost DESC");
+    expect(all).not.toMatch(/\b(INSERT|DELETE|UPDATE)\b/u);
+  });
+
+  test("admin route answers 503 without a database and the console maps results", async () => {
+    const store = new CachedGatewayStore(new MemoryGatewayStore());
+    await store.warm();
+    const admin = createAdminApp({ store, adminToken: ADMIN, now: () => new Date() });
+    const res = await admin.request("http://admin.test/usage/projects/diagnostics", { headers: { authorization: `Bearer ${ADMIN}` } });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { code: string }).code).toBe("not_configured");
+    store.stop();
+
+    const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
+    const headers = { Host: "127.0.0.1:47129" };
+    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], liveCutoffs: { identities: [], pools: [] } };
+    const ok = createApp({ ...base, gatewayProjectsDiagnostics: async () => ({ configured: true, diagnostics }) });
+    const okRes = await ok.request("/api/usage/projects/diagnostics", { headers });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual(diagnostics);
+    const none = createApp({ ...base, gatewayProjectsDiagnostics: async () => ({ configured: false }) });
+    expect((await none.request("/api/usage/projects/diagnostics", { headers })).status).toBe(503);
+    expect((await createApp({ ...base, peerAddress: "203.0.113.9" }).request("/api/usage/projects/diagnostics", { headers })).status).toBe(401);
+  });
+});

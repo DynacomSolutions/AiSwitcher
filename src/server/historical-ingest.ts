@@ -151,14 +151,15 @@ export class ConsoleHistoricalIngestLoop {
     try {
       const res = await this.runBatch();
       this.batches += 1;
-      if (res.filesProcessed > 0 || res.eventsInserted > 0 || res.historyEventsInserted > 0) {
+      const backfilled = res.detectedProjectsBackfilled ?? 0;
+      if (res.filesProcessed > 0 || res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0) {
         this.info(
-          `historical-ingest: batch=${this.batches} files=${res.filesProcessed} rows=${res.eventsInserted} history=${res.historyEventsInserted} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
+          `historical-ingest: batch=${this.batches} files=${res.filesProcessed} rows=${res.eventsInserted} history=${res.historyEventsInserted}${backfilled > 0 ? ` backfilled=${backfilled}` : ""} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
         );
       }
       if (
         this.runProjectsRollup &&
-        (res.eventsInserted > 0 || res.historyEventsInserted > 0 || this.projectsBehind || this.batches === 1)
+        (res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0 || this.projectsBehind || this.batches === 1)
       ) {
         try {
           const rollup = await this.runProjectsRollup();

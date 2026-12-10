@@ -1551,6 +1551,16 @@ decrypts, and checks the plain length and hash before it decodes a line. A part 
 Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
 object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
 
+### Project attribution diagnostics and app default project
+
+- `GET /usage/projects/diagnostics` (gateway admin) and `GET /api/usage/projects/diagnostics` (console): read-only, bounded counts. They hold
+  `unattributedByMonthSource` (at most 100 buckets by month, source `tr`/`hh`/`live`, provider, identity and app, plus complete monthly
+  totals), `transcriptFileStats`, `historicalFileStateStats` and `liveCutoffs` (live cutoffs ignore `e2e-*` and `smoke-*` apps and
+  requests that are not `ok` or have no usage). They never hold a project name or a secret. `503` without a gateway database.
+- `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
+  body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
+  and rewinds the project rollup for that app when the value changes. `404` when the app does not exist, `400` for a bad label.
+
 ### Daily project rollup (gateway admin API)
 
 `GET /usage/projects/daily?from=&to=&provider=&identity=` on the gateway admin API (same bearer token as its siblings). It reads the daily

@@ -319,6 +319,19 @@ export async function updateGatewayApp(name: string, patch: GatewayAppPatch, dep
   }
 }
 
+/** Sets only the default project of an app (null clears it). Works on a revoked app and leaves its state alone. */
+export async function setGatewayAppDefaultProject(name: string, defaultProject: string | null, deps: GatewayAppsDeps = {}): Promise<GatewayAppDto> {
+  const admin = await adminFor(deps);
+  try {
+    const { json } = await admin.call("PATCH", `/apps/${checkName(name)}/default-project`, { defaultProject });
+    const app = mapGatewayApp(json, undefined, undefined);
+    if (!app) throw new HttpError(502, "gateway admin returned no app");
+    return app;
+  } catch (e) {
+    throw adminError(e);
+  }
+}
+
 /** Revokes an app: immediate and final. */
 export async function revokeGatewayApp(name: string, deps: GatewayAppsDeps = {}): Promise<{ app: string; state: "revoked" }> {
   const admin = await adminFor(deps);

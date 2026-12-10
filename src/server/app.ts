@@ -70,7 +70,7 @@ import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from ".
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
-import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, type GatewayProjectsView } from "./gateway-projects.ts";
+import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, loadGatewayProjectsDiagnostics, type GatewayProjectsDiagnosticsResult, type GatewayProjectsView } from "./gateway-projects.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
 import { isGatewayOnlyConsole, loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
@@ -178,6 +178,7 @@ export interface ConsoleAppDeps extends GuardDeps {
     update: (name: string, patch: gatewayApps.GatewayAppPatch) => Promise<gatewayApps.GatewayAppDto>;
     rotate: (name: string) => Promise<gatewayApps.GatewayRotateResult>;
     revoke: (name: string) => Promise<{ app: string; state: "revoked" }>;
+    setDefaultProject: (name: string, defaultProject: string | null) => Promise<gatewayApps.GatewayAppDto>;
   }>;
   /** Test seam for POST /api/gateway/apps/product; defaults to the gateway admin API. */
   gatewayProductApp?: (req: ProductAppRequest) => Promise<ProductAppResult>;
@@ -222,6 +223,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   env?: NodeJS.ProcessEnv;
   /** Test seam for the gateway project rollup read behind GET /api/usage/projects. */
   gatewayProjectsDaily?: () => Promise<GatewayProjectsView>;
+  /** Test seam for GET /api/usage/projects/diagnostics; defaults to the gateway admin API. */
+  gatewayProjectsDiagnostics?: () => Promise<GatewayProjectsDiagnosticsResult>;
   /** Test seam: the zone of the console's usage views. Default `usageBucketZone()`. */
   usageZone?: () => string;
   /** Test seam for GET /api/pools/usage. */
@@ -845,6 +848,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const patch = gatewayApps.parseGatewayAppPatch(await c.req.json().catch(() => undefined));
     return c.json(await (deps.gatewayApps?.update ?? ((n, p) => gatewayApps.updateGatewayApp(n, p)))(decodeSegment(c.req.param("name")), patch));
   });
+  // Metadata only: works on a revoked app too and never changes its state.
+  app.patch("/api/gateway/apps/:name/default-project", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    if (!body || typeof body !== "object" || Array.isArray(body) || !("defaultProject" in body)) throw new HttpError(400, "body must be { defaultProject: string | null }");
+    const value = (body as { defaultProject: unknown }).defaultProject;
+    if (value !== null && typeof value !== "string") throw new HttpError(400, "defaultProject must be a string or null");
+    return c.json(await (deps.gatewayApps?.setDefaultProject ?? ((n, v) => gatewayApps.setGatewayAppDefaultProject(n, v)))(decodeSegment(c.req.param("name")), value));
+  });
   app.post("/api/gateway/apps/:name/rotate", async (c) =>
     c.json(await (deps.gatewayApps?.rotate ?? ((n) => gatewayApps.rotateGatewayApp(n)))(decodeSegment(c.req.param("name")))),
   );
@@ -988,6 +999,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // Per-project usage. With a gateway admin (a cluster console) it comes from the ledger project rollup; on a host install it comes from the
   // collector's projects.json. Read only: this request never scans anything.
   app.get("/api/usage/projects", async (c) => c.json(await events.read("usage-projects")));
+  // Read-only counts that show where unattributed usage comes from (no project names, no secrets). 503 without a gateway database.
+  app.get("/api/usage/projects/diagnostics", async (c) => {
+    const got = await (deps.gatewayProjectsDiagnostics ?? (() => loadGatewayProjectsDiagnostics()))();
+    if (!got.configured) throw new HttpError(503, "project diagnostics need a configured gateway admin");
+    if (!got.diagnostics) throw new HttpError(got.outdated ? 503 : 502, got.error ?? "project diagnostics unavailable");
+    return c.json(got.diagnostics, 200, { "cache-control": "no-store" });
+  });
   // Day rows of the breakdown from the collector's daily rollups. A request reads rollup files only and never scans;
   // an identity with no rollup answers `building` and leaves one marker for the collector.
   const ledgerBodies = new Map<string, import("../cli/usage/breakdown-series.ts").BreakdownSeriesResponse>();

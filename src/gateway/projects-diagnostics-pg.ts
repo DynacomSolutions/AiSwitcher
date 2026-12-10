@@ -1,0 +1,75 @@
+import type { SQL } from "bun";
+import { loadLiveIdentityCutoffs, loadLivePoolCutoffs } from "./historical-ingest-pg.ts";
+import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
+import type { ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
+
+/** Most buckets of the unattributed list; the monthly totals stay complete. */
+export const DIAGNOSTICS_MAX_BUCKETS = 100;
+const MAX_CUTOFFS = 500;
+const STATEMENT_MS = 20_000;
+
+const num = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const source = (v: unknown): "tr" | "hh" | "live" => (v === "tr" || v === "hh" ? v : "live");
+
+// The source of a ledger row: its historical key prefix, else a live gateway request.
+const SOURCE_SQL = `CASE
+  WHEN app = 'historical-ingest' AND historical_key LIKE 'tr:%' THEN 'tr'
+  WHEN app = 'historical-ingest' AND historical_key LIKE 'hh:%' THEN 'hh'
+  ELSE 'live' END`;
+
+/** Bounded, read-only counts for finding unattributed usage. Runs in one read-only transaction with a statement timeout. */
+export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()): Promise<ProjectsDiagnostics> {
+  const parts = await sql.begin("READ ONLY", async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+    const buckets = (await tx.unsafe(
+      `SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM') AS month, ${SOURCE_SQL} AS source, provider, identity, app,
+              count(*) AS requests, COALESCE(sum(est_cost_usd), 0) AS cost,
+              COALESCE(sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tokens
+       FROM gateway_usage WHERE COALESCE(project, '') = ''
+       GROUP BY 1, 2, 3, 4, 5
+       ORDER BY cost DESC, requests DESC
+       LIMIT ${DIAGNOSTICS_MAX_BUCKETS + 1}`,
+    )) as Array<Record<string, unknown>>;
+    const totals = (await tx.unsafe(
+      `SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM') AS month, ${SOURCE_SQL} AS source,
+              count(*) AS requests, COALESCE(sum(est_cost_usd), 0) AS cost
+       FROM gateway_usage WHERE COALESCE(project, '') = ''
+       GROUP BY 1, 2 ORDER BY 1 DESC, 2`,
+    )) as Array<Record<string, unknown>>;
+    const files = (await tx`
+      SELECT tool, COALESCE(detected_project, '') <> '' AS has_project, metadata_version < ${TRANSCRIPT_METADATA_VERSION} AS stale, count(*) AS files
+      FROM ais_transcript_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
+    const states = (await tx`
+      SELECT status, error, count(*) AS files
+      FROM gateway_usage_historical_file_state GROUP BY 1, 2 ORDER BY 1, 2`) as Array<Record<string, unknown>>;
+    return { buckets, totals, files, states };
+  });
+
+  const identityCutoffs = await loadLiveIdentityCutoffs(sql, STATEMENT_MS);
+  const poolCutoffs = await loadLivePoolCutoffs(sql, identityCutoffs, STATEMENT_MS);
+  const iso = (ms: number): string => new Date(ms).toISOString();
+
+  const list: UnattributedBucket[] = parts.buckets.slice(0, DIAGNOSTICS_MAX_BUCKETS).map((r) => ({
+    month: String(r.month), source: source(r.source), provider: String(r.provider), identity: String(r.identity), app: String(r.app),
+    requests: num(r.requests), estCostUsd: num(r.cost), tokens: num(r.tokens),
+  }));
+  return {
+    generatedAt: now.toISOString(),
+    unattributedByMonthSource: list,
+    unattributedTruncated: parts.buckets.length > DIAGNOSTICS_MAX_BUCKETS,
+    unattributedTotals: parts.totals.map((r) => ({ month: String(r.month), source: source(r.source), requests: num(r.requests), estCostUsd: num(r.cost) })),
+    transcriptFileStats: parts.files.map((r) => ({ tool: String(r.tool), hasProject: r.has_project === true, staleMetadata: r.stale === true, files: num(r.files) })),
+    historicalFileStateStats: parts.states.map((r) => ({ status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error), files: num(r.files) })),
+    liveCutoffs: {
+      identities: [...identityCutoffs]
+        .filter(([, ms]) => Number.isFinite(ms))
+        .slice(0, MAX_CUTOFFS)
+        .map(([key, ms]) => {
+          const [provider = "", identity = ""] = key.split("\u0000");
+          return { provider, identity, cutoff: iso(ms) };
+        })
+        .sort((a, b) => a.provider.localeCompare(b.provider) || a.identity.localeCompare(b.identity)),
+      pools: [...poolCutoffs].filter(([, ms]) => Number.isFinite(ms)).map(([provider, ms]) => ({ provider, cutoff: iso(ms) })).sort((a, b) => a.provider.localeCompare(b.provider)),
+    },
+  };
+}

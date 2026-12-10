@@ -1,7 +1,7 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
-import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
+import type { ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
@@ -226,6 +226,21 @@ export class CachedGatewayStore implements GatewayStore {
     if (!this.tokens.has(app.name)) this.tokens.set(app.name, []);
   }
 
+  async setAppDefaultProject(name: string, defaultProject: string | null): Promise<boolean> {
+    const found = await this.inner.setAppDefaultProject(name, defaultProject);
+    if (!found) return false;
+    this.bump(name);
+    const cached = this.apps.get(name);
+    if (cached?.state === "revoked") {
+      // A revoked entry is final for reads, so patch only this metadata field in place.
+      const { defaultProject: _old, ...rest } = cached;
+      this.apps.set(name, defaultProject === null ? rest : { ...rest, defaultProject });
+    } else {
+      await this.refreshApp(name).catch(() => undefined);
+    }
+    return true;
+  }
+
   async createApp(app: GatewayApp): Promise<boolean> {
     if (this.apps.has(app.name)) return false;
     if (!(await this.inner.createApp(app))) {
@@ -365,6 +380,10 @@ export class CachedGatewayStore implements GatewayStore {
 
   rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult> {
     return this.inner.rollupProjectsDaily(zone, opts);
+  }
+
+  usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {
+    return this.inner.usageProjectsDiagnostics();
   }
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {
