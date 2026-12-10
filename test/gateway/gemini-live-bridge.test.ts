@@ -165,6 +165,7 @@ async function boot(
     setupTimeoutMs?: number;
     streamVoiceReadyGraceMs?: number;
     streamVoiceTurnIdleMs?: number;
+    streamVoiceEmptyTurnMs?: number;
   } = {},
 ) {
   await store.putApp({ ...geminiApp, ...over.app });
@@ -204,6 +205,7 @@ async function boot(
       setupTimeoutMs: over.setupTimeoutMs ?? 5_000,
       ...(over.streamVoiceReadyGraceMs !== undefined ? { streamVoiceReadyGraceMs: over.streamVoiceReadyGraceMs } : {}),
       ...(over.streamVoiceTurnIdleMs !== undefined ? { streamVoiceTurnIdleMs: over.streamVoiceTurnIdleMs } : {}),
+      ...(over.streamVoiceEmptyTurnMs !== undefined ? { streamVoiceEmptyTurnMs: over.streamVoiceEmptyTurnMs } : {}),
     },
   };
 
@@ -1803,7 +1805,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     ws.close();
   });
 
-  test("StreamVoice clears buffered turnComplete:false context on barge-in (clear_audio) and turn-end", async () => {
+  test("StreamVoice keeps buffered turnComplete:false context across barge-in (clear_audio) and turn-end", async () => {
     const token = { value: "" };
     const svRequests: Array<ReturnType<typeof decodeStreamVoiceRequest>> = [];
     let upstreamStream: ServerHttp2Stream | undefined;
@@ -1854,7 +1856,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     ws.send(JSON.stringify({ setup: { model: GEMINI_LIVE_NATIVE_VOICE_MODEL } }));
     await waitFor(() => received.some((m) => m.setupComplete !== undefined), "setupComplete");
 
-    // 1. Buffer context, then trigger barge-in via clear_audio.
+    // 1. Buffer context, then trigger barge-in via clear_audio. The context is kept, not dropped.
     ws.send(
       JSON.stringify({
         clientContent: {
@@ -1880,7 +1882,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     );
     await waitFor(() => svRequests.filter((r) => r.userTranscript !== undefined).length === 1, "first userTranscript");
     const firstTranscript = svRequests.filter((r) => r.userTranscript !== undefined)[0]!.userTranscript!.text;
-    expect(firstTranscript).toBe("Fresh round after barge-in");
+    expect(firstTranscript).toBe("[Peer]: stale barge-in context\nFresh round after barge-in");
 
     // 2. Start an assistant turn, buffer context mid-turn, then finish the turn via idle settle.
     upstreamStream!.write(
@@ -1918,8 +1920,93 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
     );
     await waitFor(() => svRequests.filter((r) => r.userTranscript !== undefined).length === 2, "second userTranscript");
     const secondTranscript = svRequests.filter((r) => r.userTranscript !== undefined)[1]!.userTranscript!.text;
-    expect(secondTranscript).toBe("Fresh round after turn-end");
+    expect(secondTranscript).toBe("[Peer]: stale turn-end context\nFresh round after turn-end");
 
+    ws.close();
+  });
+
+  test("StreamVoice emits turnComplete for a pending user turn that returns to LISTENING with no output", async () => {
+    const token = { value: "" };
+    const svRequests: Array<ReturnType<typeof decodeStreamVoiceRequest>> = [];
+    let upstreamStream: ServerHttp2Stream | undefined;
+    streamHandler = (stream) => {
+      upstreamStream = stream;
+      const splitter = new GrpcFrameSplitter();
+      let sentListening = false;
+      stream.on("data", (chunk: Buffer) => {
+        for (const frame of splitter.push(new Uint8Array(chunk))) {
+          const req = decodeStreamVoiceRequest(frame.payload);
+          svRequests.push(req);
+          if (req.setup && !sentListening) {
+            sentListening = true;
+            stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+            stream.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+          }
+        }
+      });
+      stream.on("end", () => {
+        if (!stream.closed && !stream.destroyed) stream.end();
+      });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    };
+
+    const g = await boot(token, { streamVoiceTurnIdleMs: 30, streamVoiceEmptyTurnMs: 40 });
+    const ws = await openWs(`ws://127.0.0.1:${g.port}/gem-live/v1beta/live`, {
+      "x-goog-api-key": token.value,
+    });
+    const received: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (ev) => {
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+    });
+    const isTurnComplete = (m: Record<string, unknown>) =>
+      (m.serverContent as { turnComplete?: boolean } | undefined)?.turnComplete === true;
+    const waitFor = (predicate: () => boolean, label: string): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 2_000);
+        const check = () => {
+          if (predicate()) {
+            clearTimeout(timer);
+            resolve();
+          } else {
+            setTimeout(check, 10);
+          }
+        };
+        check();
+      });
+
+    ws.send(JSON.stringify({ setup: { model: GEMINI_LIVE_NATIVE_VOICE_MODEL } }));
+    await waitFor(() => received.some((m) => m.setupComplete !== undefined), "setupComplete");
+
+    // No LISTENING status yet and no output: nothing completes the turn.
+    ws.send(
+      JSON.stringify({
+        clientContent: { turns: [{ role: "user", parts: [{ text: "Say something" }] }], turnComplete: true },
+      }),
+    );
+    await waitFor(() => svRequests.some((r) => r.userTranscript?.isFinal === true), "userTranscript");
+    await Bun.sleep(80);
+    expect(received.filter(isTurnComplete)).toHaveLength(0);
+
+    // Upstream returns to LISTENING with zero output: the bridge completes the empty turn once.
+    upstreamStream!.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+    await waitFor(() => received.some(isTurnComplete), "empty turnComplete");
+    await Bun.sleep(100);
+    expect(received.filter(isTurnComplete)).toHaveLength(1);
+
+    // A turn that does produce output completes through the normal idle settle only (no extra empty turn).
+    ws.send(
+      JSON.stringify({
+        clientContent: { turns: [{ role: "user", parts: [{ text: "Say more" }] }], turnComplete: true },
+      }),
+    );
+    await waitFor(() => svRequests.filter((r) => r.userTranscript?.isFinal === true).length === 2, "second userTranscript");
+    upstreamStream!.write(encodeGrpcFrame(encodeStreamVoiceResponse({ status: { state: STREAM_VOICE_STATE.LISTENING } })));
+    upstreamStream!.write(
+      encodeGrpcFrame(encodeStreamVoiceResponse({ voiceTranscript: { text: "Here is more", seq: 7, audioMs: 120 } })),
+    );
+    await waitFor(() => received.filter(isTurnComplete).length === 2, "output turnComplete");
+    await Bun.sleep(100);
+    expect(received.filter(isTurnComplete)).toHaveLength(2);
     ws.close();
   });
 

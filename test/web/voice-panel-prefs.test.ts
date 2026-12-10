@@ -61,6 +61,7 @@ describe("voice panel preferences store", () => {
       selectedEnvId: "env-local",
       selectedThreadId: "thread-123",
       micMode: "ptt" as const,
+      debugOpen: true,
     };
 
     saveVoicePanelPreferences(prefs, storage);
@@ -81,7 +82,20 @@ describe("voice panel preferences store", () => {
       selectedEnvId: "env-local",
       selectedThreadId: "thread-123",
       micMode: "ptt",
+      debugOpen: true,
     });
+  });
+
+  test("persists debugOpen, accepts the debug drawer tab and rejects malformed values", () => {
+    expect(DEFAULT_VOICE_PANEL_PREFS.debugOpen).toBe(false);
+    expect(sanitizeVoicePanelPreferences({ drawerTab: "debug" }).drawerTab).toBe("debug");
+    expect(sanitizeVoicePanelPreferences({ debugOpen: "yes" as unknown as boolean }).debugOpen).toBe(false);
+    expect(sanitizeVoicePanelPreferences({ debugOpen: true }).debugOpen).toBe(true);
+    const storage = createMemoryStorage();
+    saveVoicePanelPreferences({ ...DEFAULT_VOICE_PANEL_PREFS, drawerTab: "debug", debugOpen: true }, storage);
+    const loaded = loadVoicePanelPreferences(storage);
+    expect(loaded.drawerTab).toBe("debug");
+    expect(loaded.debugOpen).toBe(true);
   });
 
   test("validates and clamps panel widths and rejects malformed field values", () => {
@@ -111,6 +125,7 @@ describe("voice panel preferences store", () => {
       selectedEnvId: "env-a",
       selectedThreadId: "",
       micMode: DEFAULT_VOICE_PANEL_PREFS.micMode,
+      debugOpen: DEFAULT_VOICE_PANEL_PREFS.debugOpen,
     });
   });
 

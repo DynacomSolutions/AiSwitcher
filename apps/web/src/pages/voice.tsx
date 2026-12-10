@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowUp,
+  Bug,
   ExternalLink,
   Hand,
   MessageSquare,
@@ -20,6 +21,8 @@ import { toast } from "sonner";
 
 import { ProviderIcon } from "@/components/provider-icon";
 import { VoiceCallModal } from "@/features/voice/VoiceCallModal";
+import { VoiceDebugDrawer } from "@/features/voice/VoiceDebugDrawer";
+import { shouldHandleDebugShortcut } from "@/features/voice/voice-debug";
 import { validateA2UISurface } from "@/features/voice/a2ui";
 import type { A2UIActionPayload } from "@/features/voice/A2UISurface";
 import { isToolAccessSurfaceId } from "@/features/voice/tool-access";
@@ -139,8 +142,10 @@ export function VoicePage() {
     selectedEnvId,
     selectedThreadId,
     micMode,
+    debugOpen,
   } = panelPrefs;
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [debugEngine, setDebugEngine] = useState<VoiceRoomEngine | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
@@ -827,6 +832,7 @@ export function VoicePage() {
     });
     engine.setMicMode(panelPrefsRef.current.micMode);
     engineRef.current = engine;
+    setDebugEngine(engine);
     void (async () => {
       const checkpoint = await engine.syncCheckpointFromServer();
       if (!checkpoint || !Array.isArray(checkpoint.turns) || checkpoint.turns.length === 0) return;
@@ -859,8 +865,38 @@ export function VoicePage() {
     return () => {
       engine.disconnectAll();
       engineRef.current = null;
+      setDebugEngine(null);
     };
   }, []);
+
+  // Debug drawer: `?debug=1` opens it once on load. Shift+D toggles it (ignored while typing).
+  const toggleDebug = useCallback(() => {
+    const isMobile = typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
+    if (isMobile) {
+      // Phones share one full-screen drawer, so the debug view is a tab of that drawer.
+      const showing = mobileDrawerOpen && panelPrefsRef.current.drawerTab === "debug";
+      updatePanelPrefs(showing ? { drawerTab: "voice", debugOpen: false } : { drawerTab: "debug", debugOpen: true });
+      setMobileDrawerOpen(!showing);
+      return;
+    }
+    updatePanelPrefs({ debugOpen: !panelPrefsRef.current.debugOpen });
+  }, [mobileDrawerOpen, updatePanelPrefs]);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("debug") === "1") {
+      updatePanelPrefs({ debugOpen: true });
+    }
+  }, [updatePanelPrefs]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!shouldHandleDebugShortcut(event)) return;
+      event.preventDefault();
+      toggleDebug();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleDebug]);
 
   // Spacebar push-to-talk shortcut (works in PTT mode or temporarily unmutes in Open Mic mode;
   // releases cleanly on keyup or window blur; strictly ignored in editable inputs or open modals).
@@ -1862,6 +1898,23 @@ export function VoicePage() {
                   <span className="hidden @[680px]:inline">Interrupt</span>
                 </button>
               ) : null}
+
+              <button
+                type="button"
+                data-slot="voice-debug-toggle"
+                onClick={toggleDebug}
+                aria-label="Toggle live voice debug"
+                aria-pressed={debugOpen}
+                title="Live voice debug (Shift+D)"
+                className={cn(
+                  "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border text-xs transition @[540px]:h-10 @[540px]:w-10",
+                  debugOpen
+                    ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                    : "border-white/12 bg-white/6 text-zinc-300 hover:border-white/30 hover:bg-white/12 hover:text-white",
+                )}
+              >
+                <Bug className="size-4 shrink-0" aria-hidden />
+              </button>
             </div>
           </div>
         </footer>
@@ -2117,6 +2170,16 @@ export function VoicePage() {
         </aside>
       ) : null}
 
+      {/* Desktop live debug drawer (>= md). Phones use the "Debug" tab of the full-screen drawer below. */}
+      {debugOpen ? (
+        <aside
+          data-slot="voice-debug-panel"
+          className="fixed top-0 right-0 bottom-0 z-40 hidden w-[min(420px,100vw)] flex-col border-l border-white/10 bg-zinc-950/95 shadow-2xl backdrop-blur-2xl md:flex"
+        >
+          <VoiceDebugDrawer engine={debugEngine} onClose={() => updatePanelPrefs({ debugOpen: false })} />
+        </aside>
+      ) : null}
+
       {/* Full-screen mobile overlay drawer (< md) */}
       {mobileDrawerOpen ? (
         <aside
@@ -2145,6 +2208,16 @@ export function VoicePage() {
               >
                 T3 thread ({t3Messages.length})
               </button>
+              <button
+                type="button"
+                onClick={() => updatePanelPrefs({ drawerTab: "debug", debugOpen: true })}
+                className={cn(
+                  "rounded-md px-2.5 py-1.5 font-medium transition",
+                  drawerTab === "debug" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200",
+                )}
+              >
+                Debug
+              </button>
             </div>
             <button
               type="button"
@@ -2158,14 +2231,18 @@ export function VoicePage() {
           </div>
 
           {/* Mobile-accessible T3 thread selectors inside the full-screen drawer */}
-          {t3Configured ? (
+          {t3Configured && drawerTab !== "debug" ? (
             <div className="border-b border-white/10 px-4 py-3">
               <p className="mb-2 text-[11px] font-medium tracking-wide text-zinc-400 uppercase">Linked T3 thread</p>
               {renderT3Selectors(false)}
             </div>
           ) : null}
 
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+          {drawerTab === "debug" ? (
+            <VoiceDebugDrawer engine={debugEngine} className="pb-[env(safe-area-inset-bottom)]" />
+          ) : null}
+
+          <div className={cn("flex-1 space-y-2.5 overflow-y-auto p-4", drawerTab === "debug" && "hidden")}>
             {drawerTab === "t3" && t3EnvironmentErrors.length > 0 ? (
               <div
                 role="status"
@@ -2232,7 +2309,7 @@ export function VoicePage() {
           </div>
 
           {/* Voice room composer (voice tab) or T3 thread composer (t3 tab) with safe bottom padding on mobile */}
-          {drawerTab === "voice" ? (
+          {drawerTab === "debug" ? null : drawerTab === "voice" ? (
             <form
               onSubmit={handleVoiceChatSubmit}
               className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"

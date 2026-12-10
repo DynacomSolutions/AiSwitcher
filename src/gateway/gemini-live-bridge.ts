@@ -60,6 +60,12 @@ export const GEMINI_LIVE_STREAM_VOICE_READY_GRACE_MS = 250;
  * wire frame; `AudioTiming` reports per-chunk timing, not turn completion.
  */
 export const GEMINI_LIVE_STREAM_VOICE_TURN_IDLE_MS = 600;
+/**
+ * Settle window after `StreamVoice` returns to `LISTENING` while a user turn is pending and the
+ * assistant produced no output. When it elapses the bridge emits `serverContent.turnComplete` so a
+ * client that waits for the model never hangs on an empty turn.
+ */
+export const GEMINI_LIVE_STREAM_VOICE_EMPTY_TURN_MS = 1_200;
 /** Short in-memory hold recorded on gRPC 8 RESOURCE_EXHAUSTED for Gemini Live only. */
 export const GEMINI_LIVE_EXHAUSTED_HOLD_MS = 60_000;
 /** Max buffered client frames while awaiting upstream `setupComplete`. */
@@ -93,6 +99,8 @@ export interface GeminiLiveOptions {
   streamVoiceReadyGraceMs?: number;
   /** Override `StreamVoice` assistant turn idle settle window in milliseconds (default 600 ms). */
   streamVoiceTurnIdleMs?: number;
+  /** Override the empty-turn settle window after `LISTENING` in milliseconds (default 1200 ms). */
+  streamVoiceEmptyTurnMs?: number;
 }
 
 export interface GeminiLiveSocket {
@@ -151,6 +159,11 @@ export interface GeminiLiveSession {
   streamVoiceTurnSeq?: number;
   /** Active idle settle timer for emitting `turnComplete` on `StreamVoice` turns. */
   streamVoiceTurnTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * True from the moment a final user turn is flushed upstream until the assistant produces output
+   * or a `turnComplete` is emitted. Used to complete empty turns.
+   */
+  streamVoiceUserTurnPending: boolean;
   /** Last final `user_speech` emitted on `StreamVoice`, used to deduplicate repeats. */
   lastStreamVoiceUserSpeech?: { seq?: number; text: string };
   /** Buffered `clientContent` (`turnComplete: false`) context lines awaiting a final `StreamVoice` turn. */
@@ -496,6 +509,7 @@ function flushStreamVoiceUserTurn(frames: Uint8Array[], s: GeminiLiveSession, tu
     if (t) combinedParts.push(t);
   }
   if (combinedParts.length === 0) return;
+  s.streamVoiceUserTurnPending = true;
   frames.push(encodeGrpcFrame(encodeStreamVoiceUserTranscript(combinedParts.join("\n"), true)));
   // StreamVoice is audio-clocked: follow a final UserTranscript with a short 16 kHz PCM16
   // silence pulse so upstream always receives a mic_audio + mic_seq tick to commit the turn.
@@ -719,6 +733,7 @@ export function createGeminiLiveSession(
     lsCallMethods: [],
     logged: false,
     streamVoiceTurnActive: false,
+    streamVoiceUserTurnPending: false,
     pendingStreamVoiceContext: [],
   };
 }
@@ -983,7 +998,9 @@ function attemptUpstreamStream(
       clearStreamVoiceTurnTimer(s);
       s.streamVoiceTurnActive = false;
       s.streamVoiceTurnSeq = undefined;
-      s.pendingStreamVoiceContext.length = 0;
+      s.streamVoiceUserTurnPending = false;
+      // Buffered `turnComplete: false` context is NOT cleared: it holds the user's words and
+      // interruption notices that the next final turn must still carry.
       s.turns += 1;
       const msg = JSON.stringify({ serverContent: { turnComplete: true } });
       if (sendNow && established && !isClosed(s)) {
@@ -1004,6 +1021,23 @@ function attemptUpstreamStream(
         if (s.h2Stream !== stream || isClosed(s) || !established) return;
         flushStreamVoiceTurnComplete(true);
       }, idleMs);
+    };
+
+    const armEmptyTurnTimer = (): void => {
+      clearStreamVoiceTurnTimer(s);
+      const emptyMs = Math.max(0, s.options.streamVoiceEmptyTurnMs ?? GEMINI_LIVE_STREAM_VOICE_EMPTY_TURN_MS);
+      s.streamVoiceTurnTimer = setTimeout(() => {
+        s.streamVoiceTurnTimer = undefined;
+        if (s.h2Stream !== stream || isClosed(s) || !established) return;
+        if (!s.streamVoiceUserTurnPending || s.streamVoiceTurnActive) return;
+        s.streamVoiceUserTurnPending = false;
+        s.turns += 1;
+        try {
+          s.client?.send(JSON.stringify({ serverContent: { turnComplete: true } }));
+        } catch {
+          closeSession(s, 1011, "client send failed", "client_send_error");
+        }
+      }, emptyMs);
     };
 
     const attemptTimer = setTimeout(() => {
@@ -1223,12 +1257,14 @@ function attemptUpstreamStream(
             clearStreamVoiceTurnTimer(s);
             s.streamVoiceTurnActive = false;
             s.streamVoiceTurnSeq = undefined;
-            s.pendingStreamVoiceContext.length = 0;
+            // The `interrupted` frame is the boundary of the abandoned turn. Buffered context stays.
+            s.streamVoiceUserTurnPending = false;
             hasAssistantOutput = false;
             outMessages.push(JSON.stringify({ serverContent: { interrupted: true } }));
           }
           if (hasAssistantOutput) {
             s.streamVoiceTurnActive = true;
+            s.streamVoiceUserTurnPending = false;
             if (incomingSeq !== undefined) s.streamVoiceTurnSeq = incomingSeq;
           }
 
@@ -1275,6 +1311,13 @@ function attemptUpstreamStream(
             if (sv.status?.state === STREAM_VOICE_STATE.LISTENING && s.streamVoiceTurnActive) {
               flushStreamVoiceTurnComplete(true);
               if (isClosed(s)) return;
+            } else if (
+              sv.status?.state === STREAM_VOICE_STATE.LISTENING &&
+              s.streamVoiceUserTurnPending &&
+              !s.streamVoiceTurnActive
+            ) {
+              // Back to LISTENING with a pending user turn and no output: complete the empty turn.
+              armEmptyTurnTimer();
             }
             if (sv.status?.state === STREAM_VOICE_STATE.FAILED) {
               const reasonName = STREAM_VOICE_FAILURE_REASON_NAME[sv.status.failureReason] ?? "OTHER";
