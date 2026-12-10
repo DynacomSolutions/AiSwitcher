@@ -10,7 +10,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DataTable, FilterBar, MultiSelect } from "@/components/data";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { useUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
 import { useModelsDetailQuery, useModelsIndexQuery } from "@/hooks/queries";
 import {
   filterApps,
@@ -33,6 +33,9 @@ import {
 } from "@/lib/models-check";
 import type { ModelsCheckApp, ModelsCheckEntry, ModelsList, ModelsStage } from "@/types/api";
 
+/** Keys that stay out of the saved preferences (a detail filter). */
+const MODELS_NO_SAVE = ["app"] as const;
+
 /** `/models` lists every identity and pool. `/models/:id` opens one. The filters live in the query string and replace history. */
 export function ModelsPage() {
   const { id } = useParams<{ id: string }>();
@@ -42,7 +45,7 @@ export function ModelsPage() {
 const PROVIDER_OPTIONS = MODELS_PROVIDERS.map((p) => ({ value: p, label: MODELS_PROVIDER_LABELS[p] }));
 
 function useFilters() {
-  const [filters, update] = useUrlState(MODELS_SCHEMA, { canonical: true });
+  const [filters, update] = usePageFilters("models", MODELS_SCHEMA, { canonical: true, exclude: MODELS_NO_SAVE });
   const set = (patch: Partial<ModelsFilters>) => update(patch);
   const clear = () => update({ provider: [], diff: false, app: [] });
   return { filters, set, clear };

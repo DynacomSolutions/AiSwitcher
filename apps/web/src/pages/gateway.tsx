@@ -39,7 +39,7 @@ import {
   type AppRow,
   type GatewaySort,
 } from "@/features/gateway/model";
-import { useUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -47,6 +47,9 @@ import { qk, useGatewayAppsQuery } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import type { GatewayAppDto, GatewayAppPatch, GatewayRotateResult } from "@/types/api";
+
+/** Keys that stay out of the saved preferences (a search text). */
+const GATEWAY_NO_SAVE = ["q"] as const;
 
 /** A time when the ledger has one. Without one the text says what the source knows: no use in 7 days, or unknown. It never says "never". */
 function lastUseCell(lastUsedAt: string | undefined, usage7d: number | null) {
@@ -436,7 +439,7 @@ export function GatewayPage() {
   const { app: openApp } = useParams<{ app?: string }>();
   const navigate = useNavigate();
   const [search] = useSearchParams();
-  const [filters, setFilters] = useUrlState(gatewaySchema, { canonical: true });
+  const [filters, setFilters] = usePageFilters("gateway", gatewaySchema, { canonical: true, exclude: GATEWAY_NO_SAVE });
   const [pending, setPending] = useState<Pending>(null);
   const [rotated, setRotated] = useState<GatewayRotateResult | null>(null);
   const data = query.data;

@@ -6,9 +6,12 @@ import { BrowserRouter } from "react-router-dom";
 import { AppRoutes } from "@/App";
 import { Toaster } from "@/components/ui/sonner";
 import { installChunkReloadListener } from "@/lib/chunk-reload";
+import { loadFilterPreferences } from "@/lib/filter-preferences";
 import "./index.css";
 
 installChunkReloadListener();
+// Saved page filters: one read at boot. The local copy already shows the saved view while it loads.
+void loadFilterPreferences();
 
 const queryClient = new QueryClient({
   defaultOptions: {

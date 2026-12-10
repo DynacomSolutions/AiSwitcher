@@ -141,7 +141,8 @@ export class HoardKvClient {
     return r.kind === "found" ? r.value : undefined;
   }
 
-  async putJson(key: string, value: unknown, ttlSeconds: number): Promise<boolean> {
+  /** Stores a JSON value. With `ttlSeconds` omitted the key is durable: no `expiration_ttl` is sent, so it never expires. */
+  async putJson(key: string, value: unknown, ttlSeconds?: number): Promise<boolean> {
     try {
       const res = await this.fetchImpl(this.valueUrl(key, ttlSeconds), {
         method: "PUT",
