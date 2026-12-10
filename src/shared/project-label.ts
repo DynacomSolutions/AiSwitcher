@@ -20,7 +20,9 @@ const ORG_SEGMENT = "(?!\\.)[A-Za-z0-9._-]{1,100}";
 const REPO_SEGMENT = "(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98})";
 const SHAPE = new RegExp(`^${ORG_SEGMENT}(?:/${ORG_SEGMENT})?/${REPO_SEGMENT}$`);
 const GARBAGE_REPO_SUFFIX = /\.(?:md|txt|patch|tf|git)$/u;
-const INTERNAL_DOT_REPOS = new Set([".git", ".data", ".claude", ".agents"]);
+const INTERNAL_DOT_REPOS = new Set([".git", ".data", ".claude", ".agents", ".base", ".worktrees", "node_modules"]);
+// A host or registry name (`registry.example.invalid/image`) is not an owner: owners hold no dot.
+const HOST_LIKE_ORG = /\./u;
 
 /** The lower-case label when `value` has the shape `org/repo` (2 to 3 segments), else undefined. */
 export function validProjectLabel(value: unknown): string | undefined {
@@ -30,7 +32,8 @@ export function validProjectLabel(value: unknown): string | undefined {
   const parts = text.split("/");
   const repo = parts[parts.length - 1]!.toLowerCase();
   if (
-    parts.some((part) => part === "..") ||
+    parts.some((part) => part === ".." || part === "node_modules") ||
+    HOST_LIKE_ORG.test(parts[0]!) ||
     repo.endsWith("-") ||
     GARBAGE_REPO_SUFFIX.test(repo) ||
     INTERNAL_DOT_REPOS.has(repo)
