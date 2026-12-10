@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
-import { extractHistoricalHistoryEvents, extractHistoricalTranscriptEvents } from "../../src/gateway/historical-ingest.ts";
+import {
+  deriveSessionIdentity,
+  deriveSessionProjectKey,
+  extractHistoricalHistoryEvents,
+  extractHistoricalTranscriptEvents,
+} from "../../src/gateway/historical-ingest.ts";
+import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import {
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
@@ -191,6 +197,14 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     cwd?: string | null;
     identity?: string | null;
     liveFirstTs?: string;
+    root?: string | null;
+    relPath?: string | null;
+    pool?: string | null;
+    /** Added to the stored `object_bytes` of the second part (a truncated or padded object). */
+    objectBytesDelta?: number;
+    /** Flips one byte inside the second stored object (same length: only age can notice). */
+    flipSecondObject?: boolean;
+    wrongKey?: boolean;
   }
 
   async function harness(over: HarnessOptions) {
@@ -201,13 +215,16 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     const ledger: Ledger = { keys: new Map(), state: new Map(), rewound: null, historyStateDeleted: 0, cutoffScans: 0, objectReads: 0 };
     for (const k of over.preseedKeys ?? []) ledger.keys.set(k, { project: null });
     const { sql } = mockSql((text, values) => {
-      if (text.includes("WITH direct_cutoffs")) return [{ count: 0 }];
+      if (text.includes("post_cutoff_candidates")) return [];
       if (text.includes("FROM ais_session_file f")) {
         if (ledger.state.has("7")) return [];
         return [{
           id: "7",
           kind: "claude",
           identity: over.identity === undefined ? IDENTITY : over.identity,
+          root: over.root === undefined ? null : over.root,
+          rel_path: over.relPath === undefined ? null : over.relPath,
+          pool: over.pool === undefined ? null : over.pool,
           session_ref: SESSION,
           generation: 0,
           committed_bytes: committed,
@@ -221,12 +238,12 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
         return [{ provider: "claude", identity: IDENTITY, first_ts: new Date(over.liveFirstTs ?? "2026-11-02T00:00:00Z"), is_pool_member: false }];
       }
       if (text.includes("FROM ais_session_part")) {
-        return rows.map((r) => ({
+        return rows.map((r, i) => ({
           file_id: "7",
           start_offset: r.startOffset,
           end_offset: r.endOffset,
           plain_bytes: r.plainBytes,
-          object_bytes: r.objectBytes,
+          object_bytes: r.objectBytes + (i === 1 ? (over.objectBytesDelta ?? 0) : 0),
           plain_sha256: r.plainSha256,
           object_key: r.objectKey,
         }));
@@ -258,10 +275,17 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     const counted = {
       read: async (key: string) => {
         ledger.objectReads += 1;
-        return objects.read(key);
+        const bytes = await objects.read(key);
+        if (over.flipSecondObject && key === rows[1]!.objectKey) {
+          const copy = new Uint8Array(bytes);
+          copy[Math.floor(copy.length / 2)]! ^= 0xff;
+          return copy;
+        }
+        return bytes;
       },
     };
-    return { sql, ledger, archive: { parts: counted, ageIdentity: keys.identity } };
+    const other = over.wrongKey ? (await makeKeys()).identity : keys.identity;
+    return { sql, ledger, archive: { parts: counted, ageIdentity: other } };
   }
 
   test("streams and decrypts parts, finds the project from cwd lines when the project column is NULL, and rewinds", async () => {
@@ -335,6 +359,80 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(res.eventsInserted).toBe(0);
     expect(h.ledger.objectReads).toBe(0);
     expect(h.ledger.state.get("7")).toEqual({ status: "skipped", error: "no_identity", events: 0 });
+  });
+
+  const REL = "projects/-srv-repositories-acme-org-ergon-repo/sess-synthetic-1.jsonl";
+
+  test("identity NULL in the row: derived from the root and deduplicated against the transcript archive", async () => {
+    const transcriptEvents = extractHistoricalTranscriptEvents({
+      tool: "claude",
+      identity: IDENTITY,
+      sessionId: SESSION,
+      projectKey: "_",
+      text: LINES.join("\n") + "\n",
+    });
+    const trKeys = transcriptEvents.map((e) => e.historicalKey!);
+    const h = await harness({
+      project: null,
+      startedAt: "2026-05-02T08:00:00Z",
+      identity: null,
+      root: "/srv/synthetic-home/.ais/identities/claude/acct-a",
+      relPath: REL,
+      preseedKeys: trKeys,
+    });
+    const res = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(res.eventsInserted).toBe(0);
+    expect(h.ledger.keys.size).toBe(2);
+    expect(h.ledger.state.get("7")).toEqual({ status: "done", error: null, events: 0 });
+  });
+
+  test("identity NULL and nothing preseeded: events insert under the derived identity key", async () => {
+    const h = await harness({ project: null, startedAt: "2026-05-02T08:00:00Z", identity: null, root: "/srv/synthetic-home/.claude-acct-a", relPath: REL });
+    const res = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(res.eventsInserted).toBe(2);
+    expect([...h.ledger.keys.keys()].every((k) => k.startsWith("tr:claude:acct-a:sess-synthetic-1:"))).toBe(true);
+  });
+
+  test("identity derivation matches classifyTranscript and handles pool and bare roots", () => {
+    const rel = "projects/-srv-repositories-acme-org-ergon-repo/sess-synthetic-1.jsonl";
+    const viaClassify = classifyTranscript(`claude/acct-a/${rel}`)!;
+    expect(deriveSessionIdentity({ kind: "claude", root: "/srv/h/.ais/identities/claude/acct-a", relPath: rel })).toBe(viaClassify.identity);
+    expect(deriveSessionIdentity({ kind: "claude", root: "/srv/h", relPath: `claude/acct-a/${rel}` })).toBe(viaClassify.identity);
+    expect(deriveSessionIdentity({ kind: "claude", root: "/srv/h/claude/acct-a.projects", relPath: "x/y.jsonl" })).toBe("acct-a");
+    expect(deriveSessionIdentity({ kind: "claude", root: "/srv/h/.claude-acct-a/projects", relPath: rel })).toBe("acct-a");
+    expect(deriveSessionIdentity({ kind: "codex", root: "/srv/h/.codex-acct-b", relPath: "sessions/2026/05/02/rollout-x.jsonl" })).toBe("acct-b");
+    expect(deriveSessionIdentity({ kind: "claude", root: "/data/pool", relPath: rel, pool: "swap" })).toBe("swap");
+    expect(deriveSessionIdentity({ kind: "claude", root: "/srv/h/.claude", relPath: rel })).toBe("default");
+    expect(deriveSessionIdentity({ kind: "claude", root: "/srv/h/.claude", relPath: rel, identity: " stored " })).toBe("stored");
+    expect(deriveSessionIdentity({ kind: "claude", root: "", relPath: rel })).toBeNull();
+    expect(deriveSessionProjectKey("claude", rel)).toBe(viaClassify.projectKey);
+    expect(deriveSessionProjectKey("claude", "claude/acct-a.projects/key/s.jsonl")).toBe("key");
+    expect(deriveSessionProjectKey("codex", "sessions/2026/05/02/rollout-x.jsonl")).toBe("_");
+  });
+
+  test("an underivable identity stays no_identity and is retried later, never dropped", async () => {
+    const h = await harness({ project: null, startedAt: "2026-05-02T08:00:00Z", identity: null, root: "", relPath: REL });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(h.ledger.state.get("7")).toEqual({ status: "skipped", error: "no_identity", events: 0 });
+    const { sql, texts } = mockSql(() => []);
+    await ingestHistoricalUsageBatch(sql, { sessionsArchive: { parts: new FakeObjects(), ageIdentity: "unused" } });
+    expect(texts.find((t) => t.includes("FROM ais_session_file f"))).toContain("s.error = 'no_identity'");
+  });
+
+  test("a truncated part is corrupt_part before decryption and does not abort the batch", async () => {
+    const h = await harness({ project: null, startedAt: "2026-05-02T08:00:00Z", objectBytesDelta: -5 });
+    const res = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(res.eventsInserted).toBe(0);
+    expect(h.ledger.state.get("7")).toEqual({ status: "skipped", error: "corrupt_part", events: 0 });
+  });
+
+  test("one undecryptable part is corrupt_part while other parts decrypt; a wrong key fails the pass", async () => {
+    const h = await harness({ project: null, startedAt: "2026-05-02T08:00:00Z", flipSecondObject: true });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(h.ledger.state.get("7")).toEqual({ status: "skipped", error: "corrupt_part", events: 0 });
+    const wrong = await harness({ project: null, startedAt: "2026-05-02T08:00:00Z", wrongKey: true });
+    await expect(ingestHistoricalUsageBatch(wrong.sql, { sessionsArchive: wrong.archive })).rejects.toThrow();
+    expect(wrong.ledger.state.size).toBe(0);
   });
 
   test("an idle tick (no candidate) never scans the ledger for cutoffs", async () => {
