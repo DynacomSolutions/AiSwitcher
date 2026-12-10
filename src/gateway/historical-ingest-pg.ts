@@ -131,7 +131,6 @@ export async function loadLiveIdentityCutoffs(sql: SQL, statementMs: number): Pr
       WHERE app <> ${HISTORICAL_INGEST_APP}
         AND app NOT LIKE 'e2e-%'
         AND app NOT LIKE 'smoke-%'
-        AND status = 'ok'
         AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
       GROUP BY provider, identity`) as CutoffRow[];
   });
@@ -341,7 +340,6 @@ export async function loadLivePoolCutoffs(
       WHERE u.app <> ${HISTORICAL_INGEST_APP}
         AND u.app NOT LIKE 'e2e-%'
         AND u.app NOT LIKE 'smoke-%'
-        AND u.status = 'ok'
         AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
         AND u.identity <> '-'
         AND a.target->>'kind' = 'pool'

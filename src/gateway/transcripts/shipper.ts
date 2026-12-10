@@ -3,7 +3,7 @@ import { stat, type FileHandle } from "node:fs/promises";
 import { projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
 import { metadataFromSystemText } from "../session-key.ts";
-import { decodeProjectKey, matchProjectFromLegacyCwd } from "../transcript-project.ts";
+import { buildKnownProjectIndex, decodeProjectKey, matchProjectFromLegacyCwd, type KnownProjectIndex } from "../transcript-project.ts";
 import { partObjectKey, walkTranscripts, type TranscriptFile } from "./classify.ts";
 import type { NodeProgress, PartRecord, TranscriptFileRow, TranscriptIndex } from "./index-store.ts";
 import { ObjectStoreError, type ObjectStore } from "./object-store.ts";
@@ -192,18 +192,18 @@ function unquoteArgValue(raw: unknown): string | undefined {
   return v.startsWith("/") ? v : undefined;
 }
 
-function projectFromStructuredEntry(obj: Record<string, unknown>, known?: readonly string[]): string | undefined {
+function projectFromStructuredEntry(obj: Record<string, unknown>, known?: KnownProjectIndex): string | undefined {
   for (const key of TRANSCRIPT_CWD_KEYS) {
     const val = obj[key];
     if (typeof val !== "string" || !val.startsWith("/")) continue;
     const cleaned = stripTrailingRepoPunctuation(val);
-    const p = validProjectLabel(projectFromCwd(cleaned)) ?? (known?.length ? matchProjectFromLegacyCwd(cleaned, known) : undefined);
+    const p = validProjectLabel(projectFromCwd(cleaned)) ?? (known?.size ? matchProjectFromLegacyCwd(cleaned, known) : undefined);
     if (p) return p;
   }
   if (typeof obj.project === "string") {
     const cleaned = stripTrailingRepoPunctuation(obj.project);
     const p = cleaned.startsWith("/")
-      ? (validProjectLabel(projectFromCwd(cleaned)) ?? (known?.length ? matchProjectFromLegacyCwd(cleaned, known) : undefined))
+      ? (validProjectLabel(projectFromCwd(cleaned)) ?? (known?.size ? matchProjectFromLegacyCwd(cleaned, known) : undefined))
       : validProjectLabel(cleaned);
     if (p) return p;
   }
@@ -350,13 +350,13 @@ function pickPlurality(
  */
 export class TranscriptProjectTracker {
   private directProject: string | undefined;
-  private readonly known: readonly string[];
+  private readonly known: KnownProjectIndex;
   private readonly toolCallCounts = new Map<string, number>();
   private readonly contentCounts = new Map<string, number>();
 
   /** `known` (`org/repo` labels) enables matching legacy working folders that `projectFromCwd` rejects. */
   constructor(known?: Iterable<string>) {
-    this.known = known ? [...known] : [];
+    this.known = buildKnownProjectIndex(known);
   }
 
   observeEntry(entry: Record<string, unknown>): TranscriptLineProjects {

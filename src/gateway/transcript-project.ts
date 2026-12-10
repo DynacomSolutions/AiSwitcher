@@ -18,40 +18,38 @@ import { validProjectLabel } from "../shared/project-label.ts";
  * The rules only choose the label of a request. They never add or drop a request, so the totals stay equal to the ledger.
  */
 
+/** Prebuilt set of normalised known `org/repo` labels. Build once with `buildKnownProjectIndex`, reuse for every line. */
+export type KnownProjectIndex = ReadonlySet<string>;
+const builtIndexes = new WeakSet<object>();
+
+export function buildKnownProjectIndex(known: Iterable<string> | undefined): KnownProjectIndex {
+  if (known && builtIndexes.has(known as object)) return known as KnownProjectIndex;
+  const labels = new Set<string>();
+  for (const raw of known ?? []) {
+    const norm = validProjectLabel(raw);
+    if (norm?.includes("/")) labels.add(norm);
+  }
+  builtIndexes.add(labels);
+  return labels;
+}
+
 /**
  * Matches a legacy working folder (one that `projectFromCwd` rejects) against the known `org/repo` labels.
- * First an exact consecutive `<org>/<repo>` segment pair, then a `<repo>` segment that only ONE known label owns.
+ * Only an exact consecutive `<org>/<repo>` path segment pair counts. A lone `<repo>` segment never matches.
  * Returns undefined when nothing, or more than one label, matches. Never uses a hardcoded name.
  */
 export function matchProjectFromLegacyCwd(cwd: string, known: Iterable<string>): string | undefined {
+  const labels = buildKnownProjectIndex(known);
+  if (labels.size === 0) return undefined;
   const segments = cwd
     .trim()
     .toLowerCase()
     .split(/[\\/]+/u)
     .filter((seg) => seg !== "");
-  if (segments.length === 0) return undefined;
-  const labels = new Set<string>();
-  for (const raw of known) {
-    const norm = validProjectLabel(raw);
-    if (norm && norm.includes("/")) labels.add(norm);
-  }
-  if (labels.size === 0) return undefined;
-  const pairs = new Set<string>();
-  for (let i = 0; i + 1 < segments.length; i++) pairs.add(`${segments[i]}/${segments[i + 1]}`);
-  const exact = [...labels].filter((label) => pairs.has(label));
-  if (exact.length === 1) return exact[0];
-  if (exact.length > 1) return undefined;
-  const segmentSet = new Set(segments);
-  const repoOwners = new Map<string, string[]>();
-  for (const label of labels) {
-    const repo = label.slice(label.indexOf("/") + 1);
-    const list = repoOwners.get(repo);
-    if (list) list.push(label);
-    else repoOwners.set(repo, [label]);
-  }
   const hits = new Set<string>();
-  for (const [repo, owners] of repoOwners) {
-    if (owners.length === 1 && segmentSet.has(repo)) hits.add(owners[0]!);
+  for (let i = 0; i + 1 < segments.length; i++) {
+    const pair = `${segments[i]}/${segments[i + 1]}`;
+    if (labels.has(pair)) hits.add(pair);
   }
   return hits.size === 1 ? [...hits][0] : undefined;
 }

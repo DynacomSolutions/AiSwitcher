@@ -1,6 +1,6 @@
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { decodeProjectKey, matchProjectFromLegacyCwd } from "./transcript-project.ts";
+import { buildKnownProjectIndex, decodeProjectKey, matchProjectFromLegacyCwd, type KnownProjectIndex } from "./transcript-project.ts";
 import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
 import {
   stripTrailingRepoPunctuation,
@@ -141,6 +141,17 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return undefined;
 }
 
+const knownIndexes = new WeakMap<object, KnownProjectIndex>();
+/** Builds the known-label index once per extractor input, not once per line. */
+function knownIndex(input: { knownProjects?: Iterable<string> }): KnownProjectIndex {
+  let idx = knownIndexes.get(input);
+  if (!idx) {
+    idx = buildKnownProjectIndex(input.knownProjects);
+    knownIndexes.set(input, idx);
+  }
+  return idx;
+}
+
 function projectFromCwdSafe(cwd: unknown, known?: Iterable<string>): string | null {
   if (typeof cwd !== "string" || cwd.trim() === "") return null;
   const cleaned = stripTrailingRepoPunctuation(cwd);
@@ -258,7 +269,7 @@ function createClaudeExtractor(
   }
   const recs: ClaudeRec[] = [];
   const byMessage = new Map<string, number>();
-  const tracker = new TranscriptProjectTracker(input.knownProjects);
+  const tracker = new TranscriptProjectTracker(knownIndex(input));
   let lastSeenProject: string | null = null;
   let fallbackIdx = 0;
 
@@ -299,7 +310,7 @@ function createClaudeExtractor(
       const reqId = typeof parsed.requestId === "string" ? parsed.requestId : "";
       const dedupeKey = messageId !== undefined ? `${messageId}:${reqId}` : undefined;
       const model = typeof msg?.model === "string" && msg.model.trim() !== "" ? msg.model.trim() : null;
-      const cwdProj = projectFromCwdSafe(parsed.cwd, input.knownProjects);
+      const cwdProj = projectFromCwdSafe(parsed.cwd, knownIndex(input));
       if (cwdProj) lastSeenProject = cwdProj;
       const turnProj = cwdProj ?? explicitProject ?? lineProj ?? lastSeenProject;
 
@@ -356,7 +367,7 @@ function createCodexExtractor(
 ): HistoricalTranscriptExtractor {
   const cutoff = effectiveCutoffMs(input, "codex");
   const out: HistoricalUsageEvent[] = [];
-  const tracker = new TranscriptProjectTracker(input.knownProjects);
+  const tracker = new TranscriptProjectTracker(knownIndex(input));
   let model: string | null = null;
   let cwdProject: string | null = null;
   let lastSeenProject: string | null = null;
@@ -389,12 +400,12 @@ function createCodexExtractor(
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
-        const p = projectFromCwdSafe(payload.cwd, input.knownProjects);
+        const p = projectFromCwdSafe(payload.cwd, knownIndex(input));
         if (p) cwdProject = p;
         return;
       }
       if (parsed.type === "turn_context") {
-        const p = projectFromCwdSafe(payload.cwd, input.knownProjects);
+        const p = projectFromCwdSafe(payload.cwd, knownIndex(input));
         if (p) cwdProject = p;
         if (typeof payload.model === "string" && payload.model.trim() !== "") model = payload.model.trim();
         return;
@@ -456,7 +467,7 @@ function createKimiExtractor(
   explicitProject: string | null,
 ): HistoricalTranscriptExtractor {
   const stepTracker = createKimiStepTracker();
-  const projectTracker = new TranscriptProjectTracker(input.knownProjects);
+  const projectTracker = new TranscriptProjectTracker(knownIndex(input));
   let model: string | null = "kimi-for-coding";
   let foundModel = false;
 
@@ -518,7 +529,7 @@ function createPiExtractor(
 ): HistoricalTranscriptExtractor {
   const out: HistoricalUsageEvent[] = [];
   const seen = new Set<string>();
-  const tracker = new TranscriptProjectTracker(input.knownProjects);
+  const tracker = new TranscriptProjectTracker(knownIndex(input));
   let lastSeenProject: string | null = null;
   let idx = 0;
 
@@ -603,7 +614,7 @@ function createGenericJsonlExtractor(
 ): HistoricalTranscriptExtractor {
   const cutoff = effectiveCutoffMs(input, provider);
   const out: HistoricalUsageEvent[] = [];
-  const tracker = new TranscriptProjectTracker(input.knownProjects);
+  const tracker = new TranscriptProjectTracker(knownIndex(input));
   let lastSeenProject: string | null = null;
   let idx = 0;
 
@@ -662,7 +673,7 @@ function createGenericJsonlExtractor(
         (typeof entry.model === "string" && entry.model.trim()) ||
         (typeof msg?.model === "string" && msg.model.trim()) ||
         null;
-      const cwdProj = projectFromCwdSafe(entry.cwd, input.knownProjects);
+      const cwdProj = projectFromCwdSafe(entry.cwd, knownIndex(input));
       if (cwdProj) lastSeenProject = cwdProj;
       const ev = makeEvent({
         tsMs,

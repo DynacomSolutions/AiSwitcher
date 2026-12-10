@@ -44,7 +44,6 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
   const FILTERS = [
     "NOT LIKE 'e2e-%'",
     "NOT LIKE 'smoke-%'",
-    "status = 'ok'",
     "input_tokens > 0 OR",
     "est_cost_usd > 0",
   ];
@@ -54,6 +53,7 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
     await loadLiveIdentityCutoffs(sql, 1000);
     const query = texts.find((t) => t.includes("FROM gateway_usage"))!;
     for (const f of FILTERS) expect(query).toContain(f);
+    expect(query).not.toContain("status = 'ok'");
   });
 
   test("the pool cutoff query carries every filter on the joined usage alias", async () => {
@@ -62,7 +62,7 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
     const query = texts.find((t) => t.includes("JOIN gateway_apps"))!;
     expect(query).toContain("u.app NOT LIKE 'e2e-%'");
     expect(query).toContain("u.app NOT LIKE 'smoke-%'");
-    expect(query).toContain("u.status = 'ok'");
+    expect(query).not.toContain("status = 'ok'");
     expect(query).toContain("u.est_cost_usd > 0");
   });
 
@@ -76,6 +76,8 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
     expect(mig).toContain("DELETE FROM gateway_usage_historical_file_state");
     expect(mig).toContain("status = 'skipped'");
     expect(mig).toContain("error = 'post_cutoff'");
+    expect(mig).toContain("status = 'done'");
+    expect(mig).toContain("last_event_at");
     expect(mig).toContain("UPDATE gateway_usage_projects_state");
     const pgSrc = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
     expect(pgSrc).toContain("0064_usage_historical_smoke_cutoff_reset");
@@ -131,9 +133,14 @@ describe("item 2: legacy cwd matching against known labels", () => {
     expect(matchProjectFromLegacyCwd("/srv/old/other/gadget", known)).toBe("other/gadget");
   });
 
-  test("a bare repo segment matches only when one known label owns that repo name", () => {
-    expect(matchProjectFromLegacyCwd("/srv/old/uniquerepo/lib", known)).toBe("solo/uniquerepo");
+  test("a lone repo segment never matches", () => {
+    const k = ["acme/app", "acme/docs", "acme/web", "solo/uniquerepo"];
+    expect(matchProjectFromLegacyCwd("/srv/old/uniquerepo/lib", known)).toBeUndefined();
     expect(matchProjectFromLegacyCwd("/srv/old/gadget/lib", known)).toBeUndefined();
+    expect(matchProjectFromLegacyCwd("/Users/alice/app", k)).toBeUndefined();
+    expect(matchProjectFromLegacyCwd("/tmp/scratch/app/x", k)).toBeUndefined();
+    expect(matchProjectFromLegacyCwd("/home/user/notes/docs", k)).toBeUndefined();
+    expect(matchProjectFromLegacyCwd("/home/user/projects/other/web/src", k)).toBeUndefined();
   });
 
   test("no match, no known labels, and two different exact matches give undefined", () => {
@@ -289,11 +296,10 @@ describe("item 3: setAppDefaultProject", () => {
 describe("item 4: attribution diagnostics", () => {
   test("reads bounded, read-only counts and cutoffs", async () => {
     const buckets = Array.from({ length: DIAGNOSTICS_MAX_BUCKETS + 1 }, (_, i) => ({
-      month: "2026-11", source: i === 0 ? "tr" : "live", provider: "claude", identity: `id${i}`, app: "svc", requests: "2", cost: "1.5", tokens: "10",
+      kind: "b", month: "2026-11", source: i === 0 ? "tr" : "live", provider: "claude", identity: `id${i}`, app: "svc", requests: "2", cost: "1.5", tokens: "10",
     }));
     const { sql, texts } = mockSql((text) => {
-      if (text.includes("GROUP BY 1, 2, 3, 4, 5")) return buckets;
-      if (text.includes("GROUP BY 1, 2 ORDER BY 1 DESC")) return [{ month: "2026-11", source: "hh", requests: "4", cost: "2" }];
+      if (text.includes("GROUP BY 1, 2, 3, 4, 5")) return [...buckets, { kind: "t", month: "2026-11", source: "hh", requests: "4", cost: "2" }];
       if (text.includes("FROM ais_transcript_file")) return [{ tool: "claude", has_project: false, stale: true, files: "7" }];
       if (text.includes("gateway_usage_historical_file_state")) return [{ status: "skipped", error: "post_cutoff", files: "3" }];
       if (text.includes("JOIN gateway_apps")) return [];
@@ -312,6 +318,8 @@ describe("item 4: attribution diagnostics", () => {
     expect(all).toContain("historical_key LIKE 'tr:%'");
     expect(all).toContain("historical_key LIKE 'hh:%'");
     expect(all).toContain("ORDER BY cost DESC");
+    expect(all).toContain("a.default_project");
+    expect(all.match(/WITH un AS/gu)?.length).toBe(1);
     expect(all).not.toMatch(/\b(INSERT|DELETE|UPDATE)\b/u);
   });
 
@@ -334,5 +342,29 @@ describe("item 4: attribution diagnostics", () => {
     const none = createApp({ ...base, gatewayProjectsDiagnostics: async () => ({ configured: false }) });
     expect((await none.request("/api/usage/projects/diagnostics", { headers })).status).toBe(503);
     expect((await createApp({ ...base, peerAddress: "203.0.113.9" }).request("/api/usage/projects/diagnostics", { headers })).status).toBe(401);
+  });
+});
+
+describe("cache store: revoked app keeps state but follows defaultProject", () => {
+  test("refreshApp patches defaultProject on a cached revoked app", async () => {
+    const inner = new MemoryGatewayStore();
+    const app: GatewayApp = {
+      name: "rev-claude", owner: "o", namespace: "ns", provider: "claude", style: "anthropic",
+      target: { kind: "pool" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    await inner.putApp(app);
+    await inner.revokeApp(app.name);
+    const store = new CachedGatewayStore(inner);
+    await store.warm();
+    expect((await store.getApp(app.name))?.defaultProject).toBeUndefined();
+    // Another replica changes the label in the shared store.
+    await inner.setAppDefaultProject(app.name, "acme/widget");
+    await store.refreshApp(app.name);
+    const got = await store.getApp(app.name);
+    expect(got?.state).toBe("revoked");
+    expect(got?.defaultProject).toBe("acme/widget");
+    await inner.setAppDefaultProject(app.name, null);
+    await store.refreshApp(app.name);
+    expect((await store.getApp(app.name))?.defaultProject).toBeUndefined();
   });
 });

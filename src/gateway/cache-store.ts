@@ -175,7 +175,16 @@ export class CachedGatewayStore implements GatewayStore {
 
   private applyRead(name: string, app: GatewayApp | undefined, tokens: TokenRecord[]): void {
     // Final: a cached revoked entry and its expiries stay, whatever this read says.
-    if (this.apps.get(name)?.state === "revoked") return;
+    const cached = this.apps.get(name);
+    if (cached?.state === "revoked") {
+      // Final for state and tokens, but defaultProject is metadata: follow the store so every replica agrees.
+      if (app) {
+        const { defaultProject: _old, ...rest } = cached;
+        this.apps.set(name, app.defaultProject === undefined || app.defaultProject === null ? rest : { ...rest, defaultProject: app.defaultProject });
+        this.version++;
+      }
+      return;
+    }
     if (app) {
       this.apps.set(name, app);
       this.tokens.set(name, tokens);
