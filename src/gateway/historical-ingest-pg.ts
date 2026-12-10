@@ -25,7 +25,7 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 6;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 7;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -337,17 +337,61 @@ export async function loadLivePoolCutoffs(
   const rows = await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     return (await tx`
-      SELECT u.provider, u.identity, min(u.ts) AS first_ts
-      FROM gateway_usage u
-      JOIN gateway_apps a ON a.name = u.app
-      WHERE u.app <> ${HISTORICAL_INGEST_APP}
-        AND u.app NOT LIKE 'e2e-%'
-        AND u.app NOT LIKE 'smoke-%'
-        AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
-        AND u.identity <> '-'
-        AND (CASE WHEN jsonb_typeof(a.target) = 'string' THEN (a.target #>> '{}')::jsonb ELSE a.target END)->>'kind' = 'pool'
-      GROUP BY u.provider, u.identity`) as CutoffRow[];
+      SELECT f.provider, f.identity, f.first_ts
+      FROM gateway_apps a
+      CROSS JOIN LATERAL (
+        SELECT u.provider, u.identity, u.ts AS first_ts
+        FROM gateway_usage u
+        WHERE u.app = a.name
+          AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+          AND u.identity <> '-'
+        ORDER BY u.ts ASC
+        LIMIT 1
+      ) f
+      WHERE a.name <> ${HISTORICAL_INGEST_APP}
+        AND a.name NOT LIKE 'e2e-%'
+        AND a.name NOT LIKE 'smoke-%'
+        AND (CASE WHEN jsonb_typeof(a.target) = 'string' THEN (a.target #>> '{}')::jsonb ELSE a.target END)->>'kind' = 'pool'`) as CutoffRow[];
   });
+  // Pool members whose own earlier direct traffic must survive: the lateral lookup only finds
+  // the first pool row per app, which may belong to a different member.
+  const pairProviders: string[] = [];
+  const pairIdentities: string[] = [];
+  for (const key of liveCutoffs.keys()) {
+    const [prov, ident] = key.split("\u0000");
+    if (prov && ident && ident !== "-") {
+      pairProviders.push(prov);
+      pairIdentities.push(ident);
+    }
+  }
+  const memberRows =
+    pairProviders.length === 0
+      ? []
+      : await sql.begin(async (tx) => {
+          await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+          return (await tx`
+            SELECT p.provider, p.identity
+            FROM unnest(${pairProviders}::text[], ${pairIdentities}::text[]) AS p(provider, identity)
+            WHERE EXISTS (
+              SELECT 1 FROM gateway_usage u
+              JOIN gateway_apps pa ON pa.name = u.app
+              WHERE u.provider = p.provider
+                AND u.identity = p.identity
+                AND pa.name <> ${HISTORICAL_INGEST_APP}
+                AND pa.name NOT LIKE 'e2e-%'
+                AND pa.name NOT LIKE 'smoke-%'
+                AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+                AND (CASE WHEN jsonb_typeof(pa.target) = 'string' THEN (pa.target #>> '{}')::jsonb ELSE pa.target END)->>'kind' = 'pool'
+              LIMIT 1)`) as { provider: string; identity: string }[];
+        });
+  for (const r of memberRows) {
+    const provider = canonicalGatewayProvider(r.provider);
+    if (!provider || explicitPoolMembers?.has(provider)) continue;
+    const ms = liveCutoffs.get(`${r.provider}\u0000${r.identity}`);
+    if (ms === undefined || !Number.isFinite(ms)) continue;
+    const prev = out.get(provider);
+    if (prev === undefined || ms < prev) out.set(provider, ms);
+  }
   for (const r of rows) {
     const provider = canonicalGatewayProvider(r.provider);
     if (!provider) continue;

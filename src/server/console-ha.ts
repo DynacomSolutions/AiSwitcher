@@ -200,6 +200,8 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/agents/export",
   "/api/agents/:id",
   "/api/voice/rooms/:roomId",
+  "/api/voice/rooms/:roomId/archives",
+  "/api/voice/rooms/:roomId/archives/:archiveId",
 ] as const;
 
 const readPaths = new RegExp(`^(?:${CONSOLE_HA_READ_ROUTES.map((route) => route.replace(/:\w+/g, "[^/]+")).join("|")})$`);
@@ -220,7 +222,7 @@ export function consoleHaRoute(method: string, path: string): boolean {
       /^\/api\/voice\/t3\/threads\/[^/]+\/send$/.test(path) ||
       path === "/api/voice/agents" ||
       path === "/api/agents" ||
-      /^\/api\/voice\/rooms\/[^/]+\/turns$/.test(path) ||
+      /^\/api\/voice\/rooms\/[^/]+\/(?:turns|archive)$/.test(path) ||
       path === "/api/voice/web/search" ||
       path === "/api/voice/web/fetch" ||
       path === "/api/voice/tools/invoke";
@@ -231,13 +233,16 @@ export function consoleHaRoute(method: string, path: string): boolean {
       (/^\/api\/agents\/[^/]+$/.test(path) && path !== "/api/agents/export")
     );
   }
-  if (method === "PATCH") return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path);
+  if (method === "PATCH") {
+    return /^\/api\/identities\/[^/]+\/[^/]+$/.test(path) || /^\/api\/voice\/rooms\/[^/]+\/archives\/[^/]+$/.test(path);
+  }
   return (
     method === "DELETE" &&
     (/^\/api\/identities\/[^/]+\/[^/]+(?:\/(?:directories|aliases))?$/.test(path) ||
       /^\/api\/voice\/agents\/[^/]+$/.test(path) ||
       (/^\/api\/agents\/[^/]+$/.test(path) && path !== "/api/agents/export") ||
-      /^\/api\/voice\/rooms\/[^/]+$/.test(path))
+      /^\/api\/voice\/rooms\/[^/]+$/.test(path) ||
+      /^\/api\/voice\/rooms\/[^/]+\/archives\/[^/]+$/.test(path))
   );
 }
 

@@ -1376,6 +1376,60 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     return c.json({ ok: true as const, cleared }, 200, noStore);
   });
 
+  app.post("/api/voice/rooms/:roomId/archive", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const raw = await c.req.json().catch(() => ({}));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const rawTitle = (raw as Record<string, unknown>).title;
+    if (rawTitle !== undefined && rawTitle !== null && typeof rawTitle !== "string") {
+      throw new HttpError(400, "invalid title");
+    }
+    const store = getRoomStore();
+    const result = await runRoomStoreOp(() =>
+      store.archiveRoom(roomId, { title: typeof rawTitle === "string" ? rawTitle : undefined }),
+    );
+    return c.json({ ok: true as const, archive: result.archive, room: result.checkpoint }, 200, noStore);
+  });
+
+  app.get("/api/voice/rooms/:roomId/archives", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const store = getRoomStore();
+    const archives = await runRoomStoreOp(() => store.listArchives(roomId));
+    return c.json({ archives, backend: store.backend }, 200, noStore);
+  });
+
+  app.get("/api/voice/rooms/:roomId/archives/:archiveId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const archiveId = c.req.param("archiveId");
+    const store = getRoomStore();
+    const archive = await runRoomStoreOp(() => store.getArchive(roomId, archiveId));
+    return c.json({ archive }, 200, noStore);
+  });
+
+  app.patch("/api/voice/rooms/:roomId/archives/:archiveId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const archiveId = c.req.param("archiveId");
+    const raw = await c.req.json().catch(() => undefined);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "request body must be a JSON object");
+    }
+    const store = getRoomStore();
+    const archive = await runRoomStoreOp(() =>
+      store.renameArchive(roomId, archiveId, (raw as Record<string, unknown>).title),
+    );
+    return c.json({ archive }, 200, noStore);
+  });
+
+  app.delete("/api/voice/rooms/:roomId/archives/:archiveId", async (c) => {
+    const roomId = validateVoiceRoomId(c.req.param("roomId"));
+    const archiveId = c.req.param("archiveId");
+    const store = getRoomStore();
+    const { deleted } = await runRoomStoreOp(() => store.deleteArchive(roomId, archiveId));
+    return c.json({ ok: true as const, deleted }, 200, noStore);
+  });
+
   const webDeps: VoiceWebDeps = {
     ...(deps.web?.fetch !== undefined
       ? { fetch: deps.web.fetch }

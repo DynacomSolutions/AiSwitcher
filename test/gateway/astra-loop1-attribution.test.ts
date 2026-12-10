@@ -59,15 +59,15 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
   test("the pool cutoff query carries every filter on the joined usage alias", async () => {
     const { sql, texts } = mockSql(() => []);
     await loadLivePoolCutoffs(sql, new Map(), 1000);
-    const query = texts.find((t) => t.includes("JOIN gateway_apps"))!;
-    expect(query).toContain("u.app NOT LIKE 'e2e-%'");
-    expect(query).toContain("u.app NOT LIKE 'smoke-%'");
+    const query = texts.find((t) => t.includes("FROM gateway_apps a"))!;
+    expect(query).toContain("a.name NOT LIKE 'e2e-%'");
+    expect(query).toContain("a.name NOT LIKE 'smoke-%'");
     expect(query).not.toContain("status = 'ok'");
     expect(query).toContain("u.est_cost_usd > 0");
   });
 
-  test("the reconcile version is 5 and the line limit is 16 MiB", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(6);
+  test("the reconcile version is 7 and the line limit is 16 MiB", () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(7);
     expect(HISTORICAL_INGEST_MAX_LINE_BYTES).toBe(16 * 1024 * 1024);
   });
 

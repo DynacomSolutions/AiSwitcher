@@ -155,7 +155,13 @@ const historyLength = () => page.eval<number>("history.length");
 const mainText = () => page.eval<string>("document.querySelector('main').innerText");
 
 /** Opens a route and waits until the log shows `count` rows, or any state when `count` is null. */
+/** The console saves page filters in localStorage. One browser profile serves every test of this file, so each navigation starts with an empty store. */
+async function freshStorage(): Promise<void> {
+  await page.send("Storage.clearDataForOrigin", { origin: base, storageTypes: "local_storage" });
+}
+
 async function open(path: string, count: number | null): Promise<void> {
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}${path}` });
   // Clear after the navigation starts, not before. The page that the last test left can still send one read until it unloads,
   // and that read would land in the list of this route. The new page needs its script first, so it cannot ask before this line.

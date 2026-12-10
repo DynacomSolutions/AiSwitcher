@@ -21,12 +21,15 @@ import {
   archiveParam, chatSegment, flipAfterSetAll, gatewayCount, isFolded, normaliseSessions, parseChatSegment, SESSION_DAY_OPTIONS, SESSION_DEFAULT_DAYS, type SessionDays, SESSIONS_SCHEMA, serverLists, sessionMatcher, singleServerValue, sourceCountText, windowDisabledReason, type ArchiveRef,
 } from "@/lib/sessions-view";
 import { expandSelection } from "@/lib/account-tree";
-import { useUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
 import { useArchiveSessionsQuery, useGatewaySessionsQuery, useIdentitiesQuery, useSessionTreeQuery, useStatusQuery } from "@/hooks/queries";
 import { autoIdentityColour } from "@/lib/colour";
 import { shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { SessionTreeNode, ToolSessionTree } from "@/types/api";
+
+/** Keys that stay out of the saved preferences (old keys and open rows). */
+const SESSIONS_NO_SAVE = ["tool", "show", "flip"] as const;
 
 const DAY_OPTIONS = SESSION_DAY_OPTIONS;
 
@@ -286,7 +289,7 @@ export function SessionsPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const routeLocation = useLocation();
-  const [raw, update] = useUrlState(SESSIONS_SCHEMA, { canonical: true });
+  const [raw, update] = usePageFilters("sessions", SESSIONS_SCHEMA, { canonical: true, exclude: SESSIONS_NO_SAVE });
   const state = useMemo(() => normaliseSessions(raw), [raw]);
   const { tree: accounts } = useAccountTree();
 

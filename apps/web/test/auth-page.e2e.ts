@@ -134,7 +134,13 @@ async function setViewport(width: number, height: number): Promise<void> {
 }
 
 /** Opens the Identities page and waits for one card per account. */
+/** The console saves page filters in localStorage. One browser profile serves every test of this file, so each navigation starts with an empty store. */
+async function freshStorage(): Promise<void> {
+  await page.send("Storage.clearDataForOrigin", { origin: base, storageTypes: "local_storage" });
+}
+
 async function openIdentities(search = "", rows = KEYS.length, path = "/identities"): Promise<void> {
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}${path}${search}` });
   await waitFor("account cards", 20_000, async () => (await page.eval<number>(`document.querySelectorAll('main [data-slot=card][data-key]').length`)) === rows);
   await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
@@ -143,6 +149,7 @@ async function openIdentities(search = "", rows = KEYS.length, path = "/identiti
 /** Opens the detail route of one account (a side sheet on a wide screen, a page on a phone) and waits for its login part. */
 async function openDetail(key: string): Promise<void> {
   const [tool, ...rest] = key.split("/");
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}/identities/${tool}/${rest.join("/")}` });
   await waitFor("the detail", 20_000, () => page.eval<boolean>(`!!document.querySelector('[data-slot=account-detail] [data-slot=login-section]:not([aria-busy])')`));
   await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
@@ -444,6 +451,7 @@ describe("Identities page while the renewal report is slow", () => {
     const grok: RenewalRow = gw("grok", "SYNTHETIC_FIXTURE-grok-renewal-only");
     const slow = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", { source: `(${slowRenewalStub.toString()})(${JSON.stringify({ ...REFRESH, rows: [...RENEWALS, grok] })}, 1500)` });
     try {
+      await freshStorage();
       await page.send("Page.navigate", { url: `${base}/identities?provider=grok` });
       // The auth probe answers at once. The renewal report is still 1.5 s away.
       await sleep(700);
@@ -466,13 +474,16 @@ describe("old Auth and Limits addresses", () => {
     // The browser keeps at most 50 entries, so `history.length` stops growing after a long run. Going back tells the same thing:
     // a redirect that pushed an entry would leave the old address behind the new one.
     await openIdentities("?q=marker", 0);
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/auth` });
     await waitFor("the redirect", 20_000, async () => (await rowKeys()).length === KEYS.length);
     expect(await pathAndSearch()).toBe("/identities");
     await page.eval("history.back()");
     await waitFor("the entry before", 10_000, async () => (await pathAndSearch()) === "/identities?q=marker");
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/auth` });
     await waitFor("the redirect again", 20_000, async () => (await rowKeys()).length === KEYS.length);
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/auth?tool=codex&state=attention&sort=identity&dir=desc` });
     await waitFor("the filtered cards", 20_000, async () => (await rowKeys()).length === 1);
     expect(await pathAndSearch()).toBe("/identities?provider=codex&sort=name&status=attention");
@@ -481,9 +492,11 @@ describe("old Auth and Limits addresses", () => {
 
   test("/limits and /limits/<provider> open Identities for that provider", async () => {
     await setViewport(1280, 900);
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/limits` });
     await waitFor("the redirect", 20_000, async () => (await rowKeys()).length === KEYS.length);
     expect(await pathAndSearch()).toBe("/identities");
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/limits/openai` });
     await waitFor("the codex cards", 20_000, async () => (await rowKeys()).length === 2);
     expect(await pathAndSearch()).toBe("/identities?provider=codex");
@@ -491,6 +504,7 @@ describe("old Auth and Limits addresses", () => {
 
   test("a pool link (a push notification) opens the pool page", async () => {
     await setViewport(1280, 900);
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/limits/pools/codex/SYNTHETIC_FIXTURE-pool?reset=1` });
     await waitFor("the pool page", 20_000, async () => (await page.eval<string>("location.pathname")) === "/identities/pools/codex/SYNTHETIC_FIXTURE-pool");
   }, 60_000);
@@ -507,6 +521,7 @@ describe("old Auth and Limits addresses", () => {
 
   test("on a phone the same address is a page of its own with a way back", async () => {
     await setViewport(390, 844);
+    await freshStorage();
     await page.send("Page.navigate", { url: `${base}/identities/codex/SYNTHETIC_FIXTURE-codex-healthy` });
     await waitFor("the detail page", 20_000, () => page.eval<boolean>(`!!document.querySelector('main [data-slot=account-detail]')`));
     expect(await page.eval<boolean>(`!document.querySelector('[data-slot=sheet-content]')`)).toBe(true);

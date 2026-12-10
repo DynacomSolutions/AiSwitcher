@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { loadLiveIdentityCutoffs, loadLivePoolCutoffs } from "./historical-ingest-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
-import type { ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
+import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
 
 /** Most buckets of the unattributed list; the monthly totals stay complete. */
 export const DIAGNOSTICS_MAX_BUCKETS = 100;
@@ -86,8 +86,16 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     return { buckets, totals, files, states, rolled, rolledTotals, trArchive, sessArchive };
   });
 
-  const identityCutoffs = await loadLiveIdentityCutoffs(sql, CUTOFF_MS);
-  const poolCutoffs = await loadLivePoolCutoffs(sql, identityCutoffs, CUTOFF_MS);
+  // A slow cutoff query must never discard the roll-up and archive parts above: report the failure in `liveCutoffs.error`.
+  let identityCutoffs = new Map<string, number>();
+  let poolCutoffs = new Map<GatewayProvider, number>();
+  let cutoffError: string | undefined;
+  try {
+    identityCutoffs = await loadLiveIdentityCutoffs(sql, CUTOFF_MS);
+    poolCutoffs = await loadLivePoolCutoffs(sql, identityCutoffs, CUTOFF_MS);
+  } catch (error) {
+    cutoffError = error instanceof Error ? error.message : String(error);
+  }
   const iso = (ms: number): string => new Date(ms).toISOString();
 
   const list: UnattributedBucket[] = parts.buckets.slice(0, DIAGNOSTICS_MAX_BUCKETS).map((r) => ({
@@ -122,6 +130,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
         })
         .sort((a, b) => a.provider.localeCompare(b.provider) || a.identity.localeCompare(b.identity)),
       pools: [...poolCutoffs].filter(([, ms]) => Number.isFinite(ms)).map(([provider, ms]) => ({ provider, cutoff: iso(ms) })).sort((a, b) => a.provider.localeCompare(b.provider)),
+      ...(cutoffError === undefined ? {} : { error: cutoffError }),
     },
   };
 }

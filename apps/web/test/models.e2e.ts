@@ -123,8 +123,14 @@ const mainText = () => page.eval<string>("document.querySelector('main').innerTe
 const tableRows = () => page.eval<string[]>(`[...document.querySelectorAll('main tbody tr')].filter(r => !r.closest('[data-slot=data-table-skeleton]')).map(r => r.innerText.replace(/\\s+/g, ' ').trim())`);
 const appCards = () => page.eval<string[]>(`[...document.querySelectorAll('main [data-app]')].map(c => c.getAttribute('data-app'))`);
 
+/** The console saves page filters in localStorage. One browser profile serves every test of this file, so each navigation starts with an empty store. */
+async function freshStorage(): Promise<void> {
+  await page.send("Storage.clearDataForOrigin", { origin: base, storageTypes: "local_storage" });
+}
+
 async function open(path: string, ready: () => Promise<unknown>): Promise<void> {
   requests.length = 0;
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}${path}` });
   await waitFor(`${path} to render`, 20_000, async () => ready());
   await sleep(150);

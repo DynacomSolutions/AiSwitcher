@@ -23,8 +23,12 @@ import {
 import { activeFilterCount, effectiveProviders } from "@/features/accounts/view";
 import { IdentityView, PoolsView, ProviderView, ViewSkeleton, type ViewProps } from "@/features/accounts/views";
 import { canAddGatewayIdentity } from "@/lib/gateway-identity";
-import { useUrlState, writeUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
+import { writeUrlState } from "@/lib/url-state";
 import type { GatewayOnlyTool, ToolName } from "@/types/api";
+
+/** Keys that stay out of the saved preferences (a search text). */
+const IDENTITIES_NO_SAVE = ["q"] as const;
 
 const VIEW_OPTIONS = ACCOUNT_VIEWS.map((value) => ({ value, label: ACCOUNT_VIEW_LABELS[value] }));
 const STATUS_OPTIONS: MultiOption[] = ACCOUNT_STATUSES.map((value) => ({ value, label: ACCOUNT_STATUS_LABELS[value] }));
@@ -45,7 +49,7 @@ export function IdentitiesPage() {
   const search = kept.size > 0 ? `?${kept.toString()}` : "";
   const navigate = useNavigate();
   const narrow = useIsNarrow();
-  const [state, setState] = useUrlState(accountsSchema, { canonical: true });
+  const [state, setState] = usePageFilters("identities", accountsSchema, { canonical: true, exclude: IDENTITIES_NO_SAVE });
   const data = useAccounts();
   const [creating, setCreating] = useState(false);
   const [adding, setAdding] = useState(false);

@@ -425,5 +425,7 @@ export interface ProjectsDiagnostics {
   liveCutoffs: {
     identities: Array<{ provider: string; identity: string; cutoff: string }>;
     pools: Array<{ provider: string; cutoff: string }>;
+    /** Set when a cutoff query failed or timed out; the other diagnostics parts stay intact. */
+    error?: string;
   };
 }

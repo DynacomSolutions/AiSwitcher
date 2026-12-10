@@ -6,6 +6,7 @@ import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { T3_QUOTA_PATH, registerT3QuotaAdmin } from "./admin-t3-quota.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
+import { registerUiPreferencesAdmin, type UiPreferencesKv } from "./admin-ui-preferences.ts";
 import { registerConsoleJobsAdmin } from "./admin-console-jobs.ts";
 import type { ConsoleJobStore } from "./console-jobs.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
@@ -63,6 +64,8 @@ export interface AdminDeps {
   store: GatewayStore;
   /** Reads behind every decision or answer. Defaults to `store`; the gateway passes the uncached database store, so a stale replica cache never decides. */
   readStore?: GatewayStore;
+  /** Durable KV behind GET and PATCH /ui-preferences (admin-ui-preferences.ts). Absent: the routes keep the preferences in memory only. */
+  uiPreferencesKv?: UiPreferencesKv;
   adminToken: string;
   now(): Date;
   /** The IANA zone the daily tool rollup cuts its days in (default UTC). Must equal the zone the console reads the usage cube in. */
@@ -455,6 +458,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
+  registerUiPreferencesAdmin(hono, deps.uiPreferencesKv, err);
   registerConsoleJobsAdmin(hono, () => deps.consoleJobs, { ...(deps.metrics ? { metrics: deps.metrics } : {}), now: () => deps.now().getTime() });
   registerSessionsRestore(hono, deps.sessionsRestore);
   registerSessionsAdmin(hono, deps.sessions, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));

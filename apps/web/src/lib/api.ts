@@ -62,6 +62,9 @@ import type {
   VoiceProviderId,
   VoiceRoomAppendTurnBody,
   VoiceRoomAppendTurnResponse,
+  VoiceRoomArchiveDto,
+  VoiceRoomArchiveMetaDto,
+  VoiceRoomArchiveResponse,
   VoiceRoomResponse,
   VoiceSessionResponse,
   VoiceT3CreateThreadResponse,
@@ -466,6 +469,27 @@ export const api = {
     request<{ ok: true; cleared?: boolean }>(`/api/voice/rooms/${encodeURIComponent(roomId)}`, {
       method: "DELETE",
     }),
+  archiveVoiceRoom: (roomId: string, body: { title?: string } = {}) =>
+    request<VoiceRoomArchiveResponse>(`/api/voice/rooms/${encodeURIComponent(roomId)}/archive`, {
+      method: "POST",
+      body,
+    }),
+  listVoiceRoomArchives: (roomId: string) =>
+    request<{ archives: VoiceRoomArchiveMetaDto[] }>(`/api/voice/rooms/${encodeURIComponent(roomId)}/archives`),
+  getVoiceRoomArchive: (roomId: string, archiveId: string) =>
+    request<{ archive: VoiceRoomArchiveDto }>(
+      `/api/voice/rooms/${encodeURIComponent(roomId)}/archives/${encodeURIComponent(archiveId)}`,
+    ),
+  renameVoiceRoomArchive: (roomId: string, archiveId: string, title: string) =>
+    request<{ archive: VoiceRoomArchiveMetaDto }>(
+      `/api/voice/rooms/${encodeURIComponent(roomId)}/archives/${encodeURIComponent(archiveId)}`,
+      { method: "PATCH", body: { title } },
+    ),
+  deleteVoiceRoomArchive: (roomId: string, archiveId: string) =>
+    request<{ ok: true; deleted: boolean }>(
+      `/api/voice/rooms/${encodeURIComponent(roomId)}/archives/${encodeURIComponent(archiveId)}`,
+      { method: "DELETE" },
+    ),
   voiceWebSearch: (body: VoiceWebSearchBody) =>
     request<VoiceWebSearchResponse>("/api/voice/web/search", { method: "POST", body }),
   voiceWebFetch: (body: VoiceWebFetchBody) =>

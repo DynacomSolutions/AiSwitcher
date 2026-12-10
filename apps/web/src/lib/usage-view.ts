@@ -42,8 +42,8 @@ export const USAGE_SCHEMA = {
   model: sortedListField(),
   app: sortedListField(),
   since: numberEnumField([7, 30, 90, 0] as const, 0),
-  g: enumField(GRANULARITIES, "day"),
-  metric: enumField(METRICS, "tokens"),
+  g: enumField(GRANULARITIES, "month"),
+  metric: enumField(METRICS, "cost"),
   from: dayField(),
   to: dayField(),
 };

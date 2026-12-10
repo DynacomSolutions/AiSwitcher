@@ -426,6 +426,18 @@ Every identity carries a session colour for the WebUI's tree/chat views:
 A malformed `colour` in the registry file is a load error (validated at
 read time); unknown extra fields around it are still preserved.
 
+### Page preferences
+
+`GET /api/preferences/filters` and `PATCH /api/preferences/filters` keep the saved filters and chart controls of the console pages.
+The answer is `{ "pages": { "<page>": { "<key>": string | number | boolean | null } } }`. `pages` is `{}` when nothing is saved.
+`PATCH` takes `{ "page": "usage", "filters": { "g": "month", "metric": "cost" } }`. It merges the keys into the page and answers all pages.
+`PATCH` needs the `X-AIS-Console: 1` header. A page key matches `^[a-z0-9_-]{1,40}$`. A filter key matches `^[A-Za-z0-9_.-]{1,40}$`.
+A value is a string (at most 1024 characters), a finite number, a boolean or null. A page holds at most 32 keys. The whole saved JSON is at most 64 KiB. A bad body answers 400.
+With a gateway admin, the console asks the gateway (`GET` and `PATCH /ui-preferences` behind the admin bearer). The gateway keeps one durable key, `ui-prefs:v1:filters`, in the HoardDB KV (no expiry; `HoardKvClient.putJson` omits `expiration_ttl` without a `ttlSeconds`).
+The gateway fails open: with no KV, or a KV that fails, it answers from an in-process copy. A `GET` that the gateway cannot answer gives `{ "pages": {} }`.
+Without a gateway admin, the console reads and writes `~/.ais/config/ui-preferences.json` (atomic rename, mode 0600).
+The web app stores the values in their URL text form. Precedence on a page: a key in the URL, then the saved value, then the page default. The web app also keeps a `localStorage` copy for the first render and sends `PATCH` after a short quiet time.
+
 ### Limits
 
 `GET /api/logs/resets` reads the reset log: one row for every reset attempt, manual or automatic, Claude or Codex.
@@ -1555,7 +1567,7 @@ object is missing or damaged, or a part failed its length or SHA-256 check (the 
 
 - `GET /usage/projects/diagnostics` (gateway admin) and `GET /api/usage/projects/diagnostics` (console): read-only, bounded counts. They hold
   `unattributedByMonthSource` (at most 100 buckets by month, source `tr`/`hh`/`live`, provider, identity and app, plus complete monthly
-  totals), `transcriptFileStats`, `historicalFileStateStats`, `postRollupUnattributed` (+ monthly totals, from the rolled-up table), `archiveCoverageByMonth` (transcript and session file counts by month, tool and project known) and `liveCutoffs` (live cutoffs ignore `e2e-*` and `smoke-*` apps and
+  totals), `transcriptFileStats`, `historicalFileStateStats`, `postRollupUnattributed` (+ monthly totals, from the rolled-up table), `archiveCoverageByMonth` (transcript and session file counts by month, tool and project known) and `liveCutoffs` (a failed or timed-out cutoff query sets `liveCutoffs.error` and never drops the other parts; live cutoffs ignore `e2e-*` and `smoke-*` apps and
   requests that are not `ok` or have no usage). They never hold a project name or a secret. `503` without a gateway database.
 - `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
   body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
@@ -1877,6 +1889,30 @@ Credential renewal (`AuthRefreshScheduler`, daemon-side; OAuth grants):
 | Route | Body | Effect |
 |---|---|---|
 | `POST /api/auth/refresh` | `{ tool, identity }` | runs that tool's refresher now and returns the updated row; failures never throw, they land in `lastError` |
+
+### Voice room archives
+
+Archived Voice chats keep a finished conversation out of the live agent context.
+Every mutating route needs `X-AIS-Console: 1`. Every answer sends `Cache-Control: no-store`.
+`:roomId` is the Voice room id (the page uses `default`). The console stores archives in
+Postgres (`voice_room_archives`) or in the local rooms file (`archives` array).
+
+- `POST /api/voice/rooms/<roomId>/archive` with optional `{ "title": string }`
+  (1 to 160 characters, default `Archive chat`). It copies the turns, summary and roster
+  into a new archive, then clears the active room. It answers
+  `{ ok: true, archive: ArchiveMeta | null, room: Checkpoint }`. The `room` is empty.
+  A room with no turns and no summary creates no archive (`archive: null`).
+- `GET /api/voice/rooms/<roomId>/archives` answers `{ archives: ArchiveMeta[], backend }`,
+  newest first, at most 100.
+- `GET /api/voice/rooms/<roomId>/archives/<archiveId>` answers `{ archive }` with `roster`
+  and `turns` added. A missing archive answers `404`.
+- `PATCH /api/voice/rooms/<roomId>/archives/<archiveId>` with `{ "title": string }`
+  renames the archive (trimmed, 1 to 160 characters). It answers `{ archive: ArchiveMeta }`.
+  An empty or long title answers `400`. A missing archive answers `404`.
+- `DELETE /api/voice/rooms/<roomId>/archives/<archiveId>` answers `{ ok: true, deleted }`.
+
+`ArchiveMeta` is `{ id, roomId, title, summary, turnCount, createdAt, updatedAt }`.
+The page shows archived turns read-only. It never sends them to a live agent.
 
 ### Files
 

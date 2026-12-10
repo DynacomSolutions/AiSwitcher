@@ -448,7 +448,13 @@ async function setViewport(width: number, height: number): Promise<void> {
   await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
 }
 
+/** The console saves page filters in localStorage. One browser profile serves every test, so each navigation starts without saved filters. Other keys (panel widths) stay: a test reloads to prove them. */
+async function freshStorage(): Promise<void> {
+  await page.eval(`(() => { try { localStorage.removeItem("ais_console_filter_prefs_v1"); } catch {} })()`).catch(() => undefined);
+}
+
 async function open(route: string): Promise<void> {
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}${route}` });
   await waitFor(`${route} to render`, 20_000, () => page.eval<boolean>("main_has_text()"));
   // Give data a bounded time to replace skeletons; a route that stays loading is still measured, in its loading state.
@@ -461,6 +467,7 @@ const DETAIL_TEXT = `(document.querySelector('${DETAIL}')?.innerText ?? '')`;
 
 /** Opens the detail route of one account and waits until its card has data. */
 async function openDetail(provider: string, identity: string): Promise<void> {
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}/identities/${provider}/${identity}` });
   await waitFor(`the detail of ${identity}`, 15_000, () => page.eval<boolean>(`!!document.querySelector('${DETAIL} [data-slot=limits-section]:not([aria-busy])')`));
   await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
