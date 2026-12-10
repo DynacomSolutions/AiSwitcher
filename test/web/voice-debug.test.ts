@@ -137,6 +137,28 @@ describe("voice debug redaction", () => {
     expect(serialised).toContain("bytes");
   });
 
+  test("redacts an object systemInstruction instead of storing prompt parts", () => {
+    const out = redactForDebug({
+      setup: { systemInstruction: { parts: [{ text: "TOP SECRET PROMPT TEXT" }] }, model: "m" },
+    });
+    expect(out).not.toContain("TOP SECRET PROMPT TEXT");
+    expect(out).toContain("omitted");
+    expect(out).toContain('"model":"m"');
+  });
+
+  test("getEventsSnapshot keeps young audio buckets and flushes aged ones", () => {
+    let now = 1_000;
+    const rec = new VoiceDebugRecorder({ now: () => now });
+    rec.audio("in", 64, { agent: "a1" });
+    now += 100;
+    expect(rec.getEventsSnapshot().filter((e) => e.kind === "audio")).toHaveLength(0);
+    now += 450;
+    expect(rec.getEventsSnapshot().filter((e) => e.kind === "audio")).toHaveLength(1);
+    rec.audio("in", 64, { agent: "a1" });
+    rec.flushAudioSummaries();
+    expect(rec.getEventsSnapshot().filter((e) => e.kind === "audio")).toHaveLength(2);
+  });
+
   test("redactForDebug hides secret keys, long base64 runs and nested secrets", () => {
     const text = redactForDebug({
       password: "hunter2-SYNTHETIC_FIXTURE",

@@ -136,6 +136,16 @@ function looksLikeSecretValue(value: string): boolean {
 
 function sanitize(value: unknown, key: string, depth: number): unknown {
   if (SECRET_KEY_RE.test(key)) return "[redacted]";
+  if (BULKY_KEY_RE.test(key) && value !== null && typeof value === "object") {
+    const size = Array.isArray(value) ? value.length : Object.keys(value as object).length;
+    let bytes = 0;
+    try {
+      bytes = JSON.stringify(value)?.length ?? 0;
+    } catch {
+      bytes = 0;
+    }
+    return `[omitted ${Array.isArray(value) ? "items" : "keys"}=${size} chars=${bytes}]`;
+  }
   if (typeof value === "string") {
     if (SDP_KEY_RE.test(key)) return `[sdp ${value.length} chars]`;
     if (AUDIO_KEY_RE.test(key)) return `[${base64ByteLength(value)} bytes]`;
@@ -370,6 +380,23 @@ export class VoiceDebugRecorder {
 
   getCounters(): VoiceDebugCounters {
     return { ...this.counters };
+  }
+
+  /**
+   * Returns the buffered events without flushing young audio buckets, so a 4 Hz read never splits
+   * a summary window. Buckets older than the coalesce window are flushed.
+   */
+  getEventsSnapshot(): VoiceDebugEvent[] {
+    const now = this.nowFn();
+    for (const [key, agg] of [...this.audioAgg.entries()]) {
+      if (now - agg.startedAt >= this.coalesceMs) this.flushAudioKey(key);
+    }
+    return this.events.slice();
+  }
+
+  /** Flushes every pending audio summary now. */
+  flushAudioSummaries(): void {
+    this.flushAudio(undefined);
   }
 
   /** Returns the buffered events, oldest first. Pending audio summaries are flushed first. */

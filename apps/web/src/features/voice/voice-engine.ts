@@ -343,6 +343,8 @@ interface AgentSession {
   queuedResponseCreate: Record<string, unknown> | null;
   /** Codex WebRTC: waiting for `output_audio_buffer.cleared` or `.stopped` after a clear. */
   awaitingAudioBufferClear: boolean;
+  /** Codex WebRTC: fallback timer that ends the audio buffer clear when no event arrives. */
+  audioBufferClearTimer: number | null;
   /** Gemini: drop model output until the provider sends `interrupted` or `turnComplete`. */
   discardUntilBoundary: boolean;
   discardBoundaryTimer: number | null;
@@ -470,6 +472,8 @@ export class VoiceRoomEngine {
   private floorLeaseHardTimer: number | null = null;
   private floorLeaseDeadlineMs: number | null = null;
   private floorLeaseHolderId: string | null = null;
+  /** Epoch ms when the current floor lease was granted. */
+  private floorLeaseGrantedAtMs = 0;
   private readonly floorLeaseIdleMs: number;
   private readonly floorLeaseHardCapMs: number;
   private readonly awaitFinalDispatchMs: number;
@@ -1035,7 +1039,7 @@ export class VoiceRoomEngine {
       },
       counters: this.debug.getCounters(),
       agents,
-      events: this.debug.getEvents(),
+      events: this.debug.getEventsSnapshot(),
     };
   }
 
@@ -1153,6 +1157,7 @@ export class VoiceRoomEngine {
     if (isNewGrant || this.floorLeaseHolderId !== holderId) {
       this.clearFloorLease();
       this.floorLeaseHolderId = holderId;
+      this.floorLeaseGrantedAtMs = Date.now();
       this.floorLeaseHardTimer = window.setTimeout(() => {
         this.floorLeaseHardTimer = null;
         this.onFloorLeaseExpired(holderId, "hard-cap");
@@ -1209,6 +1214,8 @@ export class VoiceRoomEngine {
   private forceReleaseFloor(holderId: string, reason: string): void {
     if (this.speakingAgentId !== holderId) return;
     const holder = this.sessions.get(holderId);
+    // A holder that already spoke has answered the turn. Only a silent holder hands the turn on.
+    const holderProducedOutput = holder !== undefined && holder.lastOutputChunkAt >= this.floorLeaseGrantedAtMs;
     const ageMs =
       this.activeSpeakerStartedAtMs !== null ? Math.max(0, this.nowFn() - this.activeSpeakerStartedAtMs) : null;
     this.debugEvent("floor-force-release", holderId, `reason=${reason}${ageMs !== null ? ` age=${ageMs}ms` : ""}`);
@@ -1242,7 +1249,9 @@ export class VoiceRoomEngine {
     this.spokenInCurrentRound.add(holderId);
     this.releaseFloor(holderId);
     this.syncTrackEnabled();
-    this.redispatchAfterForceRelease(holderId);
+    if (reason !== "hard-cap" && !holderProducedOutput) {
+      this.redispatchAfterForceRelease(holderId);
+    }
     this.emitSnapshot();
   }
 
@@ -1754,6 +1763,7 @@ export class VoiceRoomEngine {
       lastResponseCreatePayload: null,
       queuedResponseCreate: null,
       awaitingAudioBufferClear: false,
+      audioBufferClearTimer: null,
       discardUntilBoundary: false,
       discardBoundaryTimer: null,
       queuedGeminiTrigger: null,
@@ -2421,7 +2431,9 @@ export class VoiceRoomEngine {
     if (session.remoteGate) session.remoteGate.gain.value = 0;
     this.sendWire(session, { type: "output_audio_buffer.clear" });
     const gen = session.connectGen;
-    window.setTimeout(() => {
+    if (session.audioBufferClearTimer !== null) window.clearTimeout(session.audioBufferClearTimer);
+    session.audioBufferClearTimer = window.setTimeout(() => {
+      session.audioBufferClearTimer = null;
       if (session.closed || session.connectGen !== gen || !session.awaitingAudioBufferClear) return;
       this.finishAudioBufferClear(session, "fallback-timeout");
     }, this.webrtcSuppressSilenceMs);
@@ -2430,6 +2442,10 @@ export class VoiceRoomEngine {
   private finishAudioBufferClear(session: AgentSession, why: string): void {
     if (!session.awaitingAudioBufferClear) return;
     session.awaitingAudioBufferClear = false;
+    if (session.audioBufferClearTimer !== null) {
+      window.clearTimeout(session.audioBufferClearTimer);
+      session.audioBufferClearTimer = null;
+    }
     session.webrtcSilenceSince = 0;
     this.debugEvent("audio-buffer-cleared", session.agent.id, why);
     if (session.remoteGate) session.remoteGate.gain.value = 1;
@@ -2719,6 +2735,10 @@ export class VoiceRoomEngine {
     session.pendingResponseCreate = false;
     session.staleCreatesInFlight = 0;
     session.awaitingAudioBufferClear = false;
+    if (session.audioBufferClearTimer !== null) {
+      window.clearTimeout(session.audioBufferClearTimer);
+      session.audioBufferClearTimer = null;
+    }
     session.activeResponseId = null;
     session.cancelledResponseIds.clear();
     if (session.micTrack) {
@@ -5680,6 +5700,10 @@ export class VoiceRoomEngine {
       if (isStaleResponseEvent) {
         // The end of an old, cancelled response. It frees the provider, so a queued create may go now.
         this.debugCount("droppedChunks");
+        if (session.activeResponseId === null && !session.pendingResponseCreate) {
+          // A rejected create left the flag set and no live response will clear it.
+          session.hasActiveResponse = false;
+        }
         const queuedAfterStale = session.queuedResponseCreate;
         if (queuedAfterStale && !session.suppressedTurn && !this.userSpeaking && !this.pttPressed) {
           this.debugEvent("create-flush", session.agent.id, "after stale response end");

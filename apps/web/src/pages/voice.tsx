@@ -884,7 +884,13 @@ export function VoicePage() {
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("debug") === "1") {
-      updatePanelPrefs({ debugOpen: true });
+      const isMobile = window.matchMedia("(max-width: 767px)").matches;
+      if (isMobile) {
+        updatePanelPrefs({ debugOpen: true, drawerTab: "debug" });
+        setMobileDrawerOpen(true);
+      } else {
+        updatePanelPrefs({ debugOpen: true });
+      }
     }
   }, [updatePanelPrefs]);
 

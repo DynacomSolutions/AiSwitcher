@@ -440,6 +440,47 @@ describe("floor lease and forceReleaseFloor", () => {
   });
 });
 
+describe("forceReleaseFloor does not double-answer", () => {
+  async function userTurn(opts: EngineOptionsLike) {
+    const eve = slot("seat-eve", "Grok Eve", "grok");
+    const ara = slot("seat-ara", "Grok Ara", "grok");
+    const { engine, sockets } = await makeRoom([eve, ara], { userTurnDispatchDelayMs: 10, awaitFinalDispatchMs: 2_000, ...opts });
+    const [wsEve, wsAra] = sockets as [FakeWebSocket, FakeWebSocket];
+    wsEve.emitOpen();
+    wsAra.emitOpen();
+    wsEve.emitJson({ type: "input_audio_buffer.speech_started" });
+    wsEve.emitJson({ type: "input_audio_buffer.speech_stopped" });
+    wsEve.emitJson({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "What do you all think about tea?",
+    });
+    await Bun.sleep(25);
+    expect(engine.getSnapshot().speakingAgentId).toBe("seat-eve");
+    wsEve.emitJson({ type: "response.created", response: { id: "resp-eve-1" } });
+    return { engine, wsEve, wsAra };
+  }
+
+  test("an idle release after the holder produced output does not redispatch to the next agent", async () => {
+    const { engine, wsEve, wsAra } = await userTurn({ floorLeaseIdleMs: 80 });
+    wsEve.emitJson({ type: "response.output_audio_transcript.delta", delta: "Tea is ", response_id: "resp-eve-1" });
+    const araBefore = wsAra.sent.length;
+    await Bun.sleep(180);
+    expect(engine.getDebugSnapshot().counters.forcedReleases).toBeGreaterThanOrEqual(1);
+    expect(wsAra.sent.slice(araBefore).some((m) => m.type === "response.create")).toBe(false);
+    engine.disconnectAll();
+  });
+
+  test("a hard-cap release does not redispatch to the next agent", async () => {
+    const { engine, wsEve, wsAra } = await userTurn({ floorLeaseIdleMs: 5_000, floorLeaseHardCapMs: 120 });
+    const araBefore = wsAra.sent.length;
+    await Bun.sleep(200);
+    expect(engine.getDebugSnapshot().counters.forcedReleases).toBe(1);
+    expect(wsEve.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(wsAra.sent.slice(araBefore).some((m) => m.type === "response.create")).toBe(false);
+    engine.disconnectAll();
+  });
+});
+
 describe("exitThinking and suppressed-peer state reset", () => {
   test("exitThinking stops the watchdog, returns to listening and gives up a held floor", async () => {
     const zeph = slot("seat-zeph", "Zephyr", "gemini");
