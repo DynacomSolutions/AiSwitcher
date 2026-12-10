@@ -4,7 +4,10 @@ import {
   ingestHistoricalUsageBatch,
   type HistoricalIngestArchive,
   type HistoricalIngestResult,
+  type HistoricalSessionArchive,
 } from "../gateway/historical-ingest-pg.ts";
+import { S3PartSource } from "../gateway/sessions/part-reader.ts";
+import { sessionsReaderConfigFromEnv, type SessionsReaderConfig } from "./sessions-db/config.ts";
 import { rollupProjectsDaily } from "../gateway/projects-rollup-pg.ts";
 import { databaseMetrics } from "../gateway/pg-db-metrics.ts";
 import { createRouteGuard, instrumentSql } from "../gateway/pg-instrument.ts";
@@ -26,6 +29,11 @@ export interface ConsoleHistoricalIngestConfig {
   store: ObjectStoreConfig;
   /** Private age identity for decrypting transcript parts. Never logged. */
   ageIdentity: string;
+  /**
+   * The sessions object store and age settings of the console session reader. When present, the pass also ingests
+   * `ais_session_file` sessions that the transcript archive lacks (April to November). Absent: transcripts only.
+   */
+  sessions?: SessionsReaderConfig;
 }
 
 /**
@@ -43,7 +51,14 @@ export function historicalIngestConfigFromEnv(
     databaseUrl: env.AIS_GATEWAY_DATABASE_URL?.trim() || cfg.databaseUrl,
     store: cfg.store,
     ageIdentity: cfg.ageIdentity,
+    sessions: sessionsReaderConfigFromEnv(env),
   };
+}
+
+/** The session archive reader of the config, or undefined when the sessions settings are missing. */
+export function sessionsArchiveFromConfig(cfg: Pick<ConsoleHistoricalIngestConfig, "sessions">): HistoricalSessionArchive | undefined {
+  if (!cfg.sessions) return undefined;
+  return { parts: new S3PartSource(cfg.sessions), ageIdentity: cfg.sessions.ageIdentity };
 }
 
 export interface ConsoleProjectsRollupResult {
@@ -152,9 +167,10 @@ export class ConsoleHistoricalIngestLoop {
       const res = await this.runBatch();
       this.batches += 1;
       const backfilled = res.detectedProjectsBackfilled ?? 0;
+      const sessionFiles = res.sessionFilesProcessed ?? 0;
       if (res.filesProcessed > 0 || res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0) {
         this.info(
-          `historical-ingest: batch=${this.batches} files=${res.filesProcessed} rows=${res.eventsInserted} history=${res.historyEventsInserted}${backfilled > 0 ? ` backfilled=${backfilled}` : ""} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
+          `historical-ingest: batch=${this.batches} files=${res.filesProcessed}${sessionFiles > 0 ? ` sessions=${sessionFiles}` : ""} rows=${res.eventsInserted} history=${res.historyEventsInserted}${backfilled > 0 ? ` backfilled=${backfilled}` : ""} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
         );
       }
       if (
@@ -246,12 +262,15 @@ export function startConsoleHistoricalIngestFromEnv(
     objects: new S3ObjectStore(cfg.store),
     ageIdentity: cfg.ageIdentity,
   };
+  const sessionsArchive = sessionsArchiveFromConfig(cfg);
   const maxFiles = deps.maxFiles ?? CONSOLE_HISTORICAL_INGEST_MAX_FILES;
   const info = deps.info ?? ((line) => console.info(line));
-  info("historical-ingest: enabled (console transcript archive -> gateway_usage)");
+  info(
+    `historical-ingest: enabled (console transcript archive${sessionsArchive ? " and session archive" : ""} -> gateway_usage)`,
+  );
 
   const loop = new ConsoleHistoricalIngestLoop({
-    runBatch: () => ingestHistoricalUsageBatch(sql, { archive, maxFiles }),
+    runBatch: () => ingestHistoricalUsageBatch(sql, { archive, sessionsArchive, maxFiles }),
     runProjectsRollup: () => rollupIncompleteProjectZone(sql),
     close: () => raw.close(),
     firstDelayMs: deps.firstDelayMs,

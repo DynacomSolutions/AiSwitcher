@@ -1236,6 +1236,8 @@ export function extractHistoricalHistoryEvents(
             cacheReadTokens,
             cacheWriteTokens,
             estCostUsd,
+            // A fully covered cost keeps an exact 0: the emitter never reprices the remaining tokens.
+            ...(item.costCovered ? { costCovered: true } : {}),
           });
         }
         continue;
@@ -1255,6 +1257,7 @@ export function extractHistoricalHistoryEvents(
         cacheReadTokens: item.cacheReadTokens,
         cacheWriteTokens: item.cacheWriteTokens,
         estCostUsd: item.estCostUsd,
+        ...(item.costCovered ? { costCovered: true } : {}),
       });
     }
     modelsByProv.set(provider, provModels);

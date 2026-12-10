@@ -3059,7 +3059,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
   });
 
   test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(7);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(8);
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
     ).text();

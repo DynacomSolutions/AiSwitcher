@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { loadLiveIdentityCutoffs, loadLivePoolCutoffs } from "./historical-ingest-pg.ts";
+import { loadLiveCutoffs } from "./historical-ingest-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
 import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
 
@@ -7,7 +7,7 @@ import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from ".
 export const DIAGNOSTICS_MAX_BUCKETS = 100;
 const MAX_CUTOFFS = 500;
 const STATEMENT_MS = 15_000;
-const CUTOFF_MS = 4_000;
+const CUTOFF_MS = 12_000;
 
 const num = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const source = (v: unknown): "tr" | "hh" | "live" => (v === "tr" || v === "hh" ? v : "live");
@@ -91,8 +91,9 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   let poolCutoffs = new Map<GatewayProvider, number>();
   let cutoffError: string | undefined;
   try {
-    identityCutoffs = await loadLiveIdentityCutoffs(sql, CUTOFF_MS);
-    poolCutoffs = await loadLivePoolCutoffs(sql, identityCutoffs, CUTOFF_MS);
+    const cutoffs = await loadLiveCutoffs(sql, CUTOFF_MS);
+    identityCutoffs = cutoffs.identities;
+    poolCutoffs = cutoffs.pools;
   } catch (error) {
     cutoffError = error instanceof Error ? error.message : String(error);
   }

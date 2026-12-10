@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
 import { extractHistoricalHistoryEvents, extractHistoricalTranscriptEvents } from "../../src/gateway/historical-ingest.ts";
-import { HISTORICAL_HISTORY_RECONCILE_VERSION, loadLivePoolCutoffs } from "../../src/gateway/historical-ingest-pg.ts";
+import { HISTORICAL_HISTORY_RECONCILE_VERSION, loadLiveCutoffs } from "../../src/gateway/historical-ingest-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import type { UsageHistoryStored } from "../../src/gateway/types.ts";
@@ -112,7 +112,7 @@ describe("loop 2 fix 2: hh: reconciliation accounting", () => {
 describe("loop 2 fix 3: cutoff queries", () => {
   test("the pool cutoff reads a target stored as a JSONB string or object", async () => {
     const { sql, texts } = mockSql(() => []);
-    await loadLivePoolCutoffs(sql, new Map(), 1000);
+    await loadLiveCutoffs(sql, 1000);
     const q = texts.find((t) => t.includes("FROM gateway_apps a"))!;
     expect(q).toContain("jsonb_typeof(a.target) = 'string'");
     expect(q).toContain("(a.target #>> '{}')::jsonb");

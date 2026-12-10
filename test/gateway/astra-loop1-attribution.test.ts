@@ -5,8 +5,7 @@ import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import {
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   HISTORICAL_INGEST_MAX_LINE_BYTES,
-  loadLiveIdentityCutoffs,
-  loadLivePoolCutoffs,
+  loadLiveCutoffs,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { DIAGNOSTICS_MAX_BUCKETS, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
@@ -48,26 +47,19 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
     "est_cost_usd > 0",
   ];
 
-  test("the identity cutoff query carries every filter", async () => {
+  test("the unified cutoff query carries every filter on the usage rows and the pool apps", async () => {
     const { sql, texts } = mockSql(() => []);
-    await loadLiveIdentityCutoffs(sql, 1000);
+    await loadLiveCutoffs(sql, 1000);
     const query = texts.find((t) => t.includes("FROM gateway_usage"))!;
     for (const f of FILTERS) expect(query).toContain(f);
-    expect(query).not.toContain("status = 'ok'");
-  });
-
-  test("the pool cutoff query carries every filter on the joined usage alias", async () => {
-    const { sql, texts } = mockSql(() => []);
-    await loadLivePoolCutoffs(sql, new Map(), 1000);
-    const query = texts.find((t) => t.includes("FROM gateway_apps a"))!;
     expect(query).toContain("a.name NOT LIKE 'e2e-%'");
     expect(query).toContain("a.name NOT LIKE 'smoke-%'");
-    expect(query).not.toContain("status = 'ok'");
     expect(query).toContain("u.est_cost_usd > 0");
+    expect(query).not.toContain("status = 'ok'");
   });
 
   test("the reconcile version is 7 and the line limit is 16 MiB", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(7);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(8);
     expect(HISTORICAL_INGEST_MAX_LINE_BYTES).toBe(16 * 1024 * 1024);
   });
 
