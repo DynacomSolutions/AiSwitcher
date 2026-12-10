@@ -62,8 +62,16 @@ export const label = truncateLabel;
 const ORG_SEGMENT = /^(?!\.)[A-Za-z0-9._-]{1,100}$/;
 const REPO_SEGMENT = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98})$/;
 
-const validPair = (org: string | undefined, repo: string | undefined): string | null =>
-  org && repo && !org.includes(".") && ![".git", "node_modules", ".worktrees", ".base"].includes(repo.toLowerCase()) && ORG_SEGMENT.test(org) && REPO_SEGMENT.test(repo) ? `${org}/${repo}` : null;
+// Tooling and documentation folders that are never an owner or a repository.
+const NOT_A_REPO = /^(?:\.git|\.gitignore|\.worktrees|\.base|node_modules(?:\..*)?|creating-and-managing-repositories)$/u;
+
+const validPair = (org: string | undefined, repo: string | undefined): string | null => {
+  // A bare mirror folder `repo.git` names the repository `repo`.
+  const name = repo && repo.length > 4 && repo.endsWith(".git") ? repo.slice(0, -4) : repo;
+  return org && name && !org.includes(".") && !NOT_A_REPO.test(org.toLowerCase()) && !NOT_A_REPO.test(name.toLowerCase()) && ORG_SEGMENT.test(org) && REPO_SEGMENT.test(name)
+    ? `${org}/${name}`
+    : null;
+};
 
 /**
  * `org/repo` from a working folder of the repository layout: a task worktree

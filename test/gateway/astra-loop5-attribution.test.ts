@@ -1,0 +1,478 @@
+import { describe, expect, test } from "bun:test";
+import type { SQL } from "bun";
+import { projectFromCwd } from "../../src/cli/sessions/indexer-shared.ts";
+import {
+  deriveSessionProjectKey,
+  extractHistoricalHistoryEvents,
+  extractHistoricalTranscriptEvents,
+  splitBedrockHistoryByProject,
+  type HistoricalUsageEvent,
+  type UnpricedProjectDayTotal,
+} from "../../src/gateway/historical-ingest.ts";
+import {
+  HISTORICAL_HISTORY_RECONCILE_VERSION,
+  HISTORICAL_SESSION_ATTRIBUTION_VERSION,
+  dedupeChunkByConflictKey,
+  ingestHistoricalUsageBatch,
+  insertEventsInTx,
+} from "../../src/gateway/historical-ingest-pg.ts";
+import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
+import { extractCanonicalRepoProjects } from "../../src/gateway/transcripts/shipper.ts";
+import type { UsageHistoryStored } from "../../src/gateway/types.ts";
+import { validProjectLabel } from "../../src/shared/project-label.ts";
+import { FakeObjects, makeKeys, storeParts } from "./sessions-enrich-kit.ts";
+
+/** A mock SQL that records every statement and answers by matcher. All data here is synthetic. */
+function mockSql(answer: (text: string, values: unknown[]) => unknown[]): { sql: SQL; texts: string[] } {
+  const texts: string[] = [];
+  const run = (text: string, values: unknown[]): Promise<unknown[]> => {
+    texts.push(text);
+    try {
+      return Promise.resolve(answer(text, values));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  };
+  const sql = Object.assign((first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+    if (Array.isArray(first) && !("raw" in first)) return first;
+    return run((first as TemplateStringsArray).join("?"), rest);
+  }, {
+    unsafe: (text: string) => run(text, []),
+    begin: (...a: unknown[]) => (a[a.length - 1] as (tx: unknown) => Promise<unknown>)(sql),
+    close: async () => undefined,
+  });
+  return { sql: sql as unknown as SQL, texts };
+}
+
+const tokenCount = (ts: string, input: number, output: number): string =>
+  JSON.stringify({
+    type: "event_msg",
+    timestamp: ts,
+    payload: {
+      type: "token_count",
+      info: {
+        last_token_usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output },
+        total_token_usage: { input_tokens: input, cached_input_tokens: 0, output_tokens: output },
+      },
+    },
+  });
+
+describe("loop 5 part 1: Codex git remote and Claude project key", () => {
+  const codexText = (payload: Record<string, unknown>): string =>
+    [
+      JSON.stringify({ type: "session_meta", payload }),
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-5.2-codex" } }),
+      tokenCount("2026-10-12T10:00:00.000Z", 3000, 100),
+    ].join("\n") + "\n";
+  const extract = (text: string) => extractHistoricalTranscriptEvents({ tool: "codex", identity: "acct-codex", sessionId: "codex-git-1", projectKey: "_", text });
+
+  test("a short checkout path falls back to git.repository_url", () => {
+    const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.project).toBe("acme-org/acme-app");
+  });
+
+  test("git.url and payload.repository_url are read as well", () => {
+    expect(extract(codexText({ cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
+    expect(extract(codexText({ cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
+  });
+
+  test("a folder that names the repository wins over the remote", () => {
+    const events = extract(codexText({ cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
+    expect(events[0]!.project).toBe("acme-org/acme-app");
+  });
+
+  test("a remote that is a filesystem path gives no project", () => {
+    const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "file:///Users/user/code/app" } }));
+    expect(events[0]!.project).toBeNull();
+  });
+
+  test("deriveSessionProjectKey reads an encoded project folder at the start of the path", () => {
+    expect(deriveSessionProjectKey("claude", "-Users-developer-code-app/session-1.jsonl")).toBe("-Users-developer-code-app");
+    expect(deriveSessionProjectKey("claude", "projects/-Users-developer-code-app/session-1.jsonl")).toBe("-Users-developer-code-app");
+    expect(deriveSessionProjectKey("claude", "session-1.jsonl")).toBe("_");
+    expect(deriveSessionProjectKey("codex", "-Users-developer-code-app/session-1.jsonl")).toBe("_");
+  });
+});
+
+describe("loop 5 part 1: session archive recovery and the versioned repair pass", () => {
+  const SESSION = "sess-synthetic-5";
+  const LINES = [
+    JSON.stringify({ type: "summary", timestamp: "2026-05-02T08:00:00.000Z" }),
+    JSON.stringify({
+      timestamp: "2026-05-02T08:01:00.000Z",
+      requestId: "req-1",
+      message: { id: "msg-1", model: "claude-sonnet-4-5-20250929", usage: { input_tokens: 10_000, output_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+    }),
+  ];
+
+  interface Options {
+    parentRef?: string | null;
+    paths?: Array<{ root: string | null; rel_path: string | null }>;
+    parents?: Array<{ project: string | null; cwd: string | null; generation: number }>;
+  }
+
+  async function harness(over: Options) {
+    const keys = await makeKeys();
+    const objects = new FakeObjects();
+    const rows = await storeParts(objects, keys.recipient, "f5", LINES, 2);
+    const committed = rows[rows.length - 1]!.endOffset;
+    const existing = new Map<string, { project: string | null; tokens: number }>();
+    const written: { stateAttribution: number | null; rewound: string | null; historyReset: number } = { stateAttribution: null, rewound: null, historyReset: 0 };
+    const { sql, texts } = mockSql((text, values) => {
+      if (text.includes("post_cutoff_candidates")) return [];
+      if (text.includes("FROM ais_session_file f")) {
+        return [{
+          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: null, pool: null, session_ref: SESSION,
+          parent_ref: over.parentRef ?? null, generation: 0, committed_bytes: committed, cwd: null, project: null, started_at: new Date("2026-05-02T08:00:00Z"),
+        }];
+      }
+      if (text.includes("FROM ais_session_path")) return over.paths ?? [];
+      if (text.includes("session_ref = ?") && text.includes("FROM ais_session_file")) return over.parents ?? [];
+      if (text.includes("pool_apps")) return [{ provider: "claude", identity: "acct-a", first_ts: new Date("2026-11-02T00:00:00Z"), is_pool_member: false }];
+      if (text.includes("FROM ais_session_part")) {
+        return rows.map((r) => ({ file_id: "9", start_offset: r.startOffset, end_offset: r.endOffset, plain_bytes: r.plainBytes, object_bytes: r.objectBytes, plain_sha256: r.plainSha256, object_key: r.objectKey }));
+      }
+      if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+      if (text.includes("INSERT INTO gateway_usage_historical_session_state")) {
+        written.stateAttribution = Number(values[10]);
+        return [];
+      }
+      if (text.includes("INSERT INTO gateway_usage ")) {
+        expect(text).toContain("DO UPDATE SET");
+        // The upsert may only ever change the project, and only a blank one.
+        expect(text).toContain("project = EXCLUDED.project");
+        expect(text).not.toMatch(/input_tokens\s*=\s*EXCLUDED/);
+        expect(text).not.toMatch(/est_cost_usd\s*=\s*EXCLUDED/);
+        expect(text).toContain("COALESCE(NULLIF(trim(gateway_usage.project), ''), '') = ''");
+        expect(text).toContain("NULLIF(trim(EXCLUDED.project), '') IS NOT NULL");
+        const out: Array<{ ts: Date; inserted: boolean }> = [];
+        for (const r of values[0] as Array<{ historical_key: string; project: string | null; ts: string; input_tokens: number }>) {
+          const prev = existing.get(r.historical_key);
+          if (!prev) {
+            existing.set(r.historical_key, { project: r.project, tokens: r.input_tokens });
+            out.push({ ts: new Date(r.ts), inserted: true });
+          } else if ((prev.project ?? "") === "" && r.project) {
+            prev.project = r.project;
+            out.push({ ts: new Date(r.ts), inserted: false });
+          }
+        }
+        return out;
+      }
+      if (text.includes("UPDATE gateway_usage_projects_state")) {
+        written.rewound = String(values[0]);
+        return [];
+      }
+      if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
+        written.historyReset += 1;
+        return [];
+      }
+      return [];
+    });
+    return { sql, texts, existing, written, archive: { parts: objects, ageIdentity: keys.identity } };
+  }
+
+  test("the candidate query re-reads finished, project-less sessions below the attribution version", async () => {
+    const h = await harness({});
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    const q = h.texts.find((t) => t.includes("FROM ais_session_file f"))!;
+    expect(q).toContain("f.parent_ref");
+    expect(q).toContain("s.status = 'done'");
+    expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
+    expect(q).toContain("s.project IS NULL");
+    expect(q).toContain("s.attribution_version <");
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(2);
+    expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
+  });
+
+  test("an alternate path recovers the project from the repository folder layout", async () => {
+    const h = await harness({ paths: [{ root: "/srv/repositories/acme-org/acme-app/.claude", rel_path: "projects/-unknown/s.jsonl" }] });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()].map((v) => v.project)).toEqual(["acme-org/acme-app"]);
+  });
+
+  test("two alternate paths that name different repositories are ambiguous: nothing is guessed", async () => {
+    const h = await harness({
+      paths: [
+        { root: "/srv/repositories/acme-org/acme-app", rel_path: "s.jsonl" },
+        { root: "/srv/repositories/acme-org/acme-lib", rel_path: "s.jsonl" },
+      ],
+    });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()].map((v) => v.project)).toEqual([null]);
+  });
+
+  test("the parent session labels a child that has no project of its own", async () => {
+    const h = await harness({
+      parentRef: "parent-1",
+      parents: [
+        { project: null, cwd: "/srv/repositories/acme-org/acme-app/packages/web", generation: 3 },
+        { project: "acme-org/acme-app", cwd: null, generation: 2 },
+      ],
+    });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()].map((v) => v.project)).toEqual(["acme-org/acme-app"]);
+  });
+
+  test("a parent whose copies name two repositories gives no project", async () => {
+    const h = await harness({
+      parentRef: "parent-1",
+      parents: [
+        { project: "acme-org/acme-app", cwd: null, generation: 3 },
+        { project: "acme-org/acme-lib", cwd: null, generation: 2 },
+      ],
+    });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()].map((v) => v.project)).toEqual([null]);
+  });
+
+  test("repair only fills a blank project: tokens and an existing project never change, and the roll-up is rewound", async () => {
+    const h = await harness({ paths: [{ root: "/srv/repositories/acme-org/acme-app", rel_path: "s.jsonl" }] });
+    const first = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    const keys = [...h.existing.keys()];
+    expect(first.eventsInserted).toBe(1);
+    // The row is already in the ledger with a blank project (an earlier pass found no evidence).
+    h.existing.set(keys[0]!, { project: null, tokens: 10_000 });
+    h.written.rewound = null;
+    h.written.historyReset = 0;
+    const second = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(second.eventsInserted).toBe(0);
+    expect(h.existing.get(keys[0]!)).toEqual({ project: "acme-org/acme-app", tokens: 10_000 });
+    expect(h.written.rewound as string | null).toBe("2026-05-02T08:01:00.000Z");
+    expect(h.written.historyReset).toBe(1);
+    // A third pass changes nothing: the row is labelled now.
+    h.written.rewound = null;
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(h.written.rewound as string | null).toBeNull();
+    // A different existing label is never replaced.
+    h.existing.set(keys[0]!, { project: "other-org/other-app", tokens: 10_000 });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect(h.existing.get(keys[0]!)!.project).toBe("other-org/other-app");
+  });
+
+  test("migration 0069 adds the attribution version, rewinds the roll-up and is registered", async () => {
+    const store = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
+    expect(store).toContain("0069_astra_loop5_attribution.sql");
+    expect(store).toContain('version: "0069_astra_loop5_attribution"');
+    const sqlText = await Bun.file(new URL("../../src/gateway/migrations/0069_astra_loop5_attribution.sql", import.meta.url)).text();
+    expect(sqlText).toContain("ADD COLUMN IF NOT EXISTS attribution_version integer NOT NULL DEFAULT 1");
+    expect(sqlText).toContain("UPDATE gateway_usage_projects_state");
+    expect(sqlText).toContain("complete = false");
+  });
+
+  test("the reconcile version is 9", () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(9);
+  });
+});
+
+describe("loop 5 part 2: Bedrock host history split over unpriced project-labelled Codex days", () => {
+  const DAY = "2026-10-09";
+  const bedrockRow = (over: Partial<UsageHistoryStored> = {}): UsageHistoryStored => ({
+    source: "host-snapshot-daily",
+    generation: "2026-11-10T00:00:00.000Z",
+    provider: "bedrock",
+    identity: "acme-bedrock",
+    day: DAY,
+    model: "model-a",
+    inputTokens: 1_000_001,
+    outputTokens: 500_003,
+    cacheReadTokens: 7,
+    cacheWriteTokens: 5,
+    messages: 3,
+    estCostUsd: 12.345678,
+    firstDay: DAY,
+    lastDay: DAY,
+    zone: "UTC",
+    importedAt: "2026-11-10T00:00:00.000Z",
+    ...over,
+  });
+  const evidence = (identity: string, project: string, tokens: number, day = DAY): UnpricedProjectDayTotal => ({ identity, day, project, tokens });
+  const sum = (events: HistoricalUsageEvent[], pick: (e: HistoricalUsageEvent) => number): number => events.reduce((s, e) => s + pick(e), 0);
+  const costMicros = (events: HistoricalUsageEvent[]): number => Math.round(sum(events, (e) => e.estCostUsd ?? 0) * 1e6);
+
+  test("splits cost and every token column by project share and keeps the sums exact", () => {
+    const base = extractHistoricalHistoryEvents([bedrockRow()], new Map());
+    expect(base).toHaveLength(1);
+    expect(base[0]!.project).toBeNull();
+    const split = extractHistoricalHistoryEvents([bedrockRow()], new Map(), {
+      unpricedProjectDays: [evidence("acme-bedrock", "acme-org/acme-app", 1_000_000), evidence("acme-bedrock", "acme-org/acme-lib", 500_000)],
+    });
+    expect(split.length).toBe(2);
+    expect(split.map((e) => e.project).sort()).toEqual(["acme-org/acme-app", "acme-org/acme-lib"]);
+    expect(new Set(split.map((e) => e.historicalKey)).size).toBe(2);
+    for (const e of split) expect(e.historicalKey).toBe(`${base[0]!.historicalKey}:p:${e.project}`);
+    expect(sum(split, (e) => e.inputTokens)).toBe(base[0]!.inputTokens);
+    expect(sum(split, (e) => e.outputTokens)).toBe(base[0]!.outputTokens);
+    expect(sum(split, (e) => e.cacheReadTokens)).toBe(base[0]!.cacheReadTokens);
+    expect(sum(split, (e) => e.cacheWriteTokens)).toBe(base[0]!.cacheWriteTokens);
+    expect(costMicros(split)).toBe(Math.round(base[0]!.estCostUsd! * 1e6));
+    const app = split.find((e) => e.project === "acme-org/acme-app")!;
+    expect(app.inputTokens).toBeGreaterThan(split.find((e) => e.project === "acme-org/acme-lib")!.inputTokens);
+  });
+
+  test("a -dev alias matches only a -dev identity, and the 5 percent tolerance is enforced", () => {
+    const row = bedrockRow({ identity: "acme-bedrock-dev", inputTokens: 900_000, outputTokens: 100_000 });
+    const attribute = (items: UnpricedProjectDayTotal[]) => extractHistoricalHistoryEvents([row], new Map(), { unpricedProjectDays: items });
+    // Alias with the same -dev suffix, 3 percent away: split.
+    expect(attribute([evidence("other-bedrock-dev", "acme-org/acme-app", 970_000)]).map((e) => e.project)).toEqual(["acme-org/acme-app"]);
+    // Alias without the -dev suffix: no match.
+    expect(attribute([evidence("acme-bedrock", "acme-org/acme-app", 1_000_000)]).map((e) => e.project)).toEqual([null]);
+    // 25 percent away: no match.
+    expect(attribute([evidence("acme-bedrock-dev", "acme-org/acme-app", 1_250_000)]).map((e) => e.project)).toEqual([null]);
+  });
+
+  test("two matching candidate identities are ambiguous: the day stays unattributed", () => {
+    const row = bedrockRow({ inputTokens: 900_000, outputTokens: 100_000 });
+    const out = extractHistoricalHistoryEvents([row], new Map(), {
+      unpricedProjectDays: [evidence("acme-bedrock", "acme-org/acme-app", 1_000_000), evidence("zeta-bedrock", "acme-org/acme-lib", 1_000_000)],
+    });
+    expect(out).toHaveLength(1);
+    expect(out[0]!.project).toBeNull();
+  });
+
+  test("evidence from another day, an invalid label or a zero cost never splits", () => {
+    const events = extractHistoricalHistoryEvents([bedrockRow()], new Map());
+    const none = (items: UnpricedProjectDayTotal[]) => splitBedrockHistoryByProject(events, items);
+    expect(none([evidence("acme-bedrock", "acme-org/acme-app", 1_500_004, "2026-10-10")])).toEqual(events);
+    expect(none([evidence("acme-bedrock", "not a label", 1_500_004)])).toEqual(events);
+    const free = extractHistoricalHistoryEvents([bedrockRow({ estCostUsd: 0 })], new Map());
+    expect(splitBedrockHistoryByProject(free, [evidence("acme-bedrock", "acme-org/acme-app", 1_500_004)])).toEqual(free);
+  });
+
+  test("a project that already has a label, or another provider, is untouched", () => {
+    const labelled: HistoricalUsageEvent = { ...extractHistoricalHistoryEvents([bedrockRow()], new Map())[0]!, project: "acme-org/acme-app" };
+    expect(splitBedrockHistoryByProject([labelled], [evidence("acme-bedrock", "acme-org/acme-lib", 1_500_004)])).toEqual([labelled]);
+    const other: HistoricalUsageEvent = { ...labelled, project: null, provider: "codex" };
+    expect(splitBedrockHistoryByProject([other], [evidence("acme-bedrock", "acme-org/acme-lib", 1_500_004)])).toEqual([other]);
+  });
+
+  test("the reconcile pass reads unpriced Codex days of Bedrock identities only", async () => {
+    const { sql, texts } = mockSql((text) => {
+      if (text.includes("max(h.generation) AS generation")) return [{ source: "host-snapshot-daily", generation: new Date("2026-11-10T00:00:00Z") }];
+      return [];
+    });
+    await ingestHistoricalUsageBatch(sql, {});
+    const all = texts.join("\n");
+    expect(all).toContain("provider = 'codex'");
+    expect(all).toContain("COALESCE(est_cost_usd, 0) = 0");
+    expect(all).toContain("identity ILIKE '%bedrock%'");
+    expect(all).toContain("NULLIF(trim(project), '') IS NOT NULL");
+  });
+});
+
+describe("loop 5 part 3: bogus labels and .git aliases", () => {
+  test("documentation URLs are never read as repository paths", () => {
+    const url = "see https://docs.example.com/en/repositories/creating-and-managing-repositories/renaming-a-repository for details";
+    expect(extractCanonicalRepoProjects(url)).toEqual([]);
+    expect(extractCanonicalRepoProjects("docs.example.com/repositories/acme-org/acme-app")).toEqual([]);
+    expect(extractCanonicalRepoProjects("(https://example.com/x/repositories/acme-org/acme-app)")).toEqual([]);
+  });
+
+  test("a file:// URL is a filesystem path, an https:// URL is not", () => {
+    expect(extractCanonicalRepoProjects("file:///srv/repositories/acme-org/acme-app")).toEqual(["acme-org/acme-app"]);
+    expect(extractCanonicalRepoProjects("FILE:///Users/user/repositories/acme-org/acme-app")).toEqual(["acme-org/acme-app"]);
+    expect(extractCanonicalRepoProjects("https://example.com/srv/repositories/acme-org/acme-app")).toEqual([]);
+    expect(extractCanonicalRepoProjects("git://example.com/repositories/acme-org/acme-app")).toEqual([]);
+  });
+
+  test("real filesystem paths still count", () => {
+    expect(extractCanonicalRepoProjects("cd /srv/repositories/acme-org/acme-app && ls")).toEqual(["acme-org/acme-app"]);
+    expect(extractCanonicalRepoProjects('{"cwd":"/Users/user/repositories/acme-org/acme-app"}')).toEqual(["acme-org/acme-app"]);
+    expect(extractCanonicalRepoProjects("cwd=/srv/repositories/.worktrees/acme-org/task/acme-app/src")).toEqual(["acme-org/acme-app"]);
+  });
+
+  test("tooling and documentation segments are rejected by both label checks", () => {
+    for (const bad of ["acme-org/.gitignore", "acme-org/node_modules.new", "acme-org/node_modules.old", "creating-and-managing-repositories/renaming-a-repository", "acme-org/creating-and-managing-repositories"]) {
+      expect(validProjectLabel(bad)).toBeUndefined();
+    }
+    expect(projectFromCwd("/srv/repositories/acme-org/.gitignore")).toBeNull();
+    expect(projectFromCwd("/srv/repositories/acme-org/node_modules.new")).toBeNull();
+    expect(projectFromCwd("/srv/repositories/creating-and-managing-repositories/renaming-a-repository")).toBeNull();
+  });
+
+  test("a trailing .git is canonicalised and a real .github repository is kept", () => {
+    expect(validProjectLabel("acme-org/acme-app.git")).toBe("acme-org/acme-app");
+    expect(validProjectLabel("Acme-Org/Acme-App.git")).toBe("acme-org/acme-app");
+    expect(validProjectLabel("Acme-Org/Acme-App.GIT")).toBe("acme-org/acme-app");
+    expect(validProjectLabel("acme-org/acme-app.Git")).toBe("acme-org/acme-app");
+    expect(validProjectLabel("acme-org/.GIT")).toBeUndefined();
+    expect(validProjectLabel("acme-org/.git")).toBeUndefined();
+    expect(projectFromCwd("/srv/repositories/acme-org/acme-app.git")).toBe("acme-org/acme-app");
+    expect(validProjectLabel("acme-org/.github")).toBe("acme-org/.github");
+    expect(projectFromCwd("/srv/repositories/acme-org/.github")).toBe("acme-org/.github");
+    expect(projectFromCwd("/srv/repositories/acme-org/acme-app/.worktrees/feature/.github")).toBe("acme-org/acme-app");
+  });
+
+  test("the roll-up SQL canonicalises .git and rejects the bogus shapes in raw_base and session_projects", () => {
+    const raw = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("WITH raw_base"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), missing_keys"));
+    expect(raw).toContain("regexp_replace(project, '([^/])\\.git$', '\\1', 'i')");
+    expect(raw).toContain("\\.gitignore");
+    expect(raw).toContain("node_modules(\\..*)?");
+    expect(raw).toContain("creating-and-managing-repositories");
+    const session = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("), session_projects"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), archive_projects"));
+    expect(session).toContain("'([^/])\\.git$', '\\1', 'i') AS raw_proj");
+    expect(session).toContain("\\.gitignore");
+    expect(session).toContain("node_modules(\\..*)?");
+    expect(session).toContain("creating-and-managing-repositories");
+  });
+});
+
+describe("loop 5 part 5: repair statement chunk deduplication", () => {
+  const event = (ts: string, key: string, project: string | null): HistoricalUsageEvent => ({
+    ts, provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5-20250929", inputTokens: 1, outputTokens: 1,
+    cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.01, sessionKey: "sess-synthetic-5", client: "claude", project, historicalKey: key,
+  });
+
+  test("dedupeChunkByConflictKey keeps the first event of each (ts, historical_key) pair", () => {
+    const first = event("2026-05-02T08:01:00.000Z", "tr:a", null);
+    const dup = event("2026-05-02T08:01:00.000Z", "tr:a", "acme-org/acme-app");
+    const sameInstant = event("2026-05-02T15:01:00.000+07:00", "tr:a", "acme-org/acme-app");
+    const otherKey = event("2026-05-02T08:01:00.000Z", "tr:b", null);
+    const otherTs = event("2026-05-02T08:02:00.000Z", "tr:a", null);
+    expect(dedupeChunkByConflictKey([first, dup, sameInstant, otherKey, otherTs])).toEqual([first, otherKey, otherTs]);
+    expect(dedupeChunkByConflictKey([])).toEqual([]);
+  });
+
+  test("the repair statement never sees a duplicate pair, so Postgres error 21000 cannot arise", async () => {
+    const sent: Array<{ text: string; rows: number; keys: string[] }> = [];
+    const tx = Object.assign(
+      (first: TemplateStringsArray | unknown[], ...rest: unknown[]) => {
+        if (Array.isArray(first) && !("raw" in first)) return first;
+        const text = (first as TemplateStringsArray).join("?");
+        const rows = rest.find((v) => Array.isArray(v)) as Array<{ historical_key: string }> | undefined;
+        sent.push({ text, rows: rows?.length ?? 0, keys: (rows ?? []).map((r) => r.historical_key) });
+        return Promise.resolve([]);
+      },
+      { unsafe: async () => [] },
+    ) as unknown as SQL;
+    const events = [
+      event("2026-05-02T08:01:00.000Z", "tr:a", null),
+      event("2026-05-02T08:01:00.000Z", "tr:a", "acme-org/acme-app"),
+      event("2026-05-02T08:02:00.000Z", "tr:b", "acme-org/acme-app"),
+    ];
+    await insertEventsInTx(tx, events, { repairBlankProject: true });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain("DO UPDATE");
+    expect(sent[0]!.keys).toEqual(["tr:a", "tr:b"]);
+  });
+});
+
+describe("loop 5 part 4: session state diagnostics", () => {
+  test("reads the session archive state inside the read-only transaction", async () => {
+    const { sql, texts } = mockSql((text) => {
+      if (text.includes("gateway_usage_historical_session_state")) {
+        return [{ status: "done", error: null, has_project: false, attribution_version: 1, files: "4" }, { status: "done", error: "post_cutoff", has_project: true, attribution_version: 2, files: "9" }];
+      }
+      return [];
+    });
+    const out = await readProjectsDiagnostics(sql, new Date("2026-12-10T00:00:00.000Z"));
+    expect(out.historicalSessionStateStats).toEqual([
+      { status: "done", error: null, hasProject: false, attributionVersion: 1, files: 4 },
+      { status: "done", error: "post_cutoff", hasProject: true, attributionVersion: 2, files: 9 },
+    ]);
+    const q = texts.find((t) => t.includes("gateway_usage_historical_session_state"))!;
+    expect(q).toContain("attribution_version");
+    expect(texts.some((t) => t.includes("statement_timeout"))).toBe(true);
+  });
+});

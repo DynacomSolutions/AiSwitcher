@@ -1,5 +1,5 @@
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
-import { validProjectLabel } from "../shared/project-label.ts";
+import { labelFromRemoteUrl, validProjectLabel } from "../shared/project-label.ts";
 import { buildKnownProjectIndex, decodeProjectKey, matchProjectFromLegacyCwd, type KnownProjectIndex } from "./transcript-project.ts";
 import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
 import {
@@ -158,6 +158,18 @@ function projectFromCwdSafe(cwd: unknown, known?: Iterable<string>): string | nu
   const direct = validProjectLabel(projectFromCwd(cleaned));
   if (direct) return direct;
   return (known ? matchProjectFromLegacyCwd(cleaned, known) : undefined) ?? null;
+}
+
+/** The `org/repo` of a Codex `session_meta` payload's git remote (`git.repository_url`, `git.url`, `repository_url`), else null. */
+export function projectFromSessionMetaRemote(payload: Record<string, unknown>): string | null {
+  const git = payload.git;
+  const gitRecord = git && typeof git === "object" && !Array.isArray(git) ? (git as Record<string, unknown>) : undefined;
+  for (const candidate of [gitRecord?.repository_url, gitRecord?.url, payload.repository_url]) {
+    if (typeof candidate !== "string" || candidate.trim() === "") continue;
+    const label = labelFromRemoteUrl(candidate);
+    if (label) return label;
+  }
+  return null;
 }
 
 function resolveExplicitProject(input: TranscriptStreamExtractInput): string | null {
@@ -401,7 +413,8 @@ function createCodexExtractor(
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
-        const p = projectFromCwdSafe(payload.cwd, knownIndex(input));
+        // The folder wins; a short checkout path (no `repositories/` or `.worktrees/` segment) falls back to the git remote.
+        const p = projectFromCwdSafe(payload.cwd, knownIndex(input)) ?? projectFromSessionMetaRemote(payload);
         if (p) cwdProject = p;
         return;
       }
@@ -753,7 +766,22 @@ export interface HistoricalTranscriptTotal {
   estCostUsd: number;
 }
 
+/**
+ * One day of an unpriced, project-labelled Codex transcript identity (`tr:` rows with a zero cost and a project), summed over
+ * `input + output` tokens per project. It is the evidence that attributes a Bedrock host-history day (`hh:bedrock:...`) to projects.
+ */
+export interface UnpricedProjectDayTotal {
+  identity: string;
+  /** `YYYY-MM-DD` in the history zone. */
+  day: string;
+  project: string;
+  /** Input plus output tokens of that project on that day. */
+  tokens: number;
+}
+
 export interface ExtractHistoricalHistoryOptions {
+  /** Unpriced Codex transcript days that carry a project; used to split unattributed Bedrock host history (`splitBedrockHistoryByProject`). */
+  unpricedProjectDays?: readonly UnpricedProjectDayTotal[];
   /** Already-ingested transcript (`tr:...`) totals to deduct so transcripts keep project attribution without double-counting. */
   transcriptTotals?: readonly HistoricalTranscriptTotal[];
   /** Optional per-`(provider\0identity)` live gateway first instant (ms since epoch) for zone-accurate day cutoffs. */
@@ -1363,7 +1391,96 @@ export function extractHistoricalHistoryEvents(
     }
   }
 
-  return out;
+  return splitBedrockHistoryByProject(out, opts.unpricedProjectDays ?? []);
+}
+
+/** Largest relative gap between the Bedrock day and the Codex evidence day (`input + output` tokens) that still counts as the same traffic. */
+export const BEDROCK_SPLIT_TOKEN_TOLERANCE = 0.05;
+/** Cost precision of a split: finer than a micro-dollar so a split of a priced event loses no cent. */
+const SPLIT_COST_SCALE = 1_000_000_000;
+
+const isDevIdentity = (identity: string): boolean => identity.toLowerCase().endsWith("-dev");
+const isBedrockIdentity = (identity: string): boolean => identity.toLowerCase().includes("bedrock");
+
+/**
+ * Attributes unattributed Bedrock host history to projects. Codex ran through the Bedrock route is logged as unpriced Codex
+ * transcript rows that carry a project, while the same traffic is priced in `hh:bedrock:...` rows with no project. For each
+ * `(bedrock identity, day)` with a positive cost the evidence is one Codex identity that
+ *  - is the same identity, or a Bedrock alias with the same `-dev` suffix, and
+ *  - has `input + output` tokens within `BEDROCK_SPLIT_TOKEN_TOLERANCE` of the Bedrock day.
+ * Exactly one such identity must exist; two or none leave the day as it is. Every event of the day is then split over the
+ * projects of that identity by their token share, with largest-remainder rounding, so the sum of every token column and of the
+ * cost over the slices equals the original event: nothing is lost and nothing counts twice. Slice keys are `<key>:p:<project>`.
+ */
+export function splitBedrockHistoryByProject(events: HistoricalUsageEvent[], evidence: readonly UnpricedProjectDayTotal[]): HistoricalUsageEvent[] {
+  if (evidence.length === 0) return events;
+  // identity -> day -> project -> tokens
+  const byDay = new Map<string, Map<string, Map<string, number>>>();
+  for (const row of evidence) {
+    const project = validProjectLabel(row.project);
+    const tokens = nonNegInt(row.tokens);
+    if (!project || tokens <= 0 || !isBedrockIdentity(row.identity)) continue;
+    const days = byDay.get(row.day) ?? new Map<string, Map<string, number>>();
+    const projects = days.get(row.identity) ?? new Map<string, number>();
+    projects.set(project, (projects.get(project) ?? 0) + tokens);
+    days.set(row.identity, projects);
+    byDay.set(row.day, days);
+  }
+  if (byDay.size === 0) return events;
+
+  const groups = new Map<string, HistoricalUsageEvent[]>();
+  for (const e of events) {
+    if (e.provider !== "bedrock" || e.project !== null || !e.historicalKey.startsWith("hh:")) continue;
+    const gk = `${e.identity}\u0000${e.ts.slice(0, 10)}`;
+    const list = groups.get(gk) ?? [];
+    list.push(e);
+    groups.set(gk, list);
+  }
+  const replacements = new Map<HistoricalUsageEvent, HistoricalUsageEvent[]>();
+  for (const [gk, group] of groups) {
+    const [identity = "", day = ""] = gk.split("\u0000");
+    const cost = group.reduce((sum, e) => sum + (e.estCostUsd !== null && e.estCostUsd > 0 ? e.estCostUsd : 0), 0);
+    if (cost <= 0 || !isBedrockIdentity(identity)) continue;
+    const dayTokens = group.reduce((sum, e) => sum + e.inputTokens + e.outputTokens, 0);
+    if (dayTokens <= 0) continue;
+    const matches: Array<Map<string, number>> = [];
+    for (const [candidate, projects] of byDay.get(day) ?? []) {
+      if (candidate !== identity && isDevIdentity(candidate) !== isDevIdentity(identity)) continue;
+      let candidateTokens = 0;
+      for (const t of projects.values()) candidateTokens += t;
+      if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) <= BEDROCK_SPLIT_TOKEN_TOLERANCE) matches.push(projects);
+    }
+    if (matches.length !== 1) continue;
+    const shares = [...matches[0]!].sort((a, b) => a[0].localeCompare(b[0]));
+    const weights = shares.map(([, tokens]) => tokens);
+    for (const e of group) {
+      const parts = {
+        input: distributeByWeights(e.inputTokens, weights),
+        output: distributeByWeights(e.outputTokens, weights),
+        cacheRead: distributeByWeights(e.cacheReadTokens, weights),
+        cacheWrite: distributeByWeights(e.cacheWriteTokens, weights),
+        cost: e.estCostUsd === null ? null : distributeByWeights(e.estCostUsd, weights, SPLIT_COST_SCALE),
+      };
+      const slices: HistoricalUsageEvent[] = [];
+      shares.forEach(([project], i) => {
+        const slice: HistoricalUsageEvent = {
+          ...e,
+          project,
+          inputTokens: parts.input[i]!,
+          outputTokens: parts.output[i]!,
+          cacheReadTokens: parts.cacheRead[i]!,
+          cacheWriteTokens: parts.cacheWrite[i]!,
+          estCostUsd: parts.cost === null ? null : parts.cost[i]!,
+          historicalKey: `${e.historicalKey}:p:${project}`,
+        };
+        const empty = slice.inputTokens + slice.outputTokens + slice.cacheReadTokens + slice.cacheWriteTokens <= 0 && (slice.estCostUsd ?? 0) <= 0;
+        if (!empty) slices.push(slice);
+      });
+      if (slices.length > 0) replacements.set(e, slices);
+    }
+  }
+  if (replacements.size === 0) return events;
+  return events.flatMap((e) => replacements.get(e) ?? [e]);
 }
 
 /** The `ais_session_file` columns that name where a session lives. `identity` is NULL in production: nothing writes it. */
@@ -1427,5 +1544,7 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
   if (rel[0] === "claude" && rel[1]?.endsWith(".projects") && rel.length >= 4) return rel[2]!;
   const at = rel.indexOf("projects");
   if (at >= 0 && rel.length - at >= 3) return rel[at + 1]!;
+  // The relative path may start directly at the encoded project folder (`-Users-.../<session>.jsonl`).
+  if (rel.length >= 2 && rel[0]!.startsWith("-")) return rel[0]!;
   return "_";
 }

@@ -11,6 +11,7 @@ import {
   type HistoricalTranscriptExtractor,
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
+  type UnpricedProjectDayTotal,
   deriveSessionIdentity,
   deriveSessionProjectKey,
 } from "./historical-ingest.ts";
@@ -29,7 +30,13 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 8;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 9;
+/**
+ * Version of the project attribution a session-archive file got, stored in
+ * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
+ * older version is read again, so new evidence (git remote, alternate paths, parent session) can label its rows.
+ */
+export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 2;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -226,11 +233,42 @@ async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<M
   return out;
 }
 
-async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[]): Promise<number> {
-  if (events.length === 0) return 0;
-  let inserted = 0;
+interface InsertEventsResult {
+  inserted: number;
+  /** Rows that were already present and only gained a project label (`repairBlankProject`). */
+  updated: number;
+  /** The earliest `ts` of an inserted or updated row, else null. */
+  minTs: string | null;
+}
+
+/**
+ * Keeps the first event of each `(ts, historical_key)` pair in a chunk. `ON CONFLICT DO NOTHING` skips a repeated pair on its own,
+ * but `DO UPDATE` (`repairBlankProject`) raises Postgres error 21000 ("cannot affect row a second time") when one statement
+ * touches the same row twice. Keeping the first occurrence gives both statements the same result. The pair is compared by instant
+ * (`Date.parse`), as the unique index compares `ts` as a timestamp.
+ */
+export function dedupeChunkByConflictKey(chunk: readonly HistoricalUsageEvent[]): HistoricalUsageEvent[] {
+  const seen = new Set<string>();
+  const out: HistoricalUsageEvent[] = [];
+  for (const e of chunk) {
+    const parsed = Date.parse(e.ts);
+    const key = `${Number.isNaN(parsed) ? e.ts : parsed}\u0000${e.historicalKey}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+  }
+  return out;
+}
+
+/**
+ * Inserts historical events, never overwriting an existing row. With `repairBlankProject`, an existing row whose project is
+ * blank gains the project of the same event. No other column (tokens, cost) and no non-blank project is ever changed.
+ */
+export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[], opts: { repairBlankProject?: boolean } = {}): Promise<InsertEventsResult> {
+  const result: InsertEventsResult = { inserted: 0, updated: 0, minTs: null };
+  if (events.length === 0) return result;
   for (let i = 0; i < events.length; i += HISTORICAL_INGEST_INSERT_BATCH) {
-    const chunk = events.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH);
+    const chunk = dedupeChunkByConflictKey(events.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH));
     const values = chunk.map((e) => ({
       ts: e.ts,
       app: HISTORICAL_INGEST_APP,
@@ -252,13 +290,31 @@ async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[]
       route_kind: "model",
       historical_key: e.historicalKey,
     }));
-    const rows = (await tx`
-      INSERT INTO gateway_usage ${tx(values)}
-      ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO NOTHING
-      RETURNING 1 AS ok`) as Array<{ ok: number }>;
-    inserted += rows.length;
+    const rows = (opts.repairBlankProject === true
+      ? await tx`
+        INSERT INTO gateway_usage ${tx(values)}
+        ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO UPDATE SET
+          project = EXCLUDED.project
+        WHERE COALESCE(NULLIF(trim(gateway_usage.project), ''), '') = ''
+          AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL
+        RETURNING ts, (xmax = 0) AS inserted`
+      : await tx`
+        INSERT INTO gateway_usage ${tx(values)}
+        ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO NOTHING
+        RETURNING ts, true AS inserted`) as Array<{ ts?: Date | string | null; inserted?: boolean }>;
+    let chunkMinTs: string | null = null;
+    for (const e of chunk) {
+      if (chunkMinTs === null || e.ts < chunkMinTs) chunkMinTs = e.ts;
+    }
+    for (const row of rows) {
+      if (row.inserted === false) result.updated += 1;
+      else result.inserted += 1;
+      // The statement returns each affected row's `ts`; the earliest event of the chunk bounds it when a row carries none.
+      const iso = row.ts === undefined || row.ts === null ? chunkMinTs : toIso(row.ts);
+      if (iso !== null && (result.minTs === null || iso < result.minTs)) result.minTs = iso;
+    }
   }
-  return inserted;
+  return result;
 }
 
 async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
@@ -428,6 +484,33 @@ async function loadTranscriptCoverage(
   return out;
 }
 
+/**
+ * Unpriced Codex transcript days that carry a project, for Bedrock identities: the evidence that
+ * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
+ */
+async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: string): Promise<UnpricedProjectDayTotal[]> {
+  const rows = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    return (await tx`
+      SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, lower(trim(project)) AS project,
+        COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
+      FROM gateway_usage
+      WHERE app = ${HISTORICAL_INGEST_APP}
+        AND historical_key LIKE 'tr:%'
+        AND provider = 'codex'
+        AND COALESCE(est_cost_usd, 0) = 0
+        AND NULLIF(trim(project), '') IS NOT NULL
+        AND identity ILIKE '%bedrock%'
+      GROUP BY 1, 2, 3`) as Record<string, unknown>[];
+  });
+  const out: UnpricedProjectDayTotal[] = [];
+  for (const r of rows) {
+    if (!r.day || !r.project) continue;
+    out.push({ identity: String(r.identity ?? ""), day: String(r.day), project: String(r.project), tokens: Number(r.tokens ?? 0) });
+  }
+  return out;
+}
+
 async function reconcileHistoryPass(
   sql: SQL,
   getLiveCutoffs: () => Promise<Map<string, number>>,
@@ -499,6 +582,7 @@ async function reconcileHistoryPass(
 
   const historyZone = mapped[0]?.zone || "UTC";
   const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
+  const unpricedProjectDays = await loadUnpricedProjectDays(sql, statementMs, historyZone);
 
   const liveFirstDayByKey = new Map<string, string>();
   for (const [k, ms] of liveCutoffs) {
@@ -506,6 +590,7 @@ async function reconcileHistoryPass(
   }
   const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
     transcriptTotals,
+    unpricedProjectDays,
     liveFirstMsByKey: liveCutoffs,
     poolLiveFirstMsByProvider: poolLiveCutoffs,
   });
@@ -525,7 +610,7 @@ async function reconcileHistoryPass(
       DELETE FROM gateway_usage
       WHERE app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'hh:%'`;
-    const inserted = await insertEventsInTx(tx, events);
+    const inserted = (await insertEventsInTx(tx, events)).inserted;
     let minTs: string | null = prevMinTs;
     for (const e of events) {
       if (minTs === null || e.ts < minTs) minTs = e.ts;
@@ -747,11 +832,66 @@ interface SessionCandidateRow {
   rel_path: string | null;
   pool: string | null;
   session_ref: string;
+  parent_ref?: string | null;
   generation: number;
   committed_bytes: number | string;
   cwd: string | null;
   project: string | null;
   started_at: Date | string | null;
+}
+
+/** The label of one stored session path: the Claude project folder key first, then the working-folder layouts. */
+function labelOfSessionPath(kind: string, root: string | null, relPath: string | null, known: Iterable<string>): string | null {
+  const key = deriveSessionProjectKey(kind, relPath);
+  const fromKey = key === "_" ? undefined : decodeProjectKey(key, known);
+  if (fromKey) return fromKey;
+  const full = [root ?? "", relPath ?? ""].filter((part) => part !== "").join("/");
+  for (const path of [full, root ?? ""]) {
+    if (path === "") continue;
+    const label = validProjectLabel(projectFromCwd(path)) ?? matchProjectFromLegacyCwd(path, known);
+    if (label) return label;
+  }
+  return null;
+}
+
+/** The only distinct label of `labels`, else null: two different labels are ambiguous and give none. */
+function onlyLabel(labels: Iterable<string | null>): string | null {
+  const set = new Set<string>();
+  for (const label of labels) if (label) set.add(label);
+  return set.size === 1 ? [...set][0]! : null;
+}
+
+/** The label of a session row's own `project` column, else of its working folder. */
+function labelOfSessionRow(row: { project: string | null; cwd: string | null }, known: Iterable<string>): string | null {
+  const direct = validProjectLabel(row.project);
+  if (direct) return direct;
+  const cwd = row.cwd?.trim() ?? "";
+  return cwd === "" ? null : (projectFromCwd(cwd) ?? matchProjectFromLegacyCwd(cwd, known) ?? null);
+}
+
+/**
+ * Evidence for a session that has no project of its own (its `project` and `cwd` columns and its transcript lines named none):
+ *  1. the other paths that held the session (`ais_session_path`), when they all name one repository;
+ *  2. the parent session (`parent_ref`), when all its copies name one repository (the highest generation with a label first).
+ * Ambiguous evidence gives null, never a guess. The caller applies the label only to events that have no project.
+ */
+export async function recoverSessionProject(
+  sql: SQL,
+  file: Pick<SessionCandidateRow, "id" | "kind" | "parent_ref">,
+  known: Iterable<string>,
+): Promise<string | null> {
+  const paths = (await sql`
+    SELECT root, rel_path FROM ais_session_path WHERE file_id = ${file.id}::bigint`) as Array<{ root: string | null; rel_path: string | null }>;
+  const fromPaths = onlyLabel(paths.map((p) => labelOfSessionPath(file.kind, p.root, p.rel_path, known)));
+  if (fromPaths) return fromPaths;
+  const parentRef = file.parent_ref?.trim();
+  if (!parentRef) return null;
+  const parents = (await sql`
+    SELECT project, cwd, generation FROM ais_session_file
+    WHERE kind = ${file.kind} AND session_ref = ${parentRef} AND id <> ${file.id}::bigint
+      AND (project IS NOT NULL OR cwd IS NOT NULL)
+    ORDER BY generation DESC`) as Array<{ project: string | null; cwd: string | null; generation: number }>;
+  return onlyLabel(parents.map((row) => labelOfSessionRow(row, known)));
 }
 
 interface SessionPartDbRow {
@@ -955,7 +1095,7 @@ export async function ingestSessionArchiveBatch(
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   // The newest copy of a (kind, identity, session) only: older generations and smaller copies are superseded.
   const candidates = (await sql`
-    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at
+    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at
     FROM ais_session_file f
     LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
     WHERE f.kind = ANY(${tools}::text[])
@@ -965,6 +1105,12 @@ export async function ingestSessionArchiveBatch(
         OR s.generation <> f.generation
         OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
         OR (s.error = 'no_identity' AND s.updated_at < now() - interval '1 day')
+        OR (
+          s.status = 'done'
+          AND COALESCE(s.error, '') <> 'post_cutoff'
+          AND s.project IS NULL
+          AND s.attribution_version < ${HISTORICAL_SESSION_ATTRIBUTION_VERSION}
+        )
       )
       AND NOT EXISTS (
         SELECT 1 FROM ais_session_file g
@@ -1094,8 +1240,16 @@ export async function ingestSessionArchiveBatch(
           prepared.push({ file, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
           continue;
         }
-        const events = extractor.finish();
-        const project = events.find((e) => e.project !== null)?.project ?? fallbackProject;
+        let events = extractor.finish();
+        let project = events.find((e) => e.project !== null)?.project ?? fallbackProject;
+        if (project === null) {
+          // Nothing in the row or the lines named a repository: try the other paths and the parent session.
+          const recovered = await recoverSessionProject(sql, file, knownProjects);
+          if (recovered) {
+            project = recovered;
+            events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
+          }
+        }
         prepared.push({ file, committedBytes, identity, status: "done", error: null, project, events });
       }
     };
@@ -1113,18 +1267,17 @@ export async function ingestSessionArchiveBatch(
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { skipped: true as const, inserted: 0, minTs: null as string | null };
     let inserted = 0;
+    let changed = 0;
     let minTs: string | null = null;
     for (const item of prepared) {
-      const count = await insertEventsInTx(tx, item.events);
+      const res = await insertEventsInTx(tx, item.events, { repairBlankProject: true });
+      const count = res.inserted;
       inserted += count;
-      if (count > 0) {
-        for (const e of item.events) {
-          if (minTs === null || e.ts < minTs) minTs = e.ts;
-        }
-      }
+      changed += res.inserted + res.updated;
+      if (res.minTs !== null && (minTs === null || res.minTs < minTs)) minTs = res.minTs;
       await tx`
-        INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
-        VALUES (${item.file.id}::bigint, ${item.file.kind}, ${item.identity}, ${item.file.session_ref}, ${item.file.generation}, ${item.committedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, now())
+        INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, attribution_version, updated_at)
+        VALUES (${item.file.id}::bigint, ${item.file.kind}, ${item.identity}, ${item.file.session_ref}, ${item.file.generation}, ${item.committedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, ${HISTORICAL_SESSION_ATTRIBUTION_VERSION}, now())
         ON CONFLICT (file_id) DO UPDATE SET
           tool = EXCLUDED.tool,
           identity = EXCLUDED.identity,
@@ -1135,9 +1288,10 @@ export async function ingestSessionArchiveBatch(
           project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
           status = EXCLUDED.status,
           error = EXCLUDED.error,
+          attribution_version = EXCLUDED.attribution_version,
           updated_at = now()`;
     }
-    if (inserted > 0) {
+    if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
       // Recovered session usage lowers the host-history residuals: reconcile `hh:` again.
       await tx`DELETE FROM gateway_usage_historical_history_state`;
@@ -1383,15 +1537,14 @@ export async function ingestHistoricalUsageBatch(
     if (got[0]?.got !== true) return { skipped: true as const, inserted: 0, minTs: null as string | null };
 
     let inserted = 0;
+    let changed = 0;
     let minTs: string | null = null;
     for (const item of prepared) {
-      const count = await insertEventsInTx(tx, item.events);
+      const res = await insertEventsInTx(tx, item.events, { repairBlankProject: true });
+      const count = res.inserted;
       inserted += count;
-      if (count > 0) {
-        for (const e of item.events) {
-          if (minTs === null || e.ts < minTs) minTs = e.ts;
-        }
-      }
+      changed += res.inserted + res.updated;
+      if (res.minTs !== null && (minTs === null || res.minTs < minTs)) minTs = res.minTs;
       await tx`
         INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, updated_at)
         VALUES (${item.file.id}::bigint, ${item.file.generation}, ${item.shippedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, now())
@@ -1404,7 +1557,7 @@ export async function ingestHistoricalUsageBatch(
           error = EXCLUDED.error,
           updated_at = now()`;
     }
-    if (inserted > 0) {
+    if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
       await tx`DELETE FROM gateway_usage_historical_history_state`;
     }
