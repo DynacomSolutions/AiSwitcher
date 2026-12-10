@@ -156,6 +156,7 @@ WITH raw_base AS (
            sp.project,
            ap.project,
            lsp.project,
+           lower(trim(ga.default_project)),
            CASE WHEN (r.session_key IS NULL OR ks.session_key IS NULL) AND r.historical_key NOT LIKE 'hh:%' THEN wp.project ELSE NULL END
          ) AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
@@ -164,6 +165,7 @@ WITH raw_base AS (
   LEFT JOIN archive_projects ap ON r.project IS NULL AND ap.provider = r.provider AND ap.session_key = r.session_key
   LEFT JOIN ledger_session_projects lsp ON r.project IS NULL AND lsp.provider = r.provider AND lsp.session_key = r.session_key
   LEFT JOIN known_sessions ks ON r.project IS NULL AND r.session_key IS NOT NULL AND ks.provider = r.provider AND ks.session_key = r.session_key
+  LEFT JOIN gateway_apps ga ON r.project IS NULL AND ga.name = r.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL
   LEFT JOIN window_projects wp ON r.project IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts) AND wp.day = r.day
 ), app_identity_day_ranked AS (
   SELECT day, provider, identity, app, exact_project AS project, count(*) AS cnt,
@@ -187,14 +189,12 @@ WITH raw_base AS (
          COALESCE(
            rp.project,
            CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN COALESCE(aidp.project, adp.project) ELSE NULL END,
-           lower(trim(ga.default_project)),
            ''
          ) AS project,
          rp.input_tokens, rp.output_tokens, rp.cache_read_tokens, rp.cache_write_tokens, rp.est_cost_usd, rp.ts
   FROM resolved_primary rp
   LEFT JOIN app_identity_day_projects aidp ON rp.project IS NULL AND (rp.session_key IS NULL OR NOT rp.is_known_session) AND aidp.day = rp.day AND aidp.provider = rp.provider AND aidp.identity = rp.identity AND aidp.app = rp.app
   LEFT JOIN app_day_projects adp ON rp.project IS NULL AND (rp.session_key IS NULL OR NOT rp.is_known_session) AND adp.day = rp.day AND adp.provider = rp.provider AND adp.app = rp.app
-  LEFT JOIN gateway_apps ga ON rp.project IS NULL AND ga.name = rp.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL
 ), top AS (
   SELECT day, provider, identity, project FROM (
     SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn

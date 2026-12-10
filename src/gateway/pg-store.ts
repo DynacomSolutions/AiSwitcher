@@ -67,6 +67,7 @@ import usageHistoricalDailyTokensReconcile0061 from "./migrations/0061_usage_his
 import usageHistoricalStreamReingest0062 from "./migrations/0062_usage_historical_stream_reingest.sql" with { type: "text" };
 import gatewayAppsDefaultProject0063 from "./migrations/0063_gateway_apps_default_project.sql" with { type: "text" };
 import usageHistoricalSmokeCutoff0064 from "./migrations/0064_usage_historical_smoke_cutoff_reset.sql" with { type: "text" };
+import usageProjectsDefaultPrecedence0065 from "./migrations/0065_usage_projects_default_precedence_rewind.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -148,6 +149,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0062_usage_historical_stream_reingest", sql: usageHistoricalStreamReingest0062 },
   { version: "0063_gateway_apps_default_project", sql: gatewayAppsDefaultProject0063 },
   { version: "0064_usage_historical_smoke_cutoff_reset", sql: usageHistoricalSmokeCutoff0064 },
+  { version: "0065_usage_projects_default_precedence_rewind", sql: usageProjectsDefaultPrecedence0065 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

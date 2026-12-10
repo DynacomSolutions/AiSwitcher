@@ -58,7 +58,32 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     const states = (await tx`
       SELECT status, error, count(*) AS files
       FROM gateway_usage_historical_file_state GROUP BY 1, 2 ORDER BY 1, 2`) as Array<Record<string, unknown>>;
-    return { buckets, totals, files, states };
+    // One zone only: the rollup keeps a row set per zone, so summing every zone would double-count each month.
+    // Serve the newest complete zone, else the zone with the most progress (same rule as the console reads).
+    const zoneRow = (await tx`
+      SELECT zone FROM gateway_usage_projects_state ORDER BY complete DESC, rolled_through DESC NULLS LAST, zone LIMIT 1`) as Array<Record<string, unknown>>;
+    const rollZone = zoneRow[0]?.zone === undefined ? null : String(zoneRow[0].zone);
+    const rolled = rollZone === null ? [] : ((await tx`
+      SELECT to_char(day, 'YYYY-MM') AS month, provider, identity,
+             COALESCE(sum(est_cost_usd), 0) AS cost, COALESCE(sum(requests), 0) AS requests,
+             COALESCE(sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tokens
+      FROM gateway_usage_projects_daily WHERE project = '' AND zone = ${rollZone}
+      GROUP BY 1, 2, 3 ORDER BY cost DESC, requests DESC LIMIT ${DIAGNOSTICS_MAX_BUCKETS}`) as Array<Record<string, unknown>>);
+    const rolledTotals = rollZone === null ? [] : ((await tx`
+      SELECT to_char(day, 'YYYY-MM') AS month,
+             COALESCE(sum(est_cost_usd), 0) AS cost, COALESCE(sum(requests), 0) AS requests,
+             COALESCE(sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tokens
+      FROM gateway_usage_projects_daily WHERE project = '' AND zone = ${rollZone}
+      GROUP BY 1 ORDER BY 1 DESC`) as Array<Record<string, unknown>>);
+    const trArchive = (await tx`
+      SELECT to_char(COALESCE(first_event_at, last_event_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM') AS month, tool,
+             COALESCE(detected_project, '') <> '' AS has_project, count(*) AS files
+      FROM ais_transcript_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
+    const sessArchive = (await tx`
+      SELECT to_char(COALESCE(started_at, updated_at, last_ingest_at) AT TIME ZONE 'UTC', 'YYYY-MM') AS month, kind AS tool,
+             COALESCE(project, '') <> '' AS has_project, count(*) AS files
+      FROM ais_session_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
+    return { buckets, totals, files, states, rolled, rolledTotals, trArchive, sessArchive };
   });
 
   const identityCutoffs = await loadLiveIdentityCutoffs(sql, CUTOFF_MS);
@@ -76,6 +101,17 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     unattributedTotals: parts.totals.map((r) => ({ month: String(r.month), source: source(r.source), requests: num(r.requests), estCostUsd: num(r.cost) })),
     transcriptFileStats: parts.files.map((r) => ({ tool: String(r.tool), hasProject: r.has_project === true, staleMetadata: r.stale === true, files: num(r.files) })),
     historicalFileStateStats: parts.states.map((r) => ({ status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error), files: num(r.files) })),
+    postRollupUnattributed: parts.rolled.map((r) => ({
+      month: String(r.month), provider: String(r.provider), identity: String(r.identity),
+      estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
+    })),
+    postRollupUnattributedTotals: parts.rolledTotals.map((r) => ({
+      month: String(r.month), estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
+    })),
+    archiveCoverageByMonth: {
+      transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
+      sessionFiles: parts.sessArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
+    },
     liveCutoffs: {
       identities: [...identityCutoffs]
         .filter(([, ms]) => Number.isFinite(ms))
