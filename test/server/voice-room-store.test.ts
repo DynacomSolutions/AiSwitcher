@@ -84,7 +84,7 @@ function createFakeRoomSql() {
     }
 
     if (query.startsWith("INSERT INTO voice_room_archives")) {
-      const now = new Date();
+      const now = new Date(Date.UTC(2026, 0, 1) + archives.length * 1000);
       const row: FakePgArchive = {
         id: String(values[0]),
         room_id: String(values[1]),

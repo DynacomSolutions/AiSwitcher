@@ -1220,7 +1220,9 @@ export class FileVoiceRoomStore implements VoiceRoomStore {
     return await this.runSerialized(async () =>
       (await this.readArchivesUnsafe())
         .filter((a) => a.roomId === cleanRoomId)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((a, index) => ({ a, index }))
+        .sort((x, y) => y.a.createdAt.localeCompare(x.a.createdAt) || y.index - x.index)
+        .map(({ a }) => a)
         .slice(0, MAX_ARCHIVE_LIST)
         .map(archiveMeta),
     );
