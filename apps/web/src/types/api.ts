@@ -1720,6 +1720,27 @@ export interface VoiceRoomResponse {
   backend?: "postgres" | "file";
 }
 
+export interface VoiceRoomArchiveMetaDto {
+  id: string;
+  roomId: string;
+  title: string;
+  summary: string;
+  turnCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceRoomArchiveDto extends VoiceRoomArchiveMetaDto {
+  roster: VoiceRoomRosterEntryDto[];
+  turns: VoiceRoomTurnDto[];
+}
+
+export interface VoiceRoomArchiveResponse {
+  ok: true;
+  archive: VoiceRoomArchiveMetaDto | null;
+  room: VoiceRoomCheckpointDto;
+}
+
 export interface VoiceRoomAppendTurnBody {
   turnId?: string;
   speakerType?: "user" | "agent" | "system";

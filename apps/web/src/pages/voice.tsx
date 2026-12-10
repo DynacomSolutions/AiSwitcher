@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive,
   ArrowUp,
   ExternalLink,
   Hand,
@@ -82,6 +83,7 @@ import {
 } from "@/features/voice/panel-resize";
 import { VoiceAuraCanvas, type VoiceAuraAgent } from "@/features/voice/VoiceAuraCanvas";
 import { VoiceChatFeed } from "@/features/voice/VoiceChatFeed";
+import { VoiceArchivesPanel, voiceArchivesQueryKey } from "@/features/voice/VoiceArchives";
 import { MAX_AGENT_HOPS, VoiceRoomEngine } from "@/features/voice/voice-engine";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -100,7 +102,19 @@ const INITIAL_ROOM_SNAPSHOT: VoiceRoomSnapshot = {
   hopsExhausted: false,
 };
 
+const VOICE_ROOM_ID = "default";
+
 export function VoicePage() {
+  const queryClient = useQueryClient();
+  const [archivesOpen, setArchivesOpen] = useState(false);
+  const [viewingArchiveId, setViewingArchiveId] = useState<string | null>(null);
+  const [archiving, setArchiving] = useState(false);
+  const archivesQuery = useQuery({
+    queryKey: voiceArchivesQueryKey(VOICE_ROOM_ID),
+    queryFn: () => api.listVoiceRoomArchives(VOICE_ROOM_ID),
+    staleTime: 15_000,
+  });
+  const archiveCount = archivesQuery.data?.archives.length ?? 0;
   const [agents, setAgents] = useState<VoiceAgentSlot[]>(() => {
     if (hasVoiceAgentsCache()) return readVoiceAgentsCache();
     return createDefaultAgents();
@@ -1016,6 +1030,76 @@ export function VoicePage() {
     }
   }, []);
 
+  // Archive the live chat, then tear down every live agent session so no context carries over.
+  const handleArchiveNewChat = async () => {
+    if (archiving) return;
+    setArchiving(true);
+    clearAllPendingJoins(joiningAgentIdsRef.current);
+    setMutedSpeechAlert(false);
+    engineRef.current?.disconnectAll();
+    engineRef.current?.setRoomMode("direct");
+    try {
+      const res = await api.archiveVoiceRoom(VOICE_ROOM_ID);
+      setTranscript([]);
+      setLiveCaption(null);
+      setArchivesOpen(false);
+      setViewingArchiveId(null);
+      void queryClient.invalidateQueries({ queryKey: voiceArchivesQueryKey(VOICE_ROOM_ID) });
+      toast.success(
+        res.archive
+          ? `Archived "${res.archive.title}". Join agents again for a fresh context.`
+          : "Started a new chat. Join agents again for a fresh context.",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not archive this chat");
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const closeArchives = () => {
+    setArchivesOpen(false);
+    setViewingArchiveId(null);
+  };
+
+  const renderChatToolbar = () => (
+    <div className="flex flex-wrap items-center gap-1">
+      <button
+        type="button"
+        onClick={() => void handleArchiveNewChat()}
+        disabled={archiving || (transcript.length === 0 && !isAnyConnected)}
+        aria-label="Archive this chat and start a new chat"
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-zinc-300 transition hover:bg-white/10 hover:text-zinc-100 disabled:opacity-40"
+      >
+        <Plus className="size-3" aria-hidden />
+        New chat
+      </button>
+      <button
+        type="button"
+        onClick={() => (archivesOpen ? closeArchives() : setArchivesOpen(true))}
+        aria-pressed={archivesOpen}
+        aria-label="Show archived chats"
+        className={cn(
+          "inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition hover:bg-white/10 hover:text-zinc-100",
+          archivesOpen ? "bg-white/12 text-zinc-100" : "text-zinc-300",
+        )}
+      >
+        <Archive className="size-3" aria-hidden />
+        Archives
+        <span className="rounded-full bg-white/10 px-1.5 text-[10px] text-zinc-300">{archiveCount}</span>
+      </button>
+    </div>
+  );
+
+  const renderArchivesPanel = () => (
+    <VoiceArchivesPanel
+      roomId={VOICE_ROOM_ID}
+      viewingId={viewingArchiveId}
+      onView={setViewingArchiveId}
+      onBack={closeArchives}
+    />
+  );
+
   const handleEndCall = () => {
     clearAllPendingJoins(joiningAgentIdsRef.current);
     setMutedSpeechAlert(false);
@@ -1904,7 +1988,7 @@ export function VoicePage() {
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-white/10 px-3 py-2.5">
             <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
               <MessageSquare className="size-3.5 text-zinc-400" aria-hidden />
               <span>Voice chat</span>
@@ -1937,7 +2021,10 @@ export function VoicePage() {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-3">
+          <div className="border-b border-white/10 px-2.5 py-1.5">{renderChatToolbar()}</div>
+
+          <div className={cn("flex-1 p-3", archivesOpen ? "flex min-h-0 flex-col overflow-hidden" : "overflow-y-auto")}>
+            {archivesOpen ? renderArchivesPanel() : (
             <VoiceChatFeed
               items={transcript}
               canSendToT3={Boolean(t3Configured && effectiveThreadId)}
@@ -1948,9 +2035,10 @@ export function VoicePage() {
                 engineRef.current?.sendUserActionToAgent(agentId, action);
               }}
             />
+            )}
           </div>
 
-          <form onSubmit={handleVoiceChatSubmit} className="border-t border-white/10 p-3">
+          <form onSubmit={handleVoiceChatSubmit} hidden={archivesOpen} className="border-t border-white/10 p-3">
             <div className="flex items-center gap-2">
               <input
                 type="text"
@@ -2165,7 +2253,18 @@ export function VoicePage() {
             </div>
           ) : null}
 
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
+          {drawerTab === "voice" ? (
+            <div className="border-b border-white/10 px-3 py-1.5">{renderChatToolbar()}</div>
+          ) : null}
+
+          <div
+            className={cn(
+              "flex-1 p-4",
+              drawerTab === "voice" && archivesOpen
+                ? "flex min-h-0 flex-col overflow-hidden"
+                : "space-y-2.5 overflow-y-auto",
+            )}
+          >
             {drawerTab === "t3" && t3EnvironmentErrors.length > 0 ? (
               <div
                 role="status"
@@ -2187,7 +2286,9 @@ export function VoicePage() {
                 {t3TopError}
               </div>
             ) : null}
-            {drawerTab === "voice" ? (
+            {drawerTab === "voice" && archivesOpen ? (
+              renderArchivesPanel()
+            ) : drawerTab === "voice" ? (
               <VoiceChatFeed
                 items={transcript}
                 canSendToT3={Boolean(t3Configured && effectiveThreadId)}
@@ -2232,7 +2333,7 @@ export function VoicePage() {
           </div>
 
           {/* Voice room composer (voice tab) or T3 thread composer (t3 tab) with safe bottom padding on mobile */}
-          {drawerTab === "voice" ? (
+          {drawerTab === "voice" && archivesOpen ? null : drawerTab === "voice" ? (
             <form
               onSubmit={handleVoiceChatSubmit}
               className="border-t border-white/10 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
