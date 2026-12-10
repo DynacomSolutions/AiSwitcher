@@ -47,9 +47,11 @@ export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical
   latest.current = text;
   useEffect(() => {
     if (!canonical) return;
-    const written = canonicalLists(schema, state, new URLSearchParams(text)).toString();
+    // Compare with the page defaults, never the saved ones: a key in the address that equals the saved value is still the user's key.
+    const current = new URLSearchParams(text);
+    const written = canonicalLists(writeSchema, writeSchema === schema ? state : parseUrlState(writeSchema, current), current).toString();
     if (written !== text) setParams(new URLSearchParams(written), { replace: true });
-  }, [canonical, schema, state, text, setParams]);
+  }, [canonical, schema, writeSchema, state, text, setParams]);
   const update = useCallback(
     (patch: UrlStatePatch<S>) => {
       const previous = new URLSearchParams(latest.current);
