@@ -46,12 +46,13 @@ export function historicalIngestConfigFromEnv(
   if (env.AIS_HISTORICAL_INGEST === "0") return undefined;
   const cfg = readerConfigFromEnv(env);
   if (!cfg) return undefined;
+  // Prefer the writable gateway database URL, then the gateway store URL, over the transcript reader URL.
+  const databaseUrl = env.AIS_GATEWAY_DATABASE_URL?.trim() || env.AIS_GATEWAY_STORE_DATABASE_URL?.trim() || cfg.databaseUrl;
   return {
-    // Prefer the writable gateway database URL when both gateway and transcript reader URLs are present.
-    databaseUrl: env.AIS_GATEWAY_DATABASE_URL?.trim() || cfg.databaseUrl,
+    databaseUrl,
     store: cfg.store,
     ageIdentity: cfg.ageIdentity,
-    sessions: sessionsReaderConfigFromEnv(env),
+    sessions: sessionsReaderConfigFromEnv({ ...env, AIS_SESSIONS_DATABASE_URL: env.AIS_SESSIONS_DATABASE_URL?.trim() || databaseUrl }),
   };
 }
 

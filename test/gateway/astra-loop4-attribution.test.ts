@@ -493,4 +493,22 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(withSessions.sessions?.bucket).toBe("bucket-a");
     expect(sessionsArchiveFromConfig(withSessions)?.ageIdentity).toBe("AGE-SECRET-KEY-SYNTHETIC_FIXTURE");
   });
+
+  test("enables sessions without AIS_SESSIONS_DATABASE_URL or AIS_GATEWAY_DATABASE_URL", () => {
+    const cfg = historicalIngestConfigFromEnv({
+      AIS_TRANSCRIPT_DATABASE_URL: "postgres://reader.example.com/ais",
+      AIS_TRANSCRIPT_STORE_URL: "http://store.example.com",
+      AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_READ_KEY",
+      AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_READ_SECRET",
+      AIS_TRANSCRIPT_AGE_IDENTITY: "AGE-SECRET-KEY-SYNTHETIC_FIXTURE",
+      AIS_GATEWAY_STORE_DATABASE_URL: "postgres://store.example.com/ais",
+      AIS_SESSIONS_S3_ENDPOINT: "http://store.example.com",
+      AIS_SESSIONS_S3_BUCKET: "bucket-a",
+      AIS_SESSIONS_S3_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_SESSIONS_KEY",
+      AIS_SESSIONS_S3_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_SESSIONS_SECRET",
+      AIS_SESSIONS_AGE_IDENTITY: "AGE-SECRET-KEY-SYNTHETIC_FIXTURE",
+    })!;
+    expect(cfg.databaseUrl).toBe("postgres://store.example.com/ais");
+    expect(cfg.sessions?.bucket).toBe("bucket-a");
+  });
 });
