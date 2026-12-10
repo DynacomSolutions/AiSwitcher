@@ -69,6 +69,7 @@ import gatewayAppsDefaultProject0063 from "./migrations/0063_gateway_apps_defaul
 import usageHistoricalSmokeCutoff0064 from "./migrations/0064_usage_historical_smoke_cutoff_reset.sql" with { type: "text" };
 import usageProjectsDefaultPrecedence0065 from "./migrations/0065_usage_projects_default_precedence_rewind.sql" with { type: "text" };
 import usageProjectsDedicatedAppPrecedence0066 from "./migrations/0066_usage_projects_dedicated_app_precedence_rewind.sql" with { type: "text" };
+import usageHistoricalSessionState0067 from "./migrations/0067_usage_historical_session_state.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -152,6 +153,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0064_usage_historical_smoke_cutoff_reset", sql: usageHistoricalSmokeCutoff0064 },
   { version: "0065_usage_projects_default_precedence_rewind", sql: usageProjectsDefaultPrecedence0065 },
   { version: "0066_usage_projects_dedicated_app_precedence_rewind", sql: usageProjectsDedicatedAppPrecedence0066 },
+  { version: "0067_usage_historical_session_state", sql: usageHistoricalSessionState0067 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
