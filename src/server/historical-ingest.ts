@@ -1,6 +1,5 @@
 import { SQL } from "bun";
 import {
-  HISTORICAL_INGEST_MAX_FILES,
   ingestHistoricalUsageBatch,
   type HistoricalIngestArchive,
   type HistoricalIngestResult,
@@ -18,11 +17,13 @@ import { S3ObjectStore } from "../gateway/transcripts/object-store.ts";
 /** Initial delay after console boot so startup and readiness checks stay fast. */
 export const CONSOLE_HISTORICAL_INGEST_FIRST_MS = 10_000;
 /** Catch-up interval while historical transcript or host-history backlog remains. */
-export const CONSOLE_HISTORICAL_INGEST_CATCHUP_MS = 15_000;
+export const CONSOLE_HISTORICAL_INGEST_CATCHUP_MS = 2_000;
 /** Steady-state interval once the backlog is caught up. */
 export const CONSOLE_HISTORICAL_INGEST_IDLE_MS = 300_000;
 /** Default files per tick on the console catch-up loop. */
-export const CONSOLE_HISTORICAL_INGEST_MAX_FILES = HISTORICAL_INGEST_MAX_FILES;
+export const CONSOLE_HISTORICAL_INGEST_MAX_FILES = 200;
+/** While behind, run the projects rollup only every Nth catch-up batch. */
+export const CONSOLE_HISTORICAL_INGEST_ROLLUP_EVERY = 10;
 
 export interface ConsoleHistoricalIngestConfig {
   databaseUrl: string;
@@ -124,6 +125,7 @@ export class ConsoleHistoricalIngestLoop {
   private closingPromise: Promise<void> | undefined;
   private stopped = false;
   private batches = 0;
+  private rollupPending = false;
   private projectsBehind = false;
 
   constructor(opts: ConsoleHistoricalIngestOptions) {
@@ -174,10 +176,15 @@ export class ConsoleHistoricalIngestLoop {
           `historical-ingest: batch=${this.batches} files=${res.filesProcessed}${sessionFiles > 0 ? ` sessions=${sessionFiles}` : ""} rows=${res.eventsInserted} history=${res.historyEventsInserted}${backfilled > 0 ? ` backfilled=${backfilled}` : ""} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
         );
       }
+      if (res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0) this.rollupPending = true;
+      const rollupDue =
+        !res.behind || this.batches === 1 || this.batches % CONSOLE_HISTORICAL_INGEST_ROLLUP_EVERY === 0;
       if (
         this.runProjectsRollup &&
-        (res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0 || this.projectsBehind || this.batches === 1)
+        rollupDue &&
+        (this.rollupPending || this.projectsBehind || this.batches === 1)
       ) {
+        this.rollupPending = false;
         try {
           const rollup = await this.runProjectsRollup();
           this.projectsBehind = Boolean(rollup && (rollup.behind || rollup.skipped));
