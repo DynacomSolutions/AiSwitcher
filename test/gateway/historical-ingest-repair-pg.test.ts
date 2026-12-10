@@ -31,7 +31,7 @@ if (!url && process.env.CI && !optOut) {
     sql.begin((tx) => insertEventsInTx(tx as unknown as SQL, events, { repairBlankProject }));
   const read = async () =>
     (await sql`SELECT historical_key, project, input_tokens, output_tokens, est_cost_usd FROM gateway_usage WHERE identity = ${IDENTITY} ORDER BY historical_key`) as Array<{
-      historical_key: string; project: string | null; input_tokens: number; output_tokens: number; est_cost_usd: number | string | null;
+      historical_key: string; project: string | null; input_tokens: number | string; output_tokens: number | string; est_cost_usd: number | string | null;
     }>;
 
   describe("insertEventsInTx repairBlankProject (database)", () => {
@@ -57,8 +57,8 @@ if (!url && process.env.CI && !optOut) {
       expect(byKey.get("tr:blank-empty")?.project).toBe("acme-org/acme-app");
       expect(byKey.get("tr:kept")?.project).toBe("acme-org/kept");
       for (const key of ["tr:blank-null", "tr:blank-empty", "tr:kept"]) {
-        expect(byKey.get(key)?.input_tokens).toBe(10);
-        expect(byKey.get(key)?.output_tokens).toBe(10);
+        expect(Number(byKey.get(key)?.input_tokens)).toBe(10);
+        expect(Number(byKey.get(key)?.output_tokens)).toBe(10);
         expect(Number(byKey.get(key)?.est_cost_usd)).toBeCloseTo(0.5, 6);
       }
       expect(rows).toHaveLength(5);
