@@ -1,7 +1,7 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
-import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
+import type { ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
@@ -175,7 +175,16 @@ export class CachedGatewayStore implements GatewayStore {
 
   private applyRead(name: string, app: GatewayApp | undefined, tokens: TokenRecord[]): void {
     // Final: a cached revoked entry and its expiries stay, whatever this read says.
-    if (this.apps.get(name)?.state === "revoked") return;
+    const cached = this.apps.get(name);
+    if (cached?.state === "revoked") {
+      // Final for state and tokens, but defaultProject is metadata: follow the store so every replica agrees.
+      if (app) {
+        const { defaultProject: _old, ...rest } = cached;
+        this.apps.set(name, app.defaultProject === undefined || app.defaultProject === null ? rest : { ...rest, defaultProject: app.defaultProject });
+        this.version++;
+      }
+      return;
+    }
     if (app) {
       this.apps.set(name, app);
       this.tokens.set(name, tokens);
@@ -224,6 +233,21 @@ export class CachedGatewayStore implements GatewayStore {
     this.bump(app.name);
     this.apps.set(app.name, { ...app });
     if (!this.tokens.has(app.name)) this.tokens.set(app.name, []);
+  }
+
+  async setAppDefaultProject(name: string, defaultProject: string | null): Promise<boolean> {
+    const found = await this.inner.setAppDefaultProject(name, defaultProject);
+    if (!found) return false;
+    this.bump(name);
+    const cached = this.apps.get(name);
+    if (cached?.state === "revoked") {
+      // A revoked entry is final for reads, so patch only this metadata field in place.
+      const { defaultProject: _old, ...rest } = cached;
+      this.apps.set(name, defaultProject === null ? rest : { ...rest, defaultProject });
+    } else {
+      await this.refreshApp(name).catch(() => undefined);
+    }
+    return true;
   }
 
   async createApp(app: GatewayApp): Promise<boolean> {
@@ -365,6 +389,10 @@ export class CachedGatewayStore implements GatewayStore {
 
   rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult> {
     return this.inner.rollupProjectsDaily(zone, opts);
+  }
+
+  usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {
+    return this.inner.usageProjectsDiagnostics();
   }
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {

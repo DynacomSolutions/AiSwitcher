@@ -18,6 +18,42 @@ import { validProjectLabel } from "../shared/project-label.ts";
  * The rules only choose the label of a request. They never add or drop a request, so the totals stay equal to the ledger.
  */
 
+/** Prebuilt set of normalised known `org/repo` labels. Build once with `buildKnownProjectIndex`, reuse for every line. */
+export type KnownProjectIndex = ReadonlySet<string>;
+const builtIndexes = new WeakSet<object>();
+
+export function buildKnownProjectIndex(known: Iterable<string> | undefined): KnownProjectIndex {
+  if (known && builtIndexes.has(known as object)) return known as KnownProjectIndex;
+  const labels = new Set<string>();
+  for (const raw of known ?? []) {
+    const norm = validProjectLabel(raw);
+    if (norm?.includes("/")) labels.add(norm);
+  }
+  builtIndexes.add(labels);
+  return labels;
+}
+
+/**
+ * Matches a legacy working folder (one that `projectFromCwd` rejects) against the known `org/repo` labels.
+ * Only an exact consecutive `<org>/<repo>` path segment pair counts. A lone `<repo>` segment never matches.
+ * Returns undefined when nothing, or more than one label, matches. Never uses a hardcoded name.
+ */
+export function matchProjectFromLegacyCwd(cwd: string, known: Iterable<string>): string | undefined {
+  const labels = buildKnownProjectIndex(known);
+  if (labels.size === 0) return undefined;
+  const segments = cwd
+    .trim()
+    .toLowerCase()
+    .split(/[\\/]+/u)
+    .filter((seg) => seg !== "");
+  const hits = new Set<string>();
+  for (let i = 0; i + 1 < segments.length; i++) {
+    const pair = `${segments[i]}/${segments[i + 1]}`;
+    if (labels.has(pair)) hits.add(pair);
+  }
+  return hits.size === 1 ? [...hits][0] : undefined;
+}
+
 /** Claude Code names a project folder after the working folder, with every character that is not a letter or digit written as `-`. */
 const enc = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]/gu, "-");
 
@@ -61,7 +97,7 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
     }
     if (decoded.includes("/")) {
       const fromPath = projectFromCwd(decoded);
-      return fromPath ? validProjectLabel(fromPath) : undefined;
+      return fromPath ? validProjectLabel(fromPath) : matchProjectFromLegacyCwd(decoded, known);
     }
   }
 

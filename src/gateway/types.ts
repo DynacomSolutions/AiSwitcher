@@ -390,3 +390,32 @@ export interface ProjectsDailyView extends ProjectsRevision {
   truncated: boolean;
   truncatedBefore: string | null;
 }
+
+/** One bucket of ledger rows without a project label (counts only, no content). */
+export interface UnattributedBucket {
+  /** `YYYY-MM` (UTC). */
+  month: string;
+  /** `tr` (transcript history), `hh` (host history) or `live` (a gateway request). */
+  source: "tr" | "hh" | "live";
+  provider: string;
+  identity: string;
+  app: string;
+  requests: number;
+  estCostUsd: number;
+  tokens: number;
+}
+
+/** Read-only counts that show where unattributed usage comes from. Never holds a secret or a project name. */
+export interface ProjectsDiagnostics {
+  generatedAt: string;
+  unattributedByMonthSource: UnattributedBucket[];
+  /** True when more buckets exist than the list holds. */
+  unattributedTruncated: boolean;
+  unattributedTotals: Array<{ month: string; source: "tr" | "hh" | "live"; requests: number; estCostUsd: number }>;
+  transcriptFileStats: Array<{ tool: string; hasProject: boolean; staleMetadata: boolean; files: number }>;
+  historicalFileStateStats: Array<{ status: string; error: string | null; files: number }>;
+  liveCutoffs: {
+    identities: Array<{ provider: string; identity: string; cutoff: string }>;
+    pools: Array<{ provider: string; cutoff: string }>;
+  };
+}

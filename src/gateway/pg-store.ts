@@ -8,8 +8,9 @@ import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow,
 import { priceNullCostGroup } from "./usage.ts";
 import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
+import { readProjectsDiagnostics } from "./projects-diagnostics-pg.ts";
 import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
-import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
+import type { ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
 import { planRollupRange, rollupAggregateSql, rollupSource } from "./usage-rollup.ts";
 import init0001 from "./migrations/0001_init.sql" with { type: "text" };
@@ -65,6 +66,7 @@ import voiceAgentsRegistry0060 from "./migrations/0060_voice_agents_registry.sql
 import usageHistoricalDailyTokensReconcile0061 from "./migrations/0061_usage_historical_daily_tokens_reconcile.sql" with { type: "text" };
 import usageHistoricalStreamReingest0062 from "./migrations/0062_usage_historical_stream_reingest.sql" with { type: "text" };
 import gatewayAppsDefaultProject0063 from "./migrations/0063_gateway_apps_default_project.sql" with { type: "text" };
+import usageHistoricalSmokeCutoff0064 from "./migrations/0064_usage_historical_smoke_cutoff_reset.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -145,6 +147,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0061_usage_historical_daily_tokens_reconcile", sql: usageHistoricalDailyTokensReconcile0061 },
   { version: "0062_usage_historical_stream_reingest", sql: usageHistoricalStreamReingest0062 },
   { version: "0063_gateway_apps_default_project", sql: gatewayAppsDefaultProject0063 },
+  { version: "0064_usage_historical_smoke_cutoff_reset", sql: usageHistoricalSmokeCutoff0064 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -448,6 +451,32 @@ export class PgGatewayStore implements GatewayStore {
       }
     });
     await this.notifyApp(a.name);
+  }
+
+  async setAppDefaultProject(name: string, defaultProject: string | null): Promise<boolean> {
+    const found = await this.sql.begin(async (tx) => {
+      const prev = await tx`SELECT default_project FROM gateway_apps WHERE name = ${name} FOR UPDATE`;
+      if (prev.length === 0) return false;
+      const prevDefaultProject: string | null = prev[0]?.default_project ?? null;
+      // Only default_project: `state` is never touched, so a revoked app stays revoked.
+      await tx`UPDATE gateway_apps SET default_project = ${defaultProject} WHERE name = ${name}`;
+      if (prevDefaultProject !== defaultProject) {
+        await tx`
+          UPDATE gateway_usage_projects_state s
+          SET rolled_through = LEAST(
+                s.rolled_through,
+                COALESCE(
+                  (SELECT (min(ts) AT TIME ZONE s.zone)::date FROM gateway_usage WHERE app = ${name}),
+                  s.rolled_through
+                )
+              ),
+              complete = false
+          WHERE EXISTS (SELECT 1 FROM gateway_usage WHERE app = ${name})`;
+      }
+      return true;
+    });
+    if (found) await this.notifyApp(name);
+    return found;
   }
 
   async createApp(a: GatewayApp): Promise<boolean> {
@@ -1095,6 +1124,10 @@ export class PgGatewayStore implements GatewayStore {
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {
     return readProjectsDaily(this.sql, filter, zone, maxRows);
+  }
+
+  usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {
+    return readProjectsDiagnostics(this.sql);
   }
 
   private dailyRows(rows: Record<string, unknown>[], byApp = false): ModelDailyUsageRow[] {
