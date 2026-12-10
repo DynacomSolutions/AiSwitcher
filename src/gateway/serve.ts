@@ -1548,6 +1548,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const admin = createAdminApp({
     store,
     toolsZone,
+    ...(kvCache ? { uiPreferencesKv: kvCache } : {}),
     autoReset: autoResetConfig,
     ...(hooks.openStore || hooks.ping ? {} : { consoleJobs: new PgConsoleJobStore(sharedSql) }),
     resetLog: resetLogger,

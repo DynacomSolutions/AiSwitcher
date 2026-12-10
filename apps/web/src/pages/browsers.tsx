@@ -4,7 +4,7 @@ import { useState } from "react";
 
 import { DataTable } from "@/components/data";
 import { BROWSERS_SCHEMA } from "@/lib/browsers-view";
-import { useUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
 import { toast } from "sonner";
 
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
@@ -78,7 +78,7 @@ function RevokeDialog({ binding, onClose }: { binding: BrowserBindingDto; onClos
 
 export function BrowsersPage() {
   const query = useBrowsersQuery();
-  const [{ revoked: showRevoked }, update] = useUrlState(BROWSERS_SCHEMA);
+  const [{ revoked: showRevoked }, update] = usePageFilters("browsers", BROWSERS_SCHEMA);
   const [revoking, setRevoking] = useState<BrowserBindingDto | null>(null);
   const data = query.data;
   const revokedCount = data?.bindings.filter((b) => b.state === "revoked").length ?? 0;

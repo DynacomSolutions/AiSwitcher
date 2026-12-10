@@ -75,7 +75,8 @@ const TREE: AccountTree = {
 };
 
 const DEFAULTS = parseUrlState(USAGE_SCHEMA, new URLSearchParams()) as UsageState;
-const state = (patch: Partial<UsageState>): UsageState => ({ ...DEFAULTS, ...patch });
+// The tests below were written for the day and tokens view. The page default is month and cost.
+const state = (patch: Partial<UsageState>): UsageState => ({ ...DEFAULTS, g: "day", metric: "tokens", ...patch });
 const decoded = decodeUsageSeries(cube(ROWS));
 const TODAY = "2026-11-19";
 const view = (patch: Partial<UsageState>) => buildUsageView(decoded, state(patch), TREE, TODAY);
@@ -187,7 +188,7 @@ test("the sources table follows the provider, identity and model filters", () =>
 test("the URL schema round trips every filter, and defaults leave the URL", () => {
   const full: UsageState = {
     provider: ["anthropic", "openai"], identity: [identityToken("claude", "m3")], pool: [identityToken("claude", "agent-pool")], model: ["sonnet-x"], app: ["app-one"],
-    since: 30, g: "week", metric: "cost", from: "2026-11-01", to: "2026-11-19",
+    since: 30, g: "week", metric: "tokens", from: "2026-11-01", to: "2026-11-19",
   };
   const text = writeUrlState(USAGE_SCHEMA, full).toString();
   expect(parseUrlState(USAGE_SCHEMA, new URLSearchParams(text))).toEqual(full);

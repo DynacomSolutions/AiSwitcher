@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Navigate, useLocation, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation } from "react-router-dom";
+
+import { useSavedSearchParams } from "@/lib/filter-preferences";
 
 import type { AccountTree } from "@/lib/account-tree";
 
@@ -192,14 +194,17 @@ function DateFilter({ label, value, min, max, onCommit }: { label: string; value
   );
 }
 
+/** The reset log keys that stick between visits. The From and To dates stay out. */
+const RESET_LOG_SAVED_KEYS = ["identity", "pool", "provider", "trigger", "outcome"] as const;
+
 function ResetLog({ filters }: { filters: ResetLogFilters }) {
-  const [params, setParams] = useSearchParams();
+  const [params, setParams, currentParams] = useSavedSearchParams("logs", RESET_LOG_SAVED_KEYS);
   const { tree: fullTree } = useAccountTree();
   const tree = useMemo(() => (fullTree ? logTree(fullTree) : undefined), [fullTree]);
   // Old links (`?identity=<name>`) become identity tokens once the tree is known, with history replace.
   useEffect(() => {
     const mapped = mapLegacyResetLogIdentities(params, tree);
-    if (mapped) setParams(mapped, { replace: true });
+    if (mapped) setParams(mapped);
   }, [params, setParams, tree]);
   const needsTree = filters.identity.length + filters.pool.length > 0 && tree === undefined;
   const scope = useMemo(() => resetLogScope(filters, tree), [filters, tree]);
@@ -207,7 +212,7 @@ function ResetLog({ filters }: { filters: ResetLogFilters }) {
   const query = useResetLogQuery(filters, tree, !scope.empty && !needsTree && !legacy);
   // Two edits can land before the next render (From, then To). The render's `params` would hold neither, so the second edit would
   // drop the first. The address bar is updated at once by the history call, so the next query is built from it.
-  const setFilter = (key: ResetLogFilterKey, value: string | readonly string[]) => setParams(withResetLogFilter(new URLSearchParams(window.location.search), key, value), { replace: true });
+  const setFilter = (key: ResetLogFilterKey, value: string | readonly string[]) => setParams(withResetLogFilter(currentParams(), key, value));
 
   const rows = useMemo(() => {
     // A disabled query keeps the previous answer: a selection that names no account must show nothing.
@@ -233,11 +238,11 @@ function ResetLog({ filters }: { filters: ResetLogFilters }) {
         updatedAt={query.dataUpdatedAt}
       />
 
-      <FilterBar activeCount={activeFilters} onClear={() => setParams(new URLSearchParams(), { replace: true })}>
+      <FilterBar activeCount={activeFilters} onClear={() => setParams(new URLSearchParams())}>
         <IdentityTreeSelect
           tree={tree}
           selection={{ identity: filters.identity, pool: filters.pool }}
-          onChange={(selection) => setParams(withResetLogFilters(new URLSearchParams(window.location.search), { identity: selection.identity, pool: selection.pool }), { replace: true })}
+          onChange={(selection) => setParams(withResetLogFilters(currentParams(), { identity: selection.identity, pool: selection.pool }))}
         />
         <MultiSelect label="Provider" options={PROVIDER_OPTIONS} selected={filters.provider} onChange={(v) => setFilter("provider", v)} allLabel="All providers" />
         <MultiSelect label="Trigger" options={TRIGGER_OPTIONS} selected={filters.trigger} onChange={(v) => setFilter("trigger", v)} allLabel="All triggers" />
@@ -300,7 +305,7 @@ function ResetLog({ filters }: { filters: ResetLogFilters }) {
 
 /** The reset log. The filters live in the query string, written with history replace, so the address alone reproduces the view. */
 export function ResetLogPage() {
-  const [params] = useSearchParams();
+  const [params] = useSavedSearchParams("logs", RESET_LOG_SAVED_KEYS);
   // An address with an invalid value, an unknown key or another order is rewritten to its canonical form, with history replace.
   if (needsCanonicalSearch(params)) {
     return <Navigate to={{ pathname: RESET_LOG_PATH, search: resetLogSearch(readResetLogFilters(params)).toString() }} replace />;

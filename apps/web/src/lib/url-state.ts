@@ -25,11 +25,15 @@ function canonicalLists<S extends UrlSchema>(schema: S, state: UrlState<S>, para
 
 /**
  * The state of a schema in the query string. `schema` must be a module constant.
+ * `onChange` gets the keys of each patch after the address is written (saved preferences use it).
  * With `canonical`, an address whose list keys are not canonical (an unknown list item, another order, a repeat) is rewritten
  * once with history replace. Other keys stay as written.
  */
-export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical?: boolean } = {}): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
+export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical?: boolean; onChange?: (touched: Partial<UrlState<S>>) => void } = {}): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
   const canonical = options.canonical === true;
+  // The latest change listener, so an inline callback does not change `update` on each render.
+  const onChange = useRef(options.onChange);
+  onChange.current = options.onChange;
   const [params, setParams] = useSearchParams();
   const text = params.toString();
   // Parse only when the query string changes.
@@ -48,10 +52,12 @@ export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical
     (patch: UrlStatePatch<S>) => {
       const previous = new URLSearchParams(latest.current);
       const current = parseUrlState(schema, previous);
-      const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
+      const touched = typeof patch === "function" ? patch(current) : patch;
+      const next = { ...current, ...touched };
       const written = writeUrlState(schema, next, previous);
       latest.current = written.toString();
       setParams(written, { replace: true });
+      onChange.current?.(touched);
     },
     [schema, setParams],
   );

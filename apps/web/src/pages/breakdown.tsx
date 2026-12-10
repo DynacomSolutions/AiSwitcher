@@ -29,7 +29,10 @@ import { formatCount, formatDateTime, formatMoney, formatTokens } from "@/lib/fo
 import { periodLabel } from "@/lib/usage-period";
 import type { BucketGranularity } from "@/lib/usage-cube";
 import { chartColour, dayInZone } from "@/lib/usage-view";
-import { useUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
+
+/** Keys that stay out of the saved preferences (a chart range). */
+const BREAKDOWN_NO_SAVE = ["from", "to"] as const;
 
 const BASE = "/breakdown";
 const TABS: PageTab[] = [
@@ -317,7 +320,7 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
 }
 
 export function BreakdownPage() {
-  const [state, update] = useUrlState(BREAKDOWN_SCHEMA);
+  const [state, update] = usePageFilters("breakdown", BREAKDOWN_SCHEMA, { exclude: BREAKDOWN_NO_SAVE });
   const [params, setParams] = useSearchParams();
   const { search } = useLocation();
   const { tree: fullTree } = useAccountTree();
