@@ -25,7 +25,7 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 5;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 6;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -148,6 +148,9 @@ async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<M
     SELECT provider, session_key, min(ts) AS first_ts
     FROM gateway_usage
     WHERE app <> ${HISTORICAL_INGEST_APP}
+      AND app NOT LIKE 'e2e-%'
+      AND app NOT LIKE 'smoke-%'
+      AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
       AND session_key = ANY(${sessionIds}::text[])
     GROUP BY provider, session_key`) as SessionCutoffRow[];
   const out = new Map<string, number>();
@@ -342,7 +345,7 @@ export async function loadLivePoolCutoffs(
         AND u.app NOT LIKE 'smoke-%'
         AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
         AND u.identity <> '-'
-        AND a.target->>'kind' = 'pool'
+        AND (CASE WHEN jsonb_typeof(a.target) = 'string' THEN (a.target #>> '{}')::jsonb ELSE a.target END)->>'kind' = 'pool'
       GROUP BY u.provider, u.identity`) as CutoffRow[];
   });
   for (const r of rows) {

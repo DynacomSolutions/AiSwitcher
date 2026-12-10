@@ -67,7 +67,7 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
   });
 
   test("the reconcile version is 5 and the line limit is 16 MiB", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(5);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(6);
     expect(HISTORICAL_INGEST_MAX_LINE_BYTES).toBe(16 * 1024 * 1024);
   });
 
@@ -334,7 +334,7 @@ describe("item 4: attribution diagnostics", () => {
 
     const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
     const headers = { Host: "127.0.0.1:47129" };
-    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], liveCutoffs: { identities: [], pools: [] } };
+    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], postRollupUnattributed: [], postRollupUnattributedTotals: [], archiveCoverageByMonth: { transcriptFiles: [], sessionFiles: [] }, liveCutoffs: { identities: [], pools: [] } };
     const ok = createApp({ ...base, gatewayProjectsDiagnostics: async () => ({ configured: true, diagnostics }) });
     const okRes = await ok.request("/api/usage/projects/diagnostics", { headers });
     expect(okRes.status).toBe(200);

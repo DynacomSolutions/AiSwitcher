@@ -49,7 +49,7 @@ const TIME_WINDOW_BYTES = 64 * 1024;
 /** Bytes of a part that the project detector decodes when a file has no detected project yet. */
 const PROJECT_SCAN_BYTES = 256 * 1024;
 /** Current transcript metadata extraction schema version (migration 0055). Bump to re-backfill already-shipped files. */
-export const TRANSCRIPT_METADATA_VERSION = 2;
+export const TRANSCRIPT_METADATA_VERSION = 3;
 const MAX_EVENT_MS = 4_102_444_800_000;
 const validEventMs = (ms: number): number | null => (Number.isFinite(ms) && ms > 0 && ms < MAX_EVENT_MS ? ms : null);
 /** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */

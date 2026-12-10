@@ -58,7 +58,21 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     const states = (await tx`
       SELECT status, error, count(*) AS files
       FROM gateway_usage_historical_file_state GROUP BY 1, 2 ORDER BY 1, 2`) as Array<Record<string, unknown>>;
-    return { buckets, totals, files, states };
+    const rolled = (await tx`
+      SELECT to_char(day, 'YYYY-MM') AS month, provider, identity,
+             COALESCE(sum(est_cost_usd), 0) AS cost, COALESCE(sum(requests), 0) AS requests,
+             COALESCE(sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tokens
+      FROM gateway_usage_projects_daily WHERE project = ''
+      GROUP BY 1, 2, 3 ORDER BY cost DESC, requests DESC`) as Array<Record<string, unknown>>;
+    const trArchive = (await tx`
+      SELECT to_char(COALESCE(first_event_at, last_event_at, created_at) AT TIME ZONE 'UTC', 'YYYY-MM') AS month, tool,
+             COALESCE(detected_project, '') <> '' AS has_project, count(*) AS files
+      FROM ais_transcript_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
+    const sessArchive = (await tx`
+      SELECT to_char(COALESCE(started_at, updated_at, last_ingest_at) AT TIME ZONE 'UTC', 'YYYY-MM') AS month, kind AS tool,
+             COALESCE(project, '') <> '' AS has_project, count(*) AS files
+      FROM ais_session_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
+    return { buckets, totals, files, states, rolled, trArchive, sessArchive };
   });
 
   const identityCutoffs = await loadLiveIdentityCutoffs(sql, CUTOFF_MS);
@@ -76,6 +90,21 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     unattributedTotals: parts.totals.map((r) => ({ month: String(r.month), source: source(r.source), requests: num(r.requests), estCostUsd: num(r.cost) })),
     transcriptFileStats: parts.files.map((r) => ({ tool: String(r.tool), hasProject: r.has_project === true, staleMetadata: r.stale === true, files: num(r.files) })),
     historicalFileStateStats: parts.states.map((r) => ({ status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error), files: num(r.files) })),
+    postRollupUnattributed: parts.rolled.map((r) => ({
+      month: String(r.month), provider: String(r.provider), identity: String(r.identity),
+      estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
+    })),
+    postRollupUnattributedTotals: [...parts.rolled.reduce((m, r) => {
+      const k = String(r.month);
+      const t = m.get(k) ?? { month: k, estCostUsd: 0, requests: 0, tokens: 0 };
+      t.estCostUsd += num(r.cost); t.requests += num(r.requests); t.tokens += num(r.tokens);
+      return m.set(k, t);
+    }, new Map<string, { month: string; estCostUsd: number; requests: number; tokens: number }>()).values()]
+      .sort((a, b) => b.month.localeCompare(a.month)),
+    archiveCoverageByMonth: {
+      transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
+      sessionFiles: parts.sessArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
+    },
     liveCutoffs: {
       identities: [...identityCutoffs]
         .filter(([, ms]) => Number.isFinite(ms))

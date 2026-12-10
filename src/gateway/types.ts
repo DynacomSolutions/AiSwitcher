@@ -414,6 +414,14 @@ export interface ProjectsDiagnostics {
   unattributedTotals: Array<{ month: string; source: "tr" | "hh" | "live"; requests: number; estCostUsd: number }>;
   transcriptFileStats: Array<{ tool: string; hasProject: boolean; staleMetadata: boolean; files: number }>;
   historicalFileStateStats: Array<{ status: string; error: string | null; files: number }>;
+  /** Rows left in the rolled-up table with no project, by month, provider and identity (largest cost first). */
+  postRollupUnattributed: Array<{ month: string; provider: string; identity: string; estCostUsd: number; requests: number; tokens: number }>;
+  postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
+  /** Archive file counts by month, tool and whether a project is known. `kind` names the tool for session files. */
+  archiveCoverageByMonth: {
+    transcriptFiles: Array<{ month: string; tool: string; hasProject: boolean; files: number }>;
+    sessionFiles: Array<{ month: string; tool: string; hasProject: boolean; files: number }>;
+  };
   liveCutoffs: {
     identities: Array<{ provider: string; identity: string; cutoff: string }>;
     pools: Array<{ provider: string; cutoff: string }>;

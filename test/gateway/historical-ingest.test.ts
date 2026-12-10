@@ -2992,7 +2992,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("JOIN gateway_apps a") && text.includes("target->>'kind' = 'pool'")) {
+        if (text.includes("JOIN gateway_apps a") && text.includes("->>'kind' = 'pool'")) {
           // Only pool-app members served pool traffic, starting 2026-11-03 (never pinned-org on 2026-11-02).
           return [{ provider: "claude", identity: "pool-member-1", first_ts: "2026-11-03T00:00:00.000Z" }];
         }
@@ -3059,7 +3059,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
   });
 
   test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(5);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(6);
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
     ).text();
@@ -3120,7 +3120,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         if (text.includes("FROM gateway_usage_history")) return [];
         if (text.includes("FROM ais_transcript_file tf")) {
           return files
-            .filter((f) => !f.detected_project && f.metadata_version < 2)
+            .filter((f) => !f.detected_project && f.metadata_version < 3)
             .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
         }
         if (text.includes("FROM gateway_usage_projects_daily")) {
@@ -3202,7 +3202,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(s3Reads).toBe(2); // File 503 decoded directly and skipped S3 reads.
     expect(files.find((f) => f.id === "501")!.detected_project).toBe("acme/app-one");
     expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/service-bff");
-    expect(files.every((f) => f.metadata_version === 2)).toBe(true);
+    expect(files.every((f) => f.metadata_version === 3)).toBe(true);
     expect(rewound.target).toBe("2026-12-05T11:30:00.000Z");
 
     // Second pass runs once per file: zero additional S3 reads.
@@ -3224,7 +3224,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         if (text.includes("FROM gateway_usage_history")) return [];
         if (text.includes("FROM ais_transcript_file tf")) {
           return files
-            .filter((f) => !f.detected_project && f.metadata_version < 2)
+            .filter((f) => !f.detected_project && f.metadata_version < 3)
             .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
         }
         if (text.includes("FROM gateway_usage_projects_daily")) return [];
@@ -3261,7 +3261,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const archive = { objects: { get: async () => undefined }, ageIdentity };
     const res = await ingestHistoricalUsageBatch(makeSql(), { archive });
     expect(res.behind).toBe(false);
-    expect(files.every((f) => f.metadata_version === 2)).toBe(true);
+    expect(files.every((f) => f.metadata_version === 3)).toBe(true);
   });
 
   test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {

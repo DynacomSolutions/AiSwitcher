@@ -96,7 +96,7 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_day_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN COALESCE(aidp.project, adp.project) ELSE NULL END");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("lower(trim(ga.default_project))");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("LEFT JOIN gateway_apps ga ON rp.project IS NULL AND ga.name = rp.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("LEFT JOIN gateway_apps ga ON r.project IS NULL AND ga.name = r.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("AND wp.day = r.day");
   });

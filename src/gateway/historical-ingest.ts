@@ -177,6 +177,7 @@ function lineMayContainProject(line: string): boolean {
   return (
     line.includes("repositories") ||
     line.includes(".worktrees") ||
+    line.includes('"cwd"') ||
     line.includes('"project"') ||
     line.includes("Repo:") ||
     line.includes("Repository:") ||
@@ -277,6 +278,17 @@ function createClaudeExtractor(
     pushLine(line: string): void {
       const hasUsage = line.includes('"usage"');
       if (!hasUsage) {
+        if (explicitProject === null && line.includes('"cwd"')) {
+          try {
+            const meta = JSON.parse(line) as unknown;
+            if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+              const metaProj = projectFromCwdSafe((meta as Record<string, unknown>).cwd, knownIndex(input));
+              if (metaProj) lastSeenProject = metaProj;
+            }
+          } catch {
+            // Not JSON: fall through to the text scan below.
+          }
+        }
         if (explicitProject === null && lineMayContainProject(line)) {
           const lineProj = pickLineProject(tracker.observeLine(line));
           if (lineProj) lastSeenProject = lineProj;
@@ -853,10 +865,25 @@ function preCoverageFraction(
 }
 
 /** Proportionally deducts `deduct` from `items` in place, clamping every field at 0. */
-function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefined): void {
-  if (!deduct || items.length === 0) return;
+const COST_COVERED_EPSILON = 1e-9;
+
+/**
+ * Deducts `deduct` from `items` proportionally per category and returns the part of `deduct` that the
+ * items could not absorb (so callers can carry it to another bucket). An item whose positive cost is
+ * fully covered keeps cost 0 and drops its tokens, so it never reprices as phantom extra USD.
+ */
+function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefined): UsageTotals {
+  const leftover = emptyTotals();
+  if (!deduct) return leftover;
   const sum = emptyTotals();
   for (const item of items) addTotals(sum, item);
+  const left = (total: number, sub: number): number => Math.max(0, sub - total);
+  leftover.inputTokens = left(sum.inputTokens, deduct.inputTokens);
+  leftover.outputTokens = left(sum.outputTokens, deduct.outputTokens);
+  leftover.cacheReadTokens = left(sum.cacheReadTokens, deduct.cacheReadTokens);
+  leftover.cacheWriteTokens = left(sum.cacheWriteTokens, deduct.cacheWriteTokens);
+  leftover.estCostUsd = left(sum.estCostUsd, deduct.estCostUsd);
+  if (items.length === 0) return leftover;
   const ratio = (total: number, sub: number): number =>
     total > 0 && sub > 0 ? Math.max(0, 1 - sub / total) : 1;
   const rIn = ratio(sum.inputTokens, deduct.inputTokens);
@@ -865,12 +892,21 @@ function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefi
   const rCw = ratio(sum.cacheWriteTokens, deduct.cacheWriteTokens);
   const rCost = ratio(sum.estCostUsd, deduct.estCostUsd);
   for (const item of items) {
+    const hadCost = item.estCostUsd > COST_COVERED_EPSILON;
     item.inputTokens = Math.round(item.inputTokens * rIn);
     item.outputTokens = Math.round(item.outputTokens * rOut);
     item.cacheReadTokens = Math.round(item.cacheReadTokens * rCr);
     item.cacheWriteTokens = Math.round(item.cacheWriteTokens * rCw);
     item.estCostUsd = item.estCostUsd * rCost;
+    if (hadCost && item.estCostUsd <= COST_COVERED_EPSILON) {
+      item.estCostUsd = 0;
+      item.inputTokens = 0;
+      item.outputTokens = 0;
+      item.cacheReadTokens = 0;
+      item.cacheWriteTokens = 0;
+    }
   }
+  return leftover;
 }
 
 /**
@@ -1231,8 +1267,21 @@ export function extractHistoricalHistoryEvents(
   }
 
   // Deduct pool-identity transcript totals (`swap`, `pool`, `*-pool`) proportionally per (provider, day).
+  const poolLeftoverByProv = new Map<GatewayProvider, UsageTotals>();
   for (const [provDayKey, items] of dailyByProvDay) {
-    deductProportionally(items, poolTrByProvDay.get(provDayKey));
+    const leftover = deductProportionally(items, poolTrByProvDay.get(provDayKey));
+    const leftSum =
+      leftover.inputTokens + leftover.outputTokens + leftover.cacheReadTokens + leftover.cacheWriteTokens + leftover.estCostUsd;
+    if (leftSum > 0) {
+      const provider = provDayKey.slice(0, provDayKey.indexOf("\u0000")) as GatewayProvider;
+      const day = provDayKey.slice(provDayKey.indexOf("\u0000") + 1);
+      const provCutoff = providerCutoffDay(provider);
+      if (provCutoff === undefined || day < provCutoff) {
+        const acc = poolLeftoverByProv.get(provider) ?? emptyTotals();
+        addTotals(acc, leftover);
+        poolLeftoverByProv.set(provider, acc);
+      }
+    }
     for (const item of items) {
       if (item.estCostUsd <= 1e-6 && item.inputTokens + item.outputTokens + item.cacheReadTokens + item.cacheWriteTokens <= 0) {
         continue;
@@ -1261,6 +1310,11 @@ export function extractHistoricalHistoryEvents(
   // Deduct remaining pre-cutoff pool-identity transcript totals across `host-snapshot-models` items
   // when a provider has no daily rows on those days, so pool transcripts never double-count `hh:models:`.
   const poolTrForModelsByProv = new Map<GatewayProvider, UsageTotals>();
+  for (const [provider, leftover] of poolLeftoverByProv) {
+    const existing = poolTrForModelsByProv.get(provider) ?? emptyTotals();
+    addTotals(existing, leftover);
+    poolTrForModelsByProv.set(provider, existing);
+  }
   for (const [provDayKey, totals] of poolTrByProvDay) {
     if (dailyByProvDay.has(provDayKey)) continue;
     const sep = provDayKey.indexOf("\u0000");
