@@ -25,12 +25,12 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 4;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 5;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
 /** Maximum length (chars) buffered for a single JSONL line across part boundaries before discarding that corrupt line. */
-export const HISTORICAL_INGEST_MAX_LINE_BYTES = 4 * 1024 * 1024;
+export const HISTORICAL_INGEST_MAX_LINE_BYTES = 16 * 1024 * 1024;
 export const HISTORICAL_INGEST_MAX_BATCH_BYTES = 64 * 1024 * 1024;
 export const HISTORICAL_INGEST_CONCURRENCY = 4;
 export const HISTORICAL_INGEST_INSERT_BATCH = 500;
@@ -122,13 +122,16 @@ async function loadKnownProjects(sql: SQL): Promise<string[]> {
     .filter((s): s is string => s !== undefined);
 }
 
-async function loadLiveIdentityCutoffs(sql: SQL, statementMs: number): Promise<Map<string, number>> {
+export async function loadLiveIdentityCutoffs(sql: SQL, statementMs: number): Promise<Map<string, number>> {
   const rows = await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     return (await tx`
       SELECT provider, identity, min(ts) AS first_ts
       FROM gateway_usage
       WHERE app <> ${HISTORICAL_INGEST_APP}
+        AND app NOT LIKE 'e2e-%'
+        AND app NOT LIKE 'smoke-%'
+        AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
       GROUP BY provider, identity`) as CutoffRow[];
   });
   const out = new Map<string, number>();
@@ -309,7 +312,7 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
  * so pinned-only non-member accounts (which may enter the gateway earlier) never pull pool-identity
  * transcripts (`swap`, `pool`, `*-pool`) to an early cutoff.
  */
-async function loadLivePoolCutoffs(
+export async function loadLivePoolCutoffs(
   sql: SQL,
   liveCutoffs: ReadonlyMap<string, number>,
   statementMs: number,
@@ -335,6 +338,9 @@ async function loadLivePoolCutoffs(
       FROM gateway_usage u
       JOIN gateway_apps a ON a.name = u.app
       WHERE u.app <> ${HISTORICAL_INGEST_APP}
+        AND u.app NOT LIKE 'e2e-%'
+        AND u.app NOT LIKE 'smoke-%'
+        AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
         AND u.identity <> '-'
         AND a.target->>'kind' = 'pool'
       GROUP BY u.provider, u.identity`) as CutoffRow[];
@@ -617,7 +623,7 @@ export async function backfillTranscriptDetectedProjects(
       while (nextIndex < toRead.length) {
         const file = toRead[nextIndex++]!;
         const shippedBytes = Number(file.shipped_bytes);
-        const tracker = new TranscriptProjectTracker();
+        const tracker = new TranscriptProjectTracker(knownProjects);
         let read: { ok: true } | { miss: string };
         try {
           read = await streamTranscriptLines(

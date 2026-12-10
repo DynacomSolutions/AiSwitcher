@@ -8,7 +8,7 @@ import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
-import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
+import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -43,6 +43,11 @@ export interface GatewayStore {
   listApps(): Promise<GatewayApp[]>;
   /** Creates or updates an app. Throws AppRevokedError when the stored app is revoked (a revoked app is never changed). */
   putApp(app: GatewayApp): Promise<void>;
+  /**
+   * Sets ONLY the default project (`org/repo`, or null to clear) of an existing app, whatever its state: a revoked app stays revoked.
+   * False, and no change, when the app does not exist.
+   */
+  setAppDefaultProject(name: string, defaultProject: string | null): Promise<boolean>;
   /** Creates an app only when its name is free (active or revoked). False, and no change, when any app already holds the name. */
   createApp(app: GatewayApp): Promise<boolean>;
   /** Adds a token only to an existing active app; throws AppRevokedError otherwise. */
@@ -97,6 +102,8 @@ export interface GatewayStore {
   backfillCosts(opts?: { wide?: boolean; now?: Date; ready?: () => boolean }): Promise<CostBackfillSummary>;
   /** The daily project rollup rows, or undefined when the rollup has never run. */
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
+  /** Read-only counts that show where unattributed usage comes from. Undefined when the store has no database (the memory store). */
+  usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined>;
   /**
    * Imports history rows. A row with the same key (source, generation, provider, identity, day, model) is replaced
    * exactly, so importing one generation again is idempotent. A new generation adds rows. Nothing is ever deleted.
@@ -206,6 +213,15 @@ export class MemoryGatewayStore implements GatewayStore {
     if (this.apps.get(app.name)?.state === "revoked") throw new AppRevokedError(app.name);
     this.apps.set(app.name, { ...app });
     this.changed(app.name);
+  }
+
+  async setAppDefaultProject(name: string, defaultProject: string | null): Promise<boolean> {
+    const cur = this.apps.get(name);
+    if (!cur) return false;
+    const { defaultProject: _prev, ...rest } = cur;
+    this.apps.set(name, defaultProject === null ? rest : { ...rest, defaultProject });
+    this.changed(name);
+    return true;
   }
 
   async createApp(app: GatewayApp): Promise<boolean> {
@@ -589,6 +605,10 @@ export class MemoryGatewayStore implements GatewayStore {
 
   async rollupProjectsDaily(): Promise<RollupProjectsResult> {
     return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
+  }
+
+  async usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {
+    return undefined;
   }
 
   async usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ProjectsDailyView | undefined> {

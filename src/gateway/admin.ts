@@ -872,6 +872,33 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json({ app: name, token: t.token, prefix: t.prefix, previousTokensExpireAt: previousExpiresAt }, 201);
   });
 
+  // Metadata only: allowed on a revoked app too, and it never changes the state of the app.
+  hono.patch("/apps/:name/default-project", async (c) => {
+    const name = c.req.param("name");
+    let raw: unknown;
+    try {
+      raw = await jsonBody(c.req.raw);
+    } catch {
+      return err(400, "body is not valid JSON");
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || !("defaultProject" in raw)) return err(400, "body must be { defaultProject: string | null }");
+    const value = (raw as { defaultProject: unknown }).defaultProject;
+    let next: string | null;
+    if (value === null || value === "") {
+      next = null;
+    } else if (typeof value === "string") {
+      const valid = validProjectLabel(value.trim());
+      if (!valid) return err(400, "defaultProject must be a valid org/repo label");
+      next = valid;
+    } else {
+      return err(400, "defaultProject must be a valid org/repo label");
+    }
+    if (!(await read.getApp(name))) return err(404, "no such app");
+    if (!(await store.setAppDefaultProject(name, next))) return err(404, "no such app");
+    const app = await read.getApp(name);
+    return app ? c.json(await appView(read, app)) : err(404, "no such app");
+  });
+
   hono.post("/apps/:name/revoke", async (c) => {
     const name = c.req.param("name");
     if (!(await read.getApp(name))) return err(404, "no such app");
@@ -1031,6 +1058,13 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const view = await store.usageProjectsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}) }, deps.toolsZone ?? "UTC");
     if (!view) return Response.json({ error: "the project rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json({ ...view, ...(by === "client" ? { by: "client" } : {}), estimate: true });
+  });
+
+  // Read-only counts of unattributed usage (no project names, no secrets). 503 when the store has no database.
+  hono.get("/usage/projects/diagnostics", async (c) => {
+    const view = await store.usageProjectsDiagnostics();
+    if (!view) return Response.json({ error: "project diagnostics need the gateway database", code: "not_configured" }, { status: 503 });
+    return c.json(view);
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

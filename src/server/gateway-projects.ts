@@ -1,4 +1,4 @@
-import type { ProjectsDailyRow, ProjectsDailyView } from "../gateway/types.ts";
+import type { ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "../gateway/types.ts";
 import { adminGet, type LoadGatewayToolsDeps } from "./gateway-tools.ts";
 
 /**
@@ -59,6 +59,23 @@ export async function loadGatewayProjectsDaily(deps: LoadGatewayToolsDeps & { fr
   }
   const view = mapGatewayProjectsDaily(await got.res.json().catch(() => undefined));
   return view ? { configured: true, view } : { configured: true, error: "admin answered an unreadable project rollup" };
+}
+
+export interface GatewayProjectsDiagnosticsResult {
+  configured: boolean;
+  diagnostics?: ProjectsDiagnostics;
+  error?: string;
+  outdated?: true;
+}
+
+/** Read-only attribution counts from the gateway admin API (`GET /usage/projects/diagnostics`). Never throws. */
+export async function loadGatewayProjectsDiagnostics(deps: LoadGatewayToolsDeps = {}): Promise<GatewayProjectsDiagnosticsResult> {
+  const got = await adminGet("/usage/projects/diagnostics", deps);
+  if (!got.configured) return { configured: false };
+  if (!got.res) return { configured: true, error: got.outdated ? PROJECTS_OUTDATED_MESSAGE : (got.error ?? "admin unreachable"), ...(got.outdated ? { outdated: true as const } : {}) };
+  const body = (await got.res.json().catch(() => undefined)) as ProjectsDiagnostics | undefined;
+  if (!body || typeof body !== "object" || !Array.isArray(body.unattributedByMonthSource)) return { configured: true, error: "admin answered unreadable project diagnostics" };
+  return { configured: true, diagnostics: body };
 }
 
 /** One row as `GET /api/usage/projects` serves it. `path` is always empty: the ledger holds a repository label, never a folder. */
