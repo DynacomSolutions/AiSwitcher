@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { archiveTurnsToTranscript } from "../src/features/voice/VoiceArchives.tsx";
+import { archiveTurnsToTranscript } from "../src/features/voice/voice-archives-model.ts";
 
 describe("archiveTurnsToTranscript", () => {
   test("maps archived turns to read-only transcript rows", () => {

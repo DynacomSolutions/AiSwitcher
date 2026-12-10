@@ -4,24 +4,11 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { api } from "@/lib/api";
-import type { VoiceRoomArchiveDto, VoiceRoomArchiveMetaDto } from "@/types/api";
+import type { VoiceRoomArchiveMetaDto } from "@/types/api";
 import { VoiceChatFeed } from "./VoiceChatFeed";
-import type { VoiceTranscriptItem } from "./model";
+import { archiveTurnsToTranscript } from "./voice-archives-model";
 
 export const voiceArchivesQueryKey = (roomId: string) => ["voice-room-archives", roomId] as const;
-
-/** Map archived room turns to read-only transcript rows. They never reach a live agent. */
-export function archiveTurnsToTranscript(archive: VoiceRoomArchiveDto): VoiceTranscriptItem[] {
-  return archive.turns.map((turn) => ({
-    id: `${archive.id}-${turn.turnSeq}`,
-    role: turn.speakerType === "user" ? "user" : turn.speakerType === "system" ? "system" : "assistant",
-    text: turn.text,
-    createdAt: turn.createdAt,
-    agentId: turn.speakerType === "agent" ? turn.speakerId : undefined,
-    agentName: turn.speakerType === "agent" ? turn.speakerName : undefined,
-    interrupted: turn.interrupted,
-  }));
-}
 
 function formatWhen(iso: string): string {
   const dt = new Date(iso);
