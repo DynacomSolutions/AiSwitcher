@@ -234,7 +234,7 @@ function makeEvent(params: {
     cacheReadTokens: params.cacheReadTokens,
     cacheWriteTokens: params.cacheWriteTokens,
   };
-  const priced = params.explicitCost !== undefined && params.explicitCost !== null && params.explicitCost > 0
+  const priced = params.explicitCost !== undefined && params.explicitCost !== null && params.explicitCost >= 0
     ? params.explicitCost
     : estimateCost(params.provider, counts) ?? null;
   return {
@@ -768,6 +768,8 @@ interface UsageTotals {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   estCostUsd: number;
+  /** Set when a positive source cost was fully covered by live or transcript rows: the cost stays an exact 0. */
+  costCovered?: boolean;
 }
 
 const emptyTotals = (): UsageTotals => ({
@@ -859,7 +861,8 @@ const COST_COVERED_EPSILON = 1e-6;
 /**
  * Deducts `deduct` from `items` proportionally per category and returns the part of `deduct` that the
  * items could not absorb (so callers can carry it to another bucket). An item whose positive cost is
- * fully covered keeps cost 0 and drops its tokens, so it never reprices as phantom extra USD.
+ * fully covered keeps an exact cost 0 (`costCovered`) and its remaining tokens; the emitter passes the explicit 0,
+ * so the tokens never reprice as phantom extra USD.
  */
 function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefined): UsageTotals {
   const leftover = emptyTotals();
@@ -889,10 +892,7 @@ function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefi
     item.estCostUsd = item.estCostUsd * rCost;
     if (hadCost && item.estCostUsd <= COST_COVERED_EPSILON) {
       item.estCostUsd = 0;
-      item.inputTokens = 0;
-      item.outputTokens = 0;
-      item.cacheReadTokens = 0;
-      item.cacheWriteTokens = 0;
+      item.costCovered = true;
     }
   }
   return leftover;
@@ -1295,7 +1295,7 @@ export function extractHistoricalHistoryEvents(
         client: "host-history",
         project: null,
         historicalKey: `hh:daily:${item.provider}:${item.identity}:${item.day}:${item.model ?? ""}`,
-        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : null,
+        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : item.costCovered ? 0 : null,
       });
       if (ev) out.push(ev);
     }
@@ -1354,7 +1354,7 @@ export function extractHistoricalHistoryEvents(
         client: "host-history",
         project: null,
         historicalKey: `hh:models:${item.provider}:${item.identity}:${item.effectiveDay}:${item.model ?? ""}`,
-        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : null,
+        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : item.costCovered ? 0 : null,
       });
       if (ev) out.push(ev);
     }

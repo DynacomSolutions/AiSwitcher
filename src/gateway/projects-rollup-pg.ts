@@ -153,10 +153,10 @@ WITH raw_base AS (
          COALESCE(r.project, sp.project, ap.project, lsp.project) AS exact_project,
          COALESCE(
            r.project,
+           lower(trim(ga.default_project)),
            sp.project,
            ap.project,
            lsp.project,
-           lower(trim(ga.default_project)),
            CASE WHEN (r.session_key IS NULL OR ks.session_key IS NULL) AND r.historical_key NOT LIKE 'hh:%' THEN wp.project ELSE NULL END
          ) AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
