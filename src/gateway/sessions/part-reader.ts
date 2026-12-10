@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { S3Client } from "bun";
 import type { SessionPartRow } from "./session-store.ts";
 import type { SessionsEnrichConfig } from "./enrich-config.ts";
+import { readAborted } from "../transcripts/object-store.ts";
 
 /** Why a part could not be read. The enrichment counts each kind and backs off from the file. */
 export type PartErrorKind = "fetch" | "missing" | "decrypt" | "integrity" | "bad_key";
@@ -19,7 +20,7 @@ export class PartReadError extends Error {
 /** Where encrypted part objects come from. */
 export interface PartSource {
   /** The stored bytes of one object. Throws `PartReadError` (`fetch`, `missing` or `bad_key`). */
-  read(objectKey: string): Promise<Uint8Array>;
+  read(objectKey: string, opts?: { signal?: AbortSignal }): Promise<Uint8Array>;
 }
 
 /** Bun S3 client against HoardDB object storage. It only reads (spike 0.2: Bun cannot send `If-None-Match`, and the console needs reads only). */
@@ -36,11 +37,13 @@ export class S3PartSource implements PartSource {
     });
   }
 
-  async read(objectKey: string): Promise<Uint8Array> {
+  async read(objectKey: string, opts: { signal?: AbortSignal } = {}): Promise<Uint8Array> {
     if (!objectKey || objectKey.includes("..") || objectKey.startsWith("/") || !objectKey.startsWith(this.cfg.prefix)) {
       throw new PartReadError("bad_key", "the object key is outside the configured prefix");
     }
     try {
+      // With a signal the object is read as a stream: an abort cancels the reader and closes the connection.
+      if (opts.signal) return await readAborted(this.client.file(objectKey).stream(), opts.signal);
       return await this.client.file(objectKey).bytes();
     } catch (err) {
       const code = String((err as { code?: unknown })?.code ?? "");

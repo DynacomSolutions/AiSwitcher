@@ -1236,6 +1236,8 @@ export function extractHistoricalHistoryEvents(
             cacheReadTokens,
             cacheWriteTokens,
             estCostUsd,
+            // A fully covered cost keeps an exact 0: the emitter never reprices the remaining tokens.
+            ...(item.costCovered ? { costCovered: true } : {}),
           });
         }
         continue;
@@ -1255,6 +1257,7 @@ export function extractHistoricalHistoryEvents(
         cacheReadTokens: item.cacheReadTokens,
         cacheWriteTokens: item.cacheWriteTokens,
         estCostUsd: item.estCostUsd,
+        ...(item.costCovered ? { costCovered: true } : {}),
       });
     }
     modelsByProv.set(provider, provModels);
@@ -1361,4 +1364,68 @@ export function extractHistoricalHistoryEvents(
   }
 
   return out;
+}
+
+/** The `ais_session_file` columns that name where a session lives. `identity` is NULL in production: nothing writes it. */
+export interface SessionFilePlace {
+  kind: string;
+  identity?: string | null;
+  root?: string | null;
+  relPath?: string | null;
+  pool?: string | null;
+}
+
+const SESSION_ROOT_SUBFOLDERS = new Set(["projects", "sessions", "archived_sessions"]);
+
+const splitPath = (value: string | null | undefined): string[] => (value ?? "").replace(/\\/g, "/").split("/").filter((s) => s !== "");
+
+const cleanIdentitySegment = (raw: string | undefined): string | null => {
+  if (raw === undefined) return null;
+  // Same rule as `classifyTranscript`: `<identity>.projects` is the identity folder with projects kept beside it.
+  const id = (raw.endsWith(".projects") && raw.length > ".projects".length ? raw.slice(0, -".projects".length) : raw).trim();
+  return id === "" || id.startsWith(".") ? null : id;
+};
+
+/**
+ * The identity an archived session belongs to, spelled exactly as `classifyTranscript` spells it for `ais_transcript_file`,
+ * so the `tr:<tool>:<identity>:<session>:...` ledger keys of both archives are the same and a session counts once.
+ * Order: the stored column; the `<tool>/<identity>/` layout of the relative path; the `<tool>/<identity>` layout or
+ * `.<tool>-<identity>` folder name at the end of the root; the swap pool folder; `default` for a bare `.<tool>` root;
+ * any other plain folder name. Returns null only when nothing names an identity (the file is then retried, never dropped).
+ */
+export function deriveSessionIdentity(place: SessionFilePlace): string | null {
+  const direct = place.identity?.trim();
+  if (direct) return direct;
+  const kind = place.kind;
+  const rel = splitPath(place.relPath);
+  if (rel.length >= 3 && rel[0] === kind) {
+    const id = cleanIdentitySegment(rel[1]);
+    if (id) return id;
+  }
+  const root = splitPath(place.root);
+  while (root.length > 0 && SESSION_ROOT_SUBFOLDERS.has(root[root.length - 1]!)) root.pop();
+  const at = root.lastIndexOf(kind);
+  if (at >= 0 && at < root.length - 1) {
+    const id = cleanIdentitySegment(root[at + 1]);
+    if (id) return id;
+  }
+  const base = root[root.length - 1];
+  for (const prefix of [`.${kind}-`, `${kind}-`]) {
+    if (base?.startsWith(prefix) && base.length > prefix.length) return base.slice(prefix.length);
+  }
+  const pool = place.pool?.trim();
+  if (pool) return pool;
+  if (base === `.${kind}` || base === kind) return "default";
+  if (base && !base.startsWith(".")) return base;
+  return null;
+}
+
+/** The Claude project folder key of a session path (`projects/<key>/...`), else `_` like `NO_PROJECT`. */
+export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined): string {
+  if (kind !== "claude") return "_";
+  const rel = splitPath(relPath);
+  if (rel[0] === "claude" && rel[1]?.endsWith(".projects") && rel.length >= 4) return rel[2]!;
+  const at = rel.indexOf("projects");
+  if (at >= 0 && rel.length - at >= 3) return rel[at + 1]!;
+  return "_";
 }

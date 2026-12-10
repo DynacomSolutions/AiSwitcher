@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import {
   canonicalGatewayProvider,
@@ -10,8 +11,11 @@ import {
   type HistoricalTranscriptExtractor,
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
+  deriveSessionIdentity,
+  deriveSessionProjectKey,
 } from "./historical-ingest.ts";
-import { decodeProjectKey } from "./transcript-project.ts";
+import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
+import { decodeProjectKey, matchProjectFromLegacyCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
@@ -25,7 +29,7 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 7;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 8;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -43,9 +47,21 @@ export interface HistoricalIngestArchive {
   ageIdentity: string;
 }
 
+/** The session archive (`ais_session_file` parts): the console's sessions object store reader and age identity. */
+export interface HistoricalSessionArchive {
+  parts: PartSource;
+  ageIdentity: string;
+}
+
 export interface HistoricalIngestOptions {
   /** Archive object store + age identity; when omitted, only the `gateway_usage_history` pass runs. */
   archive?: HistoricalIngestArchive;
+  /**
+   * Optional session archive. When set, `ais_session_file` sessions that `ais_transcript_file` never shipped
+   * (April to November) are ingested with the same extractor and `tr:` keys as transcripts. Optional so local
+   * mode and tests without a sessions object store degrade cleanly.
+   */
+  sessionsArchive?: HistoricalSessionArchive;
   maxFiles?: number;
   maxLineBytes?: number;
   maxBatchBytes?: number;
@@ -62,6 +78,8 @@ export interface HistoricalIngestResult {
   eventsInserted: number;
   historyEventsInserted: number;
   detectedProjectsBackfilled?: number;
+  /** Session archive files read or marked in this tick (already included in `filesProcessed`). */
+  sessionFilesProcessed?: number;
   minInsertedTs: string | null;
   behind: boolean;
   skipped: boolean;
@@ -122,26 +140,73 @@ async function loadKnownProjects(sql: SQL): Promise<string[]> {
     .filter((s): s is string => s !== undefined);
 }
 
-export async function loadLiveIdentityCutoffs(sql: SQL, statementMs: number): Promise<Map<string, number>> {
+export interface LiveCutoffs {
+  /** Earliest billable live gateway row per `provider\0identity`. */
+  identities: Map<string, number>;
+  /** Earliest live row per provider across its pool member identities (any identity that ever served a pool app). */
+  pools: Map<GatewayProvider, number>;
+}
+
+/**
+ * Loads the identity cutoffs and the pool cutoffs in ONE aggregate pass over `gateway_usage`.
+ *
+ * Eligible pool apps are pre-filtered in a small CTE (a `gateway_apps.target` stored as a JSONB string or object,
+ * never the ingest, `e2e-` or `smoke-` apps) and left-joined, so `bool_or` marks every identity that ever served
+ * a pool app. The pool cutoff of a provider is the earliest direct cutoff of any of those identities, so a pool
+ * member's earlier own traffic is kept. `explicitPoolMembers` overrides the detected members of a provider.
+ * Pinned-only accounts that entered the gateway earlier never pull a pool identity to an early cutoff.
+ */
+export async function loadLiveCutoffs(
+  sql: SQL,
+  statementMs: number,
+  explicitPoolMembers?: ReadonlyMap<GatewayProvider, ReadonlySet<string>>,
+): Promise<LiveCutoffs> {
   const rows = await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     return (await tx`
-      SELECT provider, identity, min(ts) AS first_ts
-      FROM gateway_usage
-      WHERE app <> ${HISTORICAL_INGEST_APP}
-        AND app NOT LIKE 'e2e-%'
-        AND app NOT LIKE 'smoke-%'
-        AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
-      GROUP BY provider, identity`) as CutoffRow[];
+      WITH pool_apps AS (
+        SELECT a.name
+        FROM gateway_apps a
+        WHERE a.name <> ${HISTORICAL_INGEST_APP}
+          AND a.name NOT LIKE 'e2e-%'
+          AND a.name NOT LIKE 'smoke-%'
+          AND (CASE WHEN jsonb_typeof(a.target) = 'string' THEN (a.target #>> '{}')::jsonb ELSE a.target END)->>'kind' = 'pool'
+      )
+      SELECT u.provider, u.identity, min(u.ts) AS first_ts,
+             bool_or(pa.name IS NOT NULL AND u.identity <> '-') AS is_pool_member
+      FROM gateway_usage u
+      LEFT JOIN pool_apps pa ON pa.name = u.app
+      WHERE u.app <> ${HISTORICAL_INGEST_APP}
+        AND u.app NOT LIKE 'e2e-%'
+        AND u.app NOT LIKE 'smoke-%'
+        AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+      GROUP BY u.provider, u.identity`) as Array<CutoffRow & { is_pool_member?: boolean | null }>;
   });
-  const out = new Map<string, number>();
+  const identities = new Map<string, number>();
+  const pools = new Map<GatewayProvider, number>();
+  const lowerPool = (provider: GatewayProvider, ms: number): void => {
+    const prev = pools.get(provider);
+    if (prev === undefined || ms < prev) pools.set(provider, ms);
+  };
   for (const r of rows) {
     const ms = toMs(r.first_ts);
-    if (Number.isFinite(ms)) out.set(`${r.provider}\u0000${r.identity}`, ms);
+    if (!Number.isFinite(ms)) continue;
+    identities.set(`${r.provider}\u0000${r.identity}`, ms);
+    if (r.is_pool_member !== true) continue;
+    const provider = canonicalGatewayProvider(r.provider);
+    if (!provider || explicitPoolMembers?.has(provider)) continue;
+    lowerPool(provider, ms);
   }
-  return out;
+  if (explicitPoolMembers) {
+    for (const [provider, members] of explicitPoolMembers) {
+      for (const member of members) {
+        const ms = identities.get(`${provider}\u0000${member}`);
+        if (ms !== undefined) lowerPool(provider, ms);
+      }
+    }
+  }
+  return { identities, pools };
 }
-
 async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<Map<string, number>> {
   if (sessionIds.length === 0) return new Map();
   const rows = (await sql`
@@ -204,21 +269,16 @@ async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
     WHERE s.rolled_through > (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
 }
 
-async function streamTranscriptLines(
-  parts: readonly PartRow[],
-  shippedBytes: number,
-  archive: HistoricalIngestArchive,
-  objectTimeoutMs: number,
-  maxLineBytes: number,
-  onLine: (line: string) => boolean | void,
-): Promise<{ ok: true } | { miss: string }> {
-  if (parts.length === 0) return { miss: "no_parts" };
-  const decoder = new TextDecoder("utf-8", { fatal: false });
+/**
+ * Splits decoded text chunks into lines across part boundaries. A line longer than `maxLineBytes` is discarded.
+ * `onLine` returns true to stop early. `end()` flushes the final line without a newline.
+ */
+function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolean | void) {
   let carry = "";
   let discardingOversizedLine = false;
   let stopped = false;
 
-  const feedChunk = (chunk: string): void => {
+  const feed = (chunk: string): void => {
     if (chunk.length === 0 || stopped) return;
     let start = 0;
     let nl = chunk.indexOf("\n", start);
@@ -253,6 +313,29 @@ async function streamTranscriptLines(
     }
   };
 
+  return {
+    feed,
+    get stopped(): boolean {
+      return stopped;
+    },
+    end(): void {
+      if (!stopped && !discardingOversizedLine && carry.length > 0) onLine(carry);
+    },
+  };
+}
+
+async function streamTranscriptLines(
+  parts: readonly PartRow[],
+  shippedBytes: number,
+  archive: HistoricalIngestArchive,
+  objectTimeoutMs: number,
+  maxLineBytes: number,
+  onLine: (line: string) => boolean | void,
+): Promise<{ ok: true } | { miss: string }> {
+  if (parts.length === 0) return { miss: "no_parts" };
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const lines = createLineFeeder(maxLineBytes, onLine);
+
   let end = 0;
   for (const part of parts) {
     if (Number(part.object_bytes) > MAX_PART_STORED_BYTES) return { miss: "part_too_large" };
@@ -273,15 +356,13 @@ async function streamTranscriptLines(
       throw err;
     });
     if (!plain) return { miss: "corrupt_part" };
-    feedChunk(decoder.decode(plain, { stream: true }));
+    lines.feed(decoder.decode(plain, { stream: true }));
     end = Number(part.end_offset);
-    if (stopped) return { ok: true };
+    if (lines.stopped) return { ok: true };
   }
   if (end !== shippedBytes) return { miss: "incomplete" };
-  feedChunk(decoder.decode());
-  if (!stopped && !discardingOversizedLine && carry.length > 0) {
-    onLine(carry);
-  }
+  lines.feed(decoder.decode());
+  lines.end();
   return { ok: true };
 }
 
@@ -304,109 +385,6 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
   const out = new Map<GatewayProvider, number>();
   for (const [key, ms] of liveCutoffs) {
     const provider = key.split("\u0000")[0] as GatewayProvider;
-    const prev = out.get(provider);
-    if (prev === undefined || ms < prev) out.set(provider, ms);
-  }
-  return out;
-}
-
-/**
- * Computes each provider's earliest live gateway timestamp across its **pool member identities** only,
- * so pinned-only non-member accounts (which may enter the gateway earlier) never pull pool-identity
- * transcripts (`swap`, `pool`, `*-pool`) to an early cutoff.
- */
-export async function loadLivePoolCutoffs(
-  sql: SQL,
-  liveCutoffs: ReadonlyMap<string, number>,
-  statementMs: number,
-  explicitPoolMembers?: ReadonlyMap<GatewayProvider, ReadonlySet<string>>,
-): Promise<Map<GatewayProvider, number>> {
-  const out = new Map<GatewayProvider, number>();
-  if (explicitPoolMembers) {
-    for (const [provider, members] of explicitPoolMembers) {
-      let minMs: number | undefined;
-      for (const member of members) {
-        const ms = liveCutoffs.get(`${provider}\u0000${member}`);
-        if (ms !== undefined && Number.isFinite(ms) && (minMs === undefined || ms < minMs)) {
-          minMs = ms;
-        }
-      }
-      if (minMs !== undefined) out.set(provider, minMs);
-    }
-  }
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
-      SELECT f.provider, f.identity, f.first_ts
-      FROM gateway_apps a
-      CROSS JOIN LATERAL (
-        SELECT u.provider, u.identity, u.ts AS first_ts
-        FROM gateway_usage u
-        WHERE u.app = a.name
-          AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
-          AND u.identity <> '-'
-        ORDER BY u.ts ASC
-        LIMIT 1
-      ) f
-      WHERE a.name <> ${HISTORICAL_INGEST_APP}
-        AND a.name NOT LIKE 'e2e-%'
-        AND a.name NOT LIKE 'smoke-%'
-        AND (CASE WHEN jsonb_typeof(a.target) = 'string' THEN (a.target #>> '{}')::jsonb ELSE a.target END)->>'kind' = 'pool'`) as CutoffRow[];
-  });
-  // Pool members whose own earlier direct traffic must survive: the lateral lookup only finds
-  // the first pool row per app, which may belong to a different member.
-  const pairProviders: string[] = [];
-  const pairIdentities: string[] = [];
-  for (const key of liveCutoffs.keys()) {
-    const [prov, ident] = key.split("\u0000");
-    if (prov && ident && ident !== "-") {
-      pairProviders.push(prov);
-      pairIdentities.push(ident);
-    }
-  }
-  const memberRows =
-    pairProviders.length === 0
-      ? []
-      : await sql.begin(async (tx) => {
-          await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-          return (await tx`
-            SELECT p.provider, p.identity
-            FROM unnest(${pairProviders}::text[], ${pairIdentities}::text[]) AS p(provider, identity)
-            WHERE EXISTS (
-              SELECT 1 FROM gateway_usage u
-              JOIN gateway_apps pa ON pa.name = u.app
-              WHERE u.provider = p.provider
-                AND u.identity = p.identity
-                AND pa.name <> ${HISTORICAL_INGEST_APP}
-                AND pa.name NOT LIKE 'e2e-%'
-                AND pa.name NOT LIKE 'smoke-%'
-                AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
-                AND (CASE WHEN jsonb_typeof(pa.target) = 'string' THEN (pa.target #>> '{}')::jsonb ELSE pa.target END)->>'kind' = 'pool'
-              LIMIT 1)`) as { provider: string; identity: string }[];
-        });
-  for (const r of memberRows) {
-    const provider = canonicalGatewayProvider(r.provider);
-    if (!provider || explicitPoolMembers?.has(provider)) continue;
-    const ms = liveCutoffs.get(`${r.provider}\u0000${r.identity}`);
-    if (ms === undefined || !Number.isFinite(ms)) continue;
-    const prev = out.get(provider);
-    if (prev === undefined || ms < prev) out.set(provider, ms);
-  }
-  for (const r of rows) {
-    const provider = canonicalGatewayProvider(r.provider);
-    if (!provider) continue;
-    if (explicitPoolMembers?.has(provider)) continue;
-    const directMs = liveCutoffs.get(`${r.provider}\u0000${r.identity}`);
-    const poolMs = toMs(r.first_ts);
-    const ms =
-      directMs !== undefined && Number.isFinite(poolMs)
-        ? Math.min(directMs, poolMs)
-        : directMs !== undefined
-          ? directMs
-          : Number.isFinite(poolMs)
-            ? poolMs
-            : undefined;
-    if (ms === undefined) continue;
     const prev = out.get(provider);
     if (prev === undefined || ms < prev) out.set(provider, ms);
   }
@@ -761,6 +739,415 @@ export async function backfillTranscriptDetectedProjects(
   };
 }
 
+interface SessionCandidateRow {
+  id: string;
+  kind: string;
+  identity: string | null;
+  root: string | null;
+  rel_path: string | null;
+  pool: string | null;
+  session_ref: string;
+  generation: number;
+  committed_bytes: number | string;
+  cwd: string | null;
+  project: string | null;
+  started_at: Date | string | null;
+}
+
+interface SessionPartDbRow {
+  file_id: string;
+  start_offset: number | string;
+  end_offset: number | string;
+  plain_bytes: number | string;
+  object_bytes: number | string;
+  plain_sha256: string;
+  object_key: string;
+}
+
+export interface HistoricalSessionPassResult {
+  filesProcessed: number;
+  eventsInserted: number;
+  minTs: string | null;
+  behind: boolean;
+  skipped: boolean;
+}
+
+const EMPTY_SESSION_PASS: HistoricalSessionPassResult = { filesProcessed: 0, eventsInserted: 0, minTs: null, behind: false, skipped: false };
+
+/** The identity cutoff of a provider: the identity's own, else the pool or provider cutoff for a pool identity. */
+function makeEffectiveIdentityCutoff(
+  liveCutoffs: ReadonlyMap<string, number>,
+  poolLiveCutoffs: ReadonlyMap<GatewayProvider, number>,
+): (provider: GatewayProvider, identity: string) => number | undefined {
+  const providerLiveCutoffs = providerLiveCutoffsFrom(liveCutoffs);
+  return (provider, identity) => {
+    const direct = liveCutoffs.get(`${provider}\u0000${identity}`);
+    if (direct !== undefined) return direct;
+    if (isPoolIdentity(identity)) return poolLiveCutoffs.get(provider) ?? providerLiveCutoffs.get(provider);
+    return undefined;
+  };
+}
+
+async function withObjectTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new PartReadError("fetch", "the part object read timed out")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Counts of part decodes across one batch: a wrong age key fails EVERY encrypted part, a damaged part fails alone. */
+interface DecodeStats {
+  decoded: number;
+  decryptFailed: number;
+}
+
+async function streamSessionLines(
+  parts: readonly SessionPartDbRow[],
+  committedBytes: number,
+  archive: HistoricalSessionArchive,
+  objectTimeoutMs: number,
+  maxLineBytes: number,
+  onLine: (line: string) => boolean | void,
+  stats: DecodeStats = { decoded: 0, decryptFailed: 0 },
+): Promise<{ ok: true } | { miss: string }> {
+  if (parts.length === 0) return { miss: "no_parts" };
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const lines = createLineFeeder(maxLineBytes, onLine);
+  let end = 0;
+  for (const part of parts) {
+    if (Number(part.object_bytes) > MAX_PART_STORED_BYTES) return { miss: "part_too_large" };
+    if (Number(part.start_offset) !== end) return { miss: "gap" };
+    let plain: Uint8Array;
+    try {
+      const stored = await withObjectTimeout(archive.parts.read(part.object_key, { signal: AbortSignal.timeout(objectTimeoutMs) }), objectTimeoutMs);
+      // A truncated or padded object is damaged data, checked before any age work.
+      if (stored.byteLength !== Number(part.object_bytes)) return { miss: "corrupt_part" };
+      plain = await decodePartBytes(
+        stored,
+        { plainBytes: Number(part.plain_bytes), plainSha256: part.plain_sha256 },
+        archive.ageIdentity,
+      );
+      stats.decoded += 1;
+    } catch (err) {
+      if (!(err instanceof PartReadError)) throw err;
+      // A store outage is not the part's fault: fail the pass and retry next tick.
+      if (err.kind === "fetch") throw err;
+      // One undecryptable part is recorded as corrupt; the pass fails only when no part of the batch decrypts (wrong key).
+      if (err.kind === "decrypt") {
+        stats.decryptFailed += 1;
+        return { miss: "corrupt_part" };
+      }
+      return { miss: err.kind === "missing" ? "missing_object" : "corrupt_part" };
+    }
+    lines.feed(decoder.decode(plain, { stream: true }));
+    end = Number(part.end_offset);
+    if (lines.stopped) return { ok: true };
+  }
+  if (end !== committedBytes) return { miss: "incomplete" };
+  lines.feed(decoder.decode());
+  lines.end();
+  return { ok: true };
+}
+
+/**
+ * Marks session files that started at or after their live cutoff as `post_cutoff` in one statement, so a tick
+ * never spends its file budget (or any object read) on sessions the gateway already measured itself.
+ * Best effort: when the ingest lock is busy, the per-file check in the pass does the same work.
+ */
+async function markPostCutoffSessions(
+  sql: SQL,
+  tools: readonly string[],
+  cutoffs: LiveCutoffs,
+  statementMs: number,
+  lockMs: number,
+): Promise<number> {
+  // The `identity` column is NULL in production, so the identity is derived in code and the cutoff test runs here.
+  const providerCutoffs = providerLiveCutoffsFrom(cutoffs.identities);
+  const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(cutoffs.identities, cutoffs.pools);
+  const eligible = tools.filter((t) => t !== "pi" && canonicalGatewayProvider(t) !== undefined);
+  const allMs = [...cutoffs.identities.values(), ...cutoffs.pools.values(), ...providerCutoffs.values()];
+  if (eligible.length === 0 || allMs.length === 0) return 0;
+  const earliestIso = new Date(Math.min(...allMs)).toISOString();
+  const rows = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return 0;
+    const candidates = (await tx`
+      /* post_cutoff_candidates */
+      SELECT f.id::text AS id, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
+      FROM ais_session_file f
+      LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
+      WHERE f.kind = ANY(${eligible}::text[])
+        AND f.committed_bytes > 0
+        AND f.started_at IS NOT NULL
+        AND f.started_at >= ${earliestIso}::timestamptz
+        AND (
+          s.file_id IS NULL
+          OR s.generation <> f.generation
+          OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+        )
+      LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT}`) as SessionCandidateRow[];
+    const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
+    for (const f of candidates) {
+      const provider = canonicalGatewayProvider(f.kind);
+      const identity = deriveSessionIdentity({ kind: f.kind, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool });
+      if (!provider || !identity) continue;
+      const cutoff = effectiveIdentityCutoff(provider, identity);
+      const startedMs = toMs(f.started_at);
+      if (cutoff === undefined || !Number.isFinite(startedMs) || startedMs < cutoff) continue;
+      out.ids.push(f.id);
+      out.kinds.push(f.kind);
+      out.identities.push(identity);
+      out.refs.push(f.session_ref);
+      out.generations.push(Number(f.generation));
+      out.bytes.push(Number(f.committed_bytes));
+      out.projects.push(validProjectLabel(f.project) ?? null);
+    }
+    if (out.ids.length === 0) return 0;
+    const res = (await tx`
+      INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
+      SELECT t.id::bigint, t.kind, t.identity, t.ref, t.generation, t.bytes, 0, NULLIF(lower(trim(t.project)), ''), 'done', 'post_cutoff', now()
+      FROM unnest(${out.ids}::text[], ${out.kinds}::text[], ${out.identities}::text[], ${out.refs}::text[], ${out.generations}::int[], ${out.bytes}::bigint[], ${out.projects}::text[])
+        AS t(id, kind, identity, ref, generation, bytes, project)
+      ON CONFLICT (file_id) DO UPDATE SET
+        generation = EXCLUDED.generation,
+        committed_bytes = EXCLUDED.committed_bytes,
+        identity = EXCLUDED.identity,
+        project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
+        status = EXCLUDED.status,
+        error = EXCLUDED.error,
+        updated_at = now()
+      RETURNING 1`) as unknown[];
+    return res.length;
+  });
+  return rows;
+}
+
+/**
+ * One bounded pass over the session archive (`ais_session_file`). It reads each pre-cutoff session once per
+ * generation and byte size, feeds its lines to the SAME extractor as `ais_transcript_file`, and inserts with the same
+ * `tr:` historical keys, so a session that exists in both archives is counted once (`ON CONFLICT DO NOTHING`).
+ * The `project` column may be NULL (April to August): the extractor finds the project from the `cwd` lines, and the
+ * row `cwd` is only a fallback. New events rewind the project roll-up and force a host-history reconcile.
+ */
+export async function ingestSessionArchiveBatch(
+  sql: SQL,
+  archive: HistoricalSessionArchive,
+  getCutoffs: () => Promise<LiveCutoffs>,
+  opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs"> = {},
+): Promise<HistoricalSessionPassResult> {
+  const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
+  const maxLineBytes = Math.max(1024, opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES);
+  const maxBatchBytes = Math.max(1024, opts.maxBatchBytes ?? HISTORICAL_INGEST_MAX_BATCH_BYTES);
+  const concurrency = Math.max(1, Math.min(8, Math.trunc(opts.concurrency ?? HISTORICAL_INGEST_CONCURRENCY)));
+  const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
+  const lockMs = opts.lockTimeoutMs ?? HISTORICAL_INGEST_LOCK_TIMEOUT_MS;
+  const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
+
+  const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
+  // The newest copy of a (kind, identity, session) only: older generations and smaller copies are superseded.
+  const candidates = (await sql`
+    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at
+    FROM ais_session_file f
+    LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
+    WHERE f.kind = ANY(${tools}::text[])
+      AND f.committed_bytes > 0
+      AND (
+        s.file_id IS NULL
+        OR s.generation <> f.generation
+        OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+        OR (s.error = 'no_identity' AND s.updated_at < now() - interval '1 day')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_session_file g
+        WHERE g.kind = f.kind
+          AND g.identity IS NOT DISTINCT FROM f.identity
+          AND g.session_ref = f.session_ref
+          AND g.id <> f.id
+          AND (g.generation, g.committed_bytes, g.id) > (f.generation, f.committed_bytes, f.id)
+      )
+    ORDER BY COALESCE(f.started_at, f.updated_at, f.last_ingest_at) ASC, f.id ASC
+    LIMIT ${maxFiles + 1}`) as SessionCandidateRow[];
+
+  let behind = candidates.length > maxFiles;
+  const batch = candidates.slice(0, maxFiles);
+  // An idle tick never scans the ledger for cutoffs.
+  if (batch.length === 0) return EMPTY_SESSION_PASS;
+
+  const cutoffs = await getCutoffs();
+  const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(cutoffs.identities, cutoffs.pools);
+  const bulkMarked = await markPostCutoffSessions(sql, tools, cutoffs, statementMs, lockMs);
+
+  interface PreparedSession {
+    file: SessionCandidateRow;
+    committedBytes: number;
+    /** Derived from the row (the `identity` column is NULL in production), spelled as `ais_transcript_file` spells it. */
+    identity: string | null;
+    status: "done" | "skipped";
+    error: string | null;
+    project: string | null;
+    events: HistoricalUsageEvent[];
+  }
+  const prepared: PreparedSession[] = [];
+  const identityByFile = new Map<string, string>();
+  const toRead: SessionCandidateRow[] = [];
+  let batchBytes = 0;
+
+  for (const file of batch) {
+    const committedBytes = Number(file.committed_bytes);
+    const identity = deriveSessionIdentity({ kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool }) ?? "";
+    if (identity === "") {
+      // Recorded honestly: the ledger key needs an identity. `no_identity` is retried after a day, never final.
+      prepared.push({ file, committedBytes, identity: null, status: "skipped", error: "no_identity", project: validProjectLabel(file.project) ?? null, events: [] });
+      continue;
+    }
+    identityByFile.set(file.id, identity);
+    if (file.kind !== "pi") {
+      const provider = canonicalGatewayProvider(file.kind);
+      const startedMs = toMs(file.started_at);
+      const liveCutoff = provider ? effectiveIdentityCutoff(provider, identity) : undefined;
+      if (liveCutoff !== undefined && Number.isFinite(startedMs) && startedMs >= liveCutoff) {
+        prepared.push({ file, committedBytes, identity, status: "done", error: "post_cutoff", project: validProjectLabel(file.project) ?? null, events: [] });
+        continue;
+      }
+    }
+    if (toRead.length > 0 && batchBytes + committedBytes > maxBatchBytes) {
+      behind = true;
+      continue;
+    }
+    toRead.push(file);
+    batchBytes += committedBytes;
+  }
+
+  let transientErrors = 0;
+  let lastTransientError: unknown;
+  const decodeStats: DecodeStats = { decoded: 0, decryptFailed: 0 };
+
+  if (toRead.length > 0) {
+    const readFileIds = toRead.map((f) => f.id);
+    const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
+      loadKnownProjects(sql),
+      loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_ref).filter(Boolean))]),
+      sql`
+        SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, plain_sha256, object_key
+        FROM ais_session_part
+        WHERE file_id = ANY(${readFileIds}::bigint[])
+        ORDER BY file_id, start_offset` as Promise<SessionPartDbRow[]>,
+    ]);
+    const partsByFile = new Map<string, SessionPartDbRow[]>();
+    for (const p of allParts) {
+      let list = partsByFile.get(p.file_id);
+      if (!list) {
+        list = [];
+        partsByFile.set(p.file_id, list);
+      }
+      list.push(p);
+    }
+
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIndex < toRead.length) {
+        const file = toRead[nextIndex++]!;
+        const committedBytes = Number(file.committed_bytes);
+        const identity = identityByFile.get(file.id)!;
+        const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
+          const idCutoff = effectiveIdentityCutoff(provider, identity);
+          const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_ref}`);
+          if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
+          return idCutoff ?? sessCutoff;
+        };
+        // The row project, else the working folder; the extractor still reads the cwd lines of the transcript itself.
+        const cwd = file.cwd?.trim() ?? "";
+        const fallbackProject =
+          validProjectLabel(file.project) ??
+          (cwd !== "" ? (projectFromCwd(cwd) ?? matchProjectFromLegacyCwd(cwd, knownProjects) ?? null) : null);
+        const extractor = createHistoricalTranscriptExtractor({
+          tool: file.kind,
+          identity,
+          sessionId: file.session_ref,
+          projectKey: deriveSessionProjectKey(file.kind, file.rel_path),
+          detectedProject: fallbackProject,
+          knownProjects,
+          cutoffForProvider,
+        });
+        let read: { ok: true } | { miss: string };
+        try {
+          read = await streamSessionLines(partsByFile.get(file.id) ?? [], committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+            extractor.pushLine(line);
+          }, decodeStats);
+        } catch (err) {
+          if (err instanceof PartReadError && err.kind === "decrypt") throw err;
+          transientErrors += 1;
+          lastTransientError = err;
+          behind = true;
+          continue;
+        }
+        if ("miss" in read) {
+          prepared.push({ file, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
+          continue;
+        }
+        const events = extractor.finish();
+        const project = events.find((e) => e.project !== null)?.project ?? fallbackProject;
+        prepared.push({ file, committedBytes, identity, status: "done", error: null, project, events });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
+  }
+
+  // Every part of the batch failed to decrypt and none decoded: the age key is wrong. Commit nothing and retry.
+  if (decodeStats.decryptFailed > 0 && decodeStats.decoded === 0) throw new PartReadError("decrypt", "no part of the batch could be decrypted");
+  if (prepared.length === 0 && transientErrors > 0) throw lastTransientError;
+  if (prepared.length === 0) return { ...EMPTY_SESSION_PASS, filesProcessed: bulkMarked, behind };
+
+  const commit = await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return { skipped: true as const, inserted: 0, minTs: null as string | null };
+    let inserted = 0;
+    let minTs: string | null = null;
+    for (const item of prepared) {
+      const count = await insertEventsInTx(tx, item.events);
+      inserted += count;
+      if (count > 0) {
+        for (const e of item.events) {
+          if (minTs === null || e.ts < minTs) minTs = e.ts;
+        }
+      }
+      await tx`
+        INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
+        VALUES (${item.file.id}::bigint, ${item.file.kind}, ${item.identity}, ${item.file.session_ref}, ${item.file.generation}, ${item.committedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, now())
+        ON CONFLICT (file_id) DO UPDATE SET
+          tool = EXCLUDED.tool,
+          identity = EXCLUDED.identity,
+          session_key = EXCLUDED.session_key,
+          generation = EXCLUDED.generation,
+          committed_bytes = EXCLUDED.committed_bytes,
+          events_ingested = gateway_usage_historical_session_state.events_ingested + EXCLUDED.events_ingested,
+          project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
+          status = EXCLUDED.status,
+          error = EXCLUDED.error,
+          updated_at = now()`;
+    }
+    if (inserted > 0) {
+      if (minTs !== null) await rewindProjectsState(tx, minTs);
+      // Recovered session usage lowers the host-history residuals: reconcile `hh:` again.
+      await tx`DELETE FROM gateway_usage_historical_history_state`;
+    }
+    return { skipped: false as const, inserted, minTs };
+  });
+  if (commit.skipped) return { filesProcessed: 0, eventsInserted: 0, minTs: null, behind: true, skipped: true };
+  return { filesProcessed: prepared.length + bulkMarked, eventsInserted: commit.inserted, minTs: commit.minTs, behind, skipped: false };
+}
+
 /**
  * One bounded leader pass of pre-gateway historical usage ingestion into `gateway_usage`.
  * Safe to call repeatedly on a timer: idempotent across restarts, bounded by file count and
@@ -778,32 +1165,44 @@ export async function ingestHistoricalUsageBatch(
   const lockMs = opts.lockTimeoutMs ?? HISTORICAL_INGEST_LOCK_TIMEOUT_MS;
   const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
 
-  let cachedLiveCutoffs: Map<string, number> | undefined;
-  const getLiveCutoffs = async (): Promise<Map<string, number>> => {
-    if (!cachedLiveCutoffs) {
-      cachedLiveCutoffs = await loadLiveIdentityCutoffs(sql, statementMs);
-    }
-    return cachedLiveCutoffs;
+  let cachedCutoffs: Promise<LiveCutoffs> | undefined;
+  const loadCutoffs = (): Promise<LiveCutoffs> => {
+    cachedCutoffs ??= loadLiveCutoffs(sql, statementMs, opts.poolMembersByProvider).catch((err: unknown) => {
+      cachedCutoffs = undefined;
+      throw err;
+    });
+    return cachedCutoffs;
   };
-  let cachedPoolLiveCutoffs: Map<GatewayProvider, number> | undefined;
-  const getPoolLiveCutoffs = async (): Promise<Map<GatewayProvider, number>> => {
-    if (!cachedPoolLiveCutoffs) {
-      cachedPoolLiveCutoffs = await loadLivePoolCutoffs(sql, await getLiveCutoffs(), statementMs, opts.poolMembersByProvider);
-    }
-    return cachedPoolLiveCutoffs;
-  };
+  const getLiveCutoffs = async (): Promise<Map<string, number>> => (await loadCutoffs()).identities;
+  const getPoolLiveCutoffs = async (): Promise<Map<GatewayProvider, number>> => (await loadCutoffs()).pools;
+
+  // Session archive pass: runs once transcripts are caught up, and before the host-history reconcile so the
+  // residuals already see every recovered session event.
+  const sessionPassOpts = { maxFiles, maxLineBytes, maxBatchBytes, concurrency, statementTimeoutMs: statementMs, lockTimeoutMs: lockMs, objectTimeoutMs };
+  const runSessionPass = async (): Promise<HistoricalSessionPassResult | undefined> =>
+    opts.sessionsArchive ? ingestSessionArchiveBatch(sql, opts.sessionsArchive, loadCutoffs, sessionPassOpts) : undefined;
+  const sessionFields = (r: HistoricalSessionPassResult | undefined): { sessionFilesProcessed?: number } =>
+    r && r.filesProcessed > 0 ? { sessionFilesProcessed: r.filesProcessed } : {};
+  const earliest = (a: string | null, b: string | null): string | null => (a === null ? b : b === null || a < b ? a : b);
+  const SKIPPED: HistoricalIngestResult = { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: true, skipped: true };
 
   if (!opts.archive) {
-    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
+    const sessionPass = await runSessionPass();
+    if (sessionPass?.skipped) return SKIPPED;
+    // Defer the host-history reconcile while session backlog remains, exactly as for transcripts.
+    const historyPass = sessionPass?.behind
+      ? { inserted: 0, minTs: null, skipped: false }
+      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
     if (historyPass.skipped) {
       return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
     }
     return {
-      filesProcessed: 0,
-      eventsInserted: 0,
+      filesProcessed: sessionPass?.filesProcessed ?? 0,
+      eventsInserted: sessionPass?.eventsInserted ?? 0,
       historyEventsInserted: historyPass.inserted,
-      minInsertedTs: historyPass.minTs,
-      behind: false,
+      ...sessionFields(sessionPass),
+      minInsertedTs: earliest(historyPass.minTs, sessionPass?.minTs ?? null),
+      behind: sessionPass?.behind ?? false,
       skipped: false,
     };
   }
@@ -827,7 +1226,11 @@ export async function ingestHistoricalUsageBatch(
   let behind = candidates.length > maxFiles;
   const batch = candidates.slice(0, maxFiles);
   if (batch.length === 0) {
-    const historyPass = await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
+    const sessionPass = await runSessionPass();
+    if (sessionPass?.skipped) return SKIPPED;
+    const historyPass = sessionPass?.behind
+      ? { inserted: 0, minTs: null, skipped: false }
+      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
     if (historyPass.skipped) {
       return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
     }
@@ -840,17 +1243,15 @@ export async function ingestHistoricalUsageBatch(
       lockTimeoutMs: lockMs,
       objectTimeoutMs,
     });
-    let minInsertedTs: string | null = historyPass.minTs;
-    if (backfill.minBackfilledTs !== null && (minInsertedTs === null || backfill.minBackfilledTs < minInsertedTs)) {
-      minInsertedTs = backfill.minBackfilledTs;
-    }
+    const minInsertedTs = earliest(earliest(historyPass.minTs, sessionPass?.minTs ?? null), backfill.minBackfilledTs);
     return {
-      filesProcessed: 0,
-      eventsInserted: 0,
+      filesProcessed: sessionPass?.filesProcessed ?? 0,
+      eventsInserted: sessionPass?.eventsInserted ?? 0,
       historyEventsInserted: historyPass.inserted,
+      ...sessionFields(sessionPass),
       ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
       minInsertedTs,
-      behind: backfill.behind || backfill.skipped,
+      behind: Boolean(sessionPass?.behind) || backfill.behind || backfill.skipped,
       skipped: false,
     };
   }
@@ -867,12 +1268,7 @@ export async function ingestHistoricalUsageBatch(
   const liveCutoffs = await getLiveCutoffs();
   const providerLiveCutoffs = providerLiveCutoffsFrom(liveCutoffs);
   const poolLiveCutoffs = await getPoolLiveCutoffs();
-  const effectiveIdentityCutoff = (provider: GatewayProvider, identity: string): number | undefined => {
-    const direct = liveCutoffs.get(`${provider}\u0000${identity}`);
-    if (direct !== undefined) return direct;
-    if (isPoolIdentity(identity)) return poolLiveCutoffs.get(provider) ?? providerLiveCutoffs.get(provider);
-    return undefined;
-  };
+  const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(liveCutoffs, poolLiveCutoffs);
   const prepared: PreparedFile[] = [];
   const toRead: CandidateFileRow[] = [];
   let batchBytes = 0;
@@ -1105,14 +1501,16 @@ export async function ingestHistoricalUsageBatch(
     };
   }
 
-  // Defer host-history residual reconciliation while catching up on a transcript backlog.
+  // Defer host-history residual reconciliation while catching up on a transcript or session backlog.
   // Clearing `gateway_usage_historical_history_state` inside the commit transaction ensures
   // the final (`!behind`) batch, or a retry after lock contention, reconciles `hh:` against
   // the complete `tr:` set.
-  const historyPass = behind
+  const sessionPass = behind ? undefined : await runSessionPass();
+  const deferHistory = behind || Boolean(sessionPass?.behind) || Boolean(sessionPass?.skipped);
+  const historyPass = deferHistory
     ? { inserted: 0, minTs: null, skipped: false }
     : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
-  const backfill = behind || historyPass.skipped
+  const backfill = deferHistory || historyPass.skipped
     ? { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind: false, skipped: false }
     : await backfillTranscriptDetectedProjects(sql, opts.archive, {
         maxFiles,
@@ -1123,20 +1521,18 @@ export async function ingestHistoricalUsageBatch(
         lockTimeoutMs: lockMs,
         objectTimeoutMs,
       });
-  let minInsertedTs: string | null = commit.minTs;
-  if (historyPass.minTs !== null && (minInsertedTs === null || historyPass.minTs < minInsertedTs)) {
-    minInsertedTs = historyPass.minTs;
-  }
-  if (backfill.minBackfilledTs !== null && (minInsertedTs === null || backfill.minBackfilledTs < minInsertedTs)) {
-    minInsertedTs = backfill.minBackfilledTs;
-  }
+  const minInsertedTs = earliest(
+    earliest(earliest(commit.minTs, historyPass.minTs), sessionPass?.minTs ?? null),
+    backfill.minBackfilledTs,
+  );
   return {
-    filesProcessed: prepared.length + commit.bulkMarked,
-    eventsInserted: commit.inserted,
+    filesProcessed: prepared.length + commit.bulkMarked + (sessionPass?.filesProcessed ?? 0),
+    eventsInserted: commit.inserted + (sessionPass?.eventsInserted ?? 0),
     historyEventsInserted: historyPass.inserted,
+    ...sessionFields(sessionPass),
     ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
     minInsertedTs,
-    behind: behind || historyPass.skipped || backfill.behind || backfill.skipped,
+    behind: deferHistory || historyPass.skipped || backfill.behind || backfill.skipped,
     skipped: false,
   };
 }

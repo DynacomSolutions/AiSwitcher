@@ -31,7 +31,7 @@ const isMissing = (err: unknown): boolean => {
 };
 
 /** Reads a stream to the end. An abort cancels the reader at once and drops what was read. */
-async function readAborted(stream: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<Uint8Array> {
+export async function readAborted(stream: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<Uint8Array> {
   const reader = stream.getReader();
   const onAbort = (): void => void reader.cancel().catch(() => undefined);
   if (signal.aborted) onAbort();

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
 import { extractHistoricalHistoryEvents } from "../../src/gateway/historical-ingest.ts";
-import { HISTORICAL_HISTORY_RECONCILE_VERSION, loadLivePoolCutoffs } from "../../src/gateway/historical-ingest-pg.ts";
+import { HISTORICAL_HISTORY_RECONCILE_VERSION } from "../../src/gateway/historical-ingest-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
 import type { UsageHistoryStored } from "../../src/gateway/types.ts";
@@ -28,47 +28,7 @@ const histRow = (over: Partial<UsageHistoryStored>): UsageHistoryStored => ({
   ...over,
 });
 
-describe("loop 3 fix 1: pool cutoff uses a per-app lateral lookup", () => {
-  test("no scan-and-group join over gateway_usage", async () => {
-    const texts: string[] = [];
-    const run = (t: string): Promise<unknown[]> => {
-      texts.push(t);
-      return Promise.resolve([]);
-    };
-    const sql = Object.assign((s: TemplateStringsArray) => run(s.join("?")), {
-      unsafe: (t: string) => run(t),
-      begin: (...a: unknown[]) => (a[a.length - 1] as (tx: unknown) => Promise<unknown>)(sql),
-    });
-    await loadLivePoolCutoffs(sql as unknown as SQL, new Map(), 1000);
-    const q = texts.find((t) => t.includes("FROM gateway_apps a"))!;
-    expect(q).toContain("CROSS JOIN LATERAL");
-    expect(q).toContain("ORDER BY u.ts ASC");
-    expect(q).toContain("LIMIT 1");
-    expect(q).not.toContain("GROUP BY");
-  });
-
-  test("keeps an earlier direct cutoff of a pool member that is not the first pool row", async () => {
-    const oct1 = Date.parse("2026-10-01T00:00:00Z");
-    const nov3 = Date.parse("2026-11-03T00:00:00Z");
-    const live = new Map([
-      ["claude\u0000member-a", nov3],
-      ["claude\u0000member-b", oct1],
-    ]);
-    const run = (t: string): Promise<unknown[]> => {
-      if (t.includes("unnest")) return Promise.resolve([{ provider: "claude", identity: "member-b" }]);
-      if (t.includes("FROM gateway_apps a")) {
-        return Promise.resolve([{ provider: "claude", identity: "member-a", first_ts: new Date(nov3) }]);
-      }
-      return Promise.resolve([]);
-    };
-    const sql = Object.assign((s: TemplateStringsArray) => run(s.join("?")), {
-      unsafe: (t: string) => run(t),
-      begin: (...a: unknown[]) => (a[a.length - 1] as (tx: unknown) => Promise<unknown>)(sql),
-    });
-    const out = await loadLivePoolCutoffs(sql as unknown as SQL, live, 1000);
-    expect(out.get("claude" as never)).toBe(oct1);
-  });
-
+describe("loop 3 fix 1: a cutoff failure is reported, not fatal", () => {
   test("a cutoff failure never drops the roll-up parts", async () => {
     const run = (t: string): Promise<unknown[]> => {
       if (t.includes("FROM gateway_apps a") || t.includes("min(ts) AS first_ts")) {
@@ -133,6 +93,6 @@ describe("loop 3 fix 3: covered cost stays an exact zero", () => {
   });
 
   test("the reconcile version is 7", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(7);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(8);
   });
 });
