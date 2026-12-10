@@ -278,17 +278,6 @@ function createClaudeExtractor(
     pushLine(line: string): void {
       const hasUsage = line.includes('"usage"');
       if (!hasUsage) {
-        if (explicitProject === null && line.includes('"cwd"')) {
-          try {
-            const meta = JSON.parse(line) as unknown;
-            if (meta && typeof meta === "object" && !Array.isArray(meta)) {
-              const metaProj = projectFromCwdSafe((meta as Record<string, unknown>).cwd, knownIndex(input));
-              if (metaProj) lastSeenProject = metaProj;
-            }
-          } catch {
-            // Not JSON: fall through to the text scan below.
-          }
-        }
         if (explicitProject === null && lineMayContainProject(line)) {
           const lineProj = pickLineProject(tracker.observeLine(line));
           if (lineProj) lastSeenProject = lineProj;
@@ -865,7 +854,7 @@ function preCoverageFraction(
 }
 
 /** Proportionally deducts `deduct` from `items` in place, clamping every field at 0. */
-const COST_COVERED_EPSILON = 1e-9;
+const COST_COVERED_EPSILON = 1e-6;
 
 /**
  * Deducts `deduct` from `items` proportionally per category and returns the part of `deduct` that the
@@ -1085,6 +1074,9 @@ export function extractHistoricalHistoryEvents(
     identity: string;
     model: string | null;
     effectiveDay: string;
+    /** Kept span of an unspread item; a pool leftover on a day inside it may deduct from the item. */
+    firstDay?: string | null;
+    lastDay?: string | null;
   }
 
   const dailyByProvDay = new Map<string, PendingDaily[]>();
@@ -1256,6 +1248,8 @@ export function extractHistoricalHistoryEvents(
         identity,
         model: item.model,
         effectiveDay,
+        firstDay: item.firstDay,
+        lastDay: item.lastDay,
         inputTokens: item.inputTokens,
         outputTokens: item.outputTokens,
         cacheReadTokens: item.cacheReadTokens,
@@ -1267,7 +1261,7 @@ export function extractHistoricalHistoryEvents(
   }
 
   // Deduct pool-identity transcript totals (`swap`, `pool`, `*-pool`) proportionally per (provider, day).
-  const poolLeftoverByProv = new Map<GatewayProvider, UsageTotals>();
+  const poolLeftoverByProvDay = new Map<string, UsageTotals>();
   for (const [provDayKey, items] of dailyByProvDay) {
     const leftover = deductProportionally(items, poolTrByProvDay.get(provDayKey));
     const leftSum =
@@ -1277,9 +1271,9 @@ export function extractHistoricalHistoryEvents(
       const day = provDayKey.slice(provDayKey.indexOf("\u0000") + 1);
       const provCutoff = providerCutoffDay(provider);
       if (provCutoff === undefined || day < provCutoff) {
-        const acc = poolLeftoverByProv.get(provider) ?? emptyTotals();
+        const acc = poolLeftoverByProvDay.get(provDayKey) ?? emptyTotals();
         addTotals(acc, leftover);
-        poolLeftoverByProv.set(provider, acc);
+        poolLeftoverByProvDay.set(provDayKey, acc);
       }
     }
     for (const item of items) {
@@ -1309,11 +1303,12 @@ export function extractHistoricalHistoryEvents(
 
   // Deduct remaining pre-cutoff pool-identity transcript totals across `host-snapshot-models` items
   // when a provider has no daily rows on those days, so pool transcripts never double-count `hh:models:`.
-  const poolTrForModelsByProv = new Map<GatewayProvider, UsageTotals>();
-  for (const [provider, leftover] of poolLeftoverByProv) {
-    const existing = poolTrForModelsByProv.get(provider) ?? emptyTotals();
+  // Strictly per (provider, day): a leftover only deducts from `hh:models:` items that cover that day.
+  const poolForModelsByProvDay = new Map<string, UsageTotals>();
+  for (const [provDayKey, leftover] of poolLeftoverByProvDay) {
+    const existing = poolForModelsByProvDay.get(provDayKey) ?? emptyTotals();
     addTotals(existing, leftover);
-    poolTrForModelsByProv.set(provider, existing);
+    poolForModelsByProvDay.set(provDayKey, existing);
   }
   for (const [provDayKey, totals] of poolTrByProvDay) {
     if (dailyByProvDay.has(provDayKey)) continue;
@@ -1322,13 +1317,24 @@ export function extractHistoricalHistoryEvents(
     const day = provDayKey.slice(sep + 1);
     const provCutoff = providerCutoffDay(provider);
     if (provCutoff !== undefined && day >= provCutoff) continue;
-    const existing = poolTrForModelsByProv.get(provider) ?? emptyTotals();
+    const existing = poolForModelsByProvDay.get(provDayKey) ?? emptyTotals();
     addTotals(existing, totals);
-    poolTrForModelsByProv.set(provider, existing);
+    poolForModelsByProvDay.set(provDayKey, existing);
   }
 
-  for (const [provider, items] of modelsByProv) {
-    deductProportionally(items, poolTrForModelsByProv.get(provider));
+  for (const [provDayKey, deduct] of poolForModelsByProvDay) {
+    const sep = provDayKey.indexOf("\u0000");
+    const provider = provDayKey.slice(0, sep) as GatewayProvider;
+    const day = provDayKey.slice(sep + 1);
+    const covering = (modelsByProv.get(provider) ?? []).filter(
+      (item) =>
+        item.effectiveDay === day ||
+        (item.firstDay != null && item.lastDay != null && item.firstDay <= day && day <= item.lastDay),
+    );
+    if (covering.length > 0) deductProportionally(covering, deduct);
+  }
+
+  for (const [, items] of modelsByProv) {
     for (const item of items) {
       if (item.estCostUsd <= 1e-6 && item.inputTokens + item.outputTokens + item.cacheReadTokens + item.cacheWriteTokens <= 0) {
         continue;

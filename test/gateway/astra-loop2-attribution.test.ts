@@ -88,6 +88,23 @@ describe("loop 2 fix 2: hh: reconciliation accounting", () => {
     expect(events.reduce((s, e) => s + (e.estCostUsd ?? 0), 0)).toBeCloseTo(0, 6);
   });
 
+  test("leftover pool coverage on one day never reduces hh:models spend on an unrelated day", () => {
+    const rows = [
+      histRow({ identity: "acct-a", day: "2026-10-09", estCostUsd: 10, inputTokens: 10_000, outputTokens: 0 }),
+      histRow({
+        source: "host-snapshot-models", identity: "acct-b", day: null, model: "claude-sonnet-4-5-20250929",
+        estCostUsd: 10, inputTokens: 10_000, outputTokens: 0, firstDay: "2026-10-20", lastDay: "2026-10-20",
+      }),
+    ];
+    const events = extractHistoricalHistoryEvents(rows, LIVE, {
+      transcriptTotals: [
+        { provider: "claude", identity: "swap", day: "2026-10-09", inputTokens: 20_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 20 },
+      ],
+    });
+    const models = events.filter((e) => e.historicalKey?.startsWith("hh:models:"));
+    expect(models.reduce((s, e) => s + (e.estCostUsd ?? 0), 0)).toBeCloseTo(10, 6);
+  });
+
   test("the reconcile version is 6", () => {
     expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(6);
   });
@@ -106,14 +123,14 @@ describe("loop 2 fix 3: cutoff queries", () => {
 describe("loop 2 fix 4: Claude metadata-only cwd", () => {
   test("a metadata-only line with an exact cwd sets the project of later usage lines", () => {
     const text = [
-      JSON.stringify({ type: "summary", cwd: "/srv/repositories/acme/ergon" }),
+      JSON.stringify({ type: "summary", cwd: "/srv/old/acme/ergon" }),
       JSON.stringify({
         timestamp: "2026-10-10T10:00:00.000Z",
         requestId: "req-1",
         message: { id: "msg-1", model: "claude-sonnet-4-5-20250929", usage: { input_tokens: 100, output_tokens: 10 } },
       }),
     ].join("\n") + "\n";
-    const events = extractHistoricalTranscriptEvents({ tool: "claude", identity: "acct-a", sessionId: "sess-1", projectKey: "_", text });
+    const events = extractHistoricalTranscriptEvents({ tool: "claude", identity: "acct-a", sessionId: "sess-1", projectKey: "_", text, knownProjects: ["acme/ergon"] });
     expect(events).toHaveLength(1);
     expect(events[0]!.project).toBe("acme/ergon");
   });
@@ -126,6 +143,7 @@ describe("loop 2 fix 4: Claude metadata-only cwd", () => {
 describe("loop 2 fix 5: diagnostics", () => {
   test("it reports post-rollup unattributed rows and archive coverage by month", async () => {
     const { sql, texts } = mockSql((t) => {
+      if (t.includes("gateway_usage_projects_state")) return [{ zone: "UTC" }];
       if (t.includes("gateway_usage_projects_daily")) return [{ month: "2026-05", provider: "claude", identity: "acct-a", cost: 3, requests: 2, tokens: 90 }];
       if (t.includes("FROM ais_transcript_file") && t.includes("to_char")) return [{ month: "2026-04", tool: "claude", has_project: true, files: 4 }];
       if (t.includes("FROM ais_session_file")) return [{ month: "2026-04", tool: "codex", has_project: false, files: 1 }];
@@ -136,6 +154,7 @@ describe("loop 2 fix 5: diagnostics", () => {
     expect(d.postRollupUnattributedTotals).toEqual([{ month: "2026-05", estCostUsd: 3, requests: 2, tokens: 90 }]);
     expect(d.archiveCoverageByMonth.transcriptFiles).toEqual([{ month: "2026-04", tool: "claude", hasProject: true, files: 4 }]);
     expect(d.archiveCoverageByMonth.sessionFiles).toEqual([{ month: "2026-04", tool: "codex", hasProject: false, files: 1 }]);
-    expect(texts.some((t) => t.includes("project = ''"))).toBe(true);
+    expect(texts.some((t) => t.includes("project = ''") && t.includes("zone ="))).toBe(true);
+    expect(texts.some((t) => t.includes("project = ''") && t.includes("LIMIT"))).toBe(true);
   });
 });
