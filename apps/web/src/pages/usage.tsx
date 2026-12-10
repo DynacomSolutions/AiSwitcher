@@ -1,6 +1,7 @@
 import type * as React from "react";
 import { Component, useMemo } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
+import { legacyUsageTab } from "@/lib/usage-org-tree";
 
 import { TimeSeriesChart, ChartSkeleton, CHART_HEIGHT } from "@/components/charts/TimeSeriesChart";
 import { FilterBar } from "@/components/data/filter-bar";
@@ -222,7 +223,6 @@ const TABS: PageTab[] = [
   { segment: "sources", label: "Sources" },
   { segment: "projects", label: "Projects" },
   { segment: "repos", label: "Repos" },
-  { segment: "orgs", label: "Orgs" },
   { segment: "gateway", label: "Gateway apps" },
 ];
 
@@ -612,6 +612,8 @@ export function UsagePage() {
   const { tree } = useAccountTree();
   const { search } = useLocation();
   const { active, invalid } = usePageTab(TABS);
+  const { tab: routeTab } = useParams<{ tab?: string }>();
+  const legacyTab = legacyUsageTab(routeTab);
 
   const cube = useMemo(() => (series.data ? decodeUsageSeries(series.data) : undefined), [series.data]);
   const fallbackZone = active === "sources" && series.isError && !cube ? SOURCES_FALLBACK_ZONE : undefined;
@@ -628,6 +630,7 @@ export function UsagePage() {
   const providers = [...new Set([...(options?.providers ?? []), ...(series.data?.counterEvidence ?? []).map((record) => record.provider)])].sort();
   const errorCount = series.data?.errors.length ?? 0;
 
+  if (legacyTab) return <PageTabRedirect to={`${USAGE_BASE}/${legacyTab}${search}`} />;
   if (invalid) return <PageTabRedirect to={`${USAGE_BASE}${search}`} />;
 
   // A filter, the period or the granularity change what the buckets are, so the chart opens at the newest bucket again.
@@ -695,13 +698,13 @@ export function UsagePage() {
 
         {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} range={range} /> : null}
 
-        {active === "projects" || active === "repos" || active === "orgs" ? (
+        {active === "projects" || active === "repos" ? (
           <>
             {scope.widened ? (
               <p className="text-meta text-muted-foreground">This tab follows one provider and one identity. With several selected it shows all of them.</p>
             ) : null}
             <UsageProjects
-              grouping={active === "projects" ? "project" : active === "repos" ? "repo" : "org"}
+              grouping={active === "projects" ? "project" : "repo"}
               period={period}
               range={range}
               provider={scope.provider}
@@ -736,7 +739,7 @@ export function UsagePage() {
 
         {/* Last on the page: the usage answer is the slowest, and its box wraps to a height nobody knows before it arrives.
             Above the tabs it pushed the tab row down by its own height when it came in. */}
-        {active === "projects" || active === "repos" || active === "orgs" ? null : <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
+        {active === "projects" || active === "repos" ? null : <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
       </UsageTabBoundary>
     </div>
   );
