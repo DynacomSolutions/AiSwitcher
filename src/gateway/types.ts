@@ -414,6 +414,8 @@ export interface ProjectsDiagnostics {
   unattributedTotals: Array<{ month: string; source: "tr" | "hh" | "live"; requests: number; estCostUsd: number }>;
   transcriptFileStats: Array<{ tool: string; hasProject: boolean; staleMetadata: boolean; files: number }>;
   historicalFileStateStats: Array<{ status: string; error: string | null; files: number }>;
+  /** Session-archive ingest state by status, error, whether a project is known and the attribution version. */
+  historicalSessionStateStats: Array<{ status: string; error: string | null; hasProject: boolean; attributionVersion: number; files: number }>;
   /** Rows left in the rolled-up table with no project, by month, provider and identity (largest cost first). */
   postRollupUnattributed: Array<{ month: string; provider: string; identity: string; estCostUsd: number; requests: number; tokens: number }>;
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;

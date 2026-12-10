@@ -166,11 +166,27 @@ export function stripTrailingRepoPunctuation(raw: string): string {
   return raw.replace(/[.,;:)\]'"]+$/u, "");
 }
 
+const PATH_TOKEN_DELIMITERS = new Set([" ", "\t", "\r", "\n", '"', "'", "<", ">", "(", ")", "[", "]", "`", ",", ";", "=", "|", "{", "}"]);
+const URL_OR_HOST_PREFIX = /^(?:[a-z][a-z0-9+.-]*:\/\/|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?\/)/iu;
+
+/**
+ * True when the `/repositories/...` or `/.worktrees/...` match at `index` is the tail of a URL (`https://docs.example.test/en/repositories/a/b`)
+ * or of a host-led path (`docs.example.test/repositories/a/b`), not a filesystem path. The token before the match is read back to the
+ * previous delimiter: a URL scheme or a leading host name in it means the match is a web page.
+ */
+function isUrlPathMatch(text: string, index: number): boolean {
+  let start = index;
+  while (start > 0 && !PATH_TOKEN_DELIMITERS.has(text[start - 1]!)) start -= 1;
+  const prefix = text.slice(start, index);
+  return prefix !== "" && URL_OR_HOST_PREFIX.test(prefix + "/");
+}
+
 /** Extracts normalized `org/repo` labels from canonical repository/worktree paths embedded in text. */
 export function extractCanonicalRepoProjects(rawText: string): string[] {
   if (!rawText.includes("/repositories/") && !rawText.includes("/.worktrees/")) return [];
   const out: string[] = [];
   for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
+    if (isUrlPathMatch(rawText, m.index ?? 0)) continue;
     const cleaned = stripTrailingRepoPunctuation(m[0]);
     const p = validProjectLabel(projectFromCwd(cleaned));
     if (p) out.push(p);

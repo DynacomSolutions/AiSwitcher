@@ -94,8 +94,8 @@ describe("loop 4 fix 2: model-history rows keep a covered cost at exactly zero",
     expect(models.reduce((s, e) => s + (e.estCostUsd ?? 0), 0)).toBeCloseTo(5, 6);
   });
 
-  test("the reconcile version is 8", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(8);
+  test("the reconcile version is 9", () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(9);
   });
 });
 

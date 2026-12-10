@@ -170,13 +170,17 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     expect(decodeProjectKey("-srv-repositories--worktrees-a-b-task-1-service-bff", ["a.b/service-bff", "a-b/bff"])).toBe("a-b/bff");
   });
 
+  test("decodeProjectKey canonicalises a trailing .git", () => {
+    expect(decodeProjectKey("acme/repo.git")).toBe("acme/repo");
+    expect(decodeProjectKey("acme/.git")).toBeUndefined();
+  });
+
   test("decodeProjectKey rejects garbage file-name and internal dot labels while keeping real dot-repos", () => {
     for (const garbage of [
       "acme/README.md",
       "acme/notes.txt",
       "acme/fix.patch",
       `${"acme/main"}.${"tf"}`,
-      "acme/repo.git",
       "acme/foo-",
       "acme/.data",
       "acme/.claude",

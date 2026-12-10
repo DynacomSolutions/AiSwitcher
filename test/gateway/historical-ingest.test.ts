@@ -2229,7 +2229,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             },
           ];
         }
-        if (text.includes("historical_key LIKE 'tr:%'")) {
+        if (text.includes("historical_key LIKE 'tr:%'") && !text.includes("provider = 'codex'")) {
           capturedCoverageQueries.push({ sql: text, values });
           return [];
         }
@@ -3059,7 +3059,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
   });
 
   test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(8);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(9);
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
     ).text();

@@ -58,6 +58,9 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     const states = (await tx`
       SELECT status, error, count(*) AS files
       FROM gateway_usage_historical_file_state GROUP BY 1, 2 ORDER BY 1, 2`) as Array<Record<string, unknown>>;
+    const sessionStates = (await tx`
+      SELECT status, error, COALESCE(project, '') <> '' AS has_project, attribution_version, count(*) AS files
+      FROM gateway_usage_historical_session_state GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`) as Array<Record<string, unknown>>;
     // One zone only: the rollup keeps a row set per zone, so summing every zone would double-count each month.
     // Serve the newest complete zone, else the zone with the most progress (same rule as the console reads).
     const zoneRow = (await tx`
@@ -83,7 +86,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
       SELECT to_char(COALESCE(started_at, updated_at, last_ingest_at) AT TIME ZONE 'UTC', 'YYYY-MM') AS month, kind AS tool,
              COALESCE(project, '') <> '' AS has_project, count(*) AS files
       FROM ais_session_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
-    return { buckets, totals, files, states, rolled, rolledTotals, trArchive, sessArchive };
+    return { buckets, totals, files, states, sessionStates, rolled, rolledTotals, trArchive, sessArchive };
   });
 
   // A slow cutoff query must never discard the roll-up and archive parts above: report the failure in `liveCutoffs.error`.
@@ -110,6 +113,10 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     unattributedTotals: parts.totals.map((r) => ({ month: String(r.month), source: source(r.source), requests: num(r.requests), estCostUsd: num(r.cost) })),
     transcriptFileStats: parts.files.map((r) => ({ tool: String(r.tool), hasProject: r.has_project === true, staleMetadata: r.stale === true, files: num(r.files) })),
     historicalFileStateStats: parts.states.map((r) => ({ status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error), files: num(r.files) })),
+    historicalSessionStateStats: parts.sessionStates.map((r) => ({
+      status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error),
+      hasProject: r.has_project === true, attributionVersion: num(r.attribution_version), files: num(r.files),
+    })),
     postRollupUnattributed: parts.rolled.map((r) => ({
       month: String(r.month), provider: String(r.provider), identity: String(r.identity),
       estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
