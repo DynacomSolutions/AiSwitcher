@@ -18,6 +18,8 @@ import { buildOrgTree, collapseAll, avatarView, toggleCollapsed, type OrgNode, t
 import { cn } from "@/lib/utils";
 
 const ROW_LIMIT = 25;
+/** Most skeleton rows the Repos tree reserves (org parents, repos and unattributed rows together). */
+const TREE_ROW_CAP = 100;
 
 /** The GitHub avatar of an org. A name GitHub cannot serve, or a failed load, shows a quiet monogram: never a broken image. */
 export function OrgAvatar({ org, size = 20 }: { org: string; size?: number }) {
@@ -100,6 +102,20 @@ function OrgTreeRows({ tree, collapsed, onToggle, totalCost }: { tree: OrgTree; 
   );
 }
 
+/** The Expand all / Collapse all bar. It has one fixed height and renders in the skeleton too (disabled), so the table never moves when data arrives. */
+function TreeToolbar({ onExpand, onCollapse, canExpand, canCollapse }: { onExpand: () => void; onCollapse: () => void; canExpand: boolean; canCollapse: boolean }) {
+  return (
+    <div className="flex h-10 items-center gap-1 px-6" data-testid="tree-toolbar">
+      <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={onExpand} disabled={!canExpand}>
+        Expand all
+      </Button>
+      <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={onCollapse} disabled={!canCollapse}>
+        Collapse all
+      </Button>
+    </div>
+  );
+}
+
 function OrgRows({ node, open, Chevron, onToggle, totalCost }: { node: OrgNode; open: boolean; Chevron: typeof ChevronDown; onToggle: (key: string) => void; totalCost: number }) {
   return (
     <>
@@ -115,7 +131,7 @@ function OrgRows({ node, open, Chevron, onToggle, totalCost }: { node: OrgNode; 
             <Chevron className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             <OrgAvatar org={node.org} />
             <span className="truncate font-mono text-xs font-medium" title={node.org}>{node.org}</span>
-            <Badge variant="muted">{node.repos.length} {node.repos.length === 1 ? "repo" : "repos"}</Badge>
+            <Badge variant="muted" className="py-px">{node.repos.length} {node.repos.length === 1 ? "repo" : "repos"}</Badge>
           </button>
         </TableCell>
         <MetricCells row={node} totalCost={totalCost} strong />
@@ -160,7 +176,8 @@ function readShape(): Shape {
       if (raw.ledger === false) shape.ledger = false;
       for (const g of ["project", "repo", "org"] as const) {
         const n = raw.rows?.[g];
-        if (typeof n === "number" && n >= 1 && n <= ROW_LIMIT) shape.rows[g] = Math.floor(n);
+        // The Repos tree shows every org and repo, so its stored count is not held to the flat-table row limit.
+        if (typeof n === "number" && n >= 1 && n <= (g === "repo" ? TREE_ROW_CAP : ROW_LIMIT)) shape.rows[g] = Math.floor(n);
       }
     }
   } catch {
@@ -279,6 +296,7 @@ export function UsageProjects({
   const isTree = grouping === "repo";
   const tree = useMemo(() => buildOrgTree(filtered), [filtered]);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const allCollapsed = tree.orgs.every((o) => collapsed.has(o.key));
 
   // Before the answer, the frame follows the last answer of this session (see SHAPE_KEY).
   const [shape] = useState(readShape);
@@ -313,12 +331,21 @@ export function UsageProjects({
   useEffect(() => {
     if (!query.data) return;
     const stored = readShape();
-    writeShape({ ledger: query.data.source === "gateway-ledger", rows: { ...stored.rows, [grouping]: Math.min(Math.max(rows.length, 1), ROW_LIMIT) } });
-  }, [query.data, rows.length, grouping]);
+    // The tree paints every org, repo and unattributed row, so its count is the tree size. A flat table paints at most ROW_LIMIT rows.
+    const treeRows = tree.orgs.reduce((n, o) => n + 1 + o.repos.length, 0) + tree.unattributed.length;
+    const count = isTree ? Math.min(Math.max(treeRows, 1), TREE_ROW_CAP) : Math.min(Math.max(rows.length, 1), ROW_LIMIT);
+    writeShape({ ledger: query.data.source === "gateway-ledger", rows: { ...stored.rows, [grouping]: count } });
+  }, [query.data, rows.length, grouping, isTree, tree]);
 
   let body: React.ReactNode;
   if (query.isLoading || (!range && !usageSettled) || (query.data?.pending && (query.data.rows.length === 0))) {
-    body = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} ledger={ledger} />;
+    const skeleton = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} ledger={ledger} />;
+    body = isTree ? (
+      <>
+        <TreeToolbar onExpand={() => undefined} onCollapse={() => undefined} canExpand={false} canCollapse={false} />
+        {skeleton}
+      </>
+    ) : skeleton;
   } else if (query.isError && !query.data) {
     body = (
       <div className="px-6">
@@ -336,14 +363,12 @@ export function UsageProjects({
   } else {
     body = isTree ? (
       <>
-        <div className="flex items-center gap-1 px-6 pb-2">
-          <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setCollapsed(new Set())} disabled={collapsed.size === 0}>
-            Expand all
-          </Button>
-          <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setCollapsed(collapseAll(tree))} disabled={collapsed.size >= tree.orgs.length}>
-            Collapse all
-          </Button>
-        </div>
+        <TreeToolbar
+          onExpand={() => setCollapsed(new Set())}
+          onCollapse={() => setCollapsed(collapseAll(tree))}
+          canExpand={collapsed.size > 0}
+          canCollapse={!allCollapsed}
+        />
         <Table className="table-fixed">
           <ColumnGroup />
           <ProjectsHead head={copy.head} ledger={ledger} />
