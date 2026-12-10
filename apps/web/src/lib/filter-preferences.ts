@@ -124,6 +124,7 @@ export function usePageFilters<S extends UrlSchema>(page: string, schema: S, opt
   const exclude = options.exclude;
   const effective = useMemo(() => withSavedDefaults(schema, saved, exclude), [schema, saved, exclude]);
   return useUrlState(effective, {
+    writeSchema: schema,
     ...(options.canonical === undefined ? {} : { canonical: options.canonical }),
     onChange: (touched) => savePageFilters(page, prefsFromPatch(schema, touched, exclude)),
   });

@@ -29,8 +29,10 @@ function canonicalLists<S extends UrlSchema>(schema: S, state: UrlState<S>, para
  * With `canonical`, an address whose list keys are not canonical (an unknown list item, another order, a repeat) is rewritten
  * once with history replace. Other keys stay as written.
  */
-export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical?: boolean; onChange?: (touched: Partial<UrlState<S>>) => void } = {}): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
+export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical?: boolean; writeSchema?: S; onChange?: (touched: Partial<UrlState<S>>) => void } = {}): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
   const canonical = options.canonical === true;
+  // Writes compare with these defaults. A caller that reads with saved defaults passes the page defaults here.
+  const writeSchema = options.writeSchema ?? schema;
   // The latest change listener, so an inline callback does not change `update` on each render.
   const onChange = useRef(options.onChange);
   onChange.current = options.onChange;
@@ -54,12 +56,12 @@ export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical
       const current = parseUrlState(schema, previous);
       const touched = typeof patch === "function" ? patch(current) : patch;
       const next = { ...current, ...touched };
-      const written = writeUrlState(schema, next, previous);
+      const written = writeUrlState(writeSchema, next, previous);
       latest.current = written.toString();
       setParams(written, { replace: true });
       onChange.current?.(touched);
     },
-    [schema, setParams],
+    [schema, writeSchema, setParams],
   );
   return [state, update];
 }
