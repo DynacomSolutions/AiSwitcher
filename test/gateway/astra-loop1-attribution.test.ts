@@ -295,7 +295,7 @@ describe("item 4: attribution diagnostics", () => {
       if (text.includes("FROM ais_transcript_file")) return [{ tool: "claude", has_project: false, stale: true, files: "7" }];
       if (text.includes("gateway_usage_historical_file_state")) return [{ status: "skipped", error: "post_cutoff", files: "3" }];
       if (text.includes("JOIN gateway_apps")) return [];
-      if (text.includes("GROUP BY provider, identity")) return [{ provider: "claude", identity: "id1", first_ts: new Date("2026-11-05T00:00:00.000Z") }];
+      if (text.includes("GROUP BY u.provider, u.identity")) return [{ provider: "claude", identity: "id1", first_ts: new Date("2026-11-05T00:00:00.000Z") }];
       return [];
     });
     const out = await readProjectsDiagnostics(sql, new Date("2026-12-10T00:00:00.000Z"));

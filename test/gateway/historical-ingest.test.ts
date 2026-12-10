@@ -448,7 +448,7 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
       let txHadStatementTimeout = false;
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity")) {
           liveCutoffScans += 1;
           liveCutoffInsideTx = inTx;
           liveCutoffHadStatementTimeout = txHadStatementTimeout;
@@ -594,7 +594,7 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity")) {
           return [
             { provider: "claude", identity: "acct-a", first_ts: "2026-11-01T00:00:00.000Z" },
             { provider: "codex", identity: "acct-a", first_ts: "2026-10-20T00:00:00.000Z" },
@@ -797,7 +797,7 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity")) {
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
         }
         if (text.includes("FROM gateway_usage_history")) return [];
@@ -895,7 +895,7 @@ describe("console historical ingest loop", () => {
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity")) {
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
         }
         if (text.includes("FROM gateway_usage_history")) return [];
@@ -1105,7 +1105,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           // Live gateway has member account acct-a starting 2026-11-03, NEVER identity 'swap'
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" }];
         }
@@ -1341,7 +1341,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" }];
         }
         if (text.includes("historical_key LIKE 'tr:%'")) {
@@ -1756,7 +1756,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const makeSql = (): SQL => {
       const handler = async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join("?");
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" }];
         }
         if (text.includes("WITH direct_cutoffs AS") && text.includes("INSERT INTO gateway_usage_historical_file_state")) {
@@ -1987,7 +1987,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             reconcile_version: entry.reconcileVersion,
           }));
         }
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           return [
             { provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" },
             { provider: "codex", identity: "acct-a", first_ts: "2026-11-03T00:00:00.000Z" },
@@ -2204,7 +2204,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
           return [];
         }
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-11-02T00:00:00.000Z" }];
         }
         if (text.includes("FROM gateway_usage_history h")) {
@@ -2303,7 +2303,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return [{ source: "host-snapshot-daily", generation: latestGen }];
         }
         if (text.includes("FROM gateway_usage_historical_history_state")) return [];
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           return [{ provider: "claude", identity: "acct-a", first_ts: "2026-07-13T00:00:00.000Z" }];
         }
         if (text.includes("FROM gateway_usage_history h")) {
@@ -2996,7 +2996,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
           // Only pool-app members served pool traffic, starting 2026-11-03 (never pinned-org on 2026-11-02).
           return [{ provider: "claude", identity: "pool-member-1", first_ts: "2026-11-03T00:00:00.000Z" }];
         }
-        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY provider, identity") && !text.includes("historical_key")) {
+        if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
           return [
             { provider: "claude", identity: "pinned-org", first_ts: "2026-11-02T00:00:00.000Z" },
             { provider: "claude", identity: "pool-member-1", first_ts: "2026-11-03T00:00:00.000Z" },
