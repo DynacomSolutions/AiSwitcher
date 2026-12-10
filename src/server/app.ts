@@ -43,6 +43,7 @@ import { registerVoiceRoutes, type VoiceRoutesDeps } from "./voice.ts";
 import { extractCatalogueObservedModels, extractUsageObservedModels, registerPricingRoutes, type ObservedModel, type PricingRouteDeps } from "./pricing.ts";
 import { createSharedPricingReader } from "./pricing-snapshot.ts";
 import { registerGatewayResetLog, type GatewayResetLogDeps } from "./gateway-reset-log.ts";
+import { registerUiPreferences, type UiPreferencesDeps } from "./ui-preferences.ts";
 import { registerTranscriptRoutes, type TranscriptRoutesDeps } from "./transcripts/routes.ts";
 import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult } from "./gateway-identities.ts";
 import {
@@ -156,6 +157,7 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayAutoReset?: GatewayAutoResetDeps;
   /** Test seam for GET /api/logs/resets; defaults to the gateway admin API. */
   gatewayResetLog?: GatewayResetLogDeps;
+  uiPreferences?: UiPreferencesDeps;
   /** Test seam for GET /api/models; defaults to the gateway admin API. */
   gatewayModels?: GatewayModelsDeps;
   /** Test seam for /api/voice/* routes (voice session token issuance and T3 thread sync). */
@@ -907,6 +909,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     changed: () => events.invalidate("auto-reset"),
   });
   registerGatewayResetLog(app, portable?.adminDeps ?? deps.gatewayResetLog);
+  registerUiPreferences(app, portable?.adminDeps ?? deps.uiPreferences);
   registerTranscriptRoutes(app, portable ? { ...deps.transcripts, strict: true } : deps.transcripts);
   const sharedPricing = !!ha || process.env.AIS_CONSOLE_HA === "1";
   const pricingAdminConfig: NonNullable<GatewayModelsDeps["adminConfig"]> = portable?.adminConfig ?? deps.gatewayModels?.adminConfig ?? (async () => {

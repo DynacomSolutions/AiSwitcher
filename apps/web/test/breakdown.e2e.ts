@@ -105,8 +105,14 @@ async function setViewport(width: number, height: number, mobile: boolean): Prom
   await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
 }
 
+/** The console saves page filters in localStorage. One browser profile serves every test of this file, so each navigation starts with an empty store. */
+async function freshStorage(): Promise<void> {
+  await page.send("Storage.clearDataForOrigin", { origin: base, storageTypes: "local_storage" });
+}
+
 async function open(path: string, ready: () => Promise<unknown>): Promise<void> {
   seriesRequests.length = 0;
+  await freshStorage();
   await page.send("Page.navigate", { url: `${base}${path}` });
   await waitFor(`${path} to render`, 20_000, async () => ready());
   await sleep(150);
@@ -263,6 +269,7 @@ describe("Breakdown page", () => {
         const top = (s) => { const el = document.querySelector(s); return el ? Math.round(el.getBoundingClientRect().top) : -1; };
         return [top('main h1'), top('main [role=group][aria-label=Filters]'), top('main [data-slot=tabs-list]'), top('main [data-slot=stat-card], main [data-slot=stat-card-skeleton]'), top('main [data-slot=chart-skeleton], main [data-slot=time-series-chart], main .border-dashed')];
       })()`);
+      await freshStorage();
       await page.send("Page.navigate", { url: `${base}/breakdown` });
       await waitFor("the skeleton frame", 10_000, async () => (await frame()).every((v) => v >= 0));
       const loading = await frame();

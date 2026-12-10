@@ -25,7 +25,7 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hooks/queries";
-import { useUrlState } from "@/lib/url-state";
+import { usePageFilters } from "@/lib/filter-preferences";
 import { expandSelection, type AccountTree } from "@/lib/account-tree";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
 import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
@@ -38,6 +38,9 @@ import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
 import { exclusionBadge } from "@/lib/exclusion";
 import type { BucketGranularity } from "@/lib/usage-cube";
 import type { GatewayUsageResponse, RealCostInfo, UsageCounterEvidence, UsageResult } from "@/types/api";
+
+/** Keys that stay out of the saved preferences (a chart range). */
+const USAGE_NO_SAVE = ["from", "to"] as const;
 
 const GRANULARITIES: { value: BucketGranularity; label: string }[] = [
   { value: "day", label: "Daily" },
@@ -601,7 +604,7 @@ function singleScope(state: UsageState, tree: AccountTree): { provider: string; 
 }
 
 export function UsagePage() {
-  const [state, update] = useUrlState(USAGE_SCHEMA, { canonical: true });
+  const [state, update] = usePageFilters("usage", USAGE_SCHEMA, { canonical: true, exclude: USAGE_NO_SAVE });
   const series = useUsageSeriesQuery();
   const usage = useUsageQuery();
   const gatewayDays = gatewayUsageDays(state.since);

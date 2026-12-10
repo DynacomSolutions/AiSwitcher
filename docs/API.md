@@ -426,6 +426,18 @@ Every identity carries a session colour for the WebUI's tree/chat views:
 A malformed `colour` in the registry file is a load error (validated at
 read time); unknown extra fields around it are still preserved.
 
+### Page preferences
+
+`GET /api/preferences/filters` and `PATCH /api/preferences/filters` keep the saved filters and chart controls of the console pages.
+The answer is `{ "pages": { "<page>": { "<key>": string | number | boolean | null } } }`. `pages` is `{}` when nothing is saved.
+`PATCH` takes `{ "page": "usage", "filters": { "g": "month", "metric": "cost" } }`. It merges the keys into the page and answers all pages.
+`PATCH` needs the `X-AIS-Console: 1` header. A page key matches `^[a-z0-9_-]{1,40}$`. A filter key matches `^[A-Za-z0-9_.-]{1,40}$`.
+A value is a string (at most 1024 characters), a finite number, a boolean or null. A page holds at most 32 keys. The whole saved JSON is at most 64 KiB. A bad body answers 400.
+With a gateway admin, the console asks the gateway (`GET` and `PATCH /ui-preferences` behind the admin bearer). The gateway keeps one durable key, `ui-prefs:v1:filters`, in the HoardDB KV (no expiry; `HoardKvClient.putJson` omits `expiration_ttl` without a `ttlSeconds`).
+The gateway fails open: with no KV, or a KV that fails, it answers from an in-process copy. A `GET` that the gateway cannot answer gives `{ "pages": {} }`.
+Without a gateway admin, the console reads and writes `~/.ais/config/ui-preferences.json` (atomic rename, mode 0600).
+The web app stores the values in their URL text form. Precedence on a page: a key in the URL, then the saved value, then the page default. The web app also keeps a `localStorage` copy for the first render and sends `PATCH` after a short quiet time.
+
 ### Limits
 
 `GET /api/logs/resets` reads the reset log: one row for every reset attempt, manual or automatic, Claude or Codex.

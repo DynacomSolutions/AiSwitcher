@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, TriangleAlert, X } from "lucide-react";
 import { useEffect, useMemo } from "react";
-import { useSearchParams } from "react-router-dom";
 
+import { useSavedSearchParams } from "@/lib/filter-preferences";
 import { FilterBar } from "@/components/data";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { ProviderIcon } from "@/components/provider-icon";
@@ -230,10 +230,13 @@ function StaleCatalogueAge({ updatedAt, notice = false }: { updatedAt: number; n
     : <span className="inline-block min-h-4 min-w-[8rem] whitespace-nowrap text-xs text-muted-foreground tabular-nums">Updated {elapsed}</span>;
 }
 
+/** The pricing keys that stick between visits. The search text stays out. */
+const PRICING_SAVED_KEYS = ["provider", "unpriced", "used", "sort", "dir"] as const;
+
 /** `/pricing` displays reference USD per 1M token rates for every known provider and model. */
 export function PricingPage() {
   const pricingQuery = usePricingQuery();
-  const [params, setParams] = useSearchParams();
+  const [params, setParams] = useSavedSearchParams("pricing", PRICING_SAVED_KEYS);
   const urlQuery = readPricingQuery(params);
   const data = pricingQuery.data;
   // Without usage data the filter cannot apply: show every row and say so.
@@ -241,7 +244,7 @@ export function PricingPage() {
   const query: PricingQueryState = { ...urlQuery, usedOnly: effectiveUsedOnly(urlQuery, usageAvailable) };
 
   const updateQuery = (patch: Partial<PricingQueryState>) => {
-    setParams(withPricingQuery(params, patch), { replace: true });
+    setParams(withPricingQuery(params, patch));
   };
 
   const clearFilters = () => {
@@ -251,7 +254,6 @@ export function PricingPage() {
         q: DEFAULT_PRICING_QUERY.q,
         unpriced: DEFAULT_PRICING_QUERY.unpriced,
       }),
-      { replace: true },
     );
   };
 
