@@ -32,7 +32,7 @@ import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
-import { listAppModels, poolModels } from "./models-union.ts";
+import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
@@ -1099,7 +1099,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         app,
         deps,
         style,
-        url: app.provider === "gemini" ? modelsList.url : modelsList.url + url.search,
+        url: app.provider === "gemini" ? modelsList.url : listUrl(app.provider, modelsList.url, url.search),
         incoming: req.headers,
         signal: ctrl.signal,
         single: modelsList.models === "one",
