@@ -3,7 +3,19 @@ import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { withOauthRefreshLock, type LockHandle } from "./claude-swap-lock.ts";
 import { localWritten, memberDir, memberStoreRoot } from "./gateway-members.ts";
-import { GeminiLoginError, isGoogleBlock, loadGeminiClient, refreshAccessToken, type FetchLike, type GeminiClient } from "./gemini-oauth.ts";
+import {
+  GeminiLoginError,
+  isDpopJwk,
+  isGoogleBlock,
+  loadGeminiClient,
+  loadGeminiUltraClient,
+  refreshAccessToken,
+  refreshUltraAccessToken,
+  type DpopJwk,
+  type FetchLike,
+  type GeminiClient,
+  type GeminiRoute,
+} from "./gemini-oauth.ts";
 import { writeFileAtomic } from "./pool/fs.ts";
 import { GEMINI_POOL_NAME } from "./pool/gemini-pool.ts";
 
@@ -35,7 +47,16 @@ export interface GeminiGrant {
   refreshToken: string;
   /** Milliseconds since the epoch. */
   expiresAt: number;
-  projectId: string;
+  /** Route used to authenticate and serve calls. Defaults to "antigravity" when absent. */
+  route?: GeminiRoute;
+  /** Cloud Code project id. Required for "antigravity"; omitted for "google-ai-plan". */
+  projectId?: string;
+  /** Extractable ECDSA P-256 keypair bound to OAuth token refreshes for "google-ai-plan". */
+  dpopKey?: DpopJwk;
+  /** Latest DPoP nonce returned by oauth2.googleapis.com/token for "google-ai-plan". */
+  dpopNonce?: string;
+  /** Google OIDC subject identifier from id_token ("google-ai-plan"). */
+  sub?: string;
   tier?: { id?: string; name?: string };
   email?: string;
   /** When the refresh token was minted (the sign-in). */
@@ -85,13 +106,24 @@ export function parseGeminiGrant(text: string): GeminiGrant | undefined {
   if (typeof o !== "object" || o === null || Array.isArray(o)) return undefined;
   const g = o as Record<string, unknown>;
   const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
-  if (!nonEmpty(g.accessToken) || !nonEmpty(g.refreshToken) || typeof g.expiresAt !== "number" || !nonEmpty(g.projectId)) return undefined;
+  if (!nonEmpty(g.accessToken) || !nonEmpty(g.refreshToken) || typeof g.expiresAt !== "number") return undefined;
+  const route: GeminiRoute = g.route === undefined ? "antigravity" : g.route === "antigravity" || g.route === "google-ai-plan" ? g.route : (undefined as never);
+  if (route === undefined) return undefined;
+  if (route === "google-ai-plan") {
+    if (!isDpopJwk(g.dpopKey)) return undefined;
+  } else if (!nonEmpty(g.projectId)) {
+    return undefined;
+  }
   const tier = typeof g.tier === "object" && g.tier !== null ? (g.tier as { id?: unknown; name?: unknown }) : undefined;
   return {
     accessToken: g.accessToken,
     refreshToken: g.refreshToken,
     expiresAt: g.expiresAt,
-    projectId: g.projectId,
+    ...(g.route !== undefined ? { route } : {}),
+    ...(nonEmpty(g.projectId) ? { projectId: g.projectId } : {}),
+    ...(isDpopJwk(g.dpopKey) ? { dpopKey: { kty: "EC", crv: "P-256", x: g.dpopKey.x, y: g.dpopKey.y, d: g.dpopKey.d } } : {}),
+    ...(nonEmpty(g.dpopNonce) ? { dpopNonce: g.dpopNonce } : {}),
+    ...(nonEmpty(g.sub) ? { sub: g.sub } : {}),
     ...(tier && (nonEmpty(tier.id) || nonEmpty(tier.name)) ? { tier: { ...(nonEmpty(tier.id) ? { id: tier.id } : {}), ...(nonEmpty(tier.name) ? { name: tier.name } : {}) } } : {}),
     ...(nonEmpty(g.email) ? { email: g.email } : {}),
     mintedAt: typeof g.mintedAt === "number" ? g.mintedAt : 0,
@@ -222,14 +254,32 @@ export async function ensureFreshGeminiGrant(identity: string, opts: EnsureOptio
     const renewedByOther = opts.rejectedAccessToken !== undefined && grant.accessToken !== opts.rejectedAccessToken;
     if (renewedByOther && grant.expiresAt - now() > 0) return grant;
     if (!opts.force && opts.rejectedAccessToken === undefined && usable(grant)) return grant;
-    const client = opts.client ?? (await loadGeminiClient());
+    const route: GeminiRoute = grant.route ?? "antigravity";
+    const client = opts.client ?? (route === "google-ai-plan" ? await loadGeminiUltraClient() : await loadGeminiClient());
     // Before the refresh token is spent: a lock broken by another process may mean that process is refreshing the same token.
     if (lock.isLost()) throw new GeminiLoginError("exchange_failed", `the refresh lock of identity "${identity}" was lost before the token request; not refreshing (retry later)`);
     try {
-      const fresh = await refreshAccessToken(client, grant.refreshToken, { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}), now });
-      const next: GeminiGrant = { ...grant, accessToken: fresh.accessToken, expiresAt: fresh.expiresAt, refreshedAt: now(), ...(fresh.refreshToken ? { refreshToken: fresh.refreshToken } : {}) };
+      let next: GeminiGrant;
+      let rotatedRefresh = false;
+      if (route === "google-ai-plan") {
+        if (!grant.dpopKey) throw new GeminiLoginError("login_dead", `the Google AI Ultra login of identity "${identity}" is missing its DPoP key; sign in again from the console`);
+        const fresh = await refreshUltraAccessToken(client, grant.refreshToken, grant.dpopKey, grant.dpopNonce, { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}), now });
+        rotatedRefresh = Boolean(fresh.refreshToken);
+        next = {
+          ...grant,
+          accessToken: fresh.accessToken,
+          expiresAt: fresh.expiresAt,
+          refreshedAt: now(),
+          ...(fresh.refreshToken ? { refreshToken: fresh.refreshToken } : {}),
+          ...(fresh.dpopNonce ? { dpopNonce: fresh.dpopNonce } : {}),
+        };
+      } else {
+        const fresh = await refreshAccessToken(client, grant.refreshToken, { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}), now });
+        rotatedRefresh = Boolean(fresh.refreshToken);
+        next = { ...grant, accessToken: fresh.accessToken, expiresAt: fresh.expiresAt, refreshedAt: now(), ...(fresh.refreshToken ? { refreshToken: fresh.refreshToken } : {}) };
+      }
       // A lock lost during the request: another writer may hold a newer file. Keep it unless this answer rotated the refresh token (that token must not be lost).
-      if (lock.isLost() && !fresh.refreshToken) {
+      if (lock.isLost() && !rotatedRefresh) {
         const other = await readGeminiGrant(identity, root);
         if (other && (other.accessToken !== grant.accessToken || other.refreshToken !== grant.refreshToken)) return other;
       }
@@ -251,11 +301,12 @@ export type GeminiLoginState = "ok" | "expired" | "needs_signin" | "blocked";
 
 export interface GeminiLoginStatus {
   identity: string;
+  route: GeminiRoute;
   state: GeminiLoginState;
   /** ISO time the access token expires (it renews itself, so this is information, not a deadline). */
   expiresAt: string;
   fingerprint: string;
-  projectId: string;
+  projectId?: string;
   tier?: { id?: string; name?: string };
   email?: string;
   revoked?: GeminiRevoked;
@@ -271,10 +322,11 @@ export async function geminiLoginStatus(identity: string, root: string = memberS
   const state: GeminiLoginState = blocked ? "blocked" : revoked ? "needs_signin" : grant.expiresAt - now < 0 ? "expired" : "ok";
   return {
     identity,
+    route: grant.route ?? "antigravity",
     state,
     expiresAt: new Date(grant.expiresAt).toISOString(),
     fingerprint: geminiFingerprint(grant.refreshToken),
-    projectId: grant.projectId,
+    ...(grant.projectId ? { projectId: grant.projectId } : {}),
     ...(grant.tier ? { tier: grant.tier } : {}),
     ...(grant.email ? { email: grant.email } : {}),
     ...(revoked ? { revoked } : {}),

@@ -33,6 +33,7 @@ import type {
   ArchiveStatusResponse,
   ArchiveTranscriptResponse,
   GatewayUsageResponse,
+  GeminiRoute,
   GatewayAppsResponse,
   GatewayAppDto,
   GatewayAppPatch,
@@ -341,8 +342,8 @@ export const api = {
     request<{ ok: boolean }>("/api/auth/refresh", { method: "POST", body: { tool, identity } }),
   refreshKimiToken: (identity: string) =>
     request<unknown>("/api/auth/kimi-refresh", { method: "POST", body: { identity } }),
-  startLogin: (tool: string, identity: string) =>
-    request<LoginStartResult>("/api/auth/login", { method: "POST", body: { tool, identity, redirectToConsole: true } }),
+  startLogin: (tool: string, identity: string, route?: GeminiRoute) =>
+    request<LoginStartResult>("/api/auth/login", { method: "POST", body: { tool, identity, redirectToConsole: true, ...(route ? { route } : {}) } }),
   getLoginFlows: () => request<LoginFlowsResponse>("/api/auth/flows"),
   getLoginFlow: (flowId: string) => request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}`),
   submitLoginFlow: (flowId: string, code: string) =>

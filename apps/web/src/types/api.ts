@@ -930,14 +930,18 @@ export interface TranscriptResponse {
 export type AuthKind = "oauth" | "apikey" | "cookie" | "none";
 export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | "retired" | "gateway";
 
+export type GeminiRoute = "antigravity" | "google-ai-plan";
+
 export interface AuthEntry {
-  /** "gemini" is the Google One AI (Antigravity) login of an identity. */
+  /** "gemini" is the Google One AI (Antigravity or Google AI Ultra) login of an identity. */
   toolName: ToolName | GatewayOnlyTool;
   identity: string;
   kind: AuthKind;
   state: AuthState;
   detail?: string;
   fixable: string[];
+  /** Gemini authentication route ("antigravity" or "google-ai-plan"), when signed in. */
+  route?: GeminiRoute;
   /** ISO timestamp when the stored credential expires, when known. */
   expiresAt?: string;
   /** Last successful daemon-side refresh. */

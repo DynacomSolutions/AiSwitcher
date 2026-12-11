@@ -1011,14 +1011,50 @@ export type GeminiLimit =
   | { kind: "rate"; retryAfterSec?: number }
   | { kind: "capacity"; retryAfterSec?: number };
 
+/**
+ * True when a 402 or 403 response indicates the account lacks an eligible Google AI Ultra / per-user quota plan.
+ * Pool selection fails over to the next member cleanly without writing a TOS-violation blocked marker.
+ */
+export function isGeminiPlanIneligible(status: number, bytes: Uint8Array): boolean {
+  if (status !== 402 && status !== 403) return false;
+  if (status === 402) return true;
+  if (errorInfos(bytes).some((d) => d.reason === "SUBSCRIPTION_REQUIRED")) return true;
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  const msg = typeof err?.message === "string" ? err.message : "";
+  return /(?:google ai ultra|per[- ]?user quota|not eligible for|eligible plan|subscription required)/i.test(msg);
+}
+
+/** True when a 429 body carries a `google.rpc.QuotaFailure` for a long-window quota (Month/Per30Days/Week/PerDay) or zero quotaValue. */
+export function geminiQuotaFailureExhausted(bytes: Uint8Array): boolean {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+    const details = isObj(parsed) && isObj(parsed.error) && Array.isArray(parsed.error.details) ? parsed.error.details : [];
+    for (const d of details) {
+      if (!isObj(d) || !Array.isArray(d.violations)) continue;
+      for (const v of d.violations) {
+        if (!isObj(v)) continue;
+        if (typeof v.quotaId === "string" && /Month|Per30Days|Week|PerDay/i.test(v.quotaId)) return true;
+        if (v.quotaValue === "0" || v.quotaValue === 0) return true;
+      }
+    }
+  } catch {
+    // not a Google error body
+  }
+  return false;
+}
+
 export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: number): GeminiLimit {
-  if (isGeminiSuspension(status, bytes)) return { kind: "suspended" };
+  if (isGeminiSuspension(status, bytes) || isGeminiPlanIneligible(status, bytes)) return { kind: "suspended" };
   const retry = geminiRetryDelaySecs(bytes);
   if (status === 429) {
-    if (geminiQuotaExhausted(bytes)) {
+    if (geminiQuotaExhausted(bytes) || geminiQuotaFailureExhausted(bytes)) {
       const base = { kind: "quota" as const, ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
       const reset = geminiQuotaReset(bytes, nowMs);
-      return reset ? { ...base, ...reset } : base;
+      if (reset) return { ...base, ...reset };
+      if (retry !== undefined && retry > 0) {
+        return { ...base, resetAtSec: Math.ceil(nowMs / 1000 + retry), resetSource: "quota_delay" };
+      }
+      return base;
     }
     return { kind: "rate", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
   }

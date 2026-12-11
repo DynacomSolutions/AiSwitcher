@@ -20,6 +20,15 @@ export const GEMINI_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 export const GEMINI_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const GEMINI_USERINFO_URL = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json";
 export const ANTIGRAVITY_REDIRECT_URI = "http://localhost:51121/oauth-callback";
+export const GEMINI_ULTRA_REDIRECT_URI = "http://localhost:51121/oauth2callback";
+export const GEMINI_ULTRA_REQUIRED_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
+export const GEMINI_ULTRA_SCOPES: readonly string[] = [
+  "openid",
+  "email",
+  "profile",
+  GEMINI_ULTRA_REQUIRED_SCOPE,
+];
+export type GeminiRoute = "antigravity" | "google-ai-plan";
 export const ANTIGRAVITY_SCOPES: readonly string[] = [
   "https://www.googleapis.com/auth/cloud-platform",
   "https://www.googleapis.com/auth/userinfo.email",
@@ -97,10 +106,19 @@ export const GEMINI_CLIENT_ID_ENV = "AIS_GEMINI_OAUTH_CLIENT_ID";
 export const GEMINI_CLIENT_SECRET_ENV = "AIS_GEMINI_OAUTH_CLIENT_SECRET";
 export const geminiClientConfigPath = (home?: string): string => join(aisConfigDir(home), "gemini-oauth.json");
 
-/** The OAuth client from the environment, else the machine-local config file. Throws client_unconfigured without naming a value. */
-export async function loadGeminiClient(env: Record<string, string | undefined> = process.env, configPath: string = geminiClientConfigPath()): Promise<GeminiClient> {
-  const id = env[GEMINI_CLIENT_ID_ENV]?.trim();
-  const secret = env[GEMINI_CLIENT_SECRET_ENV]?.trim();
+export const GEMINI_ULTRA_CLIENT_ID_ENV = "AIS_GEMINI_ULTRA_OAUTH_CLIENT_ID";
+export const GEMINI_ULTRA_CLIENT_SECRET_ENV = "AIS_GEMINI_ULTRA_OAUTH_CLIENT_SECRET";
+export const geminiUltraClientConfigPath = (home?: string): string => join(aisConfigDir(home), "gemini-ultra-oauth.json");
+
+async function loadOAuthClient(
+  idEnv: string,
+  secretEnv: string,
+  label: string,
+  env: Record<string, string | undefined>,
+  configPath: string,
+): Promise<GeminiClient> {
+  const id = env[idEnv]?.trim();
+  const secret = env[secretEnv]?.trim();
   if (id && secret) return { clientId: id, clientSecret: secret };
   try {
     const parsed = JSON.parse(await readFile(configPath, "utf8")) as { clientId?: unknown; clientSecret?: unknown };
@@ -110,7 +128,17 @@ export async function loadGeminiClient(env: Record<string, string | undefined> =
   } catch {
     // Falls through to the error below.
   }
-  throw new GeminiLoginError("client_unconfigured", `the Google One AI OAuth client is not configured: set ${GEMINI_CLIENT_ID_ENV} and ${GEMINI_CLIENT_SECRET_ENV} on this process, or write ${configPath}`);
+  throw new GeminiLoginError("client_unconfigured", `the ${label} OAuth client is not configured: set ${idEnv} and ${secretEnv} on this process, or write ${configPath}`);
+}
+
+/** The OAuth client from the environment, else the machine-local config file. Throws client_unconfigured without naming a value. */
+export async function loadGeminiClient(env: Record<string, string | undefined> = process.env, configPath: string = geminiClientConfigPath()): Promise<GeminiClient> {
+  return loadOAuthClient(GEMINI_CLIENT_ID_ENV, GEMINI_CLIENT_SECRET_ENV, "Google One AI", env, configPath);
+}
+
+/** The Google AI Ultra OAuth client from the environment, else the machine-local config file. Throws client_unconfigured without naming a value. */
+export async function loadGeminiUltraClient(env: Record<string, string | undefined> = process.env, configPath: string = geminiUltraClientConfigPath()): Promise<GeminiClient> {
+  return loadOAuthClient(GEMINI_ULTRA_CLIENT_ID_ENV, GEMINI_ULTRA_CLIENT_SECRET_ENV, "Google AI Ultra", env, configPath);
 }
 
 /* ---------------------------------- PKCE ---------------------------------- */
@@ -139,6 +167,95 @@ export function buildAuthorizeUrl(clientId: string, pkce: Pick<Pkce, "challenge"
   url.searchParams.set("access_type", "offline");
   url.searchParams.set("prompt", "consent");
   return url.toString();
+}
+
+export function generateNonce(random: (n: number) => Buffer = randomBytes): string {
+  return random(24).toString("base64url");
+}
+
+export function buildUltraAuthorizeUrl(
+  clientId: string,
+  pkce: Pick<Pkce, "challenge" | "state">,
+  nonce: string,
+  redirectUri: string = GEMINI_ULTRA_REDIRECT_URI,
+): string {
+  const url = new URL(GEMINI_AUTH_URL);
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("scope", GEMINI_ULTRA_SCOPES.join(" "));
+  url.searchParams.set("code_challenge", pkce.challenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("state", pkce.state);
+  url.searchParams.set("nonce", nonce);
+  url.searchParams.set("access_type", "offline");
+  url.searchParams.set("prompt", "consent");
+  return url.toString();
+}
+
+/* ----------------------------- ES256 DPoP --------------------------------- */
+
+export interface DpopJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  d: string;
+}
+
+export function isDpopJwk(v: unknown): v is DpopJwk {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  const nonEmpty = (s: unknown): s is string => typeof s === "string" && s.trim().length > 0;
+  return o.kty === "EC" && o.crv === "P-256" && nonEmpty(o.x) && nonEmpty(o.y) && nonEmpty(o.d);
+}
+
+/** Generates one extractable ECDSA P-256 keypair per Google AI Ultra sign-in. */
+export async function generateDpopKey(): Promise<DpopJwk> {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  if (!isDpopJwk(jwk)) throw new GeminiLoginError("exchange_failed", "failed to generate a P-256 DPoP keypair");
+  return { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, d: jwk.d };
+}
+
+function b64urlJson(value: unknown): string {
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+}
+
+/**
+ * Signs an ES256 DPoP proof JWT for `oauth2.googleapis.com/token`.
+ * Never attaches `ath` and never includes the private key component `d` in the header JWK.
+ */
+export async function signDpopProof(opts: {
+  key: DpopJwk;
+  url: string;
+  jti: string;
+  iat: number;
+  nonce?: string;
+  method?: string;
+}): Promise<string> {
+  const header = {
+    typ: "dpop+jwt",
+    alg: "ES256",
+    jwk: { kty: opts.key.kty, crv: opts.key.crv, x: opts.key.x, y: opts.key.y },
+  };
+  const payload = {
+    jti: opts.jti,
+    htm: opts.method ?? "POST",
+    htu: opts.url,
+    iat: opts.iat,
+    ...(opts.nonce ? { nonce: opts.nonce } : {}),
+  };
+  const signingInput = `${b64urlJson(header)}.${b64urlJson(payload)}`;
+  const privateKey = await crypto.subtle.importKey(
+    "jwk",
+    { kty: opts.key.kty, crv: opts.key.crv, x: opts.key.x, y: opts.key.y, d: opts.key.d },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, new TextEncoder().encode(signingInput));
+  return `${signingInput}.${Buffer.from(sig).toString("base64url")}`;
 }
 
 /**
@@ -186,16 +303,23 @@ interface TokenWire {
   access_token?: unknown;
   refresh_token?: unknown;
   expires_in?: unknown;
+  scope?: unknown;
+  id_token?: unknown;
   error?: unknown;
   error_description?: unknown;
 }
 
-async function postForm(fetchImpl: FetchLike, url: string, body: Record<string, string>): Promise<{ status: number; json: TokenWire }> {
+async function postForm(
+  fetchImpl: FetchLike,
+  url: string,
+  body: Record<string, string>,
+  extraHeaders?: Record<string, string>,
+): Promise<{ status: number; json: TokenWire; headers: Headers }> {
   let res: Response;
   try {
     res = await fetchImpl(url, {
       method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", ...(extraHeaders ?? {}) },
       body: new URLSearchParams(body),
       signal: AbortSignal.timeout(GEMINI_HTTP_TIMEOUT_MS),
     });
@@ -209,7 +333,7 @@ async function postForm(fetchImpl: FetchLike, url: string, body: Record<string, 
   } catch {
     // A non-JSON body is reported by status only.
   }
-  return { status: res.status, json };
+  return { status: res.status, json, headers: res.headers };
 }
 
 const oauthCode = (json: TokenWire): string | undefined => (typeof json.error === "string" ? json.error : undefined);
@@ -263,6 +387,194 @@ export async function refreshAccessToken(client: GeminiClient, refreshToken: str
     throw new GeminiLoginError("exchange_failed", `Google's token endpoint rejected the refresh (HTTP ${status}${code ? ` ${code}` : ""})`, status);
   }
   return tokenSet(json, now);
+}
+
+export interface UltraTokenSet extends TokenSet {
+  dpopNonce?: string;
+  email?: string;
+  sub?: string;
+}
+
+function parseIdTokenClaims(
+  idToken: unknown,
+  expectedClientId: string,
+  expectedNonce: string,
+  nowMs: number,
+): { email?: string; sub?: string } {
+  if (typeof idToken !== "string" || !idToken) {
+    throw new GeminiLoginError("exchange_failed", "Google's token endpoint answered without an id_token");
+  }
+  const parts = idToken.split(".");
+  if (parts.length !== 3 || !parts[1]) {
+    throw new GeminiLoginError("exchange_failed", "Google returned a malformed id_token");
+  }
+  let claims: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not object");
+    claims = parsed as Record<string, unknown>;
+  } catch {
+    throw new GeminiLoginError("exchange_failed", "Google returned an unreadable id_token payload");
+  }
+  if (claims.iss !== "https://accounts.google.com" && claims.iss !== "accounts.google.com") {
+    throw new GeminiLoginError("exchange_failed", "Google id_token issuer is not accounts.google.com");
+  }
+  if (claims.aud !== expectedClientId) {
+    throw new GeminiLoginError("exchange_failed", "Google id_token audience does not match the OAuth client");
+  }
+  if (claims.nonce !== expectedNonce) {
+    throw new GeminiLoginError("exchange_failed", "Google id_token nonce does not match this sign-in attempt");
+  }
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp * 1000 <= nowMs - 60_000) {
+    throw new GeminiLoginError("exchange_failed", "Google id_token is expired");
+  }
+  const email = typeof claims.email === "string" && claims.email.trim() ? claims.email.trim() : undefined;
+  const sub = typeof claims.sub === "string" && claims.sub.trim() ? claims.sub.trim() : undefined;
+  return { ...(email ? { email } : {}), ...(sub ? { sub } : {}) };
+}
+
+/**
+ * Posts a DPoP-bound form request to `oauth2.googleapis.com/token` with up to 2 retries for `use_dpop_nonce`
+ * and `invalid_dpop_proof` (clock skew via HTTP `Date` header).
+ */
+async function postDpopTokenForm(
+  fetchImpl: FetchLike,
+  body: Record<string, string>,
+  dpopKey: DpopJwk,
+  opts: {
+    initialNonce?: string;
+    initialJti?: string;
+    now: () => number;
+    random: (n: number) => Buffer;
+  },
+): Promise<{ status: number; json: TokenWire; dpopNonce?: string }> {
+  let nonce = opts.initialNonce;
+  let iatOverride: number | undefined;
+  let adjustedClock = false;
+  let lastStatus = 0;
+  let lastJson: TokenWire = {};
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const jti = attempt === 0 && opts.initialJti ? opts.initialJti : opts.random(24).toString("base64url");
+    const iat = iatOverride ?? Math.floor(opts.now() / 1000);
+    const proof = await signDpopProof({ key: dpopKey, url: GEMINI_TOKEN_URL, jti, iat, ...(nonce ? { nonce } : {}) });
+    const res = await postForm(fetchImpl, GEMINI_TOKEN_URL, body, { DPoP: proof });
+    const headerNonce = res.headers.get("dpop-nonce")?.trim() || undefined;
+    if (headerNonce) nonce = headerNonce;
+    lastStatus = res.status;
+    lastJson = res.json;
+
+    if (res.status >= 200 && res.status < 300) {
+      return { status: res.status, json: res.json, ...(nonce ? { dpopNonce: nonce } : {}) };
+    }
+    const errCode = oauthCode(res.json);
+    if (errCode === "use_dpop_nonce" && headerNonce && attempt < 2) {
+      continue;
+    }
+    if (errCode === "invalid_dpop_proof" && !adjustedClock && attempt < 2) {
+      const dateHeader = res.headers.get("date");
+      const parsedDate = dateHeader ? Date.parse(dateHeader) : Number.NaN;
+      if (Number.isFinite(parsedDate)) {
+        iatOverride = Math.floor(parsedDate / 1000);
+        adjustedClock = true;
+        continue;
+      }
+    }
+    break;
+  }
+  return { status: lastStatus, json: lastJson, ...(nonce ? { dpopNonce: nonce } : {}) };
+}
+
+/**
+ * Refresh grant for Google AI Ultra (`google-ai-plan`) with ES256 DPoP proof on `oauth2.googleapis.com/token`.
+ * Retries `use_dpop_nonce` and `invalid_dpop_proof` (via HTTP `Date`) up to 2 times and returns the latest `dpopNonce`.
+ */
+export async function refreshUltraAccessToken(
+  client: GeminiClient,
+  refreshToken: string,
+  dpopKey: DpopJwk,
+  dpopNonce?: string,
+  deps: { fetchImpl?: FetchLike; now?: () => number; random?: (n: number) => Buffer } = {},
+): Promise<UltraTokenSet> {
+  const now = deps.now ?? Date.now;
+  const random = deps.random ?? randomBytes;
+  const { status, json, dpopNonce: latestNonce } = await postDpopTokenForm(
+    deps.fetchImpl ?? fetch,
+    {
+      grant_type: "refresh_token",
+      client_id: client.clientId,
+      client_secret: client.clientSecret,
+      refresh_token: refreshToken,
+    },
+    dpopKey,
+    { ...(dpopNonce ? { initialNonce: dpopNonce } : {}), now, random },
+  );
+  if (status < 200 || status >= 300) {
+    const code = oauthCode(json);
+    if (code === "invalid_grant") throw new GeminiLoginError("invalid_grant", "Google rejected the saved login (invalid_grant): sign in again", status);
+    const text = `${code ?? ""} ${typeof json.error_description === "string" ? json.error_description : ""}`;
+    if (status === 412 || (status === 403 && /TOS_VIOLATION/i.test(text))) {
+      throw new GeminiLoginError(status === 412 ? "precondition_failed" : "tos_violation", `${/suspended/i.test(text) ? "Google has suspended Google AI Ultra access for this account" : status === 412 ? "Google refused the account (FAILED_PRECONDITION)" : "Google blocked the account (TOS_VIOLATION)"}; the login cannot be renewed (HTTP ${status})`, status);
+    }
+    throw new GeminiLoginError("exchange_failed", `Google's token endpoint rejected the refresh (HTTP ${status}${code ? ` ${code}` : ""})`, status);
+  }
+  return { ...tokenSet(json, now()), ...(latestNonce ? { dpopNonce: latestNonce } : {}) };
+}
+
+/**
+ * Authorisation code exchange for Google AI Ultra (`google-ai-plan`).
+ * Binds `jti = base64url(sha256(code))`, verifies the required scope and `id_token` claims, then runs one immediate
+ * `refresh_token` handshake with the same `dpopKey` to capture the initial `dpop-nonce` and prove refresh works.
+ */
+export async function exchangeUltraAuthorizationCode(
+  client: GeminiClient,
+  code: string,
+  verifier: string,
+  redirectUri: string,
+  dpopKey: DpopJwk,
+  expectedNonce: string,
+  deps: { fetchImpl?: FetchLike; now?: () => number; random?: (n: number) => Buffer } = {},
+): Promise<UltraTokenSet> {
+  const now = deps.now ?? Date.now;
+  const random = deps.random ?? randomBytes;
+  const codeJti = createHash("sha256").update(code).digest("base64url");
+  const { status, json, dpopNonce } = await postDpopTokenForm(
+    deps.fetchImpl ?? fetch,
+    {
+      grant_type: "authorization_code",
+      client_id: client.clientId,
+      client_secret: client.clientSecret,
+      code,
+      code_verifier: verifier,
+      redirect_uri: redirectUri,
+    },
+    dpopKey,
+    { initialJti: codeJti, now, random },
+  );
+  if (status < 200 || status >= 300) {
+    if (oauthCode(json) === "invalid_grant") {
+      throw new GeminiLoginError("expired_code", "Google rejected the code: it was already used, it expired, or it came from another sign-in attempt; start again", status);
+    }
+    throw new GeminiLoginError("exchange_failed", `Google's token endpoint rejected the code (HTTP ${status}${oauthCode(json) ? ` ${oauthCode(json)}` : ""})`, status);
+  }
+  const scopes = typeof json.scope === "string" ? json.scope.trim().split(/\s+/) : [];
+  if (!scopes.includes(GEMINI_ULTRA_REQUIRED_SCOPE)) {
+    throw new GeminiLoginError("exchange_failed", "Google did not grant the generative-language.peruserquota scope; sign in again and approve all requested permissions");
+  }
+  const identity = parseIdTokenClaims(json.id_token, client.clientId, expectedNonce, now());
+  const initial = tokenSet(json, now());
+  if (!initial.refreshToken) {
+    throw new GeminiLoginError("no_refresh_token", "Google returned no refresh token; remove this app's access in the Google account permissions page and sign in again");
+  }
+  const refreshed = await refreshUltraAccessToken(client, initial.refreshToken, dpopKey, dpopNonce, deps);
+  return {
+    accessToken: refreshed.accessToken,
+    refreshToken: refreshed.refreshToken ?? initial.refreshToken,
+    expiresAt: refreshed.expiresAt,
+    ...(refreshed.dpopNonce ?? dpopNonce ? { dpopNonce: refreshed.dpopNonce ?? dpopNonce } : {}),
+    ...(identity.email ? { email: identity.email } : {}),
+    ...(identity.sub ? { sub: identity.sub } : {}),
+  };
 }
 
 /** The signed-in account's email, best effort (a failure gives undefined). */

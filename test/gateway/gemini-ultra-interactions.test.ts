@@ -1,0 +1,412 @@
+import { describe, expect, test } from "bun:test";
+import {
+  GEMINI_INTERACTIONS_URL,
+  GEMINI_INTERACTIONS_USER_AGENT,
+  GEMINI_ULTRA_MODELS,
+  resolveUltraModel,
+  translateInteractionsResponse,
+  translateToInteractionsRequest,
+} from "../../src/gateway/gemini-interactions.ts";
+import { classifyGeminiError } from "../../src/gateway/gemini-wire.ts";
+import { fetchGeminiUsage } from "../../src/gateway/gemini-quota.ts";
+import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { generateToken } from "../../src/gateway/tokens.ts";
+import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
+import { noopMetrics } from "../../src/gateway/metrics.ts";
+import type { GatewayApp } from "../../src/gateway/types.ts";
+
+const enc = new TextEncoder();
+
+function sseResponse(events: unknown[], status = 200): Response {
+  const body = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+  return new Response(body, { status, headers: { "content-type": "text/event-stream" } });
+}
+
+describe("Google AI Ultra Interactions API translator", () => {
+  test("resolveUltraModel resolves the 5 fixed models and level suffixes, rejecting others", () => {
+    for (const m of GEMINI_ULTRA_MODELS) {
+      expect(resolveUltraModel(m)).toEqual({ model: m });
+      expect(resolveUltraModel(`models/${m}`)).toEqual({ model: m });
+    }
+    expect(resolveUltraModel("gemini-4-hydrogen-high")).toEqual({ model: "gemini-4-hydrogen", thinkingLevel: "high" });
+    expect(resolveUltraModel("models/gemini-4-neon-medium")).toEqual({ model: "gemini-4-neon", thinkingLevel: "medium" });
+    expect(resolveUltraModel("gemini-4-carbon-low")).toEqual({ model: "gemini-4-carbon", thinkingLevel: "low" });
+    expect(resolveUltraModel("claude-sonnet-5-5")).toBeUndefined();
+    expect(resolveUltraModel("gpt-5")).toBeUndefined();
+    expect(resolveUltraModel("gemini-2.5-pro")).toBeUndefined();
+  });
+
+  test("translateToInteractionsRequest converts Code Assist envelope with text, thought, tool calls, tool results, media, and thinking level", () => {
+    const body = enc.encode(JSON.stringify({
+      project: "ignored-project",
+      model: "gemini-4-hydrogen-high",
+      request: {
+        systemInstruction: { parts: [{ text: "Be concise." }] },
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "Check weather" },
+              { inlineData: { mimeType: "image/png", data: "aGVsbG8=" } },
+            ],
+          },
+          {
+            role: "model",
+            parts: [
+              { thought: true, text: "Need tool", thoughtSignature: "sig-thought-1" },
+              { functionCall: { name: "get_weather", args: { city: "Bangkok" } } },
+            ],
+          },
+          {
+            role: "user",
+            parts: [
+              { functionResponse: { name: "get_weather", response: { tempC: 32 } } },
+            ],
+          },
+        ],
+        tools: [{ functionDeclarations: [{ name: "get_weather", description: "Get weather", parameters: { type: "object" } }] }],
+        toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["get_weather"] } },
+        generationConfig: { maxOutputTokens: 4096, temperature: 0.7, topP: 0.9, topK: 40 },
+        safetySettings: [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" }],
+      },
+    }));
+
+    const res = translateToInteractionsRequest(body, { isCodeAssist: true });
+    expect(res.kind).toBe("ok");
+    if (res.kind !== "ok") return;
+    expect(res.model).toBe("gemini-4-hydrogen");
+    expect(res.json.model).toBe("gemini-4-hydrogen");
+    expect(res.json.stream).toBe(true);
+    expect(res.json.store).toBe(false);
+    expect(res.json.system_instruction).toBe("Be concise.");
+    expect(res.json.tools).toEqual([{ type: "function", name: "get_weather", description: "Get weather", parameters: { type: "object" } }]);
+    expect(res.json.generation_config).toEqual({
+      max_output_tokens: 4096,
+      temperature: 0.7,
+      top_p: 0.9,
+      thinking_level: "high",
+      thinking_summaries: "auto",
+      tool_choice: { allowed_tools: { mode: "any", tools: ["get_weather"] } },
+    });
+    expect(res.json.safety_settings).toEqual([{ type: "harassment", threshold: "block_none" }]);
+    expect(res.json.input).toEqual([
+      {
+        type: "user_input",
+        content: [
+          { type: "text", text: "Check weather" },
+          { type: "image", data: "aGVsbG8=", mime_type: "image/png" },
+        ],
+      },
+      { type: "thought", signature: "sig-thought-1", summary: [{ type: "text", text: "Need tool" }] },
+      { type: "function_call", id: "call_1", name: "get_weather", arguments: { city: "Bangkok" } },
+      { type: "function_result", call_id: "call_1", name: "get_weather", result: JSON.stringify({ tempC: 32 }), is_error: false },
+    ]);
+  });
+
+  test("translateToInteractionsRequest adds skip_thought_signature_validator when functionCall has no prior thought signature and refuses hosted tools / fileData", () => {
+    const fcOnly = enc.encode(JSON.stringify({
+      contents: [{ role: "model", parts: [{ functionCall: { id: "c1", name: "fn", args: {} } }] }],
+    }));
+    const ok = translateToInteractionsRequest(fcOnly, { isCodeAssist: false, model: "gemini-4-neon" });
+    expect(ok.kind).toBe("ok");
+    if (ok.kind === "ok") {
+      expect(ok.json.input).toEqual([
+        { type: "function_call", id: "c1", name: "fn", arguments: {}, signature: "skip_thought_signature_validator" },
+      ]);
+    }
+
+    const hosted = enc.encode(JSON.stringify({ contents: [], tools: [{ googleSearch: {} }] }));
+    const hostedRes = translateToInteractionsRequest(hosted, { isCodeAssist: false, model: "gemini-4-neon" });
+    expect(hostedRes.kind).toBe("refuse");
+    if (hostedRes.kind === "refuse") expect(hostedRes.refuse.status).toBe(400);
+
+    const fileRef = enc.encode(JSON.stringify({ contents: [{ role: "user", parts: [{ fileData: { fileUri: "files/abc" } }] }] }));
+    const fileRes = translateToInteractionsRequest(fileRef, { isCodeAssist: false, model: "gemini-4-neon" });
+    expect(fileRes.kind).toBe("refuse");
+    if (fileRes.kind === "refuse") expect(fileRes.refuse.status).toBe(403);
+  });
+
+  test("translateInteractionsResponse translates text, thinking, function calls, usage, and requires_continuation hops", async () => {
+    const hop1 = sseResponse([
+      { event_type: "interaction.created", interaction: { id: "int-1" } },
+      { event_type: "step.start", index: 0, step: { type: "thought" } },
+      { event_type: "step.delta", index: 0, delta: { type: "thought_summary", text: "Thinking..." } },
+      { event_type: "step.delta", index: 0, delta: { type: "thought_signature", signature: "tsig-1" } },
+      { event_type: "step.stop", index: 0 },
+      { event_type: "step.start", index: 1, step: { type: "model_output" } },
+      { event_type: "step.delta", index: 1, delta: { type: "text", text: "Hello " } },
+      { event_type: "step.stop", index: 1 },
+      {
+        event_type: "interaction.completed",
+        interaction: {
+          id: "int-1",
+          status: "requires_continuation",
+          continuation_token: "cont-tok-1",
+          usage: { total_input_tokens: 100, total_cached_tokens: 20, total_output_tokens: 10, total_thought_tokens: 30 },
+        },
+      },
+    ]);
+
+    const hop2 = sseResponse([
+      { event_type: "step.start", index: 0, step: { type: "model_output" } },
+      { event_type: "step.delta", index: 0, delta: { type: "text", text: "world!" } },
+      { event_type: "step.stop", index: 0 },
+      { event_type: "step.start", index: 1, step: { type: "function_call", id: "fc-1", name: "lookup" } },
+      { event_type: "step.delta", index: 1, delta: { type: "arguments_delta", arguments: "{\"q\":" } },
+      { event_type: "step.delta", index: 1, delta: { type: "arguments_delta", arguments: "\"test\"}" } },
+      { event_type: "step.delta", index: 1, delta: { type: "thought_signature", signature: "fc-sig-1" } },
+      { event_type: "step.stop", index: 1 },
+      {
+        event_type: "interaction.completed",
+        interaction: {
+          id: "int-2",
+          status: "requires_action",
+          usage: { total_input_tokens: 100, total_cached_tokens: 20, total_output_tokens: 15, total_thought_tokens: 5 },
+        },
+      },
+    ]);
+
+    const tokensSeen: string[] = [];
+    const out = await translateInteractionsResponse(hop1, {
+      isCodeAssist: true,
+      frame: "sse",
+      model: "gemini-4-hydrogen",
+      retryContinuation: async (tok) => {
+        tokensSeen.push(tok);
+        return hop2;
+      },
+    });
+    expect(out.status).toBe(200);
+    const text = await out.text();
+    expect(tokensSeen).toEqual(["cont-tok-1"]);
+
+    const frames = text
+      .split("\n\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as { response: Record<string, unknown> });
+
+    expect(frames.length).toBeGreaterThanOrEqual(5);
+    const parts = frames.flatMap((f) => {
+      const c = (f.response.candidates as Array<{ content?: { parts?: unknown[] } }> | undefined)?.[0];
+      return c?.content?.parts ?? [];
+    });
+    expect(parts).toContainEqual({ thought: true, text: "Thinking..." });
+    expect(parts).toContainEqual({ thought: true, text: "", thoughtSignature: "tsig-1" });
+    expect(parts).toContainEqual({ text: "Hello " });
+    expect(parts).toContainEqual({ text: "world!" });
+    expect(parts).toContainEqual({ functionCall: { id: "fc-1", name: "lookup", args: { q: "test" } }, thoughtSignature: "fc-sig-1" });
+
+    const last = frames[frames.length - 1]!.response;
+    expect((last.candidates as Array<{ finishReason?: string }>)[0]?.finishReason).toBe("STOP");
+    expect(last.usageMetadata).toEqual({
+      promptTokenCount: 100,
+      cachedContentTokenCount: 20,
+      candidatesTokenCount: 25,
+      thoughtsTokenCount: 35,
+      totalTokenCount: 160,
+    });
+  });
+
+  test("classifyGeminiError handles Interactions API QuotaFailure and 402/403 ineligible plan", () => {
+    const nowMs = 1_700_000_000_000;
+    const monthly429 = enc.encode(JSON.stringify({
+      error: {
+        code: 429,
+        status: "RESOURCE_EXHAUSTED",
+        details: [
+          { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: "GenerateInteractionsPer30Days" }] },
+          { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "3600s" },
+        ],
+      },
+    }));
+    const classified = classifyGeminiError(429, monthly429, nowMs);
+    expect(classified.kind).toBe("quota");
+    if (classified.kind === "quota") {
+      expect(classified.retryAfterSec).toBe(3600);
+      expect(classified.resetAtSec).toBe(Math.ceil(nowMs / 1000 + 3600));
+    }
+
+    const shortRate429 = enc.encode(JSON.stringify({
+      error: {
+        code: 429,
+        status: "RESOURCE_EXHAUSTED",
+        details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "15s" }],
+      },
+    }));
+    expect(classifyGeminiError(429, shortRate429, nowMs)).toEqual({ kind: "rate", retryAfterSec: 15 });
+
+    expect(classifyGeminiError(402, enc.encode("{}"), nowMs)).toEqual({ kind: "suspended" });
+    expect(classifyGeminiError(403, enc.encode(JSON.stringify({
+      error: { code: 403, message: "Account is not eligible for Google AI Ultra per-user quota" },
+    })), nowMs)).toEqual({ kind: "suspended" });
+  });
+
+  test("fetchGeminiUsage short-circuits google-ai-plan without network calls", async () => {
+    let called = false;
+    const usage = await fetchGeminiUsage(
+      { identity: "ultra-1", accessToken: "tok", geminiRoute: "google-ai-plan" },
+      (async () => { called = true; return new Response(""); }) as unknown as typeof fetch,
+      () => 1_700_000_000_000,
+    );
+    expect(called).toBe(false);
+    expect(usage.status).toBe("unavailable");
+    expect(usage.windows).toEqual([]);
+    expect(usage.note).toContain("Google AI Ultra");
+  });
+});
+
+describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ultra pool", () => {
+  async function makeTestGateway(routes: Record<string, "antigravity" | "google-ai-plan">, target: GatewayApp["target"], fetchImpl: typeof fetch) {
+    const store = new MemoryGatewayStore();
+    const appRow: GatewayApp = {
+      name: "gemini-app",
+      owner: "o",
+      namespace: "ns",
+      provider: "gemini",
+      style: "gemini",
+      target,
+      state: "active",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    const issued = generateToken();
+    await store.putApp(appRow);
+    await store.addToken({ app: appRow.name, prefix: issued.prefix, hash: issued.hash, createdAt: "2026-12-01T00:00:00.000Z" });
+    const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+    const deps: GatewayDeps = {
+      store,
+      ledger,
+      creds: {
+        get: async (_provider, identity) => ({
+          identity,
+          accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`,
+          geminiRoute: routes[identity] ?? "antigravity",
+          ...(routes[identity] === "google-ai-plan" ? {} : { projectId: `proj-${identity}` }),
+        }),
+        refreshAfter401: async (_provider, identity) => ({
+          identity,
+          accessToken: `tok-${identity}-new-SYNTHETIC_FIXTURE`,
+          geminiRoute: routes[identity] ?? "antigravity",
+          ...(routes[identity] === "google-ai-plan" ? {} : { projectId: `proj-${identity}` }),
+        }),
+        geminiRouteOf: async (identity) => routes[identity] ?? "antigravity",
+      },
+      usageFor: async (_provider, identity) =>
+        routes[identity] === "google-ai-plan"
+          ? { status: "unavailable", windows: [], note: "Google AI Ultra plan: tracked via 429 holds", capturedAt: "2026-12-01T00:00:00.000Z" }
+          : { status: "live", windows: [{ label: "five-hour", utilization: 20 }], capturedAt: "2026-12-01T00:00:00.000Z" },
+      poolMembers: async () => Object.keys(routes),
+      fetch: fetchImpl,
+      now: () => new Date("2026-12-12T00:00:00.000Z"),
+      metrics: noopMetrics,
+      log: () => undefined,
+    };
+    return { hono: createGatewayApp(deps), token: issued.token };
+  }
+
+  test("non-generation RPCs, countTokens, and non-Ultra models route only to antigravity members", async () => {
+    const seenAuth: string[] = [];
+    const { hono, token } = await makeTestGateway(
+      { "ultra-1": "google-ai-plan", "ag-1": "antigravity" },
+      { kind: "pool" },
+      (async (_url: string | URL | Request, init?: RequestInit) => {
+        seenAuth.push(new Headers(init?.headers).get("authorization") ?? "");
+        return new Response(JSON.stringify({ cloudaicompanionProject: "proj-ag-1" }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch,
+    );
+
+    // loadCodeAssist -> only ag-1
+    const r1 = await hono.request("/gemini-app/v1internal:loadCodeAssist", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
+    });
+    expect(r1.status).toBe(200);
+    expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
+
+    // countTokens -> only ag-1
+    seenAuth.length = 0;
+    const r2 = await hono.request("/gemini-app/v1beta/models/gemini-4-hydrogen:countTokens", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    expect(r2.status).toBe(200);
+    expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
+
+    // Third-party model -> only ag-1
+    seenAuth.length = 0;
+    const r3 = await hono.request("/gemini-app/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ project: "old", model: "claude-sonnet-5-5", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } }),
+    });
+    expect(r3.status).toBe(200);
+    expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
+  });
+
+  test("pinned google-ai-plan member refuses loadCodeAssist and countTokens with 501, and serves Ultra models via Interactions API", async () => {
+    const requests: Array<{ url: string; headers: Headers; body: string }> = [];
+    const { hono, token } = await makeTestGateway(
+      { "ultra-1": "google-ai-plan" },
+      { kind: "pin", identity: "ultra-1" },
+      (async (url: string | URL | Request, init?: RequestInit) => {
+        const bodyText = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body ?? "");
+        requests.push({ url: String(url), headers: new Headers(init?.headers), body: bodyText });
+        return sseResponse([
+          { event_type: "step.start", index: 0, step: { type: "model_output" } },
+          { event_type: "step.delta", index: 0, delta: { type: "text", text: "Ultra reply" } },
+          { event_type: "step.stop", index: 0 },
+          { event_type: "interaction.completed", interaction: { status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 4 } } },
+        ]);
+      }) as unknown as typeof fetch,
+    );
+
+    const refusedRpc = await hono.request("/gemini-app/v1internal:loadCodeAssist", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
+    });
+    expect(refusedRpc.status).toBe(501);
+    expect(requests.length).toBe(0);
+
+    const refusedCount = await hono.request("/gemini-app/v1beta/models/gemini-4-hydrogen:countTokens", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    expect(refusedCount.status).toBe(501);
+    expect(requests.length).toBe(0);
+
+    const okGen = await hono.request("/gemini-app/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        project: "ignored",
+        model: "gemini-4-hydrogen-high",
+        request: { contents: [{ role: "user", parts: [{ text: "Hello Ultra" }] }] },
+      }),
+    });
+    expect(okGen.status).toBe(200);
+    expect(requests.length).toBe(1);
+    expect(requests[0]!.url).toBe(GEMINI_INTERACTIONS_URL);
+    expect(requests[0]!.headers.get("authorization")).toBe("Bearer tok-ultra-1-SYNTHETIC_FIXTURE");
+    expect(requests[0]!.headers.get("user-agent")).toBe(GEMINI_INTERACTIONS_USER_AGENT);
+    expect(requests[0]!.headers.get("dpop")).toBeNull();
+    expect(requests[0]!.headers.get("x-goog-api-key")).toBeNull();
+
+    const bodyText = await okGen.text();
+    expect(bodyText).toContain("Ultra reply");
+    expect(bodyText).toContain('"promptTokenCount":12');
+
+    // GET /v1beta/models returns the 5 static Ultra models without hitting fetchAvailableModels.
+    const listRes = await hono.request("/gemini-app/v1beta/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { models: Array<{ name: string }> };
+    expect(listJson.models.map((m) => m.name)).toEqual(GEMINI_ULTRA_MODELS.map((m) => `models/${m}`));
+    expect(requests.length).toBe(1);
+  });
+});

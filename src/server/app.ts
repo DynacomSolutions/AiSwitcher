@@ -1213,7 +1213,15 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (toolName === "gemini") {
       if (!deps.geminiLogins) throw new HttpError(503, "Google One AI sign-in is not running");
       const redirectUri = body.redirectToConsole === true ? consoleLoopbackCallbackUrl(c.req.header("Host"), deps.port) : undefined;
-      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity"), redirectUri ? { redirectUri } : undefined) });
+      let route: "antigravity" | "google-ai-plan" | undefined;
+      if (body.route !== undefined) {
+        if (body.route !== "antigravity" && body.route !== "google-ai-plan") {
+          throw new HttpError(400, 'invalid Gemini route; expected "antigravity" or "google-ai-plan"');
+        }
+        route = body.route;
+      }
+      const opts = redirectUri || route ? { ...(redirectUri ? { redirectUri } : {}), ...(route ? { route } : {}) } : undefined;
+      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity"), opts) });
     }
     if (!(toolName in TOOL_CONFIGS)) throw new HttpError(404, `unknown tool "${toolName}"`);
     return c.json(
