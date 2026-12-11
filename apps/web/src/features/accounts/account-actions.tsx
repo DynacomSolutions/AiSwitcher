@@ -21,13 +21,13 @@ import { qk, useLoginFlowsQuery } from "@/hooks/queries";
 import { api, supportsFix } from "@/lib/api";
 import { showTokenRefresh } from "@/lib/auth-list";
 import { findActiveFlow, startOrResumeLogin } from "@/lib/login-resume";
-import type { IdentityDto, ToolName } from "@/types/api";
+import type { GeminiRoute, IdentityDto, ToolName } from "@/types/api";
 
 /** Starts a managed or terminal login for one account and reports what happened. */
 function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) => void) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => startOrResumeLogin(api, tool, identity),
+    mutationFn: (route?: GeminiRoute) => startOrResumeLogin(api, tool, identity, route),
     onSuccess: (result) => {
       if (result.kind === "managed") {
         onFlow(result.flow.flowId);
@@ -89,7 +89,26 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
       <Button key="resume-login" variant="outline" size="sm" title="A sign-in for this account is already running. Open it to see the link and the code box, or to cancel it."
         onClick={() => setFlowId(activeFlow.flowId)}>Resume sign-in</Button>) });
   } else if (entry && supportsFix(entry, "login")) {
-    actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>Log in</Button> });
+    if (account.provider === "gemini") {
+      actions.push({
+        key: "login-antigravity",
+        node: (
+          <Button key="login-antigravity" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate("antigravity")}>
+            Sign in (Antigravity)
+          </Button>
+        ),
+      });
+      actions.push({
+        key: "login-ultra",
+        node: (
+          <Button key="login-ultra" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate("google-ai-plan")}>
+            Sign in (Google AI Ultra)
+          </Button>
+        ),
+      });
+    } else {
+      actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate(undefined)}>Log in</Button> });
+    }
   }
   // A key-based identity: Z.ai writes it into its crush.json, SubQ and Grok Build store it as an encrypted row of the gateway store.
   const keyTool = entry && supportsFix(entry, "subq-key") ? "subq" : entry && supportsFix(entry, "grokbuild-key") ? "grokbuild" : entry && supportsFix(entry, "zai-key") ? "zai" : undefined;

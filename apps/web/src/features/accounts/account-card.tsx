@@ -418,6 +418,11 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
         {/* The badges wrap under the name, so a long plan text never shares a line with the buttons. */}
         <div className="mt-1.5 flex min-h-6 flex-wrap items-center gap-1.5">
           {embedded ? null : <ToolBadge tool={account.provider} />}
+          {account.provider === "gemini" && account.auth?.entry?.route ? (
+            <Badge variant="outline" title="Gemini authentication route">
+              {account.auth.entry.route === "google-ai-plan" ? "Google AI Ultra" : "Antigravity"}
+            </Badge>
+          ) : null}
           {compact ? (
             <>
               {sections.login === "loading" ? <Skeleton className="h-5 w-20" /> : <AuthStateBadge state={account.state} />}

@@ -1,8 +1,8 @@
 import { ApiError } from "@/lib/api";
-import type { LoginFlow, LoginFlowsResponse, LoginStartResult } from "@/types/api";
+import type { GeminiRoute, LoginFlow, LoginFlowsResponse, LoginStartResult } from "@/types/api";
 
 export interface LoginStarter {
-  startLogin: (tool: string, identity: string) => Promise<LoginStartResult>;
+  startLogin: (tool: string, identity: string, route?: GeminiRoute) => Promise<LoginStartResult>;
   getLoginFlows: () => Promise<LoginFlowsResponse>;
 }
 
@@ -15,9 +15,9 @@ export function findActiveFlow(flows: readonly LoginFlow[] | undefined, tool: st
  * Starts a login. When the server answers 409 because a flow for this account already runs (for example after a page
  * refresh), it fetches the flows and answers the running one so the caller can resume it. Any other error is thrown.
  */
-export async function startOrResumeLogin(client: LoginStarter, tool: string, identity: string): Promise<LoginStartResult> {
+export async function startOrResumeLogin(client: LoginStarter, tool: string, identity: string, route?: GeminiRoute): Promise<LoginStartResult> {
   try {
-    return await client.startLogin(tool, identity);
+    return await client.startLogin(tool, identity, route);
   } catch (error) {
     if (error instanceof ApiError && error.status === 409 && error.flowId) {
       const flows = await client.getLoginFlows().catch(() => null);

@@ -231,6 +231,8 @@ export type AuthKind = "oauth" | "apikey" | "cookie" | "none";
  * deleted on purpose and nothing may touch it until it is unretired. */
 export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | "retired" | "gateway";
 
+export type GeminiRouteDto = "antigravity" | "google-ai-plan";
+
 export interface AuthEntryDto {
   /** "bedrock" rows come from the Bedrock key rows of the gateway store (src/server/gateway-registry.ts `gatewayBedrockAuthEntries`). "grokbuild" rows come from the Grok Build key rows (`gatewayGrokbuildAuthEntries`). "gemini" rows come from the Google One AI logins in the gateway member store (src/server/gemini-login.ts); "subq" rows from the SubQ account registry and its stored keys (src/server/subq-auth.ts). */
   toolName: ToolConfig["toolName"] | "gemini" | "subq" | "bedrock" | "grokbuild";
@@ -239,6 +241,8 @@ export interface AuthEntryDto {
   state: AuthState;
   detail?: string;
   fixable: string[];
+  /** Gemini authentication route ("antigravity" or "google-ai-plan"), when signed in. */
+  route?: GeminiRouteDto;
   /** ISO timestamp when the stored credential expires, when its shape
    * exposes one. Absent for static keys and unreadable shapes. */
   expiresAt?: string;
