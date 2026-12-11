@@ -206,6 +206,10 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
  * into the client's own list shape (`mapList`); every other provider is a plain GET of `url`. Shared with the model list check.
  */
 export async function fetchMemberList(deps: Pick<GatewayDeps, "fetch">, adapter: ProviderAdapter, cred: ProviderCredential, url: string, incoming: Headers, signal: AbortSignal): Promise<Response> {
+  const staticBody = adapter.staticList?.(cred);
+  if (staticBody !== undefined) {
+    return new Response(JSON.stringify(staticBody), { status: 200, headers: { "content-type": "application/json" } });
+  }
   const special = adapter.listRequest?.(cred, url);
   const headers = upstreamHeaders(adapter, cred, incoming, special?.url ?? url);
   if (!special) return deps.fetch(url, { method: "GET", headers, signal, redirect: "manual" });

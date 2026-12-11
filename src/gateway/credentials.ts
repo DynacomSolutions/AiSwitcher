@@ -28,7 +28,7 @@ import {
   type EnsureOptions,
   type GeminiGrant,
 } from "../identities/gemini-grant.ts";
-import { GeminiLoginError, isGoogleBlock } from "../identities/gemini-oauth.ts";
+import { GeminiLoginError, isGoogleBlock, type GeminiRoute } from "../identities/gemini-oauth.ts";
 import {
   CLAUDE_CONFIG,
   CODEX_CONFIG,
@@ -285,7 +285,13 @@ export async function geminiPoolMemberNames(root: string = memberStoreRoot(), re
 
 /** Where a Gemini identity's grant lives: its folder is `<root>/gemini/<identity>`, so the root is two levels up. */
 const geminiRoot = (id: Identity): string => dirname(dirname(id.configDir));
-const geminiCred = (id: Identity, g: GeminiGrant): ProviderCredential => ({ identity: id.name, accessToken: g.accessToken, expiresAtMs: g.expiresAt, projectId: g.projectId });
+const geminiCred = (id: Identity, g: GeminiGrant): ProviderCredential => ({
+  identity: id.name,
+  accessToken: g.accessToken,
+  expiresAtMs: g.expiresAt,
+  ...(g.projectId ? { projectId: g.projectId } : {}),
+  geminiRoute: g.route ?? "antigravity",
+});
 
 /** Files whose mtimes decide a reload. */
 function watchedFiles(provider: GatewayProvider, dir: string): string[] {
@@ -469,6 +475,17 @@ export class CredentialCache {
   async signature(provider: GatewayProvider, identity: string): Promise<string | undefined> {
     const id = await this.resolve(provider, identity);
     return mtimeSignature(provider, id, this.deps.claudeRegistryPath);
+  }
+
+  /** Cheap read-only route lookup for Gemini pool candidate filtering (never refreshes or hits the network). */
+  async geminiRouteOf(identity: string): Promise<GeminiRoute | undefined> {
+    try {
+      const id = await this.resolve(GEMINI_PROVIDER, identity);
+      const grant = await readGeminiGrant(id.name, geminiRoot(id));
+      return grant ? (grant.route ?? "antigravity") : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

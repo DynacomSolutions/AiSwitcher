@@ -36,7 +36,8 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
+import { GEMINI_INTERACTIONS_URL, GEMINI_INTERACTIONS_USER_AGENT, resolveUltraModel } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
@@ -72,7 +73,7 @@ import {
 export interface GatewayDeps {
   store: GatewayStore;
   ledger: LedgerBuffer;
-  creds: Pick<CredentialCache, "get" | "refreshAfter401"> & Partial<Pick<CredentialCache, "signature" | "loggedOut" | "markBlocked">>;
+  creds: Pick<CredentialCache, "get" | "refreshAfter401"> & Partial<Pick<CredentialCache, "signature" | "loggedOut" | "markBlocked" | "geminiRouteOf">>;
   usageFor(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined>;
   /** Reads one member's usage from the source now and waits (single-flight); `usageFor` answers with it afterwards. */
   refreshUsage?(provider: GatewayProvider, identity: string): Promise<void>;
@@ -761,7 +762,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let project = validProjectLabel(req.headers.get(PROJECT_HEADER));
   let recorded = false;
   /** Gemini only: the Code Assist method and what the last upstream call used (the User-Agent kind and the host), the login's project (never logged) and what Google said. */
-  const geminiCall: { method?: string; ua?: string; host?: "daily"; project?: string; google?: GeminiRefusalLog } = {};
+  const geminiCall: {
+    method?: string;
+    ua?: string;
+    host?: "daily";
+    project?: string;
+    route?: "antigravity" | "google-ai-plan";
+    interactionsBody?: Uint8Array;
+    interactionsToken?: string;
+    google?: GeminiRefusalLog;
+  } = {};
   /** Milliseconds from the request's arrival to the first upstream body byte; set once by the response pump. */
   let ttfbMs: number | undefined;
   /** `tool_result` blocks with `is_error: true` in the last message of the request body (Anthropic Messages only). */
@@ -1240,6 +1250,26 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * serve), so its hold key is the model, not the family. The scope text is the model id; a family name never equals one.
    */
   const geminiModelScope: string | undefined = app.provider === "gemini" ? model : undefined;
+  const geminiRequiresAntigravity = app.provider === "gemini" && (
+    plainCall
+    || codeAssist?.method === "countTokens"
+    || body.kind === "stream"
+    || model === undefined
+    || resolveUltraModel(model) === undefined
+  );
+  if (geminiRequiresAntigravity && app.target.kind === "pool" && deps.creds.geminiRouteOf) {
+    const basePoolMembers = deps.poolMembers.bind(deps);
+    const routeOf = deps.creds.geminiRouteOf.bind(deps.creds);
+    deps = {
+      ...deps,
+      poolMembers: async (provider: GatewayProvider): Promise<string[]> => {
+        const all = await basePoolMembers(provider);
+        if (provider !== "gemini") return all;
+        const checked = await Promise.all(all.map(async (name) => ((await routeOf(name).catch(() => undefined)) === "google-ai-plan" ? undefined : name)));
+        return checked.filter((name): name is string => name !== undefined);
+      },
+    };
+  }
   const modelScopedKey = (name: string): string | undefined => (geminiModelScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${geminiModelScope}` : undefined);
   /** Pool members still marked exhausted (their reset has not passed). */
   const exhaustedNames = async (): Promise<Set<string>> => {
@@ -1829,8 +1859,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (app.provider === "gemini") {
       geminiCall.project = cred.projectId;
+      geminiCall.route = cred.geminiRoute ?? "antigravity";
       geminiCall.ua = geminiUaKind(req.headers.get("user-agent"));
       geminiCall.host = "daily";
+      if (cred.geminiRoute === "google-ai-plan" && init.body instanceof Uint8Array) {
+        geminiCall.interactionsBody = init.body;
+        geminiCall.interactionsToken = cred.accessToken;
+      } else {
+        geminiCall.interactionsBody = undefined;
+        geminiCall.interactionsToken = undefined;
+      }
     }
     // A streamed body that stopped on a fault (a duplicate project, a stored resource) never reaches Google whole: the client gets the refusal.
     const faulted = (): Response | undefined => {
@@ -2040,17 +2078,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       void discard(p.res);
       ctrl.signal.throwIfAborted();
     }
-    if (!p.whole || !isGeminiSuspension(res.status, p.bytes)) return { quota: false, res: p.res };
-    blockedHere.add(name);
-    await deps.creds.markBlocked?.(app.provider, name, res.status).catch(() => undefined);
-    return { quota: true, res: p.res, suspended: true };
+    if (!p.whole) return { quota: false, res: p.res };
+    if (isGeminiSuspension(res.status, p.bytes)) {
+      blockedHere.add(name);
+      await deps.creds.markBlocked?.(app.provider, name, res.status).catch(() => undefined);
+      return { quota: true, res: p.res, suspended: true };
+    }
+    if (isGeminiPlanIneligible(res.status, p.bytes)) {
+      return { quota: true, res: p.res, suspended: true };
+    }
+    return { quota: false, res: p.res };
   };
 
   /** 429 is quota or rate limit. 402 is a payment-required signal some providers use for exhausted credit. A 403 counts only when its (bounded) JSON body names a quota error type or code. */
   const isQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response; relay?: true; suspended?: true }> => {
     if (side) return { quota: false, res }; // a side route's 402/403/429 is its own, not a sign this login is out of quota
     if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
-    if (app.provider === "gemini" && (res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
+    if (app.provider === "gemini" && (res.status === 402 || res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
     if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, name, signal);
     if (app.provider === "grokbuild" && (res.status === 402 || res.status === 429)) return { quota: true, res };
     if (res.status === 402 || res.status === 429) {
@@ -3041,7 +3085,48 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     up = new Response(observed, up);
     rawShapeTap = raw;
   }
-  if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()), ...(publicCall ? { frame: publicFrameOf(publicCall.method, url.search), ...(geminiCall.project ? { project: geminiCall.project } : {}), tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}) });
+  const geminiRetryContinuation = geminiCall.route === "google-ai-plan" && geminiCall.interactionsBody && geminiCall.interactionsToken
+    ? async (continuationToken: string): Promise<Response> => {
+        const baseObj = JSON.parse(new TextDecoder().decode(geminiCall.interactionsBody)) as Record<string, unknown>;
+        return deps.fetch(GEMINI_INTERACTIONS_URL, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": GEMINI_INTERACTIONS_USER_AGENT,
+            "accept-encoding": "identity",
+            authorization: `Bearer ${geminiCall.interactionsToken}`,
+          },
+          body: JSON.stringify({ ...baseObj, continuation_token: continuationToken }),
+          signal: ctrl.signal,
+          redirect: "manual",
+        });
+      }
+    : undefined;
+  const geminiUltraFrame = geminiCall.route === "google-ai-plan"
+    ? (publicCall ? publicFrameOf(publicCall.method, url.search) : codeAssist?.method === "generateContent" ? "json" : "sse")
+    : undefined;
+  if (adapter.transformResponse && !refused) {
+    up = await adapter.transformResponse(up, {
+      log,
+      onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()),
+      ...(geminiCall.route ? { geminiRoute: geminiCall.route } : {}),
+      ...(geminiCall.route === "google-ai-plan"
+        ? {
+            isCodeAssist: !publicCall,
+            frame: geminiUltraFrame,
+            ...(model ? { model: resolveUltraModel(model)?.model ?? model } : {}),
+            ...(geminiRetryContinuation ? { retryContinuation: geminiRetryContinuation } : {}),
+            ...(publicCall ? { tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}),
+          }
+        : publicCall
+          ? {
+              frame: publicFrameOf(publicCall.method, url.search),
+              ...(geminiCall.project ? { project: geminiCall.project } : {}),
+              tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)),
+            }
+          : {}),
+    });
+  }
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
   if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended" && !blockedHere.has(servedBy)) await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
   const headers = new Headers(up.headers);

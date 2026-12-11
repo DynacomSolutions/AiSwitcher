@@ -178,6 +178,9 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
  */
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
+  if (cred.geminiRoute === "google-ai-plan") {
+    return { status: "unavailable", windows: [], note: "Google AI Ultra plan: tracked via 429 holds", capturedAt };
+  }
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
   const projectBody = JSON.stringify({ project: cred.projectId });

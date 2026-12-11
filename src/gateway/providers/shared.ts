@@ -8,8 +8,10 @@ export interface ProviderCredential {
   accessToken: string;
   accountId?: string;
   expiresAtMs?: number;
-  /** Gemini: the Cloud Code project the grant belongs to. Every upstream call carries it. */
+  /** Gemini: the Cloud Code project the grant belongs to. Every upstream call carries it on the antigravity route. */
   projectId?: string;
+  /** Gemini: which upstream route this grant uses ("antigravity" or "google-ai-plan"). Defaults to "antigravity". */
+  geminiRoute?: "antigravity" | "google-ai-plan";
   /** Bedrock: the AWS region the API key belongs to (validated against BEDROCK_REGION). The upstream host is built from it and from nothing else. */
   region?: string;
   /** Grok Build: the stored Cursor User API key used directly for REST catalog calls (`api.cursor.com`) and exchanged for ConnectRPC JWTs (`accessToken`). */
@@ -79,7 +81,11 @@ export interface ProviderAdapter {
    * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
    * are never changed. Runs after the quota and failover decisions.
    */
-  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void; /** Gemini: the call is a public one (`/v1beta/models/<m>:<method>`), so the answer is unwrapped and framed this way. */ frame?: "sse" | "array" | "json"; /** Gemini public call: the serving member's project, removed from error messages. */ project?: string; /** Gemini public call, frame `array` or `json`: receives what the usage tap reads (the unwrapped events, or a digest of the answer), instead of the bytes the client gets. */ tapWrite?: (chunk: Uint8Array) => void }): Promise<Response>;
+  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void; /** Gemini: the call is a public one (`/v1beta/models/<m>:<method>`), so the answer is unwrapped and framed this way. */ frame?: "sse" | "array" | "json"; /** Gemini public call: the serving member's project, removed from error messages. */ project?: string; /** Gemini public call, frame `array` or `json`: receives what the usage tap reads (the unwrapped events, or a digest of the answer), instead of the bytes the client gets. */ tapWrite?: (chunk: Uint8Array) => void; /** Gemini: route used by the serving member ("antigravity" or "google-ai-plan"). */ geminiRoute?: "antigravity" | "google-ai-plan"; /** Gemini Interactions API: whether the client sent a Code Assist envelope (`v1internal:*`). */ isCodeAssist?: boolean; /** Gemini Interactions API: resolved base model ID for `modelVersion`. */ model?: string; /** Gemini Interactions API: issues a follow-up POST with `continuation_token`. */ retryContinuation?: (token: string) => Promise<Response> }): Promise<Response>;
+  /**
+   * Static model list returned without any upstream call (Gemini `google-ai-plan`: fixed 5 Ultra models).
+   */
+  staticList?(cred: ProviderCredential): unknown | undefined;
   /**
    * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for
    * every provider with a plain list.

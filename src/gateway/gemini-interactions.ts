@@ -1,0 +1,833 @@
+import { GATEWAY_ERROR_HEADER } from "./errors.ts";
+import { refusedFamilies } from "./gemini-surface.ts";
+import {
+  cleanPublicError,
+  FILE_SCAN_LIMIT_SLUG,
+  googleError,
+  isGeminiSuspension,
+  MAX_UPSTREAM_ERROR_BYTES,
+  namesStoredResource,
+  norm,
+  sseToJsonArray,
+  UNOWNED_FILE_SLUG,
+  usageDigest,
+  type PublicFrame,
+} from "./gemini-wire.ts";
+import type { RequestRefusal } from "./providers/shared.ts";
+
+/**
+ * Interactions API translator for Google AI Ultra (`google-ai-plan`).
+ *
+ * Translates incoming Code Assist (`v1internal:streamGenerateContent` / `generateContent`) and public `v1beta`
+ * generation requests to `POST https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota`,
+ * and converts Interactions SSE frames back into `GenerateContentResponse` SSE / JSON / JSON-array responses.
+ */
+
+export const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
+export const GEMINI_INTERACTIONS_USER_AGENT = "opencode/2.5.1";
+
+/** Fixed model list supported by Google AI Ultra per-user quota Interactions API. */
+export const GEMINI_ULTRA_MODELS: readonly string[] = [
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+];
+
+const ULTRA_MODEL_SET: ReadonlySet<string> = new Set(GEMINI_ULTRA_MODELS);
+const LEVEL_SUFFIX = /^(.*)-(minimal|low|medium|high)$/i;
+const SKIP_THOUGHT_SIG = "skip_thought_signature_validator";
+const MAX_CONTINUATION_HOPS = 3;
+
+const enc = new TextEncoder();
+
+type Json = Record<string, unknown>;
+const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Resolves a requested model ID (bare, `models/<id>`, or level-suffixed `<id>-high`) to a supported
+ * Google AI Ultra base model and optional `thinking_level`. Returns `undefined` for unsupported models.
+ */
+export function resolveUltraModel(rawModel: string): { model: string; thinkingLevel?: string } | undefined {
+  const bare = rawModel.trim().replace(/^models\//, "");
+  if (!bare) return undefined;
+  if (ULTRA_MODEL_SET.has(bare)) return { model: bare };
+  const match = LEVEL_SUFFIX.exec(bare);
+  if (match) {
+    const base = match[1] as string;
+    const level = (match[2] as string).toLowerCase();
+    if (ULTRA_MODEL_SET.has(base)) return { model: base, thinkingLevel: level };
+  }
+  return undefined;
+}
+
+/** Static model list payload for `GET /v1beta/models` on `google-ai-plan` credentials. */
+export function ultraModelListEntries(): { models: Json[] } {
+  return {
+    models: GEMINI_ULTRA_MODELS.map((id) => ({
+      name: `models/${id}`,
+      version: "ais-google-ai-ultra",
+      displayName: id,
+      description: `${id} through Google AI Ultra`,
+      supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+    })),
+  };
+}
+
+const HOSTED_TOOL_KEYS = new Set([
+  "googlesearch",
+  "googlesearchretrieval",
+  "codeexecution",
+  "urlcontext",
+]);
+
+const DOCUMENT_MIME_TYPES = new Set([
+  "application/pdf",
+  "text/csv",
+  "text/plain",
+  "text/markdown",
+  "text/html",
+  "application/json",
+  "application/msword",
+]);
+
+function mediaKindForMime(mime: string): "image" | "audio" | "video" | "document" | undefined {
+  const lower = mime.trim().toLowerCase().split(";")[0]?.trim() ?? "";
+  if (lower.startsWith("image/")) return "image";
+  if (lower.startsWith("audio/")) return "audio";
+  if (lower.startsWith("video/")) return "video";
+  if (
+    DOCUMENT_MIME_TYPES.has(lower)
+    || (lower.startsWith("application/vnd.") && /(?:ms-excel|ms-powerpoint|openxmlformats-officedocument)/.test(lower))
+  ) {
+    return "document";
+  }
+  return undefined;
+}
+
+function getField(obj: Json, camel: string, snake: string): unknown {
+  return obj[camel] !== undefined ? obj[camel] : obj[snake];
+}
+
+function extractTextParts(content: unknown): string | undefined {
+  if (typeof content === "string") return content.trim() ? content : undefined;
+  if (!isObj(content)) return undefined;
+  const parts = Array.isArray(content.parts) ? content.parts : [];
+  const texts: string[] = [];
+  for (const part of parts) {
+    if (isObj(part) && typeof part.text === "string") texts.push(part.text);
+  }
+  const joined = texts.join("\n").trim();
+  return joined ? joined : undefined;
+}
+
+const HARM_CATEGORY_MAP: Record<string, string> = {
+  HARM_CATEGORY_HARASSMENT: "harassment",
+  HARM_CATEGORY_HATE_SPEECH: "hate_speech",
+  HARM_CATEGORY_SEXUALLY_EXPLICIT: "sexually_explicit",
+  HARM_CATEGORY_DANGEROUS_CONTENT: "dangerous_content",
+  HARM_CATEGORY_CIVIC_INTEGRITY: "civic_integrity",
+};
+
+const HARM_THRESHOLD_MAP: Record<string, string> = {
+  BLOCK_NONE: "block_none",
+  BLOCK_ONLY_HIGH: "block_only_high",
+  BLOCK_MEDIUM_AND_ABOVE: "block_medium_and_above",
+  BLOCK_LOW_AND_ABOVE: "block_low_and_above",
+  OFF: "off",
+};
+
+export type InteractionsTranslationResult =
+  | { kind: "ok"; body: Uint8Array; json: Json; model: string }
+  | { kind: "refuse"; refuse: RequestRefusal["refuse"] };
+
+/**
+ * Translates a buffered Code Assist or public `v1beta` generation request body into an Interactions API JSON payload.
+ */
+export function translateToInteractionsRequest(
+  bodyBytes: Uint8Array,
+  opts: { isCodeAssist: boolean; model?: string },
+): InteractionsTranslationResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bodyBytes));
+  } catch {
+    return { kind: "refuse", refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
+  }
+  if (!isObj(parsed)) {
+    return { kind: "refuse", refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
+  }
+
+  let rawModel = opts.model;
+  let inner: Json;
+  if (opts.isCodeAssist) {
+    if (!rawModel && typeof parsed.model === "string") rawModel = parsed.model;
+    if (!isObj(parsed.request)) {
+      return { kind: "refuse", refuse: { status: 400, message: "the Code Assist request body is missing request", slug: "body_invalid" } };
+    }
+    inner = parsed.request;
+  } else {
+    if (!rawModel && typeof parsed.model === "string") rawModel = parsed.model;
+    inner = parsed;
+  }
+
+  const stored = namesStoredResource(inner);
+  if (stored) {
+    const f = refusedFamilies().find((x) => x.family === stored.family);
+    const reason = stored.slug === UNOWNED_FILE_SLUG
+      ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead."
+      : stored.slug === FILE_SCAN_LIMIT_SLUG
+        ? "The request is nested too deeply to check for file references, so it is refused."
+        : (f?.reason ?? "Stored resources are not supported.");
+    return { kind: "refuse", refuse: { status: 403, message: reason, slug: stored.slug ?? f?.slug ?? "stored_resource", family: stored.family } };
+  }
+
+  const resolved = rawModel ? resolveUltraModel(rawModel) : undefined;
+  if (!resolved) {
+    return {
+      kind: "refuse",
+      refuse: {
+        status: 400,
+        message: `model "${rawModel ?? ""}" is not supported on Google AI Ultra`,
+        slug: "unsupported_ultra_model",
+      },
+    };
+  }
+
+  // Tools translation + hosted tool rejection.
+  const tools: Json[] = [];
+  const rawTools = inner.tools;
+  if (Array.isArray(rawTools)) {
+    for (const tool of rawTools) {
+      if (!isObj(tool)) continue;
+      for (const key of Object.keys(tool)) {
+        if (HOSTED_TOOL_KEYS.has(norm(key))) {
+          return {
+            kind: "refuse",
+            refuse: {
+              status: 400,
+              message: `hosted tool "${key}" is not supported on Google AI Ultra`,
+              slug: "unsupported_ultra_tool",
+            },
+          };
+        }
+      }
+      const decls = getField(tool, "functionDeclarations", "function_declarations");
+      if (Array.isArray(decls)) {
+        for (const decl of decls) {
+          if (!isObj(decl) || typeof decl.name !== "string" || !decl.name) continue;
+          const parameters = getField(decl, "parameters", "parametersJsonSchema");
+          tools.push({
+            type: "function",
+            name: decl.name,
+            ...(typeof decl.description === "string" ? { description: decl.description } : {}),
+            ...(isObj(parameters) ? { parameters } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  // Contents -> input[] steps.
+  const input: Json[] = [];
+  let syntheticCallCounter = 0;
+  const pendingCallsByName = new Map<string, string[]>();
+  const nextSyntheticId = (): string => `call_${++syntheticCallCounter}`;
+  const rememberCall = (name: string, id: string): void => {
+    const q = pendingCallsByName.get(name) ?? [];
+    q.push(id);
+    pendingCallsByName.set(name, q);
+  };
+  const takeCallId = (name: string, explicitId: unknown): string => {
+    if (typeof explicitId === "string" && explicitId.trim()) {
+      const q = pendingCallsByName.get(name);
+      if (q) {
+        const idx = q.indexOf(explicitId.trim());
+        if (idx !== -1) q.splice(idx, 1);
+      }
+      return explicitId.trim();
+    }
+    const q = pendingCallsByName.get(name);
+    if (q && q.length > 0) return q.shift() as string;
+    return nextSyntheticId();
+  };
+
+  const contents = Array.isArray(inner.contents) ? inner.contents : [];
+  for (const content of contents) {
+    if (!isObj(content)) continue;
+    const role = typeof content.role === "string" ? content.role.toLowerCase() : "user";
+    const parts = Array.isArray(content.parts) ? content.parts : [];
+
+    if (role === "model") {
+      let modelContent: Json[] = [];
+      let sawThoughtSig = false;
+      const flushModel = (): void => {
+        if (modelContent.length > 0) {
+          input.push({ type: "model_output", content: modelContent });
+          modelContent = [];
+        }
+      };
+
+      for (const part of parts) {
+        if (!isObj(part)) continue;
+        const thoughtSigRaw = getField(part, "thoughtSignature", "thought_signature");
+        const thoughtSig = typeof thoughtSigRaw === "string" && thoughtSigRaw ? thoughtSigRaw : undefined;
+        const fnCall = getField(part, "functionCall", "function_call");
+
+        if (part.thought === true) {
+          flushModel();
+          const step: Json = { type: "thought" };
+          if (thoughtSig) {
+            step.signature = thoughtSig;
+            sawThoughtSig = true;
+          }
+          if (typeof part.text === "string" && part.text.length > 0) {
+            step.summary = [{ type: "text", text: part.text }];
+          }
+          input.push(step);
+          continue;
+        }
+
+        if (isObj(fnCall) && typeof fnCall.name === "string" && fnCall.name) {
+          flushModel();
+          const callId = typeof fnCall.id === "string" && fnCall.id.trim() ? fnCall.id.trim() : nextSyntheticId();
+          rememberCall(fnCall.name, callId);
+          const args = isObj(fnCall.args) ? fnCall.args : isObj(fnCall.arguments) ? fnCall.arguments : {};
+          const sig = thoughtSig ?? (sawThoughtSig ? undefined : SKIP_THOUGHT_SIG);
+          input.push({
+            type: "function_call",
+            id: callId,
+            name: fnCall.name,
+            arguments: args,
+            ...(sig ? { signature: sig } : {}),
+          });
+          continue;
+        }
+
+        if (typeof part.text === "string") {
+          modelContent.push({ type: "text", text: part.text });
+        }
+      }
+      flushModel();
+    } else {
+      let userContent: Json[] = [];
+      const flushUser = (): void => {
+        if (userContent.length > 0) {
+          input.push({ type: "user_input", content: userContent });
+          userContent = [];
+        }
+      };
+
+      for (const part of parts) {
+        if (!isObj(part)) continue;
+        const fnRes = getField(part, "functionResponse", "function_response");
+        if (isObj(fnRes) && typeof fnRes.name === "string" && fnRes.name) {
+          flushUser();
+          const callId = takeCallId(fnRes.name, fnRes.id);
+          const resp = fnRes.response;
+          const isError = isObj(resp) && (resp.error !== undefined || resp.is_error === true || resp.isError === true);
+          const result = typeof resp === "string" ? resp : JSON.stringify(resp ?? {});
+          input.push({
+            type: "function_result",
+            call_id: callId,
+            name: fnRes.name,
+            result,
+            is_error: isError,
+          });
+          continue;
+        }
+
+        const inlineData = getField(part, "inlineData", "inline_data");
+        if (isObj(inlineData)) {
+          const mimeRaw = getField(inlineData, "mimeType", "mime_type");
+          const mime = typeof mimeRaw === "string" ? mimeRaw : "";
+          const data = typeof inlineData.data === "string" ? inlineData.data : "";
+          const kind = mediaKindForMime(mime);
+          if (!kind) {
+            return {
+              kind: "refuse",
+              refuse: {
+                status: 400,
+                message: `MIME type "${mime || "unknown"}" is not supported on Google AI Ultra`,
+                slug: "unsupported_mime_type",
+              },
+            };
+          }
+          userContent.push({ type: kind, data, mime_type: mime });
+          continue;
+        }
+
+        if (typeof part.text === "string") {
+          userContent.push({ type: "text", text: part.text });
+        }
+      }
+      flushUser();
+    }
+  }
+
+  // System instruction.
+  const systemInstruction = extractTextParts(getField(inner, "systemInstruction", "system_instruction"));
+
+  // Generation config.
+  const genCfg: Json = {};
+  const rawGen = getField(inner, "generationConfig", "generation_config");
+  let bodyThinkingLevel: string | undefined;
+  if (isObj(rawGen)) {
+    const maxOut = getField(rawGen, "maxOutputTokens", "max_output_tokens");
+    if (typeof maxOut === "number" && Number.isFinite(maxOut)) genCfg.max_output_tokens = maxOut;
+    if (typeof rawGen.temperature === "number" && Number.isFinite(rawGen.temperature)) genCfg.temperature = rawGen.temperature;
+    const topP = getField(rawGen, "topP", "top_p");
+    if (typeof topP === "number" && Number.isFinite(topP)) genCfg.top_p = topP;
+    if (typeof rawGen.seed === "number" && Number.isFinite(rawGen.seed)) genCfg.seed = rawGen.seed;
+    const stopSeqs = getField(rawGen, "stopSequences", "stop_sequences");
+    if (Array.isArray(stopSeqs)) {
+      const strs = stopSeqs.filter((s): s is string => typeof s === "string");
+      if (strs.length > 0) genCfg.stop_sequences = strs;
+    }
+    const thinking = getField(rawGen, "thinkingConfig", "thinking_config");
+    if (isObj(thinking)) {
+      const level = getField(thinking, "thinkingLevel", "thinking_level");
+      if (typeof level === "string" && /^(minimal|low|medium|high)$/i.test(level.trim())) {
+        bodyThinkingLevel = level.trim().toLowerCase();
+      }
+    }
+  }
+  const thinkingLevel = resolved.thinkingLevel ?? bodyThinkingLevel;
+  if (thinkingLevel) {
+    genCfg.thinking_level = thinkingLevel;
+    genCfg.thinking_summaries = "auto";
+  }
+
+  // Tool config -> generation_config.tool_choice.
+  const rawToolConfig = getField(inner, "toolConfig", "tool_config");
+  if (isObj(rawToolConfig)) {
+    const fcCfg = getField(rawToolConfig, "functionCallingConfig", "function_calling_config");
+    if (isObj(fcCfg) && typeof fcCfg.mode === "string") {
+      const mode = fcCfg.mode.toUpperCase();
+      const allowed = getField(fcCfg, "allowedFunctionNames", "allowed_function_names");
+      const allowedNames = Array.isArray(allowed) ? allowed.filter((s): s is string => typeof s === "string" && s.length > 0) : [];
+      if (mode === "NONE") genCfg.tool_choice = "none";
+      else if (mode === "AUTO") genCfg.tool_choice = "auto";
+      else if (mode === "ANY") {
+        genCfg.tool_choice = allowedNames.length > 0 ? { allowed_tools: { mode: "any", tools: allowedNames } } : "any";
+      }
+    }
+  }
+
+  // Safety settings.
+  const safetySettings: Json[] = [];
+  const rawSafety = getField(inner, "safetySettings", "safety_settings");
+  if (Array.isArray(rawSafety)) {
+    for (const s of rawSafety) {
+      if (!isObj(s) || typeof s.category !== "string" || typeof s.threshold !== "string") continue;
+      const type = HARM_CATEGORY_MAP[s.category] ?? s.category.replace(/^HARM_CATEGORY_/, "").toLowerCase();
+      const threshold = HARM_THRESHOLD_MAP[s.threshold] ?? s.threshold.toLowerCase();
+      safetySettings.push({ type, threshold });
+    }
+  }
+
+  const payload: Json = {
+    model: resolved.model,
+    input,
+    stream: true,
+    store: false,
+    ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+    ...(tools.length > 0 ? { tools } : {}),
+    ...(Object.keys(genCfg).length > 0 ? { generation_config: genCfg } : {}),
+    ...(safetySettings.length > 0 ? { safety_settings: safetySettings } : {}),
+  };
+
+  return { kind: "ok", body: enc.encode(JSON.stringify(payload)), json: payload, model: resolved.model };
+}
+
+/* -------------------------- Response translation -------------------------- */
+
+interface StepBuffer {
+  type: "thought" | "model_output" | "function_call" | "other";
+  id?: string;
+  name?: string;
+  argsText: string;
+  argsObj?: Json;
+  signature?: string;
+}
+
+interface UsageTotals {
+  promptTokenCount?: number;
+  cachedContentTokenCount?: number;
+  candidatesTokenCount: number;
+  thoughtsTokenCount: number;
+  hasOutput: boolean;
+  hasThoughts: boolean;
+  totalTokenCount?: number;
+}
+
+function addHopUsage(totals: UsageTotals, usage: unknown): void {
+  if (!isObj(usage)) return;
+  const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  const input = num(usage.total_input_tokens) ?? num(usage.raw_prompt_token);
+  if (input !== undefined) totals.promptTokenCount = input;
+  const cached = num(usage.total_cached_tokens);
+  if (cached !== undefined) totals.cachedContentTokenCount = cached;
+  const output = num(usage.total_output_tokens);
+  if (output !== undefined) {
+    totals.candidatesTokenCount += output;
+    totals.hasOutput = true;
+  }
+  const thought = num(usage.total_thought_tokens);
+  if (thought !== undefined) {
+    totals.thoughtsTokenCount += thought;
+    totals.hasThoughts = true;
+  }
+  const total = num(usage.total_tokens);
+  if (total !== undefined) totals.totalTokenCount = total;
+}
+
+function buildUsageMetadata(totals: UsageTotals): Json | undefined {
+  const meta: Json = {};
+  if (totals.promptTokenCount !== undefined) meta.promptTokenCount = totals.promptTokenCount;
+  if (totals.cachedContentTokenCount !== undefined) meta.cachedContentTokenCount = totals.cachedContentTokenCount;
+  if (totals.hasOutput) meta.candidatesTokenCount = totals.candidatesTokenCount;
+  if (totals.hasThoughts) meta.thoughtsTokenCount = totals.thoughtsTokenCount;
+  if (totals.promptTokenCount !== undefined || totals.hasOutput || totals.hasThoughts) {
+    meta.totalTokenCount = (totals.promptTokenCount ?? 0) + totals.candidatesTokenCount + totals.thoughtsTokenCount;
+  } else if (totals.totalTokenCount !== undefined) {
+    meta.totalTokenCount = totals.totalTokenCount;
+  }
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+function finishReasonForStatus(status: unknown): string {
+  if (status === "incomplete") return "MAX_TOKENS";
+  if (status === "failed" || status === "cancelled") return "OTHER";
+  return "STOP";
+}
+
+async function readCappedBytes(res: Response, cap: number): Promise<Uint8Array> {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < cap) {
+      const r = await reader.read();
+      if (r.done) break;
+      const take = r.value.subarray(0, cap - size);
+      chunks.push(take);
+      size += take.length;
+    }
+  } catch {
+    // keep what was read
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+async function* parseSseJsonFrames(body: ReadableStream<Uint8Array>): AsyncGenerator<Json> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const parseLines = (lines: string[]): Json[] => {
+    const out: Json[] = [];
+    for (const raw of lines) {
+      if (!raw.startsWith("data:")) continue;
+      const data = raw.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const parsed: unknown = JSON.parse(data);
+        if (isObj(parsed)) out.push(parsed);
+      } catch {
+        // Ignore malformed frame.
+      }
+    }
+    return out;
+  };
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      buf += decoder.decode(r.value, { stream: true });
+      const lines = buf.split(/\r\n|\n|\r/);
+      buf = lines.pop() ?? "";
+      for (const frame of parseLines(lines)) yield frame;
+    }
+    const tail = buf + decoder.decode();
+    if (tail) {
+      for (const frame of parseLines([tail])) yield frame;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface InteractionsResponseContext {
+  isCodeAssist: boolean;
+  frame: PublicFrame;
+  model?: string;
+  retryContinuation?: (token: string) => Promise<Response>;
+  tapWrite?: (chunk: Uint8Array) => void;
+}
+
+/**
+ * Translates an Interactions API response into a Code Assist `{ response }` or public `v1beta`
+ * `GenerateContentResponse` in the framing requested (`sse`, `array`, or `json`), handling up to
+ * 3 `requires_continuation` hops transparently.
+ */
+export async function translateInteractionsResponse(res: Response, ctx: InteractionsResponseContext): Promise<Response> {
+  if (res.status >= 400) {
+    const bytes = await readCappedBytes(res, MAX_UPSTREAM_ERROR_BYTES);
+    const headers = new Headers(res.headers);
+    headers.set("content-type", "application/json");
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    if (isGeminiSuspension(res.status, bytes)) headers.set(GATEWAY_ERROR_HEADER, "upstream_suspended");
+    if (!ctx.isCodeAssist) {
+      return new Response(JSON.stringify(cleanPublicError(res.status, bytes)), { status: res.status, statusText: res.statusText, headers });
+    }
+    return new Response(bytes, { status: res.status, statusText: res.statusText, headers });
+  }
+
+  const wrap = (chunk: Json): Json => (ctx.isCodeAssist ? { response: chunk } : chunk);
+
+  // Build an SSE stream of translated GenerateContentResponse chunks (wrapped when Code Assist).
+  const totals: UsageTotals = { candidatesTokenCount: 0, thoughtsTokenCount: 0, hasOutput: false, hasThoughts: false };
+  const bufferedParts: Json[] = [];
+  let finalFinishReason = "STOP";
+  let finalUsage: Json | undefined;
+  let errorPayload: Json | undefined;
+
+  async function processStream(
+    initial: Response,
+    emit: (chunk: Json) => void,
+  ): Promise<void> {
+    let currentRes: Response | undefined = initial;
+    let hops = 0;
+
+    while (currentRes && currentRes.body) {
+      const steps = new Map<number, StepBuffer>();
+      let continuationToken: string | undefined;
+      let completedStatus: string | undefined;
+      let hopMadeProgress = false;
+
+      for await (const frame of parseSseJsonFrames(currentRes.body)) {
+        const eventType = typeof frame.event_type === "string" ? frame.event_type : "";
+
+        if (eventType === "step.start") {
+          const idx = typeof frame.index === "number" ? frame.index : 0;
+          const step = isObj(frame.step) ? frame.step : {};
+          const rawType = typeof step.type === "string" ? step.type : "other";
+          const buf: StepBuffer = {
+            type: rawType === "thought" || rawType === "model_output" || rawType === "function_call" ? rawType : "other",
+            ...(typeof step.id === "string" ? { id: step.id } : {}),
+            ...(typeof step.name === "string" ? { name: step.name } : {}),
+            argsText: typeof step.arguments === "string" ? step.arguments : "",
+            ...(isObj(step.arguments) ? { argsObj: step.arguments } : {}),
+            ...(typeof step.signature === "string" ? { signature: step.signature } : {}),
+          };
+          steps.set(idx, buf);
+
+          if (buf.type === "thought" && Array.isArray(step.summary)) {
+            for (const item of step.summary) {
+              if (isObj(item) && typeof item.text === "string" && item.text.length > 0) {
+                hopMadeProgress = true;
+                const part: Json = { thought: true, text: item.text, ...(buf.signature ? { thoughtSignature: buf.signature } : {}) };
+                bufferedParts.push(part);
+                emit({ candidates: [{ content: { role: "model", parts: [part] }, index: 0 }] });
+              }
+            }
+          } else if (buf.type === "model_output" && Array.isArray(step.content)) {
+            for (const item of step.content) {
+              if (isObj(item) && typeof item.text === "string" && item.text.length > 0) {
+                hopMadeProgress = true;
+                const part: Json = { text: item.text };
+                bufferedParts.push(part);
+                emit({ candidates: [{ content: { role: "model", parts: [part] }, index: 0 }] });
+              }
+            }
+          }
+          continue;
+        }
+
+        if (eventType === "step.delta") {
+          const idx = typeof frame.index === "number" ? frame.index : 0;
+          const delta = isObj(frame.delta) ? frame.delta : {};
+          const deltaType = typeof delta.type === "string" ? delta.type : "";
+          const buf = steps.get(idx);
+
+          if (deltaType === "text" && typeof delta.text === "string" && delta.text.length > 0) {
+            hopMadeProgress = true;
+            const part: Json = { text: delta.text };
+            bufferedParts.push(part);
+            emit({ candidates: [{ content: { role: "model", parts: [part] }, index: 0 }] });
+          } else if (deltaType === "thought_summary") {
+            const text = typeof delta.text === "string"
+              ? delta.text
+              : isObj(delta.content) && typeof delta.content.text === "string"
+                ? delta.content.text
+                : undefined;
+            if (text && text.length > 0) {
+              hopMadeProgress = true;
+              const part: Json = { thought: true, text };
+              bufferedParts.push(part);
+              emit({ candidates: [{ content: { role: "model", parts: [part] }, index: 0 }] });
+            }
+          } else if (deltaType === "thought_signature" && typeof delta.signature === "string" && delta.signature.length > 0) {
+            if (buf) buf.signature = delta.signature;
+            if (!buf || buf.type === "thought") {
+              hopMadeProgress = true;
+              const part: Json = { thought: true, text: "", thoughtSignature: delta.signature };
+              bufferedParts.push(part);
+              emit({ candidates: [{ content: { role: "model", parts: [part] }, index: 0 }] });
+            }
+          } else if (deltaType === "arguments_delta") {
+            const frag = typeof delta.arguments === "string"
+              ? delta.arguments
+              : typeof delta.delta === "string"
+                ? delta.delta
+                : typeof delta.text === "string"
+                  ? delta.text
+                  : "";
+            if (buf && frag) {
+              buf.argsText += frag;
+              hopMadeProgress = true;
+            }
+          }
+          continue;
+        }
+
+        if (eventType === "step.stop") {
+          const idx = typeof frame.index === "number" ? frame.index : 0;
+          const buf = steps.get(idx);
+          if (buf && buf.type === "function_call" && buf.name) {
+            hopMadeProgress = true;
+            let args: Json = buf.argsObj ?? {};
+            if (buf.argsText.trim()) {
+              try {
+                const parsedArgs: unknown = JSON.parse(buf.argsText);
+                if (isObj(parsedArgs)) args = parsedArgs;
+              } catch {
+                // Keep empty or initial args if JSON is incomplete.
+              }
+            }
+            const fc: Json = { ...(buf.id ? { id: buf.id } : {}), name: buf.name, args };
+            const part: Json = { functionCall: fc, ...(buf.signature ? { thoughtSignature: buf.signature } : {}) };
+            bufferedParts.push(part);
+            emit({ candidates: [{ content: { role: "model", parts: [part] }, index: 0 }] });
+          }
+          steps.delete(idx);
+          continue;
+        }
+
+        if (eventType === "interaction.status_update") {
+          if (frame.usage) addHopUsage(totals, frame.usage);
+          if (frame.status === "requires_continuation" && typeof frame.continuation_token === "string" && frame.continuation_token) {
+            continuationToken = frame.continuation_token;
+          }
+          continue;
+        }
+
+        if (eventType === "interaction.completed") {
+          const interaction = isObj(frame.interaction) ? frame.interaction : frame;
+          if (interaction.usage) addHopUsage(totals, interaction.usage);
+          completedStatus = typeof interaction.status === "string" ? interaction.status : "completed";
+          if (completedStatus === "requires_continuation" && typeof interaction.continuation_token === "string" && interaction.continuation_token) {
+            continuationToken = interaction.continuation_token;
+          }
+          continue;
+        }
+
+        if (eventType === "error") {
+          const err = isObj(frame.error) ? frame.error : {};
+          const msg = typeof err.message === "string" && err.message ? err.message : "Google AI Ultra interaction error";
+          const code = typeof err.code === "number" ? err.code : 500;
+          errorPayload = googleError(code, msg);
+          emit(errorPayload);
+          return;
+        }
+      }
+
+      if (continuationToken && ctx.retryContinuation && hops < MAX_CONTINUATION_HOPS) {
+        hops += 1;
+        const nextRes = await ctx.retryContinuation(continuationToken);
+        if (!nextRes.ok) {
+          errorPayload = googleError(nextRes.status, `Google AI Ultra continuation failed (HTTP ${nextRes.status})`);
+          emit(errorPayload);
+          return;
+        }
+        currentRes = nextRes;
+        if (!hopMadeProgress && hops >= MAX_CONTINUATION_HOPS) break;
+        continue;
+      }
+
+      finalFinishReason = finishReasonForStatus(completedStatus);
+      finalUsage = buildUsageMetadata(totals);
+      const finalChunk: Json = {
+        candidates: [{ content: { role: "model", parts: [] }, finishReason: finalFinishReason, index: 0 }],
+        ...(finalUsage ? { usageMetadata: finalUsage } : {}),
+        ...(ctx.model ? { modelVersion: ctx.model } : {}),
+      };
+      emit(finalChunk);
+      return;
+    }
+  }
+
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+
+  if (ctx.frame === "json") {
+    await processStream(res, () => undefined);
+    headers.set("content-type", "application/json; charset=UTF-8");
+    if (errorPayload) {
+      return new Response(JSON.stringify(errorPayload), { status: 502, headers });
+    }
+    const merged: Json = {
+      candidates: [{ content: { role: "model", parts: bufferedParts }, finishReason: finalFinishReason, index: 0 }],
+      ...(finalUsage ? { usageMetadata: finalUsage } : {}),
+      ...(ctx.model ? { modelVersion: ctx.model } : {}),
+    };
+    const text = JSON.stringify(wrap(merged));
+    if (ctx.tapWrite) {
+      const digest = usageDigest(text);
+      if (digest) ctx.tapWrite(enc.encode(digest));
+    }
+    return new Response(text, { status: res.status, statusText: res.statusText, headers });
+  }
+
+  const sseStream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        await processStream(res, (chunk) => {
+          const line = enc.encode(`data: ${JSON.stringify(wrap(chunk))}\n\n`);
+          controller.enqueue(line);
+        });
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+
+  if (ctx.frame === "array") {
+    headers.set("content-type", "application/json; charset=UTF-8");
+    const tapped = ctx.tapWrite
+      ? sseStream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            ctx.tapWrite!(chunk);
+            controller.enqueue(chunk);
+          },
+        }))
+      : sseStream;
+    return new Response(sseToJsonArray(tapped), { status: res.status, statusText: res.statusText, headers });
+  }
+
+  headers.set("content-type", "text/event-stream; charset=UTF-8");
+  return new Response(sseStream, { status: res.status, statusText: res.statusText, headers });
+}

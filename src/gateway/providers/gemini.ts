@@ -29,6 +29,13 @@ import {
   MAX_UPSTREAM_ERROR_BYTES,
 } from "../gemini-wire.ts";
 import { rewriteGeminiBody, type StreamFault } from "../gemini-stream.ts";
+import {
+  GEMINI_INTERACTIONS_URL,
+  GEMINI_INTERACTIONS_USER_AGENT,
+  translateInteractionsResponse,
+  translateToInteractionsRequest,
+  ultraModelListEntries,
+} from "../gemini-interactions.ts";
 import { geminiUserAgent } from "../gemini-ua.ts";
 import { refusedFamilies } from "../gemini-surface.ts";
 import { GATEWAY_ERROR_HEADER } from "../errors.ts";
@@ -210,9 +217,23 @@ export const geminiAdapter: ProviderAdapter = {
    * member's project. A member with no project, and a body that cannot take the project safely, get a refusal and make no call.
    */
   prepare: ({ cred, method, rest, search, body, publicModel, headers }) => {
+    const isUltra = cred.geminiRoute === "google-ai-plan";
     const pub = parsePublicCall(rest);
     if (pub) {
       if (method.toUpperCase() !== "POST") return undefined;
+      if (isUltra) {
+        if (pub.method === "countTokens") {
+          return { refuse: { status: 501, message: "Google AI Ultra accounts do not support countTokens", slug: "unsupported_ultra_operation" } };
+        }
+        if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
+        const translated = translateToInteractionsRequest(body, { isCodeAssist: false, model: publicModel ?? pub.model });
+        if (translated.kind === "refuse") return { refuse: translated.refuse };
+        return {
+          url: GEMINI_INTERACTIONS_URL,
+          body: translated.body,
+          ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT },
+        };
+      }
       if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
       if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
       const wrapped = pub.method === "countTokens" ? wrapCountTokens(publicModel ?? pub.model, body) : wrapGenerate(publicModel ?? pub.model, cred.projectId, body);
@@ -232,6 +253,19 @@ export const geminiAdapter: ProviderAdapter = {
     // The gateway reads the body as JSON text and never decodes it: an encoded body (gzip, br, ...) could not be checked, so it is refused.
     const encoding = headers?.get("content-encoding")?.trim().toLowerCase();
     if (encoding && encoding !== "identity") return { refuse: { status: 415, message: "the request body must not use a content encoding", slug: "unsupported_content_encoding" } };
+    if (isUltra) {
+      if (!call.model || call.method === "countTokens") {
+        return { refuse: { status: 501, message: `Google AI Ultra accounts do not support ${call.method}`, slug: "unsupported_ultra_operation" } };
+      }
+      if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
+      const translated = translateToInteractionsRequest(body, { isCodeAssist: true });
+      if (translated.kind === "refuse") return { refuse: translated.refuse };
+      return {
+        url: GEMINI_INTERACTIONS_URL,
+        body: translated.body,
+        ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT },
+      };
+    }
     // On Code Assist only a file reference to a stored resource (`files/...`, `cachedContents/...`, `gs://`) is refused; every other body passes as on main.
     // A body that is read for it is sent as the parsed object (what is checked is what is sent).
     const files = body ? checkCodeAssistFileRefs(body) : ({ kind: "unchanged" } as const);
@@ -253,6 +287,9 @@ export const geminiAdapter: ProviderAdapter = {
    * body is found while it passes: the stream fails, no complete body reaches Google, and `fault()` gives the answer for the client.
    */
   prepareStream: ({ cred, method, rest, search, body, publicModel, headers, known, onModel }) => {
+    if (cred.geminiRoute === "google-ai-plan") {
+      return { refuse: { status: 501, message: "Google AI Ultra accounts do not support streamed request bodies over the replay cap", slug: "unsupported_ultra_operation" } };
+    }
     const pub = parsePublicCall(rest);
     let stopped: StreamFault | undefined;
     const fail = (f: StreamFault): Error => {
@@ -278,6 +315,15 @@ export const geminiAdapter: ProviderAdapter = {
     return { url: codeAssistUrl(call, search), body: rewriteGeminiBody(body, { mode: "code-assist", project: cred.projectId, insert: call.model, ...(onModel ? { onModel } : {}), fail }), fault, setHeaders: { "content-type": "application/json" } };
   },
   transformResponse: async (res, ctx) => {
+    if (ctx?.geminiRoute === "google-ai-plan") {
+      return translateInteractionsResponse(res, {
+        isCodeAssist: ctx.isCodeAssist ?? !ctx.frame,
+        frame: ctx.frame ?? "sse",
+        ...(ctx.model ? { model: ctx.model } : {}),
+        ...(ctx.retryContinuation ? { retryContinuation: ctx.retryContinuation } : {}),
+        ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}),
+      });
+    }
     if (ctx?.frame) return transformPublic(res, ctx as PublicCtx);
     if (res.status >= 400) {
       // Read only: a suspension gets the marker header (so the member is blocked), the body is never rewritten.
@@ -292,8 +338,9 @@ export const geminiAdapter: ProviderAdapter = {
     if (!res.body || !ctx?.onCredits) return res;
     return new Response(observeCredits(res.body, ctx.onCredits), { status: res.status, statusText: res.statusText, headers: res.headers });
   },
+  staticList: (cred) => (cred.geminiRoute === "google-ai-plan" ? ultraModelListEntries() : undefined),
   listRequest: (cred, url) => {
-    if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
+    if (cred.geminiRoute === "google-ai-plan" || !url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
     // Built here, never from the caller's URL: a client query string (a key, a page size) cannot reach the upstream. A gateway read
     // (the console model check), never a client call.
     return { url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, init: { method: "POST", body: availableModelsRequest(cred.projectId).body, headers: { "user-agent": geminiUserAgent("list") } } };
