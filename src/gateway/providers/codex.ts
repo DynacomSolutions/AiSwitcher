@@ -15,17 +15,21 @@ import { bearer, BASE_STRIP_HEADERS, type ProviderAdapter } from "./shared.ts";
 export const CODEX_UPSTREAM_BASE = "https://chatgpt.com/backend-api/codex";
 
 /**
- * Fallback `client_version` for internal Codex model-list reads (`models-check` and `listAppModels`) when `CODEX_VERSION`
- * is unset. The ChatGPT backend rejects `/backend-api/codex/models` with HTTP 400 when `client_version` is absent.
- * Proxied client requests do not use this fallback. They forward only the query string the client sent.
+ * Default `client_version` sent on upstream Codex model-list requests (`GET /backend-api/codex/models`),
+ * for both proxied client calls and internal reads (`models-check` and `listAppModels`).
+ * OpenAI rejects requests without `client_version` (HTTP 400) and hides newer models for older CLI versions.
+ * Sending `99.0.0` returns the full unfiltered list and lets all Codex clients share one cache entry.
  */
-export const CODEX_LIST_CLIENT_VERSION = "0.167.2";
+export const CODEX_LIST_CLIENT_VERSION = "99.0.0";
 
 const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
-/** The `client_version` parameter for internal Codex model-list reads: `CODEX_VERSION` if valid semver, else `CODEX_LIST_CLIENT_VERSION`. */
+/**
+ * The `client_version` parameter for upstream Codex model-list requests:
+ * `AIS_GATEWAY_CODEX_LIST_CLIENT_VERSION` if valid semver, else `CODEX_LIST_CLIENT_VERSION` (`"99.0.0"`).
+ */
 export function codexListClientVersion(env: Record<string, string | undefined> = process.env): string {
-  const configured = env.CODEX_VERSION?.trim();
+  const configured = env.AIS_GATEWAY_CODEX_LIST_CLIENT_VERSION?.trim();
   return configured && SEMVER.test(configured) ? configured : CODEX_LIST_CLIENT_VERSION;
 }
 

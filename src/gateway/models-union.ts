@@ -23,13 +23,15 @@ import type { ApiStyle, GatewayApp } from "./types.ts";
  */
 
 /**
- * The upstream URL of an internal model-list read (`models-check` and `listAppModels`) whose query is `search` (with its `?`, or "").
- * Codex rejects model-list calls without `client_version` (HTTP 400), so internal reads add `codexListClientVersion(env)` when none is set.
- * Proxied client requests do not call this helper. They forward only the query string the client sent.
+ * The upstream URL of a model-list read (proxied client calls, `models-check` and `listAppModels`) whose query is `search` (with its `?`, or "").
+ * Codex rejects model-list calls without `client_version` (HTTP 400) and hides newer models for older CLI versions,
+ * so Codex list reads always set `client_version` to `codexListClientVersion(env)` (default `"99.0.0"`).
  */
 export function listUrl(provider: string, url: string, search = "", env: Record<string, string | undefined> = process.env): string {
-  if (provider !== "codex" || new URLSearchParams(search).has("client_version")) return url + search;
-  return `${url}${search ? `${search}&` : "?"}client_version=${codexListClientVersion(env)}`;
+  if (provider !== "codex") return url + search;
+  const params = new URLSearchParams(search);
+  params.set("client_version", codexListClientVersion(env));
+  return `${url}?${params.toString()}`;
 }
 
 /** Request headers that would let the provider answer 304 (no body to merge). */

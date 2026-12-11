@@ -505,13 +505,17 @@ describe("codex rows of the model list check", () => {
     for (const u of urls) expect(new URL(u).searchParams.get("client_version")).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
-  test("internal codex listUrl uses CODEX_VERSION when valid semver and falls back otherwise", () => {
+  test("codex listUrl defaults to 99.0.0, overrides caller client_version, and honours AIS_GATEWAY_CODEX_LIST_CLIENT_VERSION", () => {
     const base = "https://chatgpt.com/backend-api/codex/models";
-    expect(codexListClientVersion({ CODEX_VERSION: "0.181.0" })).toBe("0.181.0");
-    expect(codexListClientVersion({ CODEX_VERSION: "not-a-version" })).toBe(CODEX_LIST_CLIENT_VERSION);
-    expect(codexListClientVersion({})).toBe(CODEX_LIST_CLIENT_VERSION);
-    expect(listUrl("codex", base, "", { CODEX_VERSION: "0.181.0" })).toBe(`${base}?client_version=0.181.0`);
-    expect(listUrl("codex", base, "?client_version=0.175.0", { CODEX_VERSION: "0.181.0" })).toBe(`${base}?client_version=0.175.0`);
+    expect(CODEX_LIST_CLIENT_VERSION).toBe("99.0.0");
+    expect(codexListClientVersion({ AIS_GATEWAY_CODEX_LIST_CLIENT_VERSION: "99.1.0" })).toBe("99.1.0");
+    expect(codexListClientVersion({ AIS_GATEWAY_CODEX_LIST_CLIENT_VERSION: "not-a-version" })).toBe("99.0.0");
+    expect(codexListClientVersion({ CODEX_VERSION: "0.174.0" })).toBe("99.0.0");
+    expect(codexListClientVersion({})).toBe("99.0.0");
+    expect(listUrl("codex", base, "", {})).toBe(`${base}?client_version=99.0.0`);
+    expect(listUrl("codex", base, "?client_version=0.174.0", {})).toBe(`${base}?client_version=99.0.0`);
+    expect(listUrl("codex", base, "?client_version=0.174.0&limit=5", { AIS_GATEWAY_CODEX_LIST_CLIENT_VERSION: "99.1.0" })).toBe(`${base}?client_version=99.1.0&limit=5`);
+    expect(listUrl("claude", "https://api.anthropic.com/v1/models", "?limit=10", {})).toBe("https://api.anthropic.com/v1/models?limit=10");
   });
 
   test("a provider refusal keeps its status and a redacted cause: no token, link, e-mail address or id", async () => {

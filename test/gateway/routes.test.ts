@@ -144,22 +144,24 @@ describe("model lists", () => {
     expect(res.headers.get("etag")).toMatch(/^W\/"[0-9a-f]{32}"$/);
   });
 
-  test("codex model-list proxy forwards only the query string the client sent and never injects a default client_version", async () => {
+  test("codex model-list proxy always sends client_version=99.0.0 upstream and shares one cache entry across client versions", async () => {
     await addApp("app", "codex", "openai", { target: { kind: "pin", identity: "a" } });
-    reply = () => new Response(JSON.stringify({ models: [{ slug: "m1", visibility: "list" }] }), { headers: { "content-type": "application/json" } });
-    for (const path of ["/models", "/backend-api/codex/models"]) {
+    reply = () => new Response(JSON.stringify({ models: [{ slug: "gpt-6.3-astra", visibility: "list" }] }), { headers: { "content-type": "application/json" } });
+    for (const path of ["/models", "/backend-api/codex/models", "/backend-api/codex/models?client_version=0.174.0", "/backend-api/codex/models?client_version=0.180.0"]) {
       seen = [];
       const res = await call("app", path, { method: "GET" });
       expect(res.status).toBe(200);
-      // The first read goes upstream; the second path shares the account's cached list (models-cache.ts).
+      // Only the first read goes upstream; every other path and client_version shares the same cached list.
       expect(seen).toHaveLength(path === "/models" ? 1 : 0);
-      if (seen[0]) expect(new URL(seen[0].url).search).toBe("");
+      if (seen[0]) expect(new URL(seen[0].url).search).toBe("?client_version=99.0.0");
     }
     seen = [];
-    const custom = await call("app", "/backend-api/codex/models?client_version=0.180.0", { method: "GET" });
-    expect(custom.status).toBe(200);
+    const withLimit = await call("app", "/backend-api/codex/models?client_version=0.174.0&limit=5", { method: "GET" });
+    expect(withLimit.status).toBe(200);
     expect(seen).toHaveLength(1);
-    expect(new URL(seen[0]!.url).search).toBe("?client_version=0.180.0");
+    const params = new URL(seen[0]!.url).searchParams;
+    expect(params.get("client_version")).toBe("99.0.0");
+    expect(params.get("limit")).toBe("5");
   });
 
   test("a single model id and the query string are forwarded", async () => {
@@ -211,7 +213,7 @@ describe("pool model lists are the union of every member's list", () => {
       // Only the first round reads upstream; the second is served from the cached lists of both accounts.
       expect(seen.map(memberOf).sort()).toEqual(busy === "a" ? ["a", "b"] : []);
       for (const s of seen) {
-        expect(new URL(s.url).search).toBe("?client_version=0.167.2");
+        expect(new URL(s.url).search).toBe("?client_version=99.0.0");
         expect(s.headers.get("chatgpt-account-id")).toBe("acct");
       }
     }
@@ -311,8 +313,8 @@ describe("model lists never hit the reserve", () => {
       const res = await call("cx", path, { method: "GET", headers: { "chatgpt-account-id": "ais-cx" } });
       expect(res.status).toBe(200);
       expect(((await res.json()) as { models: Array<{ slug: string }> }).models.map((m) => m.slug)).toEqual(["gpt-6.2-astra"]);
-      // One upstream read in all; the other paths use the account's cached list.
-      expect(seen.map((s) => s.headers.get("authorization"))).toEqual(path === "/models" || path.includes("client_version") ? ["Bearer tok-a"] : []); // a new query is a new cache key
+      // One upstream read in all; every other path and client_version shares the account's cached list.
+      expect(seen.map((s) => s.headers.get("authorization"))).toEqual(path === "/models" ? ["Bearer tok-a"] : []);
       expect(requests.at(-1)).toMatchObject({ app: "cx", provider: "codex", status: "ok", httpStatus: 200 });
     }
   });

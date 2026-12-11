@@ -12,7 +12,7 @@ let clock: number;
 let store: MemoryGatewayStore;
 let ledger: LedgerBuffer;
 let deps: GatewayDeps;
-let calls: Array<{ path: string; login: string }>;
+let calls: Array<{ path: string; search: string; login: string }>;
 let listReply: (login: string) => Response | Promise<Response>;
 let events: string[];
 let logs: string[];
@@ -51,7 +51,7 @@ beforeEach(() => {
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
       const login = (new Headers(init?.headers).get("authorization") ?? "").replace("Bearer tok-", "").replace("-SYNTHETIC_FIXTURE", "");
-      calls.push({ path: u.pathname, login });
+      calls.push({ path: u.pathname, search: u.search, login });
       if (u.pathname.endsWith("/models")) {
         await new Promise((r) => setTimeout(r, 5));
         return listReply(login);
@@ -81,6 +81,16 @@ describe("Codex model list cache", () => {
     expect(listCalls().map((c) => c.login).sort()).toEqual(["a", "b"]);
     expect(events.filter((e) => e === "upstream")).toHaveLength(2);
     expect(events).toContain("hit");
+  });
+
+  test("clients sending different client_version values share one upstream read with client_version=99.0.0", async () => {
+    await addApp("one", "a");
+    await addApp("two", "a");
+    expect((await call("one", "/backend-api/codex/models?client_version=0.174.0")).status).toBe(200);
+    expect((await call("two", "/backend-api/codex/models?client_version=0.180.0")).status).toBe(200);
+    expect((await call("one", "/models")).status).toBe(200);
+    expect(listCalls()).toHaveLength(1);
+    expect(listCalls()[0]!.search).toBe("?client_version=99.0.0");
   });
 
   test("45 parallel reads make one upstream call (single flight)", async () => {
