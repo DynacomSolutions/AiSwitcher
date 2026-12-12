@@ -1,4 +1,3 @@
-import type { ProjectSessionsFilter, ProjectSessionsView } from "../../../../src/gateway/types.ts";
 import { assertSecureUrl } from "./secure-url";
 import type {
   AutoResetProvider,
@@ -8,6 +7,8 @@ import type {
   AuthResponse,
   BreakdownSeriesResponse,
   UsageProjectsResponse,
+  ProjectSessionsFilter,
+  ProjectSessionsView,
   AddGatewayIdentityBody,
   AddGatewayIdentityResponse,
   CreateIdentityBody,

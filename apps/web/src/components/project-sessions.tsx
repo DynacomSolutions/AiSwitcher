@@ -1,12 +1,11 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ProjectSessionAmounts, ProjectSessionsFilter, ProjectSessionSlice } from "../../../../src/gateway/types.ts";
 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { api } from "@/lib/api";
 import { formatCount } from "@/lib/format";
-import type { UsageProjectRow } from "@/types/api";
+import type { ProjectSessionAmounts, ProjectSessionsFilter, ProjectSessionSlice, UsageProjectRow } from "@/types/api";
 
 const EMPTY: ProjectSessionAmounts = {
   requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
