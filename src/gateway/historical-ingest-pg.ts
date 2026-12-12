@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { SQL } from "bun";
 import { parseIdentitiesFile } from "../identities/store.ts";
 import { aisBedrockRegistryPath } from "../shared/ais-home.ts";
@@ -510,6 +511,14 @@ async function loadTranscriptCoverage(
   return out;
 }
 
+/** Stable fingerprint of the registry: order-independent, never empty (an empty registry has its own value). */
+export function bedrockRegistryFingerprint(registry: readonly BedrockIdentityNames[]): string {
+  const rows = registry
+    .map(({ name, aliases }) => JSON.stringify([name, [...new Set(aliases ?? [])].sort()]))
+    .sort();
+  return `v1:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
+}
+
 /** Read only the Bedrock registry from the same store used for account management. */
 export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<readonly BedrockIdentityNames[]> {
   const path = aisBedrockRegistryPath("");
@@ -567,10 +576,11 @@ async function reconcileHistoryPass(
   if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
 
   const done = (await sql`
-    SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state`) as Array<{
+    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
     source: string;
     generation: Date | string;
     reconcile_version?: number | string | null;
+    bedrock_registry_fingerprint?: string | null;
   }>;
   const doneBySource = new Map(
     done.map((r) => [
@@ -578,10 +588,11 @@ async function reconcileHistoryPass(
       {
         generation: toIso(r.generation),
         reconcileVersion: Number(r.reconcile_version ?? 1),
+        fingerprint: r.bedrock_registry_fingerprint ?? "",
       },
     ]),
   );
-  const needsWork = latest.some((r) => {
+  const staleByState = latest.some((r) => {
     const prev = doneBySource.get(r.source);
     return (
       !prev ||
@@ -589,7 +600,28 @@ async function reconcileHistoryPass(
       prev.reconcileVersion < HISTORICAL_HISTORY_RECONCILE_VERSION
     );
   });
-  if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
+
+  // The registry is read only when Bedrock history exists. One small read per tick: a whole scan runs only when its
+  // fingerprint differs from the one stored by the last reconcile, so an unchanged (or empty) registry never loops.
+  const hasBedrock = (await sql`
+    SELECT EXISTS (
+      SELECT 1 FROM gateway_usage_history
+      WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+        AND lower(provider) = 'bedrock'
+    ) AS present`)[0]?.present === true;
+  let registry: readonly BedrockIdentityNames[] | undefined;
+  let registryError: unknown;
+  if (hasBedrock && loadBedrockIdentities) {
+    try {
+      registry = await loadBedrockIdentities();
+    } catch (err) {
+      registryError = err;
+    }
+  }
+  if (registryError !== undefined && staleByState) throw registryError;
+  const fingerprint = hasBedrock && registry !== undefined ? bedrockRegistryFingerprint(registry) : "";
+  const staleByRegistry = fingerprint !== "" && latest.some((r) => (doneBySource.get(r.source)?.fingerprint ?? "") !== fingerprint);
+  if (!staleByState && !staleByRegistry) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
   const poolLiveCutoffs = await getPoolLiveCutoffs();
@@ -624,7 +656,7 @@ async function reconcileHistoryPass(
   const historyZone = mapped[0]?.zone || "UTC";
   const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
   const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
-  const bedrockIdentities = bedrockHistory.length > 0 ? await loadBedrockIdentities?.() ?? [] : [];
+  const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
   const bedrockNames = new Set([
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
@@ -667,11 +699,12 @@ async function reconcileHistoryPass(
     for (const r of latest) {
       const genIso = toIso(r.generation);
       await tx`
-        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, events_ingested, updated_at)
-        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${inserted}, now())
+        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested, updated_at)
+        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${inserted}, now())
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
           reconcile_version = EXCLUDED.reconcile_version,
+          bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
           events_ingested = EXCLUDED.events_ingested,
           updated_at = now()`;
     }
@@ -1180,6 +1213,7 @@ export async function ingestSessionArchiveBatch(
         OR s.generation <> f.generation
         OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
         OR (s.status = 'partial' AND s.line_limit_bytes < ${maxLineBytes})
+        OR (s.status = 'done' AND s.line_limit_bytes = 0 AND COALESCE(s.error, '') <> 'post_cutoff' AND f.committed_bytes > ${maxLineBytes})
         OR (s.error = 'no_identity' AND s.updated_at < now() - interval '1 day')
         OR (
           s.status = 'done'
@@ -1319,6 +1353,7 @@ export async function ingestSessionArchiveBatch(
           continue;
         }
         if (read.skippedRecords > 0) {
+          // A missing record can change later event keys and project evidence, so nothing of this read is written.
           prepared.push({ file, committedBytes, identity, status: "partial", error: "oversized_record", project: fallbackProject, events: [], skippedRecords: read.skippedRecords });
           continue;
         }
@@ -1476,6 +1511,7 @@ export async function ingestHistoricalUsageBatch(
         OR s.generation <> f.generation
         OR (s.shipped_bytes <> f.shipped_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
         OR (s.status = 'partial' AND s.line_limit_bytes < ${maxLineBytes})
+        OR (s.status = 'done' AND s.line_limit_bytes = 0 AND COALESCE(s.error, '') <> 'post_cutoff' AND f.shipped_bytes > ${maxLineBytes})
       )
     ORDER BY COALESCE(f.first_event_at, f.last_event_at, f.created_at) ASC, f.id ASC
     LIMIT ${maxFiles + 1}`) as CandidateFileRow[];

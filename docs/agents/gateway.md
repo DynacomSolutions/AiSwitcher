@@ -3013,6 +3013,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Reconcile version 11 replaces the historical snapshot rows in one transaction and queues their days for the existing project rollup.
   Both archive importers count raw UTF-8 bytes per JSONL record. Migration `0072` records oversized lines as `partial` with their count and attempted limit.
   A partial read adds no ledger rows because a skipped record can change later event keys and context.
+  Rows that finished before `0072` hold `line_limit_bytes=0`. Each such row (not `post_cutoff`) whose file is larger than the limit gets one bounded recheck in both importers. The recheck stores the limit, so it never repeats. Earlier rows stay and re-inserts use the same keys.
+  Migration `0073` stores a fingerprint of the Bedrock identity registry with each host-history reconcile. A changed or newly available registry triggers one more reconcile. An unchanged or empty registry does not.
   The importer retries after the file changes or `AIS_HISTORICAL_INGEST_MAX_LINE_BYTES` increases above the attempted limit. The default is 16 MiB.
   Diagnostics report `skippedRecords` for affected archive state groups. Existing state rows have no skip count from earlier imports.
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is

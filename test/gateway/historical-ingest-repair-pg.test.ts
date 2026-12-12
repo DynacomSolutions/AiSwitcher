@@ -155,8 +155,8 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
-  for (const archiveKind of ["transcript", "session"] as const) {
-    test(`${archiveKind} archive counts oversized UTF-8 records and retries exactly once`, async () => {
+  for (const [archiveKind, legacy] of [["transcript", false], ["session", false], ["transcript", true], ["session", true]] as const) {
+    test(`${archiveKind} archive counts oversized UTF-8 records and retries exactly once${legacy ? " (legacy done row, limit 0)" : ""}`, async () => {
       await withIngestTables(async (db) => {
         const { identity: ageIdentity, recipient } = await makeKeys();
         const objects = new FakeObjects();
@@ -198,6 +198,18 @@ if (!url && process.env.CI && !optOut) {
               VALUES (${file!.id}, ${start}, ${end}, ${plain.length}, ${stored.length}, 0, ${sha(plain)}, ${key})`;
           }
         }
+        if (legacy) {
+          // A row finished before limits were recorded: one bounded recheck, never an unbounded loop.
+          if (archiveKind === "transcript") {
+            await db`
+              INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, status)
+              SELECT id, generation, shipped_bytes, 2, 'done' FROM ais_transcript_file WHERE id = ${file!.id}`;
+          } else {
+            await db`
+              INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, status, attribution_version)
+              SELECT id, kind, identity, session_ref, generation, committed_bytes, 2, 'done', 3 FROM ais_session_file WHERE id = ${file!.id}`;
+          }
+        }
         const options: HistoricalIngestOptions = archiveKind === "transcript"
           ? { archive: { ageIdentity, objects: { get: (key) => objects.read(key) } } }
           : { sessionsArchive: { ageIdentity, parts: objects } };
@@ -228,4 +240,30 @@ if (!url && process.env.CI && !optOut) {
       });
     });
   }
+
+  test("a changed or newly available Bedrock registry reconciles again, an unchanged or empty one does not", async () => {
+    await withIngestTables(async (db) => {
+      const generation = "2026-10-12T00:00:00.000Z";
+      await db`
+        INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', ${generation}, 'bedrock', 'first-bedrock', '2026-10-09', 100, 5, 'UTC')`;
+      let registry: Array<{ name: string; aliases?: string[] }> = [];
+      let loads = 0;
+      const opts = { loadBedrockIdentities: async () => { loads += 1; return registry as never; } };
+      expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(1);
+      // Empty registry: stored once, no reconcile on later ticks.
+      expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(0);
+      expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(0);
+      const version = async () => (await db`SELECT bedrock_registry_fingerprint AS f FROM gateway_usage_historical_history_state`)[0]!.f as string;
+      const empty = await version();
+      registry = [{ name: "first-bedrock", aliases: ["alias-fixture"] }];
+      await ingestHistoricalUsageBatch(db, opts);
+      const withAlias = await version();
+      expect(withAlias).not.toBe(empty);
+      expect(await ingestHistoricalUsageBatch(db, opts)).toMatchObject({ historyEventsInserted: 0 });
+      expect(await version()).toBe(withAlias);
+      expect(loads).toBeGreaterThan(3);
+      expect((await db`SELECT count(*)::int AS n FROM gateway_usage WHERE provider = 'bedrock'`)[0]!.n).toBe(1);
+    });
+  });
 }
