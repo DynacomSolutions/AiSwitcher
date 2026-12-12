@@ -1,4 +1,5 @@
 import { originUrlOfFolder } from "./git-remote.ts";
+import { openCodeProjectConfig, type GatewayUrlTest } from "./project-headers.ts";
 
 /**
  * The project label a launch reports to the AI Gateway: the repository's `org/repo` from the git remote of the working folder, nothing else.
@@ -28,8 +29,11 @@ const INTERNAL_DOT_REPOS = new Set([".git", ".data", ".claude", ".agents", ".bas
 // A host or registry name (`registry.example.invalid/image`) is not an owner: owners hold no dot.
 const HOST_LIKE_ORG = /\./u;
 
-/** The lower-case label when `value` has the shape `org/repo` (2 to 3 segments), else undefined. */
-export function validProjectLabel(value: unknown): string | undefined {
+/**
+ * The lower-case label when `value` has the shape `org/repo` (2 to 3 segments), else undefined. With `knowledge`, a label of an
+ * inferred source must also be plausible (`isPlausibleLabel`); a header or git-remote label is checked without it.
+ */
+export function validProjectLabel(value: unknown, knowledge?: ProjectKnowledge): string | undefined {
   if (typeof value !== "string") return undefined;
   // Lower-case first, so `Org/Repo.GIT` strips the suffix like `org/repo.git` does.
   let text = value.trim().toLowerCase();
@@ -47,7 +51,8 @@ export function validProjectLabel(value: unknown): string | undefined {
   ) {
     return undefined;
   }
-  return text.toLowerCase();
+  const label = text.toLowerCase();
+  return isPlausibleLabel(label, knowledge) ? label : undefined;
 }
 
 /**
@@ -134,6 +139,10 @@ export function projectLaunchAdditions(input: {
   claudeRouted?: boolean;
   /** Codex: the text of the folder's `config.toml`, when it could be read. */
   codexConfig?: string | undefined;
+  /** OpenCode: the parsed `opencode.json` of the folder (its provider list), when it could be read. */
+  opencodeConfig?: Record<string, unknown> | undefined;
+  /** OpenCode: tells the gateway base URL from a provider URL. Without it no OpenCode header is added. */
+  isGatewayUrl?: GatewayUrlTest;
   env?: Record<string, string | undefined>;
 }): { env: Record<string, string | undefined>; args: string[] } {
   if (input.tool === "claude") {
@@ -153,5 +162,72 @@ export function projectLaunchAdditions(input: {
   const args = input.tool === "codex" && input.label !== undefined ? codexProjectArgs(input.codexConfig) : [];
   if (args.length > 0) out[PROJECT_SENT_ENV] = input.label;
   else if (env[PROJECT_SENT_ENV] !== undefined) out[PROJECT_SENT_ENV] = undefined;
+  // OpenCode reads provider headers from its config: the inline config (`OPENCODE_CONFIG_CONTENT`) carries the label on gateway providers only.
+  if (input.tool === "opencode" && input.isGatewayUrl !== undefined) {
+    let inline: Record<string, unknown> | undefined = {};
+    const inherited = env.OPENCODE_CONFIG_CONTENT;
+    if (inherited?.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(inherited);
+        inline = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+      } catch {
+        inline = undefined; // Not JSON: the memory projection reports it; the label never rewrites it.
+      }
+    }
+    if (inline !== undefined) {
+      const next = openCodeProjectConfig(input.opencodeConfig, inline, input.label, input.isGatewayUrl);
+      if (next.changed) out.OPENCODE_CONFIG_CONTENT = JSON.stringify(next.config);
+    }
+  }
   return { env: out, args };
+}
+
+/**
+ * What the gateway knows for sure about owners and repositories, from explicit evidence only: the `X-AIS-Project` header of live
+ * requests, git remotes, app default projects and canonical `repositories/<org>/<repo>` paths. Never from rolled-up or inferred labels.
+ */
+export interface ProjectKnowledge {
+  /** Lower-case owners seen in explicit labels. */
+  knownOrgs?: ReadonlySet<string>;
+  /** Lower-case `org/repo` labels reported explicitly (header or git remote). They are never judged by shape. */
+  explicitLabels?: ReadonlySet<string>;
+}
+
+// Folders that name a part of a repository (or of a container image), never a repository, unless the owner is a known one.
+const GENERIC_FOLDERS = new Set([
+  "apps", "app", "packages", "services", "src", "lib", "libs", "docs", "doc", "test", "tests", "scripts", "tools", "examples", "web", "api",
+  "server", "client", "internal", "cmd", "pkg", "build", "dist", "public", "assets", "config", "configs", "bin", "vendor", "modules",
+  "plugins", "crates", "infra", "deploy", "charts", "images",
+]);
+// Owners that are container or package registry prefixes (`library/nginx`), never an account of this project.
+const REGISTRY_ORGS = new Set(["library", "docker", "ghcr", "quay", "gcr", "mcr", "registry", "registry-1", "dockerhub"]);
+const FILE_LIKE_REPO = /\.(?:ya?ml|json|jsonc|lock|lockb|toml|npmrc|env|log|md|txt)$/u;
+const FILE_REPO_NAMES = new Set(["bun.lock", "bun.lockb", ".npmrc", ".env", ".gitignore", "package.json", "tsconfig.json"]);
+
+/**
+ * True when `org` can own a repository. A known owner always can. Otherwise a digit-only name, a dot-prefixed name and a registry prefix
+ * (`library`, `ghcr`, ...) cannot: they come from folder names and image names, not from accounts.
+ */
+export function isPlausibleOrg(org: string, knownOrgs?: ReadonlySet<string>): boolean {
+  const name = org.trim().toLowerCase();
+  if (name === "") return false;
+  if (knownOrgs?.has(name) === true) return true;
+  return !/^\d+$/u.test(name) && !name.startsWith(".") && !REGISTRY_ORGS.has(name);
+}
+
+/**
+ * Judges a normalised label by the junk shapes of folder names. Without `knowledge` nothing is judged (a header label is always accepted).
+ * An explicit label always passes. Otherwise the owner must be plausible, the repo must not be a dot-prefixed tooling folder (`.next`,
+ * `.codex`) or a file name (`bun.lock`, `ci.yaml`), and a generic folder (`apps`, `packages`) is a repo only under a known owner.
+ */
+export function isPlausibleLabel(label: string, knowledge?: ProjectKnowledge): boolean {
+  if (knowledge === undefined) return true;
+  if (knowledge.explicitLabels?.has(label) === true) return true;
+  const parts = label.split("/");
+  const org = parts[0] ?? "";
+  const repo = parts[parts.length - 1] ?? "";
+  if (!isPlausibleOrg(org, knowledge.knownOrgs)) return false;
+  if (repo.startsWith(".") || FILE_LIKE_REPO.test(repo) || FILE_REPO_NAMES.has(repo)) return false;
+  if (GENERIC_FOLDERS.has(repo) && knowledge.knownOrgs?.has(org) !== true) return false;
+  return true;
 }

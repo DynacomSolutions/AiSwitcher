@@ -649,12 +649,12 @@ describe("transcript shipper", () => {
     expect(kimiRow.detectedProject).toBe("acme/skyline");
     expect(kimiRow.firstEventAtMs).toBe(1_796_503_723_911);
     expect(kimiRow.lastEventAtMs).toBe(1_796_602_261_721);
-    expect(kimiRow.metadataVersion).toBe(3);
+    expect(kimiRow.metadataVersion).toBe(4);
     const grokRow = index.files.find((f) => f.tool === "grok")!;
     expect(grokRow.detectedProject).toBe("acme/grokrepo");
     expect(grokRow.firstEventAtMs).toBeGreaterThan(0);
     expect(grokRow.lastEventAtMs).toBeGreaterThan(0);
-    expect(grokRow.metadataVersion).toBe(3);
+    expect(grokRow.metadataVersion).toBe(4);
 
     // Next scan does not re-backfill already-upgraded rows.
     await shipper2.scanOnce();
@@ -678,6 +678,6 @@ describe("transcript shipper", () => {
     await shipper.scanOnce();
     const row = index.files.find((f) => f.tool === "codex")!;
     expect(row.detectedProject).toBe("acme/app-one");
-    expect(row.metadataVersion).toBe(3);
+    expect(row.metadataVersion).toBe(4);
   });
 });

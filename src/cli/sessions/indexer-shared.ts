@@ -75,10 +75,14 @@ const validPair = (org: string | undefined, repo: string | undefined): string | 
 
 /**
  * `org/repo` from a working folder of the repository layout: a task worktree
- * (`.../.worktrees/<org>/<task>/<repo>`, also `.base`) or a mirror or clone
+ * (`.../repositories/.worktrees/<org>/<task>/<repo>`, also `.base`) or a mirror or clone
  * (`.../repositories/<org>/<repo>`). Anything deeper inside the repository still names it.
+ *
+ * `.worktrees` counts as the task layout ONLY directly under `repositories`. Any other `.worktrees` folder is a repo-local worktree
+ * (`<repo>/.worktrees/<task>/...`): the folder before it names the repository, and it resolves to `<org>/<repo>` only when
+ * `context.repoOwners` says exactly one known owner has that repository. Without that evidence the folder gives no label.
  */
-export function projectFromCwd(cwd: string | null | undefined): string | null {
+export function projectFromCwd(cwd: string | null | undefined, context?: { readonly repoOwners?: ReadonlyMap<string, string> }): string | null {
   if (!cwd) return null;
   const parts = cwd.split("/").filter((part) => part !== "");
   // `repositories` first: a repo-local `.../repositories/<org>/<repo>/.worktrees/<branch>/<subdir>` still names the repository.
@@ -89,10 +93,14 @@ export function projectFromCwd(cwd: string | null | undefined): string | null {
     if (org && !org.startsWith(".") && repo && repo !== ".base" && repo !== ".worktrees") return validPair(org, repo);
   }
   const wt = parts.indexOf(".worktrees");
-  if (wt !== -1) {
+  if (wt === -1) return null;
+  if (wt > 0 && parts[wt - 1] === "repositories") {
     const [org, task, repo] = [parts[wt + 1], parts[wt + 2], parts[wt + 3]];
     if (!org || !task || !repo || org.startsWith(".") || repo === ".base" || repo === ".worktrees" || repo === "node_modules") return null;
     return validPair(org, repo);
   }
-  return null;
+  // A repo-local worktree: the folder before `.worktrees` is the repository name.
+  const repoName = wt > 0 ? parts[wt - 1] : undefined;
+  const owner = repoName === undefined ? undefined : context?.repoOwners?.get(repoName.toLowerCase());
+  return owner === undefined || repoName === undefined ? null : validPair(owner, repoName);
 }

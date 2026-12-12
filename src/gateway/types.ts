@@ -419,6 +419,8 @@ export interface ProjectsDiagnostics {
   /** Rows left in the rolled-up table with no project, by month, provider and identity (largest cost first). */
   postRollupUnattributed: Array<{ month: string; provider: string; identity: string; estCostUsd: number; requests: number; tokens: number }>;
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
+  /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */
+  unpricedByProviderModel: Array<{ provider: string; model: string; requests: number; tokens: number }>;
   /** Archive file counts by month, tool and whether a project is known. `kind` names the tool for session files. */
   archiveCoverageByMonth: {
     transcriptFiles: Array<{ month: string; tool: string; hasProject: boolean; files: number }>;

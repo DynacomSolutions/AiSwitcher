@@ -1,7 +1,8 @@
 import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, isRepoScopedProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, isRepoScopedProjectKey, labelFromCwd, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
@@ -106,8 +107,8 @@ WITH raw_base AS (
         CASE
           WHEN f.cwd ~ '/repositories/[^./][^/]*/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
             regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
-          WHEN f.cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
-            regexp_replace(f.cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/repositories/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' THEN
+            regexp_replace(f.cwd, '^.*/repositories/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')
           ELSE NULL
         END
       ), '([^/])\\.git$', '\\1', 'i') AS raw_proj
@@ -125,6 +126,8 @@ WITH raw_base AS (
       AND lower(trim(raw_proj)) !~ '^[^/]*\\.[^/]*/'
       AND lower(trim(raw_proj)) !~ '/\\.(data|claude|agents)$'
       AND lower(trim(raw_proj)) !~ '(\\.(md|txt|patch|tf|git)|-)$'
+      AND lower(trim(raw_proj)) !~ '^[0-9]+/'
+      AND lower(trim(raw_proj)) !~ '/([^/]*\\.(ya?ml|json|lock|lockb|toml|npmrc|env|log)|bun\\.lock)$'
   ) s ON true
 ), archive_projects AS (
   SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
@@ -226,33 +229,12 @@ const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString()
  * one per (provider, session id) and one per (provider, account, hour) for unattributed requests.
  * The decoding and window resolution live in TypeScript (`transcript-project.ts`), so they are tested without a database.
  */
-async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
+async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string, cacheKey?: object): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
   const tools = [...ARCHIVE_PROJECT_TOOLS];
   const toolsJson = JSON.stringify(tools);
-  // Labels already reported: the rows the rollup holds (kept across a rewind), the header labels of this chunk, and the session records
-  // (project, or the cwd layouts of `projectLabelFromSession`), so the pod and the memory store agree.
-  const knownRows = (await tx`
-    SELECT project FROM gateway_usage_projects_daily WHERE zone = ${zone} AND project <> '' GROUP BY project
-    UNION
-    SELECT lower(project) FROM gateway_usage
-     WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
-       AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
-       AND COALESCE(project, '') <> '' GROUP BY lower(project)
-    UNION
-    SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
-    UNION
-    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^./][^/]*)/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
-     WHERE cwd ~ '/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)' GROUP BY 1
-    UNION
-    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) FROM ais_session_file
-     WHERE cwd ~ '/repositories/[^./][^/]*/(\\.?[a-zA-Z0-9_-][^/]*)' GROUP BY 1
-    UNION
-    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)
-    UNION
-    SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY lower(trim(default_project))`) as Array<{ project: string }>;
-  const known = knownRows
-    .map((r) => validProjectLabel(Object.values(r)[0]))
-    .filter((p): p is string => p !== undefined);
+  // Labels from EXPLICIT evidence only (`project-knowledge-pg.ts`): live header labels, app default projects, canonical repository folders, and
+  // session or transcript labels under an owner those name. The rolled-up table is never read back: that fed every wrong label into the next pass.
+  const { known } = await loadProjectKnowledge(tx, { cacheKey: cacheKey ?? tx });
   const bySessionRows = (await tx`
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
@@ -269,7 +251,30 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       ORDER BY (COALESCE(f.detected_project, '') <> '') DESC, f.generation DESC LIMIT 1
     ) f ON true`) as ArchiveRow[];
   const bySession: Array<{ provider: string; session_key: string; project: string | null }> = [];
+  // A session record whose folder the SQL layout rules cannot read: a repo-local worktree (through the one known owner of its repository)
+  // or a folder a learned prefix names. These come first: a session record beats a transcript, as in the SQL.
+  const sessionCwdRows = (await tx`
+    WITH k AS (
+      SELECT DISTINCT provider, session_key FROM gateway_usage
+      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+        AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
+        AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
+    )
+    SELECT k.provider, k.session_key, f.cwd
+    FROM k JOIN LATERAL (
+      SELECT f.cwd FROM ais_session_file f
+      WHERE f.kind = k.provider AND f.session_ref = k.session_key AND f.cwd IS NOT NULL AND COALESCE(trim(f.project), '') = ''
+      ORDER BY f.generation DESC LIMIT 1
+    ) f ON true`) as Array<{ provider: string; session_key: string; cwd: string }>;
+  const fromSession = new Set<string>();
+  for (const r of sessionCwdRows) {
+    const label = typeof r.cwd === "string" ? labelFromCwd(r.cwd, known) : undefined;
+    if (!label) continue;
+    fromSession.add(`${r.provider}\u0000${r.session_key}`);
+    bySession.push({ provider: r.provider, session_key: r.session_key, project: label });
+  }
   for (const r of bySessionRows) {
+    if (fromSession.has(`${r.provider}\u0000${r.session_key}`)) continue;
     const project = decodeProjectKey(r.project_key, known);
     if (project) {
       bySession.push({ provider: r.provider, session_key: r.session_key, project });
@@ -366,7 +371,7 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return false;
     await tx`SELECT zone FROM gateway_usage_projects_state WHERE zone = ${zone} FOR UPDATE`;
-    const archive = await archiveProjects(tx, zone, fromDay, toDay);
+    const archive = await archiveProjects(tx, zone, fromDay, toDay, sql);
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
     await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, maxProjects, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour)]);
     // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.

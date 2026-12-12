@@ -135,6 +135,10 @@ src/
                           extraEnvVarNames for tools (zai) that need more than one
     git-remote.ts, project-label.ts   plain-file git remote of a folder and the `org/repo` project label a launch
                           reports to the gateway (X-AIS-Project; Claude env, Codex -c; see gateway.md)
+    project-headers.ts      the same header for Crush (zai: `crush.json` provider `extra_headers`) and OpenCode
+                          (`OPENCODE_CONFIG_CONTENT` provider `options.headers`), gateway providers only
+    project-context.ts      explicit project evidence (known owners, repository owners) and the learned working-folder
+                          lookup (`CwdPrefixIndex`); see gateway.md, "Astra loop 6"
     run-wrapper.ts          wires the above together; shared by all eight proxy entrypoints;
                           also mirrors ToolConfig.extraEnvVarNames onto the spawned
                           child alongside the primary envVarName
@@ -420,7 +424,8 @@ src/
                                src/server/gateway-tools.ts admin loader, src/server/breakdown-ledger.ts series builder;
                                the Projects, Repos and Orgs tabs likewise: src/gateway/projects-rollup-pg.ts, migration
                                0036_usage_projects_daily.sql, src/server/gateway-projects.ts loader and row mapping;
-                               src/gateway/transcript-project.ts archive rule (session id, else account and hour), migration 0042)
+                               src/gateway/transcript-project.ts archive rule (session id, else account and hour), migration 0042;
+                               src/gateway/project-knowledge-pg.ts explicit-only known labels, migration 0070)
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked

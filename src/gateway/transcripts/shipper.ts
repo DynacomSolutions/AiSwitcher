@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { stat, type FileHandle } from "node:fs/promises";
 import { projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
+import { contextOfKnown } from "../../shared/project-context.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
 import { metadataFromSystemText } from "../session-key.ts";
-import { buildKnownProjectIndex, decodeProjectKey, matchProjectFromLegacyCwd, type KnownProjectIndex } from "../transcript-project.ts";
+import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "../transcript-project.ts";
 import { partObjectKey, walkTranscripts, type TranscriptFile } from "./classify.ts";
 import type { NodeProgress, PartRecord, TranscriptFileRow, TranscriptIndex } from "./index-store.ts";
 import { ObjectStoreError, type ObjectStore } from "./object-store.ts";
@@ -49,7 +50,7 @@ const TIME_WINDOW_BYTES = 64 * 1024;
 /** Bytes of a part that the project detector decodes when a file has no detected project yet. */
 const PROJECT_SCAN_BYTES = 256 * 1024;
 /** Current transcript metadata extraction schema version (migration 0055). Bump to re-backfill already-shipped files. */
-export const TRANSCRIPT_METADATA_VERSION = 3;
+export const TRANSCRIPT_METADATA_VERSION = 4;
 const MAX_EVENT_MS = 4_102_444_800_000;
 const validEventMs = (ms: number): number | null => (Number.isFinite(ms) && ms > 0 && ms < MAX_EVENT_MS ? ms : null);
 /** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */
@@ -159,7 +160,9 @@ function eventTimeOf(lines: string[]): number | null {
 const TRANSCRIPT_CWD_KEYS = ["cwd", "workingDirectory", "working_directory", "workdir", "workDir", "workspace", "workspacePath", "projectRoot", "repoRoot"] as const;
 const TRANSCRIPT_NESTED_KEYS = ["payload", "info", "meta", "metadata", "session", "context", "environment", "event"] as const;
 const TOOL_PATH_ARG_KEYS = ["Path", "DirectoryPath", "SearchPath", "TargetFile", "Cwd", "AbsolutePath", "cwd", "path", "file_path", "directory", "notebook_path", "workdir", "workDir", "target_file"] as const;
-export const CANONICAL_REPO_PATH_RE = /\/(?:\.worktrees\/[^./\s"'<>()[\]`,;:]+\/[^/\s"'<>()[\]`,;:]+\/\.?[A-Za-z0-9_-][^/\s"'<>()[\]`,;:]*|repositories\/[^./\s"'<>()[\]`,;:]+\/\.?[A-Za-z0-9_-][^/\s"'<>()[\]`,;:]*)/g;
+export const CANONICAL_REPO_PATH_RE = /\/repositories\/(?:\.worktrees\/[^./\s"'<>()[\]`,;:]+\/[^/\s"'<>()[\]`,;:]+\/\.?[A-Za-z0-9_-][^/\s"'<>()[\]`,;:]*|[^./\s"'<>()[\]`,;:]+\/\.?[A-Za-z0-9_-][^/\s"'<>()[\]`,;:]*)/g;
+/** A repo-local worktree folder (`<repo>/.worktrees/<task>`): the repository is the folder before `.worktrees`. */
+const REPO_LOCAL_WORKTREE_RE = /\/[A-Za-z0-9_][A-Za-z0-9._-]*\/\.worktrees\/[^/\s"'<>()[\]`,;:]+/g;
 
 /** Strips trailing prose punctuation (`.`, `,`, `;`, `:`, `)`, `]`, `'`, `"`) from an extracted repo path or label. */
 export function stripTrailingRepoPunctuation(raw: string): string {
@@ -182,14 +185,28 @@ function isUrlPathMatch(text: string, index: number): boolean {
 }
 
 /** Extracts normalized `org/repo` labels from canonical repository/worktree paths embedded in text. */
-export function extractCanonicalRepoProjects(rawText: string): string[] {
+export function extractCanonicalRepoProjects(rawText: string, known?: Iterable<string>): string[] {
   if (!rawText.includes("/repositories/") && !rawText.includes("/.worktrees/")) return [];
+  const context = contextOfKnown(known);
   const out: string[] = [];
+  const canonicalRanges: Array<[number, number]> = [];
   for (const m of rawText.matchAll(CANONICAL_REPO_PATH_RE)) {
     if (isUrlPathMatch(rawText, m.index ?? 0)) continue;
+    canonicalRanges.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
     const cleaned = stripTrailingRepoPunctuation(m[0]);
-    const p = validProjectLabel(projectFromCwd(cleaned));
+    const p = validProjectLabel(projectFromCwd(cleaned, context), context);
     if (p) out.push(p);
+  }
+  // A repo-local worktree names its repository only through the one known owner of that repository: no owner map, no label.
+  if (context && context.repoOwners.size > 0 && rawText.includes("/.worktrees/")) {
+    for (const m of rawText.matchAll(REPO_LOCAL_WORKTREE_RE)) {
+      const at = m.index ?? 0;
+      // A folder inside a canonical `repositories/...` match is already counted once.
+      if (canonicalRanges.some(([from, to]) => at >= from && at < to)) continue;
+      if (isUrlPathMatch(rawText, at)) continue;
+      const p = validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(m[0]), context), context);
+      if (p) out.push(p);
+    }
   }
   return out;
 }
@@ -212,15 +229,12 @@ function projectFromStructuredEntry(obj: Record<string, unknown>, known?: KnownP
   for (const key of TRANSCRIPT_CWD_KEYS) {
     const val = obj[key];
     if (typeof val !== "string" || !val.startsWith("/")) continue;
-    const cleaned = stripTrailingRepoPunctuation(val);
-    const p = validProjectLabel(projectFromCwd(cleaned)) ?? (known?.size ? matchProjectFromLegacyCwd(cleaned, known) : undefined);
+    const p = labelFromCwd(stripTrailingRepoPunctuation(val), known);
     if (p) return p;
   }
   if (typeof obj.project === "string") {
     const cleaned = stripTrailingRepoPunctuation(obj.project);
-    const p = cleaned.startsWith("/")
-      ? (validProjectLabel(projectFromCwd(cleaned)) ?? (known?.size ? matchProjectFromLegacyCwd(cleaned, known) : undefined))
-      : validProjectLabel(cleaned);
+    const p = cleaned.startsWith("/") ? labelFromCwd(cleaned, known) : validProjectLabel(cleaned);
     if (p) return p;
   }
   return undefined;
@@ -235,18 +249,19 @@ function collectToolArgsObject(
   argsObj: Record<string, unknown>,
   toolCallCounts: Map<string, number>,
   lineToolProjects: string[],
+  known?: KnownProjectIndex,
 ): void {
   const checkedPathKeys = new Set<string>();
   for (const k of TOOL_PATH_ARG_KEYS) {
     checkedPathKeys.add(k);
     const pth = unquoteArgValue(argsObj[k]);
     if (!pth) continue;
-    const p = validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(pth)));
+    const p = labelFromCwd(stripTrailingRepoPunctuation(pth), known);
     if (p) recordProjectHit(toolCallCounts, lineToolProjects, p);
   }
   for (const [k, val] of Object.entries(argsObj)) {
     if (checkedPathKeys.has(k) || typeof val !== "string" || val.length === 0) continue;
-    for (const p of extractCanonicalRepoProjects(val)) {
+    for (const p of extractCanonicalRepoProjects(val, known)) {
       recordProjectHit(toolCallCounts, lineToolProjects, p);
     }
   }
@@ -271,6 +286,7 @@ function collectToolCallPaths(
   tc: unknown,
   toolCallCounts: Map<string, number>,
   lineToolProjects: string[],
+  known?: KnownProjectIndex,
 ): void {
   if (!tc || typeof tc !== "object") return;
   const obj = tc as { args?: unknown; arguments?: unknown; input?: unknown; function?: { arguments?: unknown } };
@@ -280,9 +296,9 @@ function collectToolCallPaths(
     parseArgsRecord(obj.arguments) ??
     parseArgsRecord(obj.function?.arguments);
   if (argsObj) {
-    collectToolArgsObject(argsObj, toolCallCounts, lineToolProjects);
+    collectToolArgsObject(argsObj, toolCallCounts, lineToolProjects, known);
   } else if (typeof obj.input === "string") {
-    for (const p of extractCanonicalRepoProjects(obj.input)) {
+    for (const p of extractCanonicalRepoProjects(obj.input, known)) {
       recordProjectHit(toolCallCounts, lineToolProjects, p);
     }
   }
@@ -292,13 +308,14 @@ function collectContentBlockToolUses(
   raw: unknown,
   toolCallCounts: Map<string, number>,
   lineToolProjects: string[],
+  known?: KnownProjectIndex,
 ): void {
   if (!Array.isArray(raw)) return;
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rec = item as { type?: unknown; input?: unknown };
     if (rec.type === "tool_use" && rec.input !== undefined) {
-      collectToolCallPaths({ input: rec.input }, toolCallCounts, lineToolProjects);
+      collectToolCallPaths({ input: rec.input }, toolCallCounts, lineToolProjects, known);
     }
   }
 }
@@ -383,7 +400,7 @@ export class TranscriptProjectTracker {
     if (!direct && entry.agentsMdFiles && typeof entry.agentsMdFiles === "object" && !Array.isArray(entry.agentsMdFiles)) {
       for (const filePath of Object.keys(entry.agentsMdFiles as Record<string, unknown>)) {
         if (!filePath.startsWith("/")) continue;
-        const p = validProjectLabel(projectFromCwd(stripTrailingRepoPunctuation(filePath)));
+        const p = labelFromCwd(stripTrailingRepoPunctuation(filePath), this.known);
         if (p) {
           direct = p;
           break;
@@ -407,9 +424,9 @@ export class TranscriptProjectTracker {
     const payload = entry.payload && typeof entry.payload === "object" && !Array.isArray(entry.payload) ? (entry.payload as Record<string, unknown>) : undefined;
 
     // Anthropic `tool_use` content blocks (Claude transcripts).
-    collectContentBlockToolUses(entry.content, this.toolCallCounts, toolProjects);
-    collectContentBlockToolUses(msg?.content, this.toolCallCounts, toolProjects);
-    collectContentBlockToolUses(payload?.content, this.toolCallCounts, toolProjects);
+    collectContentBlockToolUses(entry.content, this.toolCallCounts, toolProjects, this.known);
+    collectContentBlockToolUses(msg?.content, this.toolCallCounts, toolProjects, this.known);
+    collectContentBlockToolUses(payload?.content, this.toolCallCounts, toolProjects, this.known);
 
     // OpenAI / Kimi / Grok `tool_calls` arrays.
     const calls = Array.isArray(entry.tool_calls)
@@ -420,12 +437,12 @@ export class TranscriptProjectTracker {
           ? ev.tool_calls
           : undefined;
     if (calls) {
-      for (const tc of calls) collectToolCallPaths(tc, this.toolCallCounts, toolProjects);
+      for (const tc of calls) collectToolCallPaths(tc, this.toolCallCounts, toolProjects, this.known);
     }
 
     // Codex `response_item` function_call / custom_tool_call payloads.
     if (payload && (payload.type === "function_call" || payload.type === "custom_tool_call")) {
-      collectToolCallPaths(payload, this.toolCallCounts, toolProjects);
+      collectToolCallPaths(payload, this.toolCallCounts, toolProjects, this.known);
     }
 
     const textCandidates = [
@@ -441,7 +458,7 @@ export class TranscriptProjectTracker {
           const fromHeader = metadataFromSystemText(rawText).project;
           if (fromHeader) direct = fromHeader;
         }
-        for (const p of extractCanonicalRepoProjects(rawText)) {
+        for (const p of extractCanonicalRepoProjects(rawText, this.known)) {
           recordProjectHit(this.contentCounts, contentProjects, p);
         }
       }

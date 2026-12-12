@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import {
   canonicalGatewayProvider,
@@ -16,9 +16,10 @@ import {
   deriveSessionProjectKey,
 } from "./historical-ingest.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
-import { decodeProjectKey, matchProjectFromLegacyCwd } from "./transcript-project.ts";
+import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
+import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
@@ -30,13 +31,13 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 9;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 10;
 /**
  * Version of the project attribution a session-archive file got, stored in
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
  * older version is read again, so new evidence (git remote, alternate paths, parent session) can label its rows.
  */
-export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 2;
+export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 3;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -133,18 +134,9 @@ const toMs = (v: Date | string | null | undefined): number =>
 
 const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : new Date(v).toISOString());
 
+/** The known project labels with their explicit evidence attached (`project-knowledge-pg.ts`). Never read from the rolled-up table. */
 async function loadKnownProjects(sql: SQL): Promise<string[]> {
-  const rows = (await sql`
-    SELECT project FROM gateway_usage_projects_daily WHERE project <> '' GROUP BY project
-    UNION
-    SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
-    UNION
-    SELECT lower(detected_project) FROM ais_transcript_file WHERE COALESCE(detected_project, '') <> '' GROUP BY lower(detected_project)
-    UNION
-    SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY lower(trim(default_project))`) as Array<Record<string, unknown>>;
-  return rows
-    .map((r) => validProjectLabel(Object.values(r)[0]))
-    .filter((s): s is string => s !== undefined);
+  return (await loadProjectKnowledge(sql)).known;
 }
 
 export interface LiveCutoffs {
@@ -447,6 +439,10 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
   return out;
 }
 
+/**
+ * Per-day transcript (`tr:`) totals. The `priced_*` sums count tokens of rows with a positive cost only: a row with no price
+ * (`est_cost_usd IS NULL`) or a zero price holds spend that only the host history reports, so it never covers a host cost.
+ */
 async function loadTranscriptCoverage(
   sql: SQL,
   statementMs: number,
@@ -460,7 +456,11 @@ async function loadTranscriptCoverage(
         COALESCE(SUM(output_tokens), 0) AS output_tokens,
         COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
         COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-        COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd
+        COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
+        COALESCE(SUM(input_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_input_tokens,
+        COALESCE(SUM(output_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_output_tokens,
+        COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_write_tokens
       FROM gateway_usage
       WHERE app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
@@ -479,6 +479,10 @@ async function loadTranscriptCoverage(
       cacheReadTokens: Number(r.cache_read_tokens ?? 0),
       cacheWriteTokens: Number(r.cache_write_tokens ?? 0),
       estCostUsd: Number(r.est_cost_usd ?? 0),
+      pricedInputTokens: Number(r.priced_input_tokens ?? 0),
+      pricedOutputTokens: Number(r.priced_output_tokens ?? 0),
+      pricedCacheReadTokens: Number(r.priced_cache_read_tokens ?? 0),
+      pricedCacheWriteTokens: Number(r.priced_cache_write_tokens ?? 0),
     });
   }
   return out;
@@ -848,7 +852,7 @@ function labelOfSessionPath(kind: string, root: string | null, relPath: string |
   const full = [root ?? "", relPath ?? ""].filter((part) => part !== "").join("/");
   for (const path of [full, root ?? ""]) {
     if (path === "") continue;
-    const label = validProjectLabel(projectFromCwd(path)) ?? matchProjectFromLegacyCwd(path, known);
+    const label = labelFromCwd(path, known);
     if (label) return label;
   }
   return null;
@@ -863,10 +867,22 @@ function onlyLabel(labels: Iterable<string | null>): string | null {
 
 /** The label of a session row's own `project` column, else of its working folder. */
 function labelOfSessionRow(row: { project: string | null; cwd: string | null }, known: Iterable<string>): string | null {
-  const direct = validProjectLabel(row.project);
+  const direct = storedProjectLabel(row.project, known);
   if (direct) return direct;
   const cwd = row.cwd?.trim() ?? "";
-  return cwd === "" ? null : (projectFromCwd(cwd) ?? matchProjectFromLegacyCwd(cwd, known) ?? null);
+  return cwd === "" ? null : (labelFromCwd(cwd, known) ?? null);
+}
+
+/**
+ * A `project` stored on a session record is an inferred label (older indexers read it from the folder path). It counts only when it is
+ * plausible AND its owner is one that an explicit source names, so a folder name that looks like `org/repo` never becomes a project.
+ */
+export function storedProjectLabel(raw: string | null, known: Iterable<string>): string | undefined {
+  const context = contextOfKnown(known);
+  const label = validProjectLabel(raw, context);
+  // No evidence yet (fresh DB: no live headers, no canonical folders): the plausibility check alone decides.
+  if (label === undefined || context === undefined || context.knownOrgs.size === 0) return label;
+  return context.knownOrgs.has(label.split("/")[0]!) ? label : undefined;
 }
 
 /**
@@ -1213,8 +1229,8 @@ export async function ingestSessionArchiveBatch(
         // The row project, else the working folder; the extractor still reads the cwd lines of the transcript itself.
         const cwd = file.cwd?.trim() ?? "";
         const fallbackProject =
-          validProjectLabel(file.project) ??
-          (cwd !== "" ? (projectFromCwd(cwd) ?? matchProjectFromLegacyCwd(cwd, knownProjects) ?? null) : null);
+          storedProjectLabel(file.project, knownProjects) ??
+          (cwd !== "" ? (labelFromCwd(cwd, knownProjects) ?? null) : null);
         const extractor = createHistoricalTranscriptExtractor({
           tool: file.kind,
           identity,

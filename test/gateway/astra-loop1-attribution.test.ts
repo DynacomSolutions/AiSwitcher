@@ -58,8 +58,8 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
     expect(query).not.toContain("status = 'ok'");
   });
 
-  test("the reconcile version is 9 and the line limit is 16 MiB", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(9);
+  test("the reconcile version is 10 and the line limit is 16 MiB", () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
     expect(HISTORICAL_INGEST_MAX_LINE_BYTES).toBe(16 * 1024 * 1024);
   });
 
@@ -326,7 +326,7 @@ describe("item 4: attribution diagnostics", () => {
 
     const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
     const headers = { Host: "127.0.0.1:47129" };
-    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], historicalSessionStateStats: [], postRollupUnattributed: [], postRollupUnattributedTotals: [], archiveCoverageByMonth: { transcriptFiles: [], sessionFiles: [] }, liveCutoffs: { identities: [], pools: [] } };
+    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], historicalSessionStateStats: [], postRollupUnattributed: [], postRollupUnattributedTotals: [], unpricedByProviderModel: [], archiveCoverageByMonth: { transcriptFiles: [], sessionFiles: [] }, liveCutoffs: { identities: [], pools: [] } };
     const ok = createApp({ ...base, gatewayProjectsDiagnostics: async () => ({ configured: true, diagnostics }) });
     const okRes = await ok.request("/api/usage/projects/diagnostics", { headers });
     expect(okRes.status).toBe(200);

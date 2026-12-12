@@ -6,6 +6,8 @@ import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from ".
 /** Most buckets of the unattributed list; the monthly totals stay complete. */
 export const DIAGNOSTICS_MAX_BUCKETS = 100;
 const MAX_CUTOFFS = 500;
+/** Most (provider, model) pairs of the unpriced list. */
+export const UNPRICED_MAX_MODELS = 20;
 const STATEMENT_MS = 15_000;
 const CUTOFF_MS = 12_000;
 
@@ -89,6 +91,22 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     return { buckets, totals, files, states, sessionStates, rolled, rolledTotals, trArchive, sessArchive };
   });
 
+  // The unpriced list is a diagnostic extra: a timeout on it must never fail the endpoint. It runs in its own transaction (a timeout aborts the one above).
+  let unpriced: Array<Record<string, unknown>> = [];
+  try {
+    unpriced = await sql.begin("READ ONLY", async (tx) => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${CUTOFF_MS}`);
+      // Rows with tokens and no price: the (provider, model) pairs Loop 7 must price. A NULL cost is "unpriced", never a priced zero.
+      return (await tx`
+        SELECT provider, COALESCE(NULLIF(trim(model), ''), '') AS model, count(*) AS requests,
+               COALESCE(sum(input_tokens + output_tokens), 0) AS tokens
+        FROM gateway_usage
+        WHERE est_cost_usd IS NULL AND (input_tokens + output_tokens) > 0
+        GROUP BY 1, 2 ORDER BY tokens DESC, requests DESC, provider, model LIMIT ${UNPRICED_MAX_MODELS}`) as Array<Record<string, unknown>>;
+    });
+  } catch {
+    unpriced = [];
+  }
   // A slow cutoff query must never discard the roll-up and archive parts above: report the failure in `liveCutoffs.error`.
   let identityCutoffs = new Map<string, number>();
   let poolCutoffs = new Map<GatewayProvider, number>();
@@ -124,6 +142,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     postRollupUnattributedTotals: parts.rolledTotals.map((r) => ({
       month: String(r.month), estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
     })),
+    unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
       transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
       sessionFiles: parts.sessArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
