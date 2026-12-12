@@ -1,7 +1,8 @@
 import type { ExtraUsageInfo } from "../cli/limits/types.ts";
+import { AGY_QUOTA_TTL_MS, type AgyQuotaReceipt } from "../shared/agy-quota.ts";
 import type { GeminiCreditBalance } from "./gemini-wire.ts";
 import { GEMINI_CREDIT_TYPE } from "./gemini-settings.ts";
-import { SwrCache, type HoardKvClient } from "./kv-cache.ts";
+import { SwrCache, type HoardKvClient, type SwrEnvelope } from "./kv-cache.ts";
 
 /**
  * In-memory state of the Gemini provider that the limits read-out shows: the credit balances that answers carried
@@ -19,16 +20,30 @@ export interface GeminiCreditReading {
 const LIVE_MODELS_FRESH_MS = 10 * 60_000;
 /** How long a cached live model list may serve stale while revalidating. */
 const LIVE_MODELS_STALE_MS = 24 * 60 * 60_000;
+const AGY_QUOTA_PREFIX = "gemini-agy-quota:";
+
+function isQuotaReceipt(value: unknown): value is AgyQuotaReceipt {
+  const receipt = value as Partial<AgyQuotaReceipt> | undefined;
+  return Number.isSafeInteger(receipt?.startedAt) && (receipt?.resetAt === null || Number.isSafeInteger(receipt?.resetAt));
+}
 
 export class GeminiState {
   private readonly modelCache: SwrCache<string[]>;
+  private readonly quotaReceipts: SwrCache<AgyQuotaReceipt>;
   private readonly modelSetCache = new Map<string, { list: string[]; set: Set<string> }>();
 
   /**
    * `replica` names the gateway replica (pod) that owns this memory. Credit balances are per replica and are not shared
    * through the store, so every line the read-out builds from them says which replica saw it.
    */
-  constructor(readonly replica?: string, kv?: HoardKvClient) {
+  constructor(readonly replica?: string, private readonly kv?: HoardKvClient) {
+    this.quotaReceipts = new SwrCache({
+      prefix: AGY_QUOTA_PREFIX,
+      freshTtlMs: AGY_QUOTA_TTL_MS,
+      staleTtlMs: AGY_QUOTA_TTL_MS,
+      kv,
+      validate: isQuotaReceipt,
+    });
     this.modelCache = new SwrCache<string[]>({
       prefix: "gemini-models:",
       freshTtlMs: LIVE_MODELS_FRESH_MS,
@@ -36,6 +51,20 @@ export class GeminiState {
       kv,
       validate: (v): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string"),
     });
+  }
+
+  noteQuotaReceipt(app: string, key: string, model: string, receipt: AgyQuotaReceipt, nowMs: number): void {
+    this.quotaReceipts.set(JSON.stringify([app, key, model]), receipt, nowMs);
+  }
+
+  async quotaReceipt(app: string, key: string, model: string, nowMs: number): Promise<AgyQuotaReceipt | undefined> {
+    const cacheKey = JSON.stringify([app, key, model]);
+    const local = this.quotaReceipts.peek(cacheKey, nowMs);
+    if (!this.kv) return local;
+    // A previous lookup may have read this key on another replica. Read KV again for the newest refusal.
+    const shared = await this.kv.getJson<SwrEnvelope<AgyQuotaReceipt>>(AGY_QUOTA_PREFIX + cacheKey);
+    if (shared && shared.freshUntil > nowMs && isQuotaReceipt(shared.value) && (!local || shared.value.startedAt >= local.startedAt)) return shared.value;
+    return local;
   }
 
   private toSet(app: string, list: string[] | undefined): Set<string> | undefined {

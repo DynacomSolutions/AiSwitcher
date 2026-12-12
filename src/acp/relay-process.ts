@@ -27,6 +27,7 @@ import { basename } from "node:path";
 import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
+import { AgyQuota } from "./agy-quota.ts";
 import { AcpRelay, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
 
 /** How often the in-turn limit watch reads the agent's log while a prompt is open. */
@@ -282,7 +283,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     flushHeld();
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}) });
+  const agyQuota = opts.limitInMessage ? new AgyQuota((opts.env ?? process.env).AGY_LLM_GATEWAY_URL) : undefined;
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), agyQuota, ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;

@@ -1693,7 +1693,14 @@ The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for
 - It keeps the tail of the message text of each open prompt. When the prompt ends with `end_turn` and the last line is the gateway
   limit sentence (an optional `⚠`, `You've hit your <5-hour|weekly|usage|rate> limit ... Resets at <ISO>Z.`), the answer becomes a JSON-RPC error
   (`-32603`, message is the limit sentence, `data.code` `usage_limit`, `data.resetAt`). T3 records a failed run, never a completed one.
-  A limit sentence in the middle of an answer, or without the reset, is never read.
+  The relay also recognises agy's standalone warning, `⚠ You have exhausted your quota on this model.`
+  It holds split warning chunks after tool updates and releases quoted or ordinary reply text.
+- The private launcher authentication adds an opaque key to agy's gateway headers. The relay uses the configured app URL and the existing app token.
+  The gateway strips the key before forwarding to Google. A final quota refusal can publish a one-minute receipt for that key and requested model.
+  The relay reads it through the authenticated `GET /<app>/ais/agy-quota` route. Shared KV lets another gateway replica answer the read.
+  The receipt uses an explicit quota reset from Google or a fresh blocking usage window. A retry delay alone gives no quota reset.
+  The relay checks that the receipt belongs to the prompt's model and started during that prompt. It rechecks once if the receipt is unavailable.
+  With no verified reset, the turn still fails with `usage_limit` and reports that the reset time is unavailable.
 - **No chat text (1 Dec 2026).** The gateway already answers this case with an HTTP `429` Gemini error (`RESOURCE_EXHAUSTED` plus `RetryInfo` of
   the reset), not a 200 stream, and agy 1.5.20 still turns it into chat text. So the relay holds back the chunks that start an agent message
   while the text may still be the limit sentence (`mayBeLimitMessage`: a prefix of `You've hit your <kind> limit ... Resets at <ISO>Z.`, or the
