@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
+import { extractHistoricalTranscriptEvents } from "../../src/gateway/historical-ingest.ts";
+import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
 import {
   PROJECT_RECOVERY_VERSION, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
@@ -43,6 +45,7 @@ if (!url && process.env.CI && !optOut) {
   });
 
   let seq = 0;
+  type ProjectFields = { project: string | null; session_key: string | null };
   interface RowOpts { ts: string; session: string | null; identity?: string; provider?: string; project?: string | null; tokens?: number; cost?: number | null; app?: string; status?: string; key?: string | null; keyless?: boolean }
   /** A historical `tr:` row in the real key shape: `tr:<provider>:<identity>:<session>:<n>`. `keyless` stores no session_key (the key still names it). */
   const addRow = async (d: SQL, o: RowOpts) => {
@@ -73,7 +76,7 @@ if (!url && process.env.CI && !optOut) {
   const projectOf = async (d: SQL, session: string, identity: string = ACCT, provider = "claude") =>
     ((await d`SELECT DISTINCT project FROM gateway_usage WHERE historical_key LIKE ${`tr:${provider}:${identity}:${session}:%`}`) as Array<{ project: string | null }>).map((r) => r.project);
   const reset = async (d: SQL) => {
-    for (const table of ["gateway_usage", "ais_session_file", "ais_session_path", "ais_transcript_file", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats", "gateway_usage_projects_state"]) {
+    for (const table of ["gateway_usage", "ais_session_file", "ais_session_path", "ais_transcript_file", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats", "gateway_usage_projects_state", "gateway_usage_historical_history_state"]) {
       await d.unsafe(`DELETE FROM ${table}`);
     }
     await d`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', '2026-06-30', true)`;
@@ -132,6 +135,68 @@ if (!url && process.env.CI && !optOut) {
       expect(attributed).toEqual([
         { project: LABEL, session_key: session },
       ]);
+    });
+
+    test("rejects a conflicting Claude primary path and accepts an alternate for the same account", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      const conflict = "primary-conflict";
+      const alternate = "same-account-alt";
+      const foreign = "acct-beta";
+      const path = (account: string, session: string) =>
+        ["claude", account, "projects", "-srv-repositories-" + ORG + "-" + REPO, session + ".jsonl"].join("/");
+      await addSession(d, { ref: "known-fixture", cwd: repo() });
+      await addSession(d, { ref: conflict, cwd: repo(), project: LABEL });
+      await addSession(d, { ref: alternate });
+      await d`UPDATE ais_session_file SET rel_path = ${path(foreign, conflict)} WHERE session_ref = ${conflict}`;
+      for (const session of [conflict, alternate]) {
+        await d`
+          INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+          SELECT id, 'node-fixture', '/srv/fixture-root', ${path(ACCT, session)}, 'fixture'
+          FROM ais_session_file WHERE session_ref = ${session}`;
+        await addRow(d, { ts, session, keyless: true });
+        await addRow(d, { ts, session, identity: foreign });
+      }
+      const before = await totals(d);
+      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      expect(await totals(d)).toEqual(before);
+      expect(await projectOf(d, conflict)).toEqual([null]);
+      expect(await projectOf(d, conflict, foreign)).toEqual([null]);
+      expect(await projectOf(d, alternate, foreign)).toEqual([null]);
+      expect(await projectOf(d, alternate)).toEqual([LABEL]);
+    });
+
+    test("recovers an extractor key for a1 and rejects malformed or foreign references", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      const uuid = "11111111-1111-4111-8111-111111111111";
+      const relPath = `claude/${ACCT}/projects/-srv-repositories-${ORG}-${REPO}/${uuid}/subagents/deep/agent-a1.jsonl`;
+      const ref = classifyTranscript(relPath)!;
+      expect(ref.sessionId).toBe(`${uuid}/a1`);
+      const events = extractHistoricalTranscriptEvents({
+        ...ref, text: JSON.stringify({ timestamp: ts, message: { id: "fixture-message", model: "claude-sonnet-4-6", usage: { input_tokens: 2, output_tokens: 1 } } }),
+      });
+      expect(events).toHaveLength(1);
+      const event = events[0]!;
+      expect(event.sessionKey).toBe(ref.sessionId);
+      await addSession(d, { ref: "known-fixture", cwd: repo() });
+      await d`
+        INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path)
+        VALUES ('node-fixture', ${ref.tool}, ${ref.identity}, ${ref.projectKey}, ${ref.sessionId}, ${relPath})`;
+      await addRow(d, { ts, session: ref.sessionId, key: event.historicalKey, keyless: true });
+      await addRow(d, { ts: "2026-06-02T11:00:00Z", session: ref.sessionId, identity: "acct-beta", key: event.historicalKey });
+      await addRow(d, { ts, session: ref.sessionId, identity: "acct-beta" });
+      await addRow(d, { ts, session: ref.sessionId, provider: "codex" });
+      for (const session of ["a1", `${uuid}/`, `${uuid}/../a1`, `${uuid}/_a1`, `${uuid}/a1/nested`]) {
+        await addRow(d, { ts, session });
+      }
+      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      expect(await d`SELECT project, session_key, historical_key FROM gateway_usage WHERE project IS NOT NULL` as Array<ProjectFields & { historical_key: string }>).toEqual([
+        { project: LABEL, session_key: ref.sessionId, historical_key: event.historicalKey },
+      ]);
+      expect((await categories(d)).cats.get("unsupported_key")?.rows).toBe(7);
     });
 
     test("recovers proven matches, keeps everything else blank, conserves totals, reconciles and is idempotent", async () => {
@@ -322,6 +387,106 @@ if (!url && process.env.CI && !optOut) {
       const { cats } = await categories(d);
       expect(cats.get("ambiguous_evidence")!.rows).toBe(5);
       expect(cats.get("recovered")).toBeUndefined();
+    });
+
+    test("v2 replay restores unsupported labels and retains independent edits and supported evidence", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      const alternate = "lost-alternate";
+      const changed = "changed-evidence";
+      const stable = "stable-evidence";
+      const codex = "lost-codex-evidence";
+      const manualProject = "manual-project";
+      const manualKey = "manual-key";
+      await addSession(d, { ref: "known-fixture", cwd: repo() });
+      await addSession(d, { ref: alternate });
+      await d`
+        INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+        SELECT id, 'node-fixture', '/srv/fixture-root',
+          ${`claude/acct-beta/projects/-srv-repositories-${ORG}-${REPO}/${alternate}.jsonl`}, 'fixture'
+        FROM ais_session_file WHERE session_ref = ${alternate}`;
+      await addSession(d, { ref: changed, cwd: repo(OTHER) });
+      await addSession(d, { ref: stable, cwd: repo() });
+      await addSession(d, { ref: manualKey });
+      for (const session of [alternate, changed, stable, manualProject, manualKey]) await addRow(d, { ts, session, project: LABEL });
+      await addRow(d, { ts, session: codex, provider: "codex", project: LABEL, cost: null });
+      await d`
+        INSERT INTO gateway_usage_project_recovery_rows (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, version)
+        SELECT historical_key, ts, provider, identity, session_key, project,
+          CASE WHEN session_key = ${alternate} THEN '  ' END, session_key IN (${alternate}, ${changed}, ${manualKey}), 2
+        FROM gateway_usage`;
+      await d`UPDATE gateway_usage SET project = ${`${ORG}/manual`} WHERE session_key = ${manualProject}`;
+      await d`UPDATE gateway_usage SET session_key = 'independent-key' WHERE session_key = ${manualKey}`;
+      await d`INSERT INTO gateway_usage_project_recovery_state (id, version, done_through) VALUES (1, 2, '2026-06-21')`;
+      await d`INSERT INTO gateway_usage_historical_history_state (source, generation) VALUES ('fixture', now())`;
+
+      const before = await totals(d);
+      const ledger = () => d`SELECT historical_key, project, session_key FROM gateway_usage ORDER BY historical_key`;
+      const provenance = async () => await d`SELECT * FROM gateway_usage_project_recovery_rows ORDER BY historical_key` as Array<{ session_key: string; label: string; version: number }>;
+      const ledgerBefore = [...await ledger()];
+      const provenanceBefore = [...await provenance()];
+      let batch = 0;
+      const failed = recoverHistoricalProjects(d, {
+        now: NOW,
+        testHook: async (tx) => {
+          batch += 1;
+          // The Claude batch already wrote. Make the following Codex evidence read fail.
+          if (batch === 2) await tx`ALTER TABLE ais_transcript_file RENAME COLUMN session_id TO unavailable_session_id`;
+        },
+      });
+      await expect(failed).rejects.toThrow("session_id");
+      expect([...await ledger()]).toEqual(ledgerBefore);
+      expect([...await provenance()]).toEqual(provenanceBefore);
+
+      expect(await catchUp(d)).toMatchObject({ rowsRevised: 4, rowsRecovered: 0 });
+      expect(await totals(d)).toEqual(before);
+      expect(await d`SELECT project, session_key FROM gateway_usage WHERE historical_key LIKE ${`tr:claude:${ACCT}:${alternate}:%`}` as ProjectFields[]).toEqual([
+        { project: "  ", session_key: null },
+      ]);
+      expect(await projectOf(d, changed)).toEqual([`${ORG}/${OTHER}`]);
+      expect(await projectOf(d, stable)).toEqual([LABEL]);
+      expect(await projectOf(d, manualProject)).toEqual([`${ORG}/manual`]);
+      expect(await d`SELECT project, session_key FROM gateway_usage WHERE session_key = 'independent-key'` as ProjectFields[]).toEqual([
+        { project: null, session_key: "independent-key" },
+      ]);
+      expect(await d`SELECT project, session_key FROM gateway_usage WHERE provider = 'codex'` as ProjectFields[]).toEqual([
+        { project: null, session_key: codex },
+      ]);
+      expect((await provenance()).map((r) => [r.session_key, r.label, r.version])).toEqual([
+        [changed, `${ORG}/${OTHER}`, PROJECT_RECOVERY_VERSION], [stable, LABEL, 2],
+      ]);
+      expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(0);
+      expect(await d`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS day, complete FROM gateway_usage_projects_state` as Array<{ day: string; complete: boolean }>).toEqual([
+        { day: "2026-06-02", complete: false },
+      ]);
+      const ledgerAfter = [...await ledger()];
+      const provenanceAfter = [...await provenance()];
+      const firstCategories = (await categories(d)).cats;
+      await rereadAll(d);
+      expect(await catchUp(d)).toMatchObject({ rowsRevised: 0, rowsRecovered: 0 });
+      expect([...await ledger()]).toEqual(ledgerAfter);
+      expect([...await provenance()]).toEqual(provenanceAfter);
+      expect((await categories(d)).cats).toEqual(firstCategories);
+    });
+
+    test("restores the exact prior key when archive proof disappears", async () => {
+      const d = await open();
+      await reset(d);
+      const session = "lost-archive";
+      const ts = "2026-06-02T10:00:00Z";
+      await addSession(d, { ref: session, cwd: repo() });
+      await addRow(d, { ts, session });
+      await d`UPDATE gateway_usage SET session_key = '  '`;
+      await addRow(d, { ts, session, app: "live-fixture", project: LABEL });
+      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      await d`DELETE FROM ais_session_file WHERE session_ref = ${session}`;
+      await rereadAll(d);
+      expect(await catchUp(d)).toMatchObject({ rowsRevised: 1, rowsRecovered: 0 });
+      expect(await d`SELECT project, session_key FROM gateway_usage WHERE app = 'historical-ingest'` as ProjectFields[]).toEqual([
+        { project: null, session_key: "  " },
+      ]);
+      expect(await d`SELECT session_key FROM gateway_usage_project_recovery_rows`).toHaveLength(0);
     });
 
     test("late evidence for blank rows of an old day is found by the sweep", async () => {

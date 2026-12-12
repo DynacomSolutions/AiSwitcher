@@ -82,6 +82,21 @@ describe("sessionFromHistoricalKey", () => {
     expect(sessionFromHistoricalKey("claude", "acct-a", `tr:claude:acct-a:${sessionId}/nested:1`)).toBeNull();
     expect(sessionFromHistoricalKey("codex", "acct-a", `tr:codex:acct-a:${sessionId}:1`)).toBeNull();
   });
+  test("accepts short agent IDs only in valid Claude subagent references", () => {
+    const uuid = "11111111-1111-4111-8111-111111111111";
+    const prefix = "claude/acct-a/projects/-srv-fixture/" + uuid + "/subagents/deep/";
+    const ref = classifyTranscript(prefix + "agent-a1.jsonl")!;
+    expect(ref.sessionId).toBe(uuid + "/a1");
+    expect(sessionFromHistoricalKey(ref.tool, ref.identity, "tr:claude:acct-a:" + ref.sessionId + ":i:0")).toBe(ref.sessionId);
+    for (const name of ["agent-.jsonl", "agent-..jsonl", "agent-_a1.jsonl", "agent-a 1.jsonl"]) {
+      const malformed = classifyTranscript(prefix + name)!;
+      expect(sessionFromHistoricalKey(ref.tool, ref.identity, "tr:claude:acct-a:" + malformed.sessionId + ":i:0")).toBeNull();
+    }
+    for (const provider of ["codex", "kimi", "gemini", "subq"]) {
+      expect(sessionFromHistoricalKey(provider, ref.identity, "tr:" + provider + ":acct-a:" + ref.sessionId + ":i:0")).toBeNull();
+    }
+    expect(sessionFromHistoricalKey("claude", ref.identity, "tr:claude:acct-a:a1:i:0")).toBeNull();
+  });
   test("reads the session only from the row's own provider and identity", () => {
     expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:sess-0001:msg:1")).toBe("sess-0001");
     expect(sessionFromHistoricalKey("codex", "acct-a", "tr:codex:acct-a:sess-0001:7")).toBe("sess-0001");

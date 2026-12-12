@@ -132,7 +132,7 @@ export const KEY_PROOF_TOOLS = ["claude", "codex", "kimi", "gemini", "subq"] as 
  * The session id that a historical `tr:` key names for one row, or null. The key is `tr:<provider>:<identity>:<session>:<rest>` for the
  * tools in `KEY_PROOF_TOOLS` (`createClaudeExtractor`, `createCodexExtractor`, `createKimiExtractor`, `createGenericJsonlExtractor`). The
  * prefix must equal the row's OWN provider and identity exactly, so a key of another account or tool, a Pi key (`tr:pi:<provider>:...`)
- * or a key with no session segment gives null. The database pass computes the same value in SQL (`DERIVED_KEY_SQL`); a test pins both.
+ * or a key with no session segment gives null. The database pass computes the same value in SQL (`DERIVED_KEY_SQL`); tests pin both.
  */
 export function sessionFromHistoricalKey(provider: string, identity: string, historicalKey: string | null | undefined): string | null {
   if (!(KEY_PROOF_TOOLS as readonly string[]).includes(provider) || identity === "" || typeof historicalKey !== "string") return null;
@@ -148,5 +148,6 @@ export function sessionFromHistoricalKey(provider: string, identity: string, his
 
 const SESSION_SEGMENT = "[A-Za-z0-9][A-Za-z0-9_.-]{5,127}";
 export const SAFE_SESSION_SQL = `^${SESSION_SEGMENT}$`;
-// Both archives use claudeRefsFromPath, which stores one parent and one agent segment.
-export const CLAUDE_SESSION_SQL = `^${SESSION_SEGMENT}(/${SESSION_SEGMENT})?$`;
+// Both archives use claudeRefsFromPath, which also emits short agent IDs such as a1.
+const CLAUDE_AGENT_SEGMENT = "[A-Za-z0-9][A-Za-z0-9_.-]{0,127}";
+export const CLAUDE_SESSION_SQL = `^${SESSION_SEGMENT}(/${CLAUDE_AGENT_SEGMENT})?$`;

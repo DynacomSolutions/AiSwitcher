@@ -1598,24 +1598,18 @@ const cleanIdentitySegment = (raw: string | undefined): string | null => {
   return id === "" || id.startsWith(".") ? null : id;
 };
 
-/**
- * The identity an archived session belongs to, spelled exactly as `classifyTranscript` spells it for `ais_transcript_file`,
- * so the `tr:<tool>:<identity>:<session>:...` ledger keys of both archives are the same and a session counts once.
- * Order: the stored column; the `<tool>/<identity>/` layout of the relative path; the `<tool>/<identity>` layout or
- * `.<tool>-<identity>` folder name at the end of the root; the swap pool folder; `default` for a bare `.<tool>` root;
- * any other plain folder name. Returns null only when nothing names an identity (the file is then retried, never dropped).
- */
-export function deriveSessionIdentity(place: SessionFilePlace): string | null {
-  const direct = place.identity?.trim();
-  if (direct) return direct;
-  const kind = place.kind;
-  const rel = splitPath(place.relPath);
+function sessionRootParts(rootPath: SessionFilePlace["root"]): string[] {
+  const root = splitPath(rootPath);
+  while (root.length > 0 && SESSION_ROOT_SUBFOLDERS.has(root[root.length - 1]!)) root.pop();
+  return root;
+}
+
+function structuredSessionIdentity(kind: string, relPath: SessionFilePlace["relPath"], root: string[]): string | null {
+  const rel = splitPath(relPath);
   if (rel.length >= 3 && rel[0] === kind) {
     const id = cleanIdentitySegment(rel[1]);
     if (id) return id;
   }
-  const root = splitPath(place.root);
-  while (root.length > 0 && SESSION_ROOT_SUBFOLDERS.has(root[root.length - 1]!)) root.pop();
   const at = root.lastIndexOf(kind);
   if (at >= 0 && at < root.length - 1) {
     const id = cleanIdentitySegment(root[at + 1]);
@@ -1625,6 +1619,28 @@ export function deriveSessionIdentity(place: SessionFilePlace): string | null {
   for (const prefix of [`.${kind}-`, `${kind}-`]) {
     if (base?.startsWith(prefix) && base.length > prefix.length) return base.slice(prefix.length);
   }
+  return null;
+}
+
+/** Identity from the tool's explicit path layouts. A generic storage root gives no proof. */
+export function deriveSessionPathIdentity(place: Pick<SessionFilePlace, "kind" | "root" | "relPath">): string | null {
+  return structuredSessionIdentity(place.kind, place.relPath, sessionRootParts(place.root));
+}
+
+/**
+ * The identity an archived session belongs to, spelled exactly as `classifyTranscript` spells it for `ais_transcript_file`,
+ * so the `tr:<tool>:<identity>:<session>:...` ledger keys of both archives are the same and a session counts once.
+ * Order: the stored column; the explicit path layouts; the swap pool folder; `default` for a bare `.<tool>` root;
+ * any other plain folder name. Returns null only when nothing names an identity (the file is then retried, never dropped).
+ */
+export function deriveSessionIdentity(place: SessionFilePlace): string | null {
+  const direct = place.identity?.trim();
+  if (direct) return direct;
+  const kind = place.kind;
+  const root = sessionRootParts(place.root);
+  const structured = structuredSessionIdentity(kind, place.relPath, root);
+  if (structured !== null) return structured;
+  const base = root[root.length - 1];
   const pool = place.pool?.trim();
   if (pool) return pool;
   if (base === `.${kind}` || base === kind) return "default";

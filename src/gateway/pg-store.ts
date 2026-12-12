@@ -76,6 +76,7 @@ import astraLoop6CleanBogusProjects0070 from "./migrations/0070_loop6_clean_bogu
 import historicalPartialFiles0072 from "./migrations/0072_historical_partial_files.sql" with { type: "text" };
 import historicalBedrockRegistryFingerprint0073 from "./migrations/0073_historical_bedrock_registry_fingerprint.sql" with { type: "text" };
 import projectRecovery0074 from "./migrations/0074_project_recovery.sql" with { type: "text" };
+import projectRecoveryPreviousKey0075 from "./migrations/0075_project_recovery_previous_key.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -166,6 +167,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0072_historical_partial_files", sql: historicalPartialFiles0072 },
   { version: "0073_historical_bedrock_registry_fingerprint", sql: historicalBedrockRegistryFingerprint0073 },
   { version: "0074_project_recovery", sql: projectRecovery0074 },
+  { version: "0075_project_recovery_previous_key", sql: projectRecoveryPreviousKey0075 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { deriveSessionIdentity } from "./historical-ingest.ts";
+import { deriveSessionIdentity, deriveSessionPathIdentity } from "./historical-ingest.ts";
 import { HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ingest-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
@@ -160,8 +160,13 @@ interface LoadedEvidence extends SessionEvidence { archived: boolean }
  */
 async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string): Promise<Map<string, LoadedEvidence>> {
   const out = new Map<string, LoadedEvidence>(sessions.map((k) => [k, { ...emptyEvidence(provider), archived: false }]));
-  const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean =>
-    deriveSessionIdentity({ kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool }) === identity;
+  const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean => {
+    const place = { kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool };
+    if (deriveSessionIdentity(place) !== identity) return false;
+    // A conflicting primary archive path invalidates the whole Claude record, including its metadata.
+    const pathIdentity = provider === "claude" && f.identity?.trim() ? deriveSessionPathIdentity(place) : null;
+    return pathIdentity === null || pathIdentity === identity;
+  };
 
   const allFiles = (await tx`
     SELECT f.id::text AS id, f.session_ref, f.parent_ref, f.project, f.cwd, f.root, f.rel_path, f.pool, f.identity
@@ -279,7 +284,7 @@ async function applyRecovered(
   const out = (await tx.unsafe(
     `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[]) AS x(provider, identity, sid, label, archived)),
      t AS MATERIALIZED (
-       SELECT g.ts, g.historical_key, g.provider, g.identity, v.sid, v.label, g.project AS old_project, COALESCE(btrim(g.session_key), '') = '' AS key_recovered
+       SELECT g.ts, g.historical_key, g.provider, g.identity, v.sid, v.label, g.project AS old_project, g.session_key AS old_key, COALESCE(btrim(g.session_key), '') = '' AS key_recovered
        FROM gateway_usage g
        JOIN v ON v.provider = g.provider AND v.identity = g.identity
        CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k
@@ -287,15 +292,16 @@ async function applyRecovered(
          AND ${provenSession("g")} = v.sid
          AND (btrim(g.session_key) = v.sid OR (COALESCE(btrim(g.session_key), '') = '' AND v.archived))),
      u AS (
-       UPDATE gateway_usage g SET project = t.label, session_key = t.sid FROM t
-       WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND ${blank("g")}
+       UPDATE gateway_usage g SET project = t.label, session_key = CASE WHEN t.key_recovered THEN t.sid ELSE g.session_key END FROM t
+       WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest'
+         AND g.project IS NOT DISTINCT FROM t.old_project AND g.session_key IS NOT DISTINCT FROM t.old_key
        RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
      i AS (
-       INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, version, written_at)
-       SELECT t.historical_key, t.ts, t.provider, t.identity, t.sid, t.label, t.old_project, t.key_recovered, $8::int, now()
+       INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, previous_session_key, version, written_at)
+       SELECT t.historical_key, t.ts, t.provider, t.identity, t.sid, t.label, t.old_project, t.key_recovered, CASE WHEN t.key_recovered THEN t.old_key END, $8::int, now()
        FROM t JOIN u ON u.historical_key = t.historical_key AND u.ts = t.ts
        ON CONFLICT (historical_key, ts) DO UPDATE SET provider = EXCLUDED.provider, identity = EXCLUDED.identity, session_key = EXCLUDED.session_key,
-         label = EXCLUDED.label, previous_project = EXCLUDED.previous_project, key_recovered = EXCLUDED.key_recovered, version = EXCLUDED.version, written_at = EXCLUDED.written_at
+         label = EXCLUDED.label, previous_project = EXCLUDED.previous_project, key_recovered = EXCLUDED.key_recovered, previous_session_key = EXCLUDED.previous_session_key, version = EXCLUDED.version, written_at = EXCLUDED.written_at
        RETURNING ts)
      SELECT (SELECT count(*) FROM i)::int AS changed, min(ts) AS min_ts, bool_or(codex_evidence) AS codex_changed FROM u`,
     [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label), list.map((l) => l.archived), PROJECT_RECOVERY_VERSION],
@@ -303,27 +309,26 @@ async function applyRecovered(
   return { rows: num(out[0]?.changed), minTs: out[0]?.min_ts ?? null, codexChanged: out[0]?.codex_changed === true };
 }
 
-/**
- * Re-evaluates the rows that the pass wrote earlier, per session: new evidence that names another label moves them, evidence that has
- * become ambiguous gives them back (the previous blank project, and no session key if the pass filled it). A row whose project is no longer
- * the label that the pass wrote is never touched. `label = ''` gives back.
- */
+/** Re-evaluates recovery-owned projects after all evidence reads succeed. A null verdict restores the previous project. */
 async function reviseOwn(
-  tx: SQL, lo: string, hi: string, list: Array<{ provider: string; identity: string; session: string; label: string }>,
+  tx: SQL, lo: string, hi: string, list: Array<{ provider: string; identity: string; session: string; label: string | null; archived: boolean }>,
 ): Promise<RecoveryWrites> {
   if (list.length === 0) return { rows: 0, minTs: null, codexChanged: false };
   const out = (await tx.unsafe(
-    `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[]) AS x(provider, identity, sid, label)),
+    `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $8::boolean[]) AS x(provider, identity, sid, label, archived)),
      t AS MATERIALIZED (
-       SELECT p.historical_key, p.ts, p.label AS old_label, p.previous_project, p.key_recovered, NULLIF(v.label, '') AS new_label
+       SELECT p.historical_key, p.ts, p.label AS old_label, p.previous_project, p.key_recovered, p.previous_session_key, p.session_key,
+              g.session_key AS current_key,
+              CASE WHEN btrim(g.session_key) = p.session_key AND (NOT p.key_recovered OR v.archived) THEN v.label END AS new_label
        FROM ${PROV} p JOIN v ON v.provider = p.provider AND v.identity = p.identity AND v.sid = p.session_key
        JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts
-       WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND ${WINDOW} AND g.app = 'historical-ingest'
-         AND g.project = p.label AND p.label IS DISTINCT FROM NULLIF(v.label, '')),
+       WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND ${WINDOW} AND g.app = 'historical-ingest' AND g.project = p.label),
      u AS (
        UPDATE gateway_usage g SET project = CASE WHEN t.new_label IS NULL THEN t.previous_project ELSE t.new_label END,
-              session_key = CASE WHEN t.new_label IS NULL AND t.key_recovered THEN NULL ELSE g.session_key END
+              session_key = CASE WHEN t.new_label IS NULL AND t.key_recovered AND g.session_key = t.session_key
+                                 THEN t.previous_session_key ELSE g.session_key END
        FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND g.project = t.old_label
+         AND g.session_key IS NOT DISTINCT FROM t.current_key AND t.old_label IS DISTINCT FROM t.new_label
        RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
      d AS (
        DELETE FROM ${PROV} p USING t, u
@@ -334,18 +339,19 @@ async function reviseOwn(
        WHERE p.historical_key = t.historical_key AND p.ts = t.ts AND u.historical_key = t.historical_key AND u.ts = t.ts AND t.new_label IS NOT NULL
        RETURNING 1)
      SELECT count(*)::int AS changed, min(ts) AS min_ts, bool_or(codex_evidence) AS codex_changed FROM u`,
-    [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label), PROJECT_RECOVERY_VERSION],
+    [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label),
+      PROJECT_RECOVERY_VERSION, list.map((l) => l.archived)],
   )) as Array<{ changed: number; min_ts: unknown; codex_changed: boolean | null }>;
   return { rows: num(out[0]?.changed), minTs: out[0]?.min_ts ?? null, codexChanged: out[0]?.codex_changed === true };
 }
 
 async function writeVerdicts(
-  tx: SQL, day: string, list: Array<{ provider: string; identity: string; session: string; category: string; label: string; archived: boolean }>,
+  tx: SQL, day: string, list: Array<{ provider: string; identity: string; session: string; category: string; label: string | null; archived: boolean }>,
 ): Promise<void> {
   if (list.length === 0) return;
   await tx.unsafe(
     `INSERT INTO gateway_usage_project_recovery_days (day, provider, identity, session_key, category, label, archived, version, evaluated_at)
-     SELECT $1::date, x.provider, x.identity, x.sid, x.category, NULLIF(x.label, ''), x.archived, $7::int, now()
+     SELECT $1::date, x.provider, x.identity, x.sid, x.category, x.label, x.archived, $7::int, now()
      FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $8::boolean[]) AS x(provider, identity, sid, category, label, archived)
      ON CONFLICT (day, provider, identity, session_key) DO UPDATE SET category = EXCLUDED.category, label = EXCLUDED.label, archived = EXCLUDED.archived,
        version = EXCLUDED.version, evaluated_at = EXCLUDED.evaluated_at`,
@@ -418,21 +424,17 @@ async function evaluateDay(ctx: Ctx, day: string, resume: [string, string, strin
       if (ctx.hook !== undefined) await ctx.hook(tx, { budget: ctx.budget, day });
       const evidence = await loadEvidence(tx, g.provider, g.identity, slice, day);
       const apply: Array<{ provider: string; identity: string; session: string; label: string; archived: boolean }> = [];
-      const revise: Array<{ provider: string; identity: string; session: string; label: string }> = [];
-      const verdicts: Array<{ provider: string; identity: string; session: string; category: string; label: string; archived: boolean }> = [];
+      const verdicts: Array<{ provider: string; identity: string; session: string; category: string; label: string | null; archived: boolean }> = [];
       for (const session of slice) {
         const ev = evidence.get(session)!;
         const res = resolveSessionProject(ev, ctx.known);
         if (isRecovered(res.category) && res.label !== undefined) {
           apply.push({ provider: g.provider, identity: g.identity, session, label: res.label, archived: ev.archived });
-          revise.push({ provider: g.provider, identity: g.identity, session, label: res.label });
-        } else if (res.category === "ambiguous_evidence") {
-          revise.push({ provider: g.provider, identity: g.identity, session, label: "" });
         }
-        verdicts.push({ provider: g.provider, identity: g.identity, session, category: res.category, label: res.label ?? "", archived: ev.archived });
+        verdicts.push({ provider: g.provider, identity: g.identity, session, category: res.category, label: res.label ?? null, archived: ev.archived });
       }
       // Own rows first (so a moved label is not caught by the blank-row write), then the blank rows.
-      const revised = await reviseOwn(tx, lo, hi, revise);
+      const revised = await reviseOwn(tx, lo, hi, verdicts);
       const recovered = await applyRecovered(tx, lo, hi, apply);
       totals.codexChanged ||= revised.codexChanged || recovered.codexChanged;
       await writeVerdicts(tx, day, verdicts);
@@ -522,7 +524,7 @@ async function reduceWork(sql: SQL, opts: ProjectRecoveryOptions, current: Ctx["
     // One session at a time still times out: record it. The candidate read leaves a timed-out session-day alone for TIMED_OUT_COOLDOWN_MS,
     // so the cursor moves on and the next pass reads the other sessions. After the cooldown it is tried again.
     const session = current.sessions[0]!;
-    await writeVerdicts(tx, current.day, [{ provider: current.provider, identity: current.identity, session, category: "timed_out", label: "", archived: false }]);
+    await writeVerdicts(tx, current.day, [{ provider: current.provider, identity: current.identity, session, category: "timed_out", label: null, archived: false }]);
   });
 }
 
@@ -627,10 +629,11 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
     if (got[0]?.got !== true) return { reverted: 0, skippedChanged: 0, more: true, minTs: null };
     const out = (await tx.unsafe(
       `WITH t AS MATERIALIZED (
-         SELECT p.historical_key, p.ts, p.label, p.previous_project, p.key_recovered FROM ${PROV} p
+         SELECT p.historical_key, p.ts, p.label, p.previous_project, p.key_recovered, p.previous_session_key, p.session_key FROM ${PROV} p
          WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz ORDER BY p.ts, p.historical_key LIMIT $3::int),
        u AS (
-         UPDATE gateway_usage g SET project = t.previous_project, session_key = CASE WHEN t.key_recovered THEN NULL ELSE g.session_key END
+         UPDATE gateway_usage g SET project = t.previous_project,
+                session_key = CASE WHEN t.key_recovered AND g.session_key = t.session_key THEN t.previous_session_key ELSE g.session_key END
          FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND g.ts >= $1::timestamptz AND g.ts < $2::timestamptz
            AND g.app = 'historical-ingest' AND g.project = t.label
          RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),

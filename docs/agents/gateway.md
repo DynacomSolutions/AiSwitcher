@@ -3044,7 +3044,10 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Diagnostics report `skippedRecords` for affected archive state groups. Existing state rows have no skip count from earlier imports.
 - *Historical spend follow-up (task 23.552).* Recovery version 3 recognises Claude's archived `parent/agent` session references.
   The ledger key must still match its provider, account and any stored session reference. A missing reference still requires archive proof.
-  The recovery pass reads the primary archive path and alternate paths that prove the same identity.
+  The recovery pass rejects Claude records whose primary path contradicts the stored identity. Alternate paths must prove the same identity.
+  When evidence changes or disappears, the pass re-evaluates its own labels and restores the previous values it no longer supports.
+  A failed evidence read rolls back the pass. Migration 0075 preserves exact prior session keys for new writes.
+  Older provenance records whether recovery filled the key and restores NULL in that case.
   It rejects conflicts between the recorded project and working folder, and disables learned folders for raw and encoded archive paths.
   An unpriced Codex project change or rollback invalidates host-history reconciliation in the same transaction.
   Reconcile version 12 reads the Codex evidence under the historical ingest lock and keeps a separate blank share for a matched Bedrock day.
