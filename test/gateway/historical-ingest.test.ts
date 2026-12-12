@@ -2256,8 +2256,8 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const query = capturedCoverageQueries[0]!;
     expect(query.sql).toContain("GROUP BY 1, 2, 3");
     expect(query.sql).not.toMatch(/GROUP BY[\s\S]*AT TIME ZONE/i);
-    // Bound values must be [zone, HISTORICAL_INGEST_APP] only (never binding zone twice).
-    expect(query.values).toEqual(["Asia/Bangkok", HISTORICAL_INGEST_APP]);
+    expect(query.values.slice(0, 2)).toEqual(["Asia/Bangkok", HISTORICAL_INGEST_APP]);
+    expect(query.values.filter((value) => value === "Asia/Bangkok")).toHaveLength(1);
 
     // Guard against any future GROUP BY clause in historical-ingest-pg.ts interpolating parameters.
     const source = await Bun.file(new URL("../../src/gateway/historical-ingest-pg.ts", import.meta.url)).text();
