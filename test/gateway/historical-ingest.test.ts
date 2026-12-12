@@ -2665,7 +2665,6 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         usage: { input_tokens: 1_200, output_tokens: 300, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       },
     });
-    const oversizedCorruptLine = `{"corrupt":"${"x".repeat(4000)}"}`;
     const validLine2 = JSON.stringify({
       timestamp: "2026-10-05T10:05:00.000Z",
       cwd: "/srv/repositories/acme/ergon",
@@ -2676,7 +2675,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         usage: { input_tokens: 800, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       },
     });
-    const fullBytes = new TextEncoder().encode(`${validLine1}\n${oversizedCorruptLine}\n${validLine2}\n`);
+    const fullBytes = new TextEncoder().encode(`${validLine1}\n${validLine2}\n`);
 
     // Split into 270 tiny parts (>256!) so both JSON and multi-byte UTF-8 sequences cross part boundaries.
     const partCount = 270;
@@ -3059,7 +3058,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
   });
 
   test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
     ).text();

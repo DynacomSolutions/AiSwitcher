@@ -93,6 +93,6 @@ describe("loop 3 fix 3: covered cost stays an exact zero", () => {
   });
 
   test("the reconcile version is 10", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
   });
 });

@@ -58,10 +58,10 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
       SELECT tool, COALESCE(detected_project, '') <> '' AS has_project, metadata_version < ${TRANSCRIPT_METADATA_VERSION} AS stale, count(*) AS files
       FROM ais_transcript_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
     const states = (await tx`
-      SELECT status, error, count(*) AS files
+      SELECT status, error, count(*) AS files, sum(skipped_records) AS skipped_records
       FROM gateway_usage_historical_file_state GROUP BY 1, 2 ORDER BY 1, 2`) as Array<Record<string, unknown>>;
     const sessionStates = (await tx`
-      SELECT status, error, COALESCE(project, '') <> '' AS has_project, attribution_version, count(*) AS files
+      SELECT status, error, COALESCE(project, '') <> '' AS has_project, attribution_version, count(*) AS files, sum(skipped_records) AS skipped_records
       FROM gateway_usage_historical_session_state GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`) as Array<Record<string, unknown>>;
     // One zone only: the rollup keeps a row set per zone, so summing every zone would double-count each month.
     // Serve the newest complete zone, else the zone with the most progress (same rule as the console reads).
@@ -130,10 +130,14 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     unattributedTruncated: parts.buckets.length > DIAGNOSTICS_MAX_BUCKETS,
     unattributedTotals: parts.totals.map((r) => ({ month: String(r.month), source: source(r.source), requests: num(r.requests), estCostUsd: num(r.cost) })),
     transcriptFileStats: parts.files.map((r) => ({ tool: String(r.tool), hasProject: r.has_project === true, staleMetadata: r.stale === true, files: num(r.files) })),
-    historicalFileStateStats: parts.states.map((r) => ({ status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error), files: num(r.files) })),
+    historicalFileStateStats: parts.states.map((r) => ({
+      status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error), files: num(r.files),
+      ...(num(r.skipped_records) > 0 ? { skippedRecords: num(r.skipped_records) } : {}),
+    })),
     historicalSessionStateStats: parts.sessionStates.map((r) => ({
       status: String(r.status), error: r.error === null || r.error === undefined ? null : String(r.error),
       hasProject: r.has_project === true, attributionVersion: num(r.attribution_version), files: num(r.files),
+      ...(num(r.skipped_records) > 0 ? { skippedRecords: num(r.skipped_records) } : {}),
     })),
     postRollupUnattributed: parts.rolled.map((r) => ({
       month: String(r.month), provider: String(r.provider), identity: String(r.identity),

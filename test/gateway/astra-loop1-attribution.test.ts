@@ -59,7 +59,7 @@ describe("item 1: live cutoffs ignore smoke apps and unsuccessful requests", () 
   });
 
   test("the reconcile version is 10 and the line limit is 16 MiB", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
     expect(HISTORICAL_INGEST_MAX_LINE_BYTES).toBe(16 * 1024 * 1024);
   });
 

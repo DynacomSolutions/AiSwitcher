@@ -1,6 +1,8 @@
 import { SQL } from "bun";
 import {
+  historicalIngestLineLimit,
   ingestHistoricalUsageBatch,
+  readHistoricalBedrockIdentities,
   type HistoricalIngestArchive,
   type HistoricalIngestResult,
   type HistoricalSessionArchive,
@@ -13,6 +15,7 @@ import { createRouteGuard, instrumentSql } from "../gateway/pg-instrument.ts";
 import { applicationName, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv, workloadFromEnv } from "../gateway/pg-routes.ts";
 import { readerConfigFromEnv, type ObjectStoreConfig } from "../gateway/transcripts/config.ts";
 import { S3ObjectStore } from "../gateway/transcripts/object-store.ts";
+import { gatewayModeActive, withGatewayStore } from "./gateway-registry.ts";
 
 /** Initial delay after console boot so startup and readiness checks stay fast. */
 export const CONSOLE_HISTORICAL_INGEST_FIRST_MS = 10_000;
@@ -169,6 +172,9 @@ export class ConsoleHistoricalIngestLoop {
     try {
       const res = await this.runBatch();
       this.batches += 1;
+      if (res.partialFiles) {
+        this.warn(`historical-ingest: partial files=${res.partialFiles} skipped oversized records=${res.skippedRecords}`);
+      }
       const backfilled = res.detectedProjectsBackfilled ?? 0;
       const sessionFiles = res.sessionFilesProcessed ?? 0;
       if (res.filesProcessed > 0 || res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0) {
@@ -278,7 +284,14 @@ export function startConsoleHistoricalIngestFromEnv(
   );
 
   const loop = new ConsoleHistoricalIngestLoop({
-    runBatch: () => ingestHistoricalUsageBatch(sql, { archive, sessionsArchive, maxFiles }),
+    runBatch: () => ingestHistoricalUsageBatch(sql, {
+      archive, sessionsArchive, maxFiles,
+      maxLineBytes: historicalIngestLineLimit(env),
+      loadBedrockIdentities: async () => {
+        const deps = { strictReads: true };
+        return (await gatewayModeActive(deps)) ? withGatewayStore(deps, readHistoricalBedrockIdentities) : [];
+      },
+    }),
     runProjectsRollup: () => rollupIncompleteProjectZone(sql),
     close: () => raw.close(),
     firstDelayMs: deps.firstDelayMs,

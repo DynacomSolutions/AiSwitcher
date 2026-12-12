@@ -1,3 +1,4 @@
+import type { Identity } from "../identities/types.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { labelFromRemoteUrl, validProjectLabel } from "../shared/project-label.ts";
 import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
@@ -816,6 +817,7 @@ export interface UnpricedProjectDayTotal {
 export interface ExtractHistoricalHistoryOptions {
   /** Unpriced Codex transcript days that carry a project; used to split unattributed Bedrock host history (`splitBedrockHistoryByProject`). */
   unpricedProjectDays?: readonly UnpricedProjectDayTotal[];
+  bedrockIdentities?: readonly BedrockIdentityNames[];
   /** Already-ingested transcript (`tr:...`) totals to deduct so transcripts keep project attribution without double-counting. */
   transcriptTotals?: readonly HistoricalTranscriptTotal[];
   /** Optional per-`(provider\0identity)` live gateway first instant (ms since epoch) for zone-accurate day cutoffs. */
@@ -1460,7 +1462,7 @@ export function extractHistoricalHistoryEvents(
     }
   }
 
-  return splitBedrockHistoryByProject(out, opts.unpricedProjectDays ?? []);
+  return splitBedrockHistoryByProject(out, opts.unpricedProjectDays ?? [], opts.bedrockIdentities);
 }
 
 /** Largest relative gap between the Bedrock day and the Codex evidence day (`input + output` tokens) that still counts as the same traffic. */
@@ -1468,27 +1470,36 @@ export const BEDROCK_SPLIT_TOKEN_TOLERANCE = 0.05;
 /** Cost precision of a split: finer than a micro-dollar so a split of a priced event loses no cent. */
 const SPLIT_COST_SCALE = 1_000_000_000;
 
-const isDevIdentity = (identity: string): boolean => identity.toLowerCase().endsWith("-dev");
-const isBedrockIdentity = (identity: string): boolean => identity.toLowerCase().includes("bedrock");
+export type BedrockIdentityNames = Pick<Identity, "name" | "aliases">;
+
+/** Maps names and aliases to one registry entry. Conflicting claims cannot prove an alias. */
+function bedrockIdentityOwners(registry: readonly BedrockIdentityNames[]): Map<string, string | null> {
+  const owners = new Map<string, string | null>();
+  for (const { name, aliases } of registry) {
+    for (const label of [name, ...(aliases ?? [])]) {
+      const prior = owners.get(label);
+      owners.set(label, prior === undefined || prior === name ? name : null);
+    }
+  }
+  return owners;
+}
 
 /**
- * Attributes unattributed Bedrock host history to projects. Codex ran through the Bedrock route is logged as unpriced Codex
- * transcript rows that carry a project, while the same traffic is priced in `hh:bedrock:...` rows with no project. For each
- * `(bedrock identity, day)` with a positive cost the evidence is one Codex identity that
- *  - is the same identity, or a Bedrock alias with the same `-dev` suffix, and
- *  - has `input + output` tokens within `BEDROCK_SPLIT_TOKEN_TOLERANCE` of the Bedrock day.
- * Exactly one such identity must exist; two or none leave the day as it is. Every event of the day is then split over the
- * projects of that identity by their token share, with largest-remainder rounding, so the sum of every token column and of the
- * cost over the slices equals the original event: nothing is lost and nothing counts twice. Slice keys are `<key>:p:<project>`.
+ * Exact identity evidence has priority. A registered alias can match only when one history identity and one
+ * evidence identity remain for that account and day. A token match alone cannot prove an identity.
  */
-export function splitBedrockHistoryByProject(events: HistoricalUsageEvent[], evidence: readonly UnpricedProjectDayTotal[]): HistoricalUsageEvent[] {
+export function splitBedrockHistoryByProject(
+  events: HistoricalUsageEvent[],
+  evidence: readonly UnpricedProjectDayTotal[],
+  registry: readonly BedrockIdentityNames[] = [],
+): HistoricalUsageEvent[] {
   if (evidence.length === 0) return events;
-  // identity -> day -> project -> tokens
+  // day -> identity -> project -> tokens
   const byDay = new Map<string, Map<string, Map<string, number>>>();
   for (const row of evidence) {
     const project = validProjectLabel(row.project);
     const tokens = nonNegInt(row.tokens);
-    if (!project || tokens <= 0 || !isBedrockIdentity(row.identity)) continue;
+    if (!project || tokens <= 0) continue;
     const days = byDay.get(row.day) ?? new Map<string, Map<string, number>>();
     const projects = days.get(row.identity) ?? new Map<string, number>();
     projects.set(project, (projects.get(project) ?? 0) + tokens);
@@ -1499,28 +1510,43 @@ export function splitBedrockHistoryByProject(events: HistoricalUsageEvent[], evi
 
   const groups = new Map<string, HistoricalUsageEvent[]>();
   for (const e of events) {
-    if (e.provider !== "bedrock" || e.project !== null || !e.historicalKey.startsWith("hh:")) continue;
+    if (e.provider !== "bedrock" || !e.historicalKey.startsWith("hh:")) continue;
     const gk = `${e.identity}\u0000${e.ts.slice(0, 10)}`;
     const list = groups.get(gk) ?? [];
     list.push(e);
     groups.set(gk, list);
   }
+  const owners = bedrockIdentityOwners(registry);
+  const accountDayKey = (owner: string, day: string): string => `${owner}\u0000${day}`;
+  const historyAccounts = new Map<string, number>();
+  for (const key of groups.keys()) {
+    const [identity = "", day = ""] = key.split("\u0000");
+    const owner = owners.get(identity);
+    if (owner == null) continue;
+    const accountKey = accountDayKey(owner, day);
+    historyAccounts.set(accountKey, (historyAccounts.get(accountKey) ?? 0) + 1);
+  }
   const replacements = new Map<HistoricalUsageEvent, HistoricalUsageEvent[]>();
   for (const [gk, group] of groups) {
     const [identity = "", day = ""] = gk.split("\u0000");
-    const cost = group.reduce((sum, e) => sum + (e.estCostUsd !== null && e.estCostUsd > 0 ? e.estCostUsd : 0), 0);
-    if (cost <= 0 || !isBedrockIdentity(identity)) continue;
+    if (group.some((event) => event.project !== null) || !group.some((event) => (event.estCostUsd ?? 0) > 0)) continue;
     const dayTokens = group.reduce((sum, e) => sum + e.inputTokens + e.outputTokens, 0);
     if (dayTokens <= 0) continue;
-    const matches: Array<Map<string, number>> = [];
-    for (const [candidate, projects] of byDay.get(day) ?? []) {
-      if (candidate !== identity && isDevIdentity(candidate) !== isDevIdentity(identity)) continue;
-      let candidateTokens = 0;
-      for (const t of projects.values()) candidateTokens += t;
-      if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) <= BEDROCK_SPLIT_TOKEN_TOLERANCE) matches.push(projects);
+
+    const evidenceForDay = byDay.get(day);
+    if (!evidenceForDay) continue;
+    let projects = evidenceForDay.get(identity);
+    const owner = owners.get(identity);
+    if (!projects && owner != null && historyAccounts.get(accountDayKey(owner, day)) === 1) {
+      const aliases = [...evidenceForDay].filter(([candidate]) => owners.get(candidate) === owner);
+      if (aliases.length === 1) projects = aliases[0]![1];
     }
-    if (matches.length !== 1) continue;
-    const shares = [...matches[0]!].sort((a, b) => a[0].localeCompare(b[0]));
+    if (!projects) continue;
+    let candidateTokens = 0;
+    for (const tokens of projects.values()) candidateTokens += tokens;
+    if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) > BEDROCK_SPLIT_TOKEN_TOLERANCE) continue;
+
+    const shares = [...projects].sort((a, b) => a[0].localeCompare(b[0]));
     const weights = shares.map(([, tokens]) => tokens);
     for (const e of group) {
       const parts = {
