@@ -173,17 +173,24 @@ export function updateView(u: UpdateInfo): { text: string; tone: "ok" | "warn" |
   return { text: "Not checked yet.", tone: "idle", canUpdate: false, canCheck: true };
 }
 
+/** Sends an update request and refreshes at once (the background already shows Checking.../Updating...), then again when it answers. */
+function inProgress(msg: "ais-update-now" | "ais-update-check"): Promise<void> {
+  const done = send(msg);
+  void Promise.resolve().then(refresh);
+  return done.then(refresh);
+}
+
 function updatesCard(u: UpdateInfo): HTMLElement {
   const v = updateView(u);
   const buttons: HTMLElement[] = [];
   if (v.canUpdate) {
     const b = h("button", { type: "button", class: "small primary-small" }, "Update now");
-    b.addEventListener("click", () => void send("ais-update-now").then(refresh));
+    b.addEventListener("click", () => void inProgress("ais-update-now"));
     buttons.push(b);
   }
   if (v.canCheck) {
     const b = h("button", { type: "button", class: "small" }, "Check for updates");
-    b.addEventListener("click", () => void send("ais-update-check").then(refresh));
+    b.addEventListener("click", () => void inProgress("ais-update-check"));
     buttons.push(b);
   }
   const auto = h("input", { type: "checkbox", id: "ais-auto-update" });

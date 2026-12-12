@@ -7,12 +7,22 @@ describe("release tag stamping", () => {
     expect(resolveBuildVersion("0.5.272", "0.5.218")).toBe("0.5.272");
     expect(resolveBuildVersion(undefined, "0.5.218")).toBe("0.5.218");
     expect(resolveBuildVersion("  ", "0.5.218")).toBe("0.5.218");
-    expect(() => resolveBuildVersion("v0.5.272-rc.1", "0.5.218")).toThrow();
+    expect(resolveBuildVersion("v0.5.273-rc.1", "0.5.218")).toBe("0.5.273-rc.1");
+    expect(() => resolveBuildVersion("latest", "0.5.218")).toThrow();
+    expect(() => resolveBuildVersion("v0.5", "0.5.218")).toThrow();
   });
   test("the zip gate catches a stale manifest", () => {
-    expect(manifestMismatch("0.5.272", "v0.5.272")).toBeUndefined();
-    expect(manifestMismatch("0.5.218", "v0.5.272")).toContain("does not match");
-    expect(manifestMismatch("0.5.272", "latest")).toContain("not a stable");
+    expect(manifestMismatch({ version: "0.5.272" }, "v0.5.272")).toBeUndefined();
+    expect(manifestMismatch({ version: "0.5.218" }, "v0.5.272")).toContain("does not match");
+    expect(manifestMismatch({ version: "0.5.272" }, "latest")).toContain("not a vX.Y.Z");
+    // A stable tag never accepts a prerelease manifest.
+    expect(manifestMismatch({ version: "0.5.272", version_name: "0.5.272-rc.1" }, "v0.5.272")).toContain("version_name");
+  });
+  test("a manual prerelease passes only with its own version_name, never a stable zip", () => {
+    expect(manifestMismatch({ version: "0.5.273", version_name: "0.5.273-rc.1" }, "v0.5.273-rc.1")).toBeUndefined();
+    expect(manifestMismatch({ version: "0.5.273" }, "v0.5.273-rc.1")).toContain("version_name");
+    expect(manifestMismatch({ version: "0.5.273", version_name: "0.5.273-rc.2" }, "v0.5.273-rc.1")).toContain("version_name");
+    expect(manifestMismatch({ version: "0.5.272", version_name: "0.5.273-rc.1" }, "v0.5.273-rc.1")).toContain("does not match");
   });
   test("a tagged build stamps the tag and the final zip passes the gate", async () => {
     const root = `${import.meta.dir}/..`;
@@ -27,6 +37,25 @@ describe("release tag stamping", () => {
     expect(await gate("v9.8.7")).toBe(0);
     expect(await gate("v9.8.8")).toBe(1);
     await Bun.spawn(["rm", "-rf", dist, zip]).exited;
+  });
+  test("a prerelease-tagged build stamps version_name; the stable-tag gate rejects it and a stable zip fails the prerelease gate", async () => {
+    const root = `${import.meta.dir}/..`;
+    const build = async (name: string, tag?: string) => {
+      const dist = `${root}/dist/${name}`;
+      const zip = `${root}/dist/${name}.zip`;
+      const env = { ...process.env, ...(tag ? { AIS_EXTENSION_VERSION: tag } : { AIS_EXTENSION_VERSION: "v9.8.9" }) };
+      expect(await Bun.spawn(["bun", "run", "build.ts", dist], { cwd: root, env, stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+      await Bun.spawn(["rm", "-f", zip]).exited;
+      expect(await Bun.spawn(["zip", "-q", "-r", zip, "."], { cwd: dist }).exited).toBe(0);
+      return { dist, zip };
+    };
+    const gate = (zip: string, tag: string) => Bun.spawn(["bun", `${root}/../../scripts/ci/extension-zip-gate.ts`, zip, tag], { stdout: "ignore", stderr: "ignore" }).exited;
+    const pre = await build("pre-test", "v9.8.9-rc.1");
+    const stable = await build("stable-test");
+    expect(await gate(pre.zip, "v9.8.9-rc.1")).toBe(0);
+    expect(await gate(pre.zip, "v9.8.9")).toBe(1);
+    expect(await gate(stable.zip, "v9.8.9-rc.1")).toBe(1);
+    await Bun.spawn(["rm", "-rf", pre.dist, pre.zip, stable.dist, stable.zip]).exited;
   });
 });
 

@@ -147,4 +147,54 @@ describe("extension self-update", () => {
     expect(m.u.info().error).toContain("holds manifest version");
     expect(m.reloads()).toBe(0);
   });
+
+  test("installed newer than latest but running older: reloads, no false install failure", async () => {
+    const m = make({ version: "0.5.218", replies: { update: { ok: true, latest: "0.5.272", installed: "0.5.275", updated: false } } });
+    await m.u.load();
+    await m.u.update();
+    expect(m.u.info().error).toBeUndefined();
+    expect(m.reloads()).toBe(1);
+  });
+
+  test("old helper after 0.5.218 returns the fixed version: exactly one idle reload", async () => {
+    let idle = false;
+    const m = make({ version: "0.5.218", idle: () => idle, replies: { check: { ok: true, latest: "0.5.272", installed: "0.5.272" }, update: { ok: true, latest: "0.5.272", installed: "0.5.272", updated: true } } });
+    await m.u.load();
+    await m.u.update();
+    // A check while the reload waits must not queue a second reload.
+    await m.u.check();
+    m.runLater();
+    expect(m.reloads()).toBe(0);
+    idle = true;
+    m.runLater();
+    m.runLater();
+    expect(m.reloads()).toBe(1);
+    expect(m.u.info().waitingForIdle).toBeUndefined();
+  });
+
+  test("progress is visible while the helper has not answered yet", async () => {
+    let release: (v: unknown) => void = () => {};
+    const gate = new Promise((r) => { release = r; });
+    const u = new Updater({
+      sendNative: () => gate,
+      reload: async () => {},
+      version: "0.5.45",
+      isIdle: () => true,
+      storage: { get: async () => ({}), set: async () => {} },
+    });
+    await u.load();
+    const c = u.check();
+    expect(u.info().checking).toBe(true);
+    release({ ok: true, latest: "0.5.45" });
+    await c;
+    expect(u.info().checking).toBeUndefined();
+    const g2 = new Promise((r) => { release = r; });
+    const u2 = new Updater({ sendNative: () => g2, reload: async () => {}, version: "0.5.45", isIdle: () => true, storage: { get: async () => ({}), set: async () => {} } });
+    await u2.load();
+    const up = u2.update();
+    expect(u2.info().updating).toBe(true);
+    release({ ok: true, latest: "0.5.45" });
+    await up;
+    expect(u2.info().updating).toBeUndefined();
+  });
 });

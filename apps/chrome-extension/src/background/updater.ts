@@ -108,8 +108,9 @@ export class Updater {
       const r = await this.call("update");
       if (!r) return;
       this.state = { ...this.state, latest: r.latest, checkedAt: this.now(), ...(r.installed ? { installed: r.installed } : {}) };
-      // Success only when the files on disk really are the checked release; anything else is shown as an error, never a reload.
-      if (isNewer(r.latest, this.deps.version) && !same(r.installed, r.latest)) {
+      // Success only when the files on disk are the checked release or newer (a newer install, for example from the CLI, is fine
+      // and only needs the reload); anything else is shown as an error, never a reload.
+      if (isNewer(r.latest, this.deps.version) && !same(r.installed, r.latest) && !(r.latest && isNewer(r.installed, r.latest))) {
         this.state.error = `Update to ${r.latest} did not install: the files on disk are ${r.installed ?? "unknown"}.`;
         return;
       }
@@ -120,13 +121,23 @@ export class Updater {
     }
   }
 
+  /** One reload per pending request: a check and an update that both see newer files share one wait. */
+  private reloadPending = false;
+
   private reloadWhenIdle(): void {
+    if (this.reloadPending) return;
+    this.reloadPending = true;
+    this.pollIdle();
+  }
+
+  private pollIdle(): void {
     if (this.deps.isIdle()) {
-      void this.deps.reload();
+      delete this.state.waitingForIdle;
+      void this.deps.reload().catch(() => { this.reloadPending = false; });
       return;
     }
     this.state = { ...this.state, waitingForIdle: true };
-    this.later(() => { delete this.state.waitingForIdle; this.reloadWhenIdle(); }, 2_000);
+    this.later(() => this.pollIdle(), 2_000);
   }
 
   private async call(type: "check" | "update"): Promise<Extract<HostReply, { ok: true }> | undefined> {
