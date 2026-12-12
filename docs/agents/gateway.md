@@ -3026,6 +3026,8 @@ These aggregate differences guide investigation. They do not identify requests o
 Read `/api/usage/projects/retained-sessions` separately from diagnostics. An error indicates unavailable evidence.
 The preview checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.
 Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
+Each unmatched row gives the first failed check in `mismatch`: `prior_blank`, `no_live_candidates`, `request_counts`, `token_counts` or `cost`.
+Sum all rows for each provider and reason. Counts and costs describe the retained movement, including when live counters differ.
 For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
 The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.
 Overview, Models, Projects and Repos use the same projection. Keep source paths on the archive records. A daily aggregate can represent many files.

@@ -223,7 +223,12 @@ if (!url && process.env.CI && !optOut) {
       await db.unsafe(`
         INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, requests, input_tokens, est_cost_usd)
         VALUES ('Asia/Bangkok','2026-09-10','claude','a','cli','fixture/one',4,40,10),
-               ('Asia/Bangkok','2026-09-10','claude','b','cli','fixture/one',1,10,5)`);
+               ('Asia/Bangkok','2026-09-10','claude','b','cli','fixture/one',1,10,5),
+               ('Asia/Bangkok','2026-09-10','claude','c','cli','fixture/one',1,10,6),
+               ('Asia/Bangkok','2026-09-10','claude','d','cli','fixture/one',1,10,7),
+               ('Asia/Bangkok','2026-09-10','claude','e','cli','fixture/one',2,10,8),
+               ('Asia/Bangkok','2026-09-10','claude','f','cli','fixture/one',1,10,9),
+               ('Asia/Bangkok','2026-09-10','claude','f','cli','',1,10,2)`);
       await db.unsafe(`
         INSERT INTO gateway_usage (ts, provider, identity, client, app, session_key, project, input_tokens, output_tokens,
           cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
@@ -234,12 +239,14 @@ if (!url && process.env.CI && !optOut) {
           ('2026-09-10T01:00Z','a','fixture','mixed',NULL,10,3),
           ('2026-09-10T02:00Z','a','fixture',NULL,NULL,10,4),
           ('2026-09-10T02:00Z','b','fixture','foreign',NULL,9,5),
+          ('2026-09-10T02:00Z','c','fixture','foreign',NULL,10,5),
+          ('2026-09-10T02:00Z','e','fixture','foreign',NULL,10,8),
           ('2026-09-01T00:00Z','a','fixture','direct','fixture/one',1,1),
           ('2026-09-01T00:00Z','b','fixture','foreign','fixture/one',1,1),
           ('2026-09-01T00:00Z','a','fixture','mixed','fixture/one',1,1),
           ('2026-09-02T00:00Z','a','other','mixed',NULL,1,1)
         ) AS events(ts,account,app,session,project,inp,cost)`);
-      await db`UPDATE gateway_usage_projects_daily SET project = ''`;
+      await db`UPDATE gateway_usage_projects_daily SET project = '', app = CASE WHEN project = '' THEN 'previous' ELSE 'current' END`;
       expect(await readRetainedSessionPreview(db)).toBeUndefined();
       await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('Asia/Bangkok','2026-09-11',true)`;
       for (let pass = 0; pass < 2; pass++) {
@@ -250,7 +257,11 @@ if (!url && process.env.CI && !optOut) {
           { provider: "claude", reason: "no_session", requests: 1, tokens: 10, estCostUsd: 4 },
           { provider: "claude", reason: "same_session", requests: 1, tokens: 10, estCostUsd: 1 },
           { provider: "claude", reason: "unconfirmed", requests: 1, tokens: 10, estCostUsd: 2 },
-          { provider: "claude", reason: "unmatched_balance", requests: 1, tokens: 10, estCostUsd: 5 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 1, tokens: 10, estCostUsd: 6 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "no_live_candidates", requests: 1, tokens: 10, estCostUsd: 7 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "prior_blank", requests: 1, tokens: 10, estCostUsd: 9 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "request_counts", requests: 2, tokens: 10, estCostUsd: 8 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "token_counts", requests: 1, tokens: 10, estCostUsd: 5 },
         ]);
       }
     });
