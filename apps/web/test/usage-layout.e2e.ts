@@ -196,7 +196,7 @@ let runDir = "";
 let shortTmp = "";
 let chrome: ReturnType<typeof Bun.spawn> | undefined;
 let cdp: Cdp | undefined;
-let browserEndpoint = "";
+let browser: playwright.Browser;
 let page: Session;
 let base = "";
 let statusDelay = 0;
@@ -314,12 +314,13 @@ beforeAll(async () => {
     chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
     `--user-data-dir=${join(runDir, "profile")}`, "--remote-debugging-port=0", "about:blank",
   ], { stdout: "ignore", stderr: Bun.file(join(runDir, "chromium.log")), env: { ...process.env, TMPDIR: shortTmp } });
-  browserEndpoint = await waitFor("DevToolsActivePort", 45_000, async () => {
+  const browserEndpoint = await waitFor("DevToolsActivePort", 45_000, async () => {
     const f = Bun.file(join(runDir, "profile", "DevToolsActivePort"));
     if (!(await f.exists())) return undefined;
     const [p, path] = (await f.text()).trim().split("\n");
     return p && path ? `ws://127.0.0.1:${p}${path}` : undefined;
   });
+  browser = await playwright.chromium.connectOverCDP(browserEndpoint);
   cdp = await Cdp.connect(browserEndpoint);
   const { targetInfos } = await cdp.send<{ targetInfos: { targetId: string; type: string }[] }>("Target.getTargets");
   const tab = targetInfos.find(t => t.type === "page");
@@ -333,6 +334,7 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
+  await browser?.close();
   try { cdp?.close(); } catch { /* gone */ }
   if (chrome) { chrome.kill(); await chrome.exited; }
   if (server) await server.stop(true);
@@ -358,7 +360,6 @@ const ROUTES: { path: string; needs: string[] }[] = [
 
 describe("Usage comparisons", () => {
   test("Projects opens imported session and account pages on demand at desktop and phone widths", async () => {
-    const browser = await playwright.chromium.connectOverCDP(browserEndpoint);
     projectSessionsFixture = true;
     try {
       for (const width of [1440, 390]) {
@@ -413,12 +414,10 @@ describe("Usage comparisons", () => {
       }
     } finally {
       projectSessionsFixture = false;
-      await browser.close();
     }
   }, 45_000);
 
   test("Overview fits the SubQ counter note on mobile and desktop", async () => {
-    const browser = await playwright.chromium.connectOverCDP(browserEndpoint);
     showCounterEvidence = true;
     try {
       for (const width of [390, 1440]) {
@@ -477,7 +476,6 @@ describe("Usage comparisons", () => {
       }
     } finally {
       showCounterEvidence = false;
-      await browser.close();
     }
   }, 30_000);
 
