@@ -450,6 +450,10 @@ export interface ProjectsDiagnostics {
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
   /** What the historical project recovery pass found: recovered rows and the categories that stay unresolved. */
   projectRecovery: ProjectRecoveryDiagnostics;
+  /** First retained replacement batch versus current daily balances. No request-level inference. */
+  retainedComparison?: { zone: string; rows: Array<{
+    provider: string; comparison: string; groups: number; previousBlankUsd: number | null; currentBlankUsd: number | null;
+  }> } | null;
   /** Missing on older gateways. Null when the read-only publication check failed. */
   historyPublication?: {
     paused: boolean | null;
@@ -462,6 +466,7 @@ export interface ProjectsDiagnostics {
       activeRows: number;
       uncoveredRows: number;
       uncoveredAccounts: number;
+      gaps?: Array<{ provider: string; reason: string; rows: number }>;
       snapshotZones: number;
       bedrockEvidence: { pricedAccountDays: number; matchedAccountDays: number } | null;
     };

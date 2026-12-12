@@ -77,16 +77,18 @@ function snapshotKey(key: string, provider: string, identity: string) {
 
 type CoverageRow = Pick<Projection, "historical_key" | "provider" | "identity" | "model" | "project">;
 
-function covers(source: Coverage, row: CoverageRow): boolean {
+function coverageGap(source: Coverage | undefined, row: CoverageRow) {
+  if (!source) return "account";
   const key = snapshotKey(row.historical_key, row.provider, row.identity);
-  if (!key) return false;
+  if (!key) return "key";
   const { prefix, day, suffix } = key;
   const model = prefix === "hh:" ? "" : `:${row.model ?? ""}`;
   const project = row.project ? `:p:${row.project}` : "";
-  if (suffix !== `${model}${project}`) return false;
+  if (suffix !== `${model}${project}`) return "suffix";
   const daily = source.daily.get(day);
-  if (prefix !== "hh:models:" && daily && (daily.has(null) || daily.has(row.model))) return true;
-  return source.modelSpans.get(row.model)?.some(({ first, last }) => day >= first && day <= last) ?? false;
+  if (prefix !== "hh:models:" && daily && (daily.has(null) || daily.has(row.model))) return null;
+  if (source.modelSpans.get(row.model)?.some(({ first, last }) => day >= first && day <= last)) return null;
+  return prefix === "hh:models:" ? "modelSpan" : daily ? "model" : "day";
 }
 
 async function compressedRanges(tx: SQL): Promise<Array<{ start: number; end: number }>> {
@@ -213,16 +215,22 @@ export async function inspectSnapshotCoverage(tx: SQL, source: readonly UsageHis
     FROM gateway_usage
     WHERE historical_active AND app = ${HISTORICAL_INGEST_APP} AND historical_key LIKE 'hh:%'`) as CoverageRow[];
   const missing = new Set<string>();
+  const gaps = new Map<string, { provider: string; reason: string; rows: number }>();
   let uncoveredRows = 0;
   for (const row of rows) {
     const key = accountKey(row.provider, row.identity);
     const account = accounts.get(key);
-    if (account && covers(account, row)) continue;
+    const reason = coverageGap(account, row);
+    if (!reason) continue;
+    const group = JSON.stringify([row.provider, reason]);
+    const gap = gaps.get(group) ?? { provider: row.provider, reason, rows: 0 };
+    gap.rows++;
+    gaps.set(group, gap);
     missing.add(key);
     uncoveredRows++;
   }
   return {
-    activeRows: rows.length, uncoveredRows, uncoveredAccounts: missing.size,
+    activeRows: rows.length, uncoveredRows, uncoveredAccounts: missing.size, gaps: [...gaps.values()],
     snapshotZones: new Set(source.map(row => row.zone || "UTC")).size,
   };
 }
@@ -260,7 +268,7 @@ export async function publishHistoricalRepair(
       if (row.historical_active) blocked.add(key);
       continue;
     }
-    if (editedAttribution(row) || inCompressedRange(row.ts) || (row.historical_active && !covers(data, row))) blocked.add(key);
+    if (editedAttribution(row) || inCompressedRange(row.ts) || (row.historical_active && coverageGap(data, row) !== null)) blocked.add(key);
     byEvent.set(eventKey(row.ts, row.historical_key), row);
   }
 

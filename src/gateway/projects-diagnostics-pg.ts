@@ -21,6 +21,50 @@ const SOURCE_SQL = `CASE
   WHEN u.app = 'historical-ingest' AND u.historical_key LIKE 'hh:%' THEN 'hh'
   ELSE 'live' END`;
 
+// The journal contains replaced rows only. Never assemble a fictitious snapshot from different
+// replacement batches. Compare the first batch per group with the same group in the current report.
+export const RETAINED_PROJECT_COMPARISON_SQL = `
+WITH versions AS (
+  SELECT h.replaced_at, r.*,
+    min(h.replaced_at) OVER (PARTITION BY r.day, r.provider, r.identity, r.client) AS first_change
+  FROM gateway_usage_projects_history h
+  CROSS JOIN LATERAL jsonb_populate_record(NULL::gateway_usage_projects_daily, h.prior_row) r
+  WHERE h.prior_row->>'zone' = $1
+), combined AS (
+  SELECT true AS prior, day, provider, identity, client, project, requests, unpriced_requests,
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
+  FROM versions WHERE replaced_at = first_change
+  UNION ALL
+  SELECT false, day, provider, identity, client, project, requests, unpriced_requests,
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
+  FROM gateway_usage_projects_daily WHERE zone = $1
+), totals AS (
+  SELECT prior, day, provider, identity, client,
+    ARRAY[sum(requests), sum(unpriced_requests), sum(input_tokens), sum(output_tokens),
+          sum(cache_read_tokens), sum(cache_write_tokens)] AS counters,
+    round(sum(est_cost_usd::numeric), 6) AS cost,
+    coalesce(sum(est_cost_usd::numeric) FILTER (WHERE project = ''), 0) AS blank
+  FROM combined GROUP BY prior, day, provider, identity, client
+), compared AS (
+  SELECT provider, a.blank AS previous_blank, b.blank AS current_blank,
+    CASE WHEN a.day IS NULL THEN 'current_only' WHEN b.day IS NULL THEN 'retained_only'
+         WHEN a.counters = b.counters AND a.cost = b.cost THEN 'balanced' ELSE 'different' END AS comparison
+  FROM (SELECT * FROM totals WHERE prior) a
+  FULL JOIN (SELECT * FROM totals WHERE NOT prior) b USING (day, provider, identity, client)
+)
+SELECT provider, comparison, count(*)::int AS groups,
+  sum(previous_blank)::float8 AS previous_blank, sum(current_blank)::float8 AS current_blank
+FROM compared GROUP BY provider, comparison ORDER BY provider, comparison`;
+
+export async function compareRetainedProjects(tx: SQL, zone: string) {
+  const rows = await tx.unsafe(RETAINED_PROJECT_COMPARISON_SQL, [zone]);
+  return rows.map((row: Record<string, unknown>) => ({
+    provider: String(row.provider), comparison: String(row.comparison), groups: Number(row.groups),
+    previousBlankUsd: row.previous_blank == null ? null : Number(row.previous_blank),
+    currentBlankUsd: row.current_blank == null ? null : Number(row.current_blank),
+  }));
+}
+
 /** Bounded, read-only counts for finding unattributed usage. Runs in one read-only transaction with a statement timeout. */
 export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()): Promise<ProjectsDiagnostics> {
   const parts = await sql.begin("READ ONLY", async (tx) => {
@@ -91,7 +135,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
              COALESCE(project, '') <> '' AS has_project, count(*) AS files
       FROM ais_session_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
     const projectRecovery = await readProjectRecoveryDiagnostics(tx);
-    return { projectRecovery, buckets, totals, files, states, sessionStates, rolled, rolledTotals, trArchive, sessArchive };
+    return { rollZone, projectRecovery, buckets, totals, files, states, sessionStates, rolled, rolledTotals, trArchive, sessArchive };
   });
 
   // The unpriced list is a diagnostic extra: a timeout on it must never fail the endpoint. It runs in its own transaction (a timeout aborts the one above).
@@ -130,6 +174,18 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   } catch {
     // A failed watermark scan must not hide the ledger counts. Null means unknown.
   }
+  let retainedComparison: ProjectsDiagnostics["retainedComparison"] = null;
+  const zone = parts.rollZone;
+  if (zone !== null) {
+    try {
+      retainedComparison = await sql.begin("READ ONLY", async tx => {
+        await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+        return { zone, rows: await compareRetainedProjects(tx, zone) };
+      });
+    } catch {
+      // An unavailable journal or timeout cannot turn missing evidence into a zero balance.
+    }
+  }
   const iso = (ms: number): string => new Date(ms).toISOString();
 
   const list: UnattributedBucket[] = parts.buckets.slice(0, DIAGNOSTICS_MAX_BUCKETS).map((r) => ({
@@ -160,6 +216,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     })),
     projectRecovery: parts.projectRecovery,
     historyPublication,
+    retainedComparison,
     unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
       transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),

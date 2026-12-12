@@ -1554,12 +1554,19 @@ object is missing or damaged, or a part failed its length or SHA-256 check (the 
   totals), `historyPublication` (see below), `transcriptFileStats`, `historicalFileStateStats`, `historicalSessionStateStats` (session archive state by status, error, project known and attribution version), `projectRecovery` (the historical recovery pass: `version`, `stateVersion`, `doneThrough`, counts by month, provider and category with `sessionDays`, `rows`, `unpricedRows`, `nonbillableRows`, `tokens` and `estCostUsd` (`recovered`, `ambiguous_evidence`, `parent_uncorroborated`, `no_session_record`, `no_folder_evidence`, `folder_not_attributable`, `no_session_key`, `unsupported_key`, `nonbillable`, `compressed_chunk`, `pending`, `timed_out`, `host_history_only`; the categories of a month add up to its blank or recovered rows), `compression` and `reconciliation` against a live recount; aggregates only), `postRollupUnattributed` (+ monthly totals, from the rolled-up table), `unpricedByProviderModel` (the top 20 `(provider, model)` pairs of rows with tokens and no price, with `requests` and `tokens`: the models still to price), `archiveCoverageByMonth` (transcript and session file counts by month, tool and project known) and `liveCutoffs` (a failed or timed-out cutoff query sets `liveCutoffs.error` and never drops the other parts; live cutoffs ignore `e2e-*` and `smoke-*` apps and
   requests that are not `ok` or have no usage). Both historical state lists report `partial` with error `oversized_record` and a
   `skippedRecords` count when the archive importer found oversized records. They never hold a project name or a secret. `503` without a gateway database.
+  `retainedComparison` compares the first retained replacement batch for each day, provider, identity and client with the current report in the same zone.
+  It groups previous and current unattributed spend by provider and comparison result.
+  `balanced` requires equal requests, unpriced requests, all four token counters and cost to six decimal places.
+  `different`, `retained_only` and `current_only` keep incomplete comparisons visible. A missing side has null spend.
+  The journal records changed rows only. These groups cannot prove an individual request's project or reconstruct a complete earlier report.
+  An unavailable comparison returns null.
   `historyPublication` reports `paused`, `requiredVersion`, `snapshotSources`, `staleSources`, `missingSources` and `blockedAccounts`.
   Stale inputs have no matching published generation, version or watermark, or have blocked accounts.
   Missing sources have published state but no stored input. The batch count includes each blocked account once.
   During a pause, `coverage` reports active historical snapshot rows, uncovered rows and accounts, and the number of snapshot time zones.
+  `coverage.gaps` groups uncovered rows by provider and reason. Reasons include account, key, suffix, day, model and modelSpan.
   With one zone, `coverage.bedrockEvidence` counts priced Bedrock account days and those with a matching direct Codex project split.
-  This comparison uses raw daily snapshots before registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
+  This comparison includes model costs distributed across stored token days. It excludes fallback dates, registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
 - `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
   body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
