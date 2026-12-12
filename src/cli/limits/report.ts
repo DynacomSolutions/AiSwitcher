@@ -255,6 +255,7 @@ function ultraLines(result: ToolLimitResult, now: Date): string[] {
   return [
     `Monthly allowance: ${usage.remainingPercent}% remaining, ${reset ? `resets ${reset}` : "reset time unknown"} (OpenClaw report)`,
     shares ? `Share of usage by model: ${shares}` : "Model usage shares unavailable",
+    `Captured at ${new Date(usage.capturedAt).toISOString()}`,
   ];
 }
 

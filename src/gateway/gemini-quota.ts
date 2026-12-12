@@ -23,8 +23,8 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  * If Google omits a window or its share, the reading describes the gap in `note`.
  */
 
-/** Reason for a Google AI Ultra row with no usable OpenClaw report. */
-export const GEMINI_ULTRA_QUOTA_UNKNOWN = "AIS has no current OpenClaw allowance report for this Google AI Ultra login.";
+/** Reason for an unavailable Google AI Ultra allowance. */
+export const GEMINI_ULTRA_QUOTA_UNKNOWN = "AIS has no supported allowance source that verifies this Google AI Ultra account.";
 
 const READ_TIMEOUT_MS = 10_000;
 /** The most bytes of a refusal body that are read: the rest is cancelled, never buffered. */
@@ -182,7 +182,7 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   if (cred.geminiRoute === "google-ai-plan") {
-    // AIS has no direct usage read for this route. The admin limits response can attach a matching OpenClaw report.
+    // This route requires a supported export bound to the Google account that supplied the allowance.
     return { status: "unavailable", windows: [], quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN, capturedAt };
   }
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });

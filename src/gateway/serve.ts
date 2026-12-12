@@ -50,7 +50,6 @@ import { hoardKvFromEnv, type HoardKvClient } from "./kv-cache.ts";
 import { affinityConfigFromEnv, PoolAffinity } from "./affinity.ts";
 import { readGeminiRevoked } from "../identities/gemini-grant.ts";
 import { withGeminiUsage } from "./gemini-quota.ts";
-import { geminiUltraReports } from "./gemini-ultra-report.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
@@ -1588,7 +1587,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     renewal: () => buildRenewalReport({ tools: GATEWAY_REFRESH_TOOLS, accounts: renewalAccounts, summary: () => refreshBackend.summary?.() ?? Promise.resolve([]), isRevoked: (tool, name, fingerprint) => fingerprint !== undefined && deadLogins.get(`${tool}/${name}`)?.fingerprint === fingerprint, now }),
     ...(homeStore
       ? {
-          geminiUltraReports: geminiUltraReports(homeStore),
           // Host credential sync over HTTP (admin-store.ts): the host never opens a database connection of its own.
           storeAdmin: {
             homeStore,

@@ -548,11 +548,9 @@ filters apply to both sources.
 `tool: "gemini"` (provider `google`) has no wrapper or host registry. For Antigravity, the gateway reads `retrieveUserQuotaSummary`.
 Each Antigravity window carries the 5-hour or weekly usage and reset time for one family of models.
 
-For Google AI Ultra, a gateway administrator can import a matching OpenClaw report with `ais gateway gemini-ultra import --identity=<name>`.
-The console limits result then has `status: "cached"`, a monthly display window and
-`geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
+For Google AI Ultra, the gateway returns `quotaUnknown: true` until a supported source can verify the Google account for its allowance snapshot.
+The console clients support optional `geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }` display data.
 Times inside `geminiUltra` are epoch milliseconds. Each model percentage is its share of total usage so far.
-If the report expires at the reset or after 24 hours, the row returns to `quotaUnknown: true`.
 
 The reset fields are `resetsAt` and `resetsAtMs`.
 `extraUsage.label` carries the Google One AI credit balance from the last answers.

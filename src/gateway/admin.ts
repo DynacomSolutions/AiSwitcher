@@ -1,8 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
-import { bodyLimit } from "hono/body-limit";
-import { bounded } from "./refresh-guard.ts";
-import type { geminiUltraReports, GeminiUltraUsage } from "./gemini-ultra-report.ts";
 import { AppRevokedError, revokedMessage, type GatewayStore } from "./store.ts";
 import { registerBrowserAdmin } from "./browser/admin.ts";
 import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
@@ -111,7 +108,6 @@ export interface AdminDeps {
   sessionsRestore?: SessionsRestoreDeps & { token: string };
   /** One identity's cached subscription usage (GET /limits); absent when the gateway has no usage source. */
   usageFor?(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined>;
-  geminiUltraReports?: ReturnType<typeof geminiUltraReports>;
   /**
    * Forces one account-scoped, read-only usage refresh for an explicit limits recheck. Answers false when no read ran because the
    * identity was read a moment ago or a read was already in flight (the recent reading stands). No answer counts as a read.
@@ -196,7 +192,7 @@ export interface LimitLedgerRow {
 /** An identity that `GET /limits` reads, with its pool membership. */
 type LimitIdentity = { provider: GatewayProvider; identity: string; poolMember: boolean };
 
-export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; geminiUltra?: GeminiUltraUsage; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** Gemini: this login's own gateway traffic over the ledger window. Usage, never a quota. */ ledger?: LimitLedgerRow; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** Gemini: this login's own gateway traffic over the ledger window. Usage, never a quota. */ ledger?: LimitLedgerRow; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -572,32 +568,13 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const { providerBody: storedBody, providerBodyAt: storedBodyAt, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
         const body = provider === "claude" ? redactUsageBody(storedBody) : undefined;
         const noSessionLimit = body !== undefined && bodyHasNoSessionLimit(body) && !(usage?.windows ?? []).some((w) => w.label === "five-hour");
-        const reports = withLedger && provider === "gemini" && usage?.quotaUnknown === true ? deps.geminiUltraReports : undefined;
-        const reportBudget = Math.max(ROW_PHASE_FLOOR_MS, budgetMs - (Date.now() - answerStarted));
-        const readReport = reports && deps.identityState ? bounded(
-          deps.identityState("gemini", identity).then((state) => state === "ok" ? reports.usage(identity, deps.now().getTime()) : undefined),
-          reportBudget,
-          "Google AI Ultra report",
-        ).catch(() => undefined) : undefined;
         const ledger = withLedger && provider === "gemini" ? await geminiLedger(identity) : undefined;
-        const geminiUltra = await readReport;
-        limits[index] = { provider, identity, ...(geminiUltra ? { geminiUltra } : {}), ...(ledger ? { ledger } : {}), ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
+        limits[index] = { provider, identity, ...(ledger ? { ledger } : {}), ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
     await Promise.all(workers);
     return limits.filter((row): row is AdminLimitRow => row !== undefined);
   }
-
-  hono.put("/limits/gemini/:identity/ultra-report", bodyLimit({ maxSize: 32 * 1024 }), async (c) => {
-    if (!deps.geminiUltraReports || !deps.identityState) return err(404, "Google AI Ultra report import is not available");
-    const identity = c.req.param("identity");
-    if (await deps.identityState("gemini", identity) !== "ok") return err(404, "Google AI Ultra login not found");
-    const body: unknown = await c.req.json().catch(() => undefined);
-    const result = await deps.geminiUltraReports.save(identity, body, deps.now().getTime());
-    if (result === "invalid") return err(400, "a recent OpenClaw Google AI Ultra usage snapshot is required");
-    if (result === "mismatch") return err(409, "the OpenClaw Google profile does not match this signed-in Google AI Ultra login");
-    return c.json({ status: result });
-  });
 
   // Live subscription windows of every managed identity, from the same cached usage source the proxy selects on.
   // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.

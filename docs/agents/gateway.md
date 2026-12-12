@@ -680,23 +680,20 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) quota (board row 24.549).** OpenClaw can read Google's monthly allowance with its own authorised sign-in.
-Its status JSON reports the monthly window, reset time and each model's share of usage. The OpenClaw change first appeared in commit
-[`ad8f26e`](https://github.com/openclaw/openclaw/commit/ad8f26e84d1831856b5248aa183919b6559699af).
+**Google AI Ultra (`google-ai-plan`) quota (board row 24.549).** AIS shows "Quota unknown" for this allowance.
+Automatic refresh requires an eligible app's released, supported export of the monthly allowance and its capture time.
+The export must bind the snapshot to the Google subject of the account that supplied it.
+AIS must verify that subject against the current gateway login before it can display the figures.
 
-On a machine with that OpenClaw feature, select the same Google account that is signed in to the AIS identity. Use the default Google OAuth
-profile created by OpenClaw. If needed, pass `--agent <agent>` to scope the OpenClaw usage query to a configured agent.
+OpenClaw added an allowance exporter in [`ad8f26e`](https://github.com/openclaw/openclaw/commit/ad8f26e84d1831856b5248aa183919b6559699af).
+OpenClaw v2026.12.10 and v2026.12.12-beta.1 lack the exporter.
+The unreleased status JSON identifies a mutable local profile name, which cannot prove the Google subject.
+The OpenClaw dependency is a release that exports usage with a verifiable subject from the same Google sign-in.
 
-```sh
-openclaw status --usage --json | ais gateway gemini-ultra import --identity=<name>
-```
-
-The importer sends only the Google profile ID and the parsed usage fields to the authenticated gateway. The gateway matches the profile ID
-`google:<sub>` to the Google subject in the current AIS login. It stores the allowance and a hash of the profile ID in PostgreSQL.
-A different Google account, a revoked or blocked login, or an expired report removes the figures from the limits panel. A report expires at
-its reset or after 24 hours, whichever comes first. The card shows the report time and labels missing reset and model data when needed.
-Without a matching report, the console shows "Quota unknown". The report supplies display data only. Gateway routing, reserve and T3 quota
-continue to use their existing inputs.
+omp v19.5.1 exports the subject from its Google sign-in in JSON.
+Its usage command reads configured endpoints and can use reports from a broker.
+The export does not identify the upstream origin for the allowance.
+A suitable omp export must identify the verified subject and prove that the allowance came directly from Google.
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the
