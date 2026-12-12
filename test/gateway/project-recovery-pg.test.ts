@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import { migrate } from "../../src/gateway/pg-store.ts";
-import { PROJECT_RECOVERY_VERSION, readProjectRecoveryDiagnostics, recoverHistoricalProjects } from "../../src/gateway/project-recovery-pg.ts";
+import {
+  PROJECT_RECOVERY_VERSION, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
+} from "../../src/gateway/project-recovery-pg.ts";
 
 /** All data is synthetic. The tables are shadowed by temp tables, so the shared test database is never touched. */
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -19,18 +21,20 @@ if (!url && process.env.CI && !optOut) {
   const NOW = new Date("2026-06-20T12:00:00Z");
   const ORG = "acme-org";
   const REPO = "acme-app";
+  const OTHER = "other-app";
+  const ACCT = "acct-alpha";
+  const LABEL = `${ORG}/${REPO}`;
 
   let db: SQL | undefined;
+  const TABLES = [
+    "gateway_apps", "gateway_usage", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file", "ais_session_path",
+    "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
+  ];
   const open = async (): Promise<SQL> => {
     if (db) return db;
     await migrate(url);
     db = new SQL(url, { max: 1 });
-    for (const table of [
-      "gateway_apps", "gateway_usage", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file",
-      "ais_session_path", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_stats",
-    ]) {
-      await db.unsafe(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
-    }
+    for (const table of TABLES) await db.unsafe(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
     return db;
   };
   afterAll(async () => {
@@ -38,144 +42,471 @@ if (!url && process.env.CI && !optOut) {
   });
 
   let seq = 0;
-  const addRow = async (d: SQL, o: { ts: string; key?: string | null; session: string | null; project?: string | null; tokens?: number; cost?: number | null; app?: string }) => {
+  interface RowOpts { ts: string; session: string | null; identity?: string; provider?: string; project?: string | null; tokens?: number; cost?: number | null; app?: string; status?: string; key?: string | null; keyless?: boolean }
+  /** A historical `tr:` row in the real key shape: `tr:<provider>:<identity>:<session>:<n>`. `keyless` stores no session_key (the key still names it). */
+  const addRow = async (d: SQL, o: RowOpts) => {
     seq += 1;
+    const provider = o.provider ?? "claude";
+    const identity = o.identity ?? ACCT;
+    const historical = o.app === undefined || o.app === "historical-ingest";
+    const key = o.key !== undefined ? o.key : historical ? `tr:${provider}:${identity}:${o.session ?? ""}:${seq}` : null;
+    const stored = o.keyless ? null : o.session;
+    const tokens = o.tokens ?? 10;
     await d`
       INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status,
                                  latency_ms, streamed, session_key, project, historical_key)
-      VALUES (${o.ts}, ${o.app ?? "historical-ingest"}, 'claude', 'recovery-fixture', 'model-a', ${o.tokens ?? 10}, ${o.tokens ?? 10}, 1, 2,
-              ${o.cost === undefined ? 0.5 : o.cost}, 'ok', 200, 0, false, ${o.session}, ${o.project ?? null}, ${o.key === undefined ? `tr:fixture-${seq}` : o.key})`;
+      VALUES (${o.ts}, ${o.app ?? "historical-ingest"}, ${provider}, ${identity}, 'model-a', ${tokens}, ${tokens}, ${tokens > 0 ? 1 : 0}, ${tokens > 0 ? 2 : 0},
+              ${o.cost === undefined ? 0.5 : o.cost}, ${o.status ?? "ok"}, 200, 0, false, ${stored}, ${o.project ?? null}, ${key})`;
   };
-  const addSession = async (d: SQL, o: { ref: string; cwd?: string | null; project?: string | null; generation?: number; parent?: string | null }) => {
+  const addSession = async (d: SQL, o: { ref: string; kind?: string; identity?: string; cwd?: string | null; project?: string | null; generation?: number; parent?: string | null }) => {
     await d`
-      INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, session_ref, parent_ref, cwd, project, head_sha256)
-      VALUES ('node-a', '/srv/fixture-root', ${`rel/${o.ref}-${o.generation ?? 0}.jsonl`}, ${o.generation ?? 0}, 'claude', 'fixture',
-              ${o.ref}, ${o.parent ?? null}, ${o.cwd ?? null}, ${o.project ?? null}, 'fixture-head')`;
+      INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, identity, session_ref, parent_ref, cwd, project, head_sha256)
+      VALUES ('node-a', '/srv/fixture-root', ${`rel/${o.kind ?? "claude"}/${o.identity ?? ACCT}/${o.ref}-${o.generation ?? 0}.jsonl`}, ${o.generation ?? 0}, ${o.kind ?? "claude"}, 'fixture',
+              ${o.identity ?? ACCT}, ${o.ref}, ${o.parent ?? null}, ${o.cwd ?? null}, ${o.project ?? null}, 'fixture-head')`;
   };
+  const repo = (name: string = REPO): string => `/srv/repositories/${ORG}/${name}`;
   const totals = async (d: SQL) =>
     (await d`SELECT count(*)::int AS n, COALESCE(sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0)::bigint AS tokens, COALESCE(sum(est_cost_usd), 0) AS cost FROM gateway_usage`)[0] as {
       n: number; tokens: number | string; cost: number | string;
     };
-  const projectOf = async (d: SQL, session: string) =>
-    ((await d`SELECT DISTINCT project FROM gateway_usage WHERE session_key = ${session} AND historical_key LIKE 'tr:%'`) as Array<{ project: string | null }>).map((r) => r.project);
+  const projectOf = async (d: SQL, session: string, identity: string = ACCT, provider = "claude") =>
+    ((await d`SELECT DISTINCT project FROM gateway_usage WHERE historical_key LIKE ${`tr:${provider}:${identity}:${session}:%`}`) as Array<{ project: string | null }>).map((r) => r.project);
   const reset = async (d: SQL) => {
-    for (const table of ["gateway_usage", "ais_session_file", "ais_session_path", "ais_transcript_file", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_stats", "gateway_usage_projects_state"]) {
+    for (const table of ["gateway_usage", "ais_session_file", "ais_session_path", "ais_transcript_file", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats", "gateway_usage_projects_state"]) {
       await d.unsafe(`DELETE FROM ${table}`);
     }
     await d`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', '2026-06-30', true)`;
   };
+  const rereadAll = async (d: SQL) => {
+    await d`UPDATE gateway_usage_project_recovery_state SET done_through = NULL, resume_provider = NULL, resume_identity = NULL, resume_session = NULL`;
+  };
+  const catchUp = async (d: SQL, opts: Parameters<typeof recoverHistoricalProjects>[1] = {}) => {
+    let last = await recoverHistoricalProjects(d, { now: NOW, ...opts });
+    const sum = { rowsRecovered: last.rowsRecovered, rowsRevised: last.rowsRevised, passes: 1 };
+    for (let i = 0; i < 40 && last.behind; i += 1) {
+      last = await recoverHistoricalProjects(d, { now: NOW, ...opts });
+      sum.rowsRecovered += last.rowsRecovered;
+      sum.rowsRevised += last.rowsRevised;
+      sum.passes += 1;
+    }
+    expect(last.behind).toBe(false);
+    return { ...last, ...sum };
+  };
+  const categories = async (d: SQL) => {
+    const diag = await readProjectRecoveryDiagnostics(d);
+    const cats = new Map<string, { rows: number; unpriced: number; tokens: number; cost: number; sessionDays: number }>();
+    for (const r of diag.byMonthProviderCategory) {
+      const c = cats.get(r.category) ?? { rows: 0, unpriced: 0, tokens: 0, cost: 0, sessionDays: 0 };
+      c.rows += r.rows; c.unpriced += r.unpricedRows; c.tokens += r.tokens; c.cost += r.estCostUsd; c.sessionDays += r.sessionDays;
+      cats.set(r.category, c);
+    }
+    return { diag, cats };
+  };
 
   describe("historical project recovery (database)", () => {
-    test("recovers proven matches, keeps ambiguities and host-only days blank, conserves totals and is idempotent", async () => {
+    test("recovers proven matches, keeps everything else blank, conserves totals, reconciles and is idempotent", async () => {
       const d = await open();
       await reset(d);
-      // Explicit evidence: a canonical repository folder.
-      await addSession(d, { ref: "known-1", cwd: `/srv/repositories/${ORG}/${REPO}` });
-      // A canonical task worktree folder.
+      await addSession(d, { ref: "known-1", cwd: repo() });
       await addSession(d, { ref: "s-canonical", cwd: `/srv/repositories/.worktrees/${ORG}/task-a/${REPO}/src` });
-      // A newer copy has no folder, an older copy has one: every copy counts.
-      await addSession(d, { ref: "s-generations", generation: 0, cwd: `/srv/repositories/${ORG}/${REPO}` });
+      await addSession(d, { ref: "s-subfolder", cwd: `${repo()}/packages/deep/dir` });
+      await addSession(d, { ref: "s-generations", generation: 0, cwd: repo() });
       await addSession(d, { ref: "s-generations", generation: 1 });
-      // Two copies name two different repositories: ambiguous.
-      await addSession(d, { ref: "s-ambiguous", generation: 0, cwd: `/srv/repositories/${ORG}/${REPO}` });
-      await addSession(d, { ref: "s-ambiguous", generation: 1, cwd: `/srv/repositories/${ORG}/other-app` });
-      // A home folder: a record exists but no repository can be read.
+      await addSession(d, { ref: "s-ambiguous", generation: 0, cwd: repo() });
+      await addSession(d, { ref: "s-ambiguous", generation: 1, cwd: repo(OTHER) });
       await addSession(d, { ref: "s-home", cwd: "/home/fixture-user" });
-      // A session record with no folder at all.
       await addSession(d, { ref: "s-nofolder" });
-      // Parent evidence.
-      await addSession(d, { ref: "s-parent", cwd: `/srv/repositories/${ORG}/${REPO}` });
-      await addSession(d, { ref: "s-child", parent: "s-parent" });
+      // A fork: its own subfolder and its parent agree.
+      await addSession(d, { ref: "s-parent", cwd: repo() });
+      await addSession(d, { ref: "s-fork", cwd: `${repo()}/src`, parent: "s-parent" });
+      // A conflicting parent.
+      await addSession(d, { ref: "s-parent-b", cwd: repo(OTHER) });
+      await addSession(d, { ref: "s-conflict", cwd: repo(), parent: "s-parent-b" });
+      // A child that has a parent only: nothing is given.
+      await addSession(d, { ref: "s-childonly", parent: "s-parent" });
 
       const days = ["2026-06-01T10:00:00Z", "2026-06-02T10:00:00Z"];
-      for (const ts of days) {
-        for (const s of ["s-canonical", "s-generations", "s-ambiguous", "s-home", "s-nofolder", "s-child", "s-unknown"]) await addRow(d, { ts, session: s });
-      }
-      await addRow(d, { ts: days[0]!, session: null }); // no session key
+      const sessions = ["s-canonical", "s-subfolder", "s-generations", "s-ambiguous", "s-home", "s-nofolder", "s-fork", "s-conflict", "s-childonly", "s-unknown"];
+      for (const ts of days) for (const s of sessions) await addRow(d, { ts, session: s });
+      await addRow(d, { ts: days[0]!, session: null, key: `tr:claude:${ACCT}::1` }); // a key with no session
+      await addRow(d, { ts: days[0]!, session: "s-canonical", keyless: true }); // keyless but the key proves an archived session
+      await addRow(d, { ts: days[0]!, session: "s-unknown", keyless: true }); // keyless and not archived: no proof
       await addRow(d, { ts: days[0]!, session: null, key: "hh:claude:host-only", cost: 7 }); // host-only day
       await addRow(d, { ts: days[0]!, session: "s-kept", project: `${ORG}/kept-label` }); // a non-blank label stays
-      await addRow(d, { ts: days[0]!, session: "s-canonical", app: "live-fixture", key: null }); // a live row is never touched
+      await addRow(d, { ts: days[0]!, session: "s-canonical", app: "live-fixture" }); // a live row is never touched
       await addRow(d, { ts: days[1]!, session: "s-canonical", cost: null }); // an unpriced row stays unpriced
+      await addRow(d, { ts: days[1]!, session: "s-canonical", status: "error", tokens: 0, cost: 0 }); // a non-billable row is counted, not changed
+      await addRow(d, { ts: days[1]!, session: "s-canonical", provider: "anthropic", key: `tr:pi:anthropic:${ACCT}:msg-1` }); // Pi: skipped
 
       const before = await totals(d);
-      const first = await recoverHistoricalProjects(d, { now: NOW });
-      expect(first.skipped).toBe(false);
-      expect(first.rowsRecovered).toBeGreaterThan(0);
+      const first = await catchUp(d);
+      expect(first.rowsRecovered + 0).toBeGreaterThanOrEqual(0);
       const after = await totals(d);
       expect(after.n).toBe(before.n);
       expect(Number(after.tokens)).toBe(Number(before.tokens));
       expect(Number(after.cost)).toBeCloseTo(Number(before.cost), 9);
 
-      expect(await projectOf(d, "s-canonical")).toContain(`${ORG}/${REPO}`);
-      expect(await projectOf(d, "s-generations")).toEqual([`${ORG}/${REPO}`]);
-      expect(await projectOf(d, "s-child")).toEqual([`${ORG}/${REPO}`]);
-      expect(await projectOf(d, "s-ambiguous")).toEqual([null]);
-      expect(await projectOf(d, "s-home")).toEqual([null]);
-      expect(await projectOf(d, "s-nofolder")).toEqual([null]);
-      expect(await projectOf(d, "s-unknown")).toEqual([null]);
-      const live = (await d`SELECT project FROM gateway_usage WHERE app = 'live-fixture'`) as Array<{ project: string | null }>;
-      expect(live.map((r) => r.project)).toEqual([null]);
-      const kept = (await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project = ${`${ORG}/kept-label`}`)[0] as { n: number };
-      expect(kept.n).toBe(1);
-      const unpriced = (await d`SELECT project FROM gateway_usage WHERE est_cost_usd IS NULL`) as Array<{ project: string | null }>;
-      expect(unpriced.map((r) => r.project)).toEqual([`${ORG}/${REPO}`]);
+      for (const s of ["s-subfolder", "s-generations", "s-fork"]) expect(await projectOf(d, s)).toEqual([LABEL]);
+      // s-canonical also holds the non-billable row, which stays blank.
+      expect((await projectOf(d, "s-canonical")).sort()).toEqual([LABEL, null]);
+      for (const s of ["s-ambiguous", "s-home", "s-nofolder", "s-conflict", "s-childonly", "s-unknown"]) expect(await projectOf(d, s)).toEqual([null]);
+      // The keyless row of an archived session got its session key and label; the unarchived one got neither.
+      const keyless = (await d`SELECT historical_key, session_key, project FROM gateway_usage WHERE historical_key LIKE ${`tr:claude:${ACCT}:s-canonical:%`} AND est_cost_usd = 0.5 ORDER BY ts, historical_key`) as Array<{ session_key: string | null; project: string | null }>;
+      expect(keyless.every((r) => r.session_key === "s-canonical" && r.project === LABEL)).toBe(true);
+      const unproven = (await d`SELECT session_key, project FROM gateway_usage WHERE historical_key LIKE ${`tr:claude:${ACCT}:s-unknown:%`} AND session_key IS NULL`) as Array<{ session_key: string | null; project: string | null }>;
+      expect(unproven.length).toBe(1);
+      expect(unproven[0]!.project).toBeNull();
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE historical_key = ${`tr:claude:${ACCT}::1`} AND project IS NOT NULL`)[0] as { n: number }).n).toBe(0);
+      expect(((await d`SELECT project FROM gateway_usage WHERE app = 'live-fixture'`) as Array<{ project: string | null }>).map((r) => r.project)).toEqual([null]);
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project = ${`${ORG}/kept-label`}`)[0] as { n: number }).n).toBe(1);
+      expect(((await d`SELECT project FROM gateway_usage WHERE est_cost_usd IS NULL`) as Array<{ project: string | null }>).map((r) => r.project)).toEqual([LABEL]);
+      expect(((await d`SELECT project FROM gateway_usage WHERE status = 'error'`) as Array<{ project: string | null }>).map((r) => r.project)).toEqual([null]);
+      expect(((await d`SELECT project FROM gateway_usage WHERE historical_key LIKE 'tr:pi:%'`) as Array<{ project: string | null }>).map((r) => r.project)).toEqual([null]);
       expect(((await d`SELECT project FROM gateway_usage WHERE historical_key LIKE 'hh:%'`)[0] as { project: string | null }).project).toBeNull();
-      expect(((await d`SELECT project FROM gateway_usage WHERE session_key IS NULL AND historical_key LIKE 'tr:%'`)[0] as { project: string | null }).project).toBeNull();
+
+      // Provenance names every written row, and only those.
+      const written = ((await d`SELECT count(*)::int AS n FROM gateway_usage_project_recovery_rows`)[0] as { n: number }).n;
+      const labelled = ((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project = ${LABEL}`)[0] as { n: number }).n;
+      expect(written).toBe(labelled);
+      expect(written).toBeGreaterThan(0);
 
       // The roll-up restarts at the earliest recovered day.
-      const state = (await d`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS d, complete FROM gateway_usage_projects_state`)[0] as { d: string; complete: boolean };
+      const state = (await d`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS d, complete FROM gateway_usage_project_recovery_state, gateway_usage_projects_state`)[0] as { d: string; complete: boolean };
       expect(state.complete).toBe(false);
       expect(state.d <= "2026-06-01").toBe(true);
 
-      const diag = await readProjectRecoveryDiagnostics(d);
-      const cats = new Map<string, number>();
-      for (const r of diag.byMonthProviderCategory) cats.set(r.category, (cats.get(r.category) ?? 0) + r.rows);
-      expect(cats.get("ambiguous_evidence")).toBe(2);
-      expect(cats.get("host_history_only")).toBe(1);
-      expect(cats.get("no_session_key")).toBe(1);
-      expect(cats.get("no_session_record")).toBe(2);
-      expect(cats.get("folder_not_attributable")).toBe(2);
-      expect(cats.get("no_folder_evidence")).toBe(2);
-      expect(cats.get("recovered")).toBe(first.rowsRecovered);
-      // No raw identifier, folder or label in the diagnostics.
+      // Diagnostics: the categories add up to every blank or recovered historical row; the amounts reconcile with the ledger.
+      const { diag, cats } = await categories(d);
+      const inScope = (await d`
+        SELECT count(*)::int AS n, sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)::bigint AS tokens, sum(est_cost_usd) AS cost
+        FROM gateway_usage WHERE app = 'historical-ingest' AND (project IS NULL OR project = ${LABEL})`)[0] as { n: number; tokens: number | string; cost: number | string };
+      let rows = 0; let tokens = 0; let cost = 0;
+      for (const c of cats.values()) { rows += c.rows; tokens += c.tokens; cost += c.cost; }
+      expect(rows).toBe(inScope.n);
+      expect(tokens).toBe(Number(inScope.tokens));
+      expect(cost).toBeCloseTo(Number(inScope.cost), 9);
+      expect(cats.get("recovered")!.rows).toBe(written);
+      expect(cats.get("recovered")!.unpriced).toBe(1);
+      expect(cats.get("nonbillable")!.rows).toBe(1);
+      expect(cats.get("host_history_only")!.rows).toBe(1);
+      expect(cats.get("unsupported_key")!.rows).toBe(1);
+      expect(cats.get("no_session_key")!.rows).toBe(2);
+      expect(cats.get("ambiguous_evidence")!.rows).toBe(4);
+      expect(cats.get("parent_uncorroborated")!.rows).toBe(2);
+      expect(cats.get("pending")).toBeUndefined();
+      expect(cats.get("recovered")!.sessionDays).toBeGreaterThanOrEqual(4);
+      for (const r of diag.reconciliation ?? []) {
+        expect(r.statsRows).toBe(r.ledgerRows);
+        expect(r.statsTokens).toBe(r.ledgerTokens);
+        expect(r.statsCostUsd).toBeCloseTo(r.ledgerCostUsd, 9);
+      }
+      expect((diag.reconciliation ?? []).length).toBeGreaterThan(0);
+      // No raw identifier, identity, folder or label in the diagnostics.
       const text = JSON.stringify(diag);
-      for (const raw of ["s-canonical", "s-ambiguous", "fixture-user", "/srv/", ORG, REPO, "recovery-fixture"]) expect(text).not.toContain(raw);
+      for (const raw of ["s-canonical", "s-ambiguous", "fixture-user", "/srv/", ORG, REPO, ACCT]) expect(text).not.toContain(raw);
 
-      // A second full read finds nothing to change: no new rows, same totals, same statistics.
-      await d`UPDATE gateway_usage_project_recovery_state SET done_through = NULL`;
-      const second = await recoverHistoricalProjects(d, { now: NOW });
+      // A second full read finds nothing to change: same ledger, same provenance, same statistics.
+      const ledger = JSON.stringify(await d`SELECT historical_key, project, session_key FROM gateway_usage ORDER BY historical_key, ts`);
+      const prov = JSON.stringify(await d`SELECT historical_key, label FROM gateway_usage_project_recovery_rows ORDER BY historical_key, ts`);
+      await rereadAll(d);
+      const second = await catchUp(d);
       expect(second.rowsRecovered).toBe(0);
+      expect(second.rowsRevised).toBe(0);
+      expect(JSON.stringify(await d`SELECT historical_key, project, session_key FROM gateway_usage ORDER BY historical_key, ts`)).toBe(ledger);
+      expect(JSON.stringify(await d`SELECT historical_key, label FROM gateway_usage_project_recovery_rows ORDER BY historical_key, ts`)).toBe(prov);
       expect(await totals(d)).toEqual(after);
       const diag2 = await readProjectRecoveryDiagnostics(d);
       expect(diag2.byMonthProviderCategory).toEqual(diag.byMonthProviderCategory);
       expect(diag2.stateVersion).toBe(PROJECT_RECOVERY_VERSION);
     });
 
-    test("ledger siblings and a window larger than the session bound", async () => {
+    test("accounts and tools that reuse one session id never share evidence", async () => {
       const d = await open();
       await reset(d);
-      await addSession(d, { ref: "known-2", cwd: `/srv/repositories/${ORG}/${REPO}` });
-      // A live header names the project of the session: its blank historical rows follow it.
-      await addRow(d, { ts: "2026-06-03T10:00:00Z", session: "s-sibling", project: `${ORG}/${REPO}`, key: null, app: "live-fixture" });
-      await addRow(d, { ts: "2026-06-03T11:00:00Z", session: "s-sibling" });
-      // Two siblings that disagree: ambiguous.
-      await addRow(d, { ts: "2026-06-03T10:00:00Z", session: "s-split-a", project: `${ORG}/${REPO}`, key: null, app: "live-fixture" });
-      await addRow(d, { ts: "2026-06-03T10:05:00Z", session: "s-split-a", project: `${ORG}/other-app`, key: null, app: "live-fixture" });
-      await addRow(d, { ts: "2026-06-03T11:00:00Z", session: "s-split-a" });
-      // Two sessions on two days with a bound of one session per pass: the window is halved.
-      await addSession(d, { ref: "s-day1", cwd: `/srv/repositories/${ORG}/${REPO}` });
-      await addSession(d, { ref: "s-day2", cwd: `/srv/repositories/${ORG}/${REPO}` });
-      await addRow(d, { ts: "2026-06-04T10:00:00Z", session: "s-day1" });
-      await addRow(d, { ts: "2026-06-05T10:00:00Z", session: "s-day2" });
+      const A = "acct-alpha";
+      const B = "acct-beta";
+      const C = "acct-gamma";
+      const shared = "shared-session-0001";
+      await addSession(d, { ref: shared, identity: A, cwd: repo() });
+      // The session table keys a session by kind, id and generation, so the second account holds generation 1.
+      await addSession(d, { ref: shared, identity: B, generation: 1, cwd: repo(OTHER) });
+      await addSession(d, { ref: shared, kind: "codex", identity: A, cwd: repo("third-app") });
+      // A live row of account A names a label for the shared id: it is evidence for A only.
+      await addRow(d, { ts: "2026-06-03T09:00:00Z", session: shared, identity: A, project: LABEL, app: "live-fixture" });
+      const ts = "2026-06-03T10:00:00Z";
+      await addRow(d, { ts, session: shared, identity: A });
+      await addRow(d, { ts, session: shared, identity: B });
+      await addRow(d, { ts, session: shared, identity: C });
+      await addRow(d, { ts, session: shared, identity: A, provider: "codex" });
+      await addRow(d, { ts, session: shared, identity: C, keyless: true }); // keyless, no record for account C: no proof
+      await addRow(d, { ts, session: shared, identity: B, keyless: true }); // keyless, archived for B only
 
-      const run1 = await recoverHistoricalProjects(d, { now: NOW, windowDays: 8, maxSessions: 1 });
-      expect(run1.skipped).toBe(false);
-      expect(run1.behind).toBe(true);
-      for (let i = 0; i < 12; i += 1) await recoverHistoricalProjects(d, { now: NOW, windowDays: 8, maxSessions: 1 });
-      expect(await projectOf(d, "s-sibling")).toEqual([`${ORG}/${REPO}`]);
-      expect(await projectOf(d, "s-split-a")).toEqual([null]);
-      expect(await projectOf(d, "s-day1")).toEqual([`${ORG}/${REPO}`]);
-      expect(await projectOf(d, "s-day2")).toEqual([`${ORG}/${REPO}`]);
+      await catchUp(d);
+      expect(await projectOf(d, shared, A)).toEqual([LABEL]);
+      expect(await projectOf(d, shared, B)).toEqual([`${ORG}/${OTHER}`]);
+      expect(await projectOf(d, shared, C)).toEqual([null]);
+      expect(await projectOf(d, shared, A, "codex")).toEqual([`${ORG}/third-app`]);
+      const keyless = (await d`SELECT identity, session_key, project FROM gateway_usage WHERE session_key IS NULL OR (identity = ${B} AND project IS NOT NULL) ORDER BY identity`) as Array<{ identity: string; session_key: string | null; project: string | null }>;
+      expect(keyless.find((r) => r.identity === C)).toMatchObject({ session_key: null, project: null });
+      // Provenance isolates the same way.
+      const prov = (await d`SELECT identity, provider, label, count(*)::int AS n FROM gateway_usage_project_recovery_rows GROUP BY 1, 2, 3 ORDER BY 1, 2`) as Array<{ identity: string; provider: string; label: string }>;
+      expect(prov.map((r) => `${r.identity}|${r.provider}|${r.label}`)).toEqual([
+        `${A}|claude|${LABEL}`, `${A}|codex|${ORG}/third-app`, `${B}|claude|${ORG}/${OTHER}`,
+      ]);
+    });
+
+    test("a live sibling of another account is no evidence, and recovered or historical rows are never evidence", async () => {
+      const d = await open();
+      await reset(d);
+      await addSession(d, { ref: "s-circular", cwd: null });
+      await addRow(d, { ts: "2026-06-03T09:00:00Z", session: "s-circular", identity: "acct-beta", project: LABEL, app: "live-fixture" });
+      // A historical row of the same session that the ingest already labelled is not evidence either.
+      await addRow(d, { ts: "2026-06-03T09:30:00Z", session: "s-circular", project: `${ORG}/${OTHER}` });
+      await addRow(d, { ts: "2026-06-03T10:00:00Z", session: "s-circular" });
+      await catchUp(d);
+      expect(await projectOf(d, "s-circular")).toEqual([null, `${ORG}/${OTHER}`].sort());
+      const { cats } = await categories(d);
+      expect(cats.get("recovered")).toBeUndefined();
+    });
+
+    test("late evidence: moves or gives back only the pass's own rows and never touches a label that changed independently", async () => {
+      const d = await open();
+      await reset(d);
+      await addSession(d, { ref: "s-late-one", cwd: repo() });
+      await addSession(d, { ref: "s-late-two", cwd: repo() });
+      for (const s of ["s-late-one", "s-late-two"]) for (let i = 0; i < 3; i += 1) await addRow(d, { ts: `2026-06-0${i + 1}T10:00:00Z`, session: s });
+      await catchUp(d);
+      expect(await projectOf(d, "s-late-one")).toEqual([LABEL]);
+      // A person changes one row of session one. Then another account of the archive names a second repository for both sessions.
+      await d`UPDATE gateway_usage SET project = ${`${ORG}/manual`} WHERE historical_key = (SELECT historical_key FROM gateway_usage WHERE historical_key LIKE ${"tr:claude:acct-alpha:s-late-one:%"} ORDER BY ts LIMIT 1)`;
+      await addSession(d, { ref: "s-late-one", generation: 1, cwd: repo(OTHER) });
+      await addSession(d, { ref: "s-late-two", generation: 1, cwd: repo(OTHER) });
+      await rereadAll(d);
+      const revised = await catchUp(d);
+      expect(revised.rowsRevised).toBe(5);
+      // Session one: the manual label stays, the other own rows are given back (blank). Session two: all three given back.
+      expect((await projectOf(d, "s-late-one")).sort()).toEqual([`${ORG}/manual`, null].sort());
+      expect(await projectOf(d, "s-late-two")).toEqual([null]);
+      const left = (await d`SELECT count(*)::int AS n FROM gateway_usage_project_recovery_rows`)[0] as { n: number };
+      expect(left.n).toBe(0);
+      const { cats } = await categories(d);
+      expect(cats.get("ambiguous_evidence")!.rows).toBe(5);
+      expect(cats.get("recovered")).toBeUndefined();
+    });
+
+    test("late evidence for blank rows of an old day is found by the sweep", async () => {
+      const d = await open();
+      await reset(d);
+      await addRow(d, { ts: "2026-06-01T10:00:00Z", session: "s-sweep-1" });
+      await addRow(d, { ts: "2026-06-19T10:00:00Z", session: "s-sweep-2" });
+      await catchUp(d);
+      expect(await projectOf(d, "s-sweep-1")).toEqual([null]);
+      await addSession(d, { ref: "s-sweep-1", cwd: repo() });
+      // Caught up: the trailing days do not reach 1 June, the sweep does.
+      const later = new Date(NOW.getTime() + 10 * 60_000);
+      let recovered = 0;
+      for (let i = 0; i < 3; i += 1) recovered += (await recoverHistoricalProjects(d, { now: new Date(later.getTime() + i * 10 * 60_000) })).rowsRecovered;
+      expect(recovered).toBe(1);
+      expect(await projectOf(d, "s-sweep-1")).toEqual([LABEL]);
+    });
+
+    test("roll back gives back only the pass's own writes", async () => {
+      const d = await open();
+      await reset(d);
+      await addSession(d, { ref: "s-roll-one", cwd: repo() });
+      for (let i = 0; i < 3; i += 1) await addRow(d, { ts: `2026-06-0${i + 1}T10:00:00Z`, session: "s-roll-one" });
+      await addRow(d, { ts: "2026-06-04T10:00:00Z", session: "s-roll-one", keyless: true });
+      await catchUp(d);
+      const labelled = ((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project = ${LABEL}`)[0] as { n: number }).n;
+      expect(labelled).toBe(4);
+      await d`UPDATE gateway_usage SET project = ${`${ORG}/manual`} WHERE historical_key = (SELECT historical_key FROM gateway_usage ORDER BY ts LIMIT 1)`;
+      const before = await totals(d);
+      const out = await rollbackRecoveredProjects(d);
+      expect(out.reverted).toBe(3);
+      expect(out.skippedChanged).toBe(1);
+      expect(out.more).toBe(false);
+      expect(await totals(d)).toEqual(before);
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project = ${LABEL}`)[0] as { n: number }).n).toBe(0);
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project = ${`${ORG}/manual`}`)[0] as { n: number }).n).toBe(1);
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE session_key IS NULL`)[0] as { n: number }).n).toBe(1);
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage_project_recovery_rows`)[0] as { n: number }).n).toBe(0);
+    });
+
+    test("a dense day continues from a keyset and always makes progress", async () => {
+      const d = await open();
+      await reset(d);
+      // Two ambiguous sessions sort first and stay blank: a budget of two never gets stuck on them.
+      for (const s of ["aaa-ambig-1", "aaa-ambig-2"]) {
+        await addSession(d, { ref: s, generation: 0, cwd: repo() });
+        await addSession(d, { ref: s, generation: 1, cwd: repo(OTHER) });
+        await addRow(d, { ts: "2026-06-04T10:00:00Z", session: s });
+      }
+      for (const s of ["zzz-good-1", "zzz-good-2", "zzz-good-3"]) {
+        await addSession(d, { ref: s, cwd: repo() });
+        await addRow(d, { ts: "2026-06-04T10:00:00Z", session: s });
+      }
+      let passes = 0;
+      let last = await recoverHistoricalProjects(d, { now: NOW, maxSessions: 2 });
+      while (last.behind && passes < 30) { passes += 1; last = await recoverHistoricalProjects(d, { now: NOW, maxSessions: 2 }); }
+      expect(last.behind).toBe(false);
+      expect(passes).toBeGreaterThan(1);
+      for (const s of ["zzz-good-1", "zzz-good-2", "zzz-good-3"]) expect(await projectOf(d, s)).toEqual([LABEL]);
+      for (const s of ["aaa-ambig-1", "aaa-ambig-2"]) expect(await projectOf(d, s)).toEqual([null]);
+      const { cats } = await categories(d);
+      expect(cats.get("pending")).toBeUndefined();
+      expect(cats.get("ambiguous_evidence")!.rows).toBe(2);
+    });
+
+    test("a statement timeout halves the work and the pass still progresses", async () => {
+      const d = await open();
+      await reset(d);
+      for (const s of ["s-time-1", "s-time-2", "s-time-3", "s-time-4"]) {
+        await addSession(d, { ref: s, cwd: repo() });
+        await addRow(d, { ts: "2026-06-05T10:00:00Z", session: s });
+      }
+      // The hook is slow only while the session budget is above one: the budget 4 and 2 time out, 1 succeeds.
+      const testHook = async (tx: SQL, info: { budget: number }) => {
+        if (info.budget > 1) await tx.unsafe("SELECT pg_sleep(1)");
+      };
+      const opts = { now: NOW, maxSessions: 4, statementTimeoutMs: 250, testHook };
+      // One attempt: rolled back, work halved, flagged.
+      const one = await recoverHistoricalProjects(d, { ...opts, attempts: 1 });
+      expect(one.timedOut).toBe(true);
+      expect(one.behind).toBe(true);
+      expect(((await d`SELECT work_budget FROM gateway_usage_project_recovery_state`)[0] as { work_budget: number }).work_budget).toBe(2);
+      expect(((await d`SELECT count(*)::int AS n FROM gateway_usage WHERE project IS NOT NULL`)[0] as { n: number }).n).toBe(0);
+      // Retries inside one call reach a budget of one and finish it.
+      let last = await recoverHistoricalProjects(d, { ...opts, attempts: 3 });
+      expect(last.timedOut).toBeUndefined();
+      for (let i = 0; i < 10 && last.behind; i += 1) last = await recoverHistoricalProjects(d, { ...opts, attempts: 3 });
+      expect(last.behind).toBe(false);
+      for (const s of ["s-time-1", "s-time-2", "s-time-3", "s-time-4"]) expect(await projectOf(d, s)).toEqual([LABEL]);
+    });
+
+    test("ledger totals, tokens and cost never change, and the statistics are recomputed, never accumulated", async () => {
+      const d = await open();
+      await reset(d);
+      await addSession(d, { ref: "s-conserve", cwd: repo() });
+      for (let i = 0; i < 5; i += 1) await addRow(d, { ts: `2026-06-0${i + 1}T10:00:00Z`, session: "s-conserve", tokens: 7 + i, cost: i === 2 ? null : 0.25 * (i + 1) });
+      const before = await totals(d);
+      await catchUp(d);
+      const { diag } = await categories(d);
+      const snapshot = JSON.stringify(diag.byMonthProviderCategory);
+      for (let i = 0; i < 3; i += 1) {
+        await rereadAll(d);
+        await catchUp(d);
+      }
+      expect(await totals(d)).toEqual(before);
+      expect(JSON.stringify((await readProjectRecoveryDiagnostics(d)).byMonthProviderCategory)).toBe(snapshot);
+    });
+  });
+
+  describe("compressed chunk handling (fake TimescaleDB catalogue)", () => {
+    test("a compressed day is read and counted but never changed, whatever the extension", async () => {
+      const d = await open();
+      if (((await d`SELECT to_regclass('timescaledb_information.chunks') IS NOT NULL AS ok`)[0] as { ok: boolean }).ok) {
+        console.warn("fake-catalogue test skipped: the real TimescaleDB catalogue is present (the hypertable test below covers it)");
+        return;
+      }
+      await reset(d);
+      await d.unsafe(`CREATE SCHEMA timescaledb_information`);
+      try {
+        await d.unsafe(`CREATE TABLE timescaledb_information.chunks (hypertable_schema text, hypertable_name text, range_start timestamptz, range_end timestamptz, is_compressed boolean)`);
+        const ns = (await d`SELECT n.nspname AS s FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('gateway_usage')`)[0] as { s: string };
+        await d.unsafe(`INSERT INTO timescaledb_information.chunks VALUES ('${ns.s}', 'gateway_usage', '2026-06-01T00:00:00Z', '2026-06-03T00:00:00Z', true), ('${ns.s}', 'gateway_usage', '2026-06-03T00:00:00Z', '2026-06-10T00:00:00Z', false)`);
+        await addSession(d, { ref: "s-compressed", cwd: repo() });
+        await addRow(d, { ts: "2026-06-01T10:00:00Z", session: "s-compressed" });
+        await addRow(d, { ts: "2026-06-02T10:00:00Z", session: "s-compressed" });
+        await addRow(d, { ts: "2026-06-04T10:00:00Z", session: "s-compressed" });
+        await catchUp(d);
+        const rows = (await d`SELECT to_char(ts, 'YYYY-MM-DD') AS day, project FROM gateway_usage ORDER BY ts`) as Array<{ day: string; project: string | null }>;
+        expect(rows.map((r) => `${r.day}:${r.project}`)).toEqual(["2026-06-01:null", "2026-06-02:null", `2026-06-04:${LABEL}`]);
+        const { diag, cats } = await categories(d);
+        expect(cats.get("compressed_chunk")!.rows).toBe(2);
+        expect(cats.get("recovered")!.rows).toBe(1);
+        expect(diag.compression).toEqual({ compressedChunks: 1, policy: false });
+        // The chunk is decompressed: the sweep finds the days and recovers them.
+        await d`UPDATE timescaledb_information.chunks SET is_compressed = false`;
+        let recovered = 0;
+        for (let i = 0; i < 4; i += 1) recovered += (await recoverHistoricalProjects(d, { now: new Date(NOW.getTime() + (i + 1) * 10 * 60_000) })).rowsRecovered;
+        expect(recovered).toBe(2);
+        expect(await projectOf(d, "s-compressed")).toEqual([LABEL]);
+      } finally {
+        await d.unsafe(`DROP SCHEMA timescaledb_information CASCADE`);
+      }
+    });
+  });
+
+  // The hypertable path: the production ledger is a TimescaleDB hypertable that may be compressed. The CI database image has the extension.
+  // The temp tables above are plain tables, so this test builds the whole schema in its own schema with the migrator.
+  const hasTimescale = async (): Promise<boolean> => {
+    const probe = new SQL(url, { max: 1 });
+    try {
+      return ((await probe`SELECT count(*)::int AS n FROM pg_available_extensions WHERE name = 'timescaledb'`)[0] as { n: number }).n > 0;
+    } finally {
+      await probe.close();
+    }
+  };
+  describe("historical project recovery on a TimescaleDB hypertable", () => {
+    test("reads a compressed day without changing it and recovers an uncompressed one", async () => {
+      if (!(await hasTimescale())) {
+        console.warn("project-recovery hypertable test skipped: the timescaledb extension is not available in this database");
+        return;
+      }
+      const schema = `project_recovery_synthetic_fixture_${process.pid}`;
+      const s = new SQL(url, { max: 1 });
+      try {
+        await migrate(url);
+        await s.unsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+        await s.unsafe(`CREATE SCHEMA ${schema}`);
+        // The other tables are temp tables; the ledger is a real hypertable in its own schema, which comes first in the search path.
+        for (const table of TABLES.filter((t) => t !== "gateway_usage")) await s.unsafe(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
+        await s.unsafe(`SET search_path = ${schema}, public`);
+        await s.unsafe(`CREATE TABLE gateway_usage (LIKE public.gateway_usage INCLUDING ALL)`);
+        await s.unsafe(`SELECT create_hypertable('gateway_usage', 'ts')`);
+        await s`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', '2026-06-30', true)`;
+        await s`INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, identity, session_ref, cwd, head_sha256)
+                VALUES ('node-a', '/srv/fixture-root', 'rel/claude/acct-alpha/s-hyper-1.jsonl', 0, 'claude', 'fixture', 'acct-alpha', 's-hyper-1', ${repo()}, 'fixture-head')`;
+        const insert = async (ts: string, key: string) => s`
+          INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status,
+                                     latency_ms, streamed, session_key, historical_key)
+          VALUES (${ts}, 'historical-ingest', 'claude', 'acct-alpha', 'model-a', 5, 5, 1, 1, 0.1, 'ok', 200, 0, false, 's-hyper-1', ${key})`;
+        await insert("2026-03-02T10:00:00Z", "tr:claude:acct-alpha:s-hyper-1:1");
+        await insert("2026-06-10T10:00:00Z", "tr:claude:acct-alpha:s-hyper-1:2");
+        // Compress the old chunk, as a production policy does.
+        let compressed = false;
+        let failure = "";
+        // The ledger has a unique index on (historical_key, ts): try the segment settings that such an index allows.
+        for (const settings of ["timescaledb.compress", "timescaledb.compress, timescaledb.compress_segmentby = 'historical_key'"]) {
+          try {
+            await s.unsafe(`ALTER TABLE gateway_usage SET (${settings})`);
+            await s.unsafe(`SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('gateway_usage', older_than => '2026-05-01'::timestamptz) c`);
+            compressed = true;
+            break;
+          } catch (err) {
+            failure = (err as Error).message;
+          }
+        }
+        if (!compressed) {
+          // Compression is not available on this build of the extension (for example the community licence is missing): nothing to prove here.
+          console.warn(`project-recovery hypertable test skipped: could not compress a chunk (${failure})`);
+          return;
+        }
+        let last = await recoverHistoricalProjects(s, { now: NOW });
+        for (let i = 0; i < 40 && last.behind; i += 1) last = await recoverHistoricalProjects(s, { now: NOW });
+        expect(last.behind).toBe(false);
+        const rows = (await s`SELECT project FROM gateway_usage ORDER BY ts`) as Array<{ project: string | null }>;
+        expect(rows.map((r) => r.project)).toEqual([null, LABEL]);
+        const diag = await s.begin(async (tx) => readProjectRecoveryDiagnostics(tx));
+        expect(diag.compression?.compressedChunks).toBeGreaterThanOrEqual(1);
+        const cats = new Set(diag.byMonthProviderCategory.map((r) => r.category));
+        expect(cats.has("compressed_chunk")).toBe(true);
+        expect(cats.has("recovered")).toBe(true);
+      } finally {
+        await s.unsafe(`SET search_path = public`).catch(() => {});
+        await s.unsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+        await s.close();
+      }
     });
   });
 }

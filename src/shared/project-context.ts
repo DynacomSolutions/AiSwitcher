@@ -125,32 +125,3 @@ export function attachProjectContext<T extends object>(known: T, context: Projec
 export function contextOfKnown(known: unknown): ProjectContext | undefined {
   return known !== null && typeof known === "object" ? ((known as Record<symbol, unknown>)[CONTEXT] as ProjectContext | undefined) : undefined;
 }
-
-/** Folder names that are never a repository name, whatever the owner map says. */
-const GENERIC_FOLDERS = new Set([
-  "apps", "app", "packages", "src", "lib", "libs", "web", "api", "docs", "doc", "test", "tests", "tmp", "temp", "home", "users", "user",
-  "projects", "project", "code", "work", "repos", "repositories", "scripts", "build", "dist", "data", "config", "server", "client",
-  "frontend", "backend", "core", "common", "utils", "shared", "tools", "mods", "image", "images", "infra", "bin", "opt", "srv", "var",
-  "mnt", "media", "storage", "desktop", "documents", "downloads", "workspace", "workspaces", "worktrees", "main", "master",
-]);
-const MIN_UNIQUE_OWNER_NAME = 4;
-
-/**
- * The lowest-confidence folder evidence, used ONLY by the recovery pass and reported under its own category: a working folder that holds
- * one segment equal to a repository name that exactly ONE known owner has (`ProjectContext.repoOwners`, built from explicit sources).
- * It never answers for a root or home folder, a short or generic segment, or a folder with two different matching repositories.
- */
-export function labelFromUniqueOwnerFolder(cwd: string, context: ProjectContext | undefined): string | undefined {
-  if (context === undefined || context.repoOwners.size === 0) return undefined;
-  const parts = segmentsOf(cwd);
-  if (parts === undefined || !usableRoot(parts)) return undefined;
-  const labels = new Set<string>();
-  for (const raw of parts) {
-    const segment = raw.toLowerCase();
-    if (segment.length < MIN_UNIQUE_OWNER_NAME || GENERIC_FOLDERS.has(segment)) continue;
-    const owner = context.repoOwners.get(segment);
-    if (owner !== undefined) labels.add(`${owner}/${segment}`);
-  }
-  if (labels.size !== 1) return undefined;
-  return validProjectLabel([...labels][0], context);
-}

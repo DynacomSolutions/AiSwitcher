@@ -413,7 +413,19 @@ export interface ProjectRecoveryDiagnostics {
   stateVersion: number | null;
   /** The pass has read every UTC day before this one. */
   doneThrough: string | null;
-  byMonthProviderCategory: Array<{ month: string; provider: string; category: string; sessions: number; rows: number; tokens: number; estCostUsd: number }>;
+  /**
+   * Counts of every blank or recovered historical `tr:` and `hh:` row, by month, provider and category. The categories of a month add up to
+   * its rows. `rows` counts priced and unpriced rows, billable or not; `unpricedRows` (no price, so no cost in `estCostUsd`) and
+   * `nonbillableRows` are included in `rows`. `sessionDays` counts distinct sessions per day, so a month adds a session once per day.
+   */
+  byMonthProviderCategory: Array<{ month: string; provider: string; category: string; sessionDays: number; rows: number; unpricedRows: number; nonbillableRows: number; tokens: number; estCostUsd: number }>;
+  /** TimescaleDB compression of the ledger: null when the ledger is not a hypertable. A compressed day is read but never changed. */
+  compression: { compressedChunks: number; policy: boolean } | null;
+  /**
+   * The statistics above against a live recount of the same rows in the ledger, by month, for the days before `doneThrough`. A month
+   * with a difference holds rows that the ingest added after their day was read. Null when the recount timed out.
+   */
+  reconciliation: Array<{ month: string; ledgerRows: number; statsRows: number; ledgerTokens: number; statsTokens: number; ledgerCostUsd: number; statsCostUsd: number }> | null;
 }
 
 /** Read-only counts that show where unattributed usage comes from. Never holds a secret or a project name. */
