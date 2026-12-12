@@ -87,7 +87,7 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("g.provider = k.provider AND g.identity = k.identity AND g.session_key = k.session_key");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("g.ts >= (k.evidence_day - 7)::timestamp AT TIME ZONE 'UTC'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("g.ts < (k.evidence_day + 2)::timestamp AT TIME ZONE 'UTC'");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN ls.project_count = 1 THEN ls.project END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN NOT COALESCE(ap.ambiguous, false) AND ls.project_count = 1 THEN ls.project END");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ap.identity = r.identity AND ap.session_key = r.session_key");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("lower(trim(ga.default_project))");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_identity_day_projects AS (");
@@ -236,7 +236,7 @@ describe("session-based project attribution helpers", () => {
   });
 
   test("archiveProjects marks unresolved repo-scoped archive sessions with project null while leaving org roots open for fallback", async () => {
-    let capturedBySession: Array<{ provider: string; identity: string; session_key: string; project: string | null }> = [];
+    let capturedBySession: Array<{ provider: string; identity: string; session_key: string; project: string | null; ambiguous?: boolean }> = [];
     const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
@@ -250,8 +250,23 @@ describe("session-based project attribution helpers", () => {
     };
     const tx = Object.assign(tag, {
       unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("JOIN ais_session_file f")) {
+          const file = {
+            provider: "claude", identity: "fixture-account", file_identity: "fixture-account", root: "fixture-root",
+            rel_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fwidget/session.jsonl",
+            project: null, cwd: null, pool: null,
+          };
+          return Promise.resolve([
+            { ...file, session_key: "session" },
+            { ...file, session_key: "session" },
+            { ...file, session_key: "foreign-session" },
+            { ...file, session_key: "session", file_identity: "foreign-account", project: "acme/app" },
+            { ...file, session_key: "conflict", rel_path: file.rel_path.replace("session.jsonl", "conflict.jsonl") },
+          ]);
+        }
         if (text.includes("JOIN ais_transcript_file f")) {
           return Promise.resolve([
+            { provider: "claude", identity: "fixture-account", session_key: "conflict", project_key: "_", detected_project: "acme/app" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-known", project_key: "-srv-repositories--worktrees-Acme-task-9-Widget" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project_key: "-srv-repositories--worktrees-Acme-task-9-my-repo" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project_key: "-srv-repositories-acme-app-server" },
@@ -268,6 +283,8 @@ describe("session-based project attribution helpers", () => {
     const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
     await rollupProjectsDaily(sql, { zone: "UTC", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
     expect(capturedBySession).toEqual([
+      { provider: "claude", identity: "fixture-account", session_key: "session", project: "acme/widget" },
+      { provider: "claude", identity: "fixture-account", session_key: "conflict", project: null, ambiguous: true },
       { provider: "claude", identity: "fixture-account", session_key: "sess-known", project: "acme/widget" },
       { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project: null },
       { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project: null },

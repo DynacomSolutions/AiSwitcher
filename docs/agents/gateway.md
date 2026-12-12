@@ -3018,6 +3018,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   `''` ("(no project reported)"), and totals never double-count. Migration `0037_usage_projects_session_backfill.sql` rewinds
   `gateway_usage_projects_state` while keeping existing rows readable until replaced.
 - *Session drilldown evidence.* Exact session evidence matches provider, account and session reference.
+  Claude session paths supply folder evidence only when the path names the same session and the account evidence agrees.
+  Conflicting archive labels block weaker ledger and activity guesses. Duplicate copies contribute one session match.
   Nearby ledger labels and live app evidence use the event's UTC day, the preceding seven days and the following day.
   Report filters and rollup chunk boundaries do not change this window.
   Live rows with a blank project can contradict the app link. A link needs one app and a matching explicit project.

@@ -1,7 +1,8 @@
 import { projectReportDates } from "./project-report-dates.ts";
 import type { SQL } from "bun";
+import { claudeRefsFromPath } from "../cli/sessions/claude-indexer.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
-import { sessionFileMatchesIdentity } from "./historical-ingest.ts";
+import { deriveSessionProjectKey, sessionFileMatchesIdentity } from "./historical-ingest.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -96,7 +97,7 @@ const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
   SELECT DISTINCT provider, identity, session_key, evidence_day
   FROM raw_base WHERE project IS NULL AND session_key IS NOT NULL AND identity NOT IN ('', '-')
 ), archive_projects AS (
-  SELECT x.* FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, identity text, session_key text, project text)
+  SELECT x.* FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, identity text, session_key text, project text, ambiguous boolean)
 ), ledger_session_stats AS (
   SELECT k.provider, k.identity, k.session_key, k.evidence_day,
          min(g.project) AS project, count(DISTINCT g.project) AS project_count
@@ -115,12 +116,12 @@ const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
 ), resolved_primary AS (
   SELECT r.day, r.evidence_day, r.provider, r.identity, r.app, r.client, r.session_key, r.historical_key, r.project AS stored_project,
          (ap.session_key IS NOT NULL OR COALESCE(ls.project_count > 1, false)) AS is_known_session,
-         COALESCE(r.project, ap.project, CASE WHEN ls.project_count = 1 THEN ls.project END) AS exact_project,
+         COALESCE(r.project, ap.project, CASE WHEN NOT COALESCE(ap.ambiguous, false) AND ls.project_count = 1 THEN ls.project END) AS exact_project,
          COALESCE(
            r.project,
            lower(trim(ga.default_project)),
            ap.project,
-           CASE WHEN ls.project_count = 1 THEN ls.project END,
+           CASE WHEN NOT COALESCE(ap.ambiguous, false) AND ls.project_count = 1 THEN ls.project END,
            CASE WHEN ap.session_key IS NULL AND COALESCE(ls.project_count, 0) < 2 AND r.historical_key NOT LIKE 'hh:%' THEN wp.project END
          ) AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
@@ -184,9 +185,9 @@ FROM classified
 GROUP BY day, provider, identity, client, report_project`;
 
 interface SessionKey { provider: string; identity: string; session_key: string }
-interface ArchiveRow extends SessionKey { project_key: string }
+interface ArchiveRow extends SessionKey { project_key: string; detected_project: string | null }
 export function rollupSessionLabel(project: string | null, cwd: string | null, known: Iterable<string>): string | undefined {
-  return project?.trim() ? validProjectLabel(project, contextOfKnown(known)) : cwd ? labelFromCwd(cwd, known) : undefined;
+  return project?.trim() ? validProjectLabel(project, contextOfKnown(known)) : cwd ? labelFromCwd(cwd, known, { learned: false }) : undefined;
 }
 
 interface SessionRecordRow extends SessionKey {
@@ -221,33 +222,46 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
       AND (NULLIF(trim(f.identity), '') IS NULL OR trim(f.identity) = k.identity)
     WHERE NULLIF(trim(f.project), '') IS NOT NULL OR NULLIF(trim(f.cwd), '') IS NOT NULL
-    ORDER BY f.generation DESC`, args) as SessionRecordRow[];
+       OR (f.kind = 'claude' AND NULLIF(f.rel_path, '') IS NOT NULL)`, args) as SessionRecordRow[];
   const bySessionRows = await tx.unsafe(`
-    SELECT DISTINCT ON (k.provider, k.identity, k.session_key) k.*,
-           COALESCE(NULLIF(f.detected_project, ''), NULLIF(f.project_key, '_')) AS project_key
+    SELECT DISTINCT k.*, f.detected_project, f.project_key
     FROM (${missingSessions}) k
     JOIN ais_transcript_file f ON f.tool = k.provider AND f.identity = k.identity AND f.session_id = k.session_key
-    WHERE COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'
-    ORDER BY k.provider, k.identity, k.session_key, (COALESCE(f.detected_project, '') <> '') DESC, f.generation DESC, f.id DESC`, args) as ArchiveRow[];
-  const keyOf = ({ provider, identity, session_key }: SessionKey) => JSON.stringify([provider, identity, session_key]);
-  const bySession: Array<SessionKey & { project: string | null }> = [];
-  const fromSession = new Set<string>();
-  for (const { provider, identity, session_key, file_identity, root, rel_path, pool, project, cwd } of sessionRows) {
-    const key = { provider, identity, session_key };
-    const id = keyOf(key);
-    if (fromSession.has(id) || !sessionFileMatchesIdentity({ kind: provider, identity: file_identity, root, relPath: rel_path, pool }, identity)) continue;
-    const label = rollupSessionLabel(project, cwd, known);
-    if (!label) continue;
-    fromSession.add(id);
-    bySession.push({ ...key, project: label });
+    WHERE COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'`, args) as ArchiveRow[];
+  // A second copy can supply missing evidence or contradict a label. Never multiply a usage row by joining multiple copies.
+  const evidence = new Map<string, { key: SessionKey; labels: Set<string> }>();
+  function observe(key: SessionKey, label: string | undefined, scoped = false) {
+    if (!label && !scoped) return;
+    const id = JSON.stringify([key.provider, key.identity, key.session_key]);
+    let entry = evidence.get(id);
+    if (!entry) {
+      entry = { key, labels: new Set() };
+      evidence.set(id, entry);
+    }
+    if (label) entry.labels.add(label);
   }
-  for (const r of bySessionRows) {
-    if (fromSession.has(keyOf(r))) continue;
-    const project = decodeProjectKey(r.project_key, known);
-    if (project || isRepoScopedProjectKey(r.project_key, known)) {
-      bySession.push({ provider: r.provider, identity: r.identity, session_key: r.session_key, project: project ?? null });
+  function observeFolder(key: SessionKey, folder: string) {
+    if (!folder || folder === "_") return;
+    const label = decodeProjectKey(folder, known, { learned: false });
+    observe(key, label, !label && isRepoScopedProjectKey(folder, known));
+  }
+  for (const { provider, identity, session_key, file_identity, root, rel_path, pool, project, cwd } of sessionRows) {
+    if (!sessionFileMatchesIdentity({ kind: provider, identity: file_identity, root, relPath: rel_path, pool }, identity)) continue;
+    const key = { provider, identity, session_key };
+    observe(key, rollupSessionLabel(project, null, known));
+    observe(key, rollupSessionLabel(null, cwd, known));
+    if (provider === "claude" && rel_path && claudeRefsFromPath(rel_path.replace(/\\/g, "/")).sessionRef === session_key) {
+      observeFolder(key, deriveSessionProjectKey(provider, rel_path));
     }
   }
+  for (const { provider, identity, session_key, detected_project, project_key } of bySessionRows) {
+    const key = { provider, identity, session_key };
+    observe(key, rollupSessionLabel(detected_project, null, known));
+    observeFolder(key, project_key);
+  }
+  const bySession = Array.from(evidence.values(), ({ key, labels }) => ({
+    ...key, project: labels.size === 1 ? [...labels][0] : null, ...(labels.size > 1 ? { ambiguous: true } : {}),
+  }));
   const bucketRows = await tx.unsafe(`
     SELECT DISTINCT provider, identity, date_trunc('hour', ts, 'UTC') AS bucket,
       to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, NULLIF(session_key, '') IS NOT NULL AS keyed

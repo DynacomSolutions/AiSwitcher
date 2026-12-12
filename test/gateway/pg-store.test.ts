@@ -1621,6 +1621,36 @@ if (!url && process.env.CI && !optOut) {
       expect(view.projectDataFrom).toBe(at(1).slice(0, 10));
     });
 
+    test("Claude folder copies agree by account and session or leave the spend visible without a label", async () => {
+      const store = await fresh();
+      const db = new SQL(url as string);
+      const identity = "fixture-path-owner";
+      try {
+        for (const [session, repo, generation] of [
+          ["folder-only", "widget", 0], ["folder-only", "widget", 1],
+          ["conflicting", "widget", 0], ["conflicting", "other", 1],
+        ] as const) {
+          const path = `claude/${identity}/projects/%2Fsrv%2Frepositories%2Facme%2F${repo}/${session}.jsonl`;
+          await db`INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, identity, session_ref, head_sha256)
+            VALUES ('fixture-path-node', 'fixture-root', ${path}, ${generation}, 'claude', 'pod', ${identity}, ${session}, ${"a".repeat(64)})`;
+        }
+        const row = { ...base, ts: at(1), identity, model: "fixture-model", inputTokens: 25, outputTokens: 5, estCostUsd: 1.25 };
+        await store.appendUsage([
+          { ...row, sessionKey: "folder-only" },
+          { ...row, sessionKey: "conflicting", ts: at(1, 4) },
+          { ...row, sessionKey: "conflicting", ts: at(1, 5), project: "acme/other" },
+        ]);
+        const before = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`;
+        await store.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+        const view = (await store.usageProjectsDaily({}, ZONE))!;
+        expect(view.rows.map(r => r.project).sort()).toEqual(["", "acme/other", "acme/widget"]);
+        for (const r of view.rows) expect(r).toMatchObject({ requests: 1, inputTokens: 25, outputTokens: 5, cacheReadTokens: 1, estCostUsd: 1.25 });
+        expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`).toEqual(before);
+      } finally {
+        await db.close();
+      }
+    });
+
     test("restores the project from ais_transcript_file by session id and by account and hour, with the totals unchanged", async () => {
       const s = await fresh();
       const db = new SQL(url as string);
