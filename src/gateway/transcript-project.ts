@@ -365,6 +365,18 @@ export function resolveWindowProjects(
     const list = byProvider.get(b.provider);
     if (!list || list.length === 0) continue;
     const hourEndMs = b.bucketMs + 3_600_000;
+    // A Claude file under another account is never pool evidence. A native
+    // session reference requires a direct match, even within the same hour.
+    if (b.provider === "claude") {
+      if (b.keyed || !b.identity || b.identity === "-") continue;
+      const own = list.filter(a => a.identity === b.identity && overlaps(a, b.bucketMs, hourEndMs));
+      const labels = new Set(own.map(a => a.project));
+      if (labels.size === 1) out.push({
+        provider: b.provider, identity: b.identity, bucket: b.bucketIso, project: own[0]!.project,
+        ...(b.day === undefined ? {} : { day: b.day }), ...(b.keyed === undefined ? {} : { keyed: b.keyed }),
+      });
+      continue;
+    }
     let resolved: string | undefined;
 
     const sameIdHour = list.filter((a) => a.identity === b.identity && overlaps(a, b.bucketMs, hourEndMs));

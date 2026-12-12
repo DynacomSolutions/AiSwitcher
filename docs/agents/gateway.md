@@ -2996,6 +2996,23 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
   held by another replica, zone swap, truncation order, failed requests, DST day) are in `test/gateway/pg-store.test.ts` and need
   `AIS_GATEWAY_TEST_DATABASE_URL`. Cluster config owed (not in this repo): set `AIS_USAGE_DAY_ZONE` on the gateway pods to the console's usage zone.
 
+### Usage authority and recovery
+
+All nodes use the same gateway. Only the gateway owns account logins and published usage.
+A legacy source name describes the origin of an import. It never directs a reader to a node.
+
+1. Import records once. Retain the original bytes, versions, archive paths, account, native session and event references, dates and zone when supplied.
+2. Deduplicate within the provider and account. Use native event evidence. Keep every source copy and exclude superseded versions from current totals.
+3. Treat snapshots as evidence. Never add a snapshot to overlapping events. Preserve uncovered balances even if no session or project is known.
+4. Repair from stored gateway archives only. Never rescan a node, replace originals, invent identifiers or transfer labels between accounts.
+5. Use active `gateway_usage` events for reporting. Keep original timestamps. Derive calendar days in the served zone.
+6. Compare requests, all four token counters, missing prices and known cost by day, provider and account. Include blank projects.
+7. Verify the recovery cursor and monthly reconciliation in `/api/usage/projects/diagnostics`. Rollup completion alone proves neither coverage nor attribution.
+
+Migration `0082` adds model and app to the daily projection. Its deferred trigger saves each replaced or removed row in `gateway_usage_projects_history`.
+An unchanged rebuild creates no extra version. The history table never contributes to report totals.
+Overview, Models, Projects and Repos use the same projection. Keep source paths on the archive records. A daily aggregate can represent many files.
+
 **Project label and the daily project rollup (3 Dec 2026, owner decision: the Usage tabs Projects, Repos and Orgs read the gateway database).**
 The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing depends on the host collector or `ais-usage-snapshot.service`
 (which stays for host CLI use).
@@ -3024,8 +3041,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   advisory lock key (`PROJECTS_ROLLUP_LOCK_KEY`), zone-keyed rows and state (`gateway_usage_projects_daily`, `gateway_usage_projects_state`),
   whole days replaced in one transaction, `statement_timeout` and `lock_timeout` per chunk, a pass that loses the lock reports `skipped` and the
   tick runs again, a zone served only when complete, a chunk that hits the statement timeout is halved and retried (a first backfill cannot stall),
-  and at most 200 distinct projects per provider, account and day are kept (the busiest; the rest count under the empty project). The first
-  project day comes from the rollup rows just written, not from a second scan of the ledger. Only served requests (`status = ok`) count. `est_cost_usd` is the sum of known costs and
+  and all verified projects retain their labels regardless of activity rank. The first
+  project day comes from the rollup rows just written, not from a second scan of the ledger. Count active successful requests and any active row with tokens or cost. `est_cost_usd` is the sum of known costs and
   `unpriced_requests` counts requests with tokens and no price: a missing price is never a zero cost.
   Each chunk checks the PostgreSQL cursor row version before it commits. If a rewind changed that version, the chunk rolls back and the next pass reads the new cursor.
   The ledger scan holds no lock on the cursor row. Zone completion also checks the row version so a concurrent rewind stays incomplete.
@@ -3040,7 +3057,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Nearby ledger labels and live app evidence use the event's UTC day, the preceding seven days and the following day.
   Report filters and rollup chunk boundaries do not change this window.
   Live rows with a blank project can contradict the app link. A link needs one app and a matching explicit project.
-  Keyed rows can use archive activity for their own account. Keyless rows retain the shared-account activity fallback.
+  Claude folder copies must match account and native session. A keyless Claude hour requires one project for the account.
+  The app-day fallback requires a single project on the same account and applies only to rows without a session.
   Migration `0080` rewinds the project rollup. It preserves the ledger and keeps existing daily rows readable during the rebuild.
 - *Transcript archive rule (5 Dec 2026, owner decision: restore from stored data, no new files, no shipper).* Cause of the lost attribution: the project of a
   request without the header came only from `ais_session_file.cwd/project`, which the enrichment loop (`sessions/enrich.ts`) fills OLDEST file first, 128 MiB
@@ -3096,7 +3114,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is
   the first day with a reported or session-attributed project, and the tabs say "Project data starts on <day>".
 - *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway
-  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console reads up to 367 inclusive calendar days through today in the served rollup zone. The admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
+  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console requests all days. One session drilldown covers up to 367 days. The admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
 - *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
   entrypoint are in another repository; `AIS_PROJECT_LABEL` is the optional explicit hook there (the pod override; Codex's own variable is `AIS_PROJECT_HEADER_VALUE`). Tests: `test/gateway/project-ledger.test.ts`,
   the Postgres block "daily project rollup" in `test/gateway/pg-store.test.ts` (needs `AIS_GATEWAY_TEST_DATABASE_URL`), `test/shared/project-label.test.ts`.
@@ -3353,14 +3371,7 @@ Current project rollups and diagnostics count active rows.
   It also stops older transcript writers for providers with an active host projection.
   Older readers lack the active-row filter. Drain all old gateway and console readers, rollup workers and historical ingest writers before resuming.
   Verify that the current registry is readable and that the accepted snapshots cover the active host rows.
-  Then clear the pause in a database transaction under the ingest lock:
-
-  ```sql
-  BEGIN;
-  SELECT pg_advisory_xact_lock(7410160);
-  UPDATE gateway_usage_history_repair_control SET paused = false WHERE id = 1;
-  COMMIT;
-  ```
+  Use a reviewed release step for the transition. Do not change the production database directly.
 
 - The Codex transcript archive uses the first record's `session_meta.id` for the event key, with the filename as a fallback.
   The session archive uses its native reference. Metadata with a different reference supplies no project evidence.

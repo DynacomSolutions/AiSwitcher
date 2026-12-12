@@ -201,6 +201,7 @@ test("HA identity, pool, limits and auth readers use shared rows and redact cred
 test("HA usage carries gateway costs, uses one zone and resolves series selectors", async () => {
   const fake = fixture();
   const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, env: { AIS_CONSOLE_USAGE_ZONE: revision.zone } });
+  fake.payload["/usage/models"] = { models: [{ ...row, estCostUsd: 99 }] };
   const usage = await getJson(server, "/api/usage");
   expect(usage.results[0]).toMatchObject({ identity: { label: member.label }, report: { totalCost: row.estCostUsd } });
   fake.files.push(pricingRow());
@@ -208,15 +209,18 @@ test("HA usage carries gateway costs, uses one zone and resolves series selector
   expect(series.status).toBe(200);
   expect(await series.json()).toMatchObject({
     zone: revision.zone,
+    columns: { cost: [1.25], messages: [2], input: [40], output: [10] },
     counterEvidence: expect.arrayContaining([expect.objectContaining({ observedInputEstimateUsd: 677_937 * 8 / 1_000_000 })]),
   });
   const again = await server.request("/api/usage/series", { headers: { ...headers, "if-none-match": series.headers.get("etag")! } });
   expect(again.status).toBe(304);
   const breakdown = await getJson(server, "/api/usage/breakdown/series?identity=claude.sample-alias&pool=claude.sample-pool");
   expect(breakdown.totals.costUsd).toBe(row.estCostUsd);
-  expect((await getJson(server, "/api/usage/projects")).source).toBe("gateway-ledger");
-  expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/models/daily"))
-    .every(({ url }) => url.searchParams.get("tz") === revision.zone)).toBe(true);
+  expect(await getJson(server, "/api/usage/projects")).toMatchObject({ source: "gateway-ledger",
+    rows: [{ cost: 1.25, messages: 2, input: 40, output: 10, model: row.model, app: row.app }] });
+  expect(fake.calls.some(({ url }) => /usage\/(history|models)/.test(url.pathname))).toBe(false);
+  expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/projects/daily"))
+    .every(({ url }) => url.searchParams.get("by") === "detail")).toBe(true);
 });
 
 test("HA project session drilldown forwards the unattributed project and report filters", async () => {
@@ -337,8 +341,8 @@ for (const [path, upstream] of [
   ["/api/processes", "/apps"],
   ["/api/processes", "/store/files"],
   ["/api/browsers", "/browser/bindings"],
-  ["/api/usage", "/usage/history"],
-  ["/api/usage/series", "/usage/models/daily"],
+  ["/api/usage", "/usage/projects/daily"],
+  ["/api/usage/series", "/usage/projects/daily"],
   ["/api/usage/series", "/store/files/read"],
   ["/api/pools/usage", "/usage/identities"],
   ["/api/usage/breakdown/series", "/usage/tools/revision"],
@@ -372,7 +376,7 @@ test("invalid store envelopes and unreadable registry rows return 503", async ()
   fake.files[0]!.cipher = "SYNTHETIC_FIXTURE-broken-cipher";
   const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
   expect((await server.request("/api/identities", { headers })).status).toBe(503);
-  fake.payload["/usage/models"] = { unrelated: [] };
+  fake.payload["/usage/projects/daily"] = { unrelated: [] };
   expect((await server.request("/api/usage/series", { headers })).status).toBe(503);
 });
 

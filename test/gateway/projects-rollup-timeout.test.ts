@@ -91,7 +91,7 @@ describe("session-based project attribution helpers", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ap.identity = r.identity AND ap.session_key = r.session_key");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("lower(trim(ga.default_project))");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_identity_day_projects AS (");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_day_projects AS (");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("app_day_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("date_trunc('hour', r.ts, 'UTC') AND wp.keyed = (r.session_key IS NOT NULL)");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1', 'i'");
   });
@@ -118,7 +118,7 @@ describe("session-based project attribution helpers", () => {
         if (text.includes("SELECT DISTINCT provider, identity, date_trunc")) {
           return [false, true].map((keyed) => ({ provider: "gemini", identity: "gem-1", day, bucket, keyed }));
         }
-        if (text.includes("INSERT INTO gateway_usage_projects_daily")) capturedByHour = JSON.parse(String(vals[5]));
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) capturedByHour = JSON.parse(String(vals[4]));
         return [];
       },
     });
@@ -232,7 +232,7 @@ describe("session-based project attribution helpers", () => {
   test("repo-scoped and ambiguous session evidence blocks weaker fallbacks", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("(ap.session_key IS NOT NULL OR COALESCE(ls.project_count > 1, false)) AS is_known_session");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN ap.session_key IS NULL AND COALESCE(ls.project_count, 0) < 2");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL THEN adp.project END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL THEN aidp.project END");
   });
 
   test("archiveProjects marks unresolved repo-scoped archive sessions with project null while leaving org roots open for fallback", async () => {
@@ -250,6 +250,11 @@ describe("session-based project attribution helpers", () => {
     };
     const tx = Object.assign(tag, {
       unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("JOIN ais_session_path p")) {
+          const copy = { provider: "claude", identity: "fixture-account", session_key: "copy", root: "archive",
+            rel_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fwidget/copy.jsonl", pool: null };
+          return Promise.resolve([copy, { ...copy, identity: "other" }, { ...copy, session_key: "other" }]);
+        }
         if (text.includes("JOIN ais_session_file f")) {
           const file = {
             provider: "claude", identity: "fixture-account", file_identity: "fixture-account", root: "fixture-root",
@@ -275,7 +280,7 @@ describe("session-based project attribution helpers", () => {
           ]);
         }
         if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
-          capturedBySession = JSON.parse(String(vals[4])) as typeof capturedBySession;
+          capturedBySession = JSON.parse(String(vals[3])) as typeof capturedBySession;
         }
         return Promise.resolve([]);
       },
@@ -285,6 +290,7 @@ describe("session-based project attribution helpers", () => {
     expect(capturedBySession).toEqual([
       { provider: "claude", identity: "fixture-account", session_key: "session", project: "acme/widget" },
       { provider: "claude", identity: "fixture-account", session_key: "conflict", project: null, ambiguous: true },
+      { provider: "claude", identity: "fixture-account", session_key: "copy", project: "acme/widget" },
       { provider: "claude", identity: "fixture-account", session_key: "sess-known", project: "acme/widget" },
       { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project: null },
       { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project: null },

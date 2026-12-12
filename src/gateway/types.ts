@@ -348,6 +348,9 @@ export interface ToolsDailyView extends ToolsRevision {
 
 /** One day of usage of one project for one provider, account and client. `project` is "" for requests that reported none. */
 export interface ProjectsDailyRow {
+  model?: string | null;
+  app?: string;
+  consumer?: string;
   day: string;
   provider: string;
   identity: string;
@@ -367,6 +370,7 @@ export interface ProjectsDailyRow {
 }
 
 export interface ProjectsDailyFilter {
+  detail?: boolean;
   /** Use the bounded console window, in the zone of the report that is served. */
   recentAt?: Date;
   /** Inclusive "YYYY-MM-DD" days in the rollup zone. */

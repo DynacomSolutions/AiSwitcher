@@ -1,3 +1,4 @@
+import { normalizeProjectProvider } from "./usage-projects";
 import { expandSelection, type AccountTree } from "./account-tree";
 import { isReportableModel } from "./model-id";
 import { addDay, periodRange, withinRange, type SinceDays } from "./usage-period";
@@ -63,6 +64,7 @@ export interface UsageState {
 
 /** The cube names a provider by its upstream name. The tree names it by the wrapped tool. */
 const CUBE_PROVIDER: Record<string, string> = {
+  bedrock: "aws-bedrock",
   claude: "anthropic",
   codex: "openai",
   gemini: "google",
@@ -336,4 +338,35 @@ export function filterSources<T extends SourceLike>(results: readonly T[], state
     if (filter.models && filter.models.size > 0 && !r.report?.entries.some((e) => filter.models!.has(e.model))) return false;
     return true;
   });
+}
+
+/** The daily ledger is the common reporting grain. A source snapshot can overlap it and must never be added to it. */
+export function ledgerUsageView(
+  data: import("../types/api").UsageProjectsResponse, state: UsageState, tree: AccountTree, today: string,
+) {
+  const selection = cubeFilter(state, tree, today);
+  const providers = new Set([...selection.providers ?? []].map(normalizeProjectProvider));
+  const selected = data.rows.filter((row) => {
+    const provider = normalizeProjectProvider(row.provider);
+    return (!providers.size || providers.has(provider)) &&
+      (!selection.identities?.size || selection.identities.has(cubeToken(provider + "." + row.identity))) &&
+      (!selection.apps?.size || (row.app !== undefined && selection.apps.has(row.app))) &&
+      (!selection.models?.size || (row.model !== undefined && selection.models.has(row.model))) &&
+      withinRange(row.date, selection);
+  });
+  const rows: CubeRow[] = selected.map((r) => ({
+    provider: CUBE_PROVIDER[normalizeProjectProvider(r.provider)] ?? normalizeProjectProvider(r.provider),
+    identity: r.identity, day: r.date, grain: "day", app: r.app ?? null, pool: null, consumer: null, model: r.model ?? null,
+    source: "gateway", costKind: "estimate", input: r.input, output: r.output, cacheRead: r.cacheRead,
+    cacheWrite: r.cacheWrite, reasoning: 0, messages: r.messages, cost: r.cost,
+  }));
+  const totals = totalsOf(rows);
+  const chart = buildChartData(rows, state.g, state.metric);
+  const view: UsageView = { rows, totals, chart, models: [], noModelLabel: "", modelLeftOut: null,
+    hostModelEstimate: null, appLeftOut: null, undatedLeftOut: null };
+  return {
+    selected, view,
+    unattributed: selected.reduce((sum, r) => sum + (r.project || r.repo ? 0 : r.cost), 0),
+    unpriced: selected.reduce((sum, r) => sum + (r.unpriced ?? 0), 0),
+  };
 }

@@ -183,11 +183,11 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   const files = allFiles.filter(ownIdentity);
   const ids = files.map((f) => f.id);
   const paths = ids.length === 0 ? [] : ((await tx`
-    SELECT file_id::text AS id, root, rel_path FROM ais_session_path WHERE file_id = ANY(${ids}::bigint[])`) as Array<{ id: string; root: string | null; rel_path: string | null }>);
-  const pathsByFile = new Map<string, Array<{ root: string | null; relPath: string | null }>>();
+    SELECT file_id::text AS id, root, rel_path, pool FROM ais_session_path WHERE file_id = ANY(${ids}::bigint[])`) as Array<{ id: string; root: string | null; rel_path: string | null; pool: string | null }>);
+  const pathsByFile = new Map<string, Array<{ root: string | null; relPath: string | null; pool: string | null }>>();
   for (const p of paths) {
     const list = pathsByFile.get(p.id) ?? [];
-    list.push({ root: p.root, relPath: p.rel_path });
+    list.push({ root: p.root, relPath: p.rel_path, pool: p.pool });
     pathsByFile.set(p.id, list);
   }
   const parentRefs = [...new Set(files.map((f) => f.parent_ref?.trim()).filter((v): v is string => typeof v === "string" && v !== ""))];
@@ -206,7 +206,7 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
     const ev = out.get(f.session_ref);
     if (ev === undefined) continue;
     const own = (pathsByFile.get(f.id) ?? []).filter((path) =>
-      ownIdentity({ identity: null, root: path.root, rel_path: path.relPath, pool: null }));
+      ownIdentity({ identity: null, root: path.root, rel_path: path.relPath, pool: path.pool }));
     const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths: [{ root: f.root, relPath: f.rel_path }, ...own] };
     (ev.records as SessionRecordEvidence[]).push(record);
     const ref = f.parent_ref?.trim();

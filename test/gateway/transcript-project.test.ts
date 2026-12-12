@@ -99,6 +99,14 @@ describe("resolveWindowProjects and dominantWeightedProject", () => {
     expect(dominantWeightedProject([{ project: "acme/a", weight: 0 }, { project: "acme/b", weight: 0 }])).toBeUndefined();
   });
 
+  test("Claude hour evidence cannot cross accounts or override a native session", () => {
+    const bucket = { provider: "claude", identity: "a", bucketMs: dayStartMs, bucketIso: new Date(dayStartMs).toISOString(), dayStartMs, dayEndMs };
+    const activity = { provider: "claude", identity: "a", projectKey: "fixture/one", startMs: dayStartMs, endMs: dayStartMs + 1000, weight: 5 };
+    const result = resolveWindowProjects([bucket, { ...bucket, identity: "b" }, { ...bucket, keyed: true }], [activity]);
+    expect(result).toEqual([{ provider: "claude", identity: "a", bucket: bucket.bucketIso, project: "fixture/one" }]);
+    expect(resolveWindowProjects([bucket], [activity, { ...activity, projectKey: "fixture/two", weight: 1 }])).toEqual([]);
+  });
+
   test("attributes rotated Gemini pool identities from shipped transcripts across hour and day windows", () => {
     const hour1 = Date.parse("2026-12-05T10:00:00.000Z");
     const hour2 = Date.parse("2026-12-05T14:00:00.000Z");

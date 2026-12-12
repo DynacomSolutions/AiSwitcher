@@ -160,7 +160,7 @@ function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: 
   }
   const labels = shape === "many" ? PROJECT_LABELS.slice(0, 20) : PROJECT_LABELS;
   const rows: UsageProjectRow[] = labels.map((label, i) => ({
-    path: "", project: label, source: "ledger", provider: "anthropic", identity: IDENTITIES[i % 3]!.name, tool: "claude", date: dayKey(i % 20),
+    path: "", project: label, source: "ledger", model: MODELS[0], app: APPS[i % 2], provider: "anthropic", identity: IDENTITIES[i % 3]!.name, tool: "claude", date: dayKey(i % 20),
     cost: 3 + i, input: 1000 * i, output: 500 * i, cacheRead: 0, cacheWrite: 0, messages: 5, lastMs: NOW - i * 3_600_000,
   } as UsageProjectRow));
   return { rows, generatedAt: iso(0), source: "gateway-ledger", complete: true, projectDataFrom: dayKey(30) };
@@ -369,6 +369,17 @@ describe("Usage comparisons", () => {
           sessionQueries.length = 0;
           const projects = await context.newPage();
           await projects.goto(`${base}/usage/projects?provider=anthropic&since=30`);
+          const overview = await context.newPage();
+          await overview.goto(`${base}/usage?provider=anthropic&since=30`);
+          const coverage = overview.getByTestId("ledger-coverage");
+          await coverage.getByText(/Gateway ledger/).waitFor({ timeout: 10000 });
+          expect(await coverage.innerText()).toContain("$3.00 unattributed");
+          expect(await coverage.innerText()).toContain("1 request without a price");
+          expect(await overview.locator("main").innerText()).toContain("$9.25");
+          await projects.getByTestId("projects-totals").getByText(/Project tabs/).first().waitFor();
+          expect(await projects.getByTestId("projects-totals").innerText()).toContain("$9.25");
+          if (evidence) await overview.screenshot({ path: join(evidence, `ledger-overview-${width}.png`), fullPage: true });
+          await overview.close();
           const trigger = projects.getByRole("button", { name: SESSION_PROJECT });
           await trigger.waitFor();
           expect(sessionQueries).toHaveLength(0);
@@ -479,16 +490,15 @@ describe("Usage comparisons", () => {
     }
   }, 30_000);
 
-  test("the project totals identify the extra Overview filters", async () => {
+  test("project totals use the selected ledger model and app", async () => {
     await setViewport(1440, 900, false);
     await page.send("Page.navigate", { url: `${base}/usage/projects?model=${MODELS[0]}&app=${APPS[0]}` });
     const text = await waitFor("the project comparison", 10_000, async () => {
       const totals = await page.eval<string>('document.querySelector("[data-testid=projects-totals]")?.innerText ?? ""');
-      return totals.includes("Project tabs") && totals.includes("Overview") ? totals : undefined;
+      return totals.includes("Project tabs") ? totals : undefined;
     });
-    expect(text).toContain("Overview (also uses model and app filters)");
-    expect(text).toContain("3,780 requests / messages");
-    expect(text).toContain("150 requests");
+    expect(text).not.toContain("Source estimate");
+    expect(text).toContain("75 requests");
   }, 15_000);
 
   test("Sources shows usage with the labelled console zone fallback", async () => {

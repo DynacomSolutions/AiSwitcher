@@ -116,7 +116,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
   for (const row of view.rows) {
     if (filters.tool !== undefined && row.provider !== filters.tool) continue;
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
-    if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
+    if (!view.ledgerReport && (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row)))) continue;
     const g = groupFor(row.provider, row.identity);
     const provider = g.provider;
     const model = reportableModelOrLabel(row.model);
@@ -140,7 +140,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
   for (const row of view.daily ?? []) {
     if (filters.tool !== undefined && row.provider !== filters.tool) continue;
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
-    if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
+    if (!view.ledgerReport && (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row)))) continue;
     const g = groupFor(row.provider, row.identity);
     g.daily[row.day] = (g.daily[row.day] ?? 0) + row.inputTokens + row.cacheWriteTokens + row.outputTokens;
     addDailyTotals(g.totals, row.day, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.requests, row.estCostUsd);
@@ -517,7 +517,7 @@ export async function mergeGatewayUsage(
     for (const row of added) {
       const file = registries.find((r) => r.cfg.toolName === TOOL_BY_PROVIDER[row.provider])?.file;
       const found = file ? findIdentityByNameOrAlias(file.identities, row.identity.name) : undefined;
-      if (found) row.identity = found;
+      if (found) row.identity = view.ledgerReport ? { ...found, name: row.identity.name } : found;
     }
     added.sort((a, b) => a.provider.localeCompare(b.provider) || a.identity.name.localeCompare(b.identity.name));
     merged.push(...added.map((row) => ({ ...row, ...(row.report ? { report: publicReport(row.report) } : {}) })));

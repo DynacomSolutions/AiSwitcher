@@ -1563,16 +1563,45 @@ if (!url && process.env.CI && !optOut) {
       expect((await s.usageProjectsDaily({}, ZONE))!.zone).toBe(ZONE);
     });
 
-    test("a day keeps its busiest projects only; the rest count under no project and the totals stay exact", async () => {
+    test("all 205 projects keep their labels and their exact totals", async () => {
       const s = await fresh();
       const rows: UsageRow[] = [];
-      for (let i = 0; i < 5; i += 1) for (let n = 0; n <= i; n += 1) rows.push({ ...base, ts: at(1, 3 + n), identity: "m1", model: "ma", inputTokens: 1, outputTokens: 1, estCostUsd: 1, project: `acme/r${i}` });
+      for (let i = 0; i < 205; i += 1) rows.push({ ...base, ts: at(1, 3), identity: "m1", model: "ma", inputTokens: 1, outputTokens: 1, estCostUsd: 1, project: `acme/r${i}` });
       await s.appendUsage(rows);
-      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20, maxProjects: 2 });
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
       const view = (await s.usageProjectsDaily({}, ZONE))!;
-      expect(view.rows.map((r) => [r.project, r.requests]).sort()).toEqual([["", 6], ["acme/r3", 4], ["acme/r4", 5]]);
+      expect(view.rows.map(r => r.project).sort()).toEqual(rows.map(r => r.project!).sort());
+      expect(view.rows.reduce((n, r) => n + r.estCostUsd, 0)).toBe(205);
       expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(rows.length);
       expect(view.projectDataFrom).toBe(at(1).slice(0, 10));
+    });
+
+    test("a daily rewrite retains the previous report and ignores identical retries", async () => {
+      const s = await fresh();
+      const db = new SQL(url as string);
+      const project = "fixture/retained";
+      const history = async () => (await db`
+        SELECT count(*)::int AS n FROM gateway_usage_projects_history WHERE prior_row->>'project' = ${project}
+          AND prior_row->>'model' = 'ma' AND prior_row->>'requests' = '1'`)[0].n;
+      try {
+        const before = await history();
+        const event = { ...base, ts: at(1, 3), identity: "m1", project, model: "ma", inputTokens: 10, outputTokens: 1, estCostUsd: 1 };
+        await s.appendUsage([event]);
+        const refresh = async () => {
+          await db`UPDATE gateway_usage_projects_state SET rolled_through = ${at(1).slice(0, 10)}::date WHERE zone = ${ZONE}`;
+          await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+        };
+        await refresh();
+        await refresh();
+        expect(await history()).toBe(before);
+        await s.appendUsage([{ ...event, ts: at(1, 4) }]);
+        await refresh();
+        await refresh();
+        expect(await history()).toBe(before + 1);
+        expect((await s.usageProjectsDaily({ detail: true }, ZONE))!.rows).toMatchObject([
+          { project, requests: 2, inputTokens: 20, estCostUsd: 2, model: "ma" },
+        ]);
+      } finally { await db.close(); }
     });
 
     test("an empty ledger rolls up nothing and the read answers undefined", async () => {
