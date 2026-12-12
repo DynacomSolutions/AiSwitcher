@@ -7,7 +7,7 @@ import {
   extractHistoricalHistoryEvents,
   extractHistoricalTranscriptEvents,
 } from "../../src/gateway/historical-ingest.ts";
-import { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_SESSION_ATTRIBUTION_VERSION } from "../../src/gateway/historical-ingest-pg.ts";
+import { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_SESSION_ATTRIBUTION_VERSION, storedProjectLabel } from "../../src/gateway/historical-ingest-pg.ts";
 import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
@@ -297,5 +297,16 @@ describe("loop 6 fix B: cost-only residuals and unpriced Codex rows", () => {
     const d = await readProjectsDiagnostics(sql, new Date("2026-12-10T00:00:00Z"));
     expect(d.unpricedByProviderModel).toEqual([{ provider: "codex", model: "gpt-9-synthetic", requests: 3, tokens: 4200 }]);
     expect(texts.some((t) => t.includes("est_cost_usd IS NULL") && t.includes("LIMIT"))).toBe(true);
+  });
+
+  test("storedProjectLabel keeps valid labels when no evidence exists yet, and still rejects junk", () => {
+    const empty = attachProjectContext([] as string[], buildProjectContext({ explicitLabels: [] }));
+    expect(contextOfKnown(empty)?.knownOrgs.size).toBe(0);
+    expect(storedProjectLabel("acme-org/acme-app", empty)).toBe("acme-org/acme-app");
+    expect(storedProjectLabel("12345/library", empty)).toBeUndefined();
+    expect(storedProjectLabel("not a label", empty)).toBeUndefined();
+    expect(storedProjectLabel(null, empty)).toBeUndefined();
+    const known = attachProjectContext([] as string[], buildProjectContext({ explicitLabels: ["acme-org/acme-app"] }));
+    expect(storedProjectLabel("other-org/thing", known)).toBeUndefined();
   });
 });

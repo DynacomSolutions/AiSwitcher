@@ -8,6 +8,9 @@
 
 -- One-time cleanup in one transaction: allow it more time than a normal statement.
 SET LOCAL statement_timeout = 900000;
+-- Wait at most 60 s for an in-flight ingest tick of an older pod, then hold the ingest lock (HISTORICAL_INGEST_LOCK_KEY) until commit.
+SET LOCAL lock_timeout = '60s';
+SELECT pg_advisory_xact_lock(7410160);
 
 CREATE TEMP TABLE loop6_known_orgs (owner_name text PRIMARY KEY) ON COMMIT DROP;
 CREATE TEMP TABLE loop6_explicit_labels (label text PRIMARY KEY) ON COMMIT DROP;

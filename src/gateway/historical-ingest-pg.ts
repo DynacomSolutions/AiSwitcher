@@ -877,10 +877,11 @@ function labelOfSessionRow(row: { project: string | null; cwd: string | null }, 
  * A `project` stored on a session record is an inferred label (older indexers read it from the folder path). It counts only when it is
  * plausible AND its owner is one that an explicit source names, so a folder name that looks like `org/repo` never becomes a project.
  */
-function storedProjectLabel(raw: string | null, known: Iterable<string>): string | undefined {
+export function storedProjectLabel(raw: string | null, known: Iterable<string>): string | undefined {
   const context = contextOfKnown(known);
   const label = validProjectLabel(raw, context);
-  if (label === undefined || context === undefined) return label;
+  // No evidence yet (fresh DB: no live headers, no canonical folders): the plausibility check alone decides.
+  if (label === undefined || context === undefined || context.knownOrgs.size === 0) return label;
   return context.knownOrgs.has(label.split("/")[0]!) ? label : undefined;
 }
 
