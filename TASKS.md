@@ -291,6 +291,7 @@ ETA: 2026-11-28 01:20 ICT
 | 418 | Pod T3 sets T3CODE_THREAD_TITLE for agent sessions | todo | | | 6.415 | | Pods have no T3 database, so the browser label cannot read the thread title.<br>The label reads T3CODE_THREAD_TITLE first when it is set (PR 948). |
 | 419 | AIS Browser: free the tabs of an ended session | done | claude | browser-free-ended-tabs | 6.415 | | https://github.com/DynacomSolutions/AiSwitcher/pull/951 merged 29 Nov, ships in v0.5.134 (extension zip).<br>adopt_tab takes a tab from a session of the same identity that is not live. A live session keeps its tabs.<br>The chat reclaim also matches on the chat id. Three Opus reviews, last one clean. |
 | 406 | Stop agents on the tab when the user cancels Chrome debugging | done | codex | ais-cancel-no-pause | | | https://github.com/DynacomSolutions/AiSwitcher/pull/924<br>672 extension unit tests and 30 Chromium checks passed.<br>Both review findings fixed. |
+| 550 | Reuse T3 browser groups, show root titles and clean up finished agent tabs | in_progress | ais-coordinator | | | 2026-12-12 16:00 ICT | Check concurrent children, reconnects and protected tabs. |
 
 ## 7. Profile-sync watcher CPU on shared hosts
 ETA: 2026-11-15 23:00 ICT
