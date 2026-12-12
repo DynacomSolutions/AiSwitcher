@@ -326,7 +326,7 @@ describe("item 4: attribution diagnostics", () => {
 
     const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
     const headers = { Host: "127.0.0.1:47129" };
-    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], historicalSessionStateStats: [], postRollupUnattributed: [], postRollupUnattributedTotals: [], unpricedByProviderModel: [], archiveCoverageByMonth: { transcriptFiles: [], sessionFiles: [] }, liveCutoffs: { identities: [], pools: [] } };
+    const diagnostics = { generatedAt: "2026-12-10T00:00:00.000Z", unattributedByMonthSource: [], unattributedTruncated: false, unattributedTotals: [], transcriptFileStats: [], historicalFileStateStats: [], historicalSessionStateStats: [], projectRecovery: { version: 1, stateVersion: null, doneThrough: null, byMonthProviderCategory: [] }, postRollupUnattributed: [], postRollupUnattributedTotals: [], unpricedByProviderModel: [], archiveCoverageByMonth: { transcriptFiles: [], sessionFiles: [] }, liveCutoffs: { identities: [], pools: [] } };
     const ok = createApp({ ...base, gatewayProjectsDiagnostics: async () => ({ configured: true, diagnostics }) });
     const okRes = await ok.request("/api/usage/projects/diagnostics", { headers });
     expect(okRes.status).toBe(200);

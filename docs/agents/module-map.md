@@ -425,7 +425,8 @@ src/
                                the Projects, Repos and Orgs tabs likewise: src/gateway/projects-rollup-pg.ts, migration
                                0036_usage_projects_daily.sql, src/server/gateway-projects.ts loader and row mapping;
                                src/gateway/transcript-project.ts archive rule (session id, else account and hour), migration 0042;
-                               src/gateway/project-knowledge-pg.ts explicit-only known labels, migration 0070)
+                               src/gateway/project-knowledge-pg.ts explicit-only known labels, migration 0070;
+                               src/gateway/project-recovery.ts + project-recovery-pg.ts historical blank-row recovery, migration 0074)
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked
