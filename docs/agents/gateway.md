@@ -2997,6 +2997,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   and at most 200 distinct projects per provider, account and day are kept (the busiest; the rest count under the empty project). The first
   project day comes from the rollup rows just written, not from a second scan of the ledger. Only served requests (`status = ok`) count. `est_cost_usd` is the sum of known costs and
   `unpriced_requests` counts requests with tokens and no price: a missing price is never a zero cost.
+  Each chunk checks the PostgreSQL cursor row version before it commits. If a rewind changed that version, the chunk rolls back and the next pass reads the new cursor.
+  The ledger scan holds no lock on the cursor row. Zone completion also checks the row version so a concurrent rewind stays incomplete.
 - *Session fallback.* When a served request carries no `X-AIS-Project` (for example T3 Code threads in cluster pods that call the gateway directly)
   and has a `session_key`, the rollup joins distinct missing `(provider, session_key)` pairs against `ais_session_file` by
   `(kind = provider, session_ref = session_key)` on the newest generation that holds `project` or `cwd` (normalised with the `projectFromCwd`

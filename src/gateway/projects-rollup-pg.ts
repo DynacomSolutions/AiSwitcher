@@ -57,7 +57,7 @@ export interface RollupProjectsResult {
   chunks: number;
   rolledThrough: string | null;
   behind: boolean;
-  /** True when another replica held the lock and this call did nothing (or could not finish the zone). */
+  /** True when contention or a changed cursor prevented a chunk or the zone from completing. */
   skipped: boolean;
 }
 
@@ -363,42 +363,78 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   return { bySession, byHour };
 }
 
-/** Writes the rows of [fromDay, toDay) for one zone and moves its position, in one transaction. False when another replica holds the lock. */
-async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, statementMs: number, lockMs: number, maxProjects: number): Promise<boolean> {
+interface RollupCursor {
+  rolled_through: string;
+  updated_at: Date | string | null;
+  revision: string;
+}
+
+async function readCursor(sql: SQL, zone: string): Promise<RollupCursor | undefined> {
+  const rows = await sql`
+    SELECT to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through, updated_at, xmin::text AS revision
+    FROM gateway_usage_projects_state WHERE zone = ${zone}`;
+  return rows[0] as RollupCursor | undefined;
+}
+
+async function seedCursor(sql: SQL, zone: string, statementMs: number, lockMs: number): Promise<RollupCursor | "busy" | undefined> {
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return false;
-    await tx`SELECT zone FROM gateway_usage_projects_state WHERE zone = ${zone} FOR UPDATE`;
+    if (got[0]?.got !== true) return "busy";
+    // With no cursor row, use the table lock to order the initial ledger read against rewind UPDATEs.
+    await tx`LOCK TABLE gateway_usage_projects_state IN SHARE ROW EXCLUSIVE MODE`;
+    const existing = await readCursor(tx, zone);
+    if (existing) return existing;
+    const rows = await tx`
+      INSERT INTO gateway_usage_projects_state (zone, rolled_through)
+      SELECT ${zone}, (min(ts) AT TIME ZONE ${zone}::text)::date FROM gateway_usage HAVING min(ts) IS NOT NULL
+      RETURNING to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through, updated_at, xmin::text AS revision`;
+    return rows[0] as RollupCursor | undefined;
+  });
+}
+
+const staleCursor = new Error("projects rollup cursor changed");
+
+/** Writes the chunk and advances the same cursor version that planned it. */
+async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, revision: string, statementMs: number, lockMs: number, maxProjects: number): Promise<string | undefined> {
+  return await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return undefined;
+    if ((await readCursor(tx, zone))?.revision !== revision) throw staleCursor;
     const archive = await archiveProjects(tx, zone, fromDay, toDay, sql);
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
     await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, maxProjects, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour)]);
     // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.
     const first = (await tx`SELECT to_char(min(day), 'YYYY-MM-DD') AS day FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date AND project <> ''`)[0] as { day: string | null } | undefined;
     const projectDay = first?.day ?? null;
-    await tx`
-      INSERT INTO gateway_usage_projects_state (zone, rolled_through, project_data_from)
-      VALUES (${zone}, ${toDay}::date, ${projectDay}::date)
-      ON CONFLICT (zone) DO UPDATE SET
-        rolled_through = greatest(gateway_usage_projects_state.rolled_through, EXCLUDED.rolled_through),
-        project_data_from = CASE
-          WHEN gateway_usage_projects_state.project_data_from IS NULL THEN EXCLUDED.project_data_from
-          WHEN EXCLUDED.project_data_from IS NULL THEN gateway_usage_projects_state.project_data_from
-          ELSE least(gateway_usage_projects_state.project_data_from, EXCLUDED.project_data_from) END,
-        updated_at = now()`;
-    return true;
+    // Take the row lock after the scans. Every UPDATE changes xmin, even if it leaves the date unchanged.
+    const rows = await tx`
+      UPDATE gateway_usage_projects_state
+      SET rolled_through = greatest(rolled_through, ${toDay}::date),
+          project_data_from = least(project_data_from, ${projectDay}::date),
+          updated_at = now()
+      WHERE zone = ${zone} AND xmin::text = ${revision}
+      RETURNING xmin::text AS revision`;
+    if (!rows[0]) throw staleCursor;
+    return rows[0].revision as string;
   });
 }
 
 /** Marks the zone complete and removes zones nobody writes any more. False when another replica held the lock: the zone is then NOT complete. */
-async function completeZone(sql: SQL, zone: string, statementMs: number, lockMs: number): Promise<boolean> {
+async function completeZone(sql: SQL, zone: string, revision: string, statementMs: number, lockMs: number): Promise<boolean> {
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return false;
-    await tx`UPDATE gateway_usage_projects_state SET complete = true WHERE zone = ${zone}`;
+    const rows = await tx`
+      UPDATE gateway_usage_projects_state SET complete = true
+      WHERE zone = ${zone} AND xmin::text = ${revision}
+      RETURNING zone`;
+    if (!rows[0]) return false;
     await tx`DELETE FROM gateway_usage_projects_daily d WHERE d.zone <> ${zone} AND NOT EXISTS (SELECT 1 FROM gateway_usage_projects_state s WHERE s.zone = d.zone AND s.updated_at > now() - interval '1 hour')`;
     await tx`DELETE FROM gateway_usage_projects_state WHERE zone <> ${zone} AND updated_at <= now() - interval '1 hour'`;
     return true;
@@ -419,13 +455,12 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   const today = dayInZone(now, zone);
   const end = addDays(today, 1);
 
-  const state = (await sql`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through, updated_at FROM gateway_usage_projects_state WHERE zone = ${zone}`)[0] as { rolled_through: string; updated_at?: Date | string | null } | undefined;
-  let start: string;
-  if (state === undefined) {
-    const first = (await sql`SELECT to_char(min(ts) AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day FROM gateway_usage`)[0] as { day: string | null } | undefined;
-    if (!first?.day) return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
-    start = first.day;
-  } else {
+  const existing = await readCursor(sql, zone);
+  const state = existing ?? await seedCursor(sql, zone, statementMs, lockMs);
+  if (state === "busy" || !state) return { chunks: 0, rolledThrough: null, behind: false, skipped: state === "busy" };
+  let { revision } = state;
+  let start = state.rolled_through;
+  if (existing) {
     const trailing = addDays(today, -trail);
     start = state.rolled_through < trailing ? state.rolled_through : trailing;
     if (state.updated_at !== undefined && state.updated_at !== null) {
@@ -439,7 +474,12 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
         const clamped = first?.day && meta.day < first.day ? first.day : meta.day;
         if (clamped < start) {
           start = clamped;
-          await sql`UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, ${clamped}::date) WHERE zone = ${zone}`;
+          const rows = await sql`
+            UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, ${clamped}::date)
+            WHERE zone = ${zone} AND xmin::text = ${revision}
+            RETURNING xmin::text AS revision`;
+          if (!rows[0]) return { chunks: 0, rolledThrough: null, behind: true, skipped: true };
+          revision = rows[0].revision as string;
         }
       }
     }
@@ -451,10 +491,12 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   while (cursor < end) {
     if (chunks >= maxChunks) return { chunks, rolledThrough: cursor, behind: true, skipped: false };
     const next = addDays(cursor, chunkDays) < end ? addDays(cursor, chunkDays) : end;
-    let written: boolean;
     try {
-      written = await writeChunk(sql, zone, cursor, next, statementMs, lockMs, maxProjects);
+      const written = await writeChunk(sql, zone, cursor, next, revision, statementMs, lockMs, maxProjects);
+      if (written === undefined) return { chunks, rolledThrough: cursor, behind: false, skipped: true };
+      revision = written;
     } catch (err) {
+      if (err === staleCursor) return { chunks, rolledThrough: null, behind: true, skipped: true };
       // A chunk too big for the statement timeout (a first backfill of a busy ledger) is halved and tried again, so the rollup cannot stall for ever.
       if (isStatementTimeout(err) && chunkDays > 1) {
         chunkDays = Math.max(1, Math.floor(chunkDays / 2));
@@ -462,11 +504,10 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
       }
       throw err;
     }
-    if (!written) return { chunks, rolledThrough: cursor, behind: false, skipped: true };
     chunks += 1;
     cursor = next;
   }
-  if (!(await completeZone(sql, zone, statementMs, lockMs))) return { chunks, rolledThrough: end, behind: false, skipped: true };
+  if (!(await completeZone(sql, zone, revision, statementMs, lockMs))) return { chunks, rolledThrough: null, behind: true, skipped: true };
   return { chunks, rolledThrough: end, behind: false, skipped: false };
 }
 
