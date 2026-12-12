@@ -23,6 +23,14 @@ RUN pnpm install --frozen-lockfile
 COPY apps/web ./
 RUN pnpm build
 
+# Build the gateway quota reader with OpenCode's pinned Bun toolchain.
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS usage-opencode
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY scripts/ci/build-usage-opencode.sh /build-usage-opencode.sh
+RUN sh /build-usage-opencode.sh /opencode-build /out/opencode
+
 FROM --platform=$BUILDPLATFORM golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d AS kubectl
 # kubectl: the auth-refresh scheduler drives the chrome-auth browser pods
 # through `kubectl port-forward` (WebDriver + noVNC stay loopback-only).
@@ -63,6 +71,8 @@ COPY --from=server /out/ais /usr/local/bin/ais
 COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=bun-bin /usr/local/bin/bunx /usr/local/bin/bunx
 COPY --from=web /build/dist /web/dist
+COPY --from=usage-opencode /out/opencode /opt/ais/usage-opencode/bin/opencode
+COPY --from=usage-opencode /out/LICENSE /opt/ais/usage-opencode/LICENSE
 # resolveInstalledAisBinary() probes $HOME/.local/bin/ais first (background
 # sync workers and remote-AIS callers), so give it a real file to find.
 RUN useradd --uid 1000 --create-home ais \

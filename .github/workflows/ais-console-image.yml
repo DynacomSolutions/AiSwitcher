@@ -161,6 +161,16 @@ jobs:
             --tag localhost/ais-console:build \
             --file "$RUNNER_TEMP/context/Dockerfile" "$RUNNER_TEMP/context"
 
+      - name: Smoke-test the packaged OpenCode usage server offline
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          container="$(sudo buildah from localhost/ais-console:build)"
+          trap 'sudo buildah rm "$container"' EXIT
+          sudo timeout --kill-after=10s 120s buildah run --network none \
+            --volume "$PWD/scripts/ci/smoke-usage-opencode.ts:/usage-opencode-smoke.ts:ro" \
+            "$container" -- sh -ec 'if command -v opencode; then exit 1; fi; exec bun /usage-opencode-smoke.ts'
+
       - name: Export the image as an OCI layout
         id: export
         run: |
