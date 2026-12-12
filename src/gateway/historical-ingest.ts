@@ -99,6 +99,8 @@ export interface TranscriptStreamExtractInput {
   tool: string;
   identity: string;
   sessionId: string;
+  /** Session archive indexes supply the native reference. */
+  nativeSessionRef?: boolean;
   projectKey: string;
   detectedProject?: string | null;
   knownProjects?: Iterable<string>;
@@ -401,7 +403,7 @@ function createCodexExtractor(
     pushLine(line: string): void {
       if (firstLine) {
         firstLine = false;
-        sessionId = parseMetaLine(line)?.id || sessionId;
+        if (!input.nativeSessionRef) sessionId = parseMetaLine(line)?.id || sessionId;
       }
       const relevant = line.includes("token_count") || line.includes("turn_context") || line.includes("session_meta");
       if (!relevant) {
@@ -419,11 +421,13 @@ function createCodexExtractor(
       } catch {
         return;
       }
+      const payload = parsed.payload as Record<string, unknown> | undefined;
+      const metaRef = payload?.id ?? payload?.session_id;
+      if (parsed.type === "session_meta" && input.nativeSessionRef && typeof metaRef === "string" && metaRef !== input.sessionId) return;
       if (explicitProject === null) {
         const lineProj = pickLineProject(tracker.observeEntry(parsed));
         if (lineProj) lastSeenProject = lineProj;
       }
-      const payload = parsed.payload as Record<string, unknown> | undefined;
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
@@ -431,7 +435,7 @@ function createCodexExtractor(
         // The learned folder lookup is the weakest evidence: the git remote of the session itself comes first.
         const p =
           projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false }) ??
-          projectFromSessionMetaRemote(payload) ??
+          (!input.nativeSessionRef || metaRef === input.sessionId ? projectFromSessionMetaRemote(payload) : null) ??
           projectFromCwdSafe(payload.cwd, knownIndex(input));
         if (p) cwdProject = p;
         if (model === null) noteModel(payload.model);

@@ -66,18 +66,22 @@ type Coverage = {
   modelSpans: Map<string | null, Array<{ first: string; last: string }>>;
 };
 
+function snapshotKey(key: string, provider: string, identity: string) {
+  const prefix = key.startsWith("hh:daily:") ? "hh:daily:" : key.startsWith("hh:models:") ? "hh:models:" : "hh:";
+  const account = `${prefix}${provider}:${identity}:`;
+  if (!key.startsWith(account)) return null;
+  // The key carries the local snapshot day. Legacy keys can end at the day.
+  const parts = /^(\d{4}-\d{2}-\d{2})(:.*)?$/u.exec(key.slice(account.length));
+  return parts ? { prefix, day: parts[1]!, suffix: parts[2] ?? "" } : null;
+}
+
 function covers(source: Coverage, row: Projection): boolean {
-  // The key carries the snapshot's local day, which can differ from the ledger's UTC day.
-  const prefix = row.historical_key.startsWith("hh:daily:") ? "hh:daily:" :
-    row.historical_key.startsWith("hh:models:") ? "hh:models:" : "hh:";
-  const account = `${prefix}${row.provider}:${row.identity}:`;
-  if (!row.historical_key.startsWith(account)) return false;
-  const tail = row.historical_key.slice(account.length);
-  const day = tail.slice(0, 10);
+  const key = snapshotKey(row.historical_key, row.provider, row.identity);
+  if (!key) return false;
+  const { prefix, day, suffix } = key;
   const model = prefix === "hh:" ? "" : `:${row.model ?? ""}`;
   const project = row.project ? `:p:${row.project}` : "";
-  if (tail !== `${day}${model}${project}`) return false;
-  if (!/^\d{4}-\d{2}-\d{2}$/u.test(day)) return false;
+  if (suffix !== `${model}${project}`) return false;
   const daily = source.daily.get(day);
   if (prefix !== "hh:models:" && daily && (daily.has(null) || daily.has(row.model))) return true;
   return source.modelSpans.get(row.model)?.some(({ first, last }) => day >= first && day <= last) ?? false;
@@ -171,7 +175,11 @@ export interface ArchiveRepair {
   accounts: ReadonlySet<string>;
 }
 
-export class ArchiveRepairDeferred extends Error {}
+export class ArchiveRepairDeferred extends Error {
+  constructor(message: string, readonly allowBaselineReconcile = true) {
+    super(message);
+  }
+}
 
 export async function publishHistoricalRepair(
   tx: SQL,
@@ -179,7 +187,7 @@ export async function publishHistoricalRepair(
   source: readonly UsageHistoryStored[],
   events: readonly HistoricalUsageEvent[],
   version: number,
-  archive?: ArchiveRepair,
+  archive?: ArchiveRepair & { projectBeforeActivation: () => Promise<HistoricalUsageEvent[]> },
 ): Promise<{ inserted: number; minTs: string | null; blockedAccounts: number }> {
   const accounts = new Map<string, Coverage>();
   for (const row of source) {
@@ -232,20 +240,6 @@ export async function publishHistoricalRepair(
   }
   const byAccount = (r: { provider: string; identity: string }) => accountKey(r.provider, r.identity);
   const active = existing.filter((r) => r.historical_active);
-  // A model envelope can spread one snapshot across many days. Daily-only accounts
-  // keep each day's bound, so excess coverage on one day cannot hide a missing day.
-  const modelAccounts = new Set([...active, ...events.map((e) => ({
-    provider: e.provider, identity: e.identity, historical_key: e.historicalKey,
-  }))].filter((r) => r.historical_key.startsWith("hh:models:")).map(byAccount));
-  const bucket = (r: { provider: string; identity: string; day: string }) =>
-    JSON.stringify([r.provider, r.identity, modelAccounts.has(byAccount(r)) ? null : r.day]);
-  const dayFromKey = (key: string) => /:(\d{4}-\d{2}-\d{2})(?=:)/u.exec(key)?.[1] ?? "";
-  const prior = active.map((r) => ({ ...r, day: dayFromKey(r.historical_key) }));
-  const proposed = events.map((e) => ({
-    provider: e.provider, identity: e.identity, day: dayFromKey(e.historicalKey),
-    input_tokens: String(e.inputTokens), output_tokens: String(e.outputTokens),
-    cache_read_tokens: String(e.cacheReadTokens), cache_write_tokens: String(e.cacheWriteTokens), est_cost_usd: e.estCostUsd,
-  }));
   // Only newly activated transcript rows can justify a decrease in a published host balance.
   const activated = archive ? (await tx`
     SELECT new_row->>'provider' AS provider, new_row->>'identity' AS identity,
@@ -254,19 +248,42 @@ export async function publishHistoricalRepair(
       new_row->>'cache_read_tokens' AS cache_read_tokens, new_row->>'cache_write_tokens' AS cache_write_tokens,
       new_row->>'est_cost_usd' AS est_cost_usd
     FROM gateway_usage_historical_audit
-    WHERE repair_id = ${archive.id}::bigint AND historical_key LIKE 'tr:%'
+    WHERE repair_id = ${archive.id}::bigint AND table_name = 'gateway_usage' AND historical_key LIKE 'tr:%'
       AND NOT COALESCE((old_row->>'historical_active')::boolean, false)
       AND (new_row->>'historical_active')::boolean`) as Array<UsageColumns & { day: string }> : [];
+  const sharedRows = activated.filter((r) => isSharedTranscriptIdentity(r.identity) && !accounts.has(byAccount(r)));
+  const sharedProviders = new Set(sharedRows.map((r) => r.provider));
+  const beforeActivation = archive && sharedProviders.size > 0 ? await archive.projectBeforeActivation() : [];
+  // A model envelope can spread one snapshot across many days. Daily-only accounts
+  // keep each day's bound, so excess coverage on one day cannot hide a missing day.
+  const modelAccounts = new Set([
+    ...active.filter((r) => r.historical_key.startsWith("hh:models:")),
+    ...[...events, ...beforeActivation].filter((e) => e.historicalKey.startsWith("hh:models:")),
+  ].map(byAccount));
+  const bucket = (r: { provider: string; identity: string; day: string }) =>
+    JSON.stringify([r.provider, r.identity, modelAccounts.has(byAccount(r)) ? null : r.day]);
+  const prior = active.map((r) => ({ ...r, day: snapshotKey(r.historical_key, r.provider, r.identity)?.day ?? "" }));
+  const usageFromEvent = (e: HistoricalUsageEvent) => ({
+    provider: e.provider, identity: e.identity, day: snapshotKey(e.historicalKey, e.provider, e.identity)?.day ?? "",
+    input_tokens: String(e.inputTokens), output_tokens: String(e.outputTokens),
+    cache_read_tokens: String(e.cacheReadTokens), cache_write_tokens: String(e.cacheWriteTokens), est_cost_usd: e.estCostUsd,
+  });
+  const proposed = events.map(usageFromEvent);
   const before = aggregateUsage(prior, bucket);
   const after = aggregateUsage(proposed, bucket);
   const own = aggregateUsage(activated, bucket);
-  const sharedRows = activated.filter((r) => isSharedTranscriptIdentity(r.identity) && !accounts.has(byAccount(r)));
-  const sharedProviders = new Set(sharedRows.map((r) => r.provider));
+  const baseline = aggregateUsage(beforeActivation.map(usageFromEvent), bucket);
   for (const [key, total] of before) {
     const [provider, identity] = JSON.parse(key) as [string, string];
+    if (sharedProviders.has(provider)) {
+      // Check each account before the debit so another account's surplus cannot cover a partial snapshot.
+      if (lessUsage(baseline.get(key) ?? noUsage(), total)) {
+        throw new ArchiveRepairDeferred("shared archive has incomplete host-history coverage", false);
+      }
+      continue;
+    }
     const next = after.get(key) ?? noUsage();
     const moved = own.get(key);
-    if (sharedProviders.has(provider)) continue;
     if (lessUsage(addUsage(next, moved ?? noUsage()), total)) blocked.add(accountKey(provider, identity));
     if (moved && lessUsage(expectedResidual(total, moved), next)) blocked.add(accountKey(provider, identity));
   }
