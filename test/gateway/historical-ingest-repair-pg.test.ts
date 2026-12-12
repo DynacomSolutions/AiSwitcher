@@ -159,13 +159,62 @@ if (!url && process.env.CI && !optOut) {
       expect(before.length).toBeGreaterThan(4);
       for (let pass = 0; pass < 2; pass++) {
         expect(await compareRetainedProjects(db, "UTC")).toEqual([
-          { provider: "claude", comparison: "balanced", groups: 1, previousBlankUsd: 0, currentBlankUsd: 5 },
+          { provider: "claude", comparison: "balanced", groups: 1, previousBlankUsd: 0, currentBlankUsd: 5,
+            increasesUsd: 5, decreasesUsd: 0, singleProjectLoss: { groups: 1, requests: 1, tokens: 10, estCostUsd: 5 } },
           { provider: "claude", comparison: "current_only", groups: 1, previousBlankUsd: null, currentBlankUsd: 5 },
           { provider: "claude", comparison: "different", groups: 1, previousBlankUsd: 0, currentBlankUsd: 5 },
           { provider: "claude", comparison: "retained_only", groups: 1, previousBlankUsd: 0, currentBlankUsd: null },
         ]);
       }
       expect(await history()).toEqual(before);
+    });
+  });
+
+  test("separates exact project losses from gains, multiple labels and mixed token movements", async () => {
+    await withIngestTables(async db => {
+      await db.unsafe(`
+        INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, project, requests, input_tokens, output_tokens, est_cost_usd)
+        VALUES ('UTC','2026-09-10','claude','a','fixture/one',3,20,10,7),
+               ('UTC','2026-09-10','claude','a','',1,5,1,1),
+               ('UTC','2026-09-10','claude','b','',1,2,1,2),
+               ('UTC','2026-09-10','claude','c','fixture/one',1,2,1,3),
+               ('UTC','2026-09-10','claude','c','fixture/two',1,2,1,4),
+               ('UTC','2026-09-10','claude','d','fixture/one',2,3,2,5),
+               ('UTC','2026-09-10','claude','d','',1,2,4,1)`);
+      await db.begin(async tx => {
+        await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = 'UTC'`;
+        await tx.unsafe(`
+          INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, project, requests, input_tokens, output_tokens, est_cost_usd)
+          VALUES ('UTC','2026-09-10','claude','a','fixture/one',1,4,2,2),
+                 ('UTC','2026-09-10','claude','a','',3,21,9,6),
+                 ('UTC','2026-09-10','claude','b','fixture/two',1,2,1,2),
+                 ('UTC','2026-09-10','claude','c','',2,4,2,7),
+                 ('UTC','2026-09-10','claude','d','fixture/one',1,1,3,1),
+                 ('UTC','2026-09-10','claude','d','',2,4,3,5)`);
+      });
+      const result = await db.begin("READ ONLY", tx => compareRetainedProjects(tx, "UTC"));
+      expect(result).toEqual([{ provider: "claude", comparison: "balanced", groups: 4, previousBlankUsd: 4, currentBlankUsd: 18,
+        increasesUsd: 16, decreasesUsd: 2, singleProjectLoss: { groups: 1, requests: 2, tokens: 24, estCostUsd: 5 } }]);
+    });
+  });
+
+  test("does not infer a single loss from unknown identities, missing priced requests or rounded costs", async () => {
+    await withIngestTables(async db => {
+      await db.unsafe(`
+        INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, project, requests, input_tokens, est_cost_usd, unpriced_requests)
+        VALUES ('UTC','2026-09-10','claude','-','fixture/one',1,2,1,0),
+               ('UTC','2026-09-10','claude','b','fixture/one',2,5,3,1),
+               ('UTC','2026-09-10','claude','c','fixture/one',1,2,1,0)`);
+      await db.begin(async tx => {
+        await tx`UPDATE gateway_usage_projects_daily SET project = '', est_cost_usd =
+          CASE identity WHEN 'c' THEN 1.0000001 WHEN 'b' THEN 1 ELSE est_cost_usd END, requests = 1, input_tokens = 2`;
+        await tx`INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, project, requests, input_tokens, est_cost_usd)
+          VALUES ('UTC','2026-09-10','claude','b','fixture/one',1,3,2)`;
+      });
+      const rows = await compareRetainedProjects(db, "UTC");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.groups).toBe(3);
+      expect(rows[0]?.singleProjectLoss).toEqual({ groups: 0, requests: 0, tokens: 0, estCostUsd: 0 });
     });
   });
 
