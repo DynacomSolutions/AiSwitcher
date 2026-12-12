@@ -83,7 +83,7 @@ interface Row {
 
 const parse = (v: unknown): PoolUsage => (typeof v === "string" ? JSON.parse(v) : v) as PoolUsage;
 const keepsGeminiHistory = (provider: GatewayProvider, reading: PoolUsage, observedAtMs?: number): boolean =>
-  provider === "gemini" && observedAtMs !== undefined && (reading.stale === true || reading.status === "unavailable");
+  provider === "gemini" && observedAtMs !== undefined && reading.quotaUnknown !== true && (reading.stale === true || reading.status === "unavailable");
 const sharedReading = (row: Row): SharedReading => ({
   reading: parse(row.reading), ageMs: Number(row.age_ms), observedAtMs: Number(row.observed_at_ms),
 });

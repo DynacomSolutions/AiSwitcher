@@ -235,7 +235,7 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
   const holds = parseHolds(r.holds);
   const ledger = r.provider === "gemini" ? parseLedger(r.ledger) : undefined;
   const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(ledger ? { ledger } : {}), ...(r.provider === "gemini" && r.quotaUnknown === true ? { quotaUnknown: true as const } : {}), ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
-  const geminiUltra = r.provider === "gemini" && r.status === "live" ? parseGeminiUltraUsage(r.geminiUltra) : undefined;
+  const geminiUltra = r.provider === "gemini" && r.status === "live" && r.stale !== true ? parseGeminiUltraUsage(r.geminiUltra) : undefined;
   if (geminiUltra) {
     const window: LimitWindow = {
       label: "month",

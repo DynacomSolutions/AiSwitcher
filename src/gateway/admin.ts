@@ -557,7 +557,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
         }
         const manualReset = fetchedReset ?? usage?.manualReset;
         const holds = deps.holdsFor ? await deps.holdsFor(provider, identity).catch(() => []) : [];
-        const hasFigure = (usage?.windows?.length ?? 0) > 0 || typeof usage?.maxUtilization === "number";
+        const hasFigure = (usage?.windows?.length ?? 0) > 0 || typeof usage?.maxUtilization === "number" || usage?.geminiUltra !== undefined;
         const shouldShowNoFigure = USAGE_READER_PROVIDERS.has(provider) && usage?.noPlan !== true;
         if (!hasFigure && !manualReset && !shouldShowNoFigure) continue;
         // A reading that is not fresh says why: the newest failed read of this identity (a rejected login, a rate limit).
@@ -565,7 +565,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
         // A login the provider refused for good: the host reads this flag from here and never opens a login file itself.
         const loginRevoked = failure || !hasFigure ? await deps.loginRevokedFor?.(provider, identity).catch(() => false) : false;
         // The stored raw body leaves only with `?body=1`, redacted again here. The row always says whether the body shows no 5-hour window.
-        const { providerBody: storedBody, providerBodyAt: storedBodyAt, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
+        const { providerBody: storedBody, providerBodyAt: storedBodyAt, geminiUltraBinding: _binding, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
         const body = provider === "claude" ? redactUsageBody(storedBody) : undefined;
         const noSessionLimit = body !== undefined && bodyHasNoSessionLimit(body) && !(usage?.windows ?? []).some((w) => w.label === "five-hour");
         const ledger = withLedger && provider === "gemini" ? await geminiLedger(identity) : undefined;

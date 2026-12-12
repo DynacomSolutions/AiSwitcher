@@ -52,7 +52,6 @@ The server caches expensive reads.
 | `/api/sessions/transcript` | 3s for an open chat (server caches 4s; appended lines appear within one poll interval) |
 | `/api/files/*` | on demand |
 | `/api/limits` | 60s for polling clients (server caches 45s) |
-| `/api/opencode/usage-limits` | 60s on the WebUI Identities page |
 | `/api/usage` | 60s for polling clients (server caches the default read for up to 60s) |
 | `/api/usage/series` | 60s (same cache and refresh path as `/api/usage`, topic `usage-series`; send `If-None-Match`) |
 | `/api/spend-guard` | 60s |
@@ -526,23 +525,6 @@ with the outer spaces removed) gives no `plan`. No label is ever invented.
 An absent `plan` means that the provider exposes no plan, or that the plan
 could not be read. Clients render nothing then, never a guessed label.
 
-#### OpenCode location usage
-
-`GET /api/opencode/usage-limits` requires normal console authentication. The route reads only the server and directory set by the console operator.
-The response uses `Cache-Control: no-store`. Concurrent requests on one console instance share the read in progress.
-
-| Response | Meaning |
-|---|---|
-| `200 null` | The panel is disabled or OpenCode supplies no Google usage data. |
-| `200 {"status":"unavailable"}` | OpenCode reports no usable reading for this location. |
-| `200 {"status":"available", ...}` | Includes numeric `checkedAt` and `remainingPercent`, with optional `resetAt` and `modelShares`. |
-| `502` (portable console `503`) | The configured OpenCode source failed or returned a mismatched location. |
-
-`checkedAt` and `resetAt` are epoch milliseconds. `checkedAt` records when AIS checked the endpoint.
-Each model share contains `model` and `percent`. This percentage is the model's share of usage so far.
-The response belongs to the active OpenCode location. It contains no AIS identity, OpenCode connection ID, directory or credentials.
-See [OpenCode panel deployment prerequisites](agents/gateway.md#gemini-google-one-ai-ultra-antigravity).
-
 `GET /api/limits?tool=claude&raw=1` (optionally with `identity=`) adds two fields to each Claude gateway row, for diagnosis:
 `providerBody` is the last raw Anthropic usage body that the gateway read for the member, and `providerBodyAt` is the time of that read.
 Only the usage schema survives redaction (figures, flags, ISO times, `limits[]` kinds and groups, model display names, grant labels). Every other
@@ -566,8 +548,10 @@ filters apply to both sources.
 `tool: "gemini"` (provider `google`) has no wrapper or host registry. For Antigravity, the gateway reads `retrieveUserQuotaSummary`.
 Each Antigravity window carries the 5-hour or weekly usage and reset time for one family of models.
 
-For Google AI Ultra, the gateway returns `quotaUnknown: true` because AIS has no approved monthly allowance read for its OAuth client.
-The console can display an allowance with `geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
+For Google AI Ultra, the gateway reads the allowance for the given AIS account through the isolated OpenCode usage service.
+The response carries `geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
+Normal polling and `GET /api/limits?tool=gemini&identity=<name>&refresh=1` use the same reader.
+When the gateway cannot verify a current allowance, the row carries `quotaUnknown: true` and a reason in `error`.
 Times inside `geminiUltra` are epoch milliseconds. Each model percentage is its share of total usage so far.
 
 The reset fields are `resetsAt` and `resetsAtMs`.

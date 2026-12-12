@@ -17,12 +17,15 @@ import type { SharedReading, UsageReadings } from "./usage-readings.ts";
 import { redactLinks, redactText } from "./upstream-error.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
 import { parseResetMs } from "./select.ts";
+import { unknownUltraUsage } from "./opencode-ultra-usage.ts";
 
 /**
  * True when a cached reading has a non-zero window whose reset boundary was crossed since `anchorMs`
  * (or is at or before `nowMs` when no post-reset sample time is known).
  */
 export function hasCrossedResetBoundary(reading: PoolUsage | undefined, nowMs: number, anchorMs?: number): boolean {
+  const ultraReset = reading?.geminiUltra?.resetAt;
+  if (ultraReset !== undefined && ultraReset <= nowMs) return true;
   if (!reading?.windows || reading.windows.length === 0) return false;
   const captured = Date.parse(reading.capturedAt ?? "");
   const sampleAt = anchorMs !== undefined ? anchorMs : (Number.isFinite(captured) ? captured : undefined);
@@ -366,6 +369,8 @@ type SharedSample = SharedReading & { requestedAt?: number };
  */
 export function createUsageSource(opts: {
   fetchUsage: FetchUsage;
+  /** Recheck the current AIS grant before a cached Ultra figure can be used. */
+  ultraBinding?: (identity: string) => Promise<string | undefined>;
   ttlMs?: number;
   now?: () => number;
   /** Readings shared by the replicas: a young one saves an upstream call, and any one stands in when upstream has no figure. */
@@ -394,7 +399,9 @@ export function createUsageSource(opts: {
   const freshInflight = new Map<string, Promise<void>>();
   const keyOf = (p: string, i: string): string => `${p}\u0000${i}`;
   const staleOf = (v: PoolUsage | undefined): PoolUsage | undefined => (v ? { ...v, stale: true } : undefined);
-  const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && ((v.windows?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
+  const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && (v.geminiUltra !== undefined || (v.windows?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
+  const boundToLogin = async (identity: string, value: PoolUsage): Promise<boolean> => !value.geminiUltra ||
+    (value.geminiUltraBinding !== undefined && value.geminiUltraBinding === await opts.ultraBinding?.(identity).catch(() => undefined));
   const log = opts.log ?? ((line: string) => console.warn(line));
   let sharedDown = false;
   /** The last upstream read state per member (`ok` or `failed`), so a change is logged once, not every poll. */
@@ -465,6 +472,7 @@ export function createUsageSource(opts: {
   const loadShared = async (provider: GatewayProvider, identity: string): Promise<SharedSample | undefined> => {
     const requestedAt = provider === "gemini" ? now() : undefined;
     const reading = await guarded((s) => s.load(provider, identity), undefined);
+    if (reading?.reading.geminiUltra && !await boundToLogin(identity, reading.reading)) return undefined;
     if (provider === "gemini" && reading?.observedAtMs !== undefined && reading.ageMs < 0) {
       const key = keyOf(provider, identity);
       const at = reading.observedAtMs;
@@ -702,6 +710,16 @@ export function createUsageSource(opts: {
       const e = entries.get(key);
       const readAt = now();
       const crossed = e ? hasCrossedResetBoundary(e.value, readAt, e.freshnessAt ?? e.at) : false;
+      if (e?.value?.geminiUltra) {
+        const current = await boundToLogin(identity, e.value);
+        const expired = now() - (e.freshnessAt ?? e.at) >= ttl;
+        if (!current || crossed || e.value.stale || expired) {
+          if (!current && entries.get(key) === e) entries.delete(key);
+          if (!current || crossed || expired) void refresh(provider, identity);
+          return unknownUltraUsage(now(), e.value.error);
+        }
+        return entries.get(key) === e ? e.value : unknownUltraUsage(now());
+      }
       if (!e || readAt - e.at >= ttl || crossed) void refresh(provider, identity);
       if (crossed && hasFigure(e?.value)) return staleOf(e!.value);
       if (provider === "gemini" && opts.shared && e && readAt - (e.freshnessAt ?? e.at) >= ttl && hasFigure(e.value)) return staleOf(e.value);
@@ -728,6 +746,7 @@ export function createUsageSource(opts: {
         const key = keyOf(r.provider, r.identity);
         if (entries.has(key)) continue;
         if (r.provider === "gemini") {
+          if (r.reading.geminiUltra) continue; // Wait for get() to verify the stored account binding.
           if (r.ageMs < 0 && r.observedAtMs !== undefined) futureGemini.set(key, r.observedAtMs);
           else useGeminiObservation(r.identity, r, true);
           continue;
@@ -768,8 +787,9 @@ export function createUsageSource(opts: {
       }
       const current = entries.get(key);
       const crossed = current ? hasCrossedResetBoundary(current.value, now(), current.freshnessAt ?? current.at) : false;
+      const bindingChanged = current?.value?.geminiUltra !== undefined && !await boundToLogin(identity, current.value);
       const last = lastUpstream.get(key);
-      if (last !== undefined && now() - last < minAgeMs && !crossed) return false;
+      if (last !== undefined && now() - last < minAgeMs && !crossed && !bindingChanged) return false;
       await refresh(provider, identity, true);
       return true;
     },

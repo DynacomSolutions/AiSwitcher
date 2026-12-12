@@ -680,35 +680,27 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) monthly allowance (board row 24.549).** AIS shows "Quota unknown" on normal and manual refreshes.
-Google permits use of the plan through listed apps, including OpenCode. Its terms prohibit unlisted apps, unofficial plugins and proxies.
-AIS has no approved Google AI Ultra quota read. [Google AI Studio eligibility and terms](https://aistudio.google.com/docs/google-ai-plan-in-other-apps.md)
+**Google AI Ultra monthly allowance.** The gateway uses [OpenCode PR 70283](https://github.com/anomalyco/opencode/pull/70283) at commit
+`e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e`. Install that build at `/opt/ais/usage-opencode/bin/opencode` outside PATH.
+Standard agent OpenCode and the OpenCode Go reader use their existing paths.
 
-OpenCode's local server documents `GET /api/experimental/usage/limits` with an optional `location[directory]` query.
-OpenCode v2.5.1 documents Go and Console limits on this route. The Google allowance is in the proposed OpenCode change linked below.
-That change adds the active Google connection's allowance to `/usage` and returns it in the local response as `data.google`.
-The response has no connection ID or Google account identifier. The integration API lists OpenCode connection IDs in a separate response.
-A connection can change between the two reads, so AIS cannot tie a usage value to a selected connection or gateway identity.
-[OpenCode server API](https://opencode.ai/docs/server/)
-[OpenCode Google allowance change](https://github.com/anomalyco/opencode/pull/70283)
+Normal account polling and manual refresh use the existing gateway `/limits` path. Each Ultra read starts an authenticated loopback OpenCode
+server with a private, empty profile and an in-memory credential database. On Linux, the gateway refuses to run it if `/etc/opencode`
+exists. OpenCode has project config discovery disabled and receives a new home and XDG directories. The gateway removes the profile after
+the read. The service process has a deadline and the gateway limits concurrent processes.
 
-The WebUI Identities page can read the Google AI Ultra allowance for one operator-selected OpenCode location. It shows the reading in a separate panel.
-AIS account quotas still show "Quota unknown". The OpenCode Go limits reader uses a different API.
+The AIS account store remains the source of the OAuth grant. The gateway reads the stored Google subject and access expiry. It passes the
+access token and subject through OpenCode's documented `POST /api/credential` API. The OAuth schema requires a refresh string, which AIS
+sets to an empty string. AIS supplies no DPoP key. The Google integration needs that key to refresh, so AIS keeps sole ownership of renewal.
+Each read requires more than OpenCode's five-minute renewal margin plus the request deadline.
 
-Enable the panel only when all of these conditions apply.
+An AIS login without a stored subject needs a new AIS sign-in before the gateway can bind its usage to an account.
+The pinned service has no API to recover the user identity of an imported access token.
 
-- Use an official OpenCode server release that includes the Google allowance in the documented response. OpenCode v2.5.1 has no such field.
-- Select an OpenCode location that already has an active Google AI Ultra connection. OpenCode owns the connection and can renew its own grant during a read.
-- Set `AIS_OPENCODE_USAGE_URL` on the AIS console server to a trusted HTTPS origin. Plain HTTP is allowed only on loopback.
-- Set `AIS_OPENCODE_USAGE_DIRECTORY` to the canonical absolute directory on the OpenCode server. AIS verifies the response location against this directory.
-- If the server requires OpenCode HTTP Basic authentication, set `AIS_OPENCODE_USAGE_SERVER_PASSWORD` through the console's secret configuration. Use the default OpenCode server username `opencode`.
-- Configure the same origin and directory on all replicas of one console. Grant console access only to people authorised to see the selected location's usage.
-
-AIS uses the existing OpenCode server connection and the open console page polls it once per minute.
-The panel's Refresh button reads again through the same endpoint. OpenCode controls its own usage cache.
-The panel hides figures after 75 seconds without a successful check or when the reported reset passes.
-OpenCode does not send a source timestamp. The panel shows when AIS received the reading.
-AIS reads no Google credentials and sends no requests to Google for this panel.
+The gateway checks that the same credential is the only active entry before and after `GET /api/experimental/usage/limits` and verifies
+the response location. It checks the AIS login binding again before use. The response contains Google usage data and no account identifier.
+Full and compact account cards show the remaining monthly allowance, reset time and model shares. Missing or mismatched data, older grants
+without a Google subject and expired readings give an unknown allowance. These figures supply no routing windows or reset credits.
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the

@@ -12,7 +12,6 @@ import { discoverLocalModels, resolveLlamaRunner } from "../shared/local-models.
 import type { ToolConfig } from "../identities/types.ts";
 import { consoleGuard, matchesConsoleBearer, type GuardDeps } from "./guard.ts";
 import { ConsoleEvents } from "./console-events.ts";
-import { createOpencodeUsageLimitsReader, type OpencodeUsageLimitsDeps } from "./opencode-usage-limits.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import { type AuthRefreshScheduler, type RefreshStatusDto } from "./auth-refresh.ts";
 import { type SpendGuardScheduler } from "./spend-guard.ts";
@@ -155,7 +154,6 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayAgents?: () => Promise<GatewayAgentsDto>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
-  opencodeUsageLimits?: OpencodeUsageLimitsDeps;
   gatewayAutoReset?: GatewayAutoResetDeps;
   /** Test seam for GET /api/logs/resets; defaults to the gateway admin API. */
   gatewayResetLog?: GatewayResetLogDeps;
@@ -762,12 +760,6 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/events", async (c) => {
     if (checkHaStore) await checkHaStore();
     return events.stream(c);
-  });
-
-  const openCodeUsageLimits = createOpencodeUsageLimitsReader({ env: deps.env, ...deps.opencodeUsageLimits });
-  app.get("/api/opencode/usage-limits", async (c) => {
-    c.header("cache-control", "no-store");
-    return c.json(await openCodeUsageLimits());
   });
 
   app.get("/api/limits", async (c) => {

@@ -6,14 +6,14 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
+import { useTicker } from "@/hooks/use-ticker";
 import { clampPercent, formatCount, formatMoney, formatTokens } from "@/lib/format";
 import { formatResetTimes } from "@/lib/reset-time";
 import { cn } from "@/lib/utils";
 import type { LimitFetchStatus, LimitHold, LimitLedger, LimitWindow, OverageInfo, ToolLimitResult } from "@/types/api";
 
-/** A reading with no figure because AIS cannot read the quota is "Quota unknown", never "Unavailable": nothing failed and nothing is missing that a retry would fix. */
 export function StatusBadge({ status, quotaUnknown = false }: { status: LimitFetchStatus; quotaUnknown?: boolean }) {
-  if (quotaUnknown && status === "unavailable") return <Badge variant="muted" title="AIS cannot read the quota of this login">Quota unknown</Badge>;
+  if (quotaUnknown && status === "unavailable") return <Badge variant="muted" title="The gateway could not verify the allowance">Quota unknown</Badge>;
   switch (status) {
     case "live":
       return <Badge variant="success">Live</Badge>;
@@ -138,8 +138,12 @@ export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
   );
 }
 
-export function GeminiUltraAllowance({ usage, checked = false }: { usage: NonNullable<ToolLimitResult["geminiUltra"]>; checked?: boolean }) {
+export function GeminiUltraAllowance({ usage }: { usage: NonNullable<ToolLimitResult["geminiUltra"]> }) {
+  const now = useTicker();
   const { capturedAt, remainingPercent, resetAt, modelShares } = usage;
+  if (now >= Math.min(capturedAt + 60_000, resetAt ?? Infinity)) {
+    return <p role="status" className="text-xs text-muted-foreground">Usage reading expired</p>;
+  }
   const used = 100 - remainingPercent;
   return (
     <div data-slot="gemini-ultra-allowance" className="space-y-1.5">
@@ -151,7 +155,7 @@ export function GeminiUltraAllowance({ usage, checked = false }: { usage: NonNul
       <p className="text-xs text-muted-foreground" data-slot="reset-times">
         {resetAt === undefined ? "Reset time unknown" : <>Resets {formatResetTimes(resetAt)} · <ResetCountdown ms={resetAt} /></>}
       </p>
-      <p className="text-xs text-muted-foreground">{checked ? "Checked" : "Reported"} {formatResetTimes(capturedAt, { roundUp: false })}</p>
+      <p className="text-xs text-muted-foreground">Checked {formatResetTimes(capturedAt, { roundUp: false })}</p>
       <div className="text-xs text-muted-foreground">
         {modelShares ? (
           <>

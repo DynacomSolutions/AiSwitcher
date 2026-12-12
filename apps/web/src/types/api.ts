@@ -432,7 +432,7 @@ export interface ToolLimitResult {
   manualReset?: ManualResetInfo;
   /** Holds that stand now (Google One AI). */
   holds?: LimitHold[];
-  /** Google AI Ultra: AIS cannot read the quota, so it is unknown. `error` holds the reason. Not a failure, not zero. */
+  /** Google AI Ultra: the gateway could not verify the current allowance. */
   quotaUnknown?: true;
   /** Monthly allowance reported by Google for this Google AI Ultra account. */
   geminiUltra?: {
@@ -456,11 +456,6 @@ export interface ToolLimitResult {
   /** Local query state. A Codex reset rechecks this account until this deadline. */
   resetPendingUntil?: number;
 }
-
-export type OpenCodeUsageLimitsResponse =
-  | null
-  | { status: "unavailable" }
-  | (Omit<NonNullable<ToolLimitResult["geminiUltra"]>, "capturedAt"> & { status: "available"; checkedAt: number });
 
 export interface LimitsResponse {
   results: ToolLimitResult[];

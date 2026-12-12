@@ -14,7 +14,6 @@ import type {
   FileRoot,
   FileTreeResponse,
   LimitsResponse,
-  OpenCodeUsageLimitsResponse,
   LoginFlow,
   LoginFlowsResponse,
   LoginStartResult,
@@ -228,7 +227,6 @@ export const api = {
   setAutoReset: (provider: AutoResetProvider, pool: string, enabled: boolean) =>
     request<{ provider: string; name: string; enabled: boolean }>(`/api/limits/${provider}/auto-reset/pool`, { method: "PUT", body: { name: pool, enabled } }),
 
-  getOpenCodeUsageLimits: (signal?: AbortSignal) => request<OpenCodeUsageLimitsResponse>("/api/opencode/usage-limits", { signal }),
   getLimits: (freshCodexIdentity?: string, signal?: AbortSignal) => request<LimitsResponse>(`/api/limits?maxAge=${freshCodexIdentity ? 5 : 45}${freshCodexIdentity ? `&tool=codex&identity=${encodeURIComponent(freshCodexIdentity)}&freshCodex=${encodeURIComponent(freshCodexIdentity)}` : ""}`, { signal }),
 
   /** A manual refresh: the server reads the provider again for this tool (and identity), past its 45 second caches. */
