@@ -1564,6 +1564,10 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   `retainedComparison` compares the first retained replacement batch for each day, provider, identity and client with the current report in the same zone.
   It groups previous and current unattributed spend by provider and comparison result.
   `balanced` requires equal requests, unpriced requests, all four token counters and cost to six decimal places.
+  For balanced groups, `increasesUsd` and `decreasesUsd` measure gross changes in unattributed cost separately.
+  `singleProjectLoss` counts groups with a known account, one changed named project and exact cost balance.
+  The blank project must gain requests, priced requests, tokens and cost. No token counter or unpriced count can decrease.
+  These aggregate differences guide investigation. They do not identify requests or authorise changes to project assignments.
   `different`, `retained_only` and `current_only` keep incomplete comparisons visible. A missing side has null spend.
   The journal records changed rows only. These groups cannot prove an individual request's project or reconstruct a complete earlier report.
   An unavailable comparison returns null.

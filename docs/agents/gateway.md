@@ -3018,6 +3018,10 @@ A legacy source name describes the origin of an import. It never directs a reade
 
 Migration `0082` adds model and app to the daily projection. Its deferred trigger saves each replaced or removed row in `gateway_usage_projects_history`.
 An unchanged rebuild creates no extra version. The history table never contributes to report totals.
+For balanced groups, `increasesUsd` and `decreasesUsd` measure gross changes in unattributed cost separately.
+`singleProjectLoss` counts groups with a known account, one changed named project and exact cost balance.
+The blank project must gain requests, priced requests, tokens and cost. No token counter or unpriced count can decrease.
+These aggregate differences guide investigation. They do not identify requests or authorise changes to project assignments.
 Overview, Models, Projects and Repos use the same projection. Keep source paths on the archive records. A daily aggregate can represent many files.
 
 **Project label and the daily project rollup (3 Dec 2026, owner decision: the Usage tabs Projects, Repos and Orgs read the gateway database).**

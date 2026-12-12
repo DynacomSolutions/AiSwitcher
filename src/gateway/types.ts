@@ -456,6 +456,8 @@ export interface ProjectsDiagnostics {
   /** First retained replacement batch versus current daily balances. No request-level inference. */
   retainedComparison?: { zone: string; rows: Array<{
     provider: string; comparison: string; groups: number; previousBlankUsd: number | null; currentBlankUsd: number | null;
+    increasesUsd?: number; decreasesUsd?: number;
+    singleProjectLoss?: { groups: number; requests: number; tokens: number; estCostUsd: number };
   }> } | null;
   /** Missing on older gateways. Null when the read-only publication check failed. */
   historyPublication?: {

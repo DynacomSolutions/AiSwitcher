@@ -38,28 +38,60 @@ WITH versions AS (
   SELECT false, day, provider, identity, client, project, requests, unpriced_requests,
     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
   FROM gateway_usage_projects_daily WHERE zone = $1
-), totals AS (
-  SELECT prior, day, provider, identity, client,
-    ARRAY[sum(requests), sum(unpriced_requests), sum(input_tokens), sum(output_tokens),
-          sum(cache_read_tokens), sum(cache_write_tokens)] AS counters,
-    round(sum(est_cost_usd::numeric), 6) AS cost,
-    coalesce(sum(est_cost_usd::numeric) FILTER (WHERE project = ''), 0) AS blank
-  FROM combined GROUP BY prior, day, provider, identity, client
+), projects AS (
+  SELECT day, provider, identity, client, project,
+    sum(CASE WHEN prior THEN -requests ELSE requests END) AS req,
+    sum(CASE WHEN prior THEN -unpriced_requests ELSE unpriced_requests END) AS unpriced,
+    sum(CASE WHEN prior THEN -input_tokens ELSE input_tokens END) AS inp,
+    sum(CASE WHEN prior THEN -output_tokens ELSE output_tokens END) AS outp,
+    sum(CASE WHEN prior THEN -cache_read_tokens ELSE cache_read_tokens END) AS reads,
+    sum(CASE WHEN prior THEN -cache_write_tokens ELSE cache_write_tokens END) AS writes,
+    sum(est_cost_usd::numeric) FILTER (WHERE prior) AS old_cost,
+    sum(est_cost_usd::numeric) FILTER (WHERE NOT prior) AS new_cost
+  FROM combined GROUP BY day, provider, identity, client, project
+), changes AS (
+  SELECT *, coalesce(new_cost, 0) - coalesce(old_cost, 0) AS delta
+  FROM projects
+), balances AS (
+  SELECT day, provider, identity, client,
+    CASE WHEN sum(old_cost) IS NULL THEN 'current_only' WHEN sum(new_cost) IS NULL THEN 'retained_only'
+         WHEN sum(req) = 0 AND sum(unpriced) = 0 AND sum(inp) = 0 AND sum(outp) = 0
+           AND sum(reads) = 0 AND sum(writes) = 0 AND round(sum(old_cost), 6) = round(sum(new_cost), 6)
+         THEN 'balanced' ELSE 'different' END AS comparison,
+    CASE WHEN sum(old_cost) IS NOT NULL THEN coalesce(sum(old_cost) FILTER (WHERE project = ''), 0) END AS previous_blank,
+    CASE WHEN sum(new_cost) IS NOT NULL THEN coalesce(sum(new_cost) FILTER (WHERE project = ''), 0) END AS current_blank,
+    count(*) FILTER (WHERE project <> '' AND (req <> 0 OR unpriced <> 0 OR inp <> 0 OR outp <> 0
+      OR reads <> 0 OR writes <> 0 OR delta <> 0)) AS changed_labels,
+    bool_or(project = '' AND req > 0 AND unpriced >= 0 AND unpriced < req AND inp >= 0 AND outp >= 0
+      AND reads >= 0 AND writes >= 0 AND inp + outp + reads + writes > 0 AND delta > 0) AS blank_grew,
+    sum(req) FILTER (WHERE project = '') AS blank_requests,
+    sum(inp + outp + reads + writes) FILTER (WHERE project = '') AS blank_tokens,
+    sum(delta) = 0 AS exact_cost
+  FROM changes GROUP BY day, provider, identity, client
 ), compared AS (
-  SELECT provider, a.blank AS previous_blank, b.blank AS current_blank,
-    CASE WHEN a.day IS NULL THEN 'current_only' WHEN b.day IS NULL THEN 'retained_only'
-         WHEN a.counters = b.counters AND a.cost = b.cost THEN 'balanced' ELSE 'different' END AS comparison
-  FROM (SELECT * FROM totals WHERE prior) a
-  FULL JOIN (SELECT * FROM totals WHERE NOT prior) b USING (day, provider, identity, client)
+  SELECT *, current_blank - previous_blank AS change_usd,
+    (comparison = 'balanced' AND identity NOT IN ('', '-') AND changed_labels = 1 AND blank_grew AND exact_cost) AS single_loss
+  FROM balances
 )
 SELECT provider, comparison, count(*)::int AS groups,
-  sum(previous_blank)::float8 AS previous_blank, sum(current_blank)::float8 AS current_blank
+  sum(previous_blank)::float8 AS previous_blank, sum(current_blank)::float8 AS current_blank,
+  sum(greatest(change_usd, 0))::float8 AS increases, sum(greatest(-change_usd, 0))::float8 AS decreases,
+  count(*) FILTER (WHERE single_loss) AS single_groups,
+  sum(change_usd) FILTER (WHERE single_loss)::float8 AS single_cost,
+  sum(blank_requests) FILTER (WHERE single_loss) AS single_requests,
+  sum(blank_tokens) FILTER (WHERE single_loss) AS single_tokens
 FROM compared GROUP BY provider, comparison ORDER BY provider, comparison`;
 
 export async function compareRetainedProjects(tx: SQL, zone: string) {
   const rows = await tx.unsafe(RETAINED_PROJECT_COMPARISON_SQL, [zone]);
   return rows.map((row: Record<string, unknown>) => ({
     provider: String(row.provider), comparison: String(row.comparison), groups: Number(row.groups),
+    ...(row.comparison === "balanced" ? {
+      increasesUsd: num(row.increases), decreasesUsd: num(row.decreases),
+      singleProjectLoss: {
+        groups: num(row.single_groups), requests: num(row.single_requests), tokens: num(row.single_tokens), estCostUsd: num(row.single_cost),
+      },
+    } : {}),
     previousBlankUsd: row.previous_blank == null ? null : Number(row.previous_blank),
     currentBlankUsd: row.current_blank == null ? null : Number(row.current_blank),
   }));
