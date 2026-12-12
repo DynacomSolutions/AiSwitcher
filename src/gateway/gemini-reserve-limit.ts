@@ -44,9 +44,9 @@ export function earliestReserveReset(readings: ReadonlyArray<PoolUsage | undefin
   return earliest !== undefined && earliest > nowMs ? earliest : undefined;
 }
 
-/** The refusal. The reset is rounded up to a whole second and includes the settle buffer. */
-export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number): Response {
-  const resetSec = geminiReserveResetAt(resetAtMs) / 1000;
+/** The refusal. The reset is rounded up to a whole second and buffered unless it already includes the settle buffer. */
+export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number, buffered = false): Response {
+  const resetSec = buffered ? Math.ceil(resetAtMs / 1000) : geminiReserveResetAt(resetAtMs) / 1000;
   const delay = Math.max(1, resetSec - Math.floor(nowMs / 1000));
   const stamp = new Date(resetSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const local = `resets ${formatLimitTimes(resetSec * 1000)}`;

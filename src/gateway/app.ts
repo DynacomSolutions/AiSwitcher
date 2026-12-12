@@ -1012,7 +1012,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const codeAssist = geminiPost ? (parseCodeAssistPath(rest) ?? (publicCall ? { method: publicCall.method, model: true } : undefined)) : undefined;
   const noteAgyReset = (resetAt: number | undefined): void => {
     if (!agyKey || req.signal.aborted || (codeAssist?.method !== "generateContent" && codeAssist?.method !== "streamGenerateContent")) return;
-    const requested = agyQuotaModel(publicCall?.model ?? model);
+    // ACP selects the levelled model. The public path can name its base model.
+    const requested = agyQuotaModel(model);
     const nowMs = deps.now().getTime();
     if (requested) geminiState.noteQuotaReceipt(app.name, agyKey, requested, { startedAt: startedWallMs, resetAt: resetAt !== undefined && resetAt > nowMs ? resetAt : null }, nowMs);
   };
@@ -1023,8 +1024,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const seconds = geminiQuotaResetAt(bytes, nowMs, models);
     return seconds === undefined ? undefined : seconds * 1000;
   };
-  const geminiUsageReset = async (nowMs: number, reserve: number): Promise<number | undefined> =>
-    earliestReserveReset(await memberUsages(app, deps, model), reserve, nowMs, (usage) => creditsCoverFullWindow(app, usage, nowMs));
+  const agyUsageReset = (usages: Array<PoolUsage | undefined>, nowMs: number): number | undefined => {
+    if (!agyKey) return undefined;
+    const reset = earliestReserveReset(usages, 100, nowMs, (usage) => creditsCoverFullWindow(app, usage, nowMs));
+    return reset === undefined ? undefined : geminiReserveResetAt(reset);
+  };
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
@@ -2931,16 +2935,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
         const upstreamMessage = summariseUpstreamError(g.bytes)?.message;
         if (g.resetAtSec === undefined && !hasValidResetText(upstreamMessage, nowMs) && (g.kind === "provider_quota" || isSubscriptionUsageBody(g.bytes))) {
-          const usageReset = await geminiUsageReset(nowMs, 100);
-          if (usageReset !== undefined) {
-            noteAgyReset(knownReset ?? geminiReserveResetAt(usageReset));
+          const usages = await memberUsages(app, deps, model);
+          knownReset ??= agyUsageReset(usages, nowMs);
+          const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
+          if (!info.guessed) {
+            noteAgyReset(knownReset);
             record(identity, "rejected", 429, undefined, false, undefined, model, g.kind);
-            return geminiReserveRefusal(model, usageReset, nowMs);
+            return geminiReserveRefusal(model, info.resetAtSec * 1000, nowMs, true);
           }
-        }
-        if (agyKey && knownReset === undefined && agyQuotaMembers.size > 0 && g.kind === "provider_quota" && g.resetAtSec !== undefined) {
-          const usageReset = await geminiUsageReset(nowMs, 100);
-          if (usageReset !== undefined) knownReset = geminiReserveResetAt(usageReset);
+        } else if (agyQuotaMembers.size > 0 && g.kind === "provider_quota" && g.resetAtSec !== undefined) {
+          knownReset ??= agyUsageReset(await memberUsages(app, deps, model), nowMs);
         }
         if (g.kind === "provider_quota" || knownReset !== undefined) noteAgyReset(knownReset);
         record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
@@ -2981,15 +2985,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const limitResetAtSec = limit.kind === "quota" ? limit.resetAtSec : undefined;
           if (limitResetAtSec === undefined && (limit.kind === "quota" || isSubscriptionUsageBody(p.bytes))) {
             const nowMs = nowDate.getTime();
-            const reset = await geminiUsageReset(nowMs, 100);
-            if (reset !== undefined) {
-              noteAgyReset(geminiReserveResetAt(reset));
+            const usages = await memberUsages(app, deps, model);
+            const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
+            if (!info.guessed) {
+              noteAgyReset(agyUsageReset(usages, nowMs));
               await discard(up);
               body = { kind: "none" };
               releaseBody?.();
               req.signal.removeEventListener("abort", onAbort);
               record(identity, "rejected", 429, undefined, false, undefined, model, "provider_quota");
-              return geminiReserveRefusal(model, reset, nowMs);
+              return geminiReserveRefusal(model, info.resetAtSec * 1000, nowMs, true);
             }
           }
         } else if (isSubscriptionUsageBody(p.bytes)) {

@@ -10,6 +10,8 @@ import { INFO, RETRY, T0, limitBody, ok, rig, type Rig } from "./helpers/gemini-
 
 const BASE = "http://gw.test/gem";
 const MODEL = "gemini-4-neon";
+const MEDIUM = MODEL + "-medium";
+const HIGH = MODEL + "-high";
 const OTHER = "gemini-2.5-flash-lite";
 const SESSION = "session-synthetic";
 const RESET = T0 + 60 * 60_000;
@@ -25,7 +27,7 @@ const quota = (reset?: number, model = MODEL) => limitBody(429, "RESOURCE_EXHAUS
   RETRY("20s"),
 ]);
 
-async function setup(r: Rig, lookup: Rig = r) {
+async function setup(r: Rig, lookup: Rig = r, selectedModel = MODEL) {
   const calls: Array<[string, Record<string, unknown>]> = [];
   const lookups: URL[] = [];
   const limit = new LimitSnoozer({
@@ -48,18 +50,19 @@ async function setup(r: Rig, lookup: Rig = r) {
   expect(headers[AGY_QUOTA_HEADER]).toMatch(/^[a-f0-9]{32}$/);
   await relay.fromAgent(line({ id: authId, result: {} }));
   relay.fromClient(line({ id: 1, method: "session/new", params: {} }));
-  await relay.fromAgent(line({ id: 1, result: { sessionId: SESSION, models: { currentModelId: MODEL } } }));
+  await relay.fromAgent(line({ id: 1, result: { sessionId: SESSION, configOptions: [{ id: "model", category: "model", currentValue: selectedModel }] } }));
   const start = (id: number) => relay.fromClient(line({ id, method: "session/prompt", params: { sessionId: SESSION } }));
-  const send = (model = MODEL, high = false) => r.gw.request(`${BASE}/v1beta/models/${model}:${high ? "streamGenerateContent?alt=sse" : "generateContent"}`, {
+  const send = (model = MODEL, thinkingLevel?: "medium" | "high", withReceipt = true) => r.gw.request(`${BASE}/v1beta/models/${model}:${thinkingLevel ? "streamGenerateContent?alt=sse" : "generateContent"}`, {
     method: "POST",
-    headers: { ...headers, "content-type": "application/json" },
+    headers: { ...(withReceipt ? headers : { Authorization: headers.Authorization }), "content-type": "application/json" },
     body: JSON.stringify({
       contents: [{ role: "user", parts: [{ text: "Synthetic request" }] }],
-      ...(high ? { generationConfig: { thinkingConfig: { thinkingLevel: "HIGH" } } } : {}),
+      ...(thinkingLevel ? { generationConfig: { thinkingConfig: { thinkingLevel } } } : {}),
     }),
   });
+  const receipt = (model: string) => r.gw.request(BASE + AGY_QUOTA_PATH + "?model=" + model, { headers });
   const finish = async (id: number) => JSON.parse((await relay.fromAgent(end(id)))[0]!) as { error?: { message: string; data: { code: string; resetAt?: string } } };
-  return { relay, limit, calls, lookups, headers, start, send, finish };
+  return { relay, limit, calls, lookups, headers, start, send, receipt, finish };
 }
 
 describe("agy truncated quota through the Gemini gateway and ACP relay", () => {
@@ -74,19 +77,19 @@ describe("agy truncated quota through the Gemini gateway and ACP relay", () => {
       return storage.has(key) ? Response.json(storage.get(key)) : new Response(null, { status: 404 });
     }) as typeof fetch });
     const state = new GeminiState("a", kv);
-    state.noteLiveModels("gem", new Set([MODEL, MODEL + "-high"]), T0);
+    state.noteLiveModels("gem", new Set([MODEL, HIGH]), T0);
     const r = await rig((_c, who) => quota(who === "a" ? RESET + 90_000 : RESET), { extraDeps: { geminiState: state } });
     const lookup = await rig(() => { throw Error("lookup must not call Google"); }, { extraDeps: { store: r.store, geminiState: new GeminiState("b", kv) } });
-    const p = await setup(r, lookup);
+    const p = await setup(r, lookup, HIGH);
     p.start(2);
     const tool = update("tool_call", { toolCallId: "synthetic-tool" });
     expect(await p.relay.fromAgent(chunk("I will check."))).toEqual([chunk("I will check.")]);
     expect(await p.relay.fromAgent(tool)).toEqual([tool]);
     expect(await p.relay.fromAgent(update("tool_call_update", { toolCallId: "synthetic-tool", status: "completed" }))).toHaveLength(1);
-    expect((await p.send(MODEL, true)).status).toBe(429);
+    expect((await p.send(MODEL, "high")).status).toBe(429);
     const generation = r.calls.filter((call) => call.url.includes(":streamGenerateContent"));
     expect(generation).toHaveLength(2);
-    expect(generation.every((call) => !call.headers.has(AGY_QUOTA_HEADER) && call.body.includes(MODEL + "-high"))).toBe(true);
+    expect(generation.every((call) => !call.headers.has(AGY_QUOTA_HEADER) && call.body.includes(HIGH))).toBe(true);
     for (const piece of ["\n⚠ You have ", "exhausted your quota", " on this model.", "\n"]) {
       expect(await p.relay.fromAgent(chunk(piece))).toEqual([]);
     }
@@ -98,7 +101,7 @@ describe("agy truncated quota through the Gemini gateway and ACP relay", () => {
     expect(p.lookups[0]?.pathname).toBe("/gem" + AGY_QUOTA_PATH);
     r.clock += 1_000;
     p.start(3);
-    expect((await p.send()).status).toBe(429);
+    expect((await p.send(MODEL, "high")).status).toBe(429);
     expect(await p.relay.fromAgent(chunk(QUOTA))).toEqual([]);
     expect((await p.finish(3)).error?.data.resetAt).toBe(iso(RESET));
     expect(p.calls).toHaveLength(2);
@@ -109,21 +112,68 @@ describe("agy truncated quota through the Gemini gateway and ACP relay", () => {
       status: "live", capturedAt: iso(r.clock),
       windows: [{ label: "five-hour", model: "Gemini", utilization: r.clock < RESET ? 100 : 10, resetsAt: iso(r.clock < RESET ? RESET : RESET + 60_000) }],
     }) });
-    const p = await setup(r);
+    r.state.noteLiveModels("gem", new Set([MODEL, MEDIUM, HIGH]), T0);
+    const p = await setup(r, r, MEDIUM);
     p.start(2);
-    expect((await p.send()).status).toBe(429);
-    expect(r.calls).toHaveLength(0);
-    expect(await p.relay.fromAgent(chunk(QUOTA))).toEqual([]);
+    const response = await p.send(MODEL, "medium");
+    expect(response.status).toBe(429);
     const reserveReset = RESET + RESET_SETTLE_BUFFER_SEC * 1000;
+    expect(await response.json()).toMatchObject({
+      error: { details: expect.arrayContaining([expect.objectContaining({ metadata: expect.objectContaining({ model: MEDIUM }) })]) },
+    });
+    expect(r.calls).toHaveLength(0);
+    expect((await p.receipt(MODEL)).status).toBe(404);
+    expect((await p.receipt(HIGH)).status).toBe(404);
+    expect(await p.relay.fromAgent(chunk(QUOTA))).toEqual([]);
     expect((await p.finish(2)).error?.data.resetAt).toBe(iso(reserveReset));
-    expect(p.calls[1]).toEqual(["schedule_task", expect.objectContaining({ schedule: { type: "once", runAt: iso(reserveReset + RESUME_DELAY_MS) } })]);
-    r.clock = reserveReset + RESUME_DELAY_MS;
+    expect(p.lookups.map((url) => url.searchParams.get("model"))).toEqual([MEDIUM]);
+    expect(p.calls).toEqual([
+      ["t3_thread_organize", { action: "snooze", snoozedUntil: iso(reserveReset) }],
+      ["schedule_task", expect.objectContaining({ schedule: { type: "once", runAt: iso(reserveReset + RESUME_DELAY_MS) }, bindToCurrentThread: true })],
+    ]);
+    r.clock += 1_000;
     p.start(3);
-    expect((await p.send()).status).toBe(200);
+    expect((await p.send(MODEL, "medium")).status).toBe(429);
+    expect(await p.relay.fromAgent(chunk(QUOTA))).toEqual([]);
+    expect((await p.finish(3)).error?.data.resetAt).toBe(iso(reserveReset));
+    r.clock = reserveReset + RESUME_DELAY_MS;
+    p.start(4);
+    expect((await p.send(MODEL, "medium")).status).toBe(200);
     expect(await p.relay.fromAgent(chunk("Recovered."))).toEqual([chunk("Recovered.")]);
-    expect(await p.relay.fromAgent(end(3))).toEqual([end(3)]);
+    expect(await p.relay.fromAgent(end(4))).toEqual([end(4)]);
     await p.limit.flush();
     expect(p.calls).toHaveLength(2);
+  });
+
+  test.each(["pin", "pool"] as const)("%s keeps the generic 429 reset from the app reserve without verifying a receipt", async (kind) => {
+    const later = RESET + 90_000;
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: MODEL })]), {
+      members: ["a"],
+      app: { target: kind === "pin" ? { kind, identity: "a" } : { kind }, reservePercent: 80 },
+      readingFor: () => ({
+        status: "live", capturedAt: iso(T0),
+        windows: [
+          { label: "five-hour", model: "Gemini", utilization: 95, resetsAt: iso(RESET) },
+          { label: "seven-day", model: "Gemini", utilization: 90, resetsAt: iso(later) },
+          // With one blocking window missing its reset, preflight lets the provider answer.
+          { label: "weekly", model: "Gemini", utilization: 85 },
+        ],
+      }),
+    });
+    const p = await setup(r);
+    const withoutReceipt = await p.send(MODEL, undefined, false);
+    expect(withoutReceipt.status).toBe(429);
+    expect(withoutReceipt.headers.get("retry-after")).toBe(String((later - T0) / 1000 + RESET_SETTLE_BUFFER_SEC));
+    const body = await withoutReceipt.text();
+    expect(body).toContain(iso(later + RESET_SETTLE_BUFFER_SEC * 1000).replace(".000Z", "Z"));
+    p.start(2);
+    const withReceipt = await p.send();
+    expect(withReceipt.status).toBe(429);
+    expect(await withReceipt.text()).toBe(body);
+    expect(await (await p.receipt(MODEL)).json()).toEqual({ startedAt: T0, resetAt: null });
+    expect(await p.relay.fromAgent(chunk(QUOTA))).toEqual([]);
+    expect((await p.finish(2)).error?.data.resetAt).toBeUndefined();
+    expect(p.calls).toEqual([]);
   });
 
   test("a missing or unrelated reset gives an honest error after two read-only lookups and no wake", async () => {
