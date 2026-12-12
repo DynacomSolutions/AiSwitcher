@@ -215,7 +215,7 @@ export interface ToolLimitResult {
   holds?: LimitHold[];
   /** Google AI Ultra: the quota is unknown because AIS cannot read it. `error` holds the reason. This is no failure and no zero. */
   quotaUnknown?: true;
-  /** Provider allowance from the account's last OpenClaw report. */
+  /** Provider allowance from the account's verified omp report. */
   geminiUltra?: GeminiUltraUsage;
   /** Gemini: this account's own gateway traffic over a window (ledger), never a quota figure. */
   ledger?: LimitLedger;

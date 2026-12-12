@@ -253,7 +253,7 @@ function ultraLines(result: ToolLimitResult, now: Date): string[] {
   const reset = resetText(usage.resetAt, result.windows[0]?.resetsAt, now);
   const shares = usage.modelShares?.map(({ model, percent }) => `${model} ${percent}%`).join(", ");
   return [
-    `Monthly allowance: ${usage.remainingPercent}% remaining, ${reset ? `resets ${reset}` : "reset time unknown"} (OpenClaw report)`,
+    `Monthly allowance: ${usage.remainingPercent}% remaining, ${reset ? `resets ${reset}` : "reset time unknown"} (omp report)`,
     shares ? `Share of usage by model: ${shares}` : "Model usage shares unavailable",
     `Captured at ${new Date(usage.capturedAt).toISOString()}`,
   ];

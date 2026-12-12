@@ -21,6 +21,9 @@ import { adapterFor } from "./providers/index.ts";
 import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
+import { bounded } from "./refresh-guard.ts";
+import type { GeminiUltraLimits } from "./gemini-ultra-omp.ts";
+import type { GeminiUltraUsage } from "./gemini-ultra-report.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
@@ -113,6 +116,8 @@ export interface AdminDeps {
    * identity was read a moment ago or a read was already in flight (the recent reading stands). No answer counts as a read.
    */
   refreshUsageFor?(provider: GatewayProvider, identity: string): Promise<boolean | void>;
+  /** The host-only allowance source for the account display in GET /limits. */
+  geminiUltraLimits?: GeminiUltraLimits;
   /** Test hooks: the longest one read and the longest a whole manual refresh may take. */
   freshReadMs?: number;
   freshBudgetMs?: number;
@@ -192,7 +197,7 @@ export interface LimitLedgerRow {
 /** An identity that `GET /limits` reads, with its pool membership. */
 type LimitIdentity = { provider: GatewayProvider; identity: string; poolMember: boolean };
 
-export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** Gemini: this login's own gateway traffic over the ledger window. Usage, never a quota. */ ledger?: LimitLedgerRow; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; geminiUltra?: GeminiUltraUsage; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** Gemini: this login's own gateway traffic over the ledger window. Usage, never a quota. */ ledger?: LimitLedgerRow; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -528,7 +533,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return { status: "ok", ...window, requests, inputTokens: sum((r) => r.inputTokens), outputTokens: sum((r) => r.outputTokens), cacheReadTokens: sum((r) => r.cacheReadTokens), cacheWriteTokens: sum((r) => r.cacheWriteTokens) };
   }
 
-  /** One row per identity that has a figure, a reset, or a reason to show no figure (the cached reading, never a fresh read). */
+  /** One row per identity that has a figure, a reset, or a reason to show no figure. */
   async function readLimitRows(identities: readonly LimitIdentity[], wantBody: boolean, budgetMs: number, answerStarted: number, withLedger = true): Promise<AdminLimitRow[]> {
     const limits = new Array<AdminLimitRow>();
     let next = 0;
@@ -568,7 +573,21 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const { providerBody: storedBody, providerBodyAt: storedBodyAt, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
         const body = provider === "claude" ? redactUsageBody(storedBody) : undefined;
         const noSessionLimit = body !== undefined && bodyHasNoSessionLimit(body) && !(usage?.windows ?? []).some((w) => w.label === "five-hour");
-        const ledger = withLedger && provider === "gemini" ? await geminiLedger(identity) : undefined;
+        const gemini = withLedger && provider === "gemini";
+        const [ledger, geminiUltra] = await Promise.all([
+          gemini ? geminiLedger(identity) : undefined,
+          gemini && deps.geminiUltraLimits
+            ? bounded(deps.geminiUltraLimits(identity), Math.max(ROW_PHASE_FLOOR_MS, budgetMs - (Date.now() - answerStarted)), "Ultra allowance").catch(() => undefined)
+            : undefined,
+        ]);
+        if (geminiUltra) {
+          limits[index] = {
+            provider, identity, status: "live", capturedAt: new Date(geminiUltra.capturedAt).toISOString(),
+            windows: [], geminiUltra, ...(ledger ? { ledger } : {}), ...(deps.poolMembers ? { poolMember } : {}),
+            ...(holds.length > 0 ? { holds } : {}),
+          };
+          continue;
+        }
         limits[index] = { provider, identity, ...(ledger ? { ledger } : {}), ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
@@ -577,7 +596,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   }
 
   // Live subscription windows of every managed identity, from the same cached usage source the proxy selects on.
-  // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.
+  // A cold subscription read fills in behind. The host-only Ultra display source has its own read deadline.
   hono.get("/limits", async (c) => {
     if (!deps.usageFor) return err(404, "limits data is not available");
     const wantBody = c.req.query("body") === "1";

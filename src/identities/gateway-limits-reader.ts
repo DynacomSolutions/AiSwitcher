@@ -235,7 +235,7 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
   const holds = parseHolds(r.holds);
   const ledger = r.provider === "gemini" ? parseLedger(r.ledger) : undefined;
   const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(ledger ? { ledger } : {}), ...(r.provider === "gemini" && r.quotaUnknown === true ? { quotaUnknown: true as const } : {}), ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
-  const geminiUltra = base.quotaUnknown ? parseGeminiUltraUsage(r.geminiUltra) : undefined;
+  const geminiUltra = r.provider === "gemini" && r.status === "live" ? parseGeminiUltraUsage(r.geminiUltra) : undefined;
   if (geminiUltra) {
     const window: LimitWindow = {
       label: "month",
@@ -243,7 +243,7 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
       usedPercent: 100 - geminiUltra.remainingPercent,
       ...humanReset(geminiUltra.resetAt === undefined ? undefined : new Date(geminiUltra.resetAt).toISOString()),
     };
-    return { ...base, quotaUnknown: undefined, geminiUltra, windows: [window], status: "cached", capturedAt: new Date(geminiUltra.capturedAt).toISOString() };
+    return { ...base, quotaUnknown: undefined, geminiUltra, windows: [window], status: "live", capturedAt: new Date(geminiUltra.capturedAt).toISOString() };
   }
   const windows: LimitWindow[] = [];
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {

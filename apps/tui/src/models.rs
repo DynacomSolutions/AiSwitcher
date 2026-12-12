@@ -177,7 +177,7 @@ pub struct LimitResult {
     /// Google AI Ultra: AIS cannot read the quota. Not a failure and not zero.
     #[serde(default, rename = "quotaUnknown", alias = "quota_unknown")]
     pub quota_unknown: Option<bool>,
-    /// The monthly allowance imported from OpenClaw.
+    /// The monthly allowance from the verified omp report.
     #[serde(default, rename = "geminiUltra")]
     pub gemini_ultra: Option<GeminiUltraUsage>,
     /// Gemini: this login's own gateway traffic (usage, never a quota).
@@ -204,7 +204,7 @@ pub struct GeminiUltraModelShare {
 impl GeminiUltraUsage {
     pub fn lines(&self, reset: Option<&str>) -> Vec<String> {
         let mut lines = vec![
-            format!("{}% monthly remaining (OpenClaw)", self.remaining_percent),
+            format!("{}% monthly remaining (omp)", self.remaining_percent),
             reset.map_or_else(
                 || "Reset time unknown".to_string(),
                 |time| format!("Resets {time}"),

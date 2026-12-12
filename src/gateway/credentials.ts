@@ -488,6 +488,20 @@ export class CredentialCache {
     }
   }
 
+  /** The subject bound by AIS's Google sign-in. Read the current grant without refreshing it. */
+  async geminiUltraSubject(identity: string): Promise<string | undefined> {
+    try {
+      const id = await this.resolve(GEMINI_PROVIDER, identity);
+      const root = geminiRoot(id);
+      const grant = await readGeminiGrant(id.name, root);
+      if (grant?.route !== "google-ai-plan" || !grant.sub) return undefined;
+      if (await readGeminiRevoked(id.name, root) || await readGeminiBlocked(id.name, root)) return undefined;
+      return grant.sub;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Cheap liveness probe for pool selection: true when the login is known-dead. It never refreshes and never calls the
    * network. Selection drops a dead member before any send, so a streamed body (which cannot fail over) never lands on it.

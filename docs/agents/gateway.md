@@ -680,20 +680,31 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) quota (board row 24.549).** AIS shows "Quota unknown" for this allowance.
-Automatic refresh requires an eligible app's released, supported export of the monthly allowance and its capture time.
-The export must bind the snapshot to the Google subject of the account that supplied it.
-AIS must verify that subject against the current gateway login before it can display the figures.
+**Google AI Ultra (`google-ai-plan`) quota (board row 24.549).** A database-backed gateway on a trusted host can read the monthly allowance from its local omp installation.
+Set `AIS_GATEWAY_HOST_OMP_ULTRA=1` on that host gateway to approve the binary and its local profile.
+Install the approved native executable at `/usr/local/bin/omp`.
+The executable and its parent directories must be root-owned, real paths without group or other write access.
+The gateway service account's home must already hold its own approved omp profile with the relevant Google AI Ultra login.
+Use a dedicated service home and the standard Google source, with no broker, endpoint overrides or dotenv overrides.
+Keep unrelated logins out of the profile because omp can collect other providers before it applies the output filter.
+AIS passes only the service home and a fixed system PATH to the executable.
 
-OpenClaw added an allowance exporter in [`ad8f26e`](https://github.com/openclaw/openclaw/commit/ad8f26e84d1831856b5248aa183919b6559699af).
-OpenClaw v2026.12.10 and v2026.12.12-beta.1 lack the exporter.
-The unreleased status JSON identifies a mutable local profile name, which cannot prove the Google subject.
-The OpenClaw dependency is a release that exports usage with a verifiable subject from the same Google sign-in.
+The normal gateway `GET /limits` poll and manual refresh run `omp usage --provider google-ai-ultra --json --no-extensions`.
+Concurrent requests share one process. Its result, including a failed attempt, is cached for one minute.
+The process has an eight-second timeout and a bounded output buffer.
+AIS accepts one account-wide monthly row and requires exact agreement between the metadata subject, scope subject and current AIS Google login.
+The report must be under five minutes old and any explicit reset must be in the future.
+The display accepts zero remaining and shows an unknown reset when the report omits it.
+The allowance appears in the account display, separate from the gateway's routing and reserve.
 
-omp v19.5.1 exports the subject from its Google sign-in in JSON.
-Its usage command reads configured endpoints and can use reports from a broker.
-The export does not identify the upstream origin for the allowance.
-A suitable omp export must identify the verified subject and prove that the allowance came directly from Google.
+Upstream `7d685506` drops `raw` from command JSON and masks both subject fields when asked to redact.
+The JSON supplies the quota shape and subject but omits the origin. Trust in that origin comes from the approved local omp profile.
+omp v19.5.1 emits per-model rows. AIS checks the export shape so any approved build with the account-wide format can work.
+See the [command JSON](https://github.com/can1357/oh-my-pi/blob/7d68550689745b6bc49b8c1b856f9dc91a875d05/packages/coding-agent/src/cli/usage-cli.ts) and [monthly report producer](https://github.com/can1357/oh-my-pi/blob/7d68550689745b6bc49b8c1b856f9dc91a875d05/packages/ai/src/usage/google-ai-ultra.ts).
+
+The cluster gateway runs in pods without the approved local omp profile. It continues to show "Quota unknown".
+AIS has no trusted host-to-pod allowance feed. The credential sync path serves gateway logins and does not carry omp reports.
+Synthetic command tests cover the limits path and both account layouts. A live test still needs the approved host setup and an account match.
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the

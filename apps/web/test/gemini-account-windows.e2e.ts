@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { mapGatewayLimits } from "../../../src/identities/gateway-limits-reader.ts";
 import { ALL_EXPIRED, FULL, HEADROOM, MIXED, READ_FAILURE } from "../../../test/server/gemini-antigravity-fixture.ts";
+import { ompLimitsFixture, ompPayload, ompReport } from "../../../test/gateway/helpers/gemini-ultra-omp.ts";
 import { AccountCard } from "../src/features/accounts/account-card.tsx";
 import type { Account } from "../src/features/accounts/model.ts";
 import { GeminiWindows, LedgerBlock, QuotaUnknownRow } from "../src/features/accounts/limit-parts.tsx";
@@ -127,29 +128,32 @@ describe("Google AI Ultra account card", () => {
   });
 });
 
-describe("Google AI Ultra imported allowance", () => {
+describe("Google AI Ultra allowance from a limits refresh", () => {
   for (const variant of ["full", "compact"] as const) {
-    test(`${variant}: shows allowance, reset, model shares and gateway traffic`, () => {
-      const value = mapGatewayLimits({ limits: [{
-        provider: "gemini", identity: "sample-ultra", status: "unavailable", quotaUnknown: true,
-        geminiUltra: {
-          capturedAt: Date.parse(SINCE.until), remainingPercent: 73.5,
-          resetAt: Date.parse("2026-12-30T00:00:00.000Z"),
-          modelShares: [{ model: "gemini-4-neon", percent: 92.5 }, { model: "gemini-4-hydrogen", percent: 7.5 }],
-        },
-        ledger: { ...SINCE, status: "no-activity" },
-      }] })[0] as unknown as ToolLimitResult;
-      const html = card(variant, [value]);
-      expect(html).toContain("73.5% remaining");
-      expect(html).toContain("30 Dec");
-      expect(html).toContain("OpenClaw report");
-      expect(html).toContain("Share of usage by model");
-      expect(html).toContain("gemini-4-neon");
-      expect(html).toContain("92.5%");
-      expect(html).toContain("No request through the gateway in this period.");
-      expect(html).not.toContain("Antigravity");
-      expect(html).not.toContain("Quota unknown");
-      expect(html).not.toContain("No quota windows reported.");
+    test(`${variant}: shows the monthly allowance and ledger, including zero with an unknown reset`, async () => {
+      const rig = await ompLimitsFixture();
+      try {
+        await rig.write(ompPayload(ompReport()));
+        const html = card(variant, rowsOf(await (await rig.limits()).json()));
+        expect(html).toContain("73.5% remaining");
+        expect(html).toContain("30 Dec");
+        expect(html).toContain("omp report");
+        expect(html).toContain("Share of usage by model");
+        expect(html).toContain("gemini-4-neon");
+        expect(html).toContain("92.5%");
+        expect(html).toContain("No request through the gateway in this period.");
+        expect(html).not.toContain("Antigravity");
+        expect(html).not.toContain("Quota unknown");
+        expect(html).not.toContain("No quota windows reported.");
+        rig.advance(60_000);
+        await rig.write(ompPayload(ompReport(0, null)));
+        const exhausted = card(variant, rowsOf(await (await rig.limits(true)).json()));
+        expect(exhausted).toContain("0% remaining");
+        expect(exhausted).toContain("Reset time unknown");
+        expect(exhausted).not.toContain("Quota unknown");
+      } finally {
+        await rig.clean();
+      }
     });
   }
 });
