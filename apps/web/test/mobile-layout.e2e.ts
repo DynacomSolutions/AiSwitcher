@@ -617,6 +617,9 @@ beforeAll(async () => {
       AIS_SECRETS_FILE: join(home, ".secrets"),
       AIS_GATEWAY_ADMIN_URL: "",
       AIS_GATEWAY_ADMIN_TOKEN: "",
+      AIS_OPENCODE_USAGE_URL: "",
+      AIS_OPENCODE_USAGE_DIRECTORY: "",
+      AIS_OPENCODE_USAGE_SERVER_PASSWORD: "",
       AIS_SPEND_GUARD: "0",
       AIS_AUTH_REFRESH_INTERVAL_MS: "0",
     },
@@ -1659,6 +1662,87 @@ for (const width of [390, 1440]) {
         await mkdir(dir, { recursive: true });
         await writeFile(join(dir, `p2b-provider-${width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
       }
+    } finally {
+      await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    }
+  }, 40_000);
+}
+
+for (const width of [360, 1280]) {
+  test(`OpenCode location usage stays separate from account limits at ${width}px`, async () => {
+    await setViewport(width, width === 360 ? 740 : 900);
+    const path = "/api/opencode/usage-limits";
+    const answer = {
+      status: "available", checkedAt: Date.now(), remainingPercent: 0, resetAt: RESET_AT,
+      modelShares: [{ model: "gemini-example", percent: 100 }],
+    };
+    const accounts: LimitsResponse["results"] = [
+      {
+        toolName: "gemini", provider: "gemini", identity: { name: "synthetic-gemini", ...SYNTHETIC_IDENTITY },
+        status: "unavailable", windows: [], plan: "Ultra", quotaUnknown: true,
+      },
+      {
+        toolName: "opencode", provider: "opencode-go", identity: { name: "synthetic-go", ...SYNTHETIC_IDENTITY },
+        status: "live", windows: [{ label: "Week", category: "week", usedPercent: 22 }], plan: "Go",
+      },
+    ];
+    const answers = {
+      ...LIMITS_ANSWERS,
+      "/api/status": { ok: true, version: "fixture", home: "/synthetic", aisHome: "/synthetic/ais", tools: [] },
+      "/api/pools/usage": { ...SYNTHETIC_POOLS, pools: [] },
+      "/api/identities": { registries: [] },
+      "/api/auth": { entries: [{ toolName: "gemini", identity: "synthetic-gemini", kind: "oauth", state: "ok", route: "google-ai-plan", fixable: [] }] },
+      "/api/auth/refresh": { results: [], rows: [], gateway: { state: "ok" } },
+      "/api/limits": { ...SYNTHETIC_LIMITS, results: accounts },
+      [path]: answer,
+    };
+    const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+      source: `window.openCodeAnswers = ${JSON.stringify(answers)};
+        (${limitsStub.toString()})(window.openCodeAnswers);
+        const read = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (new URL(input instanceof Request ? input.url : input, location.href).pathname === ${JSON.stringify(path)} && window.failOpenCodeRead) {
+            return Promise.resolve(new Response(null, { status: 502 }));
+          }
+          return read(input, init);
+        };`,
+    });
+    try {
+      await open("/identities");
+      const panel = "document.querySelector('section[aria-labelledby=opencode-usage-heading]')";
+      const panelText = `(${panel}?.innerText ?? '')`;
+      await waitFor("location quota and unknown account quota", 10_000, () => page.eval<boolean>(`
+        ${panelText}.includes('0% remaining') && !!document.querySelector('[data-key="gemini/synthetic-gemini"] [data-slot=quota-unknown]')
+      `));
+      const visible = await page.eval<string>(panelText);
+      for (const label of ["Google AI Ultra", "Active OpenCode location", "Monthly allowance", "Resets", "Checked", "gemini-example", "100%"]) {
+        expect(visible).toContain(label);
+      }
+      expect(await page.eval(`${panel}.closest('[data-key]') === null`)).toBe(true);
+      expect(await page.eval(`document.querySelector('[data-key="opencode/synthetic-go"]').innerText.includes('22%')`)).toBe(true);
+      const measured = await page.eval<{ scrollWidth: number; clientWidth: number }>(MEASURE);
+      expect(measured.scrollWidth).toBeLessThanOrEqual(measured.clientWidth);
+      if (evidence) {
+        await mkdir(evidence, { recursive: true });
+        if (width === 360) await page.eval(`${panel}.scrollIntoView({ block: 'center' })`);
+        await writeFile(join(evidence, `opencode-location-${width}.png`), await page.screenshot());
+      }
+
+      const refresh = `${panel}.querySelector('button').click()`;
+      await page.eval(`window.failOpenCodeRead = true; ${refresh}`);
+      await waitFor("refresh failure without old figures", 5_000, () => page.eval<boolean>(`
+        ${panelText}.includes('Usage unavailable') && !${panelText}.includes('%')
+      `));
+
+      await page.eval(`window.failOpenCodeRead = false;
+        window.openCodeAnswers[${JSON.stringify(path)}].checkedAt = Date.now() - 76_000;
+        ${refresh}`);
+      await waitFor("age expiry without old figures", 5_000, () => page.eval<boolean>(`
+        ${panelText}.includes('Usage reading expired') && !${panelText}.includes('%')
+      `));
+
+      await page.eval(`window.openCodeAnswers[${JSON.stringify(path)}] = null; ${refresh}`);
+      await waitFor("unsupported location panel hidden", 5_000, () => page.eval<boolean>(`!${panel}`));
     } finally {
       await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
     }

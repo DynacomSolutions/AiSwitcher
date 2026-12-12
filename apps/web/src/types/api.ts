@@ -457,6 +457,11 @@ export interface ToolLimitResult {
   resetPendingUntil?: number;
 }
 
+export type OpenCodeUsageLimitsResponse =
+  | null
+  | { status: "unavailable" }
+  | (Omit<NonNullable<ToolLimitResult["geminiUltra"]>, "capturedAt"> & { status: "available"; checkedAt: number });
+
 export interface LimitsResponse {
   results: ToolLimitResult[];
   cached: boolean;

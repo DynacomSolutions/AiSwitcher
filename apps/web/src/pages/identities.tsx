@@ -13,6 +13,7 @@ import { GlobalUsageCards } from "@/components/usage-counter";
 import { BackToIdentities, AccountDetail, DetailMissing, DetailSkeleton, PoolDetail } from "@/features/accounts/detail";
 import { CreateIdentityDialog, AddGatewayIdentityDialog } from "@/features/accounts/dialogs/identity-dialogs";
 import { DetailSheet } from "@/features/accounts/detail-sheet";
+import { OpenCodeUsagePanel } from "@/features/accounts/opencode-usage-panel";
 import { IDENTITIES_PATH, parseAccountRoute, toolForProvider, viewBehindDetail } from "@/features/accounts/paths";
 import { RefreshProvider } from "@/features/accounts/refresh-context";
 import { useAccounts } from "@/features/accounts/use-accounts";
@@ -206,6 +207,7 @@ export function IdentitiesPage() {
           {data.autoResetError && !loading ? (
             <ErrorBanner message={`Automatic reset settings could not be read: ${data.autoResetError}`} />
           ) : null}
+          <OpenCodeUsagePanel />
           {body}
 
           {route.kind !== "list" ? (

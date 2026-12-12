@@ -166,6 +166,7 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/identities",
   "/api/events",
   "/api/limits",
+  "/api/opencode/usage-limits",
   "/api/pools/usage",
   "/api/limits/auto-reset",
   "/api/limits/:provider/auto-reset",

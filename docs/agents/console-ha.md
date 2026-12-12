@@ -70,6 +70,7 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `PUT /api/gateway/pools/:tool/:pool/members/:member` | Change. Versioned gateway registry edit. Dispatch to the host service for app provisioning until the single worker owns that job. |
 | `GET /api/events` | Change. Use portable loaders in part 2 and shared invalidation when available. |
 | `GET /api/limits` | Change. Runs the host scan even with gateway admin. The merge and account enrichment also use host state. Preserve filters, raw and refresh semantics. |
+| `GET /api/opencode/usage-limits` | Direct. Reads the configured OpenCode server for one location. |
 | `GET /api/pools/usage` | Change. Gateway ledger and local pool, Gemini and account readers. Replace local enrichment with shared sources. |
 | `GET /api/limits/auto-reset` | Direct. Gateway admin settings. |
 | `GET /api/limits/:provider/auto-reset` | Direct. Gateway admin settings. |
@@ -124,6 +125,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/identities` | Gateway registry rows and Gemini login metadata | List identities, retirement and pool membership. |
 | `GET /api/events` | Gateway store and portable topic loaders | Check the store before streaming. Poll shared data on the existing intervals. |
 | `GET /api/limits` | Gateway limits, registry and redacted account metadata | Keep tool and account filters and raw Claude bodies. With a tool filter, `GET /api/limits?refresh=1` makes the gateway do a fresh upstream read. The console sends a GET request. |
+| `GET /api/opencode/usage-limits` | Operator-configured OpenCode server | Read the Google AI Ultra allowance for the configured location. |
 | `GET /api/pools/usage` | Gateway identity ledger, registry and redacted account metadata | Report current pools and both usage periods in the configured zone. |
 | `GET /api/limits/auto-reset` | Gateway settings | List settings for all providers. |
 | `GET /api/limits/:provider/auto-reset` | Gateway settings | List settings for one provider. |

@@ -138,7 +138,7 @@ export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
   );
 }
 
-export function GeminiUltraAllowance({ usage }: { usage: NonNullable<ToolLimitResult["geminiUltra"]> }) {
+export function GeminiUltraAllowance({ usage, checked = false }: { usage: NonNullable<ToolLimitResult["geminiUltra"]>; checked?: boolean }) {
   const { capturedAt, remainingPercent, resetAt, modelShares } = usage;
   const used = 100 - remainingPercent;
   return (
@@ -151,7 +151,7 @@ export function GeminiUltraAllowance({ usage }: { usage: NonNullable<ToolLimitRe
       <p className="text-xs text-muted-foreground" data-slot="reset-times">
         {resetAt === undefined ? "Reset time unknown" : <>Resets {formatResetTimes(resetAt)} · <ResetCountdown ms={resetAt} /></>}
       </p>
-      <p className="text-xs text-muted-foreground">Reported {formatResetTimes(capturedAt, { roundUp: false })}</p>
+      <p className="text-xs text-muted-foreground">{checked ? "Checked" : "Reported"} {formatResetTimes(capturedAt, { roundUp: false })}</p>
       <div className="text-xs text-muted-foreground">
         {modelShares ? (
           <>

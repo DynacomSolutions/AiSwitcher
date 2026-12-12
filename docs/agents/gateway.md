@@ -692,13 +692,23 @@ A connection can change between the two reads, so AIS cannot tie a usage value t
 [OpenCode server API](https://opencode.ai/docs/server/)
 [OpenCode Google allowance change](https://github.com/anomalyco/opencode/pull/70283)
 
-A separate OpenCode view could show the result for the requested location without attributing it to a gateway identity.
-It requires a trusted connection to an official OpenCode server that returns `data.google`.
-The AIS Limits panel uses the gateway admin and, in host mode, the host scan. It has no supported connection to an OpenCode server.
-The OpenCode Go limits reader uses a different API.
+The WebUI Identities page can read the Google AI Ultra allowance for one operator-selected OpenCode location. It shows the reading in a separate panel.
+AIS account quotas still show "Quota unknown". The OpenCode Go limits reader uses a different API.
 
-The allowance fields inform the display tests. Monthly figures for an AIS account require a permitted source that binds the reading to that account.
-Gateway traffic and holds still appear below.
+Enable the panel only when all of these conditions apply.
+
+- Use an official OpenCode server release that includes the Google allowance in the documented response. OpenCode v2.5.1 has no such field.
+- Select an OpenCode location that already has an active Google AI Ultra connection. OpenCode owns the connection and can renew its own grant during a read.
+- Set `AIS_OPENCODE_USAGE_URL` on the AIS console server to a trusted HTTPS origin. Plain HTTP is allowed only on loopback.
+- Set `AIS_OPENCODE_USAGE_DIRECTORY` to the canonical absolute directory on the OpenCode server. AIS verifies the response location against this directory.
+- If the server requires OpenCode HTTP Basic authentication, set `AIS_OPENCODE_USAGE_SERVER_PASSWORD` through the console's secret configuration. Use the default OpenCode server username `opencode`.
+- Configure the same origin and directory on all replicas of one console. Grant console access only to people authorised to see the selected location's usage.
+
+AIS uses the existing OpenCode server connection and the open console page polls it once per minute.
+The panel's Refresh button reads again through the same endpoint. OpenCode controls its own usage cache.
+The panel hides figures after 75 seconds without a successful check or when the reported reset passes.
+OpenCode does not send a source timestamp. The panel shows when AIS received the reading.
+AIS reads no Google credentials and sends no requests to Google for this panel.
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the
