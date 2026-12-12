@@ -64,7 +64,6 @@ export interface UsageState {
 
 /** The cube names a provider by its upstream name. The tree names it by the wrapped tool. */
 const CUBE_PROVIDER: Record<string, string> = {
-  bedrock: "aws-bedrock",
   claude: "anthropic",
   codex: "openai",
   gemini: "google",
@@ -91,11 +90,17 @@ export function dayInZone(nowMs: number, zone: string): string {
   }
 }
 
+const bedrockProviders = ["bedrock", "aws-bedrock", "aws_bedrock"];
+
+function providerSelection(providers: readonly string[]): Set<string> {
+  return new Set(providers.flatMap(provider => bedrockProviders.includes(provider) ? bedrockProviders : [provider]));
+}
+
 export function filterCounterEvidence(
   evidence: readonly UsageCounterEvidence[] | undefined, state: UsageState, nowMs: number,
 ): UsageCounterEvidence[] {
   if (!evidence || state.identity.length + state.pool.length + state.model.length + state.app.length > 0) return [];
-  const providers = new Set(state.provider);
+  const providers = providerSelection(state.provider);
   return evidence.filter((record) =>
     (providers.size === 0 || providers.has(record.provider)) &&
     withinRange(record.day, periodRange(state.since, dayInZone(nowMs, record.zone))),
@@ -104,11 +109,15 @@ export function filterCounterEvidence(
 
 /** Build the shared selection filters. A pool token expands to its members through the tree. */
 function selectionFilter(state: UsageState, tree: AccountTree): CubeFilter {
-  const identities = [...expandSelection(tree, { identity: state.identity, pool: state.pool })].map(cubeToken);
+  // The gateway uses bedrock. Imported series can retain the AWS spelling.
+  const identities = [...expandSelection(tree, { identity: state.identity, pool: state.pool })].flatMap(token => {
+    const key = cubeToken(token);
+    return key.startsWith("bedrock.") ? bedrockProviders.map(provider => identityKey(provider, key.slice("bedrock.".length))) : [key];
+  });
   // A selection that names nothing the tree knows must match nothing, not everything.
   if (identities.length === 0 && state.identity.length + state.pool.length > 0) identities.push(NO_MATCH);
   return {
-    providers: new Set(state.provider),
+    providers: providerSelection(state.provider),
     identities: new Set(identities),
     models: new Set(state.model.filter(isReportableModel)),
     apps: new Set(state.app),

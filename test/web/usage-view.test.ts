@@ -312,5 +312,9 @@ test("cubeToken maps Gemini, Grok, OpenCode, SubQ and Bedrock tool tokens to the
   expect(buildUsageView(multiCube, state({ identity: [identityToken("opencode", "oc1")] }), multiTree, TODAY).totals.tokens).toBe(50);
   expect(filterSources(sources, state({ identity: [identityToken("opencode", "oc1")] }), multiTree).map((r) => r.identity.name)).toEqual(["oc1"]);
   expect(buildUsageView(multiCube, state({ identity: [identityToken("subq", "s1")] }), multiTree, TODAY).totals.tokens).toBe(20);
-  expect(buildUsageView(multiCube, state({ identity: [identityToken("bedrock", "b1")] }), multiTree, TODAY).totals.tokens).toBe(10);
+  const bedrock = state({ provider: ["aws-bedrock"], identity: [identityToken("bedrock", "b1")] });
+  expect(buildUsageView(multiCube, bedrock, multiTree, TODAY).totals.tokens).toBe(10);
+  const variants = ["bedrock", "aws-bedrock", "aws_bedrock"].map(provider => ({ provider, identity: { name: "b1" } }));
+  expect(filterSources([...variants, { provider: "bedrock", identity: { name: "b2" } },
+    { provider: "openai", identity: { name: "b1" } }], bedrock, multiTree)).toEqual(variants);
 });

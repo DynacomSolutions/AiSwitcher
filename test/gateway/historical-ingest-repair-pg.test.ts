@@ -188,7 +188,10 @@ if (!url && process.env.CI && !optOut) {
         });
         expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({ paused: false, staleSources: 1 });
         await ingestHistoricalUsageBatch(db);
-        expect(await bedrockRows(db)).toMatchObject([{ project: archiveProject, est_cost_usd: 5 }]);
+        expect(await bedrockRows(db)).toEqual([{
+          historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}::p:${archiveProject}`,
+          project: archiveProject, est_cost_usd: 5, input_tokens: "100",
+        }]);
         expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({ staleSources: 0, blockedAccounts: 0 });
         expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
         const [balance] = await db`SELECT sum(input_tokens)::int AS tokens, sum(est_cost_usd) AS cost
@@ -239,7 +242,7 @@ if (!url && process.env.CI && !optOut) {
       const unrelated = await db`SELECT * FROM gateway_usage WHERE provider <> 'bedrock' ORDER BY historical_key`;
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(2);
       expect(await totals()).toEqual(before);
-      await db.unsafe(PROJECTS_ROLLUP_INSERT_SQL, ["UTC", "2026-10-09", "2026-10-10", 200, "[]", "[]"]);
+      await db.unsafe(PROJECTS_ROLLUP_INSERT_SQL, ["UTC", "2026-10-09", "2026-10-10", "[]", "[]"]);
       expect<unknown>(await db`SELECT sum(input_tokens)::int AS tokens, sum(est_cost_usd) AS cost
         FROM gateway_usage_projects_daily WHERE provider = 'bedrock'`).toEqual([{ tokens: 200, cost: 10 }]);
       expect<unknown>(await db`SELECT count(*)::int AS n FROM gateway_usage WHERE provider = 'bedrock' AND NOT historical_active`).toEqual([{ n: 2 }]);
