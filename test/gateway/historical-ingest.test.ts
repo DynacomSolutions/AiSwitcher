@@ -617,7 +617,7 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
         if (text.includes("FROM gateway_usage_projects_daily")) return [];
         if (text.includes("session_key = ANY")) {
           return [
-            { provider: "claude", session_key: "sess-pi", first_ts: "2026-10-15T00:00:00.000Z" },
+            { provider: "claude", identity: "acct-a", session_key: "sess-pi", first_ts: "2026-10-15T00:00:00.000Z" },
           ];
         }
         if (text.includes("FROM ais_transcript_part")) {
@@ -1198,6 +1198,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           }];
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage_history_repairs")) return [{ id: "1" }];
         if (text.includes("INSERT INTO gateway_usage ")) {
           const rows = values[0] as typeof insertedRows;
           insertedRows.push(...rows);
@@ -1300,7 +1301,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
 
   test("migration 0057 cleans post-cutoff pool transcript rows, resets history state, and rewinds projects state", async () => {
     const sql = await Bun.file(new URL("../../src/gateway/migrations/0057_usage_historical_full_gap_reconcile.sql", import.meta.url)).text();
-    expect(sql).toContain("DELETE FROM gateway_usage g");
+    expect(sql).toContain("UPDATE gateway_usage g SET historical_active = false");
     expect(sql).toContain("lower(g.identity) IN ('swap', 'pool') OR lower(g.identity) LIKE '%-pool'");
     expect(sql).toContain("DELETE FROM gateway_usage_historical_file_state");
     expect(sql).toContain("DELETE FROM gateway_usage_historical_history_state");
@@ -1308,7 +1309,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(sql).toContain("complete = false");
   });
 
-  test("multi-batch ingest clears history state in commit tx, defers reconcile while behind, and retries safely after lock contention", async () => {
+  test("multi-batch ingest invalidates history state in commit tx, defers reconcile while behind, and retries after lock contention", async () => {
     const ageIdentity = await generateIdentity();
     const recipient = await identityToRecipient(ageIdentity);
     const file1Text = JSON.stringify({
@@ -1332,9 +1333,9 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const historyState = new Map<string, { generation: string; reconcileVersion: number }>([
       ["host-snapshot-daily", { generation: "2026-11-10T00:00:00.000Z", reconcileVersion: HISTORICAL_HISTORY_RECONCILE_VERSION }],
     ]);
-    let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
+    const historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
-    let historyStateClearedInTx = false;
+    let historyStateInvalidatedInTx = false;
     let inTx = false;
     let failHistoryLockOnce = true;
     let lockCalls = 0;
@@ -1360,16 +1361,17 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
             reconcile_version: entry.reconcileVersion,
+            input_watermark: undefined,
           }));
         }
-        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
-          if (inTx) historyStateClearedInTx = true;
-          historyState.clear();
+        if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+          if (inTx) historyStateInvalidatedInTx = true;
+          for (const entry of historyState.values()) entry.reconcileVersion = 0;
           return [];
         }
         if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
@@ -1456,10 +1458,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           doneFiles.add(String(values[0]));
           return [];
         }
-        if (text.includes("DELETE FROM gateway_usage") && text.includes("historical_key LIKE 'hh:%'")) {
-          historyRows = [];
-          return [];
-        }
+        if (text.includes("INSERT INTO gateway_usage_history_repairs")) return [{ id: "1" }];
         if (text.includes("INSERT INTO gateway_usage ")) {
           const rows = values[0] as Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }>;
           for (const r of rows) {
@@ -1492,14 +1491,14 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
 
     const sql = makeSql();
 
-    // Batch 1 (maxFiles: 1): inserts tr: for file 501, clears history state in commit tx, and defers reconcile while behind=true.
+    // Batch 1 inserts tr: for file 501 and invalidates history state without discarding it.
     const batch1 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
     expect(batch1.filesProcessed).toBe(1);
     expect(batch1.eventsInserted).toBe(1);
     expect(batch1.historyEventsInserted).toBe(0);
     expect(batch1.behind).toBe(true);
-    expect(historyStateClearedInTx).toBe(true);
-    expect(historyState.size).toBe(0);
+    expect(historyStateInvalidatedInTx).toBe(true);
+    expect(historyState.get("host-snapshot-daily")?.reconcileVersion).toBe(0);
     expect(historyRows).toHaveLength(0);
 
     // Batch 2 (final file 502 is post-cutoff so eventsInserted=0): runs reconcileHistoryPass, hits lock contention, leaves state dirty.
@@ -1508,7 +1507,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(batch2.eventsInserted).toBe(0);
     expect(batch2.historyEventsInserted).toBe(0);
     expect(batch2.behind).toBe(true);
-    expect(historyState.size).toBe(0);
+    expect(historyState.get("host-snapshot-daily")?.reconcileVersion).toBe(0);
 
     // Batch 3 (retry with no remaining files): reconciles hh: against complete tr: set and restores history state.
     const batch3 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
@@ -1741,7 +1740,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const fileState = new Map<string, { generation: number; shipped_bytes: number; status: string; error: string | null }>();
     const historyState = new Map<string, { generation: string; reconcileVersion: number }>();
     const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
-    let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
+    const historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     let bulkUpsertCalls = 0;
     let candidateQueryVerified = false;
     const selectedIdsPerBatch: string[][] = [];
@@ -1780,6 +1779,10 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return [{ count }];
         }
         if (text.includes("FROM ais_transcript_file f")) {
+          if (text.includes("FOR SHARE OF f")) {
+            const ids = values[0] as string[];
+            return transcriptFiles.filter((file) => ids.includes(file.id));
+          }
           if (text.includes("COALESCE(s.error, '') <> 'post_cutoff'")) candidateQueryVerified = true;
           const limit = Number(values[values.length - 1] ?? 41);
           const selected = transcriptFiles.filter(isPending).slice(0, limit);
@@ -1811,15 +1814,16 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           });
           return [];
         }
-        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
-          historyState.clear();
+        if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+          for (const entry of historyState.values()) entry.reconcileVersion = 0;
           return [];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
             reconcile_version: entry.reconcileVersion,
+            input_watermark: undefined,
           }));
         }
         if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
@@ -1884,10 +1888,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             est_cost_usd: r.est_cost_usd ?? 0,
           }));
         }
-        if (text.includes("DELETE FROM gateway_usage") && text.includes("historical_key LIKE 'hh:%'")) {
-          historyRows = [];
-          return [];
-        }
+        if (text.includes("INSERT INTO gateway_usage_history_repairs")) return [{ id: "1" }];
         if (text.includes("INSERT INTO gateway_usage ")) {
           const rows = values[0] as Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }>;
           for (const r of rows) {
@@ -1953,7 +1954,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
       ["host-snapshot-daily", { generation: latestGen, reconcileVersion: 1 }],
       ["host-snapshot-models", { generation: latestGen, reconcileVersion: 1 }],
     ]);
-    let historyRows: Array<{
+    const historyRows: Array<{
       ts: string;
       provider: string;
       identity: string;
@@ -1981,11 +1982,12 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             { source: "host-snapshot-models", generation: latestGen },
           ];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
             reconcile_version: entry.reconcileVersion,
+            input_watermark: undefined,
           }));
         }
         if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
@@ -2075,14 +2077,12 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         }
         if (text.includes("historical_key LIKE 'tr:%'")) return [];
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
-        if (text.includes("SELECT min(ts) AS min_ts")) {
-          const min = historyRows.map((r) => r.ts).sort()[0] ?? null;
-          return [{ min_ts: min }];
+        if (text.includes("g.ts::text AS stamp")) {
+          const grok = historyRows.find((r) => r.provider === "grok")!;
+          return [{ ...grok, ts: new Date(grok.ts), model: null, client: "host-history", session_key: null, project: null,
+            input_tokens: "20000", output_tokens: "2000", cache_read_tokens: "0", cache_write_tokens: "0", historical_active: true }];
         }
-        if (text.includes("DELETE FROM gateway_usage") && text.includes("historical_key LIKE 'hh:%'")) {
-          historyRows = [];
-          return [];
-        }
+        if (text.includes("INSERT INTO gateway_usage_history_repairs")) return [{ id: "1" }];
         if (text.includes("INSERT INTO gateway_usage ")) {
           const rows = values[0] as typeof historyRows;
           historyRows.push(...rows);
@@ -2118,7 +2118,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const first = await ingestHistoricalUsageBatch(sql);
     expect(first.behind).toBe(false);
     expect(first.skipped).toBe(false);
-    expect(first.historyEventsInserted).toBe(4);
+    expect(first.historyEventsInserted).toBe(3);
     expect(first.minInsertedTs).toBe("2026-04-20T12:00:00.000Z");
     expect(rewoundMinTs as string | null).toBe("2026-04-20T12:00:00.000Z");
     expect(reconcileExecutions).toBe(1);
@@ -2202,7 +2202,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: latestGen }];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark")) {
           return [];
         }
         if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
@@ -2235,6 +2235,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return [];
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage_history_repairs")) return [{ id: "1" }];
         if (text.includes("INSERT INTO gateway_usage ")) {
           const rows = values[0] as unknown[];
           return rows.map(() => ({ ok: 1 }));
@@ -2260,8 +2261,8 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     const query = capturedCoverageQueries[0]!;
     expect(query.sql).toContain("GROUP BY 1, 2, 3");
     expect(query.sql).not.toMatch(/GROUP BY[\s\S]*AT TIME ZONE/i);
-    // Bound values must be [zone, HISTORICAL_INGEST_APP] only (never binding zone twice).
-    expect(query.values).toEqual(["Asia/Bangkok", HISTORICAL_INGEST_APP]);
+    expect(query.values.slice(0, 2)).toEqual(["Asia/Bangkok", HISTORICAL_INGEST_APP]);
+    expect(query.values.filter((value) => value === "Asia/Bangkok")).toHaveLength(1);
 
     // Guard against any future GROUP BY clause in historical-ingest-pg.ts interpolating parameters.
     const source = await Bun.file(new URL("../../src/gateway/historical-ingest-pg.ts", import.meta.url)).text();
@@ -2331,6 +2332,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         }
         if (text.includes("historical_key LIKE 'tr:%'")) return [];
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+        if (text.includes("INSERT INTO gateway_usage_history_repairs")) return [{ id: "1" }];
         if (text.includes("INSERT INTO gateway_usage ")) {
           const rows = values[0] as typeof inserted;
           inserted.push(...rows);
@@ -3065,10 +3067,8 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     ).text();
     expect(mig).toContain("file_too_large");
     expect(mig).toContain("too_many_parts");
-    expect(mig).toContain("g.provider = u.tool");
-    expect(mig).toContain("g.identity = u.identity");
-    expect(mig).toContain("g.session_key = u.session_id");
-    expect(mig).toContain("starts_with(g.historical_key");
+    expect(mig).not.toMatch(/DELETE FROM gateway_usage\b/u);
+    expect(mig).toContain("DELETE FROM gateway_usage_historical_file_state s");
     expect(mig).toContain("rtrim(project");
     expect(mig).toContain("!~* '/\\.git$'");
     expect(mig).toContain("reconcile_version = LEAST(reconcile_version, 3)");

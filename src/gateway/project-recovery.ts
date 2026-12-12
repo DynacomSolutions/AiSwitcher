@@ -54,15 +54,12 @@ export interface SessionResolution {
 const clean = (v: string | null | undefined): string => (typeof v === "string" ? v.trim() : "");
 
 /**
- * The label of a session record: its own `project` column (plausible and under an explicit owner), else its working folder. The folder
- * resolves only through the repository layout or an exact `<org>/<repo>` pair of a known label. The learned folder lookup (other sessions
- * that worked in the same folder) is NOT used: it would let one account's folder decide another account's session.
+ * Both stored metadata and the working folder can name a project. Keep both for the conflict check.
+ * Disable the shared learned-folder index so another account's folder cannot decide this session.
  */
-function labelOfRecord(row: { project: string | null; cwd: string | null }, known: string[]): string | undefined {
-  const direct = storedProjectLabel(row.project, known);
-  if (direct !== undefined) return direct;
+function labelsOfRecord(row: { project: string | null; cwd: string | null }, known: string[]): Array<string | undefined> {
   const cwd = clean(row.cwd);
-  return cwd === "" ? undefined : labelFromCwd(cwd, known, { learned: false });
+  return [storedProjectLabel(row.project, known), cwd === "" ? undefined : labelFromCwd(cwd, known, { learned: false })];
 }
 
 /** Decides one session. `known` is the list from `loadProjectKnowledge` (the explicit evidence is attached to it). */
@@ -78,14 +75,14 @@ export function resolveSessionProject(ev: SessionEvidence, known: string[]): Ses
 
   let hasFolderEvidence = false;
   for (const rec of ev.records) {
-    add(labelOfRecord(rec, known), "record");
+    for (const label of labelsOfRecord(rec, known)) add(label, "record");
     if (clean(rec.project) !== "" || clean(rec.cwd) !== "") hasFolderEvidence = true;
     for (const path of rec.paths) {
       // A storage path counts only through its Claude project folder key (the encoded working folder). The storage root and the file name are
       // places of the archive, not of the work, so they never name a project.
       const key = deriveSessionProjectKey(rec.kind, path.relPath);
       if (key !== "_") {
-        add(decodeProjectKey(key, known), "path");
+        add(decodeProjectKey(key, known, { learned: false }), "path");
         hasFolderEvidence = true;
       }
     }
@@ -94,7 +91,7 @@ export function resolveSessionProject(ev: SessionEvidence, known: string[]): Ses
     add(storedProjectLabel(t.detectedProject, known), "transcript");
     const key = clean(t.projectKey);
     if (key !== "" && key !== "_") {
-      add(decodeProjectKey(key, known), "transcript");
+      add(decodeProjectKey(key, known, { learned: false }), "transcript");
       hasFolderEvidence = true;
     }
     if (clean(t.detectedProject) !== "") hasFolderEvidence = true;
@@ -105,8 +102,7 @@ export function resolveSessionProject(ev: SessionEvidence, known: string[]): Ses
   }
   const parentLabels = new Set<string>();
   for (const parent of ev.parents) {
-    const label = labelOfRecord(parent, known);
-    if (label) parentLabels.add(label);
+    for (const label of labelsOfRecord(parent, known)) if (label) parentLabels.add(label);
     if (clean(parent.project) !== "" || clean(parent.cwd) !== "") hasFolderEvidence = true;
   }
 
@@ -136,16 +132,22 @@ export const KEY_PROOF_TOOLS = ["claude", "codex", "kimi", "gemini", "subq"] as 
  * The session id that a historical `tr:` key names for one row, or null. The key is `tr:<provider>:<identity>:<session>:<rest>` for the
  * tools in `KEY_PROOF_TOOLS` (`createClaudeExtractor`, `createCodexExtractor`, `createKimiExtractor`, `createGenericJsonlExtractor`). The
  * prefix must equal the row's OWN provider and identity exactly, so a key of another account or tool, a Pi key (`tr:pi:<provider>:...`)
- * or a key with no session segment gives null. The database pass computes the same value in SQL (`DERIVED_KEY_SQL`); a test pins both.
+ * or a key with no session segment gives null. The database pass computes the same value in SQL (`DERIVED_KEY_SQL`); tests pin both.
  */
 export function sessionFromHistoricalKey(provider: string, identity: string, historicalKey: string | null | undefined): string | null {
   if (!(KEY_PROOF_TOOLS as readonly string[]).includes(provider) || identity === "" || typeof historicalKey !== "string") return null;
   const prefix = `tr:${provider}:${identity}:`;
   if (!historicalKey.startsWith(prefix)) return null;
-  const session = historicalKey.slice(prefix.length).split(":")[0] ?? "";
-  return SAFE_SESSION.test(session) ? session : null;
+  const rest = historicalKey.slice(prefix.length);
+  const end = rest.indexOf(":");
+  if (end < 0 || end === rest.length - 1) return null;
+  const session = rest.slice(0, end);
+  const pattern = provider === "claude" ? CLAUDE_SESSION_SQL : SAFE_SESSION_SQL;
+  return new RegExp(pattern, "u").test(session) ? session : null;
 }
 
-/** A session id that is safe to read out of a key: no separator, no path character, 6 to 128 characters. */
-export const SAFE_SESSION = /^[A-Za-z0-9][A-Za-z0-9_.-]{5,127}$/u;
-export const SAFE_SESSION_SQL = "^[A-Za-z0-9][A-Za-z0-9_.-]{5,127}$";
+const SESSION_SEGMENT = "[A-Za-z0-9][A-Za-z0-9_.-]{5,127}";
+export const SAFE_SESSION_SQL = `^${SESSION_SEGMENT}$`;
+// Both archives use claudeRefsFromPath, which also emits short agent IDs such as a1.
+const CLAUDE_AGENT_SEGMENT = "[A-Za-z0-9][A-Za-z0-9_.-]{0,127}";
+export const CLAUDE_SESSION_SQL = `^${SESSION_SEGMENT}(/${CLAUDE_AGENT_SEGMENT})?$`;

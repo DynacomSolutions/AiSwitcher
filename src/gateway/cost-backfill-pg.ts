@@ -101,7 +101,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(opts.lockTimeoutMs)}`);
     const groups = (await tx.unsafe(
       `SELECT provider, model, COUNT(*) AS requests FROM gateway_usage
-       WHERE ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0
+       WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0
        GROUP BY provider, model`,
       [lo, hi],
     )) as Array<{ provider: string; model: string; requests: unknown }>;
@@ -116,7 +116,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
       // RETURNING gives the changed rows themselves, so the count never depends on a driver field.
       const done = (await tx.unsafe(
         `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)}
-         WHERE ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0
+         WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0
          RETURNING ts`,
         [lo, hi, provider, model],
       )) as Array<{ ts: unknown }>;
@@ -133,7 +133,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
         if (!rates) continue;
         const done = (await tx.unsafe(
           `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)}
-           WHERE ts >= $1::timestamptz AND ts < $2::timestamptz AND provider = $3 AND status = 'ok' AND ${step.where}
+           WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND provider = $3 AND status = 'ok' AND ${step.where}
              AND est_cost_usd > 0 AND ${TOKENS} > 0 AND abs(est_cost_usd - ${costOf(rates)}) > 1e-9
            RETURNING ts`,
           [lo, hi, step.provider],

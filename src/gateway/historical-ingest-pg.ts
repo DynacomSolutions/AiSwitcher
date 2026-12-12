@@ -1,9 +1,10 @@
+import { codexRefFromPath } from "../cli/sessions/codex-indexer.ts";
+import { parseMetaLine } from "../cli/sessions/codex.ts";
 import { createHash } from "node:crypto";
 import type { SQL } from "bun";
-import { parseIdentitiesFile } from "../identities/store.ts";
-import { aisBedrockRegistryPath } from "../shared/ais-home.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
+import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
   canonicalGatewayProvider,
   createHistoricalTranscriptExtractor,
@@ -11,6 +12,7 @@ import {
   HISTORICAL_INGEST_APP,
   HISTORICAL_TRANSCRIPT_TOOLS,
   isPoolIdentity,
+  isSharedTranscriptIdentity,
   type BedrockIdentityNames,
   type HistoricalTranscriptExtractor,
   type HistoricalTranscriptTotal,
@@ -19,7 +21,6 @@ import {
   deriveSessionIdentity,
   deriveSessionProjectKey,
 } from "./historical-ingest.ts";
-import type { HomeStoreClient } from "./home-store.ts";
 import { MAX_PART_BYTES as MAX_SESSION_PART_PLAIN_BYTES } from "./sessions/session-store.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
 import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
@@ -30,15 +31,13 @@ import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
-/** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
-export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
-/**
- * Monotonic version of the host-history reconciliation algorithm stored in
- * `gateway_usage_historical_history_state.reconcile_version`. Bump this whenever
- * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
- * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
- */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 11;
+import {
+  ArchiveRepairDeferred, authoriseHistoricalWriter, fenceHistoricalPublication,
+  HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
+  publishHistoricalRepair, rewindProjectsState, startHistoricalRepair, type ArchiveRepair,
+} from "./historical-ledger-pg.ts";
+export { readHistoricalBedrockIdentities } from "./historical-bedrock-identities.ts";
+export { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 /**
  * Version of the project attribution a session-archive file got, stored in
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
@@ -83,7 +82,7 @@ export interface HistoricalIngestOptions {
    * mode and tests without a sessions object store degrade cleanly.
    */
   sessionsArchive?: HistoricalSessionArchive;
-  loadBedrockIdentities?: () => Promise<readonly BedrockIdentityNames[]>;
+  loadBedrockIdentities?: () => Promise<HistoricalBedrockRegistrySnapshot | undefined>;
   /** Run the project recovery pass (`project-recovery-pg.ts`) once the archives are caught up. Off by default. */
   recoverProjects?: boolean;
   maxFiles?: number;
@@ -114,13 +113,19 @@ export interface HistoricalIngestResult {
   skipped: boolean;
 }
 
-interface CandidateFileRow {
+interface ArchiveCandidateVersion {
   id: string;
+  generation: number;
+  file_version: string;
+  checkpoint_version: string | null;
+}
+
+interface CandidateFileRow extends ArchiveCandidateVersion {
+  rel_path: string;
   tool: string;
   identity: string;
   project_key: string;
   session_id: string;
-  generation: number;
   shipped_bytes: number | string;
   detected_project: string | null;
   first_event_at?: Date | string | null;
@@ -146,6 +151,7 @@ interface CutoffRow {
 
 interface SessionCutoffRow {
   provider: string;
+  identity: string;
   session_key: string;
   first_ts: Date | string;
 }
@@ -182,9 +188,17 @@ export async function loadLiveCutoffs(
   statementMs: number,
   explicitPoolMembers?: ReadonlyMap<GatewayProvider, ReadonlySet<string>>,
 ): Promise<LiveCutoffs> {
-  const rows = await sql.begin(async (tx) => {
+  return sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
+    return readLiveCutoffs(tx, explicitPoolMembers);
+  });
+}
+
+async function readLiveCutoffs(
+  tx: SQL,
+  explicitPoolMembers?: ReadonlyMap<GatewayProvider, ReadonlySet<string>>,
+): Promise<LiveCutoffs> {
+  const rows = (await tx`
       WITH pool_apps AS (
         SELECT a.name
         FROM gateway_apps a
@@ -202,7 +216,6 @@ export async function loadLiveCutoffs(
         AND u.app NOT LIKE 'smoke-%'
         AND (u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
       GROUP BY u.provider, u.identity`) as Array<CutoffRow & { is_pool_member?: boolean | null }>;
-  });
   const identities = new Map<string, number>();
   const pools = new Map<GatewayProvider, number>();
   const lowerPool = (provider: GatewayProvider, ms: number): void => {
@@ -228,21 +241,23 @@ export async function loadLiveCutoffs(
   }
   return { identities, pools };
 }
+const sessionCutoffKey = (provider: string, identity: string, session: string): string => `${provider}\u0000${identity}\u0000${session}`;
+
 async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<Map<string, number>> {
   if (sessionIds.length === 0) return new Map();
   const rows = (await sql`
-    SELECT provider, session_key, min(ts) AS first_ts
+    SELECT provider, identity, session_key, min(ts) AS first_ts
     FROM gateway_usage
     WHERE app <> ${HISTORICAL_INGEST_APP}
       AND app NOT LIKE 'e2e-%'
       AND app NOT LIKE 'smoke-%'
       AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
       AND session_key = ANY(${sessionIds}::text[])
-    GROUP BY provider, session_key`) as SessionCutoffRow[];
+    GROUP BY provider, identity, session_key`) as SessionCutoffRow[];
   const out = new Map<string, number>();
   for (const r of rows) {
     const ms = toMs(r.first_ts);
-    if (Number.isFinite(ms)) out.set(`${r.provider}\u0000${r.session_key}`, ms);
+    if (Number.isFinite(ms)) out.set(sessionCutoffKey(r.provider, r.identity, r.session_key), ms);
   }
   return out;
 }
@@ -276,7 +291,8 @@ export function dedupeChunkByConflictKey(chunk: readonly HistoricalUsageEvent[])
 
 /**
  * Inserts historical events, never overwriting an existing row. With `repairBlankProject`, an existing row whose project is
- * blank gains the project of the same event. No other column (tokens, cost) and no non-blank project is ever changed.
+ * blank gains the project of the same event. A previously disabled row can be reactivated by a verified replay.
+ * Replays preserve the original tokens, cost and non-blank project.
  */
 export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[], opts: { repairBlankProject?: boolean } = {}): Promise<InsertEventsResult> {
   const result: InsertEventsResult = { inserted: 0, updated: 0, minTs: null };
@@ -308,9 +324,12 @@ export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsage
       ? await tx`
         INSERT INTO gateway_usage ${tx(values)}
         ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO UPDATE SET
-          project = EXCLUDED.project
-        WHERE COALESCE(NULLIF(trim(gateway_usage.project), ''), '') = ''
-          AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL
+          historical_active = true,
+          project = CASE WHEN COALESCE(trim(gateway_usage.project), '') = '' AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL
+            THEN EXCLUDED.project ELSE gateway_usage.project END
+        WHERE gateway_usage.app = EXCLUDED.app AND gateway_usage.provider = EXCLUDED.provider AND gateway_usage.identity = EXCLUDED.identity
+          AND (NOT gateway_usage.historical_active OR (COALESCE(trim(gateway_usage.project), '') = ''
+            AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL))
         RETURNING ts, (xmax = 0) AS inserted`
       : await tx`
         INSERT INTO gateway_usage ${tx(values)}
@@ -329,14 +348,6 @@ export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsage
     }
   }
   return result;
-}
-
-export async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
-  // Touch the cursor even when the date stays the same. An in-flight chunk can already be reading that day.
-  await tx`
-    UPDATE gateway_usage_projects_state s
-    SET rolled_through = LEAST(s.rolled_through, (${minTs}::timestamptz AT TIME ZONE s.zone)::date),
-        complete = s.complete AND s.rolled_through <= (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
 }
 
 type LineReadResult = { skippedRecords: number } | { miss: string };
@@ -449,13 +460,16 @@ async function streamTranscriptEvents(
   objectTimeoutMs: number,
   maxLineBytes: number,
   extractor: HistoricalTranscriptExtractor,
-): Promise<{ events: HistoricalUsageEvent[]; skippedRecords: number } | { miss: string }> {
+  tool: string,
+): Promise<{ events: HistoricalUsageEvent[]; skippedRecords: number; codexHeader?: string | null } | { miss: string }> {
+  let codexHeader: string | null | undefined;
   const res = await streamTranscriptLines(parts, shippedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+    if (tool === "codex" && codexHeader === undefined) codexHeader = parseMetaLine(line)?.id ?? null;
     extractor.pushLine(line);
   });
   if ("miss" in res) return res;
   // A missing record can change subsequent event keys, model context or project evidence.
-  return { events: res.skippedRecords === 0 ? extractor.finish() : [], skippedRecords: res.skippedRecords };
+  return { events: res.skippedRecords === 0 ? extractor.finish() : [], skippedRecords: res.skippedRecords, codexHeader };
 }
 
 function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<GatewayProvider, number> {
@@ -473,13 +487,11 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
  * (`est_cost_usd IS NULL`) or a zero price holds spend that only the host history reports, so it never covers a host cost.
  */
 async function loadTranscriptCoverage(
-  sql: SQL,
-  statementMs: number,
+  tx: SQL,
   zone: string,
+  beforeRepairId: string | null = null,
 ): Promise<HistoricalTranscriptTotal[]> {
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
+  const rows = (await tx`
       SELECT provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day,
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -490,11 +502,17 @@ async function loadTranscriptCoverage(
         COALESCE(SUM(output_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_output_tokens,
         COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_read_tokens,
         COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_write_tokens
-      FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
+      FROM gateway_usage g
+      WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
+        AND (${beforeRepairId}::bigint IS NULL OR NOT EXISTS (
+          SELECT 1 FROM gateway_usage_historical_audit a
+          WHERE a.repair_id = ${beforeRepairId}::bigint AND a.table_name = 'gateway_usage'
+            AND a.ts = g.ts AND a.historical_key = g.historical_key
+            AND NOT COALESCE((a.old_row->>'historical_active')::boolean, false)
+            AND (a.new_row->>'historical_active')::boolean
+        ))
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
-  });
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
     const provider = canonicalGatewayProvider(String(r.provider ?? ""));
@@ -517,122 +535,132 @@ async function loadTranscriptCoverage(
   return out;
 }
 
-/** Stable fingerprint of the registry: order-independent, never empty (an empty registry has its own value). */
-export function bedrockRegistryFingerprint(registry: readonly BedrockIdentityNames[]): string {
+/** Stable fingerprint of effective alias evidence. An empty set has its own value. */
+export function bedrockRegistryFingerprint(
+  registry: readonly BedrockIdentityNames[],
+  registries?: HistoricalBedrockRegistrySnapshot["registries"],
+): string {
   const rows = registry
     .map(({ name, aliases }) => JSON.stringify([name, [...new Set(aliases ?? [])].sort()]))
     .sort();
-  return `v1:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
+  const prefix = registries === undefined ? "v1" : `v2:${[...registries].sort().join(",")}`;
+  return `${prefix}:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
 }
 
-/** Read only the Bedrock registry from the same store used for account management. */
-export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<readonly BedrockIdentityNames[]> {
-  const path = aisBedrockRegistryPath("");
-  const matches = (await store.list()).filter((row) => row.kind === "derived" && (row.path === path || row.path.endsWith(`/${path}`)));
-  if (matches.length !== 1) return [];
-  const [row] = await store.get([matches[0]!.path]);
-  if (!row) throw new Error("could not read the Bedrock identity registry");
-  try {
-    return parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))).identities;
-  } catch {
-    throw new Error("the Bedrock identity registry is invalid");
+function requireKnownBedrockRegistries(
+  fingerprints: Iterable<string>,
+  available: HistoricalBedrockRegistrySnapshot["registries"],
+): void {
+  for (const fingerprint of fingerprints) {
+    if (!fingerprint.startsWith("v2:")) continue;
+    const known = fingerprint.split(":")[1]!.split(",").filter(Boolean);
+    for (const tool of known) {
+      if (!available.some((present) => present === tool)) {
+        throw new Error(`could not read the previously seen ${tool} identity registry`);
+      }
+    }
   }
 }
 
+const isLegacyBedrockFingerprint = (fingerprint: string): boolean => /^v1:[0-9a-f]{64}$/.test(fingerprint);
+
 /**
- * Unpriced Codex transcript days that carry a project, for Bedrock identities: the evidence that
+ * Unpriced Codex transcript days including their blank share, for Bedrock identities. The evidence
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
-async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
-      SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, lower(trim(project)) AS project,
+async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
+  if (names.length === 0) return [];
+  const rows = (await tx`
+      SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, COALESCE(lower(trim(project)), '') AS project,
         COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
       FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
+      WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
-        AND NULLIF(trim(project), '') IS NOT NULL
         AND identity = ANY(${names}::text[])
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
-  });
   const out: UnpricedProjectDayTotal[] = [];
   for (const r of rows) {
-    if (!r.day || !r.project) continue;
+    if (!r.day) continue;
     out.push({ identity: String(r.identity ?? ""), day: String(r.day), project: String(r.project), tokens: Number(r.tokens ?? 0) });
   }
   return out;
 }
 
-async function reconcileHistoryPass(
-  sql: SQL,
-  getLiveCutoffs: () => Promise<Map<string, number>>,
-  getPoolLiveCutoffs: () => Promise<Map<GatewayProvider, number>>,
-  statementMs: number,
-  lockMs: number,
-  loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"],
+interface HistoryReconcileOptions {
+  getCutoffs: () => Promise<LiveCutoffs>;
+  loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"];
+}
+
+const EMPTY_RECONCILE = { inserted: 0, minTs: null as string | null, skipped: false };
+
+async function reconcileHistoryInTx(
+  tx: SQL,
+  { getCutoffs, loadBedrockIdentities }: HistoryReconcileOptions,
+  archive?: ArchiveRepair,
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
-  const latest = (await sql`
-    SELECT h.source, max(h.generation) AS generation
-    FROM gateway_usage_history h
-    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-    GROUP BY h.source`) as Array<{ source: string; generation: Date | string }>;
-  if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
-
-  const done = (await sql`
-    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
-    source: string;
-    generation: Date | string;
-    reconcile_version?: number | string | null;
-    bedrock_registry_fingerprint?: string | null;
-  }>;
-  const doneBySource = new Map(
-    done.map((r) => [
-      r.source,
-      {
-        generation: toIso(r.generation),
-        reconcileVersion: Number(r.reconcile_version ?? 1),
-        fingerprint: r.bedrock_registry_fingerprint ?? "",
-      },
-    ]),
-  );
-  const staleByState = latest.some((r) => {
-    const prev = doneBySource.get(r.source);
-    return (
-      !prev ||
-      prev.generation !== toIso(r.generation) ||
-      prev.reconcileVersion < HISTORICAL_HISTORY_RECONCILE_VERSION
-    );
-  });
-
-  // The registry is read only when Bedrock history exists. One small read per tick: a whole scan runs only when its
-  // fingerprint differs from the one stored by the last reconcile, so an unchanged (or empty) registry never loops.
-  const hasBedrock = (await sql`
+  const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
+  if (control?.paused) {
+    if (archive) throw new ArchiveRepairDeferred("host-history publication is paused");
+    return EMPTY_RECONCILE;
+  }
+  const readInputs = async (db: SQL) => (await db`
+    WITH latest AS (
+      SELECT h.source, max(h.generation) AS generation
+      FROM gateway_usage_history h
+      WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+      GROUP BY h.source
+    )
+    SELECT l.source, l.generation, md5(string_agg(extract(epoch FROM h.imported_at)::text, ',' ORDER BY h.provider, h.identity, h.day, h.model)) AS watermark
+    FROM latest l JOIN gateway_usage_history h USING (source, generation)
+    GROUP BY l.source, l.generation ORDER BY l.source`) as Array<{ source: string; generation: Date | string; watermark: string }>;
+  const readState = async (db: SQL) => (await db`
+    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark, blocked_accounts
+    FROM gateway_usage_historical_history_state`) as Array<{
+      source: string; generation: Date | string; reconcile_version: number;
+      bedrock_registry_fingerprint: string; input_watermark: string | null; blocked_accounts: number;
+    }>;
+  const stale = (inputs: Awaited<ReturnType<typeof readInputs>>, done: Awaited<ReturnType<typeof readState>>) =>
+    inputs.some((input) => {
+      const row = done.find((r) => r.source === input.source);
+      return !row || toIso(row.generation) !== toIso(input.generation) ||
+        Number(row.reconcile_version) < HISTORICAL_HISTORY_RECONCILE_VERSION || row.input_watermark !== input.watermark || row.blocked_accounts > 0;
+    });
+  const inputs = await readInputs(tx);
+  if (inputs.length === 0) {
+    if (archive) throw new ArchiveRepairDeferred("host-history snapshots are unavailable");
+    return EMPTY_RECONCILE;
+  }
+  const current = await readState(tx);
+  const hasBedrock = (await tx`
     SELECT EXISTS (
       SELECT 1 FROM gateway_usage_history
       WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-        AND lower(provider) = 'bedrock'
+        AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
     ) AS present`)[0]?.present === true;
-  let registry: readonly BedrockIdentityNames[] | undefined;
-  let registryError: unknown;
-  if (hasBedrock && loadBedrockIdentities) {
-    try {
-      registry = await loadBedrockIdentities();
-    } catch (err) {
-      registryError = err;
+  const snapshot = hasBedrock ? await loadBedrockIdentities?.() : undefined;
+  const available = snapshot?.registries ?? [];
+  const bedrockIdentities = snapshot?.identities ?? [];
+  const previousFingerprints = new Map(current.map((row) => [row.source, row.bedrock_registry_fingerprint ?? ""]));
+  const legacyOriginUnknown = hasBedrock && !(available.includes("Bedrock") && available.includes("Codex"));
+  if (hasBedrock) {
+    requireKnownBedrockRegistries(previousFingerprints.values(), available);
+    if (legacyOriginUnknown) {
+      const legacyFingerprint = bedrockRegistryFingerprint(bedrockIdentities);
+      if ([...previousFingerprints.values()].some((value) => isLegacyBedrockFingerprint(value) && value !== legacyFingerprint)) {
+        throw new Error("could not verify the legacy Bedrock alias evidence with the available identity registries");
+      }
     }
   }
-  if (registryError !== undefined && staleByState) throw registryError;
-  const fingerprint = hasBedrock && registry !== undefined ? bedrockRegistryFingerprint(registry) : "";
-  const staleByRegistry = fingerprint !== "" && latest.some((r) => (doneBySource.get(r.source)?.fingerprint ?? "") !== fingerprint);
-  if (!staleByState && !staleByRegistry) return { inserted: 0, minTs: null, skipped: false };
-
-  const liveCutoffs = await getLiveCutoffs();
-  const poolLiveCutoffs = await getPoolLiveCutoffs();
-
-  const historyRows = (await sql`
+  const fingerprint = snapshot ? bedrockRegistryFingerprint(bedrockIdentities, available) : "";
+  const fingerprintFor = (source: string): string => {
+    const previous = previousFingerprints.get(source) ?? "";
+    return legacyOriginUnknown && isLegacyBedrockFingerprint(previous) ? previous : fingerprint || previous;
+  };
+  const registryChanged = inputs.some((r) => fingerprintFor(r.source) !== (previousFingerprints.get(r.source) ?? ""));
+  if (!archive && !stale(inputs, current) && !registryChanged) return EMPTY_RECONCILE;
+  const historyRows = (await tx`
     SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
       h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
       to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
@@ -659,63 +687,296 @@ async function reconcileHistoryPass(
     importedAt: toIso(r.imported_at as Date | string),
   }));
 
-  const historyZone = mapped[0]?.zone || "UTC";
-  const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
+  const zones = new Set(mapped.map((r) => r.zone || "UTC"));
+  if (zones.size !== 1) throw new Error("host-history reconciliation needs one snapshot time zone");
+  const historyZone = mapped[0]!.zone || "UTC";
+  new Intl.DateTimeFormat("en-US", { timeZone: historyZone });
+  const transcriptTotals = await loadTranscriptCoverage(tx, historyZone);
   const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
-  const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
   const bedrockNames = new Set([
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
   ]);
-  const unpricedProjectDays = await loadUnpricedProjectDays(sql, statementMs, historyZone, [...bedrockNames]);
+  const unpricedProjectDays = await loadUnpricedProjectDays(tx, historyZone, [...bedrockNames]);
 
+  const { identities: liveCutoffs, pools: poolLiveCutoffs } = await getCutoffs();
   const liveFirstDayByKey = new Map<string, string>();
   for (const [k, ms] of liveCutoffs) {
     liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
   }
-  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
-    transcriptTotals,
+  const projectHistory = (totals: HistoricalTranscriptTotal[]) => extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
+    transcriptTotals: totals,
     unpricedProjectDays,
     bedrockIdentities,
     liveFirstMsByKey: liveCutoffs,
     poolLiveFirstMsByProvider: poolLiveCutoffs,
   });
 
-  return await sql.begin(async (tx) => {
+  const evidence = inputs.map((input) => ({ ...input, bedrockRegistryFingerprint: fingerprintFor(input.source), zone: historyZone }));
+  if (archive) {
+    await tx`UPDATE gateway_usage_history_repairs SET inputs = ${JSON.stringify(evidence)}::text::jsonb WHERE id = ${archive.id}::bigint`;
+  }
+  const { inserted, minTs, blockedAccounts } = await publishHistoricalRepair(
+    tx, evidence, mapped, projectHistory(transcriptTotals), HISTORICAL_HISTORY_RECONCILE_VERSION,
+    archive && {
+      ...archive,
+      projectBeforeActivation: async () => projectHistory(await loadTranscriptCoverage(tx, historyZone, archive.id)),
+    },
+  );
+  for (const r of inputs) {
+    const genIso = toIso(r.generation);
+    await tx`
+      INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark, events_ingested, blocked_accounts, updated_at)
+      VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprintFor(r.source)}, ${blockedAccounts === 0 ? r.watermark : null}, ${inserted}, ${blockedAccounts}, now())
+      ON CONFLICT (source) DO UPDATE SET
+        generation = CASE WHEN EXCLUDED.blocked_accounts = 0 THEN EXCLUDED.generation
+          ELSE gateway_usage_historical_history_state.generation END,
+        reconcile_version = CASE WHEN EXCLUDED.blocked_accounts = 0 THEN EXCLUDED.reconcile_version
+          ELSE gateway_usage_historical_history_state.reconcile_version END,
+        bedrock_registry_fingerprint = CASE WHEN EXCLUDED.blocked_accounts = 0 THEN EXCLUDED.bedrock_registry_fingerprint
+          ELSE gateway_usage_historical_history_state.bedrock_registry_fingerprint END,
+        input_watermark = COALESCE(EXCLUDED.input_watermark, gateway_usage_historical_history_state.input_watermark),
+        events_ingested = EXCLUDED.events_ingested,
+        blocked_accounts = EXCLUDED.blocked_accounts,
+        updated_at = now()`;
+  }
+  return { inserted, minTs, skipped: false };
+}
+
+async function reconcileHistoryPass(
+  sql: SQL,
+  getCutoffs: (tx: SQL) => Promise<LiveCutoffs>,
+  statementMs: number,
+  lockMs: number,
+  loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"],
+): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
+  return sql.begin(async (tx) => {
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+    await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
-    const prev = (await tx`
-      SELECT min(ts) AS min_ts
-      FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
-        AND historical_key LIKE 'hh:%'`) as Array<{ min_ts: Date | string | null }>;
-    const prevMinTs = prev[0]?.min_ts ? toIso(prev[0].min_ts) : null;
-    await tx`
-      DELETE FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
-        AND historical_key LIKE 'hh:%'`;
-    const inserted = (await insertEventsInTx(tx, events)).inserted;
-    let minTs: string | null = prevMinTs;
-    for (const e of events) {
-      if (minTs === null || e.ts < minTs) minTs = e.ts;
-    }
-    if ((inserted > 0 || prevMinTs !== null) && minTs !== null) await rewindProjectsState(tx, minTs);
-    for (const r of latest) {
-      const genIso = toIso(r.generation);
-      await tx`
-        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested, updated_at)
-        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${inserted}, now())
-        ON CONFLICT (source) DO UPDATE SET
-          generation = EXCLUDED.generation,
-          reconcile_version = EXCLUDED.reconcile_version,
-          bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
-          events_ingested = EXCLUDED.events_ingested,
-          updated_at = now()`;
-    }
-    return { inserted, minTs, skipped: false };
+    const [lock] = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
+    if (!lock?.got) return { ...EMPTY_RECONCILE, skipped: true };
+    return reconcileHistoryInTx(tx, { getCutoffs: () => getCutoffs(tx), loadBedrockIdentities });
   });
+}
+
+type ArchiveKind = "session" | "transcript";
+
+function readSessionParts(sql: SQL, ids: string[], lock = false): Promise<SessionPartDbRow[]> {
+  return sql`
+      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, plain_sha256, object_key
+      FROM ais_session_part
+      WHERE file_id = ANY(${ids}::bigint[])
+      ORDER BY file_id, start_offset
+      ${lock ? sql`FOR SHARE` : sql``}` as Promise<SessionPartDbRow[]>;
+}
+
+function readTranscriptParts(sql: SQL, ids: string[], lock = false): Promise<PartRow[]> {
+  return sql`
+      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
+      FROM ais_transcript_part
+      WHERE file_id = ANY(${ids}::bigint[])
+      ORDER BY file_id, start_offset
+      ${lock ? sql`FOR SHARE` : sql``}` as Promise<PartRow[]>;
+}
+
+// Lock the source rows and compare the exact part descriptors read before publication.
+async function archiveReadIsCurrent(
+  tx: SQL, prepared: readonly PreparedArchive[], kind: ArchiveKind,
+): Promise<boolean> {
+  const ids = prepared.map(({ file }) => file.id);
+  const versions = (kind === "session" ? await tx`
+    SELECT f.id::text, f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
+    FROM ais_session_file f LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
+    WHERE f.id = ANY(${ids}::bigint[])
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_session_file g
+        WHERE g.kind = f.kind AND g.identity IS NOT DISTINCT FROM f.identity AND g.session_ref = f.session_ref
+          AND (g.generation, g.committed_bytes, g.id) > (f.generation, f.committed_bytes, f.id)
+      )
+    FOR SHARE OF f` : await tx`
+    SELECT f.id::text, f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
+    FROM ais_transcript_file f LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
+    WHERE f.id = ANY(${ids}::bigint[]) AND f.diverged_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_transcript_file g
+        WHERE (g.node, g.tool, g.identity, g.project_key, g.session_id) = (f.node, f.tool, f.identity, f.project_key, f.session_id)
+          AND g.generation > f.generation AND g.shipped_bytes > 0 AND g.diverged_at IS NULL
+      )
+    FOR SHARE OF f`) as Omit<ArchiveCandidateVersion, "generation">[];
+  const byId = new Map(versions.map((row) => [row.id, row]));
+  if (!prepared.every(({ file }) => {
+    const current = byId.get(file.id);
+    return current !== undefined && current.file_version === file.file_version && current.checkpoint_version === file.checkpoint_version;
+  })) return false;
+
+  const readIds = prepared.flatMap(({ file, parts }) => parts ? [file.id] : []);
+  if (readIds.length === 0) return true;
+  const parts = kind === "session" ? await readSessionParts(tx, readIds, true) : await readTranscriptParts(tx, readIds, true);
+  const byFile = new Map<string, Array<PartRow | SessionPartDbRow>>();
+  for (const part of parts) {
+    const fileParts = byFile.get(part.file_id);
+    if (fileParts) fileParts.push(part);
+    else byFile.set(part.file_id, [part]);
+  }
+  return prepared.every(({ file, parts: original }) =>
+    original === undefined || JSON.stringify(original) === JSON.stringify(byFile.get(file.id) ?? []));
+}
+
+type PreparedArchive = {
+  file: ArchiveCandidateVersion & { rel_path: string | null };
+  parts?: readonly (PartRow | SessionPartDbRow)[];
+  events: HistoricalUsageEvent[];
+  codexHeader?: string | null;
+};
+
+// Scope exact plaintext manifests to the same Codex account and source file.
+async function reuseCopiedCodexKeys(tx: SQL, item: PreparedArchive, kind: ArchiveKind): Promise<void> {
+  const { file, events, codexHeader } = item;
+  const sample = events[0];
+  if (!codexHeader || !sample?.sessionKey || sample.provider !== "codex" || sample.client !== "codex") return;
+  if (kind === "session" && sample.sessionKey === codexHeader) return;
+
+  const sourceFile = kind === "session" ? tx`s.id = ${file.id}::bigint` : tx`t.id = ${file.id}::bigint`;
+  const copies = await tx`
+    SELECT s.kind, s.identity, s.root, s.rel_path, s.pool, s.session_ref
+    FROM ais_transcript_file t JOIN ais_session_file s ON s.node = t.node AND s.rel_path = t.rel_path
+    WHERE t.tool = 'codex' AND s.kind = 'codex' AND t.identity = ${sample.identity}
+      AND t.shipped_bytes = s.committed_bytes
+      AND ${sourceFile}
+      AND ARRAY(SELECT jsonb_build_array(p.start_offset, p.end_offset, p.sha256)
+        FROM ais_transcript_part p WHERE p.file_id = t.id ORDER BY p.start_offset)
+        = ARRAY(SELECT jsonb_build_array(p.start_offset, p.end_offset, p.plain_sha256)
+        FROM ais_session_part p WHERE p.file_id = s.id ORDER BY p.start_offset)` as Array<Pick<SessionCandidateRow, "kind" | "identity" | "root" | "rel_path" | "pool" | "session_ref">>;
+  const refs = new Set(copies.filter((copy) =>
+    deriveSessionIdentity({ kind: copy.kind, identity: copy.identity, root: copy.root, relPath: copy.rel_path, pool: copy.pool }) === sample.identity
+  ).map((copy) => copy.session_ref));
+  if (refs.size === 0) return;
+  if (refs.size > 1) throw new ArchiveRepairDeferred("the Codex archive copy has ambiguous native references", false);
+  const alternate = kind === "session" ? codexHeader : refs.values().next().value;
+  if (!alternate || alternate === sample.sessionKey) return;
+
+  const filenameRef = kind === "session" && file.rel_path ? codexRefFromPath(file.rel_path) : null;
+  const alternateRefs = [...new Set([alternate, filenameRef])].filter(
+    (ref): ref is string => Boolean(ref && ref !== sample.sessionKey),
+  );
+  const prefix = `tr:codex:${sample.identity}:${sample.sessionKey}:`;
+  const aliases = events.flatMap((event) => alternateRefs.map((ref) => ({
+    ts: event.ts, key: event.historicalKey, ref,
+    alternate: `tr:codex:${sample.identity}:${ref}:${event.historicalKey.slice(prefix.length)}`,
+    input: event.inputTokens, output: event.outputTokens, cache_read: event.cacheReadTokens, cache_write: event.cacheWriteTokens,
+  })));
+  const rows = await tx`
+    SELECT a.key, g.historical_key, g.session_key, g.historical_active,
+      g.identity = ${sample.identity} AND g.provider = 'codex'
+      AND g.app = ${HISTORICAL_INGEST_APP} AND g.session_key IS NOT DISTINCT FROM a.ref
+      AND (g.input_tokens, g.output_tokens, g.cache_read_tokens, g.cache_write_tokens) =
+        (a.input, a.output, a.cache_read, a.cache_write) AS matches
+    FROM jsonb_to_recordset(${JSON.stringify(aliases)}::text::jsonb)
+      AS a(ts timestamptz, key text, ref text, alternate text, input bigint, output bigint, cache_read bigint, cache_write bigint)
+    JOIN gateway_usage g ON g.ts = a.ts AND g.historical_key = a.alternate
+    WHERE NOT EXISTS (
+      SELECT 1 FROM gateway_usage c WHERE c.ts = a.ts AND c.historical_key = a.key AND c.historical_active
+    )` as Array<{ key: string; historical_key: string; session_key: string; historical_active: boolean; matches: boolean }>;
+  const copied = new Map(rows.map((row) => [row.key, row]));
+  if (rows.some((row) => !row.matches) || copied.size !== rows.length) {
+    throw new ArchiveRepairDeferred("the Codex archive copy has conflicting ledger data", false);
+  }
+
+  // Keep the first version and its project. A rolled-back event can return under its original key.
+  item.events = events.flatMap((event) => {
+    const row = copied.get(event.historicalKey);
+    if (!row) return [event];
+    if (row.historical_active) return [];
+    return [{ ...event, historicalKey: row.historical_key, sessionKey: row.session_key, project: null }];
+  });
+}
+
+async function prepareArchivePublication(
+  tx: SQL, prepared: readonly PreparedArchive[], kind: ArchiveKind,
+): Promise<ArchiveRepair | undefined> {
+  // This lock also fences commits that land as the repeatable-read snapshot takes the advisory lock.
+  const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
+  if (!await archiveReadIsCurrent(tx, prepared, kind)) throw new ArchiveRepairDeferred("the archive read is stale", false);
+  await authoriseHistoricalWriter(tx);
+  // A verified, filename-keyed pre-upgrade row already represents this event. Preserve its identity and payload.
+  for (const item of prepared) {
+    const { file, events, codexHeader } = item;
+    if (kind === "session" && codexHeader !== events[0]?.sessionKey) continue;
+    const filenameRef = file.rel_path ? codexRefFromPath(file.rel_path) : null;
+    if (!filenameRef) continue;
+    const canonicalIds = [...new Set(events.flatMap((e) =>
+      e.client === "codex" && e.sessionKey && e.sessionKey !== filenameRef ? [e.sessionKey] : [],
+    ))];
+    if (kind === "transcript" && canonicalIds.length > 0) {
+      const cutoffs = await loadLiveSessionCutoffs(tx, canonicalIds);
+      // A file can contain many events. Compact it in place without passing them as function arguments.
+      let retained = 0;
+      for (const e of events) {
+        const cutoff = e.sessionKey ? cutoffs.get(sessionCutoffKey(e.provider, e.identity, e.sessionKey)) : undefined;
+        if (cutoff === undefined || Date.parse(e.ts) < cutoff) events[retained++] = e;
+      }
+      events.length = retained;
+    }
+    const aliases = events.flatMap((e) => {
+      if (e.client !== "codex" || !e.sessionKey || e.sessionKey === filenameRef) return [];
+      const prefix = `tr:codex:${e.identity}:${e.sessionKey}:`;
+      if (!e.historicalKey.startsWith(prefix)) return [];
+      return [{
+        ts: e.ts, canonical: e.historicalKey, legacy: `tr:codex:${e.identity}:${filenameRef}:${e.historicalKey.slice(prefix.length)}`,
+        identity: e.identity, input: e.inputTokens, output: e.outputTokens, cache_read: e.cacheReadTokens, cache_write: e.cacheWriteTokens,
+      }];
+    });
+    if (aliases.length === 0) continue;
+    const rows = (await tx`
+      SELECT a.canonical, g.historical_key, g.session_key,
+        g.app = ${HISTORICAL_INGEST_APP} AND g.provider = 'codex' AND g.identity = a.identity
+        AND g.session_key IS NOT DISTINCT FROM ${filenameRef}
+        AND (g.input_tokens, g.output_tokens, g.cache_read_tokens, g.cache_write_tokens) =
+            (a.input, a.output, a.cache_read, a.cache_write) AS matches
+      FROM jsonb_to_recordset(${JSON.stringify(aliases)}::text::jsonb) AS a(
+        ts timestamptz, canonical text, legacy text, identity text, input bigint, output bigint, cache_read bigint, cache_write bigint)
+      JOIN gateway_usage g ON g.ts = a.ts AND g.historical_key = a.legacy
+      WHERE (${kind}::text = 'transcript' OR g.historical_active)
+        AND NOT EXISTS (SELECT 1 FROM gateway_usage c WHERE c.ts = a.ts AND c.historical_key = a.canonical AND c.historical_active)
+      `) as Array<{ canonical: string; historical_key: string; session_key: string; matches: boolean }>;
+    if (rows.some((r) => !r.matches)) throw new ArchiveRepairDeferred("a Codex filename key has conflicting ledger data");
+    const byKey = new Map(rows.map((r) => [r.canonical, r]));
+    let retained = 0;
+    for (const event of events) {
+      const row = byKey.get(event.historicalKey);
+      if (row) {
+        // A native session keeps its reference. The verified legacy row already accounts for this event.
+        if (kind === "session") continue;
+        event.historicalKey = row.historical_key;
+        event.sessionKey = row.session_key;
+      }
+      events[retained++] = event;
+    }
+    events.length = retained;
+  }
+  for (const item of prepared) await reuseCopiedCodexKeys(tx, item, kind);
+  const candidates = prepared.flatMap(({ events }) => events.map((e) => ({
+    ts: e.ts, key: e.historicalKey, identity: e.identity, provider: e.provider, shared: isSharedTranscriptIdentity(e.identity),
+  })));
+  if (candidates.length === 0) return undefined;
+  const overlap = (await tx`
+    SELECT DISTINCT h.provider, h.identity
+    FROM jsonb_to_recordset(${JSON.stringify(candidates)}::text::jsonb)
+      AS e(ts timestamptz, key text, identity text, provider text, shared boolean)
+    JOIN gateway_usage h ON h.app = ${HISTORICAL_INGEST_APP} AND h.historical_key LIKE 'hh:%'
+      AND h.historical_active AND h.provider = e.provider AND (h.identity = e.identity OR e.shared)
+      AND (h.historical_key NOT LIKE 'hh:daily:%' OR h.ts BETWEEN e.ts - interval '36 hours' AND e.ts + interval '36 hours')
+    WHERE NOT EXISTS (SELECT 1 FROM gateway_usage t WHERE t.ts = e.ts AND t.historical_key = e.key AND t.historical_active)
+    `) as Array<{ provider: string; identity: string }>;
+  if (overlap.length === 0) return undefined;
+  if (control?.paused) throw new ArchiveRepairDeferred("host-history publication is paused");
+  const id = await startHistoricalRepair(tx, [], HISTORICAL_HISTORY_RECONCILE_VERSION);
+  const checkpoints = { kind, ids: prepared.map((item) => item.file.id) };
+  await tx`UPDATE gateway_usage_history_repairs
+    SET archive_checkpoints = ${JSON.stringify(checkpoints)}::text::jsonb WHERE id = ${id}::bigint`;
+  return { id, accounts: new Set(overlap.map((r) => JSON.stringify([r.provider, r.identity]))) };
 }
 
 // Revisit Claude files marked version 6 by an incomplete backfill read.
@@ -929,8 +1190,7 @@ export async function backfillTranscriptDetectedProjects(
   };
 }
 
-interface SessionCandidateRow {
-  id: string;
+interface SessionCandidateRow extends ArchiveCandidateVersion {
   kind: string;
   identity: string | null;
   root: string | null;
@@ -938,7 +1198,6 @@ interface SessionCandidateRow {
   pool: string | null;
   session_ref: string;
   parent_ref?: string | null;
-  generation: number;
   committed_bytes: number | string;
   cwd: string | null;
   project: string | null;
@@ -1024,6 +1283,8 @@ interface SessionPartDbRow {
 export interface HistoricalSessionPassResult {
   partialFiles?: number;
   skippedRecords?: number;
+  historyEventsInserted?: number;
+  deferredOverlap?: boolean;
   filesProcessed: number;
   eventsInserted: number;
   minTs: string | null;
@@ -1129,14 +1390,12 @@ async function streamSessionLines(
 /**
  * Marks session files that started at or after their live cutoff as `post_cutoff` in one statement, so a tick
  * never spends its file budget (or any object read) on sessions the gateway already measured itself.
- * Best effort: when the ingest lock is busy, the per-file check in the pass does the same work.
+ * Runs in the publication transaction after the prepared batch has been validated.
  */
 async function markPostCutoffSessions(
-  sql: SQL,
+  tx: SQL,
   tools: readonly string[],
   cutoffs: LiveCutoffs,
-  statementMs: number,
-  lockMs: number,
 ): Promise<number> {
   // The `identity` column is NULL in production, so the identity is derived in code and the cutoff test runs here.
   const providerCutoffs = providerLiveCutoffsFrom(cutoffs.identities);
@@ -1145,62 +1404,55 @@ async function markPostCutoffSessions(
   const allMs = [...cutoffs.identities.values(), ...cutoffs.pools.values(), ...providerCutoffs.values()];
   if (eligible.length === 0 || allMs.length === 0) return 0;
   const earliestIso = new Date(Math.min(...allMs)).toISOString();
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return 0;
-    const candidates = (await tx`
-      /* post_cutoff_candidates */
-      SELECT f.id::text AS id, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
-      FROM ais_session_file f
-      LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
-      WHERE f.kind = ANY(${eligible}::text[])
-        AND f.committed_bytes > 0
-        AND f.started_at IS NOT NULL
-        AND f.started_at >= ${earliestIso}::timestamptz
-        AND (
-          s.file_id IS NULL
-          OR s.generation <> f.generation
-          OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
-        )
-      LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT}`) as SessionCandidateRow[];
-    const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
-    for (const f of candidates) {
-      const provider = canonicalGatewayProvider(f.kind);
-      const identity = deriveSessionIdentity({ kind: f.kind, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool });
-      if (!provider || !identity) continue;
-      const cutoff = effectiveIdentityCutoff(provider, identity);
-      const startedMs = toMs(f.started_at);
-      if (cutoff === undefined || !Number.isFinite(startedMs) || startedMs < cutoff) continue;
-      out.ids.push(f.id);
-      out.kinds.push(f.kind);
-      out.identities.push(identity);
-      out.refs.push(f.session_ref);
-      out.generations.push(Number(f.generation));
-      out.bytes.push(Number(f.committed_bytes));
-      out.projects.push(validProjectLabel(f.project) ?? null);
-    }
-    if (out.ids.length === 0) return 0;
-    const res = (await tx`
-      INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
-      SELECT t.id::bigint, t.kind, t.identity, t.ref, t.generation, t.bytes, 0, NULLIF(lower(trim(t.project)), ''), 'done', 'post_cutoff', now()
-      FROM unnest(${out.ids}::text[], ${out.kinds}::text[], ${out.identities}::text[], ${out.refs}::text[], ${out.generations}::int[], ${out.bytes}::bigint[], ${out.projects}::text[])
-        AS t(id, kind, identity, ref, generation, bytes, project)
-      ON CONFLICT (file_id) DO UPDATE SET
-        generation = EXCLUDED.generation,
-        committed_bytes = EXCLUDED.committed_bytes,
-        identity = EXCLUDED.identity,
-        project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
-        status = EXCLUDED.status,
-        error = EXCLUDED.error,
-        skipped_records = 0,
-        line_limit_bytes = 0,
-        updated_at = now()
-      RETURNING 1`) as unknown[];
-    return res.length;
-  });
-  return rows;
+  const candidates = (await tx`
+    /* post_cutoff_candidates */
+    SELECT f.id::text AS id, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
+    FROM ais_session_file f
+    LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
+    WHERE f.kind = ANY(${eligible}::text[])
+      AND f.committed_bytes > 0
+      AND f.started_at IS NOT NULL
+      AND f.started_at >= ${earliestIso}::timestamptz
+      AND (
+        s.file_id IS NULL
+        OR s.generation <> f.generation
+        OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+      )
+    LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT} FOR SHARE OF f`) as SessionCandidateRow[];
+  const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
+  for (const f of candidates) {
+    const provider = canonicalGatewayProvider(f.kind);
+    const identity = deriveSessionIdentity({ kind: f.kind, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool });
+    if (!provider || !identity) continue;
+    const cutoff = effectiveIdentityCutoff(provider, identity);
+    const startedMs = toMs(f.started_at);
+    if (cutoff === undefined || !Number.isFinite(startedMs) || startedMs < cutoff) continue;
+    out.ids.push(f.id);
+    out.kinds.push(f.kind);
+    out.identities.push(identity);
+    out.refs.push(f.session_ref);
+    out.generations.push(Number(f.generation));
+    out.bytes.push(Number(f.committed_bytes));
+    out.projects.push(validProjectLabel(f.project) ?? null);
+  }
+  if (out.ids.length === 0) return 0;
+  const res = (await tx`
+    INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
+    SELECT t.id::bigint, t.kind, t.identity, t.ref, t.generation, t.bytes, 0, NULLIF(lower(trim(t.project)), ''), 'done', 'post_cutoff', now()
+    FROM unnest(${out.ids}::text[], ${out.kinds}::text[], ${out.identities}::text[], ${out.refs}::text[], ${out.generations}::int[], ${out.bytes}::bigint[], ${out.projects}::text[])
+      AS t(id, kind, identity, ref, generation, bytes, project)
+    ON CONFLICT (file_id) DO UPDATE SET
+      generation = EXCLUDED.generation,
+      committed_bytes = EXCLUDED.committed_bytes,
+      identity = EXCLUDED.identity,
+      project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
+      status = EXCLUDED.status,
+      error = EXCLUDED.error,
+      skipped_records = 0,
+      line_limit_bytes = 0,
+      updated_at = now()
+    RETURNING 1`) as unknown[];
+  return res.length;
 }
 
 /**
@@ -1214,7 +1466,7 @@ export async function ingestSessionArchiveBatch(
   sql: SQL,
   archive: HistoricalSessionArchive,
   getCutoffs: () => Promise<LiveCutoffs>,
-  opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs"> = {},
+  opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs" | "loadBedrockIdentities"> = {},
 ): Promise<HistoricalSessionPassResult> {
   const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
   const maxLineBytes = Math.max(1024, Math.trunc(opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES));
@@ -1227,7 +1479,8 @@ export async function ingestSessionArchiveBatch(
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   // The newest copy of a (kind, identity, session) only: older generations and smaller copies are superseded.
   const candidates = (await sql`
-    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at
+    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at,
+      f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
     FROM ais_session_file f
     LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
     WHERE f.kind = ANY(${tools}::text[])
@@ -1265,9 +1518,8 @@ export async function ingestSessionArchiveBatch(
 
   const cutoffs = await getCutoffs();
   const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(cutoffs.identities, cutoffs.pools);
-  const bulkMarked = await markPostCutoffSessions(sql, tools, cutoffs, statementMs, lockMs);
 
-  interface PreparedSession {
+  interface PreparedSession extends PreparedArchive {
     file: SessionCandidateRow;
     committedBytes: number;
     /** Derived from the row (the `identity` column is NULL in production), spelled as `ais_transcript_file` spells it. */
@@ -1276,7 +1528,6 @@ export async function ingestSessionArchiveBatch(
     skippedRecords?: number;
     error: string | null;
     project: string | null;
-    events: HistoricalUsageEvent[];
   }
   const prepared: PreparedSession[] = [];
   const identityByFile = new Map<string, string>();
@@ -1318,11 +1569,7 @@ export async function ingestSessionArchiveBatch(
     const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
       loadKnownProjects(sql),
       loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_ref).filter(Boolean))]),
-      sql`
-        SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, plain_sha256, object_key
-        FROM ais_session_part
-        WHERE file_id = ANY(${readFileIds}::bigint[])
-        ORDER BY file_id, start_offset` as Promise<SessionPartDbRow[]>,
+      readSessionParts(sql, readFileIds),
     ]);
     const partsByFile = new Map<string, SessionPartDbRow[]>();
     for (const p of allParts) {
@@ -1342,7 +1589,7 @@ export async function ingestSessionArchiveBatch(
         const identity = identityByFile.get(file.id)!;
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
           const idCutoff = effectiveIdentityCutoff(provider, identity);
-          const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_ref}`);
+          const sessCutoff = sessionCutoffs.get(sessionCutoffKey(provider, identity, file.session_ref));
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
         };
@@ -1355,15 +1602,19 @@ export async function ingestSessionArchiveBatch(
           tool: file.kind,
           identity,
           sessionId: file.session_ref,
+          nativeSessionRef: true,
           projectKey: deriveSessionProjectKey(file.kind, file.rel_path),
           detectedProject: fallbackProject,
           knownProjects,
           requireMatchingSessionMeta: true,
           cutoffForProvider,
         });
+        const parts = partsByFile.get(file.id) ?? [];
         let read: LineReadResult;
+        let codexHeader: string | null | undefined;
         try {
-          read = await streamSessionLines(partsByFile.get(file.id) ?? [], committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+          read = await streamSessionLines(parts, committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+            if (file.kind === "codex" && codexHeader === undefined) codexHeader = parseMetaLine(line)?.id ?? null;
             extractor.pushLine(line);
           }, decodeStats);
         } catch (err) {
@@ -1374,12 +1625,12 @@ export async function ingestSessionArchiveBatch(
           continue;
         }
         if ("miss" in read) {
-          prepared.push({ file, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
+          prepared.push({ file, parts, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
           continue;
         }
         if (read.skippedRecords > 0) {
           // A missing record can change later event keys and project evidence, so nothing of this read is written.
-          prepared.push({ file, committedBytes, identity, status: "partial", error: "oversized_record", project: fallbackProject, events: [], skippedRecords: read.skippedRecords });
+          prepared.push({ file, parts, committedBytes, identity, status: "partial", error: "oversized_record", project: fallbackProject, events: [], skippedRecords: read.skippedRecords });
           continue;
         }
         let events = extractor.finish();
@@ -1392,7 +1643,7 @@ export async function ingestSessionArchiveBatch(
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
           }
         }
-        prepared.push({ file, committedBytes, identity, status: "done", error: null, project, events });
+        prepared.push({ file, parts, committedBytes, identity, status: "done", error: null, project, events, codexHeader });
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
@@ -1401,13 +1652,16 @@ export async function ingestSessionArchiveBatch(
   // Every part of the batch failed to decrypt and none decoded: the age key is wrong. Commit nothing and retry.
   if (decodeStats.decryptFailed > 0 && decodeStats.decoded === 0) throw new PartReadError("decrypt", "no part of the batch could be decrypted");
   if (prepared.length === 0 && transientErrors > 0) throw lastTransientError;
-  if (prepared.length === 0) return { ...EMPTY_SESSION_PASS, filesProcessed: bulkMarked, behind };
+  if (prepared.length === 0) return { ...EMPTY_SESSION_PASS, behind };
 
   const commit = await sql.begin(async (tx) => {
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+    await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return { skipped: true as const, inserted: 0, minTs: null as string | null };
+    if (got[0]?.got !== true) return { skipped: true as const, deferredOverlap: false };
+    const archiveRepair = await prepareArchivePublication(tx, prepared, "session");
     let inserted = 0;
     let changed = 0;
     let minTs: string | null = null;
@@ -1440,15 +1694,27 @@ export async function ingestSessionArchiveBatch(
                    OR (gateway_usage_historical_session_state.status <> 'done'
                        AND EXCLUDED.line_limit_bytes >= gateway_usage_historical_session_state.line_limit_bytes)))`;
     }
-    if (changed > 0) {
-      if (minTs !== null) await rewindProjectsState(tx, minTs);
-      // Recovered session usage lowers the host-history residuals: reconcile `hh:` again.
-      await tx`DELETE FROM gateway_usage_historical_history_state`;
+    let history = EMPTY_RECONCILE;
+    if (archiveRepair) {
+      if (changed === 0) throw new ArchiveRepairDeferred("the overlapping archive could not write a ledger row");
+      history = await reconcileHistoryInTx(tx, {
+        getCutoffs: async () => cutoffs, loadBedrockIdentities: opts.loadBedrockIdentities,
+      }, archiveRepair);
+    } else if (changed > 0) {
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
-    return { skipped: false as const, inserted, minTs };
+    await fenceHistoricalPublication(tx);
+    if (minTs !== null) await rewindProjectsState(tx, minTs);
+    if (history.minTs !== null && (minTs === null || history.minTs < minTs)) minTs = history.minTs;
+    const bulkMarked = await markPostCutoffSessions(tx, tools, cutoffs);
+    return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted, bulkMarked };
+  }).catch((err: unknown) => {
+    if (err instanceof ArchiveRepairDeferred) return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
+    if ((err as { errno?: string } | null)?.errno === "40001") return { skipped: true as const, deferredOverlap: false };
+    throw err;
   });
-  if (commit.skipped) return { filesProcessed: 0, eventsInserted: 0, minTs: null, behind: true, skipped: true };
-  return { filesProcessed: prepared.length + bulkMarked, ...partialReadStats(prepared), eventsInserted: commit.inserted, minTs: commit.minTs, behind, skipped: false };
+  if (commit.skipped) return { ...EMPTY_SESSION_PASS, deferredOverlap: commit.deferredOverlap, behind: true, skipped: true };
+  return { filesProcessed: prepared.length + commit.bulkMarked, ...partialReadStats(prepared), eventsInserted: commit.inserted, historyEventsInserted: commit.historyEventsInserted, minTs: commit.minTs, behind, skipped: false };
 }
 
 /**
@@ -1493,12 +1759,11 @@ async function ingestHistoricalUsageBatchInner(
     });
     return cachedCutoffs;
   };
-  const getLiveCutoffs = async (): Promise<Map<string, number>> => (await loadCutoffs()).identities;
-  const getPoolLiveCutoffs = async (): Promise<Map<GatewayProvider, number>> => (await loadCutoffs()).pools;
+  const reconcileCutoffs = (tx: SQL): Promise<LiveCutoffs> => cachedCutoffs ?? readLiveCutoffs(tx, opts.poolMembersByProvider);
 
   // Session archive pass: runs once transcripts are caught up, and before the host-history reconcile so the
   // residuals already see every recovered session event.
-  const sessionPassOpts = { maxFiles, maxLineBytes, maxBatchBytes, concurrency, statementTimeoutMs: statementMs, lockTimeoutMs: lockMs, objectTimeoutMs };
+  const sessionPassOpts = { loadBedrockIdentities: opts.loadBedrockIdentities, maxFiles, maxLineBytes, maxBatchBytes, concurrency, statementTimeoutMs: statementMs, lockTimeoutMs: lockMs, objectTimeoutMs };
   const runSessionPass = async (): Promise<HistoricalSessionPassResult | undefined> =>
     opts.sessionsArchive ? ingestSessionArchiveBatch(sql, opts.sessionsArchive, loadCutoffs, sessionPassOpts) : undefined;
   const sessionFields = (r: HistoricalSessionPassResult | undefined, prepared: readonly { skippedRecords?: number }[] = []) => {
@@ -1511,14 +1776,19 @@ async function ingestHistoricalUsageBatchInner(
     };
   };
   const SKIPPED: HistoricalIngestResult = { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: true, skipped: true };
+  const reconcileHeldBatch = async (): Promise<HistoricalIngestResult> => {
+    // A larger accepted snapshot can establish a new baseline before the next archive retry.
+    const history = await reconcileHistoryPass(sql, reconcileCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
+    return { ...SKIPPED, historyEventsInserted: history.inserted, minInsertedTs: history.minTs };
+  };
 
   if (!opts.archive) {
     const sessionPass = await runSessionPass();
-    if (sessionPass?.skipped) return SKIPPED;
+    if (sessionPass?.skipped) return sessionPass.deferredOverlap ? reconcileHeldBatch() : SKIPPED;
     // Defer the host-history reconcile while session backlog remains, exactly as for transcripts.
     const historyPass = sessionPass?.behind
       ? { inserted: 0, minTs: null, skipped: false }
-      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
+      : await reconcileHistoryPass(sql, reconcileCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
     if (historyPass.skipped) {
       return {
         ...SKIPPED,
@@ -1531,7 +1801,7 @@ async function ingestHistoricalUsageBatchInner(
     return {
       filesProcessed: sessionPass?.filesProcessed ?? 0,
       eventsInserted: sessionPass?.eventsInserted ?? 0,
-      historyEventsInserted: historyPass.inserted,
+      historyEventsInserted: historyPass.inserted + (sessionPass?.historyEventsInserted ?? 0),
       ...sessionFields(sessionPass),
       minInsertedTs: earliest(historyPass.minTs, sessionPass?.minTs ?? null),
       behind: sessionPass?.behind ?? false,
@@ -1541,10 +1811,16 @@ async function ingestHistoricalUsageBatchInner(
 
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   const candidates = (await sql`
-    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.shipped_bytes, f.detected_project, f.first_event_at
+    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.rel_path, f.generation, f.shipped_bytes, f.detected_project, f.first_event_at,
+      f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
     FROM ais_transcript_file f
     LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
     WHERE f.diverged_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_transcript_file g
+        WHERE (g.node, g.tool, g.identity, g.project_key, g.session_id) = (f.node, f.tool, f.identity, f.project_key, f.session_id)
+          AND g.generation > f.generation AND g.shipped_bytes > 0 AND g.diverged_at IS NULL
+      )
       AND f.shipped_bytes > 0
       AND f.tool = ANY(${tools}::text[])
       AND (
@@ -1561,10 +1837,10 @@ async function ingestHistoricalUsageBatchInner(
   const batch = candidates.slice(0, maxFiles);
   if (batch.length === 0) {
     const sessionPass = await runSessionPass();
-    if (sessionPass?.skipped) return SKIPPED;
+    if (sessionPass?.skipped) return sessionPass.deferredOverlap ? reconcileHeldBatch() : SKIPPED;
     const historyPass = sessionPass?.behind
       ? { inserted: 0, minTs: null, skipped: false }
-      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
+      : await reconcileHistoryPass(sql, reconcileCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
     if (historyPass.skipped) {
       return {
         ...SKIPPED,
@@ -1587,7 +1863,7 @@ async function ingestHistoricalUsageBatchInner(
     return {
       filesProcessed: sessionPass?.filesProcessed ?? 0,
       eventsInserted: sessionPass?.eventsInserted ?? 0,
-      historyEventsInserted: historyPass.inserted,
+      historyEventsInserted: historyPass.inserted + (sessionPass?.historyEventsInserted ?? 0),
       ...sessionFields(sessionPass),
       ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
       minInsertedTs,
@@ -1596,19 +1872,17 @@ async function ingestHistoricalUsageBatchInner(
     };
   }
 
-  interface PreparedFile {
+  interface PreparedFile extends PreparedArchive {
     file: CandidateFileRow;
     shippedBytes: number;
     status: "done" | "partial" | "skipped";
     skippedRecords?: number;
     error: string | null;
     project: string | null;
-    events: HistoricalUsageEvent[];
   }
 
-  const liveCutoffs = await getLiveCutoffs();
+  const { identities: liveCutoffs, pools: poolLiveCutoffs } = await loadCutoffs();
   const providerLiveCutoffs = providerLiveCutoffsFrom(liveCutoffs);
-  const poolLiveCutoffs = await getPoolLiveCutoffs();
   const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(liveCutoffs, poolLiveCutoffs);
   const prepared: PreparedFile[] = [];
   const toRead: CandidateFileRow[] = [];
@@ -1643,11 +1917,7 @@ async function ingestHistoricalUsageBatchInner(
     const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
       loadKnownProjects(sql),
       loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_id).filter(Boolean))]),
-      sql`
-        SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
-        FROM ais_transcript_part
-        WHERE file_id = ANY(${readFileIds}::bigint[])
-        ORDER BY file_id, start_offset` as Promise<PartRow[]>,
+      readTranscriptParts(sql, readFileIds),
     ]);
 
     const partsByFile = new Map<string, PartRow[]>();
@@ -1668,7 +1938,7 @@ async function ingestHistoricalUsageBatchInner(
         const shippedBytes = Number(file.shipped_bytes);
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
           const idCutoff = effectiveIdentityCutoff(provider, file.identity);
-          const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_id}`);
+          const sessCutoff = sessionCutoffs.get(sessionCutoffKey(provider, file.identity, file.session_id));
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
         };
@@ -1683,15 +1953,17 @@ async function ingestHistoricalUsageBatchInner(
           cutoffForProvider,
         });
 
-        let read: { events: HistoricalUsageEvent[]; skippedRecords: number } | { miss: string };
+        const parts = partsByFile.get(file.id) ?? [];
+        let read: Awaited<ReturnType<typeof streamTranscriptEvents>>;
         try {
           read = await streamTranscriptEvents(
-            partsByFile.get(file.id) ?? [],
+            parts,
             shippedBytes,
             archive,
             objectTimeoutMs,
             maxLineBytes,
             extractor,
+            file.tool,
           );
         } catch (err) {
           if (err instanceof SealError && err.kind === "decrypt") throw err;
@@ -1701,13 +1973,13 @@ async function ingestHistoricalUsageBatchInner(
           continue;
         }
         if ("miss" in read) {
-          prepared.push({ file, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
+          prepared.push({ file, parts, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
           continue;
         }
         const events = read.events;
         const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
         prepared.push({
-          file, shippedBytes, project, events,
+          file, parts, shippedBytes, project, events, codexHeader: read.codexHeader,
           status: read.skippedRecords > 0 ? "partial" : "done",
           error: read.skippedRecords > 0 ? "oversized_record" : null,
           skippedRecords: read.skippedRecords,
@@ -1723,11 +1995,14 @@ async function ingestHistoricalUsageBatchInner(
   }
 
   const commit = await sql.begin(async (tx) => {
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+    await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return { skipped: true as const, inserted: 0, minTs: null as string | null };
+    if (got[0]?.got !== true) return { skipped: true as const, deferredOverlap: false };
 
+    const archiveRepair = await prepareArchivePublication(tx, prepared, "transcript");
     let inserted = 0;
     let changed = 0;
     let minTs: string | null = null;
@@ -1756,10 +2031,16 @@ async function ingestHistoricalUsageBatchInner(
                    OR (gateway_usage_historical_file_state.status <> 'done'
                        AND EXCLUDED.line_limit_bytes >= gateway_usage_historical_file_state.line_limit_bytes)))`;
     }
-    if (changed > 0) {
-      if (minTs !== null) await rewindProjectsState(tx, minTs);
-      await tx`DELETE FROM gateway_usage_historical_history_state`;
+    let history = EMPTY_RECONCILE;
+    if (archiveRepair) {
+      if (changed === 0) throw new ArchiveRepairDeferred("the overlapping archive could not write a ledger row");
+      history = await reconcileHistoryInTx(tx, { getCutoffs: loadCutoffs, loadBedrockIdentities: opts.loadBedrockIdentities }, archiveRepair);
+    } else if (changed > 0) {
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
+    await fenceHistoricalPublication(tx);
+    if (minTs !== null) await rewindProjectsState(tx, minTs);
+    if (history.minTs !== null && (minTs === null || history.minTs < minTs)) minTs = history.minTs;
     let bulkMarked = 0;
     if (behind && postCutoffSkipped > 0) {
       const directCutoffTools: string[] = [];
@@ -1820,7 +2101,7 @@ async function ingestHistoricalUsageBatchInner(
                 OR s.generation <> f.generation
                 OR (s.shipped_bytes <> f.shipped_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
               )
-            LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT}
+            LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT} FOR SHARE OF f
           ),
           upserted AS (
             INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, updated_at)
@@ -1841,29 +2122,22 @@ async function ingestHistoricalUsageBatchInner(
         bulkMarked = Number(bulkRows[0]?.count ?? 0);
       }
     }
-    return { skipped: false as const, inserted, minTs, bulkMarked };
+    return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted, bulkMarked };
+  }).catch((err: unknown) => {
+    if (err instanceof ArchiveRepairDeferred) return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
+    if ((err as { errno?: string } | null)?.errno === "40001") return { skipped: true as const, deferredOverlap: false };
+    throw err;
   });
 
-  if (commit.skipped) {
-    return {
-      filesProcessed: 0,
-      eventsInserted: 0,
-      historyEventsInserted: 0,
-      minInsertedTs: null,
-      behind: true,
-      skipped: true,
-    };
-  }
+  if (commit.skipped) return commit.deferredOverlap ? reconcileHeldBatch() : SKIPPED;
 
-  // Defer host-history residual reconciliation while catching up on a transcript or session backlog.
-  // Clearing `gateway_usage_historical_history_state` inside the commit transaction ensures
-  // the final (`!behind`) batch, or a retry after lock contention, reconciles `hh:` against
-  // the complete `tr:` set.
+  // Overlaps publish with their residuals. Other host-history changes can wait until the archives catch up.
   const sessionPass = behind ? undefined : await runSessionPass();
+  const heldHistory = sessionPass?.deferredOverlap ? await reconcileHeldBatch() : null;
   const deferHistory = behind || Boolean(sessionPass?.behind) || Boolean(sessionPass?.skipped);
   const historyPass = deferHistory
     ? { inserted: 0, minTs: null, skipped: false }
-    : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
+    : await reconcileHistoryPass(sql, reconcileCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
   const backfill = deferHistory || historyPass.skipped
     ? { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind: false, skipped: false }
     : await backfillTranscriptDetectedProjects(sql, opts.archive, {
@@ -1876,13 +2150,13 @@ async function ingestHistoricalUsageBatchInner(
         objectTimeoutMs,
       });
   const minInsertedTs = earliest(
-    earliest(earliest(commit.minTs, historyPass.minTs), sessionPass?.minTs ?? null),
+    earliest(earliest(commit.minTs, historyPass.minTs), earliest(sessionPass?.minTs ?? null, heldHistory?.minInsertedTs ?? null)),
     backfill.minBackfilledTs,
   );
   return {
     filesProcessed: prepared.length + commit.bulkMarked + (sessionPass?.filesProcessed ?? 0),
     eventsInserted: commit.inserted + (sessionPass?.eventsInserted ?? 0),
-    historyEventsInserted: historyPass.inserted,
+    historyEventsInserted: commit.historyEventsInserted + historyPass.inserted + (sessionPass?.historyEventsInserted ?? 0) + (heldHistory?.historyEventsInserted ?? 0),
     ...sessionFields(sessionPass, prepared),
     ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
     minInsertedTs,

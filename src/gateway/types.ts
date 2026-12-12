@@ -250,7 +250,7 @@ export interface UsageRow {
 export interface UsageHistoryRow {
   /** Where the figures came from, for example "host-snapshot-models". Part of the key, so two sources never overwrite each other. Never add the figures of two sources together. */
   source: string;
-  /** The import generation as an ISO instant (the snapshot's generation time). Part of the key: a new generation adds rows, the same generation replaces its own rows. */
+  /** The import generation as an ISO instant (the snapshot's generation time). Part of the key. A new generation adds rows. A reimport can update the accepted rows. */
   generation: string;
   provider: string;
   identity: string;

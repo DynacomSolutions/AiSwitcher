@@ -406,7 +406,7 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     for (const k of ["inputTokens", "outputTokens", "estCostUsd", "requests"] as const) expect(sumOf(byApp, k)).toBeCloseTo(sumOf(summed, k), 9);
   });
 
-  test("usage history: a generation replaces itself exactly, a new generation adds rows and becomes latest, nothing is deleted", async () => {
+  test("usage history: partial reimports keep the accepted row and new generations add rows", async () => {
     const s = await makeStore();
     const G1 = "2026-11-18T10:00:00.000Z";
     const G2 = "2026-11-19T20:19:38.328Z";
@@ -420,10 +420,10 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(all).toHaveLength(3);
     expect(all.reduce((n, r) => n + r.estCostUsd, 0)).toBe(4.5);
     expect(all[0]).toMatchObject({ generation: G1, firstDay: "2026-04-01", lastDay: "2026-11-01", zone: "Asia/Bangkok" });
-    // The same generation is an exact replace: a lower figure lowers it, a null span replaces a span.
+    // A smaller counter or a lost date bound holds the previous row.
     await s.upsertUsageHistory([h({ inputTokens: 1, estCostUsd: 0.1, messages: 99, firstDay: null, lastDay: null })]);
     const opus = (await s.usageHistory({ provider: "claude", identity: "m1", source: "host-snapshot-models" })).find((r) => r.model === "opus");
-    expect(opus).toMatchObject({ inputTokens: 1, estCostUsd: 0.1, messages: 99, day: null, firstDay: null, lastDay: null });
+    expect(opus).toMatchObject({ inputTokens: 10, estCostUsd: 1.5, messages: 5, day: null, firstDay: "2026-04-01", lastDay: "2026-11-01" });
     expect(typeof opus?.importedAt).toBe("string");
     // A new generation adds rows and becomes the latest of its source; the old rows stay readable by generation.
     await s.upsertUsageHistory([h({ generation: G2, estCostUsd: 2 })]);
@@ -431,7 +431,7 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(latest.map((r) => `${r.generation}/${r.model}/${r.estCostUsd}`)).toEqual([`${G2}/opus/2`]);
     expect((await s.usageHistory({ source: "host-snapshot-models", generation: "latest" })).map((r) => r.generation)).toEqual([G2]);
     const old = await s.usageHistory({ source: "host-snapshot-models", generation: G1 });
-    expect(old.map((r) => `${r.model}/${r.estCostUsd}`)).toEqual(["null/1.5", "opus/0.1"]);
+    expect(old.map((r) => `${r.model}/${r.estCostUsd}`)).toEqual(["null/1.5", "opus/1.5"]);
     // Latest is per source: the daily source still reads its own generation.
     expect(await s.usageHistory({ source: "host-snapshot-daily" })).toMatchObject([{ generation: G1, day: "2026-10-01", model: null }]);
     expect(await s.usageHistory({ generation: "2026-01-01T00:00:00.000Z" })).toEqual([]);

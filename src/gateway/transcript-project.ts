@@ -114,8 +114,8 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
   if (trimmed === "" || trimmed === "_") return undefined;
 
   // 1. Direct `org/repo` label (no leading `/` or `-`, not percent-encoded).
-  if (!trimmed.startsWith("-")) {
-    const direct = validProjectLabel(trimmed);
+  if (!trimmed.startsWith("/") && !trimmed.startsWith("-") && !trimmed.includes("%")) {
+    const direct = validProjectLabel(trimmed, contextOfKnown(known));
     if (direct) return direct;
   }
 
