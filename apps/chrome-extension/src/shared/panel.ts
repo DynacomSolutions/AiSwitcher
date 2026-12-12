@@ -27,6 +27,10 @@ export interface UpdateInfo {
   /** The AIS helper is not registered on this computer (`ais update` registers it). */
   hostMissing?: boolean;
   error?: string;
+  /** A check is running now. */
+  checking?: boolean;
+  /** Version of the files on disk (can be newer than `running` until the reload). */
+  installed?: string;
   updating?: boolean;
   /** Installed; the reload waits for running agent calls to finish. */
   waitingForIdle?: boolean;

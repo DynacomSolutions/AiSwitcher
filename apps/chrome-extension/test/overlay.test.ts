@@ -232,5 +232,7 @@ describe("side panel updates card", () => {
     expect(updateView({ ...u, waitingForIdle: true }).text).toContain("restarts when");
     expect(updateView({ ...u, error: "HTTP 503" }).tone).toBe("bad");
     expect(updateView(u).text).toBe("Not checked yet.");
+    expect(updateView({ ...u, checking: true })).toMatchObject({ text: "Checking for updates...", canUpdate: false, canCheck: false });
+    expect(updateView({ ...u, latest: "0.5.46", error: "Update to 0.5.46 did not install" })).toMatchObject({ tone: "bad", canUpdate: true, canCheck: true });
   });
 });

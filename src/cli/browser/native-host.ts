@@ -138,8 +138,8 @@ export async function installedVersion(extensionDir: string): Promise<string | u
 export interface HostDeps {
   extensionDir: string;
   fetch: typeof fetch;
-  /** Replaces the extension folder with the latest release. */
-  update(): Promise<void>;
+  /** Replaces the extension folder with exactly this checked release (x.y.z), or throws leaving the old folder in place. */
+  update(version: string): Promise<void>;
 }
 
 export type HostRequest = { type: "check" } | { type: "update" };
@@ -157,8 +157,10 @@ export async function handleHostRequest(req: unknown, deps: HostDeps): Promise<H
       const before = await installedVersion(deps.extensionDir);
       // Never downgrade or rewrite the same version.
       if (before && !isNewer(latest, before)) return { ok: true, latest, installed: before, updated: false };
-      await deps.update();
+      await deps.update(latest);
       const installed = await installedVersion(deps.extensionDir);
+      // Never report success unless the folder now holds the checked release.
+      if (installed !== latest) return { ok: false, error: `Update to ${latest} did not take: the installed version is ${installed ?? "unknown"}.` };
       return { ok: true, latest, ...(installed ? { installed } : {}), updated: true };
     }
     return { ok: false, error: "unknown request" };

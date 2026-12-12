@@ -5,16 +5,16 @@ Lets agent sessions of every provider (Claude, Codex, Kimi, Z.ai, Grok, OpenCode
 ## Install on the Mac
 
 1. If your AIS and gateway are on a private network (for example Tailscale), it must be running, or the extension cannot reach them.
-2. `ais browser extension update` downloads the latest `ais-browser-extension.zip` release asset (via `gh`, else the GitHub REST API with `GITHUB_TOKEN` or `GH_TOKEN`) and swaps it into `~/.ais/browser-extension/` atomically (old folder renamed aside, new one renamed in, old removed; on any failure the old folder stays). `--from=<zip>` installs a local zip instead.
+2. `ais browser extension update` looks up the latest stable release once, then downloads `ais-browser-extension.zip` pinned to that tag (anonymous public download, never the moving `latest` alias) checks that the zip manifest version equals that tag and is newer than the installed one (else it fails and installs nothing), and swaps it into `~/.ais/browser-extension/` atomically (old folder renamed aside, new one renamed in, old removed; on any failure the old folder stays). `--from=<zip>` installs a local zip instead.
 3. `ais browser extension path` prints the folder.
 4. In Chrome: `chrome://extensions`, enable Developer mode, Load unpacked, pick that folder. Repeat in every Chrome profile that should be drivable (each profile connects separately).
 5. Later versions install themselves (see Updates). After a manual `update`, the extension reloads itself on its next check, or reload it in chrome://extensions.
 
 ## Updates
 
-The extension updates itself, separately from the AIS command line. Chrome does not let an extension write its own files, so a small AIS helper does it: Chrome starts `ais browser extension host` over native messaging, and the helper reads the latest release from GitHub and swaps `~/.ais/browser-extension` the same way `ais browser extension update` does (never to an older or the same version). The extension then reloads itself as soon as no agent call is running. Sessions, their tabs and granted groups are handed to the reloaded extension through `chrome.storage.local`, because a reload clears `chrome.storage.session`.
+The extension updates itself, separately from the AIS command line. Chrome does not let an extension write its own files, so a small AIS helper does it: Chrome starts `ais browser extension host` over native messaging, and the helper reads the latest release from GitHub and swaps `~/.ais/browser-extension` the same way `ais browser extension update` does (never to an older or the same version, and only when the zip manifest equals the checked release; a mismatch is an error, not a success). The extension then reloads itself as soon as no agent call is running. Sessions, their tabs and granted groups are handed to the reloaded extension through `chrome.storage.local`, because a reload clears `chrome.storage.session`.
 
-- The side panel's Updates card shows the running version and the latest release, with Check for updates, Update now and an Update automatically switch (on by default; checks at most every 6 hours).
+- The side panel's Updates card shows the running version and the latest release, with a Running, Installed and Latest line, Check for updates (shows Checking...), Update now and an Update automatically switch. An update that leaves a different version on disk shows an error and never reloads (on by default; checks at most every 6 hours).
 - The helper is registered by `ais update` and `ais browser extension update` (or `ais browser extension install-host`). They write `~/.ais/browser-host/ais-browser-host` and a host manifest in each Chrome-family browser's `NativeMessagingHosts` folder, allowed only for the unpacked extension id of `~/.ais/browser-extension`. `ais update` never changes the extension's files.
 - When files on disk are already newer (for example after `ais browser extension update`), a check only reloads the extension.
 - The first version with this feature (it adds the `nativeMessaging` permission) still needs one manual reload in chrome://extensions. Developer mode must stay on: Chrome disables an unpacked extension that reloads while it is off.
@@ -333,7 +333,7 @@ Metrics: `ais_gateway_chat_sessions_total` (`event`), `ais_gateway_chat_turns_to
 
 ## Release
 
-`.github/workflows/release.yml` builds the extension (`bun run build` in `apps/chrome-extension`, `dist/` zipped with `manifest.json` at the root) and uploads `ais-browser-extension.zip` with the other assets. CI builds and tests it when the extension or `src/browser/` changes.
+`.github/workflows/release.yml` builds the extension (`bun run build` in `apps/chrome-extension`, `dist/` zipped with `manifest.json` at the root) and uploads `ais-browser-extension.zip` with the other assets. The build stamps the planned release tag (`AIS_EXTENSION_VERSION`, from the plan job; the root `package.json` version can lag behind a manual tag), and `scripts/ci/extension-zip-gate.ts <zip> <tag>` fails the job before publish when the final zip manifest differs from the tag. A local build without the variable keeps the `package.json` version. CI builds and tests it when the extension or `src/browser/` changes.
 
 The tab group title and the page pill show a readable session name, never an id and never the identity. The shim picks the first of these and looks again every 30 s:
 
@@ -565,7 +565,7 @@ Metrics: `ais_gateway_chat_sessions_total` (`event`), `ais_gateway_chat_turns_to
 
 ## Release
 
-`.github/workflows/release.yml` builds the extension (`bun run build` in `apps/chrome-extension`, `dist/` zipped with `manifest.json` at the root) and uploads `ais-browser-extension.zip` with the other assets. CI builds and tests it when the extension or `src/browser/` changes.
+`.github/workflows/release.yml` builds the extension (`bun run build` in `apps/chrome-extension`, `dist/` zipped with `manifest.json` at the root) and uploads `ais-browser-extension.zip` with the other assets. The build stamps the planned release tag (`AIS_EXTENSION_VERSION`, from the plan job; the root `package.json` version can lag behind a manual tag), and `scripts/ci/extension-zip-gate.ts <zip> <tag>` fails the job before publish when the final zip manifest differs from the tag. A local build without the variable keeps the `package.json` version. CI builds and tests it when the extension or `src/browser/` changes.
 
 The tab group title and the page pill show a readable session name, never an id and never the identity. The shim picks the first of these and looks again every 30 s:
 

@@ -99,4 +99,52 @@ describe("extension self-update", () => {
     expect(m.u.info()).toMatchObject({ error: "download failed: HTTP 503" });
     expect(m.reloads()).toBe(0);
   });
+
+  test("Check for updates shows progress, then latest and installed versions", async () => {
+    const seen: unknown[] = [];
+    const m = make({ replies: { check: { ok: true, latest: "0.5.46", installed: "0.5.45" } } });
+    await m.u.load();
+    const p = m.u.check();
+    seen.push(m.u.info().checking);
+    await p;
+    expect(seen).toEqual([true]);
+    expect(m.u.info()).toMatchObject({ latest: "0.5.46", installed: "0.5.45", running: "0.5.45" });
+    expect(m.u.info().checking).toBeUndefined();
+  });
+
+  test("a failed check clears the progress flag and shows the error", async () => {
+    const m = make({ fail: "boom" });
+    await m.u.load();
+    await m.u.check();
+    expect(m.u.info().checking).toBeUndefined();
+    expect(m.u.info().error).toBe("boom");
+  });
+
+  test("Update now with a mismatch on disk is an error and never reloads", async () => {
+    const m = make({ replies: { update: { ok: true, latest: "0.5.46", installed: "0.5.30", updated: true } } });
+    await m.u.load();
+    await m.u.update();
+    expect(m.reloads()).toBe(0);
+    expect(m.u.info().error).toContain("did not install");
+    expect(m.u.info().updating).toBeUndefined();
+  });
+
+  test("Update now reload waits for idle and only then reloads (installed 0.5.46)", async () => {
+    let idle = false;
+    const m = make({ idle: () => idle, replies: { update: { ok: true, latest: "0.5.46", installed: "0.5.46", updated: true } } });
+    await m.u.load();
+    await m.u.update();
+    expect(m.u.info()).toMatchObject({ waitingForIdle: true, installed: "0.5.46" });
+    idle = true;
+    m.runLater();
+    expect(m.reloads()).toBe(1);
+  });
+
+  test("a helper refusal (manifest mismatch) is surfaced and keeps the running version", async () => {
+    const m = make({ replies: { update: { ok: false, error: "ais-browser-extension.zip of release v0.5.46 holds manifest version 0.5.20; nothing was installed" } } });
+    await m.u.load();
+    await m.u.update();
+    expect(m.u.info().error).toContain("holds manifest version");
+    expect(m.reloads()).toBe(0);
+  });
 });
