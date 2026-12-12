@@ -47,7 +47,10 @@ export function mapGatewayProjectsDaily(json: unknown): ProjectsDailyView | unde
 
 /** Reads every available day in the served zone, with clients summed. */
 export async function loadGatewayProjectsDaily(deps: LoadGatewayToolsDeps = {}): Promise<GatewayProjectsView> {
-  const got = await adminGet("/usage/projects/daily?by=detail", deps);
+  // During a rolling upgrade the old gateway rejects the detail selector.
+  // Its unfiltered daily projection keeps every project and account, without model or app detail.
+  const detail = await adminGet("/usage/projects/daily?by=detail", deps);
+  const got = detail.configured && detail.status === 400 ? await adminGet("/usage/projects/daily", deps) : detail;
   if (!got.configured) return { configured: false };
   if (!got.res) {
     // The tool helper words a 404 for the tool rollup. Say the project version here.

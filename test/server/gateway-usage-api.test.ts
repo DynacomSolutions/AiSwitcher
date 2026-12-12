@@ -152,6 +152,12 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
       expect(ok.view?.rows).toHaveLength(2);
       // All time includes every stored day.
       expect(seen).toEqual(["http://gateway.invalid/usage/projects/daily?by=detail"]);
+      const mixed = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async (u: string | URL | Request) => {
+        seen.push(String(u));
+        return String(u).endsWith("?by=detail") ? new Response("by must be client", { status: 400 }) : Response.json(view);
+      }) as unknown as typeof fetch });
+      expect(seen.slice(1)).toEqual(["http://gateway.invalid/usage/projects/daily?by=detail", "http://gateway.invalid/usage/projects/daily"]);
+      expect(mixed.view).toEqual(ok.view);
       const old = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("", { status: 404 })) as unknown as typeof fetch });
       expect(old.outdated).toBe(true);
       expect(old.error).toContain("project rollup");
