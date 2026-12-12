@@ -144,12 +144,12 @@ export function GeminiUltraAllowance({ usage }: { usage: NonNullable<ToolLimitRe
   if (now >= Math.min(capturedAt + 60_000, resetAt ?? Infinity)) {
     return <p role="status" className="text-xs text-muted-foreground">Usage reading expired</p>;
   }
-  const used = 100 - remainingPercent;
+  const used = Math.round((100 - remainingPercent) * 100) / 100;
   return (
     <div data-slot="gemini-ultra-allowance" className="space-y-1.5">
       <div className="flex flex-wrap justify-between gap-x-3 text-sm">
         <span>Monthly allowance</span>
-        <span className="font-medium tabular-nums">{remainingPercent}% remaining</span>
+        <span className="font-medium tabular-nums">{used}% used · {remainingPercent}% remaining</span>
       </div>
       <Progress value={used} aria-label="Monthly allowance used" indicatorClassName={windowTone(used)} />
       <p className="text-xs text-muted-foreground" data-slot="reset-times">
@@ -169,7 +169,7 @@ export function GeminiUltraAllowance({ usage }: { usage: NonNullable<ToolLimitRe
               ))}
             </ul>
           </>
-        ) : <p>Model usage shares unavailable</p>}
+        ) : null}
       </div>
     </div>
   );

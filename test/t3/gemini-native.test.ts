@@ -140,7 +140,7 @@ describe("native gemini sync", () => {
     expect(Object.keys(after.providerInstances).sort()).toEqual(["my-own", PIN_ID, POOL_ID, "t3-kimi-org-acp", "t3-zcode-x"]);
     expect(JSON.stringify(after.providerInstances["t3-kimi-org-acp"])).toBe(kimiBefore);
     expect(after.theme).toBe("dark");
-    expect(await readdir(folderOf(OLD_POOL), { recursive: true })).toEqual(folderBefore);
+    expect((await readdir(folderOf(OLD_POOL), { recursive: true })).sort()).toEqual(folderBefore.sort());
   });
 
   test("gateway-form rollback keeps native until the candidate passes profile audit", async () => {

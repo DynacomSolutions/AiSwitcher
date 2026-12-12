@@ -152,6 +152,7 @@ describe("Google AI Ultra allowance display", () => {
   for (const variant of ["full", "compact"] as const) {
     test(`${variant}: shows a monthly allowance with its reset, model shares and ledger`, () => {
       const html = renderAllowance(variant, { capturedAt, remainingPercent: 73.5, resetAt, modelShares });
+      expect(html).toContain("26.5% used");
       expect(html).toContain("73.5% remaining");
       expect(html).toContain("30 Dec");
       expect(html).toContain("Checked");
@@ -172,6 +173,7 @@ describe("Google AI Ultra allowance display", () => {
     test(`${variant}: distinguishes zero remaining from an omitted percentage`, () => {
       const exhausted = renderAllowance(variant, { capturedAt, remainingPercent: 0 });
       expect(exhausted).toContain("0% remaining");
+      expect(exhausted).not.toContain("Model usage shares unavailable");
       expect(exhausted).toContain("Reset time unknown");
       expect(renderAllowance(variant, { capturedAt })).not.toContain("% remaining");
     });

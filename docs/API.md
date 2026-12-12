@@ -550,6 +550,8 @@ Each Antigravity window carries the 5-hour or weekly usage and reset time for on
 
 For Google AI Ultra, the gateway reads the allowance for the given AIS account through the isolated OpenCode usage service.
 The response carries `geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
+OpenCode reports one monthly allowance. It supplies no five-hour or weekly window for this account.
+The card shows the used and remaining percentages. It lists model shares only when available.
 Normal polling and `GET /api/limits?tool=gemini&identity=<name>&refresh=1` use the same reader.
 When the gateway cannot verify a current allowance, the row carries `quotaUnknown: true` and a reason in `error`.
 Times inside `geminiUltra` are epoch milliseconds. Each model percentage is its share of total usage so far.

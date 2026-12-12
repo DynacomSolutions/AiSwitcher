@@ -32,6 +32,15 @@ const toolRow = (
 });
 
 describe("limits query reset reconciliation", () => {
+  test("managed Gemini cards keep polling through an unavailable reading", () => {
+    const row = toolRow("gemini", "google", "ultra", 0);
+    expect(limitsRefetchInterval(payload(row))).toBe(15_000);
+    const active = payload({ ...row, geminiUltra: { capturedAt: 1_000, remainingPercent: 100 } });
+    expect(limitsRefetchInterval(active, 39_000)).toBe(7_000);
+    expect(limitsRefetchInterval(active, 46_000)).toBe(5_000);
+    expect(limitsRefetchInterval(payload({ ...row, windows: [], status: "unavailable" }))).toBe(15_000);
+    expect(limitsRefetchInterval(payload({ ...row, gatewayManaged: false }))).toBe(false);
+  });
   test("keeps fast polling when a newer reading still shows full usage", () => {
     const initial = payload(codexRow("member-a", 100, 1, 30_000));
     const unchanged = reconcileLimits(initial, payload(codexRow("member-a", 100, 3)), 3_000);
