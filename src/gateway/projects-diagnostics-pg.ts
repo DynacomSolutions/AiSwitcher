@@ -143,11 +143,19 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     SELECT day, provider, identity, client, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
            sum(reads) AS reads, sum(writes) AS writes, sum(unpriced) AS unpriced, sum(cost) AS change_usd
     FROM candidates GROUP BY day, provider, identity, client
-  ), verified_groups AS (
-    SELECT day, provider, identity, client FROM matched
-    JOIN losses USING (day, provider, identity, client, req, inp, outp, reads, writes, unpriced, change_usd)
+  ), checked AS MATERIALIZED (
+    SELECT c.*, CASE
+      WHEN l.day IS NULL THEN 'prior_blank'
+      WHEN m.day IS NULL THEN 'no_live_candidates'
+      WHEN m.req IS DISTINCT FROM l.req OR m.unpriced IS DISTINCT FROM l.unpriced THEN 'request_counts'
+      WHEN (m.inp, m.outp, m.reads, m.writes) IS DISTINCT FROM (l.inp, l.outp, l.reads, l.writes) THEN 'token_counts'
+      WHEN m.change_usd IS DISTINCT FROM l.change_usd THEN 'cost'
+    END AS mismatch
+    FROM compared c LEFT JOIN losses l USING (day, provider, identity, client)
+    LEFT JOIN matched m USING (day, provider, identity, client)
+    WHERE c.single_loss
   ), eligible AS MATERIALIZED (
-    SELECT c.* FROM candidates c JOIN verified_groups USING (day, provider, identity, client)
+    SELECT c.* FROM candidates c JOIN checked g USING (day, provider, identity, client) WHERE g.mismatch IS NULL
   ), anchors AS (
     SELECT k.provider, k.identity, k.session_key, min(u.app) AS app, min(coalesce(u.client, '')) AS client,
            min(nullif(u.project, '')) AS project, count(DISTINCT nullif(u.project, '')) AS labels,
@@ -166,16 +174,16 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       ELSE 'unconfirmed' END AS reason
     FROM eligible e LEFT JOIN anchors a USING (provider, identity, session_key)
   ), movements AS (
-    SELECT provider, reason, req, inp + outp + reads + writes AS tokens, cost FROM evidence
+    SELECT provider, reason, NULL::text AS mismatch, req, inp + outp + reads + writes AS tokens, cost FROM evidence
     UNION ALL
-    SELECT c.provider, 'unmatched_balance', c.blank_requests, c.blank_tokens, c.change_usd
-    FROM compared c LEFT JOIN verified_groups v USING (day, provider, identity, client)
-    WHERE c.single_loss AND v.day IS NULL
+    SELECT c.provider, 'unmatched_balance', c.mismatch, c.blank_requests, c.blank_tokens, c.change_usd
+    FROM checked c WHERE c.mismatch IS NOT NULL
   )
-  SELECT provider, reason, sum(req) AS requests, sum(tokens) AS tokens,
-         sum(cost)::float8 AS cost FROM movements GROUP BY provider, reason ORDER BY provider, reason`, [zone]);
+  SELECT provider, reason, mismatch, sum(req) AS requests, sum(tokens) AS tokens,
+         sum(cost)::float8 AS cost FROM movements GROUP BY provider, reason, mismatch ORDER BY provider, reason, mismatch`, [zone]);
   return rows.map((r: Record<string, unknown>) => ({
-    provider: String(r.provider), reason: String(r.reason), requests: num(r.requests), tokens: num(r.tokens), estCostUsd: num(r.cost),
+    provider: String(r.provider), reason: String(r.reason), ...(r.mismatch ? { mismatch: String(r.mismatch) } : {}),
+    requests: num(r.requests), tokens: num(r.tokens), estCostUsd: num(r.cost),
   }));
 }
 
