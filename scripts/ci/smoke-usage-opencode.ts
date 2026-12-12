@@ -40,8 +40,10 @@ try {
     OPENCODE_DISABLE_FILEWATCHER: "1",
     OPENCODE_DISABLE_FFF: "1",
   };
-  const version = Bun.spawnSync([binary, "--version"], { cwd: workspace, env });
-  assert.equal(version.exitCode, 0, version.stderr.toString());
+  const version = Bun.spawnSync([binary, "--version"], {
+    cwd: workspace, env, timeout: 10_000, killSignal: "SIGKILL",
+  });
+  assert.equal(version.exitCode, 0, version.stderr.toString() || "OpenCode version probe failed or exceeded 10 seconds");
   const release = version.stdout.toString().trim();
   assert.equal(release, "opencode v0.0.0-ais-usage.e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e");
 
