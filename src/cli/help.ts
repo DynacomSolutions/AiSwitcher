@@ -78,7 +78,7 @@ export const HELP: Record<string, HelpNode> = {
     },
   },
   gateway: {
-    usage: "ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|identity-tree-check|favourites-token|instances-token|pair ...",
+    usage: "ais gateway serve|local|app|usage|usage-history|gemini-ultra|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|identity-tree-check|favourites-token|instances-token|pair ...",
     desc: "AI Gateway: token-authenticated proxy over AIS logins",
     subs: {
       serve: {
@@ -96,6 +96,7 @@ export const HELP: Record<string, HelpNode> = {
       ),
       usage: sub("ais gateway usage [sessions] [--app=] [--provider=] [--days=7] [--json]", "Tokens used per app. `usage sessions [--session=<id,id>] [--prefix=<text>] [--limit=50]` lists cost per session and account from the ledger: ESTIMATED cost, requests, failed requests, tool calls and errors. A task is a set of sessions chosen with --session or --prefix, and gets one total"),
       "auto-reset": sub("ais gateway auto-reset list [--json] | set pool <name> on|off [--provider <name>]", "Read or change automatic reset for the pools of every provider with a reset API (Codex and Claude) through the gateway admin API. It is a pool setting only. A provider without a reset API is listed as not supported."),
+      "gemini-ultra": sub("ais gateway gemini-ultra import --identity=<name>", "Import Google AI Ultra allowance from OpenClaw status JSON on stdin"),
       "usage-history": sub("ais gateway usage-history import [--snapshot=<path>] [--zone=<IANA zone>] [--batch-size=500] [--dry-run] [--verify-only]", "Import the host usage history (per model all time, per day, per day tokens only) into the gateway database under the snapshot generation, skipping ais-gateway results, then print host against gateway per provider and identity; exits non-zero when a cost differs by more than $1 or tokens differ. Same generation is idempotent, a newer one adds rows, nothing is deleted. --dry-run prints the host figures only; --verify-only skips the import"),
       "claude-proxy": sub(
         "ais gateway claude-proxy <claude config dir>... [--url=<gateway-app-url>] [--check]",

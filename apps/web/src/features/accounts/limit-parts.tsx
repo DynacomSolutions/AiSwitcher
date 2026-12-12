@@ -9,7 +9,7 @@ import { Separator } from "@/components/ui/separator";
 import { clampPercent, formatCount, formatMoney, formatTokens } from "@/lib/format";
 import { formatResetTimes } from "@/lib/reset-time";
 import { cn } from "@/lib/utils";
-import type { LimitFetchStatus, LimitHold, LimitLedger, LimitWindow, OverageInfo } from "@/types/api";
+import type { LimitFetchStatus, LimitHold, LimitLedger, LimitWindow, OverageInfo, ToolLimitResult } from "@/types/api";
 
 /** A reading with no figure because AIS cannot read the quota is "Quota unknown", never "Unavailable": nothing failed and nothing is missing that a retry would fix. */
 export function StatusBadge({ status, quotaUnknown = false }: { status: LimitFetchStatus; quotaUnknown?: boolean }) {
@@ -134,6 +134,39 @@ export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+export function GeminiUltraAllowance({ usage }: { usage: NonNullable<ToolLimitResult["geminiUltra"]> }) {
+  const { capturedAt, remainingPercent, resetAt, modelShares } = usage;
+  const used = 100 - remainingPercent;
+  return (
+    <div data-slot="gemini-ultra-allowance" className="space-y-1.5">
+      <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+        <span>Monthly allowance</span>
+        <span className="font-medium tabular-nums">{remainingPercent}% remaining</span>
+      </div>
+      <Progress value={used} aria-label="Monthly allowance used" indicatorClassName={windowTone(used)} />
+      <p className="text-xs text-muted-foreground" data-slot="reset-times">
+        {resetAt === undefined ? "Reset time unknown" : <>Resets {formatResetTimes(resetAt)} · <ResetCountdown ms={resetAt} /></>}
+      </p>
+      <p className="text-xs text-muted-foreground">OpenClaw report · {formatResetTimes(capturedAt, { roundUp: false })}</p>
+      <div className="text-xs text-muted-foreground">
+        {modelShares ? (
+          <>
+            <p>Share of usage by model</p>
+            <ul className="mt-1 grid gap-1">
+              {modelShares.map(({ model, percent }) => (
+                <li key={model} className="flex justify-between gap-3">
+                  <span className="min-w-0 break-all">{model}</span>
+                  <span className="shrink-0 tabular-nums">{percent}%</span>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : <p>Model usage shares unavailable</p>}
+      </div>
     </div>
   );
 }

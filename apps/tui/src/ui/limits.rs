@@ -112,8 +112,21 @@ fn push_result(lines: &mut Vec<Line<'static>>, result: &LimitResult, now_ms: i64
         }
         lines.push(Line::from(Span::from(format!("   {text}")).dark_gray()));
     }
-    for window in &result.windows {
-        lines.push(window_line(window));
+    if let Some(usage) = &result.gemini_ultra {
+        let reset = result
+            .windows
+            .first()
+            .and_then(|window| window.resets_at.as_deref());
+        lines.extend(
+            usage
+                .lines(reset)
+                .into_iter()
+                .map(|text| Line::from(format!("   {text}"))),
+        );
+    } else {
+        for window in &result.windows {
+            lines.push(window_line(window));
+        }
     }
     if let Some(overage) = &result.overage {
         lines.push(overage_line(overage));

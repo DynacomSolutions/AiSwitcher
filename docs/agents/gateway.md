@@ -680,18 +680,31 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) quota (board row 24.549, 12 Dec 2026).** AIS cannot read the quota of this route. We do not claim that
-Google offers no quota read: we found none that AIS can use. `createPerUserQuota` serves requests only, and `retrieveUserQuotaSummary` belongs
-to the Antigravity route. So `fetchGeminiUsage` returns `status: unavailable`, `quotaUnknown: true` and a fixed reason, with no window, no
-percentage and no zero. The console shows "Quota: Unknown". `ais limits` and `ais tui` show the same text and never a red failure.
+**Google AI Ultra (`google-ai-plan`) quota (board row 24.549).** OpenClaw can read Google's monthly allowance with its own authorised sign-in.
+Its status JSON reports the monthly window, reset time and each model's share of usage. The OpenClaw change first appeared in commit
+[`ad8f26e`](https://github.com/openclaw/openclaw/commit/ad8f26e84d1831856b5248aa183919b6559699af).
+
+On a machine with that OpenClaw feature, select the same Google account that is signed in to the AIS identity. Use the default Google OAuth
+profile created by OpenClaw. If needed, pass `--agent <agent>` to scope the OpenClaw usage query to a configured agent.
+
+```sh
+openclaw status --usage --json | ais gateway gemini-ultra import --identity=<name>
+```
+
+The importer sends only the Google profile ID and the parsed usage fields to the authenticated gateway. The gateway matches the profile ID
+`google:<sub>` to the Google subject in the current AIS login. It stores the allowance and a hash of the profile ID in PostgreSQL.
+A different Google account, a revoked or blocked login, or an expired report removes the figures from the limits panel. A report expires at
+its reset or after 24 hours, whichever comes first. The card shows the report time and labels missing reset and model data when needed.
+Without a matching report, the console shows "Quota unknown". The report supplies display data only. Gateway routing, reserve and T3 quota
+continue to use their existing inputs.
+
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the
 gateway served no request) or `error` (the ledger could not be read or took too long, no count). The ledger is usage, never a quota. Holds
 (429) show beside it with their end time. No estimate is made and no login is mixed with another.
 The store scan has no provider filter, so the cost is bounded three ways: one shared read stands for `GEMINI_LEDGER_TTL_MS` (60 s) and a read
 in flight is joined; a caller waits only for its remaining answer budget (the existing `freshBudgetMs`), and a slower read goes on in the
-background and fills the cache; and the T3 quota answer (`/t3/quota`) never reads the ledger. A failed read is not cached. If AIS gains a
-quota read, add it in `gemini-quota.ts` and remove `quotaUnknown` for the logins it covers.
+background and fills the cache; and the T3 quota answer (`/t3/quota`) never reads the ledger. A failed ledger read is not cached.
 
 **Risk note.** Google's terms do not allow this use of a subscription login. The owner chose to build it and to accept
 a suspension of the account (29 Nov 2026). The gateway never hides the risk: Google's suspension answer reaches the client as

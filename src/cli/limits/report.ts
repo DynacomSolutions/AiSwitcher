@@ -247,6 +247,17 @@ function holdRows(result: ToolLimitResult, indent: string, now: Date): Row[] {
   });
 }
 
+function ultraLines(result: ToolLimitResult, now: Date): string[] {
+  const usage = result.geminiUltra;
+  if (!usage) return [];
+  const reset = resetText(usage.resetAt, result.windows[0]?.resetsAt, now);
+  const shares = usage.modelShares?.map(({ model, percent }) => `${model} ${percent}%`).join(", ");
+  return [
+    `Monthly allowance: ${usage.remainingPercent}% remaining, ${reset ? `resets ${reset}` : "reset time unknown"} (OpenClaw report)`,
+    shares ? `Share of usage by model: ${shares}` : "Model usage shares unavailable",
+  ];
+}
+
 function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx): { branch: string; rows: Row[] } {
   const connector = isLast ? BRANCH_LAST : BRANCH;
   const continuation = isLast ? DETAIL_INDENT_LAST : DETAIL_INDENT;
@@ -266,6 +277,9 @@ function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx):
     return { branch, rows: [{ indent: continuation, label: "", plain: lead }, ...statusRows] };
   }
 
+  if (result.geminiUltra) {
+    return { branch, rows: [...ultraLines(result, ctx.now).map((plain) => ({ indent: continuation, label: "", plain })), ...statusRows] };
+  }
   const rows: Row[] = result.windows.map((w) => ({
     indent: continuation,
     label: w.label,
@@ -320,6 +334,9 @@ function compactLine(result: ToolLimitResult, nameWidth: number, labelWidth: num
   const autoReset = `${note ? `  ${gray(note)}` : ""}${result.holds?.length ? `  ${gray("held")}` : ""}`;
   if (isMirroredPool(result, ctx.all)) return `  ${bold(name)}  ${gray(poolPointer(result))}${autoReset}`;
   if (result.status === "pending") return `  ${bold(name)}  ${gray(`${ctx.spinnerFrame} loading…`)}`;
+  if (result.geminiUltra) {
+    return `  ${bold(name)}  ${ultraLines(result, ctx.now).join(" · ")}${result.ledger ? ` · ${ledgerShort(result.ledger)}` : ""}${autoReset}`;
+  }
   if (result.quotaUnknown && result.windows.length === 0) {
     // Never the long reason in the one-line view: it says the quota is unknown and what the gateway served, so the row is not hidden.
     return `  ${bold(name)}  ${gray(`quota unknown${result.ledger ? `; ${ledgerShort(result.ledger)}` : ""}`)}${autoReset}`;

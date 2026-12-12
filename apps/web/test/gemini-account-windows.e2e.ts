@@ -126,3 +126,30 @@ describe("Google AI Ultra account card", () => {
     expect(html).toContain("3 requests");
   });
 });
+
+describe("Google AI Ultra imported allowance", () => {
+  for (const variant of ["full", "compact"] as const) {
+    test(`${variant}: shows allowance, reset, model shares and gateway traffic`, () => {
+      const value = mapGatewayLimits({ limits: [{
+        provider: "gemini", identity: "sample-ultra", status: "unavailable", quotaUnknown: true,
+        geminiUltra: {
+          capturedAt: Date.parse(SINCE.until), remainingPercent: 73.5,
+          resetAt: Date.parse("2026-12-30T00:00:00.000Z"),
+          modelShares: [{ model: "gemini-4-neon", percent: 92.5 }, { model: "gemini-4-hydrogen", percent: 7.5 }],
+        },
+        ledger: { ...SINCE, status: "no-activity" },
+      }] })[0] as unknown as ToolLimitResult;
+      const html = card(variant, [value]);
+      expect(html).toContain("73.5% remaining");
+      expect(html).toContain("30 Dec");
+      expect(html).toContain("OpenClaw report");
+      expect(html).toContain("Share of usage by model");
+      expect(html).toContain("gemini-4-neon");
+      expect(html).toContain("92.5%");
+      expect(html).toContain("No request through the gateway in this period.");
+      expect(html).not.toContain("Antigravity");
+      expect(html).not.toContain("Quota unknown");
+      expect(html).not.toContain("No quota windows reported.");
+    });
+  }
+});

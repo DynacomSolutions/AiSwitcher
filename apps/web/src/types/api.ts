@@ -434,6 +434,13 @@ export interface ToolLimitResult {
   holds?: LimitHold[];
   /** Google AI Ultra: AIS cannot read the quota, so it is unknown. `error` holds the reason. Not a failure, not zero. */
   quotaUnknown?: true;
+  /** Google AI Ultra allowance from the last OpenClaw report. */
+  geminiUltra?: {
+    capturedAt: number;
+    remainingPercent: number;
+    resetAt?: number;
+    modelShares?: { model: string; percent: number }[];
+  };
   /** Google One AI: this login's own gateway traffic over a window. */
   ledger?: LimitLedger;
   /** Google One AI: a live reading with a part missing, and why (for example Google gave no weekly limit). */

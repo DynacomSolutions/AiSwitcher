@@ -545,9 +545,15 @@ Host rows the gateway does not cover stay unchanged, and an unconfigured or
 unreachable gateway leaves the host scan as it is. The `tool` and `identity`
 filters apply to both sources.
 
-`tool: "gemini"` (Google One AI Ultra, provider `google`) has no wrapper and no
-host registry. The gateway makes one `retrieveUserQuotaSummary` request to the daily host per read.
-Each window carries the 5-hour or weekly usage and reset time for one family of models.
+`tool: "gemini"` (provider `google`) has no wrapper or host registry. For Antigravity, the gateway reads `retrieveUserQuotaSummary`.
+Each Antigravity window carries the 5-hour or weekly usage and reset time for one family of models.
+
+For Google AI Ultra, a gateway administrator can import a matching OpenClaw report with `ais gateway gemini-ultra import --identity=<name>`.
+The console limits result then has `status: "cached"`, a monthly display window and
+`geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
+Times inside `geminiUltra` are epoch milliseconds. Each model percentage is its share of total usage so far.
+If the report expires at the reset or after 24 hours, the row returns to `quotaUnknown: true`.
+
 The reset fields are `resetsAt` and `resetsAtMs`.
 `extraUsage.label` carries the Google One AI credit balance from the last answers.
 `holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.

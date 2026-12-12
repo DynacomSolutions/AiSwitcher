@@ -12,7 +12,7 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AccountMenu, LoginActions } from "@/features/accounts/account-actions";
-import { CompactWindow, GeminiWindows, HoldList, LedgerBlock, NoSessionLimitRow, OverageBlock, QuotaUnknownRow, RefreshButton, StatusBadge, WindowRow } from "@/features/accounts/limit-parts";
+import { CompactWindow, GeminiUltraAllowance, GeminiWindows, HoldList, LedgerBlock, NoSessionLimitRow, OverageBlock, QuotaUnknownRow, RefreshButton, StatusBadge, WindowRow } from "@/features/accounts/limit-parts";
 import type { Account, SectionState } from "@/features/accounts/model";
 import { accountPath } from "@/features/accounts/paths";
 import { useAccountRefresh } from "@/features/accounts/refresh-context";
@@ -129,7 +129,9 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
   const gemini = result.toolName === "gemini";
   return (
     <div className="space-y-4" data-slot="limit-block">
-      {result.quotaUnknown ? (
+      {result.geminiUltra ? (
+        <GeminiUltraAllowance usage={result.geminiUltra} />
+      ) : result.quotaUnknown ? (
         <QuotaUnknownRow reason={result.error} />
       ) : gemini && !result.identity.swapPool ? (
         <GeminiWindows windows={unavailable ? [] : result.windows} />
@@ -255,9 +257,10 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
   const holds = result.holds?.length ? result.holds : null;
   const ledger = result.ledger ?? null;
   const quotaUnknown = result.quotaUnknown === true && result.windows.length === 0;
-  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds && !ledger && !quotaUnknown) return null;
+  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds && !ledger && !quotaUnknown && !result.geminiUltra) return null;
   return (
     <>
+      {result.geminiUltra ? <GeminiUltraAllowance usage={result.geminiUltra} /> : null}
       {quotaUnknown ? <QuotaUnknownRow reason={result.error} /> : null}
       {cachedError ? <p className="text-xs text-muted-foreground">{cachedError}</p> : null}
       {note ? <p data-slot="limits-note" className="text-xs text-amber-600 dark:text-amber-400">{note}</p> : null}
@@ -289,7 +292,7 @@ function CompactLimits({ account, state, place }: { account: Account; state: Sec
   if (state === "loading") return <CompactSkeleton name={key} />;
   const lines = visibleResetLines(account);
   const windows = account.limits.flatMap((row) => {
-    if (row.status === "unavailable" || row.status === "pending") return [];
+    if (row.geminiUltra || row.status === "unavailable" || row.status === "pending") return [];
     if (row.toolName === "gemini" && !row.identity.swapPool) {
       return row.windows.filter((w) => w.usedPercent >= 0 && w.usedPercent <= 100 && (w.category === "session" || w.category === "week") && (w.model === "Gemini" || w.model === undefined));
     }
@@ -308,7 +311,7 @@ function CompactLimits({ account, state, place }: { account: Account; state: Sec
         <p className="text-meta text-muted-foreground">{state === "error" ? "Limits could not be loaded." : "No limit data."}</p>
       ) : (
         // A quota-unknown row draws its own line in CompactRowExtras, so it shows beside bars of other rows too.
-        unavailable?.quotaUnknown ? null : <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
+        unavailable?.quotaUnknown || (!unavailable && account.limits.some((r) => r.geminiUltra)) ? null : <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
       )}
       {account.limits.map((row, index) => <CompactRowExtras key={`${row.provider}/${index}`} result={row} />)}
       {lines.credits.length > 0 ? (
