@@ -3063,6 +3063,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   `''` ("(no project reported)"), and totals never double-count. Migration `0037_usage_projects_session_backfill.sql` rewinds
   `gateway_usage_projects_state` while keeping existing rows readable until replaced.
 - *Session drilldown evidence.* Exact session evidence matches provider, account and session reference.
+  The archive lookup reads missing session keys once per range. It checks files, copy paths and transcripts separately against those keys.
   Session import version 5, recovery version 6 and the daily report share `verifiedSessionFolder` for Claude.
   Check the primary file account before its copies. Each alternate path must independently match the account and native session, including the subagent suffix.
   Check the stored identity, pool, root and relative path for conflicting account names.
