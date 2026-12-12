@@ -658,16 +658,20 @@ async function pausedCoverage(tx: SQL) {
   const source = await readLatestHistory(tx);
   const coverage = await inspectSnapshotCoverage(tx, source);
   if (coverage.snapshotZones !== 1) return { ...coverage, bedrockEvidence: null };
-  const daily = source.filter(row => row.source === "host-snapshot-daily" && canonicalGatewayProvider(row.provider) === "bedrock");
-  const names = [...new Set(daily.map(row => row.identity))];
+  const bedrock = source.filter(row => canonicalGatewayProvider(row.provider) === "bedrock");
+  const names = [...new Set(bedrock.map(row => row.identity))];
   const unpricedProjectDays = await loadUnpricedProjectDays(tx, source[0]!.zone || "UTC", names);
-  // Compare raw daily balances only. The publisher separately applies cutoffs, aliases and transcript debits.
-  const projected = extractHistoricalHistoryEvents(daily, new Map(), { unpricedProjectDays });
+  // Model costs can be distributed across token days. A fallback model date alone is not day evidence.
+  const weightedDays = new Set(bedrock.filter(row => row.source === "host-snapshot-daily-tokens" &&
+    row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens > 0)
+    .map(row => JSON.stringify([row.identity, row.day])));
+  const projected = extractHistoricalHistoryEvents(bedrock, new Map(), { unpricedProjectDays });
   const accountDays = new Set<string>();
   const withEvidence = new Set<string>();
   for (const event of projected) {
     if (!(Number(event.estCostUsd) > 0)) continue;
     const key = JSON.stringify([event.identity, event.ts.slice(0, 10)]);
+    if (event.historicalKey.startsWith("hh:models:") && !weightedDays.has(key)) continue;
     accountDays.add(key);
     if (event.project) withEvidence.add(key);
   }

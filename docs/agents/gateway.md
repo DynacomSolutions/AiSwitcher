@@ -3380,6 +3380,8 @@ Current project rollups and diagnostics count active rows.
   It also stops older transcript writers for providers with an active host projection.
   Older readers lack the active-row filter. Drain all old gateway and console readers, rollup workers and historical ingest writers before resuming.
   Verify that the current registry is readable and that the accepted snapshots cover the active host rows.
+  Before any attribution change, compare the proposed assignments against current assignments on the same ledger revision.
+  Inspect `retainedComparison` for previous changes. The first retained batch can omit unchanged rows. Never restore labels from aggregate balances.
   During the pause, check `historyPublication.coverage` in project diagnostics. The publisher and diagnostics use the same local day and model coverage rules.
   A zero `blockedAccounts` from the last publication cannot prove current coverage.
   Check for one snapshot zone, no missing sources and no uncovered rows. Check registry continuity and account balances separately.

@@ -16,7 +16,7 @@ import { PgTranscriptIndex } from "../../src/gateway/transcripts/index-store.ts"
 import { advanceSessionIndex } from "../../src/cli/sessions/indexer.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import type { HomeFileRow } from "../../src/gateway/home-store.ts";
-import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { compareRetainedProjects, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
@@ -107,7 +107,7 @@ if (!url && process.env.CI && !optOut) {
       await db`SET search_path = ${db(schema)}, public`;
       await other`SET search_path = ${other(schema)}, public`;
       const tables = [
-        "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily",
+        "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily", "gateway_usage_projects_history",
         "gateway_usage_historical_history_state", "gateway_usage_historical_file_state", "gateway_usage_historical_session_state",
         "gateway_usage_history_repairs", "gateway_usage_history_repair_control", "gateway_usage_historical_audit",
         "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows",
@@ -140,6 +140,34 @@ if (!url && process.env.CI && !optOut) {
       }
     }
   }
+
+  test("retained comparison isolates accounts, versions, token columns and zones without rewriting history", async () => {
+    await withIngestTables(async db => {
+      await db.unsafe(`
+        INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, project, requests, input_tokens, est_cost_usd)
+        VALUES ('UTC', '2026-09-10', 'claude', 'fixture-a', 'fixture/first', 1, 10, 5),
+               ('UTC', '2026-09-10', 'claude', 'fixture-b', 'fixture/first', 1, 10, 5),
+               ('UTC', '2026-09-10', 'claude', 'fixture-c', 'fixture/first', 1, 10, 5),
+               ('Asia/Bangkok', '2026-09-10', 'claude', 'fixture-a', 'fixture/first', 1, 10, 5)`);
+      await db`UPDATE gateway_usage_projects_daily SET project = ''`;
+      await db`UPDATE gateway_usage_projects_daily SET project = 'fixture/second' WHERE identity = 'fixture-a'`;
+      await db`UPDATE gateway_usage_projects_daily SET project = '' WHERE identity = 'fixture-a'`;
+      await db`UPDATE gateway_usage_projects_daily SET input_tokens = 9, output_tokens = 1 WHERE identity = 'fixture-b'`;
+      await db`UPDATE gateway_usage_projects_daily SET identity = 'fixture-d' WHERE identity = 'fixture-c'`;
+      const history = () => db`SELECT revision, prior_row FROM gateway_usage_projects_history ORDER BY revision`;
+      const before = await history();
+      expect(before.length).toBeGreaterThan(4);
+      for (let pass = 0; pass < 2; pass++) {
+        expect(await compareRetainedProjects(db, "UTC")).toEqual([
+          { provider: "claude", comparison: "balanced", groups: 1, previousBlankUsd: 0, currentBlankUsd: 5 },
+          { provider: "claude", comparison: "current_only", groups: 1, previousBlankUsd: null, currentBlankUsd: 5 },
+          { provider: "claude", comparison: "different", groups: 1, previousBlankUsd: 0, currentBlankUsd: 5 },
+          { provider: "claude", comparison: "retained_only", groups: 1, previousBlankUsd: 0, currentBlankUsd: null },
+        ]);
+      }
+      expect(await history()).toEqual(before);
+    });
+  });
 
   const bedrockDay = "2026-10-09";
   const historyIdentity = "legacy-fixture";
