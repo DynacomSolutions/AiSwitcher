@@ -1215,7 +1215,7 @@ change in that target's files.
 
 Per project, repository and org usage for the Projects, Repos and Orgs tabs. Two sources, named in the answer:
 
-- **`source: "gateway-ledger"`** (a console with gateway admin credentials: every cluster console, and a host install that holds them, as for Breakdown). The console reads the last 366 days ("All time" on these tabs means that); `truncatedBefore` names the oldest day kept when the answer was cut. The rows come from the daily project rollup
+- **`source: "gateway-ledger"`** (a console with gateway admin credentials: every cluster console, and a host install that holds them, as for Breakdown). All time includes up to 367 calendar days through today in the served report zone. `truncatedBefore` gives the oldest day when the response reaches its row limit. The rows come from the daily project rollup
   of the gateway database (`GET /usage/projects/daily`, see below). The host file is never read there. The answer is
   `{ source, complete, projectDataFrom, generatedAt, zone, truncatedBefore?, rows }`. `complete` is true once a full rollup pass reached
   today. `projectDataFrom` is the first day with a reported project (`null` when none yet): the tabs say "Project data starts on <day>".
@@ -1581,6 +1581,7 @@ project rollup that the gateway pod keeps in the database (`gateway_usage_projec
 `GET /api/usage/projects`.
 
 - `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone (`AIS_USAGE_DAY_ZONE`). A bad day or `from` after `to` answers 400.
+- `recent=1` uses the same 367-day limit as the session drilldown. The last day is today in the served rollup zone. Omit `from` and `to` when using this option.
 - `provider` must be a known provider (400 otherwise). `identity` is 1 to 256 characters with no control character.
 - `by=client` keeps the clients (user agent families) apart. Without it clients are summed and each row has `client: ""`. Any other `by` is a 400.
 - 503 until the rollup has run once, with the body `{ "error": ..., "code": "rollup_not_run" }`; the console treats a 503 as "not run yet" only with that code. Rows are capped at 200,000: the NEWEST days are kept (`truncated`, `truncatedBefore`). The read has a 20 s statement limit.
@@ -1606,7 +1607,8 @@ The default `offset` is zero. Use `nextOffset` for the next page of up to 50 acc
 
 Each slice gives the provider, client, native session ID, account, request count, four token counts, estimated USD and unpriced request count.
 The session total and account count cover the complete filtered window, even when some accounts are on another page.
-An `app` names corroborating gateway traffic from that account in the same provider, client, project and session.
+An `app` identifies matching live gateway traffic for the account, provider, client and session.
+A named project must agree, and a different app prevents the link even when its project is empty.
 Without this evidence the session reference stays scoped to the account.
 `projectVerified: false` marks a project inferred by the report that the import did not name.
 

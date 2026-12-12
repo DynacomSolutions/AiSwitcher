@@ -1659,6 +1659,20 @@ export function deriveSessionIdentity(place: SessionFilePlace): string | null {
   return null;
 }
 
+/** Checks the account of session-file evidence. Claude requires all explicit sources to agree. */
+export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: string): boolean {
+  if (place.kind !== "claude") return deriveSessionIdentity(place) === identity;
+  const defaultRoot = /(?:^|[\\\/])\.claude(?:[\\\/](?:projects|sessions|archived_sessions))*[\\\/]*$/;
+  const identities = [
+    place.identity?.trim(),
+    place.pool?.trim(),
+    defaultRoot.test(place.root ?? "") ? "default" : null,
+    deriveSessionPathIdentity({ kind: place.kind, root: null, relPath: place.relPath }),
+    deriveSessionPathIdentity({ kind: place.kind, root: place.root, relPath: null }),
+  ].filter(Boolean);
+  return identities.length > 0 && identities.every((account) => account === identity);
+}
+
 /** The Claude project folder key of a session path (`projects/<key>/...`), else `_` like `NO_PROJECT`. */
 export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined): string {
   if (kind !== "claude") return "_";

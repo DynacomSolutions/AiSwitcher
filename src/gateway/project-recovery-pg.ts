@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { deriveSessionIdentity, deriveSessionPathIdentity } from "./historical-ingest.ts";
+import { sessionFileMatchesIdentity } from "./historical-ingest.ts";
 import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
@@ -172,20 +172,8 @@ interface LoadedEvidence extends SessionEvidence { archived: boolean }
  */
 async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string): Promise<Map<string, LoadedEvidence>> {
   const out = new Map<string, LoadedEvidence>(sessions.map((k) => [k, { ...emptyEvidence(provider), archived: false }]));
-  const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean => {
-    const place = { kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool };
-    if (provider !== "claude") return deriveSessionIdentity(place) === identity;
-    // Generic archive roots carry no account evidence. Check each explicit source independently.
-    const defaultRoot = /(?:^|[\\/])\.claude(?:[\\/](?:projects|sessions|archived_sessions))*[\\/]*$/;
-    const identities = [
-      f.identity?.trim(),
-      f.pool?.trim(),
-      defaultRoot.test(f.root ?? "") ? "default" : null,
-      deriveSessionPathIdentity({ kind: provider, root: null, relPath: f.rel_path }),
-      deriveSessionPathIdentity({ kind: provider, root: f.root, relPath: null }),
-    ].filter(Boolean);
-    return identities.length > 0 && identities.every((account) => account === identity);
-  };
+  const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean =>
+    sessionFileMatchesIdentity({ kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool }, identity);
 
   const allFiles = (await tx`
     SELECT f.id::text AS id, f.session_ref, f.parent_ref, f.project, f.cwd, f.root, f.rel_path, f.pool, f.identity

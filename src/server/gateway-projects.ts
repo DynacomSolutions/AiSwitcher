@@ -41,17 +41,9 @@ export function mapGatewayProjectsDaily(json: unknown): ProjectsDailyView | unde
   };
 }
 
-/** Days of history the project tabs read: "All time" on these tabs means the last 366 days, so a poll never reads the whole ledger history. */
-export const PROJECTS_HISTORY_DAYS = 366;
-
-/** The first day to read, in UTC, `PROJECTS_HISTORY_DAYS` days before `now`. */
-export function projectsHistoryFrom(now: Date = new Date()): string {
-  return new Date(now.getTime() - PROJECTS_HISTORY_DAYS * 86_400_000).toISOString().slice(0, 10);
-}
-
-/** The rows of the served rollup from `from` on (default: the history window), clients summed. */
-export async function loadGatewayProjectsDaily(deps: LoadGatewayToolsDeps & { from?: string } = {}): Promise<GatewayProjectsView> {
-  const got = await adminGet(`/usage/projects/daily?from=${deps.from ?? projectsHistoryFrom()}`, deps);
+/** Reads the bounded report in the served zone, with clients summed. */
+export async function loadGatewayProjectsDaily(deps: LoadGatewayToolsDeps = {}): Promise<GatewayProjectsView> {
+  const got = await adminGet("/usage/projects/daily?recent=1", deps);
   if (!got.configured) return { configured: false };
   if (!got.res) {
     // The tool helper words a 404 for the tool rollup. Say the project version here.

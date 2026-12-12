@@ -82,6 +82,7 @@ import projectRecoveryOwnership0076 from "./migrations/0076_project_recovery_own
 import projectRecoveryOwnership0077 from "./migrations/0077_project_recovery_ownership.sql" with { type: "text" };
 import projectRecoveryProtocol0078 from "./migrations/0078_project_recovery_protocol.sql" with { type: "text" };
 import projectRecoverySpendRewind0079 from "./migrations/0079_project_recovery_spend_rewind.sql" with { type: "text" };
+import projectSessionEvidence0080 from "./migrations/0080_project_session_evidence.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -179,6 +180,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0077_project_recovery_ownership", sql: projectRecoveryOwnership0077 },
   { version: "0078_project_recovery_protocol", sql: projectRecoveryProtocol0078 },
   { version: "0079_project_recovery_spend_rewind", sql: projectRecoverySpendRewind0079 },
+  { version: "0080_project_session_evidence", sql: projectSessionEvidence0080 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

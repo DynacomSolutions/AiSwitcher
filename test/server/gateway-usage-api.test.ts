@@ -141,7 +141,7 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
   });
 
   test("the mapper drops malformed rows and the loader reads the admin route", async () => {
-    const { mapGatewayProjectsDaily, loadGatewayProjectsDaily, projectsHistoryFrom } = await import("../../src/server/gateway-projects.ts");
+    const { mapGatewayProjectsDaily, loadGatewayProjectsDaily } = await import("../../src/server/gateway-projects.ts");
     expect(mapGatewayProjectsDaily({ ...view, rows: [null, { day: 3 }, view.rows[0]] })!.rows).toHaveLength(1);
     expect(mapGatewayProjectsDaily(null)).toBeUndefined();
     const seen: string[] = [];
@@ -151,8 +151,7 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
       const ok = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async (u: string | URL | Request) => (seen.push(String(u)), new Response(JSON.stringify(view)))) as unknown as typeof fetch });
       expect(ok.view?.rows).toHaveLength(2);
       // The read starts at the history window, never at the beginning of the ledger.
-      expect(seen).toEqual([`http://gateway.invalid/usage/projects/daily?from=${projectsHistoryFrom()}`]);
-      expect(projectsHistoryFrom(new Date("2026-12-03T05:00:00.000Z"))).toBe("2025-12-02");
+      expect(seen).toEqual(["http://gateway.invalid/usage/projects/daily?recent=1"]);
       const old = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("", { status: 404 })) as unknown as typeof fetch });
       expect(old.outdated).toBe(true);
       expect(old.error).toContain("project rollup");

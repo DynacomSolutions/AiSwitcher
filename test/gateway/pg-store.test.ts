@@ -1302,15 +1302,23 @@ if (!url && process.env.CI && !optOut) {
         archive(identity, "retired"),
         archive(identity, "outside-window", { ts: "2026-11-18T16:59:59.999Z" }),
         archive(identity, "other-repo", { project: "fixture-org/other" }),
-        archive(unrelated, "independent", { project: null }),
+        archive(identity, "inferred", { project: null }),
         archive(identity, null, { client: "host-history", historicalKey: "hh:daily:claude:fixture-first:fixture-day", estCostUsd: 2 }),
         archive(identity, null, { project: null, historicalKey: "hh:models:claude:fixture-first:fixture-day" }),
       ];
       const pagedProject = "fixture-org/paged";
-      const pagedEvents = Array.from({ length: 51 }, (_, index) =>
+      const pagedEvents = Array.from({ length: 50 }, (_, index) =>
         archive(identity, `page-session-${String(index).padStart(2, "0")}`, { project: pagedProject }));
+      const pageSplit = "page-session-49";
+      pagedEvents.push(archive(switched, pageSplit, { project: pagedProject }));
       try {
-        await store.appendUsage([live(identity), live(switched)]);
+        await store.appendUsage([
+          live(identity), live(switched),
+          { ...live(switched), app: "fixture-unrelated", project: undefined, ts: at(3) },
+          { ...live(identity), sessionKey: "inferred", ts: at(2) },
+          { ...live(identity), sessionKey: pageSplit, project: pagedProject },
+          { ...live(switched), sessionKey: pageSplit, project: pagedProject },
+        ]);
         await db.begin(async (tx) => {
           await authoriseHistoricalWriter(tx);
           await insertEventsInTx(tx, [...events, ...pagedEvents]);
@@ -1325,14 +1333,16 @@ if (!url && process.env.CI && !optOut) {
         expect(found.zone).toBe(ZONE);
         expect(found.slices.map(({ provider, sessionKey, identity, app, requests, projectVerified }) => [provider, sessionKey, identity, app, requests, projectVerified])).toEqual([
           ["claude", "independent", identity, null, 1, true],
-          ["claude", "independent", unrelated, null, 1, false],
+          ["claude", "inferred", identity, null, 1, false],
           ["claude", "swapped", identity, "web", 2, true],
-          ["claude", "swapped", switched, "web", 1, true],
+          ["claude", "swapped", switched, null, 1, true],
           ["claude", "swapped", unrelated, null, 1, true],
           ["codex", "swapped", identity, null, 1, true],
         ]);
+        const wider = (await store.usageProjectSessions({ ...filter, from: "2026-11-15" }, ZONE))!;
+        expect(wider.slices.filter((slice) => slice.sessionKey === "swapped")).toEqual(found.slices.filter((slice) => slice.sessionKey === "swapped"));
         expect(found.slices.filter((slice) => slice.app === "web").map(({ accountCount, sessionTotal }) => [accountCount, sessionTotal.requests, sessionTotal.unpricedRequests]))
-          .toEqual([[2, 3, 1], [2, 3, 1]]);
+          .toEqual([[1, 2, 0]]);
         expect(found.totals).toMatchObject({
           sessions: { requests: 6, inputTokens: 60, outputTokens: 12, cacheReadTokens: 18, cacheWriteTokens: 24, unpricedRequests: 1, estCostUsd: 5 },
           withoutSession: { requests: 1, estCostUsd: 2 },
@@ -1344,7 +1354,7 @@ if (!url && process.env.CI && !optOut) {
           expect(Object.values(found.totals).reduce((sum, total) => sum + total[metric], 0)).toBe(report.reduce((sum, row) => sum + row[metric], 0));
         }
         const scoped = (await store.usageProjectSessions({ ...filter, provider: "claude", identity }, ZONE))!;
-        expect(scoped.slices.map((slice) => slice.sessionKey)).toEqual(["independent", "swapped"]);
+        expect(scoped.slices.map((slice) => slice.sessionKey)).toEqual(["independent", "inferred", "swapped"]);
         expect(scoped.totals.sessions.requests).toBe(3);
         const unattributed = (await store.usageProjectSessions({ ...filter, project: "" }, ZONE))!;
         expect(unattributed.slices).toEqual([]);
@@ -1355,12 +1365,82 @@ if (!url && process.env.CI && !optOut) {
         expect(firstPage.slices).toHaveLength(50);
         expect(firstPage.nextOffset).toBe(50);
         const nextPage = (await store.usageProjectSessions({ ...filter, project: pagedProject, offset: firstPage.nextOffset! }, ZONE))!;
-        expect(nextPage.slices.map((slice) => slice.sessionKey)).toEqual(["page-session-50"]);
+        expect(firstPage.slices.at(-1)).toMatchObject({ sessionKey: pageSplit, identity, accountCount: 2, sessionTotal: { requests: 2 } });
+        expect(nextPage.slices).toHaveLength(1);
+        expect(nextPage.slices[0]).toMatchObject({ sessionKey: pageSplit, identity: switched, accountCount: 2, sessionTotal: { requests: 2 } });
         expect(nextPage.nextOffset).toBeNull();
         expect(nextPage.totals).toEqual(firstPage.totals);
         expect(nextPage.totals.sessions.requests).toBe(51);
         expect<unknown>(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`).toEqual(before);
       } finally {
+        await db.close();
+      }
+    }, 30_000);
+
+    test("project evidence is stable across report bounds, rollup chunks and time zones", async () => {
+      const store = await fresh();
+      const db = new SQL(url as string);
+      const project = "fixture-org/widget";
+      const other = "fixture-org/other";
+      const day = "2026-01-01";
+      const ts = `${day}T18:45:00.000Z`;
+      const now = new Date("2026-01-26T01:00:00.000Z");
+      const events: HistoricalUsageEvent[] = [
+        ["too-far", 1], ["nearby", 2], ["wrong-account", 4], ["wrong-transcript", 8], ["wrong-session-record", 16],
+      ].map(([session, input]) => ({
+        ts, provider: "claude", client: "claude", identity: "alpha", model: "fixture-model",
+        sessionKey: String(session), project: null, historicalKey: `tr:claude:alpha:${session}:event`,
+        inputTokens: Number(input), outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 1,
+      }));
+      const live = (sessionKey: string, time: string, identity = "alpha"): UsageRow => ({
+        ...base, ts: time, identity, sessionKey, project, inputTokens: 32, outputTokens: 1, estCostUsd: 2,
+      });
+      try {
+        await db.begin(async (tx) => {
+          await authoriseHistoricalWriter(tx);
+          await insertEventsInTx(tx, events);
+          await tx`INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, generation, rel_path)
+            VALUES ('fixture-node', 'claude', 'beta', ${other}, 'wrong-transcript', 0, 'transcript.jsonl')`;
+          await tx`INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, session_ref, project, head_sha256)
+            VALUES ('fixture-node', 'fixture-root', 'claude/beta/session.jsonl', 0, 'claude', 'pod', 'wrong-session-record', ${other}, ${"a".repeat(64)})`;
+        });
+        await store.appendUsage([
+          live("too-far", "2026-01-25T18:45:00.000Z"),
+          live("nearby", "2026-01-02T18:45:00.000Z"),
+          live("wrong-account", ts, "beta"),
+        ]);
+        const before = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`;
+        const rollups = [
+          { zone: "UTC", eventDay: day },
+          { zone: ZONE, eventDay: "2026-01-02" },
+          { zone: "Asia/Kolkata", eventDay: "2026-01-02" },
+        ];
+        for (const { zone, eventDay } of rollups) {
+          expect(await store.rollupProjectsDaily(zone, { now, chunkDays: 1, maxChunks: 1 })).toMatchObject({ chunks: 1, behind: true, skipped: false });
+          const continued = await store.rollupProjectsDaily(zone, { now, chunkDays: 7, maxChunks: 10 });
+          expect(continued.chunks).toBeGreaterThan(1);
+          expect(continued).toMatchObject({ behind: false, skipped: false });
+          const scope = { provider: "claude", identity: "alpha" };
+          const report = (await store.usageProjectsDaily({ ...scope, from: eventDay, to: eventDay }, zone))!;
+          expect(report.rows.map((row) => [row.project, row.inputTokens]).sort()).toEqual([["", 29], [project, 2]]);
+          const filter = { ...scope, zone, offset: 0, from: eventDay, to: eventDay, project };
+          const one = (await store.usageProjectSessions(filter, zone))!;
+          const month = (await store.usageProjectSessions({ ...filter, from: day, to: "2026-01-31" }, zone))!;
+          expect(one.slices.map((slice) => [slice.sessionKey, slice.inputTokens])).toEqual([["nearby", 2]]);
+          expect(month.slices).toEqual(one.slices);
+          const unlabelled = (await store.usageProjectSessions({ ...filter, project: "", from: day, to: "2026-01-31" }, zone))!;
+          expect(unlabelled.slices.map((slice) => slice.sessionKey)).toEqual(["too-far", "wrong-account", "wrong-session-record", "wrong-transcript"]);
+          const rebuilt = await store.rollupProjectsDaily(zone, { now, from: eventDay, chunkDays: 14 });
+          expect(rebuilt).toMatchObject({ chunks: 2, behind: false, skipped: false });
+          expect((await store.usageProjectsDaily({ ...scope, from: eventDay, to: eventDay }, zone))!.rows).toEqual(report.rows);
+        }
+        const recentAt = new Date("2026-01-01T18:45:00.000Z");
+        const fallback = (await store.usageProjectsDaily({ recentAt }, "America/New_York"))!;
+        expect(fallback.zone).toBe("Asia/Kolkata");
+        expect(fallback.rows.map((row) => row.day)).toEqual(["2026-01-02", "2026-01-02", "2026-01-02"]);
+        expect<unknown>(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`).toEqual(before);
+      } finally {
+        await db`DELETE FROM ais_transcript_file WHERE node = 'fixture-node'`;
         await db.close();
       }
     }, 30_000);
@@ -1507,13 +1587,13 @@ if (!url && process.env.CI && !optOut) {
       const db = new SQL(url as string);
       try {
         await db.unsafe(
-          `INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, session_ref, project, cwd, head_sha256, updated_at)
+          `INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, session_ref, project, cwd, head_sha256, updated_at, identity)
            VALUES
-             ('n1', 'r1', 'p1.jsonl', 0, 'claude', 'pod', 'sess-explicit-01', 'Acme/Other', NULL, $1, now()),
-             ('n1', 'r1', 'p2.jsonl', 0, 'claude', 'pod', 'sess-pooled-0001', 'Acme/Widget', NULL, $1, now()),
-             ('n1', 'r1', 'p2.jsonl', 1, 'claude', 'pod', 'sess-pooled-0001', NULL, NULL, $1, now()),
-             ('n1', 'r1', 'p3.jsonl', 0, 'codex', 'pod', 'sess-cwd-only-01', NULL, '/srv/repositories/.worktrees/Org-A/task-9/Repo-X/src', $1, now()),
-             ('n1', 'r1', 'p4.jsonl', 0, 'claude', 'pod', 'sess-invalid-001', '.hidden/bad', '/var/work/scratch', $1, now())`,
+             ('n1', 'r1', 'p1.jsonl', 0, 'claude', 'pod', 'sess-explicit-01', 'Acme/Other', NULL, $1, now(), 'm1'),
+             ('n1', 'r1', 'p2.jsonl', 0, 'claude', 'pod', 'sess-pooled-0001', 'Acme/Widget', NULL, $1, now(), 'm1'),
+             ('n1', 'r1', 'p2.jsonl', 1, 'claude', 'pod', 'sess-pooled-0001', NULL, NULL, $1, now(), 'm1'),
+             ('n1', 'r1', 'p3.jsonl', 0, 'codex', 'pod', 'sess-cwd-only-01', NULL, '/srv/repositories/.worktrees/Org-A/task-9/Repo-X/src', $1, now(), 'm1'),
+             ('n1', 'r1', 'p4.jsonl', 0, 'claude', 'pod', 'sess-invalid-001', '.hidden/bad', '/var/work/scratch', $1, now(), 'm1')`,
           [head],
         );
       } finally {
@@ -1533,7 +1613,7 @@ if (!url && process.env.CI && !optOut) {
         view.rows.find((r) => r.provider === provider && r.identity === identity && r.project === project);
       expect(find("claude", "m1", "acme/explicit")).toMatchObject({ requests: 1, inputTokens: 100, estCostUsd: 2 });
       expect(find("claude", "m1", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 40, estCostUsd: 0.4 });
-      expect(find("claude", "m2", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 60, estCostUsd: 0.6 });
+      expect(find("claude", "m2", "")).toMatchObject({ requests: 1, inputTokens: 60, estCostUsd: 0.6 });
       expect(find("codex", "m1", "org-a/repo-x")).toMatchObject({ requests: 1, inputTokens: 25, estCostUsd: 0.25 });
       expect(find("claude", "m1", "")).toMatchObject({ requests: 1, inputTokens: 15, estCostUsd: 0.15 });
       expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(rows.length);

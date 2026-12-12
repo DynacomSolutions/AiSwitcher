@@ -1,3 +1,4 @@
+import { projectReportDates, validProjectReportDates } from "../../src/gateway/project-report-dates.ts";
 import { describe, expect, test } from "bun:test";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
@@ -76,12 +77,12 @@ describe("the project daily view of the memory store and the admin route", () =>
   const base = { app: "a", provider: "claude" as const, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, model: "m", client: "claude-cli" };
   const row = (ts: string, extra: Partial<UsageRow>): UsageRow => ({ ...base, ts, identity: "alice", status: "ok", inputTokens: 10, outputTokens: 5, estCostUsd: 1, ...extra });
 
-  async function admin(rows: UsageRow[]) {
+  async function admin(rows: UsageRow[], toolsZone = "UTC", now = new Date("2026-11-22T04:00:00.000Z")) {
     const inner = new MemoryGatewayStore();
     const store = new CachedGatewayStore(inner);
     await store.warm();
     await inner.appendUsage(rows);
-    const app = createAdminApp({ store, adminToken: ADMIN, now: () => new Date("2026-11-22T04:00:00.000Z") });
+    const app = createAdminApp({ store, adminToken: ADMIN, toolsZone, now: () => now });
     return { inner, call: (path: string) => app.request(`http://admin.test${path}`, { headers: { authorization: `Bearer ${ADMIN}` } }) };
   }
 
@@ -113,6 +114,33 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect((await call(base.replace("2026-11-20", "2024-11-20") + "&project=")).status).toBe(400);
     expect((await call(base.replace("zone=UTC", "zone=fixture-zone") + "&project=")).status).toBe(400);
     expect((await call(`${base}&project=`)).status).toBe(503);
+  });
+
+  test("recent report and session bounds share the inclusive calendar window", async () => {
+    const now = new Date("2026-12-12T18:00:00Z");
+    const { call } = await admin([
+      row("2025-12-11T16:59:59Z", {}),
+      row("2025-12-11T17:00:00Z", {}),
+      row(now.toISOString(), {}),
+      row("2026-12-13T17:00:00Z", {}),
+    ], "Asia/Bangkok", now);
+    const bangkok = projectReportDates("Asia/Bangkok", now);
+    expect(bangkok).toEqual({ from: "2025-12-12", to: "2026-12-13" });
+    const report = await (await call("/usage/projects/daily?recent=1")).json() as { rows: Array<{ day: string }> };
+    expect(report.rows.map(({ day }) => day)).toEqual([bangkok.from, bangkok.to]);
+    const leap = projectReportDates("Asia/Bangkok", new Date("2024-02-29T18:00:00Z"));
+    expect(leap).toEqual({ from: "2023-03-01", to: "2024-03-01" });
+    for (const dates of [bangkok, leap, { from: "2024-02-29", to: "2024-02-29" }]) {
+      expect(validProjectReportDates(dates.from, dates.to)).toBe(true);
+      const query = new URLSearchParams({ ...dates, project: "", zone: "Asia/Bangkok" });
+      expect((await call(`/usage/projects/sessions?${query}`)).status).toBe(503);
+    }
+    for (const [from, to] of [["2025-12-11", bangkok.to], ["2025-02-29", "2025-03-01"], ["2024-02-30", "2024-03-01"], ["2026-12-14", bangkok.to], ["0000-01-01", "0000-01-01"]]) {
+      const query = new URLSearchParams({ from: from!, to: to!, project: "", zone: "Asia/Bangkok" });
+      expect((await call(`/usage/projects/sessions?${query}`)).status).toBe(400);
+    }
+    expect((await call("/usage/projects/daily?recent=0")).status).toBe(400);
+    expect((await call("/usage/projects/daily?recent=1&from=2026-12-12")).status).toBe(400);
   });
 
   test("filters, bad queries and the empty ledger", async () => {
@@ -155,7 +183,7 @@ describe("the project daily view of the memory store and the admin route", () =>
     const { inner, call } = await admin([
       // Request with explicit X-AIS-Project keeps it even when the session names another repository.
       row("2026-11-20T10:00:00.000Z", { sessionKey: "sess-explicit-01", project: "acme/explicit", inputTokens: 100, estCostUsd: 2 }),
-      // Pooled session spanning two identities, neither carrying X-AIS-Project: both inherit the session project.
+      // Two accounts reuse a session reference. Only the account with the session record inherits its project.
       row("2026-11-20T11:00:00.000Z", { identity: "alice", sessionKey: "sess-pooled-0001", inputTokens: 40, estCostUsd: 0.4 }),
       row("2026-11-20T11:30:00.000Z", { identity: "bob", sessionKey: "sess-pooled-0001", inputTokens: 60, estCostUsd: 0.6 }),
       // Session whose project comes only from cwd normalisation (worktree layout).
@@ -163,16 +191,16 @@ describe("the project daily view of the memory store and the admin route", () =>
       // Request with no matching session stays under the empty project.
       row("2026-11-20T13:00:00.000Z", { sessionKey: "sess-unknown-001", inputTokens: 15, estCostUsd: 0.15 }),
     ]);
-    inner.putSessionProject("claude", "sess-explicit-01", { project: "Acme/Other" });
-    inner.putSessionProject("claude", "sess-pooled-0001", { project: "Acme/Widget" });
-    inner.putSessionProject("codex", "sess-cwd-only-01", { cwd: "/srv/repositories/.worktrees/Org-A/task-9/Repo-X/src" });
+    inner.putSessionProject("claude", "sess-explicit-01", { identity: "alice", project: "Acme/Other" });
+    inner.putSessionProject("claude", "sess-pooled-0001", { identity: "alice", project: "Acme/Widget" });
+    inner.putSessionProject("codex", "sess-cwd-only-01", { identity: "alice", cwd: "/srv/repositories/.worktrees/Org-A/task-9/Repo-X/src" });
     const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>>; projectDataFrom: string };
     expect(body.projectDataFrom).toBe("2026-11-20");
     const find = (provider: string, identity: string, project: string) =>
       body.rows.find((r) => r.provider === provider && r.identity === identity && r.project === project);
     expect(find("claude", "alice", "acme/explicit")).toMatchObject({ requests: 1, inputTokens: 100, estCostUsd: 2 });
     expect(find("claude", "alice", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 40, estCostUsd: 0.4 });
-    expect(find("claude", "bob", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 60, estCostUsd: 0.6 });
+    expect(find("claude", "bob", "")).toMatchObject({ requests: 1, inputTokens: 60, estCostUsd: 0.6 });
     expect(find("codex", "alice", "org-a/repo-x")).toMatchObject({ requests: 1, inputTokens: 25, estCostUsd: 0.25 });
     expect(find("claude", "alice", "")).toMatchObject({ requests: 1, inputTokens: 15, estCostUsd: 0.15 });
     // Total requests and input tokens equal the raw served rows (no double-counting).
@@ -203,7 +231,7 @@ describe("the project daily view of the memory store and the admin route", () =>
       // Repro 2: acme/app is known and acme/app-server is not, so the key must not become acme/app.
       row("2026-12-04T10:40:00.000Z", { sessionKey: "sess-prefix-000001", inputTokens: 90, estCostUsd: 9 }),
     ]);
-    inner.putSessionProject("claude", "sess-record-00001", { project: "Acme/Recorded" });
+    inner.putSessionProject("claude", "sess-record-00001", { identity: "alice", project: "Acme/Recorded" });
     inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: WT, sessionId: "sess-archive-0001", firstEventAt: "2026-12-04T09:59:00.000Z", lastEventAt: "2026-12-04T10:30:00.000Z" });
     inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: WT, sessionId: "old-1", firstEventAt: "2026-11-10T09:00:00.000Z", lastEventAt: "2026-11-10T09:50:00.000Z" });
     inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: WT, sessionId: "old-2", firstEventAt: "2026-11-10T11:00:00.000Z", lastEventAt: "2026-11-10T11:40:00.000Z" });
@@ -237,12 +265,12 @@ describe("the project daily view of the memory store and the admin route", () =>
       row("2026-12-06T10:07:00.000Z", { provider: "subq", sessionKey: "s-subq", inputTokens: 10, estCostUsd: 1 }),
     ]);
     inner.putArchiveFile({ tool: "claude", identity: "alice", projectKey: "-srv-repositories--worktrees-Acme-t3-h-c85424e64164-ClaudeRepo", sessionId: "s-claude", firstEventAt: "2026-12-06T10:00:00Z", lastEventAt: "2026-12-06T10:30:00Z" });
-    inner.putSessionProject("codex", "s-codex", { cwd: "/srv/repositories/.worktrees/Acme/task-1/CodexRepo" });
-    inner.putSessionProject("gemini", "s-gemini", { cwd: "/srv/repositories/BetaOrg/GeminiRepo/src" });
-    inner.putSessionProject("kimi", "s-kimi", { cwd: "/srv/repositories/BetaOrg/KimiRepo" });
+    inner.putSessionProject("codex", "s-codex", { identity: "alice", cwd: "/srv/repositories/.worktrees/Acme/task-1/CodexRepo" });
+    inner.putSessionProject("gemini", "s-gemini", { identity: "alice", cwd: "/srv/repositories/BetaOrg/GeminiRepo/src" });
+    inner.putSessionProject("kimi", "s-kimi", { identity: "alice", cwd: "/srv/repositories/BetaOrg/KimiRepo" });
     inner.putArchiveFile({ tool: "grok", identity: "alice", projectKey: "%2Fsrv%2Frepositories%2F.worktrees%2FGammaOrg%2Ftask-2%2FGrokRepo", sessionId: "s-grok", firstEventAt: "2026-12-06T10:00:00Z", lastEventAt: "2026-12-06T10:30:00Z" });
-    inner.putSessionProject("zai", "s-zai", { cwd: "/srv/repositories/.worktrees/GammaOrg/.base/ZaiRepo" });
-    inner.putSessionProject("opencode", "s-opencode", { cwd: "/srv/repositories/DeltaOrg/OpencodeRepo" });
+    inner.putSessionProject("zai", "s-zai", { identity: "alice", cwd: "/srv/repositories/.worktrees/GammaOrg/.base/ZaiRepo" });
+    inner.putSessionProject("opencode", "s-opencode", { identity: "alice", cwd: "/srv/repositories/DeltaOrg/OpencodeRepo" });
     inner.putArchiveFile({ tool: "subq", identity: "alice", projectKey: "DeltaOrg/SubqRepo", sessionId: "s-subq", firstEventAt: "2026-12-06T10:00:00Z", lastEventAt: "2026-12-06T10:30:00Z" });
 
     const view = (await inner.usageProjectsDaily({}, "UTC"))!;
@@ -766,7 +794,7 @@ describe("Gemini request body project and session extraction", () => {
     // Unbackfilled transcript row exists for conv-unbackfilled (projectKey='_' and no detectedProject).
     inner.putArchiveFile({
       tool: "gemini",
-      identity: "pool",
+      identity: "gem-1",
       projectKey: "_",
       sessionId: "conv-unbackfilled",
       firstEventAt: "2026-12-08T08:10:00.000Z",
@@ -775,7 +803,7 @@ describe("Gemini request body project and session extraction", () => {
     // Sibling active transcript on the same hour has a detectedProject.
     inner.putArchiveFile({
       tool: "gemini",
-      identity: "pool",
+      identity: "gem-1",
       projectKey: "_",
       detectedProject: "acme/mainapp",
       sessionId: "conv-attributed",

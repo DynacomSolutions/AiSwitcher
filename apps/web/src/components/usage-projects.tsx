@@ -259,15 +259,13 @@ function ProjectsTableSkeleton({ head, rows, ledger }: { head: string; rows: num
   );
 }
 
-function projectSessionScope(data: UsageProjectsResponse | undefined, rows: UsageProjectRow[], range: UsageDayRange | undefined, provider: string, identity: string) {
-  if (data?.source !== "gateway-ledger" || !data.zone || !range || rows.length === 0) return undefined;
-  // All time uses the available report days. A capped rollup drops whole days.
-  const first = range.from ?? rows.reduce((day, row) => row.date < day ? row.date : day, rows[0]!.date);
-  const last = range.to ?? rows.reduce((day, row) => row.date > day ? row.date : day, rows[0]!.date);
-  const floor = data.truncatedBefore;
+function projectSessionScope(data: UsageProjectsResponse | undefined, rows: UsageProjectRow[], provider: string, identity: string) {
+  if (data?.source !== "gateway-ledger" || !data.zone || rows.length === 0) return undefined;
+  // The filtered report already applies the gateway history window and truncation.
+  const from = rows.reduce((day, row) => row.date < day ? row.date : day, rows[0]!.date);
+  const to = rows.reduce((day, row) => row.date > day ? row.date : day, rows[0]!.date);
   return {
-    from: floor && floor > first ? floor : first,
-    to: last, zone: data.zone,
+    from, to, zone: data.zone,
     provider: provider === "all" ? undefined : normalizeProjectProvider(provider),
     identity: identity === "all" ? undefined : identity,
   };
@@ -304,7 +302,7 @@ export function UsageProjects({
     [query.data, provider, identity, range],
   );
   const rows = useMemo(() => groupProjects(filtered, grouping), [filtered, grouping]);
-  const drilldown = grouping === "project" ? projectSessionScope(query.data, filtered, range, provider, identity) : undefined;
+  const drilldown = grouping === "project" ? projectSessionScope(query.data, filtered, provider, identity) : undefined;
   const totals = useMemo(() => projectTotals(rows), [rows]);
   // Long tails (hundreds of task folders) would make the tab as long as the old page.
   const [showAll, setShowAll] = useState(false);

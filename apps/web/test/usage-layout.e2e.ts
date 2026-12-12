@@ -147,7 +147,7 @@ function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: 
       path: "", source: "ledger", project, provider: "claude", identity: "fixture-account-a", tool: "", date: dayKey(0),
       cost, messages: requests, input: requests * 10, output: requests * 2, cacheRead: requests * 3, cacheWrite: requests, lastMs: NOW, unpriced,
     });
-    return { rows: [row(SESSION_PROJECT, 7, 6.25, 1), row("", 1, 3)], generatedAt: iso(0), source: "gateway-ledger", complete: true, zone: "Asia/Bangkok" };
+    return { rows: [row(SESSION_PROJECT, 7, 6.25, 1), row("", 1, 3), { ...row(SESSION_PROJECT, 0, 0), date: dayKey(366) }], generatedAt: iso(0), source: "gateway-ledger", complete: true, zone: "Asia/Bangkok" };
   }
   if (shape === "long") {
     // The live shape that broke the reserved height: one unlabelled row (the 573 ledger rows folded into it), a catching-up rollup, a cut-off date and unpriced requests, so the note and the "Covers" line wrap to the most lines on a phone.
@@ -381,7 +381,7 @@ describe("Usage comparisons", () => {
           expect(await panel.innerText()).toContain("$6.25 est.");
           expect(await panel.innerText()).not.toContain("Project report minus current ledger");
           expect(Object.fromEntries(sessionQueries[0]!)).toMatchObject({
-            project: SESSION_PROJECT, provider: "claude", offset: "0", zone: "Asia/Bangkok", from: dayKey(29), to: dayKey(0),
+            project: SESSION_PROJECT, provider: "claude", offset: "0", zone: "Asia/Bangkok", from: dayKey(0), to: dayKey(0),
           });
           expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
           if (evidence) {
@@ -401,6 +401,12 @@ describe("Usage comparisons", () => {
           expect(await blank.innerText()).toContain("$3.00 est.");
           expect(sessionQueries.at(-1)?.get("project")).toBe("");
           if (evidence && mobile) await projects.screenshot({ path: join(evidence, "project-sessions-unattributed-390.png") });
+          await projects.goto(`${base}/usage/projects`);
+          await projects.getByRole("button", { name: SESSION_PROJECT }).click();
+          await projects.getByRole("dialog", { name: SESSION_PROJECT }).getByText("fixture-account-b", { exact: true }).waitFor();
+          expect(Object.fromEntries(sessionQueries.at(-1)!)).toMatchObject({
+            project: SESSION_PROJECT, from: dayKey(366), to: dayKey(0), zone: "Asia/Bangkok",
+          });
         } finally {
           await context.close();
         }

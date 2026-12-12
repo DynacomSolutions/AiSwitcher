@@ -83,86 +83,48 @@ describe("session-based project attribution helpers", () => {
     expect(projectLabelFromSession(null, null)).toBeUndefined();
   });
 
-  test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes, supports dot-prefixed repos, and uses bounded cross-day session lookback and app-day fallback", () => {
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/repositories/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)'");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("!~ '/\\.git$'");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("workspaces?");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ledger_session_projects AS (");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("($2::date - 7)::timestamp AT TIME ZONE $1::text");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("($3::date + 1)::timestamp AT TIME ZONE $1::text");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("WHERE project_count = 1");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("known_sessions AS (");
+  test("the rollup SQL uses UTC evidence bounds, account-scoped sessions and UTC hour keys", () => {
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("g.provider = k.provider AND g.identity = k.identity AND g.session_key = k.session_key");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("g.ts >= (k.evidence_day - 7)::timestamp AT TIME ZONE 'UTC'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("g.ts < (k.evidence_day + 2)::timestamp AT TIME ZONE 'UTC'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN ls.project_count = 1 THEN ls.project END");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("ap.identity = r.identity AND ap.session_key = r.session_key");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("lower(trim(ga.default_project))");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_identity_day_projects AS (");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("app_day_projects AS (");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN COALESCE(aidp.project, adp.project) ELSE NULL END");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("lower(trim(ga.default_project))");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("LEFT JOIN gateway_apps ga ON r.project IS NULL AND ga.name = r.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.day)");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("AND wp.day = r.day");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("date_trunc('hour', r.ts, 'UTC') AND wp.keyed = (r.session_key IS NOT NULL)");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1', 'i'");
   });
 
-  test("window_projects keys by local day in half-hour timezone (Asia/Kolkata) so one UTC hour spanning midnight never double-counts", async () => {
-    let capturedByHour: Array<{ provider: string; identity: string; bucket: string; day?: string; project: string }> = [];
+  test("UTC hour labels distinguish keyed usage from keyless pool usage", async () => {
+    let capturedByHour: unknown = [];
     const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
       if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03", revision: "1" }]);
       if (text.includes("RETURNING xmin::text AS revision")) return Promise.resolve([{ revision: "1" }]);
-      if (text.includes("AS day_start")) {
-        // Asia/Kolkata (UTC+05:30): UTC hour 18:00Z spans 2026-12-03 (23:30-23:59 IST) and 2026-12-04 (00:00-00:29 IST).
-        return Promise.resolve([
-          {
-            provider: "gemini",
-            identity: "gem-1",
-            bucket: "2026-12-03T18:00:00.000Z",
-            day: "2026-12-03",
-            day_start: "2026-12-02T18:30:00.000Z",
-            day_end: "2026-12-03T18:30:00.000Z",
-          },
-          {
-            provider: "gemini",
-            identity: "gem-1",
-            bucket: "2026-12-03T18:00:00.000Z",
-            day: "2026-12-04",
-            day_start: "2026-12-03T18:30:00.000Z",
-            day_end: "2026-12-04T18:30:00.000Z",
-          },
-        ]);
-      }
       if (text.includes("FROM ais_session_file f")) {
-        return Promise.resolve([
-          {
-            provider: "gemini",
-            identity: "agy-host",
-            pool: null,
-            project_key: "/srv/repositories/Acme/IstRepo",
-            start_ts: "2026-12-03T18:00:00.000Z",
-            end_ts: "2026-12-03T18:55:00.000Z",
-            weight: 10_000,
-          },
-        ]);
+        return Promise.resolve([{
+          provider: "gemini", identity: "agy-host", pool: null, project_key: "/srv/repositories/Acme/IstRepo",
+          start_ts: "2026-12-03T18:00:00.000Z", end_ts: "2026-12-03T18:55:00.000Z", weight: 10_000,
+        }]);
       }
       return Promise.resolve([]);
     };
+    const bucket = "2026-12-03T18:00:00.000Z";
+    const day = "2026-12-03";
     const tx = Object.assign(tag, {
-      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
-        if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
-          capturedByHour = JSON.parse(String(vals[5])) as typeof capturedByHour;
+      unsafe: async (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("SELECT DISTINCT provider, identity, date_trunc")) {
+          return [false, true].map((keyed) => ({ provider: "gemini", identity: "gem-1", day, bucket, keyed }));
         }
-        return Promise.resolve([]);
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) capturedByHour = JSON.parse(String(vals[5]));
+        return [];
       },
     });
     const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
     await rollupProjectsDaily(sql, { zone: "Asia/Kolkata", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
-    expect(capturedByHour).toEqual([
-      { provider: "gemini", identity: "gem-1", bucket: "2026-12-03T18:00:00.000Z", day: "2026-12-03", project: "acme/istrepo" },
-      { provider: "gemini", identity: "gem-1", bucket: "2026-12-03T18:00:00.000Z", day: "2026-12-04", project: "acme/istrepo" },
-    ]);
-    const keys = new Set(capturedByHour.map((r) => `${r.provider}|${r.identity}|${r.bucket}|${r.day}`));
-    expect(keys.size).toBe(capturedByHour.length);
+    expect(capturedByHour).toEqual([{ provider: "gemini", identity: "gem-1", bucket, keyed: false, project: "acme/istrepo" }]);
   });
 
   test("wide trail covers 14 days and migration 0054 indexes window lookups and rewinds full history", () => {
@@ -267,16 +229,14 @@ describe("session-based project attribution helpers", () => {
     expect(res.rolledThrough).toBe("2026-11-27");
   });
 
-  test("PROJECTS_ROLLUP_INSERT_SQL known_sessions blocks window fallback on resolved, repo-scoped archive, or multi-project sessions", () => {
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM session_projects WHERE project IS NOT NULL");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM archive_projects");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("SELECT provider, session_key FROM archive_projects WHERE project IS NOT NULL");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("SELECT provider, session_key FROM ledger_session_stats WHERE project_count > 1");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("OR EXISTS (SELECT 1 FROM ais_transcript_file f WHERE f.tool = k.provider");
+  test("repo-scoped and ambiguous session evidence blocks weaker fallbacks", () => {
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("(ap.session_key IS NOT NULL OR COALESCE(ls.project_count > 1, false)) AS is_known_session");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN ap.session_key IS NULL AND COALESCE(ls.project_count, 0) < 2");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("CASE WHEN rp.session_key IS NULL THEN adp.project END");
   });
 
   test("archiveProjects marks unresolved repo-scoped archive sessions with project null while leaving org roots open for fallback", async () => {
-    let capturedBySession: Array<{ provider: string; session_key: string; project: string | null }> = [];
+    let capturedBySession: Array<{ provider: string; identity: string; session_key: string; project: string | null }> = [];
     const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
@@ -286,19 +246,19 @@ describe("session-based project attribution helpers", () => {
       if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
         return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app" }]);
       }
-      if (text.includes("FROM k JOIN LATERAL") && text.includes("f.project_key")) {
-        return Promise.resolve([
-          { provider: "claude", session_key: "sess-known", project_key: "-srv-repositories--worktrees-Acme-task-9-Widget" },
-          { provider: "claude", session_key: "sess-unknown-repo", project_key: "-srv-repositories--worktrees-Acme-task-9-my-repo" },
-          { provider: "claude", session_key: "sess-prefix", project_key: "-srv-repositories-acme-app-server" },
-          { provider: "claude", session_key: "sess-org-root", project_key: "-srv-repositories-acme" },
-          { provider: "claude", session_key: "sess-home", project_key: "-home-user" },
-        ]);
-      }
       return Promise.resolve([]);
     };
     const tx = Object.assign(tag, {
       unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("JOIN ais_transcript_file f")) {
+          return Promise.resolve([
+            { provider: "claude", identity: "fixture-account", session_key: "sess-known", project_key: "-srv-repositories--worktrees-Acme-task-9-Widget" },
+            { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project_key: "-srv-repositories--worktrees-Acme-task-9-my-repo" },
+            { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project_key: "-srv-repositories-acme-app-server" },
+            { provider: "claude", identity: "fixture-account", session_key: "sess-org-root", project_key: "-srv-repositories-acme" },
+            { provider: "claude", identity: "fixture-account", session_key: "sess-home", project_key: "-home-user" },
+          ]);
+        }
         if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
           capturedBySession = JSON.parse(String(vals[4])) as typeof capturedBySession;
         }
@@ -308,9 +268,9 @@ describe("session-based project attribution helpers", () => {
     const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
     await rollupProjectsDaily(sql, { zone: "UTC", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
     expect(capturedBySession).toEqual([
-      { provider: "claude", session_key: "sess-known", project: "acme/widget" },
-      { provider: "claude", session_key: "sess-unknown-repo", project: null },
-      { provider: "claude", session_key: "sess-prefix", project: null },
+      { provider: "claude", identity: "fixture-account", session_key: "sess-known", project: "acme/widget" },
+      { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project: null },
+      { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project: null },
     ]);
   });
 });

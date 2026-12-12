@@ -367,6 +367,8 @@ export interface ProjectsDailyRow {
 }
 
 export interface ProjectsDailyFilter {
+  /** Use the bounded console window, in the zone of the report that is served. */
+  recentAt?: Date;
   /** Inclusive "YYYY-MM-DD" days in the rollup zone. */
   from?: string;
   to?: string;

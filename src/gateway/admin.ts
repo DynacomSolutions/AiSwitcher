@@ -1,3 +1,4 @@
+import { PROJECT_REPORT_MAX_DAYS, validProjectReportDates } from "./project-report-dates.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { AppRevokedError, revokedMessage, type GatewayStore } from "./store.ts";
@@ -1104,18 +1105,21 @@ export function createAdminApp(deps: AdminDeps): Hono {
       if (v === undefined) return undefined;
       return validDay(v) ? v : null;
     };
+    const recent = c.req.query("recent");
+    if (recent !== undefined && recent !== "1") return err(400, "recent must be 1");
     const from = day("from");
     const to = day("to");
     if (from === null) return err(400, "from must be YYYY-MM-DD");
     if (to === null) return err(400, "to must be YYYY-MM-DD");
     if (from !== undefined && to !== undefined && from > to) return err(400, "from is after to");
+    if (recent && (from !== undefined || to !== undefined)) return err(400, "recent cannot be combined with from or to");
     const provider = c.req.query("provider");
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
     const identity = c.req.query("identity");
     if (identity !== undefined && (identity === "" || identity.length > 256 || /[\u0000-\u001f\u007f]/u.test(identity))) return err(400, "identity must be 1 to 256 characters with no control character");
     const by = c.req.query("by");
     if (by !== undefined && by !== "client") return err(400, "by must be client");
-    const view = await store.usageProjectsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}) }, deps.toolsZone ?? "UTC");
+    const view = await store.usageProjectsDaily({ ...(recent ? { recentAt: deps.now() } : {}), ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}) }, deps.toolsZone ?? "UTC");
     if (!view) return Response.json({ error: "the project rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json({ ...view, ...(by === "client" ? { by: "client" } : {}), estimate: true });
   });
@@ -1131,8 +1135,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const offset = c.req.query("offset") ?? "0";
     const validText = (value: string) => value.length <= 320 && !/[\u0000-\u001f\u007f]/u.test(value);
     if (project === undefined || !validText(project)) return err(400, "project is required (empty selects unattributed usage)");
-    if (!from || !to || !validDay(from) || !validDay(to) || from > to || Date.parse(to) - Date.parse(from) > 366 * 86_400_000) {
-      return err(400, "from and to must be inclusive dates spanning at most 367 days");
+    if (!from || !to || !validProjectReportDates(from, to)) {
+      return err(400, `from and to must be inclusive dates spanning at most ${PROJECT_REPORT_MAX_DAYS} days`);
     }
     if (!zone || (!TOKSCALE_TIME_ZONE_NAMES.has(zone) && zone !== "UTC")) return err(400, "zone must be an IANA time zone name");
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
