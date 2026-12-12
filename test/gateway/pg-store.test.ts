@@ -1339,6 +1339,13 @@ if (!url && process.env.CI && !optOut) {
           ["claude", "swapped", unrelated, null, 1, true],
           ["codex", "swapped", identity, null, 1, true],
         ]);
+        const claude = (await store.usageProjectSessions({ ...filter, provider: "claude" }, ZONE))!;
+        expect(claude.slices).toEqual(found.slices.filter(slice => slice.provider === "claude"));
+        const codex = (await store.usageProjectSessions({ ...filter, provider: "codex" }, ZONE))!;
+        for (const key of ["sessions", "withoutSession", "unverifiedProject", "other"] as const) {
+          expect(claude.totals[key].requests + codex.totals[key].requests).toBe(found.totals[key].requests);
+          expect(claude.totals[key].estCostUsd + codex.totals[key].estCostUsd).toBeCloseTo(found.totals[key].estCostUsd, 8);
+        }
         const wider = (await store.usageProjectSessions({ ...filter, from: "2026-11-15" }, ZONE))!;
         expect(wider.slices.filter((slice) => slice.sessionKey === "swapped")).toEqual(found.slices.filter((slice) => slice.sessionKey === "swapped"));
         expect(found.slices.filter((slice) => slice.app === "web").map(({ accountCount, sessionTotal }) => [accountCount, sessionTotal.requests, sessionTotal.unpricedRequests]))

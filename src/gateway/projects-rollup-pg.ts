@@ -79,7 +79,8 @@ const evidenceForDay = (row: string, key: string) => `${row}.ts >= (${key}.evide
 const billable = "(status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)";
 const storedProject = (col: string) => `CASE WHEN ${col} ~* '/(\\.base|\\.worktrees|node_modules(\\..*)?|\\.git|\\.gitignore)$' OR ${col} ~* '(^|/)creating-and-managing-repositories(/|$)' OR ${col} ~ '^[^/]*\\.[^/]*/' THEN NULL ELSE NULLIF(regexp_replace(${col}, '([^/])\\.git$', '\\1', 'i'), '') END`;
 
-const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
+// App-day and session decisions are local to the provider and account. Limit drilldown work before grouping.
+const projectAttributionSql = (scoped = false) => `WITH raw_base AS (
   SELECT (ts AT TIME ZONE $1::text)::date AS day, (ts AT TIME ZONE 'UTC')::date AS evidence_day,
          provider, identity, COALESCE(app, '') AS app, COALESCE(model, '') AS model, COALESCE(client, '') AS client,
          ${storedProject("project")} AS project,
@@ -88,6 +89,7 @@ const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
   FROM gateway_usage
   WHERE historical_active AND ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
     AND ${billable}
+    ${scoped ? "AND ($7::text IS NULL OR provider = $7) AND ($8::text IS NULL OR identity = $8)" : ""}
 ), missing_keys AS (
   SELECT DISTINCT provider, identity, session_key, evidence_day
   FROM raw_base WHERE project IS NULL AND session_key IS NOT NULL AND identity NOT IN ('', '-')
@@ -155,7 +157,7 @@ const PROJECT_AMOUNTS_SQL = `COUNT(*) AS requests,
 
 export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_daily
   (zone, day, provider, identity, client, project, model, app, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
-${PROJECT_ATTRIBUTION_SQL}
+${projectAttributionSql()}
 SELECT $1::text, day, provider, identity, client, report_project, model, app, ${PROJECT_AMOUNTS_SQL}, MAX(ts)
 FROM classified
 GROUP BY day, provider, identity, client, report_project, model, app`;
@@ -181,16 +183,17 @@ const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString()
  * one per (provider, account, session id) and one per (provider, account, UTC hour, session presence).
  * The decoding and window resolution live in TypeScript (`transcript-project.ts`), so they are tested without a database.
  */
-async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string, cacheKey?: object): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
-  const tools = [...ARCHIVE_PROJECT_TOOLS];
+async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string, cacheKey?: object, filter?: ProjectSessionsFilter): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
+  const tools = ARCHIVE_PROJECT_TOOLS.filter(tool => filter?.provider == null || tool === filter.provider);
   const toolsJson = JSON.stringify(tools);
   // Labels from EXPLICIT evidence only (`project-knowledge-pg.ts`): live header labels, app default projects, canonical repository folders, and
   // session or transcript labels under an owner those name. The rolled-up table is never read back: that fed every wrong label into the next pass.
   const { known } = await loadProjectKnowledge(tx, { cacheKey: cacheKey ?? tx });
   const missingSessions = `SELECT DISTINCT provider, identity, session_key FROM gateway_usage
     WHERE historical_active AND ts >= $1::date::timestamp AT TIME ZONE $3::text AND ts < $2::date::timestamp AT TIME ZONE $3::text
-      AND ${billable} AND (${storedProject("project")}) IS NULL AND NULLIF(session_key, '') IS NOT NULL AND identity NOT IN ('', '-')`;
-  const args = [fromDay, toDay, zone];
+      AND ${billable} AND (${storedProject("project")}) IS NULL AND NULLIF(session_key, '') IS NOT NULL AND identity NOT IN ('', '-')
+      AND ($4::text IS NULL OR provider = $4) AND ($5::text IS NULL OR identity = $5)`;
+  const args = [fromDay, toDay, zone, filter?.provider ?? null, filter?.identity ?? null];
   // Older records can lack the identity column. Their root or relative path must prove account ownership.
   const sessionRows = await tx.unsafe(`
     SELECT k.*, f.project, f.cwd, f.identity AS file_identity, f.root, f.rel_path, f.pool
@@ -257,7 +260,9 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     FROM gateway_usage
     WHERE historical_active AND ts >= $1::date::timestamp AT TIME ZONE $3::text AND ts < $2::date::timestamp AT TIME ZONE $3::text
       AND ${billable} AND (${storedProject("project")}) IS NULL AND COALESCE(historical_key, '') NOT LIKE 'hh:%'
-      AND provider IN (SELECT jsonb_array_elements_text($4::text::jsonb))`, [...args, toolsJson]) as BucketRow[];
+      AND ($4::text IS NULL OR provider = $4) AND ($5::text IS NULL OR identity = $5)
+      AND (provider <> 'claude' OR NULLIF(session_key, '') IS NULL)
+      AND provider IN (SELECT jsonb_array_elements_text($6::text::jsonb))`, [...args, toolsJson]) as BucketRow[];
   if (bucketRows.length === 0) return { bySession, byHour: [] };
 
   const activityFrom = bucketRows.reduce((day, r) => day < r.day ? day : r.day, bucketRows[0]!.day);
@@ -551,7 +556,7 @@ const PROJECT_SESSION_PAGE_SIZE = 50;
  * are local to a provider, client and account unless the gateway ties those accounts to the same
  * app and session in this project. A conflicting app or stored project prevents that link.
  */
-const PROJECT_SESSIONS_SQL = `${PROJECT_ATTRIBUTION_SQL},
+const PROJECT_SESSIONS_SQL = `${projectAttributionSql(true)},
 anchor_keys AS (
   SELECT DISTINCT provider, identity, session_key, client, evidence_day
   FROM classified
@@ -631,7 +636,7 @@ export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilte
     const to = addDays(filter.to, 1);
     // Use the zone in the project report. It can be the previous zone during a rebuild.
     if (state.zone !== filter.zone) return undefined;
-    const archive = await archiveProjects(tx, state.zone, from, to, sql);
+    const archive = await archiveProjects(tx, state.zone, from, to, sql, filter);
     const [found] = await tx.unsafe(PROJECT_SESSIONS_SQL, [
       state.zone, from, to, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour),
       filter.project, filter.provider ?? null, filter.identity ?? null, filter.offset,

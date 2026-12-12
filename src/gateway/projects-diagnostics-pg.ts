@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import { ARCHIVED_PROJECT_METADATA_VERSION, loadLiveCutoffs, readHistoryPublication } from "./historical-ingest-pg.ts";
-import { readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
+import { previewNestedClaude, readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
 import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
 
@@ -185,6 +185,14 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     } catch {
       // An unavailable journal or timeout cannot turn missing evidence into a zero balance.
     }
+  }
+  try {
+    parts.projectRecovery.nestedClaudePreview = await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+      return previewNestedClaude(tx);
+    });
+  } catch {
+    parts.projectRecovery.nestedClaudePreview = null;
   }
   const iso = (ms: number): string => new Date(ms).toISOString();
 
