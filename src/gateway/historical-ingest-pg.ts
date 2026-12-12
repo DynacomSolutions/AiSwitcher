@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
 import type { SQL } from "bun";
-import { parseIdentitiesFile } from "../identities/store.ts";
-import { aisBedrockRegistryPath } from "../shared/ais-home.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import {
@@ -19,7 +17,6 @@ import {
   deriveSessionIdentity,
   deriveSessionProjectKey,
 } from "./historical-ingest.ts";
-import type { HomeStoreClient } from "./home-store.ts";
 import { MAX_PART_BYTES as MAX_SESSION_PART_PLAIN_BYTES } from "./sessions/session-store.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
 import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
@@ -29,6 +26,8 @@ import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
+
+export { readHistoricalBedrockIdentities } from "./historical-bedrock-identities.ts";
 
 /** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
@@ -516,26 +515,12 @@ async function loadTranscriptCoverage(
   return out;
 }
 
-/** Stable fingerprint of the registry: order-independent, never empty (an empty registry has its own value). */
+/** Stable fingerprint of effective alias evidence. An empty set has its own value. */
 export function bedrockRegistryFingerprint(registry: readonly BedrockIdentityNames[]): string {
   const rows = registry
     .map(({ name, aliases }) => JSON.stringify([name, [...new Set(aliases ?? [])].sort()]))
     .sort();
   return `v1:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
-}
-
-/** Read only the Bedrock registry from the same store used for account management. */
-export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<readonly BedrockIdentityNames[]> {
-  const path = aisBedrockRegistryPath("");
-  const matches = (await store.list()).filter((row) => row.kind === "derived" && (row.path === path || row.path.endsWith(`/${path}`)));
-  if (matches.length !== 1) return [];
-  const [row] = await store.get([matches[0]!.path]);
-  if (!row) throw new Error("could not read the Bedrock identity registry");
-  try {
-    return parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))).identities;
-  } catch {
-    throw new Error("the Bedrock identity registry is invalid");
-  }
 }
 
 /**
