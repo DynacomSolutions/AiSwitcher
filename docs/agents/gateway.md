@@ -684,12 +684,18 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 Google permits use of the plan through listed apps, including OpenCode. Its terms prohibit unlisted apps, unofficial plugins and proxies.
 AIS has no approved Google AI Ultra quota read. [Google AI Studio eligibility and terms](https://aistudio.google.com/docs/google-ai-plan-in-other-apps.md)
 
-OpenCode shows the active connection's monthly allowance in `/usage`. Its local server exposes `GET /api/experimental/usage/limits`.
-The route takes a location and returns that location with percentage, optional reset and model shares for OpenCode's active Google connection.
+OpenCode's local server documents `GET /api/experimental/usage/limits` with an optional `location[directory]` query.
+OpenCode v2.5.1 documents Go and Console limits on this route. The Google allowance is in the proposed OpenCode change linked below.
+That change adds the active Google connection's allowance to `/usage` and returns it in the local response as `data.google`.
 The response has no connection ID or Google account identifier. The integration API lists OpenCode connection IDs in a separate response.
 A connection can change between the two reads, so AIS cannot tie a usage value to a selected connection or gateway identity.
 [OpenCode server API](https://opencode.ai/docs/server/)
-[OpenCode quota reader](https://github.com/anomalyco/opencode/blob/e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e/packages/core/src/usage-limits.ts)
+[OpenCode Google allowance change](https://github.com/anomalyco/opencode/pull/70283)
+
+A separate OpenCode view could show the result for the requested location without attributing it to a gateway identity.
+It requires a trusted connection to an official OpenCode server that returns `data.google`.
+The AIS Limits panel uses the gateway admin and, in host mode, the host scan. It has no supported connection to an OpenCode server.
+The OpenCode Go limits reader uses a different API.
 
 The allowance fields inform the display tests. Monthly figures for an AIS account require a permitted source that binds the reading to that account.
 Gateway traffic and holds still appear below.
