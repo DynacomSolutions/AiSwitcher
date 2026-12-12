@@ -702,9 +702,28 @@ The JSON supplies the quota shape and subject but omits the origin. Trust in tha
 omp v19.5.1 emits per-model rows. AIS checks the export shape so any approved build with the account-wide format can work.
 See the [command JSON](https://github.com/can1357/oh-my-pi/blob/7d68550689745b6bc49b8c1b856f9dc91a875d05/packages/coding-agent/src/cli/usage-cli.ts) and [monthly report producer](https://github.com/can1357/oh-my-pi/blob/7d68550689745b6bc49b8c1b856f9dc91a875d05/packages/ai/src/usage/google-ai-ultra.ts).
 
-The cluster gateway runs in pods without the approved local omp profile. It continues to show "Quota unknown".
-AIS has no trusted host-to-pod allowance feed. The credential sync path serves gateway logins and does not carry omp reports.
-Synthetic command tests cover the limits path and both account layouts. A live test still needs the approved host setup and an account match.
+The cluster gateway runs in pods without the approved local omp profile. Its Limits panel shows "Quota unknown".
+
+The host store sync authenticates with the gateway admin bearer and the shared store key.
+The HA console uses the same credentials. The store verifies that a row decrypts and that its checksum matches.
+It cannot tell whether the approved host produced the row. See `src/gateway/admin-store.ts` and `src/server/console-ha.ts`.
+
+The private console host dispatch authenticates console requests to a fixed list of host routes.
+The gateway has no dispatch client for quota reads, and the host dispatch bearer also permits unrelated operations.
+Device pairing grants access to inference apps. SSH profile sync sends user files between homes.
+Neither integration establishes the origin of a quota reading.
+
+A cluster feed needs a separately approved producer identity restricted to quota reports and an approved local omp profile.
+The gateway must check the current managed grant and account match when it accepts a reading and when it serves one.
+All replicas must use the same validated snapshot.
+They must show unknown quota if the source is missing, the grant changes, the reading expires or the reset passes.
+Bound the host command and transport so a missing source cannot delay the Limits response.
+The feed must transfer only the allowance fields and an opaque account binding.
+The omp command and its login files stay on the approved host.
+
+Synthetic command tests cover the host limits path and both account layouts.
+A separate test runs the gateway in pod mode and checks that an uploaded report cannot change either layout.
+A live test still needs the approved host setup and an account match.
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the

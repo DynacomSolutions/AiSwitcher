@@ -1,11 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
+import { CredentialCache } from "../../../src/gateway/credentials.ts";
+import { GEMINI_ULTRA_QUOTA_UNKNOWN } from "../../../src/gateway/gemini-quota.ts";
+import { MemoryRefreshBackend } from "../../../src/gateway/refresh-guard.ts";
+import { startGateway } from "../../../src/gateway/serve.ts";
+import { MemoryGatewayStore } from "../../../src/gateway/store.ts";
 import { mapGatewayLimits } from "../../../src/identities/gateway-limits-reader.ts";
 import { ALL_EXPIRED, FULL, HEADROOM, MIXED, READ_FAILURE } from "../../../test/server/gemini-antigravity-fixture.ts";
-import { ompLimitsFixture, ompPayload, ompReport } from "../../../test/gateway/helpers/gemini-ultra-omp.ts";
+import { ULTRA_NOW, ULTRA_SUBJECT, ompLimitsFixture, ompPayload, ompReport } from "../../../test/gateway/helpers/gemini-ultra-omp.ts";
 import { AccountCard } from "../src/features/accounts/account-card.tsx";
 import type { Account } from "../src/features/accounts/model.ts";
 import { GeminiWindows, LedgerBlock, QuotaUnknownRow } from "../src/features/accounts/limit-parts.tsx";
@@ -155,5 +160,72 @@ describe("Google AI Ultra allowance from a limits refresh", () => {
         await rig.clean();
       }
     });
+  }
+});
+
+test("the cluster gateway refuses uploaded quota and both account layouts keep quota unknown", async () => {
+  const identity = "sample-ultra";
+  const adminToken = "SYNTHETIC_FIXTURE_cluster_gateway_admin";
+  const creds = new CredentialCache({ resolveConfigDir: async () => undefined });
+  const subjectLookup = spyOn(creds, "geminiUltraSubject").mockResolvedValue(ULTRA_SUBJECT);
+  const usage = {
+    status: "unavailable" as const, capturedAt: new Date(ULTRA_NOW).toISOString(), windows: [],
+    quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN,
+  };
+  const store = new MemoryGatewayStore();
+  const pod = Bun.env.KUBERNETES_SERVICE_HOST;
+  const omp = Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA;
+  Bun.env.KUBERNETES_SERVICE_HOST = "kubernetes.test";
+  Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA = "1";
+  let gateway: Awaited<ReturnType<typeof startGateway>> | undefined;
+  try {
+    gateway = await startGateway({ port: 0, adminPort: 0, databaseUrl: "postgres://unused", adminToken, handleSignals: false }, {
+      host: "127.0.0.1",
+      noHeartbeat: true,
+      openStore: () => store,
+      migrate: async () => undefined,
+      refreshBackend: new MemoryRefreshBackend(),
+      creds,
+      canonical: async (_provider, name) => name,
+      identityState: async () => "ok",
+      poolMembers: async (provider) => provider === "gemini" ? [identity] : [],
+      usageFor: async () => usage,
+      fetchUsage: async () => usage,
+      keepAliveAccounts: async () => [],
+      otel: null,
+      drain: { settleQuietMs: 30, settleMaxMs: 300 },
+    });
+    const base = `http://127.0.0.1:${gateway.adminPort}`;
+    const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+    const upload = await fetch(`${base}/limits/gemini/${identity}/ultra-report`, {
+      method: "PUT", headers,
+      body: JSON.stringify({ subject: ULTRA_SUBJECT, usage: { capturedAt: ULTRA_NOW, remainingPercent: 73.5 } }),
+    });
+    expect(upload.status).toBe(404);
+    for (const suffix of ["", "&fresh=1"]) {
+      const response = await fetch(`${base}/limits?provider=gemini${suffix}`, { headers });
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).not.toContain(ULTRA_SUBJECT);
+      const limits = rowsOf(JSON.parse(body));
+      expect(limits).toHaveLength(1);
+      expect(limits[0]).not.toHaveProperty("geminiUltra");
+      for (const variant of ["full", "compact"] as const) {
+        const html = card(variant, limits);
+        expect(html).toContain("Quota unknown");
+        expect(html).not.toMatch(/\d+(\.\d+)?%/);
+      }
+    }
+    expect(subjectLookup).not.toHaveBeenCalled();
+  } finally {
+    try {
+      await gateway?.stop();
+    } finally {
+      if (pod === undefined) delete Bun.env.KUBERNETES_SERVICE_HOST;
+      else Bun.env.KUBERNETES_SERVICE_HOST = pod;
+      if (omp === undefined) delete Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA;
+      else Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA = omp;
+      subjectLookup.mockRestore();
+    }
   }
 });
