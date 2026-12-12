@@ -69,7 +69,8 @@ export interface GatewayProjectsDiagnosticsResult {
 
 /** Read-only attribution counts from the gateway admin API (`GET /usage/projects/diagnostics`). Never throws. */
 export async function loadGatewayProjectsDiagnostics(deps: LoadGatewayToolsDeps = {}): Promise<GatewayProjectsDiagnosticsResult> {
-  const got = await adminGet("/usage/projects/diagnostics", deps);
+  // The ledger recount, live cutoffs and publication checks have separate statement deadlines.
+  const got = await adminGet("/usage/projects/diagnostics", { ...deps, timeoutMs: deps.timeoutMs ?? 75_000 });
   if (!got.configured) return { configured: false };
   if (!got.res) return { configured: true, error: got.outdated ? PROJECTS_OUTDATED_MESSAGE : (got.error ?? "admin unreachable"), ...(got.outdated ? { outdated: true as const } : {}) };
   const body = (await got.res.json().catch(() => undefined)) as ProjectsDiagnostics | undefined;
