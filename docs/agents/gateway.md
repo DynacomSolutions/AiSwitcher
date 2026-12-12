@@ -3022,6 +3022,11 @@ For balanced groups, `increasesUsd` and `decreasesUsd` measure gross changes in 
 `singleProjectLoss` counts groups with a known account, one changed named project and exact cost balance.
 The blank project must gain requests, priced requests, tokens and cost. No token counter or unpriced count can decrease.
 These aggregate differences guide investigation. They do not identify requests or authorise changes to project assignments.
+`retainedSessionPreview` checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.
+Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
+For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
+The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.
+A null preview means the scan failed or did not run.
 Overview, Models, Projects and Repos use the same projection. Keep source paths on the archive records. A daily aggregate can represent many files.
 
 **Project label and the daily project rollup (3 Dec 2026, owner decision: the Usage tabs Projects, Repos and Orgs read the gateway database).**

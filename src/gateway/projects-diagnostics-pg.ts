@@ -23,7 +23,7 @@ const SOURCE_SQL = `CASE
 
 // The journal contains replaced rows only. Never assemble a fictitious snapshot from different
 // replacement batches. Compare the first batch per group with the same group in the current report.
-export const RETAINED_PROJECT_COMPARISON_SQL = `
+const RETAINED_GROUPS_SQL = `
 WITH versions AS (
   SELECT h.replaced_at, r.*,
     min(h.replaced_at) OVER (PARTITION BY r.day, r.provider, r.identity, r.client) AS first_change
@@ -72,7 +72,9 @@ WITH versions AS (
   SELECT *, current_blank - previous_blank AS change_usd,
     (comparison = 'balanced' AND identity NOT IN ('', '-') AND changed_labels = 1 AND blank_grew AND exact_cost) AS single_loss
   FROM balances
-)
+)`;
+
+export const RETAINED_PROJECT_COMPARISON_SQL = `${RETAINED_GROUPS_SQL}
 SELECT provider, comparison, count(*)::int AS groups,
   sum(previous_blank)::float8 AS previous_blank, sum(current_blank)::float8 AS current_blank,
   sum(greatest(change_usd, 0))::float8 AS increases, sum(greatest(-change_usd, 0))::float8 AS decreases,
@@ -94,6 +96,71 @@ export async function compareRetainedProjects(tx: SQL, zone: string) {
     } : {}),
     previousBlankUsd: row.previous_blank == null ? null : Number(row.previous_blank),
     currentBlankUsd: row.current_blank == null ? null : Number(row.current_blank),
+  }));
+}
+
+// A retained balance is not a request ID. Only examine groups where the full set of blank
+// live requests matches the movement and there was no earlier blank balance. Never write labels.
+export async function previewRetainedSessions(tx: SQL, zone: string) {
+  const rows = await tx.unsafe(`${RETAINED_GROUPS_SQL}, losses AS MATERIALIZED (
+    SELECT c.day, c.provider, c.identity, c.client, n.project, c.change_usd,
+           b.req, b.inp, b.outp, b.reads, b.writes, b.unpriced
+    FROM compared c
+    JOIN changes n USING (day, provider, identity, client)
+    JOIN changes b USING (day, provider, identity, client)
+    WHERE c.single_loss AND n.project <> '' AND n.delta < 0 AND b.project = '' AND b.old_cost IS NULL
+  ), candidates AS MATERIALIZED (
+    SELECT l.day, u.provider, u.identity, l.client, u.app, u.session_key, l.project,
+           count(*) AS req, sum(u.input_tokens) AS inp, sum(u.output_tokens) AS outp,
+           sum(u.cache_read_tokens) AS reads, sum(u.cache_write_tokens) AS writes,
+           count(*) FILTER (WHERE u.est_cost_usd IS NULL AND
+             (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) > 0) AS unpriced,
+           coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
+    FROM losses l JOIN gateway_usage u ON u.provider = l.provider AND u.identity = l.identity
+      AND coalesce(u.client, '') = l.client
+      AND u.ts >= l.day::timestamp AT TIME ZONE $1 AND u.ts < (l.day + 1)::timestamp AT TIME ZONE $1
+    WHERE u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
+      AND nullif(u.project, '') IS NULL
+      AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
+        OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+    GROUP BY l.day, u.provider, u.identity, l.client, u.app, u.session_key, l.project
+  ), matched AS (
+    SELECT day, provider, identity, client, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
+           sum(reads) AS reads, sum(writes) AS writes, sum(unpriced) AS unpriced, sum(cost) AS change_usd
+    FROM candidates GROUP BY day, provider, identity, client
+  ), verified_groups AS (
+    SELECT day, provider, identity, client FROM matched
+    JOIN losses USING (day, provider, identity, client, req, inp, outp, reads, writes, unpriced, change_usd)
+  ), eligible AS MATERIALIZED (
+    SELECT c.* FROM candidates c JOIN verified_groups USING (day, provider, identity, client)
+  ), anchors AS (
+    SELECT k.provider, k.identity, k.session_key, min(u.app) AS app, min(coalesce(u.client, '')) AS client,
+           min(nullif(u.project, '')) AS project, count(DISTINCT nullif(u.project, '')) AS labels,
+           count(DISTINCT u.app) AS apps, count(DISTINCT coalesce(u.client, '')) AS clients,
+           bool_or(u.status = 'ok' AND nullif(u.project, '') IS NOT NULL AND
+             (u.route_kind IS NULL OR u.route_kind = 'model')) AS successful
+    FROM (SELECT DISTINCT provider, identity, session_key FROM eligible WHERE nullif(trim(session_key), '') IS NOT NULL) k
+    JOIN gateway_usage u USING (provider, identity, session_key)
+    WHERE u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
+    GROUP BY k.provider, k.identity, k.session_key
+  ), evidence AS (
+    SELECT e.*, CASE WHEN nullif(trim(e.session_key), '') IS NULL THEN 'no_session'
+      WHEN a.apps > 1 OR a.clients > 1 OR a.labels > 1 OR a.project <> e.project THEN 'conflict'
+      WHEN a.successful AND a.project = e.project AND a.app = e.app AND a.client = e.client
+        AND trim(e.app) <> '' AND trim(e.client) <> '' THEN 'same_session'
+      ELSE 'unconfirmed' END AS reason
+    FROM eligible e LEFT JOIN anchors a USING (provider, identity, session_key)
+  ), movements AS (
+    SELECT provider, reason, req, inp + outp + reads + writes AS tokens, cost FROM evidence
+    UNION ALL
+    SELECT c.provider, 'unmatched_balance', c.blank_requests, c.blank_tokens, c.change_usd
+    FROM compared c LEFT JOIN verified_groups v USING (day, provider, identity, client)
+    WHERE c.single_loss AND v.day IS NULL
+  )
+  SELECT provider, reason, sum(req) AS requests, sum(tokens) AS tokens,
+         sum(cost)::float8 AS cost FROM movements GROUP BY provider, reason ORDER BY provider, reason`, [zone]);
+  return rows.map((r: Record<string, unknown>) => ({
+    provider: String(r.provider), reason: String(r.reason), requests: num(r.requests), tokens: num(r.tokens), estCostUsd: num(r.cost),
   }));
 }
 
@@ -226,6 +293,17 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   } catch {
     parts.projectRecovery.nestedClaudePreview = null;
   }
+  let retainedSessionPreview: ProjectsDiagnostics["retainedSessionPreview"] = null;
+  if (zone && retainedComparison?.rows.some(row => row.singleProjectLoss?.groups)) {
+    try {
+      retainedSessionPreview = await sql.begin("READ ONLY", async tx => {
+        await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+        return previewRetainedSessions(tx, zone);
+      });
+    } catch {
+      // Keep other diagnostics available when request-level evidence is unavailable.
+    }
+  }
   const iso = (ms: number): string => new Date(ms).toISOString();
 
   const list: UnattributedBucket[] = parts.buckets.slice(0, DIAGNOSTICS_MAX_BUCKETS).map((r) => ({
@@ -256,7 +334,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     })),
     projectRecovery: parts.projectRecovery,
     historyPublication,
-    retainedComparison,
+    retainedComparison, retainedSessionPreview,
     unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
       transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),
