@@ -3,7 +3,7 @@ import { deriveSessionIdentity } from "./historical-ingest.ts";
 import { HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ingest-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
-  isRecovered, KEY_PROOF_TOOLS, resolveSessionProject, SAFE_SESSION_SQL, type RecoveryCategory, type SessionEvidence, type SessionRecordEvidence,
+  CLAUDE_SESSION_SQL, isRecovered, KEY_PROOF_TOOLS, resolveSessionProject, SAFE_SESSION_SQL, type RecoveryCategory, type SessionEvidence, type SessionRecordEvidence,
 } from "./project-recovery.ts";
 import type { ProjectRecoveryDiagnostics } from "./types.ts";
 
@@ -27,7 +27,7 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 2;
+export const PROJECT_RECOVERY_VERSION = 3;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;
@@ -90,14 +90,19 @@ const tokensOf = (a: string): string => `(${a}.input_tokens + ${a}.output_tokens
 const dayExpr = (a: string): string => `to_char(${a}.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
 /**
  * The session id that the row's OWN key names (see `sessionFromHistoricalKey`): the prefix is the row's provider and identity, exactly. Used as
- * `CROSS JOIN LATERAL (SELECT <this> AS d) k`.
+ * `CROSS JOIN LATERAL (SELECT <this> AS rest) k`.
  */
 const derivedKey = (a: string): string =>
   `CASE WHEN ${a}.provider IN (${TOOLS_SQL}) AND ${a}.identity <> '' AND starts_with(${a}.historical_key, 'tr:' || ${a}.provider || ':' || ${a}.identity || ':')
-        THEN NULLIF(split_part(substr(${a}.historical_key, length('tr:' || ${a}.provider || ':' || ${a}.identity || ':') + 1), ':', 1), '') END`;
+        THEN substr(${a}.historical_key, length('tr:' || ${a}.provider || ':' || ${a}.identity || ':') + 1) END`;
 /** The proven session of a row: the derived id when it is well formed and the stored `session_key` is blank or equal to it. */
-const provenSession = (a: string): string =>
-  `CASE WHEN k.d ~ '${SAFE_SESSION_SQL}' AND (COALESCE(btrim(${a}.session_key), '') = '' OR btrim(${a}.session_key) = k.d) THEN k.d END`;
+const provenSession = (a: string): string => {
+  const session = "split_part(k.rest, ':', 1)";
+  return `CASE WHEN strpos(k.rest, ':') BETWEEN 1 AND length(k.rest) - 1
+      AND ${session} ~ CASE WHEN ${a}.provider = 'claude' THEN '${CLAUDE_SESSION_SQL}' ELSE '${SAFE_SESSION_SQL}' END
+      AND (COALESCE(btrim(${a}.session_key), '') = '' OR btrim(${a}.session_key) = ${session}) THEN ${session} END`;
+};
+const codexEvidence = (a: string): string => `(${a}.provider = 'codex' AND COALESCE(${a}.est_cost_usd, 0) = 0 AND ${a}.input_tokens + ${a}.output_tokens > 0)`;
 const WINDOW = "g.ts >= $1::timestamptz AND g.ts < $2::timestamptz";
 const PROV = "gateway_usage_project_recovery_rows";
 
@@ -188,8 +193,9 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   for (const f of files) {
     const ev = out.get(f.session_ref);
     if (ev === undefined) continue;
-    const own = pathsByFile.get(f.id) ?? [];
-    const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths: own.length > 0 ? own : [{ root: f.root, relPath: f.rel_path }] };
+    const own = (pathsByFile.get(f.id) ?? []).filter((path) =>
+      ownIdentity({ identity: null, root: path.root, rel_path: path.relPath, pool: null }));
+    const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths: [{ root: f.root, relPath: f.rel_path }, ...own] };
     (ev.records as SessionRecordEvidence[]).push(record);
     const ref = f.parent_ref?.trim();
     if (ref) (ev.parents as Array<{ project: string | null; cwd: string | null }>).push(...(parentsByRef.get(ref) ?? []));
@@ -225,7 +231,8 @@ interface Ctx {
   compressed: Set<string>;
   progress: { current: { day: string; provider: string; identity: string; sessions: string[] } | null };
 }
-interface Totals { sessions: number; recovered: number; revised: number; minTs: string | null }
+interface Totals { sessions: number; recovered: number; revised: number; minTs: string | null; codexChanged: boolean }
+interface RecoveryWrites { rows: number; minTs: unknown; codexChanged: boolean }
 const noteTs = (t: Totals, ts: unknown): void => {
   const iso = isoOf(ts);
   if (iso !== null && (t.minTs === null || iso < t.minTs)) t.minTs = iso;
@@ -246,7 +253,7 @@ async function readCandidates(tx: SQL, lo: string, hi: string, after: [string, s
   const rows = (await tx.unsafe(
     `SELECT provider, identity, sid FROM (
        SELECT g.provider, g.identity, ${provenSession("g")} AS sid
-       FROM gateway_usage g CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS d) k
+       FROM gateway_usage g CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k
        WHERE g.app = 'historical-ingest' AND ${WINDOW} AND g.historical_key LIKE 'tr:%' AND ${blank("g")} AND ${billable("g")}
        UNION
        SELECT p.provider, p.identity, p.session_key
@@ -267,22 +274,22 @@ async function readCandidates(tx: SQL, lo: string, hi: string, after: [string, s
 async function applyRecovered(
   tx: SQL, lo: string, hi: string,
   list: Array<{ provider: string; identity: string; session: string; label: string; archived: boolean }>,
-): Promise<{ rows: number; minTs: unknown }> {
-  if (list.length === 0) return { rows: 0, minTs: null };
+): Promise<RecoveryWrites> {
+  if (list.length === 0) return { rows: 0, minTs: null, codexChanged: false };
   const out = (await tx.unsafe(
     `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[]) AS x(provider, identity, sid, label, archived)),
      t AS MATERIALIZED (
        SELECT g.ts, g.historical_key, g.provider, g.identity, v.sid, v.label, g.project AS old_project, COALESCE(btrim(g.session_key), '') = '' AS key_recovered
        FROM gateway_usage g
        JOIN v ON v.provider = g.provider AND v.identity = g.identity
-       CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS d) k
+       CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k
        WHERE g.app = 'historical-ingest' AND ${WINDOW} AND g.historical_key LIKE 'tr:%' AND ${blank("g")} AND ${billable("g")}
-         AND k.d = v.sid
+         AND ${provenSession("g")} = v.sid
          AND (btrim(g.session_key) = v.sid OR (COALESCE(btrim(g.session_key), '') = '' AND v.archived))),
      u AS (
        UPDATE gateway_usage g SET project = t.label, session_key = t.sid FROM t
        WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND ${blank("g")}
-       RETURNING g.historical_key, g.ts),
+       RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
      i AS (
        INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, version, written_at)
        SELECT t.historical_key, t.ts, t.provider, t.identity, t.sid, t.label, t.old_project, t.key_recovered, $8::int, now()
@@ -290,10 +297,10 @@ async function applyRecovered(
        ON CONFLICT (historical_key, ts) DO UPDATE SET provider = EXCLUDED.provider, identity = EXCLUDED.identity, session_key = EXCLUDED.session_key,
          label = EXCLUDED.label, previous_project = EXCLUDED.previous_project, key_recovered = EXCLUDED.key_recovered, version = EXCLUDED.version, written_at = EXCLUDED.written_at
        RETURNING ts)
-     SELECT count(*)::int AS changed, min(ts) AS min_ts FROM i`,
+     SELECT (SELECT count(*) FROM i)::int AS changed, min(ts) AS min_ts, bool_or(codex_evidence) AS codex_changed FROM u`,
     [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label), list.map((l) => l.archived), PROJECT_RECOVERY_VERSION],
-  )) as Array<{ changed: number; min_ts: unknown }>;
-  return { rows: num(out[0]?.changed), minTs: out[0]?.min_ts ?? null };
+  )) as Array<{ changed: number; min_ts: unknown; codex_changed: boolean | null }>;
+  return { rows: num(out[0]?.changed), minTs: out[0]?.min_ts ?? null, codexChanged: out[0]?.codex_changed === true };
 }
 
 /**
@@ -303,8 +310,8 @@ async function applyRecovered(
  */
 async function reviseOwn(
   tx: SQL, lo: string, hi: string, list: Array<{ provider: string; identity: string; session: string; label: string }>,
-): Promise<{ rows: number; minTs: unknown }> {
-  if (list.length === 0) return { rows: 0, minTs: null };
+): Promise<RecoveryWrites> {
+  if (list.length === 0) return { rows: 0, minTs: null, codexChanged: false };
   const out = (await tx.unsafe(
     `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[]) AS x(provider, identity, sid, label)),
      t AS MATERIALIZED (
@@ -317,7 +324,7 @@ async function reviseOwn(
        UPDATE gateway_usage g SET project = CASE WHEN t.new_label IS NULL THEN t.previous_project ELSE t.new_label END,
               session_key = CASE WHEN t.new_label IS NULL AND t.key_recovered THEN NULL ELSE g.session_key END
        FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND g.project = t.old_label
-       RETURNING g.historical_key, g.ts),
+       RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
      d AS (
        DELETE FROM ${PROV} p USING t, u
        WHERE p.historical_key = t.historical_key AND p.ts = t.ts AND u.historical_key = t.historical_key AND u.ts = t.ts AND t.new_label IS NULL
@@ -326,10 +333,10 @@ async function reviseOwn(
        UPDATE ${PROV} p SET label = t.new_label, version = $7::int, written_at = now() FROM t, u
        WHERE p.historical_key = t.historical_key AND p.ts = t.ts AND u.historical_key = t.historical_key AND u.ts = t.ts AND t.new_label IS NOT NULL
        RETURNING 1)
-     SELECT (SELECT count(*) FROM u)::int AS changed, (SELECT min(ts) FROM u) AS min_ts`,
+     SELECT count(*)::int AS changed, min(ts) AS min_ts, bool_or(codex_evidence) AS codex_changed FROM u`,
     [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label), PROJECT_RECOVERY_VERSION],
-  )) as Array<{ changed: number; min_ts: unknown }>;
-  return { rows: num(out[0]?.changed), minTs: out[0]?.min_ts ?? null };
+  )) as Array<{ changed: number; min_ts: unknown; codex_changed: boolean | null }>;
+  return { rows: num(out[0]?.changed), minTs: out[0]?.min_ts ?? null, codexChanged: out[0]?.codex_changed === true };
 }
 
 async function writeVerdicts(
@@ -370,7 +377,7 @@ export async function recomputeDayStats(tx: SQL, day: string, compressed: boolea
                 WHEN d.category IS NULL OR d.category = 'recovered' THEN 'pending'
                 ELSE d.category
               END AS category
-       FROM gateway_usage g CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS d) k
+       FROM gateway_usage g CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k
        LEFT JOIN ${PROV} p ON p.historical_key = g.historical_key AND p.ts = g.ts
        LEFT JOIN gateway_usage_project_recovery_days d
          ON d.day = $3::date AND d.provider = g.provider AND d.identity = g.identity AND d.session_key = ${provenSession("g")}
@@ -427,6 +434,7 @@ async function evaluateDay(ctx: Ctx, day: string, resume: [string, string, strin
       // Own rows first (so a moved label is not caught by the blank-row write), then the blank rows.
       const revised = await reviseOwn(tx, lo, hi, revise);
       const recovered = await applyRecovered(tx, lo, hi, apply);
+      totals.codexChanged ||= revised.codexChanged || recovered.codexChanged;
       await writeVerdicts(tx, day, verdicts);
       totals.sessions += slice.length;
       totals.revised += revised.rows;
@@ -536,7 +544,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     const state = await readState(tx);
     let budget = Math.min(maxSessions, state.budget ?? maxSessions);
     const days = Math.max(1, Math.min(configuredDays, budget));
-    const totals: Totals = { sessions: 0, recovered: 0, revised: 0, minTs: null };
+    const totals: Totals = { sessions: 0, recovered: 0, revised: 0, minTs: null, codexChanged: false };
 
     const first = (await tx`
       SELECT min(ts) AS ts FROM gateway_usage WHERE app = 'historical-ingest' AND (historical_key LIKE 'tr:%' OR historical_key LIKE 'hh:%')`) as Array<{ ts: Date | string | null }>;
@@ -581,6 +589,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     }
 
     if (totals.minTs !== null) await rewindProjectsState(tx, totals.minTs);
+    if (totals.codexChanged) await tx`DELETE FROM gateway_usage_historical_history_state`;
     // Work size: back up after a pass that stayed inside its bounds.
     const nextBudget = Math.min(maxSessions, Math.max(1, (state.budget ?? maxSessions) * 2));
     const behind = nextCursor <= today;
@@ -624,11 +633,12 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
          UPDATE gateway_usage g SET project = t.previous_project, session_key = CASE WHEN t.key_recovered THEN NULL ELSE g.session_key END
          FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND g.ts >= $1::timestamptz AND g.ts < $2::timestamptz
            AND g.app = 'historical-ingest' AND g.project = t.label
-         RETURNING g.historical_key, g.ts),
+         RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
        d AS (DELETE FROM ${PROV} p USING t WHERE p.historical_key = t.historical_key AND p.ts = t.ts RETURNING to_char(p.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day)
        SELECT (SELECT count(*) FROM t)::int AS taken, (SELECT count(*) FROM u)::int AS changed, (SELECT min(ts) FROM u) AS min_ts,
+              (SELECT bool_or(codex_evidence) FROM u) AS codex_changed,
               (SELECT array_agg(DISTINCT day) FROM d) AS days`,
-      [lo, hi, limit])) as Array<{ taken: number; changed: number; min_ts: unknown; days: string[] | null }>;
+      [lo, hi, limit])) as Array<{ taken: number; changed: number; min_ts: unknown; codex_changed: boolean | null; days: string[] | null }>;
     const r = out[0]!;
     const days = r.days ?? [];
     if (days.length > 0) {
@@ -638,6 +648,7 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
     }
     const minTs = isoOf(r.min_ts);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
+    if (r.codex_changed === true) await tx`DELETE FROM gateway_usage_historical_history_state`;
     return { reverted: num(r.changed), skippedChanged: num(r.taken) - num(r.changed), more: num(r.taken) >= limit, minTs };
   });
 }

@@ -324,6 +324,23 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(attribute([evidence(row.identity, alias.project, 1_250_000)])).toEqual([null]);
   });
 
+  test("preserves the unlabelled share of a matched account day and conserves cost and tokens", () => {
+    const base = extractHistoricalHistoryEvents([bedrockRow()], new Map());
+    const original = base[0]!;
+    const splits = splitBedrockHistoryByProject(base, [
+      evidence(original.identity, "acme-org/acme-app", 1_000_000),
+      evidence(original.identity, "", 500_004),
+    ]);
+    expect(splits).toHaveLength(2);
+    const blank = splits.find((row) => row.project === null)!;
+    expect(blank.historicalKey).toBe(original.historicalKey);
+    expect(blank.estCostUsd).toBeCloseTo(original.estCostUsd! * 500_004 / 1_500_004, 8);
+    for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
+      expect(sum(splits, (row) => row[field])).toBe(original[field]);
+    }
+    expect(costMicros(splits)).toBe(costMicros(base));
+  });
+
   test("exact evidence is consumed once when registered spellings collide on the same day", () => {
     const rows = [
       bedrockRow({ inputTokens: 100, outputTokens: 0, estCostUsd: 5 }),
@@ -372,6 +389,11 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
   test("the reconcile pass reads unpriced Codex days for the selected Bedrock names", async () => {
     const { sql, texts } = mockSql((text) => {
       if (text.includes("max(h.generation) AS generation")) return [{ source: "host-snapshot-daily", generation: new Date("2026-11-10T00:00:00Z") }];
+      if (text.includes("SELECT h.source, h.generation")) return [{
+        source: "host-snapshot-daily", generation: "2026-11-10T00:00:00Z", provider: "bedrock", identity: "acme-bedrock",
+        day: DAY, zone: "UTC", imported_at: "2026-11-10T00:00:00Z",
+      }];
+      if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
       return [];
     });
     await ingestHistoricalUsageBatch(sql, {});
@@ -379,7 +401,7 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(all).toContain("provider = 'codex'");
     expect(all).toContain("COALESCE(est_cost_usd, 0) = 0");
     expect(all).toContain("identity = ANY(");
-    expect(all).toContain("NULLIF(trim(project), '') IS NOT NULL");
+    expect(all).not.toContain("NULLIF(trim(project), '') IS NOT NULL");
   });
 });
 

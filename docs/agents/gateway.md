@@ -3042,6 +3042,13 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Migration `0073` stores a fingerprint of the Bedrock identity registry with each host-history reconcile. A changed or newly available registry triggers one more reconcile. An unchanged or empty registry does not.
   The importer retries after the file changes or `AIS_HISTORICAL_INGEST_MAX_LINE_BYTES` increases above the attempted limit. The default is 16 MiB.
   Diagnostics report `skippedRecords` for affected archive state groups. Existing state rows have no skip count from earlier imports.
+- *Historical spend follow-up (task 23.552).* Recovery version 3 recognises Claude's archived `parent/agent` session references.
+  The ledger key must still match its provider, account and any stored session reference. A missing reference still requires archive proof.
+  The recovery pass reads the primary archive path and alternate paths that prove the same identity.
+  It rejects conflicts between the recorded project and working folder, and disables learned folders for raw and encoded archive paths.
+  An unpriced Codex project change or rollback invalidates host-history reconciliation in the same transaction.
+  Reconcile version 12 reads the Codex evidence under the historical ingest lock and keeps a separate blank share for a matched Bedrock day.
+  The identity and token tolerance checks still apply to the whole day. The split preserves cost and all token totals.
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is
   the first day with a reported or session-attributed project, and the tabs say "Project data starts on <day>".
 - *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway

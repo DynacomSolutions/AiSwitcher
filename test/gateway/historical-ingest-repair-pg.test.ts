@@ -8,6 +8,7 @@ import {
   type HistoricalIngestOptions,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
@@ -92,7 +93,9 @@ if (!url && process.env.CI && !optOut) {
       for (const table of [
         "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily",
         "gateway_usage_historical_history_state", "gateway_usage_historical_file_state", "gateway_usage_historical_session_state",
-        "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part",
+        "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part", "ais_session_path",
+        "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows",
+        "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
       ]) {
         await db.unsafe(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
       }
@@ -102,7 +105,7 @@ if (!url && process.env.CI && !optOut) {
     }
   }
 
-  test("reconcile version 11 replaces wrongly attributed Bedrock slices and preserves the ledger totals", async () => {
+  test("a newer reconcile replaces wrongly attributed Bedrock slices and preserves the ledger totals", async () => {
     await withIngestTables(async (db) => {
       const ts = "2026-10-09T12:00:00.000Z";
       const generation = "2026-10-12T00:00:00.000Z";
@@ -152,6 +155,37 @@ if (!url && process.env.CI && !optOut) {
         { rolled_through: "2026-10-09", complete: false },
       ]);
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+    });
+  });
+
+  test("Codex project recovery and rollback invalidate unchanged Bedrock history and preserve its totals", async () => {
+    await withIngestTables(async (db) => {
+      const ts = "2026-09-10T12:00:00.000Z";
+      const identity = "fixture-bedrock";
+      const session = "fixture-session";
+      const project = "acme-org/acme-app";
+      await db`
+        INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', '2026-09-12', 'bedrock', ${identity}, '2026-09-10', 100, 5, 'UTC')`;
+      await db.begin((tx) => insertEventsInTx(tx as unknown as SQL, [{
+        ...event(ts, `tr:codex:${identity}:${session}:1`, null),
+        provider: "codex", identity, sessionKey: session, inputTokens: 100, outputTokens: 0, estCostUsd: 0,
+      }]));
+      await db`
+        INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, cwd, head_sha256)
+        VALUES ('node-fixture', '/srv/fixture-root', 'fixture-session.jsonl', 'codex', 'fixture', ${identity}, ${session},
+                '/srv/repositories/acme-org/acme-app', 'fixture-head')`;
+      const summary = () => db`
+        SELECT project, input_tokens::int AS tokens, est_cost_usd AS cost FROM gateway_usage WHERE provider = 'bedrock'`;
+      await ingestHistoricalUsageBatch(db);
+      expect(await summary()).toEqual([{ project: null, tokens: 100, cost: 5 }]);
+      expect((await recoverHistoricalProjects(db, { now: new Date(ts) })).rowsRecovered).toBe(1);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(1);
+      expect(await summary()).toEqual([{ project, tokens: 100, cost: 5 }]);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+      expect((await rollbackRecoveredProjects(db)).reverted).toBe(1);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(1);
+      expect(await summary()).toEqual([{ project: null, tokens: 100, cost: 5 }]);
     });
   });
 

@@ -29,6 +29,7 @@ if (!url && process.env.CI && !optOut) {
   const TABLES = [
     "gateway_apps", "gateway_usage", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file", "ais_session_path",
     "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
+    "gateway_usage_historical_history_state",
   ];
   const open = async (): Promise<SQL> => {
     if (db) return db;
@@ -104,6 +105,35 @@ if (!url && process.env.CI && !optOut) {
   };
 
   describe("historical project recovery (database)", () => {
+    test("recovers a Claude subagent from its primary archive path with an alternate path present", async () => {
+      const d = await open();
+      await reset(d);
+      const session = "parent-fixture/agent-fixture";
+      const ts = "2026-06-02T10:00:00Z";
+      await addSession(d, { ref: "known-fixture", cwd: repo() });
+      await addSession(d, { ref: session, parent: "parent-fixture" });
+      await d`
+        UPDATE ais_session_file SET rel_path = ${`claude/${ACCT}/projects/-srv-repositories-${ORG}-${REPO}/parent-fixture/subagents/agent-agent-fixture.jsonl`}
+        WHERE session_ref = ${session}`;
+      await d`
+        INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+        SELECT id, 'node-fixture', '/srv/fixture-root',
+          ${`claude/other-fixture/projects/-srv-repositories-${ORG}-${OTHER}/parent-fixture/subagents/agent-agent-fixture.jsonl`}, 'fixture'
+        FROM ais_session_file WHERE session_ref = ${session}`;
+      await addSession(d, { ref: "other-known-fixture", cwd: repo(OTHER) });
+      await addRow(d, { ts, session, keyless: true });
+      await addRow(d, { ts, session, identity: "other-fixture" });
+      await addRow(d, { ts, session: "mismatched-fixture", key: `tr:claude:${ACCT}:${session}:mismatch` });
+      const before = await totals(d);
+      const result = await catchUp(d);
+      expect(result.rowsRecovered).toBe(1);
+      expect(await totals(d)).toEqual(before);
+      const attributed = (await d`SELECT project, session_key FROM gateway_usage WHERE project IS NOT NULL`) as Array<{ project: string; session_key: string }>;
+      expect(attributed).toEqual([
+        { project: LABEL, session_key: session },
+      ]);
+    });
+
     test("recovers proven matches, keeps everything else blank, conserves totals, reconciles and is idempotent", async () => {
       const d = await open();
       await reset(d);

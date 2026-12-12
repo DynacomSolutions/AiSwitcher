@@ -802,7 +802,7 @@ export interface HistoricalTranscriptTotal {
 }
 
 /**
- * One day of an unpriced, project-labelled Codex transcript identity (`tr:` rows with a zero cost and a project), summed over
+ * One day of an unpriced Codex transcript identity (`tr:` rows with a zero or missing cost), summed over
  * `input + output` tokens per project. It is the evidence that attributes a Bedrock host-history day (`hh:bedrock:...`) to projects.
  */
 export interface UnpricedProjectDayTotal {
@@ -815,7 +815,7 @@ export interface UnpricedProjectDayTotal {
 }
 
 export interface ExtractHistoricalHistoryOptions {
-  /** Unpriced Codex transcript days that carry a project; used to split unattributed Bedrock host history (`splitBedrockHistoryByProject`). */
+  /** Unpriced Codex transcript days, including the blank share, for splitting Bedrock history. */
   unpricedProjectDays?: readonly UnpricedProjectDayTotal[];
   bedrockIdentities?: readonly BedrockIdentityNames[];
   /** Already-ingested transcript (`tr:...`) totals to deduct so transcripts keep project attribution without double-counting. */
@@ -1497,9 +1497,9 @@ export function splitBedrockHistoryByProject(
   // day -> identity -> project -> tokens
   const byDay = new Map<string, Map<string, Map<string, number>>>();
   for (const row of evidence) {
-    const project = validProjectLabel(row.project);
+    const project = validProjectLabel(row.project) ?? "";
     const tokens = nonNegInt(row.tokens);
-    if (!project || tokens <= 0) continue;
+    if (tokens <= 0) continue;
     const days = byDay.get(row.day) ?? new Map<string, Map<string, number>>();
     const projects = days.get(row.identity) ?? new Map<string, number>();
     projects.set(project, (projects.get(project) ?? 0) + tokens);
@@ -1541,7 +1541,7 @@ export function splitBedrockHistoryByProject(
       const aliases = [...evidenceForDay].filter(([candidate]) => owners.get(candidate) === owner);
       if (aliases.length === 1) projects = aliases[0]![1];
     }
-    if (!projects) continue;
+    if (!projects || (projects.size === 1 && projects.has(""))) continue;
     let candidateTokens = 0;
     for (const tokens of projects.values()) candidateTokens += tokens;
     if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) > BEDROCK_SPLIT_TOKEN_TOLERANCE) continue;
@@ -1560,13 +1560,13 @@ export function splitBedrockHistoryByProject(
       shares.forEach(([project], i) => {
         const slice: HistoricalUsageEvent = {
           ...e,
-          project,
+          project: project || null,
           inputTokens: parts.input[i]!,
           outputTokens: parts.output[i]!,
           cacheReadTokens: parts.cacheRead[i]!,
           cacheWriteTokens: parts.cacheWrite[i]!,
           estCostUsd: parts.cost === null ? null : parts.cost[i]!,
-          historicalKey: `${e.historicalKey}:p:${project}`,
+          historicalKey: project ? `${e.historicalKey}:p:${project}` : e.historicalKey,
         };
         const empty = slice.inputTokens + slice.outputTokens + slice.cacheReadTokens + slice.cacheWriteTokens <= 0 && (slice.estCostUsd ?? 0) <= 0;
         if (!empty) slices.push(slice);

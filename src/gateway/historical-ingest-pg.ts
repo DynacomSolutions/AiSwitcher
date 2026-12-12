@@ -38,7 +38,7 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 11;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 12;
 /**
  * Version of the project attribution a session-archive file got, stored in
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
@@ -472,13 +472,10 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
  * (`est_cost_usd IS NULL`) or a zero price holds spend that only the host history reports, so it never covers a host cost.
  */
 async function loadTranscriptCoverage(
-  sql: SQL,
-  statementMs: number,
+  tx: SQL,
   zone: string,
 ): Promise<HistoricalTranscriptTotal[]> {
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
+  const rows = (await tx`
       SELECT provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day,
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -493,7 +490,6 @@ async function loadTranscriptCoverage(
       WHERE app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
-  });
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
     const provider = canonicalGatewayProvider(String(r.provider ?? ""));
@@ -539,13 +535,12 @@ export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClien
 }
 
 /**
- * Unpriced Codex transcript days that carry a project, for Bedrock identities: the evidence that
+ * Unpriced Codex transcript days, for Bedrock identities: the evidence that
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
-async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
+async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
+  if (names.length === 0) return [];
+  const rows = (await tx`
       SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, lower(trim(project)) AS project,
         COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
       FROM gateway_usage
@@ -553,14 +548,12 @@ async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: stri
         AND historical_key LIKE 'tr:%'
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
-        AND NULLIF(trim(project), '') IS NOT NULL
         AND identity = ANY(${names}::text[])
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
-  });
   const out: UnpricedProjectDayTotal[] = [];
   for (const r of rows) {
-    if (!r.day || !r.project) continue;
-    out.push({ identity: String(r.identity ?? ""), day: String(r.day), project: String(r.project), tokens: Number(r.tokens ?? 0) });
+    if (!r.day) continue;
+    out.push({ identity: String(r.identity ?? ""), day: String(r.day), project: String(r.project ?? ""), tokens: Number(r.tokens ?? 0) });
   }
   return out;
 }
@@ -659,32 +652,32 @@ async function reconcileHistoryPass(
   }));
 
   const historyZone = mapped[0]?.zone || "UTC";
-  const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
   const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
   const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
   const bedrockNames = new Set([
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
   ]);
-  const unpricedProjectDays = await loadUnpricedProjectDays(sql, statementMs, historyZone, [...bedrockNames]);
 
   const liveFirstDayByKey = new Map<string, string>();
   for (const [k, ms] of liveCutoffs) {
     liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
   }
-  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
-    transcriptTotals,
-    unpricedProjectDays,
-    bedrockIdentities,
-    liveFirstMsByKey: liveCutoffs,
-    poolLiveFirstMsByProvider: poolLiveCutoffs,
-  });
-
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
+    // Keep transcript evidence and its watermark under the same lock as recovery and rollback.
+    const transcriptTotals = await loadTranscriptCoverage(tx, historyZone);
+    const unpricedProjectDays = await loadUnpricedProjectDays(tx, historyZone, [...bedrockNames]);
+    const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
+      transcriptTotals,
+      unpricedProjectDays,
+      bedrockIdentities,
+      liveFirstMsByKey: liveCutoffs,
+      poolLiveFirstMsByProvider: poolLiveCutoffs,
+    });
     const prev = (await tx`
       SELECT min(ts) AS min_ts
       FROM gateway_usage
