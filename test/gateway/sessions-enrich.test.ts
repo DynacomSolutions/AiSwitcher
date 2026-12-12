@@ -388,6 +388,33 @@ describe("enrichment loop", () => {
     expect(file.fields).toMatchObject({ title: "Rename the helper", project: "example-org/example-repo", messageCount: 2 });
   });
 
+  test("a renamed Codex rollout retains only the canonical remote project in its incremental index", async () => {
+    const { store, objects, enricher } = setup();
+    const rel = "archived_sessions/renamed.jsonl";
+    const cwd = "/srv/short-checkout";
+    const repository_url = "https://example.com/Fixture-Org/Fixture-Repo.git";
+    const header = JSON.stringify({ type: "session_meta", payload: { id: "fixture-native-id", cwd, git: { repository_url } } });
+    const turn = JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "First prompt" }] } });
+    const first = await storeParts(objects, keys.recipient, "remote", [header], 1);
+    const file = store.add("codex", rel, first);
+    await enricher.runOnce();
+    file.parts.push(...await storeParts(objects, keys.recipient, "remote", [turn], 1, 0, first[0]!.endOffset));
+    await enricher.runOnce();
+    expect(file.fields).toMatchObject({ cwd, sessionRef: "fixture-native-id", project: "fixture-org/fixture-repo", messageCount: 1 });
+    expect(JSON.stringify(file.scanState)).not.toContain(repository_url);
+
+    const conflicts = [
+      { id: "fixture-native-id", session_id: "fixture-other-id", cwd, git: { repository_url } },
+      { id: "fixture-native-id", cwd, git: { repository_url, url: "https://example.com/fixture-org/other" } },
+    ];
+    for (const payload of conflicts) {
+      expect(wholePass("codex", rel, [JSON.stringify({ type: "session_meta", payload })]).fields.project).toBeNull();
+    }
+    const canonical = { id: "fixture-native-id", cwd: "C:\\work\\repositories\\Fixture-Org\\Fixture-Repo", git: { repository_url } };
+    expect(wholePass("codex", rel, [JSON.stringify({ type: "session_meta", payload: canonical })]).fields)
+      .toMatchObject({ cwd: canonical.cwd, project: "fixture-org/fixture-repo" });
+  });
+
   test("start runs the loop until stop, and stop waits for the pass", async () => {
     const { store, objects, make } = setup();
     const lines = claudeLines(4);

@@ -2,6 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import type { HistoricalUsageEvent } from "../../src/gateway/historical-ingest.ts";
 import {
+  ARCHIVED_PROJECT_METADATA_VERSION,
+  backfillTranscriptDetectedProjects,
   bedrockRegistryFingerprint,
   HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
   ingestHistoricalUsageBatch,
@@ -20,7 +22,7 @@ import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipp
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
 import { authoriseHistoricalWriter, rollbackHistoricalRepair } from "../../src/gateway/historical-ledger-pg.ts";
 import { type UsageHistoryRow } from "../../src/gateway/types.ts";
-import { recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
+import { PROJECT_RECOVERY_VERSION, recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -344,6 +346,7 @@ if (!url && process.env.CI && !optOut) {
   async function setupCodexArchives(db: SQL, tokens: number, opts: {
     identity?: string;
     nativeRef?: string;
+    splitSession?: boolean;
     projectMeta?: Record<string, unknown>;
   } = {}) {
     const { identity: ageIdentity, recipient } = await makeKeys();
@@ -378,16 +381,24 @@ if (!url && process.env.CI && !optOut) {
       (node, root, rel_path, kind, origin, session_ref, committed_bytes, head_sha256)
       VALUES ('fixture-node', 'fixture-root', ${relative}, 'codex', 'fixture', ${opts.nativeRef ?? indexed.fields.sessionRef}, ${plain.length}, ${checksum})
       RETURNING id`;
-    await db`INSERT INTO ais_session_part
-      (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
-      VALUES (${session!.id}, 0, ${plain.length}, ${plain.length}, ${stored.length}, 3, ${checksum}, ${key})`;
+    const split = plain.indexOf(10) + 1;
+    const ranges = opts.splitSession ? [[0, split], [split, plain.length]] as const : [[0, plain.length]] as const;
+    for (const [start, end] of ranges) {
+      const bytes = plain.subarray(start, end);
+      const part = opts.splitSession ? (await sealPart(bytes, recipient)).stored : stored;
+      const partKey = opts.splitSession ? `synthetic-session-part-${start}` : key;
+      objects.objects.set(partKey, part);
+      await db`INSERT INTO ais_session_part
+        (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
+        VALUES (${session!.id}, ${start}, ${end}, ${bytes.length}, ${part.length}, ${bytes.toString().split("\n").length - 1}, ${sha(bytes)}, ${partKey})`;
+    }
     expect<unknown>(await db`SELECT session_ref FROM ais_session_file`).toEqual([{ session_ref: opts.nativeRef ?? codexId }]);
     const originals = () => db`
       SELECT t.session_id, t.rel_path, p.sha256, p.object_key, s.session_ref, q.plain_sha256
       FROM ais_transcript_file t JOIN ais_transcript_part p ON p.file_id = t.id
-      JOIN ais_session_file s ON s.rel_path = t.rel_path JOIN ais_session_part q ON q.file_id = s.id`;
+      JOIN ais_session_file s ON s.rel_path = t.rel_path JOIN ais_session_part q ON q.file_id = s.id ORDER BY p.start_offset, q.start_offset`;
     return {
-      identity, originals, objects, stored, key,
+      identity, originals, objects, stored, key, plain, recipient,
       transcript: { archive: { ageIdentity, objects: { get: (k: string) => objects.read(k) } } },
       session: { sessionsArchive: { ageIdentity, parts: objects } },
     };
@@ -442,6 +453,148 @@ if (!url && process.env.CI && !optOut) {
       expect(files.objects.objects.get(files.key)).toEqual(files.stored);
     });
   });
+
+  for (const splitSession of [false, true]) for (const first of ["session", "transcript"] as const) {
+    test(`identical Codex archive bytes count once despite a mismatched header (${first} first, split=${splitSession})`, async () => {
+      await withIngestTables(async (db) => {
+        const nativeRef = "synthetic-native-id";
+        const files = await setupCodexArchives(db, 30, { nativeRef, splitSession });
+        const originals = await files.originals();
+        const second = first === "session" ? "transcript" : "session";
+        expect((await ingestHistoricalUsageBatch(db, files[first])).eventsInserted).toBe(1);
+        await db`UPDATE gateway_usage SET project = 'fixture-org/kept'`;
+        const prior = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g`;
+        expect((await ingestHistoricalUsageBatch(db, files[second])).eventsInserted).toBe(0);
+        await db`UPDATE gateway_usage_historical_file_state SET shipped_bytes = 0`;
+        await db`UPDATE gateway_usage_historical_session_state SET committed_bytes = 0`;
+        expect(await ingestHistoricalUsageBatch(db, { ...files.transcript, ...files.session })).toMatchObject({
+          filesProcessed: 2, eventsInserted: 0, skipped: false,
+        });
+        expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g`).toEqual(prior);
+        expect<unknown>(await db`SELECT sum(input_tokens)::int AS tokens FROM gateway_usage WHERE historical_active`).toEqual([{ tokens: 30 }]);
+        expect(await files.originals()).toEqual(originals);
+        expect(files.objects.objects.get(files.key)).toEqual(files.stored);
+      }, true);
+    }, 30_000);
+  }
+
+  test("separate Codex sessions with equal usage and a mismatched header retain both events", async () => {
+    await withIngestTables(async (db) => {
+      const files = await setupCodexArchives(db, 30, { nativeRef: "synthetic-native-id" });
+      const separate = Buffer.from(files.plain.toString().replace("23:00:00+07:00", "16:00:00+00:00"));
+      expect(separate.length).toBe(files.plain.length);
+      expect(sha(separate)).not.toBe(sha(files.plain));
+      const { stored } = await sealPart(separate, files.recipient);
+      const key = "synthetic-separate-part";
+      files.objects.objects.set(key, stored);
+      await db`UPDATE ais_session_file SET committed_bytes = ${separate.length}, head_sha256 = ${sha(separate)}`;
+      await db`UPDATE ais_session_part SET end_offset = ${separate.length}, plain_bytes = ${separate.length},
+        plain_sha256 = ${sha(separate)}, object_bytes = ${stored.length}, object_key = ${key}`;
+      expect((await ingestHistoricalUsageBatch(db, files.session)).eventsInserted).toBe(1);
+      expect((await ingestHistoricalUsageBatch(db, files.transcript)).eventsInserted).toBe(1);
+      expect<unknown>(await db`SELECT session_key, input_tokens::int FROM gateway_usage WHERE historical_active ORDER BY session_key`).toEqual([
+        { session_key: codexId, input_tokens: 30 }, { session_key: "synthetic-native-id", input_tokens: 30 },
+      ]);
+    }, true);
+  }, 30_000);
+
+  test("identical Codex bytes in different accounts retain both events", async () => {
+    await withIngestTables(async (db) => {
+      const files = await setupCodexArchives(db, 30, { nativeRef: "synthetic-native-id" });
+      await db`UPDATE ais_session_file SET identity = 'other-fixture'`;
+      expect((await ingestHistoricalUsageBatch(db, files.session)).eventsInserted).toBe(1);
+      expect((await ingestHistoricalUsageBatch(db, files.transcript)).eventsInserted).toBe(1);
+      expect<unknown>(await db`SELECT identity, input_tokens::int FROM gateway_usage WHERE historical_active ORDER BY identity`).toEqual([
+        { identity: "other-fixture", input_tokens: 30 }, { identity: files.identity, input_tokens: 30 },
+      ]);
+    }, true);
+  }, 30_000);
+
+  for (const kind of ["transcript", "session"] as const) {
+    test(`a stale ${kind} generation cannot publish after a newer worker commits`, async () => {
+      await withIngestTables(async (db, other) => {
+        const files = await setupCodexArchives(db, 30);
+        const store = new PgGatewayStore(url!, { sql: db });
+        await store.upsertUsageHistory([snapshot({
+          provider: "codex", identity: files.identity, inputTokens: 100, outputTokens: 0,
+          cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.000175,
+        })]);
+        expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(1);
+        const newer = Buffer.from(files.plain.toString().replace("23:00:00", "23:01:00"));
+        const { stored, storedSha256 } = await sealPart(newer, files.recipient);
+        const digest = sha(newer);
+        const key = "synthetic-newer-part";
+        files.objects.objects.set(key, stored);
+
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const originalRead = files.objects.read.bind(files.objects);
+        files.objects.read = async (partKey) => {
+          if (partKey === files.key) {
+            entered.resolve();
+            await resume.promise;
+          }
+          return originalRead(partKey);
+        };
+        const old = ingestHistoricalUsageBatch(db, files[kind]);
+        try {
+          await Promise.race([entered.promise, old.then(() => { throw new Error("the old worker did not read its archive"); })]);
+          if (kind === "transcript") {
+            await other.begin(async (tx) => {
+              await tx`UPDATE ais_transcript_file SET diverged_at = now() WHERE generation = 0`;
+              const [file] = await tx`INSERT INTO ais_transcript_file
+                (node, tool, identity, project_key, session_id, generation, rel_path, shipped_bytes)
+                SELECT node, tool, identity, project_key, session_id, 1, rel_path, ${newer.length}
+                FROM ais_transcript_file WHERE generation = 0 RETURNING id`;
+              await tx`INSERT INTO ais_transcript_part
+                (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len,
+                 object_key, encrypted, stored_sha256)
+                VALUES (${file!.id}, 0, ${newer.length}, ${newer.length}, ${stored.length}, 3, ${digest}, ${digest}, ${newer.length},
+                 ${key}, true, ${storedSha256})`;
+            });
+          } else {
+            await other.begin(async (tx) => {
+              const [file] = await tx`INSERT INTO ais_session_file
+                (node, root, rel_path, kind, origin, session_ref, generation, committed_bytes, head_sha256)
+                SELECT node, root, rel_path, kind, origin, session_ref, 1, ${newer.length}, ${digest}
+                FROM ais_session_file WHERE generation = 0 RETURNING id`;
+              await tx`INSERT INTO ais_session_part
+                (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
+                VALUES (${file!.id}, 0, ${newer.length}, ${newer.length}, ${stored.length}, 3, ${digest}, ${key})`;
+            });
+          }
+          expect(await ingestHistoricalUsageBatch(other, files[kind])).toMatchObject({ eventsInserted: 1, skipped: false });
+          const checkpoint = kind === "session" ? "gateway_usage_historical_session_state" : "gateway_usage_historical_file_state";
+          const readCheckpoint = () => other`SELECT to_jsonb(s)::text AS row FROM ${other(checkpoint)} s`;
+          const current = await readCheckpoint();
+          const readLedger = () => other`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY historical_key, ts`;
+          const readRepairs = () => other`SELECT to_jsonb(r)::text AS row FROM gateway_usage_history_repairs r ORDER BY id`;
+          const readAudit = () => other`SELECT to_jsonb(a)::text AS row FROM gateway_usage_historical_audit a ORDER BY id`;
+          const ledger = await readLedger();
+          const repairs = await readRepairs();
+          const audit = await readAudit();
+          expect(current).toHaveLength(1);
+          expect<unknown>(await other`SELECT ts, input_tokens::int FROM gateway_usage WHERE historical_key LIKE 'tr:%'`).toEqual([
+            { ts: new Date("2026-10-09T16:01:00Z"), input_tokens: 30 },
+          ]);
+          expect<unknown>(await other`SELECT sum(input_tokens)::int AS tokens FROM gateway_usage WHERE historical_active`).toEqual([{ tokens: 100 }]);
+          resume.resolve();
+          expect(await old).toMatchObject({ eventsInserted: 0, historyEventsInserted: 0, skipped: true });
+          expect(await readCheckpoint()).toEqual(current);
+          expect(await readLedger()).toEqual(ledger);
+          expect(await readRepairs()).toEqual(repairs);
+          expect(await readAudit()).toEqual(audit);
+          await other`UPDATE ${other(checkpoint)} SET generation = -1`;
+          expect(await ingestHistoricalUsageBatch(db, files[kind])).toMatchObject({ filesProcessed: 1, eventsInserted: 0, skipped: false });
+          expect<unknown>(await other`SELECT generation FROM ${other(checkpoint)}`).toEqual([{ generation: 1 }]);
+          expect(await readLedger()).toEqual(ledger);
+        } finally {
+          resume.resolve();
+          await old;
+        }
+      }, true);
+    }, 30_000);
+  }
 
   for (const kind of ["transcript", "session"] as const) {
     test(`Codex ${kind} archive ignores live cutoffs from other accounts and providers`, async () => {
@@ -672,7 +825,7 @@ if (!url && process.env.CI && !optOut) {
         const [file] = archiveKind === "transcript"
           ? await db`
               INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, metadata_version)
-              VALUES ('fixture-node', 'codex', 'fixtures-account', '_', ${session}, 'session.jsonl', ${total.length}, ${TRANSCRIPT_METADATA_VERSION})
+              VALUES ('fixture-node', 'codex', 'fixtures-account', '_', ${session}, 'session.jsonl', ${total.length}, ${ARCHIVED_PROJECT_METADATA_VERSION})
               RETURNING id`
           : await db`
               INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, committed_bytes, head_sha256)
@@ -959,4 +1112,181 @@ if (!url && process.env.CI && !optOut) {
       expect(await db`SELECT 1 FROM gateway_usage_historical_history_state`).toHaveLength(1);
     }, true);
   });
+  test("completed transcript-only import recovers blank projects once from the archived Claude key", async () => {
+    await withIngestTables(async (db) => {
+      const ts = new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const day = ts.slice(0, 10);
+      const today = new Date().toISOString().slice(0, 10);
+      const session = "fixture-claude-completed";
+      const identity = "fixture-claude-account";
+      const project = "fixture-org/fixture-repo";
+      const manual = "fixture-org/manual";
+      const key = (index: number) => `tr:claude:${identity}:${session}:${index}`;
+
+      await db`
+        INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, created_at, default_project)
+        VALUES ('fixture-app', 'fixture-owner', 'fixture', 'claude', 'anthropic', '{}'::jsonb, 'active', now(), ${project})`;
+      const [file] = await db`
+        INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, first_event_at, metadata_version)
+        VALUES ('fixture-node', 'claude', ${identity}, '-srv-repositories-fixture-org-fixture-repo', ${session}, 'fixture.jsonl', 128, ${ts}, ${TRANSCRIPT_METADATA_VERSION})
+        RETURNING id`;
+      await db`
+        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, status, line_limit_bytes)
+        VALUES (${file!.id}, 0, 128, 2, 'done', 1024)`;
+      await db.begin(async (tx) => {
+        await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
+        await tx`
+          INSERT INTO gateway_usage_project_recovery_state (id, version, done_through, sweep_day, sweep_at)
+          VALUES (1, ${PROJECT_RECOVERY_VERSION}, ${today}::date + 1, ${today}, now())`;
+        await tx`SELECT set_config('ais.history_writer', ${String(HISTORICAL_HISTORY_RECONCILE_VERSION)}, true)`;
+        await insertEventsInTx(tx, [
+          { ...event(ts, key(0), null), identity, sessionKey: session },
+          { ...event(ts, key(1), manual, 25, 0.75), identity, sessionKey: session },
+        ]);
+      });
+      await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', ${today}, true)`;
+      await db`
+        INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, detected_project, metadata_version)
+        VALUES ('fixture-node', 'claude', ${identity}, '-srv-repositories-fixture-org-fixture-repo', 'fixture-other-session',
+                'prior.jsonl', 128, ${manual}, ${ARCHIVED_PROJECT_METADATA_VERSION + 1})`;
+      await db`
+        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, status, line_limit_bytes)
+        SELECT id, generation, shipped_bytes, 0, 'done', 1024 FROM ais_transcript_file WHERE rel_path = 'prior.jsonl'`;
+
+      const readRows = () => db<Array<{
+        historical_key: string; project: string | null; input_tokens: string; output_tokens: string;
+        cache_read_tokens: string; cache_write_tokens: string; est_cost_usd: number | null;
+      }>>`
+        SELECT historical_key, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
+        FROM gateway_usage ORDER BY historical_key`;
+      const before = await readRows();
+      const { identity: ageIdentity } = await makeKeys();
+      const objects = new FakeObjects();
+      const options = { recoverProjects: true, archive: { ageIdentity, objects: { get: (name: string) => objects.read(name) } } };
+      expect(await ingestHistoricalUsageBatch(db, options)).toMatchObject({
+        filesProcessed: 0, eventsInserted: 0, detectedProjectsBackfilled: 1, projectRowsRecovered: 1, behind: false,
+      });
+      const after = before.map((row, i) => i === 0 ? { ...row, project } : row);
+      expect(await readRows()).toEqual(after);
+      expect(await db<Array<{ detected_project: string | null; metadata_version: number }>>`
+        SELECT detected_project, metadata_version FROM ais_transcript_file ORDER BY rel_path`).toEqual([
+        { detected_project: project, metadata_version: ARCHIVED_PROJECT_METADATA_VERSION },
+        { detected_project: manual, metadata_version: ARCHIVED_PROJECT_METADATA_VERSION + 1 },
+      ]);
+      expect(await db<Array<{ historical_key: string; label: string; previous_project: string | null }>>`
+        SELECT historical_key, label, previous_project FROM gateway_usage_project_recovery_rows`).toEqual([
+        { historical_key: key(0), label: project, previous_project: null },
+      ]);
+      expect(await db<Array<{ rolled_through: string; complete: boolean }>>`
+        SELECT rolled_through::text, complete FROM gateway_usage_projects_state`).toEqual([
+        { rolled_through: day, complete: false },
+      ]);
+
+      const provenance = await db`SELECT * FROM gateway_usage_project_recovery_rows`;
+      const importState = await db`SELECT * FROM gateway_usage_historical_file_state`;
+      expect(await ingestHistoricalUsageBatch(db, options)).toMatchObject({
+        filesProcessed: 0, eventsInserted: 0, projectRowsRecovered: 0, behind: false,
+      });
+      expect(await readRows()).toEqual(after);
+      expect(await db`SELECT * FROM gateway_usage_project_recovery_rows`).toEqual(provenance);
+      expect(await db`SELECT * FROM gateway_usage_historical_file_state`).toEqual(importState);
+      expect(objects.reads).toEqual([]);
+    });
+  });
+
+  test("incomplete Claude evidence retries without blocking a complete blank file", async () => {
+    await withIngestTables(async (db) => {
+      const { identity: ageIdentity, recipient } = await makeKeys();
+      const session = "fixture-native-claude";
+      const dated = new Date(Date.now() - 3 * 86_400_000);
+      const projectFor = (identity: string) => `fixture-org/${identity}-repo`;
+      const manual = "fixture-org/manual";
+      const fixtures = ["missing", "gap", "oversized", "blank"] as const;
+      const files = [];
+      const objects = new Map<string, Uint8Array>();
+      const reads: string[] = [];
+      const archive = { ageIdentity, objects: { get: async (key: string) => {
+        reads.push(key);
+        return objects.get(key);
+      } } };
+
+      for (const [i, fixture] of fixtures.entries()) {
+        const ts = new Date(dated.getTime() - i * 60_000).toISOString();
+        const body = JSON.stringify({ type: "assistant", timestamp: ts, cwd: `/srv/repositories/${projectFor(fixture)}` });
+        const prefix = fixture === "blank" ? "{}" : body;
+        const suffix = fixture === "oversized" ? JSON.stringify({ padding: "界".repeat(400) }) : "{}";
+        const buffers = [Buffer.from(prefix + "\n"), Buffer.from(suffix + "\n")];
+        const [file] = await db`
+          INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, first_event_at, metadata_version)
+          VALUES ('fixture-node', 'claude', ${fixture}, '_', ${session}, ${fixture},
+                  ${buffers[0]!.length + buffers[1]!.length}, ${ts}, 6)
+          RETURNING id`;
+        const key = (part: number) => `tr:claude:${fixture}:${session}:${part}`;
+        await db.begin(async (tx) => {
+          await authoriseHistoricalWriter(tx);
+          return insertEventsInTx(tx, [
+          { ...event(ts, key(0), null, 100 + i, 0.125), identity: fixture, sessionKey: session },
+          { ...event(ts, key(1), manual, 200 + i, 0.25), identity: fixture, sessionKey: session },
+          ]);
+        });
+        let restore = async () => {};
+        for (const [part, plain] of buffers.entries()) {
+          const start = part === 0 ? 0 : buffers[0]!.length;
+          const name = `${fixture}/${part}`;
+          const { stored, storedSha256 } = await sealPart(plain, recipient);
+          const addPart = async () => {
+            await db`
+              INSERT INTO ais_transcript_part (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len, object_key, encrypted, stored_sha256)
+              VALUES (${file!.id}, ${start}, ${start + plain.length}, ${plain.length}, ${stored.length}, 1,
+                      ${sha(plain)}, ${sha(plain)}, ${plain.length}, ${name}, true, ${storedSha256})`;
+          };
+          if (fixture === "gap" && part === 0) restore = addPart;
+          else await addPart();
+          if (fixture === "missing" && part === 1) restore = async () => { objects.set(name, stored); };
+          else objects.set(name, stored);
+        }
+        files.push({ id: file!.id, restore });
+      }
+
+      const rows = () => db<Array<{ identity: string; project: string | null }>>`
+        SELECT identity, historical_key, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
+        FROM gateway_usage ORDER BY historical_key`;
+      const metadata = () => db`
+        SELECT identity, detected_project, metadata_version FROM ais_transcript_file ORDER BY first_event_at DESC`;
+      const before = await rows();
+      const run = (maxLineBytes: number) => backfillTranscriptDetectedProjects(db, archive, { maxLineBytes, maxFiles: 1 });
+      for (const [i, fixture] of fixtures.entries()) {
+        expect(await run(1024)).toMatchObject({ filesScanned: 1, projectsBackfilled: 0, behind: i < 3 });
+        expect((await metadata())[i]).toEqual({
+          identity: fixture, detected_project: null, metadata_version: fixture === "blank" ? ARCHIVED_PROJECT_METADATA_VERSION : 6,
+        });
+      }
+      expect(await run(1024)).toMatchObject({ filesScanned: 0, behind: false });
+      expect(await rows()).toEqual(before);
+      const beforeReads = [...reads];
+      expect(await run(1024)).toMatchObject({ filesScanned: 0, behind: false });
+      expect(reads).toEqual(beforeReads);
+
+      for (const file of files.slice(0, 2)) {
+        await file.restore();
+        await db`UPDATE ais_transcript_file SET project_scan_retry_after = now() WHERE id = ${file.id}`;
+        expect(await run(1024)).toMatchObject({ filesScanned: 1, projectsBackfilled: 1 });
+      }
+      expect(await run(2048)).toMatchObject({ filesScanned: 1, projectsBackfilled: 1, behind: false });
+      expect(await run(2048)).toMatchObject({ filesScanned: 0, behind: false });
+      expect(await metadata()).toEqual(fixtures.map((identity) => ({
+        identity, metadata_version: ARCHIVED_PROJECT_METADATA_VERSION, detected_project: identity === "blank" ? null : projectFor(identity),
+      })));
+
+      // Backfill changes only archive evidence. Recovery applies it once, to the matching account.
+      expect(await rows()).toEqual(before);
+      const recovered = await recoverHistoricalProjects(db);
+      expect(recovered.rowsRecovered).toBe(3);
+      expect(await rows()).toEqual(before.map((r) =>
+        r.identity !== "blank" && r.project === null ? { ...r, project: projectFor(r.identity) } : r));
+      expect((await recoverHistoricalProjects(db)).rowsRecovered).toBe(0);
+    });
+  });
+
+
 }

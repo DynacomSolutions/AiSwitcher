@@ -17,7 +17,7 @@ import {
   insertEventsInTx,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
-import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
+import { PROJECTS_ROLLUP_INSERT_SQL, rollupSessionLabel } from "../../src/gateway/projects-rollup-pg.ts";
 import { extractCanonicalRepoProjects } from "../../src/gateway/transcripts/shipper.ts";
 import type { UsageHistoryStored } from "../../src/gateway/types.ts";
 import { validProjectLabel } from "../../src/shared/project-label.ts";
@@ -68,24 +68,53 @@ describe("loop 5 part 1: Codex git remote and Claude project key", () => {
   const extract = (text: string) => extractHistoricalTranscriptEvents({ tool: "codex", identity: "acct-codex", sessionId: "codex-git-1", projectKey: "_", text });
 
   test("a short checkout path falls back to git.repository_url", () => {
-    const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
+    const events = extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
     expect(events).toHaveLength(1);
     expect(events[0]!.project).toBe("acme-org/acme-app");
   });
 
   test("git.url and payload.repository_url are read as well", () => {
-    expect(extract(codexText({ cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
-    expect(extract(codexText({ cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
+    expect(extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
+    expect(extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
   });
 
-  test("a folder that names the repository wins over the remote", () => {
-    const events = extract(codexText({ cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
-    expect(events[0]!.project).toBe("acme-org/acme-app");
+  test("a folder and remote that name different repositories leave the project blank", () => {
+    const events = extract(codexText({ id: "codex-git-1", cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
+    expect(events[0]!.project).toBeNull();
   });
 
   test("a remote that is a filesystem path gives no project", () => {
     const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "file:///Users/user/code/app" } }));
     expect(events[0]!.project).toBeNull();
+  });
+
+  test("remote evidence fills only a blank project for the same native session", () => {
+    const repository_url = "https://example.com/Fixture-Org/Fixture-Repo.git";
+    const text = codexText({ id: "codex-native-1", cwd: "/srv/short-checkout", git: { repository_url } });
+    const input = {
+      tool: "codex", identity: "fixture-account", sessionId: "codex-native-1", projectKey: "_",
+      requireMatchingSessionMeta: true, text,
+    };
+    const supported = extractHistoricalTranscriptEvents(input);
+    const mismatch = extractHistoricalTranscriptEvents({ ...input, text: text.replace("codex-native-1", "codex-other") });
+    const independent = extractHistoricalTranscriptEvents({ ...input, detectedProject: "fixture-org/independent" });
+    expect(supported).toHaveLength(1);
+    expect(supported[0]).toMatchObject({ project: "fixture-org/fixture-repo", identity: input.identity, sessionKey: input.sessionId });
+    expect(mismatch).toEqual(supported.map((event) => ({ ...event, project: null })));
+    expect(independent).toEqual(supported.map((event) => ({ ...event, project: "fixture-org/independent" })));
+    expect(JSON.stringify(supported)).not.toContain(repository_url);
+    const conflicting = codexText({
+      id: input.sessionId, cwd: "/srv/short-checkout", git: { repository_url, url: "https://example.com/fixture-org/other" },
+    });
+    expect(extractHistoricalTranscriptEvents({ ...input, text: conflicting })).toEqual(mismatch);
+    const payloadProject = (project: string, id = input.sessionId) => codexText({
+      id, cwd: "/srv/short-checkout", project, git: { repository_url },
+    });
+    expect(extractHistoricalTranscriptEvents({ ...input, text: payloadProject("Fixture-Org/Fixture-Repo") })).toEqual(supported);
+    for (const text of [payloadProject("fixture-org/other"), payloadProject("fixture-org/fixture-repo", "other-native")]) {
+      expect(extractHistoricalTranscriptEvents({ ...input, text })).toEqual(mismatch);
+      expect(extractHistoricalTranscriptEvents({ ...input, text, detectedProject: "fixture-org/independent" })).toEqual(independent);
+    }
   });
 
   test("deriveSessionProjectKey reads an encoded project folder at the start of the path", () => {
@@ -108,6 +137,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   ];
 
   interface Options {
+    relPath?: string;
     parentRef?: string | null;
     paths?: Array<{ root: string | null; rel_path: string | null }>;
     parents?: Array<{ project: string | null; cwd: string | null; generation: number }>;
@@ -125,7 +155,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
       if (text.includes("post_cutoff_candidates")) return [];
       if (text.includes("FROM ais_session_file f")) {
         return [{
-          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: null, pool: null, session_ref: SESSION,
+          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: over.relPath ?? null, pool: null, session_ref: SESSION,
           parent_ref: over.parentRef ?? null, generation: 0, committed_bytes: committed, cwd: null, project: null, started_at: new Date("2026-05-02T08:00:00Z"),
         }];
       }
@@ -185,8 +215,18 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
     expect(q).toContain("s.project IS NULL");
     expect(q).toContain("s.attribution_version <");
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(3);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(4);
     expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
+  });
+
+  test("the importer repairs blank historical usage from a project-relative lossless Claude path", async () => {
+    const key = encodeURIComponent("/srv/repositories/.worktrees/Fixture-Org/task/Fixture-Repo");
+    const relPath = `${key}/${SESSION}.jsonl`;
+    const h = await harness({ relPath });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
   });
 
   test("an alternate path recovers the project from the repository folder layout", async () => {
@@ -444,17 +484,16 @@ describe("loop 5 part 3: bogus labels and .git aliases", () => {
     expect(projectFromCwd("/srv/repositories/acme-org/acme-app/.worktrees/feature/.github")).toBe("acme-org/acme-app");
   });
 
-  test("the roll-up SQL canonicalises .git and rejects the bogus shapes in raw_base and session_projects", () => {
+  test("the ledger and session rollups canonicalise .git and reject bogus labels", () => {
     const raw = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("WITH raw_base"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), missing_keys"));
     expect(raw).toContain("regexp_replace(project, '([^/])\\.git$', '\\1', 'i')");
     expect(raw).toContain("\\.gitignore");
     expect(raw).toContain("node_modules(\\..*)?");
     expect(raw).toContain("creating-and-managing-repositories");
-    const session = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("), session_projects"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), archive_projects"));
-    expect(session).toContain("'([^/])\\.git$', '\\1', 'i') AS raw_proj");
-    expect(session).toContain("\\.gitignore");
-    expect(session).toContain("node_modules(\\..*)?");
-    expect(session).toContain("creating-and-managing-repositories");
+    expect(rollupSessionLabel("acme-org/acme-app.git", null, [])).toBe("acme-org/acme-app");
+    for (const name of [".gitignore", "node_modules", "node_modules.cache", "creating-and-managing-repositories"]) {
+      expect(rollupSessionLabel("acme-org/" + name, null, [])).toBeUndefined();
+    }
   });
 });
 

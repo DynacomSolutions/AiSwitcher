@@ -135,7 +135,7 @@ describe("loop 2 fix 4: Claude metadata-only cwd", () => {
   });
 
   test("the metadata version is bumped so unresolved files are scanned again", () => {
-    expect(TRANSCRIPT_METADATA_VERSION).toBe(4);
+    expect(TRANSCRIPT_METADATA_VERSION).toBe(5);
   });
 });
 

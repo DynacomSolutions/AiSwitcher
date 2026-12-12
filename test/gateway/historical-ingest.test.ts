@@ -7,6 +7,8 @@ import {
   isPoolIdentity,
 } from "../../src/gateway/historical-ingest.ts";
 import {
+  ARCHIVED_PROJECT_METADATA_VERSION,
+  codexCopyProof,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
 } from "../../src/gateway/historical-ingest-pg.ts";
@@ -1778,6 +1780,10 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return [{ count }];
         }
         if (text.includes("FROM ais_transcript_file f")) {
+          if (text.includes("FOR SHARE OF f")) {
+            const ids = values[0] as string[];
+            return transcriptFiles.filter((file) => ids.includes(file.id));
+          }
           if (text.includes("COALESCE(s.error, '') <> 'post_cutoff'")) candidateQueryVerified = true;
           const limit = Number(values[values.length - 1] ?? 41);
           const selected = transcriptFiles.filter(isPending).slice(0, limit);
@@ -3115,10 +3121,10 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         if (text.includes("FROM gateway_usage_history")) return [];
         if (text.includes("FROM ais_transcript_file tf")) {
           return files
-            .filter((f) => !f.detected_project && f.metadata_version < 4)
-            .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
+            .filter((f) => !f.detected_project && f.metadata_version < ARCHIVED_PROJECT_METADATA_VERSION)
+            .map((f) => ({ ...f, generation: 0, session_id: `fixture-${f.id}` }));
         }
-        if (text.includes("FROM gateway_usage_projects_daily")) {
+        if (text.includes("FROM gateway_usage") && text.includes("default_project")) {
           return [{ project: "acme/app-one" }, { project: "acme/service-bff" }];
         }
         if (text.includes("FROM ais_transcript_part")) {
@@ -3149,19 +3155,12 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
         if (text.includes("UPDATE ais_transcript_file")) {
-          if (text.includes("SET detected_project")) {
-            const [proj, ver, id] = values as [string, number, string];
-            const row = files.find((f) => f.id === String(id));
-            if (row) {
-              row.detected_project = proj;
-              row.metadata_version = Math.max(row.metadata_version, Number(ver));
-            }
-          } else {
-            const [ver, id] = values as [number, string];
-            const row = files.find((f) => f.id === String(id));
-            if (row) row.metadata_version = Math.max(row.metadata_version, Number(ver));
-          }
-          return [];
+          const [project, , version, , , , , , id] = values as [string | null, unknown, number, ...unknown[]];
+          const row = files.find((f) => f.id === id);
+          if (!row) return [];
+          row.detected_project = project;
+          row.metadata_version = version;
+          return [{ first_event_at: row.event_ts, event_ts: row.event_ts }];
         }
         if (text.includes("UPDATE gateway_usage_projects_state")) {
           rewound.target = String(values[0]);
@@ -3193,11 +3192,11 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     };
 
     const first = await ingestHistoricalUsageBatch(makeSql(), { archive });
-    expect(first.detectedProjectsBackfilled).toBe(2);
+    expect(first.detectedProjectsBackfilled).toBe(3);
     expect(s3Reads).toBe(2); // File 503 decoded directly and skipped S3 reads.
     expect(files.find((f) => f.id === "501")!.detected_project).toBe("acme/app-one");
     expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/service-bff");
-    expect(files.every((f) => f.metadata_version === 4)).toBe(true);
+    expect(files.every((f) => f.metadata_version === ARCHIVED_PROJECT_METADATA_VERSION)).toBe(true);
     expect(rewound.target).toBe("2026-12-05T11:30:00.000Z");
 
     // Second pass runs once per file: zero additional S3 reads.
@@ -3206,7 +3205,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(s3Reads).toBe(2);
   });
 
-  test("console-side detected_project backfill marks gap and missing_object misses as metadata_version 2 without spinning", async () => {
+  test("console-side detected_project backfill schedules gap and missing-object retries", async () => {
     const ageIdentity = await generateIdentity();
     const files = [
       { id: "601", tool: "codex", project_key: "_", shipped_bytes: 128, event_ts: "2026-12-05T11:30:00.000Z", detected_project: null as string | null, metadata_version: 0 },
@@ -3219,8 +3218,8 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         if (text.includes("FROM gateway_usage_history")) return [];
         if (text.includes("FROM ais_transcript_file tf")) {
           return files
-            .filter((f) => !f.detected_project && f.metadata_version < 4)
-            .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
+            .filter((f) => !f.detected_project && f.metadata_version < ARCHIVED_PROJECT_METADATA_VERSION)
+            .map((f) => ({ ...f, generation: 0, session_id: `fixture-${f.id}` }));
         }
         if (text.includes("FROM gateway_usage_projects_daily")) return [];
         if (text.includes("FROM ais_transcript_part")) {
@@ -3233,10 +3232,11 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
         if (text.includes("UPDATE ais_transcript_file")) {
-          const [ver, id] = values as [number, string];
+          const [, retry, , , , , , , id] = values;
           const row = files.find((f) => f.id === String(id));
-          if (row) row.metadata_version = Math.max(row.metadata_version, Number(ver));
-          return [];
+          if (!row) return [];
+          expect(retry).toBe("archive");
+          return [{ first_event_at: row.event_ts, event_ts: row.event_ts }];
         }
         return [];
       };
@@ -3256,7 +3256,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const archive = { objects: { get: async () => undefined }, ageIdentity };
     const res = await ingestHistoricalUsageBatch(makeSql(), { archive });
     expect(res.behind).toBe(false);
-    expect(files.every((f) => f.metadata_version === 4)).toBe(true);
+    expect(files.map((file) => file.metadata_version)).toEqual([0, 0]);
   });
 
   test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {
@@ -3280,4 +3280,26 @@ describe("bedrockRegistryFingerprint", () => {
     expect(bedrockRegistryFingerprint([{ name: "one", aliases: ["a"] }, { name: "two" }])).not.toBe(a);
     expect(bedrockRegistryFingerprint([])).toMatch(/^v1:[0-9a-f]{64}$/);
   });
+});
+
+test("Codex archive proof compares exact plaintext across part boundaries", () => {
+  const bytes = Buffer.from("fixture one\nfixture two\n");
+  const range = (start: number, end: number): [number, number, string] =>
+    [start, end, sha256Hex(bytes.subarray(start, end))];
+  const whole = [range(0, bytes.length)];
+  const split = [range(0, 12), range(12, bytes.length)];
+  const gap = [range(0, 12), range(13, bytes.length)];
+  const proof = codexCopyProof([whole, split, gap]);
+  proof.feed(bytes.subarray(0, 7));
+  expect(proof.matches(whole)).toBe(false);
+  proof.feed(bytes.subarray(7));
+  expect(proof.matches(split)).toBe(true);
+  expect(proof.matches(whole)).toBe(true);
+  expect(proof.matches(gap)).toBe(false);
+  expect(proof.matches([range(0, 7), range(7, bytes.length)])).toBeUndefined();
+  const changed = codexCopyProof([split]);
+  changed.feed(Buffer.from("fixture one\nfixture xxx\n"));
+  expect(changed.matches(split)).toBe(false);
+  proof.feed(Buffer.from("extra"));
+  expect(proof.matches(whole)).toBe(false);
 });

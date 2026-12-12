@@ -3,6 +3,7 @@ import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { sessionFileMatchesIdentity } from "./historical-ingest.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
+import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, isRepoScopedProjectKey, labelFromCwd, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision, ProjectSessionsFilter, ProjectSessionsView, ProjectSessionAmounts } from "./types.ts";
@@ -184,6 +185,10 @@ GROUP BY day, provider, identity, client, report_project`;
 
 interface SessionKey { provider: string; identity: string; session_key: string }
 interface ArchiveRow extends SessionKey { project_key: string }
+export function rollupSessionLabel(project: string | null, cwd: string | null, known: Iterable<string>): string | undefined {
+  return project?.trim() ? validProjectLabel(project, contextOfKnown(known)) : cwd ? labelFromCwd(cwd, known) : undefined;
+}
+
 interface SessionRecordRow extends SessionKey {
   project: string | null; cwd: string | null; file_identity: string | null; root: string; rel_path: string; pool: string | null;
 }
@@ -231,7 +236,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const key = { provider, identity, session_key };
     const id = keyOf(key);
     if (fromSession.has(id) || !sessionFileMatchesIdentity({ kind: provider, identity: file_identity, root, relPath: rel_path, pool }, identity)) continue;
-    const label = project?.trim() ? validProjectLabel(project) : cwd ? labelFromCwd(cwd, known) : undefined;
+    const label = rollupSessionLabel(project, cwd, known);
     if (!label) continue;
     fromSession.add(id);
     bySession.push({ ...key, project: label });

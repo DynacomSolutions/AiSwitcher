@@ -3253,6 +3253,12 @@ cwd, project, model, times, message count, parent). It is off by default.
   age decrypt, gunzip, check length and SHA-256 against the part row, split into lines and call `advanceSessionIndex`.
   The fields and the new `scan_state` go to the row in one `UPDATE ... WHERE indexed_bytes = <value read>`. Another
   runner that got there first makes that update a no-op, so a leader change never double-writes.
+- The Codex index and historical importer use project fields from the first `session_meta` record for the matching native session.
+  The working folder, explicit project and hosted Git remotes must agree if they name a repository.
+  The index stores the canonical label and preserves existing projects.
+  Migration `0080` keeps conflicting paths in `headerCwd` and legacy remote labels in `headerRemoteProject`.
+  Older workers can resume the version 1 state without using those fields for attribution.
+  The database keeps existing project and working-folder values if an older worker submits fields from a stale conflict state.
 - Resume: the stored `scan_state` is continued only when it has the known version and kind, belongs to the same path and
   ends at `indexed_bytes`. Anything else is read again from byte 0. A crash loses nothing: the state moves only with the
   write.
@@ -3267,6 +3273,25 @@ cwd, project, model, times, message count, parent). It is off by default.
   `ais_sessions_enrich_bytes_total{kind="plain|object"}`, `ais_sessions_indexer_errors_total{kind}`,
   `ais_sessions_indexer_last_success_timestamp_seconds`, `ais_sessions_enrich_leader`, and, on the leader only,
   `ais_sessions_unindexed_files`, `ais_sessions_unindexed_bytes`, `ais_sessions_enrich_lag_seconds`.
+
+### Refresh stored project evidence
+
+Historical session attribution version 4 re-reads eligible finished imports with blank projects from their stored parts.
+The archive metadata pass rechecks blank Claude projects with metadata versions below 7.
+It can store a verified label from the archived folder key.
+When it needs transcript records, it reads all shipped Claude parts before it marks the evidence complete.
+Migration `0081` lets incomplete reads keep their previous version.
+Missing objects and part gaps retry after five minutes. Oversized records retry when the configured line limit increases.
+Both can retry when new bytes ship. Unattempted files run before retries.
+A new label rewinds the bounded project recovery cursor to the first event day. The recovery pass records each ledger change and rewinds the roll-up.
+Both passes use the existing keys and preserve previously attributed rows.
+Only drive-qualified working folders can use Windows backslashes as separators.
+
+To refresh a completed Codex session tree index, select a bounded batch of affected file IDs with blank projects.
+Reset `indexed_bytes` to zero and `scan_state` to `'{}'::jsonb` in one update.
+Match each observed generation, committed offset and indexed offset in the update.
+Keep the file rows and parts so the normal enrichment loop can replay them after the update.
+Verify the project, committed offsets and message count after enrichment completes.
 
 ## Transcript archive (`src/gateway/transcripts/`, board row 23.451, release 2)
 
@@ -3294,6 +3319,11 @@ Current project rollups and diagnostics count active rows.
   A complete new snapshot can set a higher host balance before the next archive retry.
   Resolve blocked coverage by supplying the complete snapshot or making the relevant chunks writable.
   Check `blocked_accounts` in `gateway_usage_historical_history_state`. Mixed snapshot zones or a registry read failure stop publication.
+- Before publishing, both archive workers check the current file generation, part descriptors and ingest checkpoint under the ingest lock.
+  A stale read leaves the ledger, host balance and checkpoints unchanged.
+- For duplicate Codex copies with different native and header references, both archives must match on node, path, account and all plaintext bytes.
+  The reader hashes verified bytes at the other archive’s part boundaries. Publication checks the hashes again against the current part list.
+  The importer reuses a matching ledger event and keeps its project. Time and token counts alone cannot establish a match.
 - Inspect `gateway_usage_history_repairs` and its audit entries by `repair_id`.
   From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
   A later operator edit aborts the transaction, even if the row has the same value again.
