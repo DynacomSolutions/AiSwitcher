@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { classifyTranscript, keySegment, partObjectKey, walkTranscripts, type TranscriptFile } from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
-import { detectProjectFromTranscriptBytes, eventTimes, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
+import { detectProjectFromTranscriptBytes, eventTimes, TRANSCRIPT_METADATA_VERSION, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
 import { AGE, CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, plainOfStored, ts, writeRel } from "./transcript-kit.ts";
 
 const roots: string[] = [];
@@ -184,6 +184,17 @@ describe("classifyTranscript", () => {
       })}\n`,
     );
     expect(detectProjectFromTranscriptBytes("claude", claudeToolUse)).toBe("acme/ergon");
+  });
+
+  test("structured working folders accept backslashes and reject traversal or competing layouts", () => {
+    const detect = (cwd: string) => detectProjectFromTranscriptBytes(
+      "codex",
+      new TextEncoder().encode(JSON.stringify({ type: "session_meta", payload: { cwd } })),
+    );
+    expect(detect("C:\\work\\repositories\\.worktrees\\Fixture-Org\\task\\Fixture-Repo")).toBe("fixture-org/fixture-repo");
+    expect(detect("/srv/repositories/fixture-org/fixture-repo/..")).toBeUndefined();
+    expect(detect("/srv/repositories/fixture-org/fixture-repo/repositories/other-org/other-repo")).toBeUndefined();
+    expect(detect("https://example.com/repositories/fixture-org/fixture-repo")).toBeUndefined();
   });
 
   test("leaves out other files, hidden paths and database tools", () => {
@@ -649,12 +660,12 @@ describe("transcript shipper", () => {
     expect(kimiRow.detectedProject).toBe("acme/skyline");
     expect(kimiRow.firstEventAtMs).toBe(1_796_503_723_911);
     expect(kimiRow.lastEventAtMs).toBe(1_796_602_261_721);
-    expect(kimiRow.metadataVersion).toBe(4);
+    expect(kimiRow.metadataVersion).toBe(TRANSCRIPT_METADATA_VERSION);
     const grokRow = index.files.find((f) => f.tool === "grok")!;
     expect(grokRow.detectedProject).toBe("acme/grokrepo");
     expect(grokRow.firstEventAtMs).toBeGreaterThan(0);
     expect(grokRow.lastEventAtMs).toBeGreaterThan(0);
-    expect(grokRow.metadataVersion).toBe(4);
+    expect(grokRow.metadataVersion).toBe(TRANSCRIPT_METADATA_VERSION);
 
     // Next scan does not re-backfill already-upgraded rows.
     await shipper2.scanOnce();
@@ -678,6 +689,6 @@ describe("transcript shipper", () => {
     await shipper.scanOnce();
     const row = index.files.find((f) => f.tool === "codex")!;
     expect(row.detectedProject).toBe("acme/app-one");
-    expect(row.metadataVersion).toBe(4);
+    expect(row.metadataVersion).toBe(TRANSCRIPT_METADATA_VERSION);
   });
 });

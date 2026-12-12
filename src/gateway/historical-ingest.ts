@@ -1,7 +1,8 @@
 import type { Identity } from "../identities/types.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
-import { labelFromRemoteUrl, validProjectLabel } from "../shared/project-label.ts";
-import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
+import { absolutePathFromProjectKey, buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
+import { claudeProjectFolder, classifyTranscript } from "./transcripts/classify.ts";
 import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
 import {
   stripTrailingRepoPunctuation,
@@ -10,6 +11,7 @@ import {
 } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 import { estimateCost, type UsageCounts } from "./usage.ts";
+import { projectFromSessionMetaRemote } from "../cli/sessions/codex.ts";
 
 /**
  * Synthetic gateway app name for pre-gateway historical usage ingested into `gateway_usage`.
@@ -101,6 +103,8 @@ export interface TranscriptStreamExtractInput {
   projectKey: string;
   detectedProject?: string | null;
   knownProjects?: Iterable<string>;
+  /** The session archive already has the native reference. Remote evidence must match it. */
+  requireMatchingSessionMeta?: boolean;
   /** Exclusive upper bound (ms since epoch): events with `ts >= cutoffMs` are skipped. */
   cutoffMs?: number;
   /**
@@ -156,19 +160,7 @@ function knownIndex(input: { knownProjects?: Iterable<string> }): KnownProjectIn
 /** `learned: false` skips the learned folder lookup, for a caller that has stronger evidence to try first (a git remote). */
 function projectFromCwdSafe(cwd: unknown, known?: Iterable<string>, opts: { learned?: boolean } = {}): string | null {
   if (typeof cwd !== "string" || cwd.trim() === "") return null;
-  return labelFromCwd(stripTrailingRepoPunctuation(cwd), known, opts) ?? null;
-}
-
-/** The `org/repo` of a Codex `session_meta` payload's git remote (`git.repository_url`, `git.url`, `repository_url`), else null. */
-export function projectFromSessionMetaRemote(payload: Record<string, unknown>): string | null {
-  const git = payload.git;
-  const gitRecord = git && typeof git === "object" && !Array.isArray(git) ? (git as Record<string, unknown>) : undefined;
-  for (const candidate of [gitRecord?.repository_url, gitRecord?.url, payload.repository_url]) {
-    if (typeof candidate !== "string" || candidate.trim() === "") continue;
-    const label = labelFromRemoteUrl(candidate);
-    if (label) return label;
-  }
-  return null;
+  return labelFromCwd(cwd, known, opts) ?? null;
 }
 
 function resolveExplicitProject(input: TranscriptStreamExtractInput): string | null {
@@ -380,6 +372,7 @@ function createCodexExtractor(
   const cutoff = effectiveCutoffMs(input, "codex");
   const out: HistoricalUsageEvent[] = [];
   const tracker = new TranscriptProjectTracker(knownIndex(input));
+  let firstRecord = true;
   let model: string | null = null;
   /** The first model name of the file. A turn that came before any model line takes it (an unpriced row cannot be repriced later). */
   let firstModel: string | null = null;
@@ -397,6 +390,8 @@ function createCodexExtractor(
   return {
     pushLine(line: string): void {
       const relevant = line.includes("token_count") || line.includes("turn_context") || line.includes("session_meta");
+      const isHeader = firstRecord;
+      firstRecord = false;
       if (!relevant) {
         if (explicitProject === null && lineMayContainProject(line)) {
           const lineProj = pickLineProject(tracker.observeLine(line));
@@ -412,8 +407,9 @@ function createCodexExtractor(
       } catch {
         return;
       }
-      if (explicitProject === null) {
-        const lineProj = pickLineProject(tracker.observeEntry(parsed));
+      const projects = explicitProject === null ? tracker.observeEntry(parsed) : undefined;
+      if (projects) {
+        const lineProj = pickLineProject(projects);
         if (lineProj) lastSeenProject = lineProj;
       }
       const payload = parsed.payload as Record<string, unknown> | undefined;
@@ -422,9 +418,13 @@ function createCodexExtractor(
       if (parsed.type === "session_meta") {
         // The folder wins; a short checkout path (no `repositories/` or `.worktrees/` segment) falls back to the git remote.
         // The learned folder lookup is the weakest evidence: the git remote of the session itself comes first.
+        const matchesSession = !input.requireMatchingSessionMeta ||
+          (input.sessionId !== "" && (payload.id ?? payload.session_id) === input.sessionId);
         const p =
           projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false }) ??
-          projectFromSessionMetaRemote(payload) ??
+          explicitProject ??
+          validProjectLabel(payload.project) ??
+          (isHeader && matchesSession ? projectFromSessionMetaRemote(payload) : undefined) ??
           projectFromCwdSafe(payload.cwd, knownIndex(input));
         if (p) cwdProject = p;
         if (model === null) noteModel(payload.model);
@@ -1634,12 +1634,12 @@ export function deriveSessionIdentity(place: SessionFilePlace): string | null {
 
 /** The Claude project folder key of a session path (`projects/<key>/...`), else `_` like `NO_PROJECT`. */
 export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined): string {
-  if (kind !== "claude") return "_";
-  const rel = splitPath(relPath);
-  if (rel[0] === "claude" && rel[1]?.endsWith(".projects") && rel.length >= 4) return rel[2]!;
-  const at = rel.indexOf("projects");
-  if (at >= 0 && rel.length - at >= 3) return rel[at + 1]!;
-  // The relative path may start directly at the encoded project folder (`-Users-.../<session>.jsonl`).
-  if (rel.length >= 2 && rel[0]!.startsWith("-")) return rel[0]!;
+  if (kind !== "claude" || !relPath || /[\x00-\x1f\x7f]/.test(relPath)) return "_";
+  const rel = relPath.replace(/\\/g, "/").split("/");
+  const first = rel[0]!;
+  if (first === "claude") return classifyTranscript(rel.join("/"))?.projectKey ?? "_";
+  if (first === "projects") return claudeProjectFolder(rel.slice(1)) ?? "_";
+  // A path relative to the projects directory starts at the encoded project folder.
+  if (/^-[a-z0-9._-]+$/iu.test(first) || absolutePathFromProjectKey(first)) return claudeProjectFolder(rel) ?? "_";
   return "_";
 }

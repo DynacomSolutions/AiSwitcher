@@ -88,6 +88,27 @@ describe("loop 5 part 1: Codex git remote and Claude project key", () => {
     expect(events[0]!.project).toBeNull();
   });
 
+  test("remote evidence fills only a blank project for the same native session", () => {
+    const repository_url = "https://example.com/Fixture-Org/Fixture-Repo.git";
+    const text = codexText({ id: "codex-native-1", cwd: "/srv/short-checkout", git: { repository_url } });
+    const input = {
+      tool: "codex", identity: "fixture-account", sessionId: "codex-native-1", projectKey: "_",
+      requireMatchingSessionMeta: true, text,
+    };
+    const supported = extractHistoricalTranscriptEvents(input);
+    const mismatch = extractHistoricalTranscriptEvents({ ...input, text: text.replace("codex-native-1", "codex-other") });
+    const independent = extractHistoricalTranscriptEvents({ ...input, detectedProject: "fixture-org/independent" });
+    expect(supported).toHaveLength(1);
+    expect(supported[0]).toMatchObject({ project: "fixture-org/fixture-repo", identity: input.identity, sessionKey: input.sessionId });
+    expect(mismatch).toEqual(supported.map((event) => ({ ...event, project: null })));
+    expect(independent).toEqual(supported.map((event) => ({ ...event, project: "fixture-org/independent" })));
+    expect(JSON.stringify(supported)).not.toContain(repository_url);
+    const conflicting = codexText({
+      id: input.sessionId, cwd: "/srv/short-checkout", git: { repository_url, url: "https://example.com/fixture-org/other" },
+    });
+    expect(extractHistoricalTranscriptEvents({ ...input, text: conflicting })).toEqual(mismatch);
+  });
+
   test("deriveSessionProjectKey reads an encoded project folder at the start of the path", () => {
     expect(deriveSessionProjectKey("claude", "-Users-developer-code-app/session-1.jsonl")).toBe("-Users-developer-code-app");
     expect(deriveSessionProjectKey("claude", "projects/-Users-developer-code-app/session-1.jsonl")).toBe("-Users-developer-code-app");
@@ -108,6 +129,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   ];
 
   interface Options {
+    relPath?: string;
     parentRef?: string | null;
     paths?: Array<{ root: string | null; rel_path: string | null }>;
     parents?: Array<{ project: string | null; cwd: string | null; generation: number }>;
@@ -124,7 +146,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
       if (text.includes("post_cutoff_candidates")) return [];
       if (text.includes("FROM ais_session_file f")) {
         return [{
-          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: null, pool: null, session_ref: SESSION,
+          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: over.relPath ?? null, pool: null, session_ref: SESSION,
           parent_ref: over.parentRef ?? null, generation: 0, committed_bytes: committed, cwd: null, project: null, started_at: new Date("2026-05-02T08:00:00Z"),
         }];
       }
@@ -182,8 +204,18 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
     expect(q).toContain("s.project IS NULL");
     expect(q).toContain("s.attribution_version <");
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(3);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(4);
     expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
+  });
+
+  test("the importer repairs blank historical usage from a project-relative lossless Claude path", async () => {
+    const key = encodeURIComponent("/srv/repositories/.worktrees/Fixture-Org/task/Fixture-Repo");
+    const relPath = `${key}/${SESSION}.jsonl`;
+    const h = await harness({ relPath });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
   });
 
   test("an alternate path recovers the project from the repository folder layout", async () => {

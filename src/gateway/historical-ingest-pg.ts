@@ -44,7 +44,7 @@ export const HISTORICAL_HISTORY_RECONCILE_VERSION = 11;
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
  * older version is read again, so new evidence (git remote, alternate paths, parent session) can label its rows.
  */
-export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 3;
+export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 4;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -1339,6 +1339,7 @@ export async function ingestSessionArchiveBatch(
           projectKey: deriveSessionProjectKey(file.kind, file.rel_path),
           detectedProject: fallbackProject,
           knownProjects,
+          requireMatchingSessionMeta: true,
           cutoffForProvider,
         });
         let read: LineReadResult;

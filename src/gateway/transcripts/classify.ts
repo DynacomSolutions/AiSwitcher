@@ -45,10 +45,19 @@ const UUID_TAIL = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 const stem = (name: string): string => (name.endsWith(".jsonl") ? name.slice(0, -".jsonl".length) : name);
 
+/** A Claude project folder followed by a session or subagent file. Return the original folder key. */
+export function claudeProjectFolder(parts: readonly string[]): string | undefined {
+  const [key, session, group] = parts;
+  const file = parts.at(-1);
+  if (!key || !session || !file?.endsWith(".jsonl") || parts.some((part) => !part || part.startsWith("."))) return undefined;
+  if (parts.length === 2 || (parts.length >= 4 && group === "subagents" && file.startsWith("agent-"))) return key;
+  return undefined;
+}
+
 /** Classify a path relative to the supplied root. The root's location does not affect the result. */
 export function classifyTranscript(relPath: string): TranscriptRef | undefined {
-  const seg = relPath.split("/").filter((s) => s !== "");
-  if (seg.length < 3) return undefined;
+  const seg = relPath.split("/");
+  if (seg.length < 3 || seg.some((s) => s === "") || /[\x00-\x1f\x7f]/.test(relPath)) return undefined;
   const file = seg[seg.length - 1]!;
   if (!file.endsWith(".jsonl")) return undefined;
   const tool = seg[0]!;
@@ -81,13 +90,9 @@ export function classifyTranscript(relPath: string): TranscriptRef | undefined {
     } else if (rest[0] === "projects") {
       tail = rest.slice(1);
     } else return undefined;
-    if (tail.length < 2) return undefined;
-    const inner = tail.slice(1);
-    // `<key>/<id>.jsonl` or `<key>/<id>/subagents/<any depth>/agent-<agent>.jsonl`. Anything else in a project folder is not a session.
-    const plain = inner.length === 1;
-    const sub = inner.length >= 3 && inner[1] === "subagents" && file.startsWith("agent-");
-    if (!plain && !sub) return undefined;
-    return { tool, identity, projectKey: tail[0]!, sessionId: claudeRefsFromPath(inner.join("/")).sessionRef };
+    const projectKey = claudeProjectFolder(tail);
+    if (!projectKey) return undefined;
+    return { tool, identity, projectKey, sessionId: claudeRefsFromPath(tail.slice(1).join("/")).sessionRef };
   }
   if (tool === "codex") {
     if ((rest[0] !== "sessions" && rest[0] !== "archived_sessions") || !file.startsWith("rollout-")) return undefined;

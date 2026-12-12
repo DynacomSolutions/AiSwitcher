@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { stat, type FileHandle } from "node:fs/promises";
-import { projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
+import { absoluteProjectPath, projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
 import { contextOfKnown } from "../../shared/project-context.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
 import { metadataFromSystemText } from "../session-key.ts";
@@ -51,7 +51,7 @@ const TIME_WINDOW_BYTES = 64 * 1024;
 /** Bytes of a part that the project detector decodes when a file has no detected project yet. */
 const PROJECT_SCAN_BYTES = 256 * 1024;
 /** Current transcript metadata extraction schema version (migration 0055). Bump to re-backfill already-shipped files. */
-export const TRANSCRIPT_METADATA_VERSION = 4;
+export const TRANSCRIPT_METADATA_VERSION = 5;
 const MAX_EVENT_MS = 4_102_444_800_000;
 const validEventMs = (ms: number): number | null => (Number.isFinite(ms) && ms > 0 && ms < MAX_EVENT_MS ? ms : null);
 /** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */
@@ -224,19 +224,19 @@ function unquoteArgValue(raw: unknown): string | undefined {
       v = v.slice(1, -1).trim();
     }
   }
-  return v.startsWith("/") ? v : undefined;
+  return absoluteProjectPath(v);
 }
 
 function projectFromStructuredEntry(obj: Record<string, unknown>, known?: KnownProjectIndex): string | undefined {
   for (const key of TRANSCRIPT_CWD_KEYS) {
     const val = obj[key];
-    if (typeof val !== "string" || !val.startsWith("/")) continue;
-    const p = labelFromCwd(stripTrailingRepoPunctuation(val), known);
+    if (typeof val !== "string") continue;
+    const p = labelFromCwd(val, known);
     if (p) return p;
   }
   if (typeof obj.project === "string") {
     const cleaned = stripTrailingRepoPunctuation(obj.project);
-    const p = cleaned.startsWith("/") ? labelFromCwd(cleaned, known) : validProjectLabel(cleaned);
+    const p = labelFromCwd(cleaned, known) ?? validProjectLabel(cleaned);
     if (p) return p;
   }
   return undefined;

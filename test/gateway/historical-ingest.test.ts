@@ -13,6 +13,7 @@ import {
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
+import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { rollupSource, planRollupRange } from "../../src/gateway/usage-rollup.ts";
 import {
   PROJECTS_ROLLUP_INSERT_SQL,
@@ -3201,7 +3202,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(s3Reads).toBe(2); // File 503 decoded directly and skipped S3 reads.
     expect(files.find((f) => f.id === "501")!.detected_project).toBe("acme/app-one");
     expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/service-bff");
-    expect(files.every((f) => f.metadata_version === 4)).toBe(true);
+    expect(files.every((f) => f.metadata_version === TRANSCRIPT_METADATA_VERSION)).toBe(true);
     expect(rewound.target).toBe("2026-12-05T11:30:00.000Z");
 
     // Second pass runs once per file: zero additional S3 reads.
@@ -3210,7 +3211,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(s3Reads).toBe(2);
   });
 
-  test("console-side detected_project backfill marks gap and missing_object misses as metadata_version 2 without spinning", async () => {
+  test("console-side detected_project backfill marks gap and missing_object misses without spinning", async () => {
     const ageIdentity = await generateIdentity();
     const files = [
       { id: "601", tool: "codex", project_key: "_", shipped_bytes: 128, event_ts: "2026-12-05T11:30:00.000Z", detected_project: null as string | null, metadata_version: 0 },
@@ -3260,7 +3261,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const archive = { objects: { get: async () => undefined }, ageIdentity };
     const res = await ingestHistoricalUsageBatch(makeSql(), { archive });
     expect(res.behind).toBe(false);
-    expect(files.every((f) => f.metadata_version === 4)).toBe(true);
+    expect(files.every((f) => f.metadata_version === TRANSCRIPT_METADATA_VERSION)).toBe(true);
   });
 
   test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {

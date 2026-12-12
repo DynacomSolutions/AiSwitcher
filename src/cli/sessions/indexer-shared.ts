@@ -73,6 +73,23 @@ const validPair = (org: string | undefined, repo: string | undefined): string | 
     : null;
 };
 
+/** Normalise a filesystem path for evidence checks. Keep the original value for storage and display. */
+export function absoluteProjectPath(value: string): string | undefined {
+  const path = value.trim().replace(/\\/g, "/");
+  if (!/^(?:\/|[a-z]:\/)/i.test(path) || path.includes("//") || /[\x00-\x1f\x7f]/.test(value)) return undefined;
+  const parts = path.split("/");
+  if (parts.some((part) => part === "." || part === "..")) return undefined;
+  // Two repository layouts can describe different checkouts in the same string.
+  const first = parts.indexOf("repositories");
+  if (first >= 0) {
+    const folder = parts[first + 1];
+    if (folder?.startsWith(".") && folder !== ".worktrees") return undefined;
+    const layoutLength = folder === ".worktrees" ? 5 : 3;
+    if (parts.slice(first + layoutLength, -2).includes("repositories")) return undefined;
+  }
+  return path;
+}
+
 /**
  * `org/repo` from a working folder of the repository layout: a task worktree
  * (`.../repositories/.worktrees/<org>/<task>/<repo>`, also `.base`) or a mirror or clone
@@ -84,21 +101,21 @@ const validPair = (org: string | undefined, repo: string | undefined): string | 
  */
 export function projectFromCwd(cwd: string | null | undefined, context?: { readonly repoOwners?: ReadonlyMap<string, string> }): string | null {
   if (!cwd) return null;
-  const parts = cwd.split("/").filter((part) => part !== "");
+  const path = absoluteProjectPath(cwd);
+  if (!path) return null;
+  const parts = path.split("/").filter((part) => part !== "");
   // `repositories` first: a repo-local `.../repositories/<org>/<repo>/.worktrees/<branch>/<subdir>` still names the repository.
   const repos = parts.indexOf("repositories");
   if (repos !== -1) {
     const org = parts[repos + 1];
     const repo = parts[repos + 2];
     if (org && !org.startsWith(".") && repo && repo !== ".base" && repo !== ".worktrees") return validPair(org, repo);
+    if (org !== ".worktrees") return null;
+    const [owner, task, name] = parts.slice(repos + 2);
+    return task ? validPair(owner, name) : null;
   }
   const wt = parts.indexOf(".worktrees");
   if (wt === -1) return null;
-  if (wt > 0 && parts[wt - 1] === "repositories") {
-    const [org, task, repo] = [parts[wt + 1], parts[wt + 2], parts[wt + 3]];
-    if (!org || !task || !repo || org.startsWith(".") || repo === ".base" || repo === ".worktrees" || repo === "node_modules") return null;
-    return validPair(org, repo);
-  }
   // A repo-local worktree: the folder before `.worktrees` is the repository name.
   const repoName = wt > 0 ? parts[wt - 1] : undefined;
   const owner = repoName === undefined ? undefined : context?.repoOwners?.get(repoName.toLowerCase());

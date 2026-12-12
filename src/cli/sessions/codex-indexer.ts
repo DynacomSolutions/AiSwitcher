@@ -19,6 +19,7 @@ export interface CodexIndexState {
   lines: number;
   metaId?: string;
   cwd?: string;
+  remoteProject?: string;
   parentThreadId?: string;
   threadSource?: string;
   agentNickname?: string;
@@ -56,6 +57,7 @@ export function advanceCodexIndex(prev: CodexIndexState | null, chunk: IndexChun
       if (meta) {
         if (meta.id !== undefined) s.metaId = meta.id;
         if (meta.cwd !== undefined) s.cwd = meta.cwd;
+        if (meta.remoteProject !== undefined && projectFromCwd(meta.cwd) === null) s.remoteProject = meta.remoteProject;
         if (meta.parentThreadId !== undefined) s.parentThreadId = meta.parentThreadId;
         if (meta.threadSource !== undefined) s.threadSource = meta.threadSource;
         if (meta.agentNickname !== undefined) s.agentNickname = meta.agentNickname;
@@ -98,7 +100,7 @@ export function codexIndexFields(s: CodexIndexState): SessionIndexFields {
     agentName: isChild ? (s.agentNickname ?? null) : null,
     title: titleLabel === "" ? null : titleLabel,
     cwd: s.cwd ?? null,
-    project: projectFromCwd(s.cwd),
+    project: projectFromCwd(s.cwd) ?? s.remoteProject ?? null,
     model: s.model ?? null,
     startedAt: s.metaStartedAt ?? s.firstTs ?? null,
     updatedAt: s.lastTs ?? null,

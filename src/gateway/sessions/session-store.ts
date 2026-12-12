@@ -758,16 +758,18 @@ export class SessionStore {
    */
   async applyEnrichment(w: EnrichWrite): Promise<boolean> {
     const f = w.fields;
-    // `session_ref` is not written: it is the key the shipper finds the session by, so only the ingest sets it.
+    // The ingest owns `session_ref`. A Codex project must belong to that session, even if the file was renamed.
     const rows = await this.sql.unsafe(
       `UPDATE ais_session_file
-          SET parent_ref = COALESCE($3, parent_ref), agent_name = $4, title = $5, cwd = $6, project = $7, model = $8,
+          SET parent_ref = COALESCE($3, parent_ref), agent_name = $4, title = $5, cwd = $6, model = $8,
+              project = COALESCE(NULLIF(project, ''), CASE WHEN kind <> 'codex' OR session_ref = $14 THEN $7::text END),
               started_at = COALESCE(to_timestamp($9::double precision / 1000), started_at),
               updated_at = COALESCE(to_timestamp($10::double precision / 1000), updated_at),
-              message_count = $11, indexed_bytes = $12, scan_state = $13::jsonb
+              message_count = $11, indexed_bytes = $12,
+              scan_state = CASE WHEN kind = 'codex' AND session_ref <> $14 THEN $13::jsonb - 'remoteProject' ELSE $13::jsonb END
         WHERE id = $1 AND indexed_bytes = $2 AND $12::bigint <= committed_bytes
         RETURNING id`,
-      [w.fileId, w.expectedIndexedBytes, f.parentRef, f.agentName, f.title, f.cwd, f.project, f.model, f.startedAt, f.updatedAt, f.messageCount, f.indexedBytes, JSON.stringify(w.state)],
+      [w.fileId, w.expectedIndexedBytes, f.parentRef, f.agentName, f.title, f.cwd, f.project, f.model, f.startedAt, f.updatedAt, f.messageCount, f.indexedBytes, JSON.stringify(w.state), f.sessionRef],
     );
     return rows.length === 1;
   }

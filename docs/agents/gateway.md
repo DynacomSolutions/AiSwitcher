@@ -3221,6 +3221,9 @@ cwd, project, model, times, message count, parent). It is off by default.
   age decrypt, gunzip, check length and SHA-256 against the part row, split into lines and call `advanceSessionIndex`.
   The fields and the new `scan_state` go to the row in one `UPDATE ... WHERE indexed_bytes = <value read>`. Another
   runner that got there first makes that update a no-op, so a leader change never double-writes.
+- A Codex index takes a hosted Git remote from the first `session_meta` record when the working folder gives no project.
+  Remote fields that give different labels are ambiguous. The index stores only the canonical label and checks the native session reference on write.
+  Existing project labels take precedence.
 - Resume: the stored `scan_state` is continued only when it has the known version and kind, belongs to the same path and
   ends at `indexed_bytes`. Anything else is read again from byte 0. A crash loses nothing: the state moves only with the
   write.
@@ -3235,6 +3238,18 @@ cwd, project, model, times, message count, parent). It is off by default.
   `ais_sessions_enrich_bytes_total{kind="plain|object"}`, `ais_sessions_indexer_errors_total{kind}`,
   `ais_sessions_indexer_last_success_timestamp_seconds`, `ais_sessions_enrich_leader`, and, on the leader only,
   `ais_sessions_unindexed_files`, `ais_sessions_unindexed_bytes`, `ais_sessions_enrich_lag_seconds`.
+
+### Refresh stored project evidence
+
+Historical session attribution version 4 re-reads eligible finished imports with blank projects from their stored parts.
+Transcript metadata version 5 rechecks shipped files with blank labels through the shipper or the archive metadata backfill.
+Both passes use the existing keys and preserve previously attributed rows.
+
+To refresh a completed Codex session tree index, select a bounded batch of affected file IDs with blank projects.
+Reset `indexed_bytes` to zero and `scan_state` to `'{}'::jsonb` in one update.
+Match each observed generation, committed offset and indexed offset in the update.
+Keep the file rows and parts so the normal enrichment loop can replay them after the update.
+Verify the project, committed offsets and message count after enrichment completes.
 
 ## Transcript archive (`src/gateway/transcripts/`, board row 23.451, release 2)
 
