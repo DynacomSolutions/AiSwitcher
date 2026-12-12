@@ -3154,7 +3154,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
         if (text.includes("UPDATE ais_transcript_file")) {
-          const [project, version, , id] = values as [string | null, number, unknown, string];
+          const [project, , version, , , , , , id] = values as [string | null, unknown, number, ...unknown[]];
           const row = files.find((f) => f.id === id);
           if (!row) return [];
           row.detected_project = project;
@@ -3204,7 +3204,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     expect(s3Reads).toBe(2);
   });
 
-  test("console-side detected_project backfill marks gap and missing_object misses without spinning", async () => {
+  test("console-side detected_project backfill schedules gap and missing-object retries", async () => {
     const ageIdentity = await generateIdentity();
     const files = [
       { id: "601", tool: "codex", project_key: "_", shipped_bytes: 128, event_ts: "2026-12-05T11:30:00.000Z", detected_project: null as string | null, metadata_version: 0 },
@@ -3231,10 +3231,10 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
         if (text.includes("UPDATE ais_transcript_file")) {
-          const [, ver, , id] = values as [unknown, number, unknown, string];
+          const [, retry, , , , , , , id] = values;
           const row = files.find((f) => f.id === String(id));
           if (!row) return [];
-          row.metadata_version = Math.max(row.metadata_version, Number(ver));
+          expect(retry).toBe("archive");
           return [{ first_event_at: row.event_ts, event_ts: row.event_ts }];
         }
         return [];
@@ -3255,7 +3255,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const archive = { objects: { get: async () => undefined }, ageIdentity };
     const res = await ingestHistoricalUsageBatch(makeSql(), { archive });
     expect(res.behind).toBe(false);
-    expect(files.every((f) => f.metadata_version === ARCHIVED_PROJECT_METADATA_VERSION)).toBe(true);
+    expect(files.map((file) => file.metadata_version)).toEqual([0, 0]);
   });
 
   test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {

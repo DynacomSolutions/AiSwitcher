@@ -718,8 +718,8 @@ async function reconcileHistoryPass(
   });
 }
 
-// The archive pass can use project knowledge that is unavailable to the shipper.
-export const ARCHIVED_PROJECT_METADATA_VERSION = TRANSCRIPT_METADATA_VERSION + 1;
+// Revisit Claude files marked version 6 by an incomplete backfill read.
+export const ARCHIVED_PROJECT_METADATA_VERSION = 7;
 
 interface BackfillCandidateRow {
   id: string;
@@ -740,8 +740,9 @@ export interface DetectedProjectBackfillResult {
 
 /**
  * Bounded console-side pass that populates `ais_transcript_file.detected_project` for already-shipped
- * transcripts using a decoded Claude folder key or evidence from the stored lines. Uses `metadata_version < ARCHIVED_PROJECT_METADATA_VERSION` so each file runs once, and rewinds
- * `gateway_usage_projects_state` for dates that gained a detected project.
+ * transcripts using a decoded Claude folder key or evidence from the stored lines.
+ * A complete read advances the version. An incomplete read schedules a retry for the same byte snapshot.
+ * Rewinds `gateway_usage_projects_state` for dates that gained a detected project.
  */
 export async function backfillTranscriptDetectedProjects(
   sql: SQL,
@@ -766,7 +767,12 @@ export async function backfillTranscriptDetectedProjects(
       AND COALESCE(tf.detected_project, '') = ''
       AND (tf.metadata_version < ${TRANSCRIPT_METADATA_VERSION}
            OR (tf.tool = 'claude' AND tf.metadata_version < ${ARCHIVED_PROJECT_METADATA_VERSION}))
-    ORDER BY COALESCE(tf.last_event_at, tf.first_event_at, tf.created_at) DESC, tf.id DESC
+      AND (tf.project_scan_retry_bytes IS DISTINCT FROM tf.shipped_bytes
+           OR tf.project_scan_retry_after <= now()
+           OR tf.project_scan_line_limit < ${maxLineBytes})
+    ORDER BY (tf.project_scan_retry_bytes IS NOT DISTINCT FROM tf.shipped_bytes),
+             tf.project_scan_retry_after NULLS LAST,
+             COALESCE(tf.last_event_at, tf.first_event_at, tf.created_at) DESC, tf.id DESC
     LIMIT ${maxFiles + 1}`) as BackfillCandidateRow[];
 
   let behind = candidates.length > maxFiles;
@@ -776,10 +782,9 @@ export async function backfillTranscriptDetectedProjects(
   }
 
   const knownProjects = await loadKnownProjects(sql);
-  interface BackfillOutcome {
-    file: BackfillCandidateRow;
-    detectedProject: string | null;
-  }
+  type BackfillOutcome = { file: BackfillCandidateRow } & (
+    { detectedProject: string | null } | { retry: "archive" | "line_limit" }
+  );
   const outcomes: BackfillOutcome[] = [];
   const toRead: BackfillCandidateRow[] = [];
   let batchBytes = 0;
@@ -833,30 +838,23 @@ export async function backfillTranscriptDetectedProjects(
             maxLineBytes,
             (line) => {
               const hit = tracker.observeLine(line);
-              return Boolean(hit.directProject);
+              return file.tool !== "claude" && Boolean(hit.directProject);
             },
           );
         } catch (err) {
           if (err instanceof SealError && err.kind === "decrypt") throw err;
-          behind = true;
+          outcomes.push({ file, retry: "archive" });
           continue;
         }
         if ("miss" in read) {
-          if (
-            read.miss === "no_parts" ||
-            read.miss === "corrupt_part" ||
-            read.miss === "part_too_large" ||
-            read.miss === "gap" ||
-            read.miss === "missing_object"
-          ) {
-            outcomes.push({ file, detectedProject: null });
-          } else {
-            behind = true;
-          }
+          outcomes.push({ file, retry: "archive" });
           continue;
         }
-        const detected = read.skippedRecords === 0 ? tracker.resolve({ allowPlurality: true }) ?? null : null;
-        outcomes.push({ file, detectedProject: detected });
+        if (read.skippedRecords > 0) {
+          outcomes.push({ file, retry: "line_limit" });
+          continue;
+        }
+        outcomes.push({ file, detectedProject: tracker.resolve({ allowPlurality: true }) ?? null });
       }
     };
 
@@ -877,12 +875,18 @@ export async function backfillTranscriptDetectedProjects(
     let minTs: string | null = null;
     let firstEvidenceTs: string | null = null;
     let unknownStart = false;
-    for (const { file, detectedProject } of outcomes) {
+    for (const outcome of outcomes) {
+      const { file } = outcome;
+      const retry = "retry" in outcome ? outcome.retry : null;
+      const detectedProject = "detectedProject" in outcome ? outcome.detectedProject : null;
       const updated = await tx`
         UPDATE ais_transcript_file
         SET detected_project = COALESCE(${detectedProject}, detected_project),
-            metadata_version = ${ARCHIVED_PROJECT_METADATA_VERSION},
-            metadata_updated_at = CASE WHEN ${detectedProject}::text IS NULL THEN metadata_updated_at ELSE now() END
+            metadata_version = CASE WHEN ${retry}::text IS NULL THEN ${ARCHIVED_PROJECT_METADATA_VERSION} ELSE metadata_version END,
+            metadata_updated_at = CASE WHEN ${detectedProject}::text IS NULL THEN metadata_updated_at ELSE now() END,
+            project_scan_retry_bytes = CASE WHEN ${retry}::text IS NOT NULL THEN shipped_bytes END,
+            project_scan_retry_after = CASE WHEN ${retry}::text = 'archive' THEN now() + interval '5 minutes' END,
+            project_scan_line_limit = CASE WHEN ${retry}::text = 'line_limit' THEN ${maxLineBytes}::bigint END
         WHERE id = ${file.id}::bigint AND generation = ${file.generation} AND shipped_bytes = ${file.shipped_bytes}::bigint
           AND project_key = ${file.project_key} AND diverged_at IS NULL
           AND COALESCE(detected_project, '') = '' AND metadata_version < ${ARCHIVED_PROJECT_METADATA_VERSION}

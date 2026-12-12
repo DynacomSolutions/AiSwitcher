@@ -3224,6 +3224,9 @@ cwd, project, model, times, message count, parent). It is off by default.
 - The Codex index and historical importer use project fields from the first `session_meta` record for the matching native session.
   The working folder, explicit project and hosted Git remotes must agree if they name a repository.
   The index stores the canonical label and preserves existing projects.
+  Migration `0080` keeps conflicting paths in `headerCwd` and legacy remote labels in `headerRemoteProject`.
+  Older workers can resume the version 1 state without using those fields for attribution.
+  The database keeps existing project and working-folder values if an older worker submits fields from a stale conflict state.
 - Resume: the stored `scan_state` is continued only when it has the known version and kind, belongs to the same path and
   ends at `indexed_bytes`. Anything else is read again from byte 0. A crash loses nothing: the state moves only with the
   write.
@@ -3242,7 +3245,12 @@ cwd, project, model, times, message count, parent). It is off by default.
 ### Refresh stored project evidence
 
 Historical session attribution version 4 re-reads eligible finished imports with blank projects from their stored parts.
-The archive metadata pass rechecks blank Claude projects with metadata versions below 6. It can store a verified label from the archived folder key.
+The archive metadata pass rechecks blank Claude projects with metadata versions below 7.
+It can store a verified label from the archived folder key.
+When it needs transcript records, it reads all shipped Claude parts before it marks the evidence complete.
+Migration `0081` lets incomplete reads keep their previous version.
+Missing objects and part gaps retry after five minutes. Oversized records retry when the configured line limit increases.
+Both can retry when new bytes ship. Unattempted files run before retries.
 A new label rewinds the bounded project recovery cursor to the first event day. The recovery pass records each ledger change and rewinds the roll-up.
 Both passes use the existing keys and preserve previously attributed rows.
 Only drive-qualified working folders can use Windows backslashes as separators.

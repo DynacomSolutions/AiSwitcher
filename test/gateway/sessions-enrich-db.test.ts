@@ -102,6 +102,47 @@ if (!url && process.env.CI && !optOut) {
       expect(JSON.stringify(indexed)).not.toContain(repository_url);
     });
 
+    test("Codex conflict state survives an append from an older enrichment writer", async () => {
+      const store = make();
+      const objects = new FakeObjects();
+      const rel = "archived_sessions/fixture-conflict.jsonl";
+      const sessionRef = "fixture-native-conflict";
+      const cwd = "/srv/repositories/fixture-org/fixture-cwd";
+      const manualCwd = "/srv/fixture-manual";
+      const manualProject = "fixture-org/manual";
+      const opts = { kind: "codex", sessionRef };
+      const header = JSON.stringify({
+        type: "session_meta", payload: { id: sessionRef, cwd, project: "fixture-org/other" },
+      });
+      const parts = await ingestLines(store, objects, rel, "conflict", [header], 1, 0, 0, opts);
+      const enricher = new SessionEnricher({ store, source: objects, identity: keys.identity, isLeader: () => true });
+      expect(await enricher.runOnce()).toMatchObject({ enriched: 1, errors: 0 });
+      const before = await row(rel);
+      expect(before).toMatchObject({ cwd: null, project: null, scan_state: { v: 1, headerCwd: cwd, headerProject: null } });
+      expect(before.scan_state).not.toHaveProperty("cwd");
+
+      // Simulate fields computed by a worker that read the unsafe v1 shape before the migration.
+      const legacyState = { ...before.scan_state, cwd, remoteProject: "fixture-org/other" };
+      const more = await ingestLines(store, objects, rel, "append", [
+        JSON.stringify({ type: "turn_context", payload: { model: "fixture-model" } }),
+      ], 1, 0, parts[0]!.endOffset, opts);
+      const end = more[0]!.endOffset;
+      await admin`UPDATE ais_session_file SET cwd = ${manualCwd}, project = ${manualProject} WHERE id = ${before.id}`;
+      await admin`
+        UPDATE ais_session_file SET indexed_bytes = ${end}, cwd = ${cwd}, project = 'fixture-org/fixture-cwd',
+          model = 'fixture-model', scan_state = ${{ ...legacyState, bytes: end, lines: 2, model: "fixture-model" }}::jsonb
+        WHERE id = ${before.id} AND indexed_bytes = ${before.indexed_bytes}`;
+      const after = await row(rel);
+      expect(after).toMatchObject({
+        cwd: manualCwd, project: manualProject, model: "fixture-model",
+        scan_state: { v: 1, headerCwd: cwd, headerRemoteProject: "fixture-org/other", headerProject: null, lines: 2, model: "fixture-model" },
+      });
+      expect(after.scan_state).not.toHaveProperty("cwd");
+      expect(after.scan_state).not.toHaveProperty("remoteProject");
+      expect(Number(after.indexed_bytes)).toBe(end);
+      expect(await enricher.runOnce()).toMatchObject({ enriched: 0, errors: 0 });
+    });
+
     test("queue, backlog, parts window, compare-and-set write", async () => {
       const store = make();
       const objects = new FakeObjects();

@@ -3,12 +3,13 @@ import { SQL } from "bun";
 import type { HistoricalUsageEvent } from "../../src/gateway/historical-ingest.ts";
 import {
   ARCHIVED_PROJECT_METADATA_VERSION,
+  backfillTranscriptDetectedProjects,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
   insertEventsInTx,
   type HistoricalIngestOptions,
 } from "../../src/gateway/historical-ingest-pg.ts";
-import { PROJECT_RECOVERY_VERSION } from "../../src/gateway/project-recovery-pg.ts";
+import { PROJECT_RECOVERY_VERSION, recoverHistoricalProjects } from "../../src/gateway/project-recovery-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
@@ -238,6 +239,97 @@ if (!url && process.env.CI && !optOut) {
       expect(await db`SELECT * FROM gateway_usage_project_recovery_rows`).toEqual(provenance);
       expect(await db`SELECT * FROM gateway_usage_historical_file_state`).toEqual(importState);
       expect(objects.reads).toEqual([]);
+    });
+  });
+
+  test("incomplete Claude evidence retries without blocking a complete blank file", async () => {
+    await withIngestTables(async (db) => {
+      const { identity: ageIdentity, recipient } = await makeKeys();
+      const session = "fixture-native-claude";
+      const dated = new Date(Date.now() - 3 * 86_400_000);
+      const projectFor = (identity: string) => `fixture-org/${identity}-repo`;
+      const manual = "fixture-org/manual";
+      const fixtures = ["missing", "gap", "oversized", "blank"] as const;
+      const files = [];
+      const objects = new Map<string, Uint8Array>();
+      const reads: string[] = [];
+      const archive = { ageIdentity, objects: { get: async (key: string) => {
+        reads.push(key);
+        return objects.get(key);
+      } } };
+
+      for (const [i, fixture] of fixtures.entries()) {
+        const ts = new Date(dated.getTime() - i * 60_000).toISOString();
+        const body = JSON.stringify({ type: "assistant", timestamp: ts, cwd: `/srv/repositories/${projectFor(fixture)}` });
+        const prefix = fixture === "blank" ? "{}" : body;
+        const suffix = fixture === "oversized" ? JSON.stringify({ padding: "界".repeat(400) }) : "{}";
+        const buffers = [Buffer.from(prefix + "\n"), Buffer.from(suffix + "\n")];
+        const [file] = await db`
+          INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, first_event_at, metadata_version)
+          VALUES ('fixture-node', 'claude', ${fixture}, '_', ${session}, ${fixture},
+                  ${buffers[0]!.length + buffers[1]!.length}, ${ts}, 6)
+          RETURNING id`;
+        const key = (part: number) => `tr:claude:${fixture}:${session}:${part}`;
+        await db.begin((tx) => insertEventsInTx(tx, [
+          { ...event(ts, key(0), null, 100 + i, 0.125), identity: fixture, sessionKey: session },
+          { ...event(ts, key(1), manual, 200 + i, 0.25), identity: fixture, sessionKey: session },
+        ]));
+        let restore = async () => {};
+        for (const [part, plain] of buffers.entries()) {
+          const start = part === 0 ? 0 : buffers[0]!.length;
+          const name = `${fixture}/${part}`;
+          const { stored, storedSha256 } = await sealPart(plain, recipient);
+          const addPart = async () => {
+            await db`
+              INSERT INTO ais_transcript_part (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len, object_key, encrypted, stored_sha256)
+              VALUES (${file!.id}, ${start}, ${start + plain.length}, ${plain.length}, ${stored.length}, 1,
+                      ${sha(plain)}, ${sha(plain)}, ${plain.length}, ${name}, true, ${storedSha256})`;
+          };
+          if (fixture === "gap" && part === 0) restore = addPart;
+          else await addPart();
+          if (fixture === "missing" && part === 1) restore = async () => { objects.set(name, stored); };
+          else objects.set(name, stored);
+        }
+        files.push({ id: file!.id, restore });
+      }
+
+      const rows = () => db<Array<{ identity: string; project: string | null }>>`
+        SELECT identity, historical_key, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
+        FROM gateway_usage ORDER BY historical_key`;
+      const metadata = () => db`
+        SELECT identity, detected_project, metadata_version FROM ais_transcript_file ORDER BY first_event_at DESC`;
+      const before = await rows();
+      const run = (maxLineBytes: number) => backfillTranscriptDetectedProjects(db, archive, { maxLineBytes, maxFiles: 1 });
+      for (const [i, fixture] of fixtures.entries()) {
+        expect(await run(1024)).toMatchObject({ filesScanned: 1, projectsBackfilled: 0, behind: i < 3 });
+        expect((await metadata())[i]).toEqual({
+          identity: fixture, detected_project: null, metadata_version: fixture === "blank" ? ARCHIVED_PROJECT_METADATA_VERSION : 6,
+        });
+      }
+      expect(await run(1024)).toMatchObject({ filesScanned: 0, behind: false });
+      expect(await rows()).toEqual(before);
+      const beforeReads = [...reads];
+      expect(await run(1024)).toMatchObject({ filesScanned: 0, behind: false });
+      expect(reads).toEqual(beforeReads);
+
+      for (const file of files.slice(0, 2)) {
+        await file.restore();
+        await db`UPDATE ais_transcript_file SET project_scan_retry_after = now() WHERE id = ${file.id}`;
+        expect(await run(1024)).toMatchObject({ filesScanned: 1, projectsBackfilled: 1 });
+      }
+      expect(await run(2048)).toMatchObject({ filesScanned: 1, projectsBackfilled: 1, behind: false });
+      expect(await run(2048)).toMatchObject({ filesScanned: 0, behind: false });
+      expect(await metadata()).toEqual(fixtures.map((identity) => ({
+        identity, metadata_version: ARCHIVED_PROJECT_METADATA_VERSION, detected_project: identity === "blank" ? null : projectFor(identity),
+      })));
+
+      // Backfill changes only archive evidence. Recovery applies it once, to the matching account.
+      expect(await rows()).toEqual(before);
+      const recovered = await recoverHistoricalProjects(db);
+      expect(recovered.rowsRecovered).toBe(3);
+      expect(await rows()).toEqual(before.map((r) =>
+        r.identity !== "blank" && r.project === null ? { ...r, project: projectFor(r.identity) } : r));
+      expect((await recoverHistoricalProjects(db)).rowsRecovered).toBe(0);
     });
   });
 

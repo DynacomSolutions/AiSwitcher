@@ -21,6 +21,9 @@ export interface CodexIndexState {
   cwd?: string;
   remoteProject?: string; // Read existing index state written before headerProject.
   headerProject?: string | null;
+  // Version 1 readers infer a project from cwd and remoteProject. Keep conflicting evidence out of these fields.
+  headerCwd?: string;
+  headerRemoteProject?: string;
   parentThreadId?: string;
   threadSource?: string;
   agentNickname?: string;
@@ -83,6 +86,12 @@ export function advanceCodexIndex(prev: CodexIndexState | null, chunk: IndexChun
       const text = textFromBlocks(payload.content);
       if (text?.trim() && !(payload.role === "user" && isCodexInjectedUserText(text))) s.messageCount += 1;
     }
+  }
+  if (s.headerProject === null) {
+    if (s.cwd !== undefined) s.headerCwd = s.cwd;
+    if (s.remoteProject !== undefined) s.headerRemoteProject = s.remoteProject;
+    delete s.cwd;
+    delete s.remoteProject;
   }
   s.bytes = chunk.endOffset;
   return s;
