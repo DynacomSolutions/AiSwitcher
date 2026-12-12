@@ -214,6 +214,87 @@ describe("empty or missing root", () => {
 });
 
 describe("shutdown", () => {
+  test("an interrupted walk over shipped files cannot complete the import", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 2).join("\n") + "\n");
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    store.failPut = (key) => key.includes(UUID_B);
+    const first = await make(r, index, store).shipper.scanOnce();
+    expect(first).toMatchObject({ filesTotal: 2, filesShipped: 1, complete: false });
+    store.failPut = undefined;
+
+    const files = await listed(r);
+    const interrupted = make(r, index, store, {
+      walk: async function* () {
+        yield files.find((f) => f.sessionId === UUID_A)!;
+        interrupted.shipper.requestStop();
+        yield files.find((f) => f.sessionId === UUID_B)!;
+      },
+    });
+    expect(await interrupted.shipper.scanOnce()).toMatchObject({
+      filesTotal: 1,
+      filesShipped: 1,
+      shippedParts: 0,
+      complete: false,
+    });
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).toBeNull();
+
+    const resumed = make(r, index, store);
+    expect(await resumed.shipper.scanOnce()).toMatchObject({
+      filesTotal: 2,
+      filesShipped: 2,
+      shippedParts: 1,
+      complete: true,
+    });
+    const completedAt = index.nodes.get("node-a")!.importCompleteAtMs;
+    expect(completedAt).not.toBeNull();
+    expect(await resumed.shipper.scanOnce()).toMatchObject({
+      filesTotal: 2,
+      filesShipped: 2,
+      shippedParts: 0,
+      complete: true,
+    });
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).toBe(completedAt);
+    expect(store.puts).toHaveLength(2);
+  });
+
+  test("ships the first batch before requesting another file and keeps its checkpoint incomplete", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 2).join("\n") + "\n");
+    const files = await listed(r);
+    const first = files.find((f) => f.sessionId === UUID_A)!;
+    const last = files.find((f) => f.sessionId === UUID_B)!;
+    const scan = make(r, undefined, undefined, {
+      walk: async function* () {
+        yield first;
+        for (let i = 0; i < 63; i += 1) {
+          yield { ...first, sessionId: `empty-${i}`, size: 0 };
+        }
+        expect(scan.store.puts).toHaveLength(1);
+        expect(scan.index.nodes.get("node-a")).toMatchObject({
+          filesTotal: 64,
+          filesShipped: 64,
+          importCompleteAtMs: null,
+        });
+        yield last;
+      },
+    });
+    const put = scan.store.put.bind(scan.store);
+    scan.store.put = async (key, bytes) => {
+      await put(key, bytes);
+      scan.clock.advance(10_000);
+    };
+    expect(await scan.shipper.scanOnce()).toMatchObject({
+      filesTotal: 65,
+      filesShipped: 65,
+      shippedParts: 2,
+      complete: true,
+    });
+  });
+
   test("a stop request ends the pass between files, within one part", async () => {
     const r = await root();
     for (let i = 0; i < 40; i += 1) {

@@ -58,7 +58,7 @@ export interface NodeProgress {
   bytesShipped: number;
   filesDiverged: number;
   lastScanAtMs: number;
-  /** True when the scan left no file with pending bytes. */
+  /** True only after an uninterrupted scan of a non-empty root leaves no files pending. */
   complete: boolean;
 }
 
@@ -89,7 +89,7 @@ export interface TranscriptIndex {
     meta: { firstEventAtMs: number | null; lastEventAtMs: number | null; detectedProject: string | null; metadataVersion: number },
   ): Promise<void>;
   markDiverged(fileId: number, reason: string): Promise<void>;
-  /** Saves the progress of the node. `failuresDelta` adds to the failure count; `shippedNow` sets the last ship time. */
+  /** Saves progress and preserves the first completion time. `failuresDelta` adds failures. `shippedNow` sets the last ship time. */
   saveNode(node: string, progress: NodeProgress, extra: { failuresDelta: number; lastError?: string; shippedNow: boolean }): Promise<void>;
 }
 

@@ -151,6 +151,10 @@ if (!url && process.env.CI && !optOut) {
       expect(done).not.toBeNull();
       await index.saveNode("node-a", { ...p, filesShipped: 9, complete: false }, { failuresDelta: 0, shippedNow: false });
       expect((await readNodeStates(sql))[0]!.importCompleteAtMs).toBe(done);
+      const firstCompleteAt = new Date("2026-03-01T09:00:00Z");
+      await admin`UPDATE ais_transcript_node SET import_complete_at = ${firstCompleteAt} WHERE node = 'node-a'`;
+      await index.saveNode("node-a", { ...p, filesShipped: 10, bytesShipped: 1000, complete: true }, { failuresDelta: 0, shippedNow: false });
+      expect((await readNodeStates(sql))[0]!.importCompleteAtMs).toBe(firstCompleteAt.getTime());
     });
   });
 
