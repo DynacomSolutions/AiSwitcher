@@ -16,7 +16,7 @@ import { PgTranscriptIndex } from "../../src/gateway/transcripts/index-store.ts"
 import { advanceSessionIndex } from "../../src/cli/sessions/indexer.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import type { HomeFileRow } from "../../src/gateway/home-store.ts";
-import { compareRetainedProjects, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { compareRetainedProjects, previewRetainedSessions, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
@@ -215,6 +215,41 @@ if (!url && process.env.CI && !optOut) {
       expect(rows).toHaveLength(1);
       expect(rows[0]?.groups).toBe(3);
       expect(rows[0]?.singleProjectLoss).toEqual({ groups: 0, requests: 0, tokens: 0, estCostUsd: 0 });
+    });
+  });
+
+  test("retained session preview requires exact counters and independent account-scoped evidence", async () => {
+    await withIngestTables(async db => {
+      await db.unsafe(`
+        INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, requests, input_tokens, est_cost_usd)
+        VALUES ('Asia/Bangkok','2026-09-10','claude','a','cli','fixture/one',4,40,10),
+               ('Asia/Bangkok','2026-09-10','claude','b','cli','fixture/one',1,10,5)`);
+      await db.unsafe(`
+        INSERT INTO gateway_usage (ts, provider, identity, client, app, session_key, project, input_tokens, output_tokens,
+          cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
+        SELECT ts::timestamptz, 'claude', account, 'cli', app, session, project, inp, 0, 0, 0, cost, 'ok', 200, 1, false
+        FROM (VALUES
+          ('2026-09-09T17:00Z','a','fixture','direct',NULL,10,1),
+          ('2026-09-10T00:00Z','a','fixture','foreign',NULL,10,2),
+          ('2026-09-10T01:00Z','a','fixture','mixed',NULL,10,3),
+          ('2026-09-10T02:00Z','a','fixture',NULL,NULL,10,4),
+          ('2026-09-10T02:00Z','b','fixture','foreign',NULL,9,5),
+          ('2026-09-01T00:00Z','a','fixture','direct','fixture/one',1,1),
+          ('2026-09-01T00:00Z','b','fixture','foreign','fixture/one',1,1),
+          ('2026-09-01T00:00Z','a','fixture','mixed','fixture/one',1,1),
+          ('2026-09-02T00:00Z','a','other','mixed',NULL,1,1)
+        ) AS events(ts,account,app,session,project,inp,cost)`);
+      await db`UPDATE gateway_usage_projects_daily SET project = ''`;
+      for (let pass = 0; pass < 2; pass++) {
+        const rows = await db.begin("READ ONLY", tx => previewRetainedSessions(tx, "Asia/Bangkok"));
+        expect(rows).toEqual([
+          { provider: "claude", reason: "conflict", requests: 1, tokens: 10, estCostUsd: 3 },
+          { provider: "claude", reason: "no_session", requests: 1, tokens: 10, estCostUsd: 4 },
+          { provider: "claude", reason: "same_session", requests: 1, tokens: 10, estCostUsd: 1 },
+          { provider: "claude", reason: "unconfirmed", requests: 1, tokens: 10, estCostUsd: 2 },
+          { provider: "claude", reason: "unmatched_balance", requests: 1, tokens: 10, estCostUsd: 5 },
+        ]);
+      }
     });
   });
 
