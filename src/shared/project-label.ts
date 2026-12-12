@@ -1,4 +1,5 @@
 import { originUrlOfFolder } from "./git-remote.ts";
+import { openCodeProjectConfig, type GatewayUrlTest } from "./project-headers.ts";
 
 /**
  * The project label a launch reports to the AI Gateway: the repository's `org/repo` from the git remote of the working folder, nothing else.
@@ -138,6 +139,10 @@ export function projectLaunchAdditions(input: {
   claudeRouted?: boolean;
   /** Codex: the text of the folder's `config.toml`, when it could be read. */
   codexConfig?: string | undefined;
+  /** OpenCode: the parsed `opencode.json` of the folder (its provider list), when it could be read. */
+  opencodeConfig?: Record<string, unknown> | undefined;
+  /** OpenCode: tells the gateway base URL from a provider URL. Without it no OpenCode header is added. */
+  isGatewayUrl?: GatewayUrlTest;
   env?: Record<string, string | undefined>;
 }): { env: Record<string, string | undefined>; args: string[] } {
   if (input.tool === "claude") {
@@ -157,6 +162,23 @@ export function projectLaunchAdditions(input: {
   const args = input.tool === "codex" && input.label !== undefined ? codexProjectArgs(input.codexConfig) : [];
   if (args.length > 0) out[PROJECT_SENT_ENV] = input.label;
   else if (env[PROJECT_SENT_ENV] !== undefined) out[PROJECT_SENT_ENV] = undefined;
+  // OpenCode reads provider headers from its config: the inline config (`OPENCODE_CONFIG_CONTENT`) carries the label on gateway providers only.
+  if (input.tool === "opencode" && input.isGatewayUrl !== undefined) {
+    let inline: Record<string, unknown> | undefined = {};
+    const inherited = env.OPENCODE_CONFIG_CONTENT;
+    if (inherited?.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(inherited);
+        inline = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+      } catch {
+        inline = undefined; // Not JSON: the memory projection reports it; the label never rewrites it.
+      }
+    }
+    if (inline !== undefined) {
+      const next = openCodeProjectConfig(input.opencodeConfig, inline, input.label, input.isGatewayUrl);
+      if (next.changed) out.OPENCODE_CONFIG_CONTENT = JSON.stringify(next.config);
+    }
+  }
   return { env: out, args };
 }
 

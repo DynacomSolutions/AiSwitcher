@@ -8,6 +8,7 @@ import { isRetired } from "../identities/retired.ts";
 import { parseCliArgs, resolveParentLaunchContext } from "./cli-args.ts";
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { applyCrushProjectHeader, readOpenCodeFileConfig } from "./project-headers.ts";
 import { projectLabelForLaunch, projectLaunchAdditions } from "./project-label.ts";
 import { MANAGED_REAL_BIN_DIR, resolveRealBinary, shimExecEnvVar } from "./resolve-binary.ts";
 import { IDENTITY_SESSION_MARKER, execReal } from "./exec.ts";
@@ -27,7 +28,7 @@ import { runLaunchGate } from "../spend/gate.ts";
 import { consumeOfflineWarned, shimOfflineNotice } from "./connectivity.ts";
 import { launchWithSession, runSessionSidecar, takeSidecarSpec } from "./session-sidecar.ts";
 import { addClaudeAccountPreload, CLAUDE_ACCOUNT_PRELOAD_MARKER, installClaudeAccountPreload } from "../identities/claude-account-preload.ts";
-import { isGatewayAccessToken, isGatewayRoutedDir, storedAccessToken } from "../identities/claude-gateway-entry.ts";
+import { isGatewayAccessToken, isGatewayBaseUrl, isGatewayRoutedDir, storedAccessToken } from "../identities/claude-gateway-entry.ts";
 import { CLAUDE_PROXY_ENV_KEYS } from "../identities/claude-usage-proxy.ts";
 
 export async function runWrapper(
@@ -157,9 +158,14 @@ export async function runWrapper(
     );
     // The project label (`org/repo` of the git remote) rides on gateway traffic only, never to a provider directly. See project-label.ts.
     const projectLabel = projectLabelForLaunch(process.cwd());
+    // Crush and OpenCode read provider headers from config, so the gateway providers (never a direct one) are matched by base URL.
+    const remoteGatewayBase = process.env.AIS_GATEWAY_REMOTE_URL || process.env.AIS_GATEWAY_PROXY_URL || undefined;
+    const isGatewayUrl = (url: unknown): boolean => isGatewayBaseUrl(url, remoteGatewayBase ? { remoteBase: remoteGatewayBase } : {});
+    if (cfg.toolName === "zai") await applyCrushProjectHeader(resolved.configDirValue, projectLabel, isGatewayUrl).catch(() => false);
     const project = projectLaunchAdditions({
       tool: cfg.toolName,
       label: projectLabel,
+      ...(cfg.toolName === "opencode" ? { opencodeConfig: await readOpenCodeFileConfig(resolved.configDirValue), isGatewayUrl } : {}),
       claudeRouted: cfg.toolName === "claude" ? await isGatewayRoutedDir(resolved.configDirValue) : false,
       codexConfig: cfg.toolName === "codex" && projectLabel !== undefined ? await readFile(join(resolved.configDirValue, "config.toml"), "utf8").catch(() => undefined) : undefined,
     });
@@ -175,6 +181,8 @@ export async function runWrapper(
       cfg,
       resolved.configDirValue,
       sharedConfigArgs,
+      // The memory projection extends OpenCode's inline config, so it must start from the one that carries the label.
+      { ...process.env, ...project.env },
     );
     const claudeAccountPreloadEnv: Record<string, string | undefined> = {};
     if (cfg.toolName === "claude" && isGatewayAccessToken(await storedAccessToken(resolved.configDirValue))) {
