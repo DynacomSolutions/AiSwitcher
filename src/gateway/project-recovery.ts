@@ -1,7 +1,6 @@
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { deriveSessionProjectKey } from "./historical-ingest.ts";
-import { storedProjectLabel } from "./historical-ingest-pg.ts";
 import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 
 /**
@@ -49,6 +48,18 @@ export interface SessionResolution {
   label?: string;
   /** The kinds of evidence that named the label (only for `recovered`). */
   sources?: EvidenceSource[];
+}
+
+/**
+ * A `project` stored on a session record is an inferred label (older indexers read it from the folder path). It counts only when it is
+ * plausible AND its owner is one that an explicit source names, so a folder name that looks like `org/repo` never becomes a project.
+ */
+export function storedProjectLabel(raw: string | null, known: Iterable<string>): string | undefined {
+  const context = contextOfKnown(known);
+  const label = validProjectLabel(raw, context);
+  // No evidence yet (fresh DB: no live headers, no canonical folders): the plausibility check alone decides.
+  if (label === undefined || context === undefined || context.knownOrgs.size === 0) return label;
+  return context.knownOrgs.has(label.split("/")[0]!) ? label : undefined;
 }
 
 const clean = (v: string | null | undefined): string => (typeof v === "string" ? v.trim() : "");

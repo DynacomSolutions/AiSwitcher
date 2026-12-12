@@ -2,7 +2,8 @@ import { codexRefFromPath } from "../cli/sessions/codex-indexer.ts";
 import { parseMetaLine } from "../cli/sessions/codex.ts";
 import { createHash } from "node:crypto";
 import type { SQL } from "bun";
-import { contextOfKnown } from "../shared/project-context.ts";
+import { resolveSessionProject, storedProjectLabel } from "./project-recovery.ts";
+export { storedProjectLabel } from "./project-recovery.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
@@ -19,7 +20,8 @@ import {
   type HistoricalUsageEvent,
   type UnpricedProjectDayTotal,
   deriveSessionIdentity,
-  deriveSessionProjectKey,
+  sessionFileMatchesIdentity,
+  verifiedSessionFolder,
 } from "./historical-ingest.ts";
 import { MAX_PART_BYTES as MAX_SESSION_PART_PLAIN_BYTES } from "./sessions/session-store.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
@@ -41,9 +43,9 @@ export { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, rewin
 /**
  * Version of the project attribution a session-archive file got, stored in
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
- * older version is read again, so new evidence (git remote, alternate paths, parent session) can label its rows.
+ * older version is read again, so new evidence (git remote or verified alternate paths) can label its rows.
  */
-export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 4;
+export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 5;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -1267,70 +1269,28 @@ interface SessionCandidateRow extends ArchiveCandidateVersion {
   started_at: Date | string | null;
 }
 
-/** The label of one stored session path: the Claude project folder key first, then the working-folder layouts. */
-export function labelOfSessionPath(kind: string, root: string | null, relPath: string | null, known: Iterable<string>): string | null {
-  const key = deriveSessionProjectKey(kind, relPath);
-  const fromKey = key === "_" ? undefined : decodeProjectKey(key, known);
-  if (fromKey) return fromKey;
-  const full = [root ?? "", relPath ?? ""].filter((part) => part !== "").join("/");
-  for (const path of [full, root ?? ""]) {
-    if (path === "") continue;
-    const label = labelFromCwd(path, known);
-    if (label) return label;
-  }
-  return null;
-}
-
-/** The only distinct label of `labels`, else null: two different labels are ambiguous and give none. */
-export function onlyLabel(labels: Iterable<string | null>): string | null {
-  const set = new Set<string>();
-  for (const label of labels) if (label) set.add(label);
-  return set.size === 1 ? [...set][0]! : null;
-}
-
-/** The label of a session row's own `project` column, else of its working folder. */
-export function labelOfSessionRow(row: { project: string | null; cwd: string | null }, known: Iterable<string>): string | null {
-  const direct = storedProjectLabel(row.project, known);
-  if (direct) return direct;
-  const cwd = row.cwd?.trim() ?? "";
-  return cwd === "" ? null : (labelFromCwd(cwd, known) ?? null);
-}
-
-/**
- * A `project` stored on a session record is an inferred label (older indexers read it from the folder path). It counts only when it is
- * plausible AND its owner is one that an explicit source names, so a folder name that looks like `org/repo` never becomes a project.
- */
-export function storedProjectLabel(raw: string | null, known: Iterable<string>): string | undefined {
-  const context = contextOfKnown(known);
-  const label = validProjectLabel(raw, context);
-  // No evidence yet (fresh DB: no live headers, no canonical folders): the plausibility check alone decides.
-  if (label === undefined || context === undefined || context.knownOrgs.size === 0) return label;
-  return context.knownOrgs.has(label.split("/")[0]!) ? label : undefined;
-}
-
-/**
- * Evidence for a session that has no project of its own (its `project` and `cwd` columns and its transcript lines named none):
- *  1. the other paths that held the session (`ais_session_path`), when they all name one repository;
- *  2. the parent session (`parent_ref`), when all its copies name one repository (the highest generation with a label first).
- * Ambiguous evidence gives null, never a guess. The caller applies the label only to events that have no project.
- */
-export async function recoverSessionProject(
-  sql: SQL,
-  file: Pick<SessionCandidateRow, "id" | "kind" | "parent_ref">,
-  known: Iterable<string>,
-): Promise<string | null> {
-  const paths = (await sql`
-    SELECT root, rel_path FROM ais_session_path WHERE file_id = ${file.id}::bigint`) as Array<{ root: string | null; rel_path: string | null }>;
-  const fromPaths = onlyLabel(paths.map((p) => labelOfSessionPath(file.kind, p.root, p.rel_path, known)));
-  if (fromPaths) return fromPaths;
-  const parentRef = file.parent_ref?.trim();
-  if (!parentRef) return null;
-  const parents = (await sql`
-    SELECT project, cwd, generation FROM ais_session_file
-    WHERE kind = ${file.kind} AND session_ref = ${parentRef} AND id <> ${file.id}::bigint
-      AND (project IS NOT NULL OR cwd IS NOT NULL)
-    ORDER BY generation DESC`) as Array<{ project: string | null; cwd: string | null; generation: number }>;
-  return onlyLabel(parents.map((row) => labelOfSessionRow(row, known)));
+/** Storage roots and parent sessions cannot establish a working folder. */
+async function recoverSessionProject(sql: SQL, file: SessionCandidateRow, identity: string, known: string[]): Promise<string | null> {
+  const kind = file.kind;
+  if (kind !== "claude" || !sessionFileMatchesIdentity({
+    kind, root: file.root, relPath: file.rel_path, pool: file.pool, identity: file.identity,
+  }, identity)) return null;
+  const copies = (await sql`
+    SELECT root, rel_path, pool FROM ais_session_path WHERE file_id = ${file.id}::bigint`) as
+    Array<Pick<SessionCandidateRow, "root" | "rel_path" | "pool">>;
+  const paths = [file, ...copies].flatMap(row => {
+    const { root, rel_path: relPath, pool } = row;
+    const place = { kind, root, relPath, pool, identity: row === file ? file.identity : null };
+    return verifiedSessionFolder(place, identity, file.session_ref) === "_" ? [] : [{ root, relPath }];
+  });
+  if (!paths.length) return null;
+  const parents = !file.parent_ref?.trim() ? [] : (await sql`
+    SELECT project, cwd, identity, root, rel_path, pool FROM ais_session_file
+    WHERE kind = ${kind} AND session_ref = ${file.parent_ref.trim()} AND id <> ${file.id}::bigint
+      AND (project IS NOT NULL OR cwd IS NOT NULL)` as SessionCandidateRow[]).filter(row =>
+    sessionFileMatchesIdentity({ kind, root: row.root, relPath: row.rel_path, pool: row.pool, identity: row.identity }, identity));
+  return resolveSessionProject({ kind, records: [{ kind, project: null, cwd: null, paths }],
+    parents, transcripts: [], ledgerLabels: [] }, known).label ?? null;
 }
 
 interface SessionPartDbRow {
@@ -1669,7 +1629,8 @@ export async function ingestSessionArchiveBatch(
           identity,
           sessionId: file.session_ref,
           nativeSessionRef: true,
-          projectKey: deriveSessionProjectKey(file.kind, file.rel_path),
+          // Compare the primary folder with all verified copies before applying it.
+          projectKey: "_",
           detectedProject: fallbackProject,
           knownProjects,
           requireMatchingSessionMeta: true,
@@ -1702,8 +1663,8 @@ export async function ingestSessionArchiveBatch(
         let events = extractor.finish();
         let project = events.find((e) => e.project !== null)?.project ?? fallbackProject;
         if (project === null && !extractor.hasProjectConflict) {
-          // Nothing in the row or the lines named a repository: try the other paths and the parent session.
-          const recovered = (cwd === "" ? undefined : labelFromCwd(cwd, knownProjects)) ?? await recoverSessionProject(sql, file, knownProjects);
+          // A parent can contradict the verified folders but cannot supply the label.
+          const recovered = (cwd === "" ? undefined : labelFromCwd(cwd, knownProjects)) ?? await recoverSessionProject(sql, file, identity, knownProjects);
           if (recovered) {
             project = recovered;
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));

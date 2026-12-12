@@ -1,8 +1,7 @@
 import { projectReportDates } from "./project-report-dates.ts";
 import type { SQL } from "bun";
-import { claudeRefsFromPath } from "../cli/sessions/claude-indexer.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
-import { deriveSessionPathIdentity, deriveSessionProjectKey, sessionFileMatchesIdentity } from "./historical-ingest.ts";
+import { deriveSessionPathIdentity, verifiedSessionFolder, sessionFileMatchesIdentity } from "./historical-ingest.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -203,12 +202,13 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   // One physical file can have several gateway archive paths. A copy proves only
   // its own folder and account. Never carry the original file’s project or cwd across accounts.
   const copies = await tx.unsafe(`
-    SELECT DISTINCT k.*, p.root, p.rel_path, p.pool
+    SELECT DISTINCT k.*, f.identity AS file_identity, f.root, f.rel_path, f.pool,
+           p.root AS copy_root, p.rel_path AS copy_path, p.pool AS copy_pool
     FROM (${missingSessions}) k
     JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
     JOIN ais_session_path p ON p.file_id = f.id
     WHERE k.provider = 'claude' AND (p.root, p.rel_path) IS DISTINCT FROM (f.root, f.rel_path)`, args) as
-    Array<SessionKey & { root: string; rel_path: string; pool: string | null }>;
+    Array<Omit<SessionRecordRow, "project" | "cwd"> & { copy_root: string; copy_path: string; copy_pool: string | null }>;
   const bySessionRows = await tx.unsafe(`
     SELECT DISTINCT k.*, f.detected_project, f.project_key
     FROM (${missingSessions}) k
@@ -236,14 +236,12 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const key = { provider, identity, session_key };
     observe(key, rollupSessionLabel(project, null, known));
     observe(key, rollupSessionLabel(null, cwd, known));
-    if (provider === "claude" && rel_path && claudeRefsFromPath(rel_path.replace(/\\/g, "/")).sessionRef === session_key) {
-      observeFolder(key, deriveSessionProjectKey(provider, rel_path));
-    }
+    observeFolder(key, verifiedSessionFolder({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity, session_key));
   }
-  for (const { provider, identity, session_key, root, rel_path, pool } of copies) {
-    if (!rel_path || !sessionFileMatchesIdentity({ kind: provider, root, relPath: rel_path, pool }, identity)) continue;
-    if (claudeRefsFromPath(rel_path.replace(/\\/g, "/")).sessionRef !== session_key) continue;
-    observeFolder({ provider, identity, session_key }, deriveSessionProjectKey(provider, rel_path));
+  for (const { provider, identity, session_key, root, rel_path, pool, file_identity, copy_root, copy_path, copy_pool } of copies) {
+    if (!sessionFileMatchesIdentity({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity)) continue;
+    const folder = verifiedSessionFolder({ kind: provider, root: copy_root, relPath: copy_path, pool: copy_pool }, identity, session_key);
+    observeFolder({ provider, identity, session_key }, folder);
   }
   for (const { provider, identity, session_key, detected_project, project_key } of bySessionRows) {
     const key = { provider, identity, session_key };

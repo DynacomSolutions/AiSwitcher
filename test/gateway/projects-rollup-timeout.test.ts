@@ -252,8 +252,10 @@ describe("session-based project attribution helpers", () => {
       unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
         if (text.includes("JOIN ais_session_path p")) {
           const copy = { provider: "claude", identity: "fixture-account", session_key: "copy", root: "archive",
-            rel_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fwidget/copy.jsonl", pool: null };
-          return Promise.resolve([copy, { ...copy, identity: "other" }, { ...copy, session_key: "other" }]);
+            file_identity: "fixture-account", copy_root: "archive",
+            copy_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fwidget/copy.jsonl", copy_pool: null };
+          return Promise.resolve([copy, { ...copy, identity: "other" }, { ...copy, session_key: "other" },
+            { ...copy, file_identity: "other", session_key: "foreign", copy_path: copy.copy_path.replace("copy.jsonl", "foreign.jsonl") }]);
         }
         if (text.includes("JOIN ais_session_file f")) {
           const file = {

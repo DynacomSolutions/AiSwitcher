@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { sessionFileMatchesIdentity } from "./historical-ingest.ts";
+import { sessionFileMatchesIdentity, verifiedSessionFolder } from "./historical-ingest.ts";
 import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
@@ -27,7 +27,7 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 5;
+export const PROJECT_RECOVERY_VERSION = 6;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;
@@ -205,9 +205,10 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   for (const f of files) {
     const ev = out.get(f.session_ref);
     if (ev === undefined) continue;
-    const own = (pathsByFile.get(f.id) ?? []).filter((path) =>
-      ownIdentity({ identity: null, root: path.root, rel_path: path.relPath, pool: path.pool }));
-    const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths: [{ root: f.root, relPath: f.rel_path }, ...own] };
+    const primary = { root: f.root, relPath: f.rel_path, identity: f.identity, pool: f.pool };
+    const paths = [primary, ...(pathsByFile.get(f.id) ?? [])].filter(path =>
+      verifiedSessionFolder({ kind: provider, ...path }, identity, f.session_ref) !== "_");
+    const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths };
     (ev.records as SessionRecordEvidence[]).push(record);
     const ref = f.parent_ref?.trim();
     if (ref) (ev.parents as Array<{ project: string | null; cwd: string | null }>).push(...(parentsByRef.get(ref) ?? []));
