@@ -325,7 +325,7 @@ describe("item 4: attribution diagnostics", () => {
     const publication = (await readProjectsDiagnostics(sql)).historyPublication;
     expect(publication?.coverage).toEqual({ activeRows: 4, uncoveredRows: 3, uncoveredAccounts: 2, snapshotZones: 1,
       gaps: ["account", "day", "model"].map(reason => ({ provider: "bedrock", reason, rows: 1 })),
-      bedrockEvidence: { pricedAccountDays: 1, matchedAccountDays: 1 } });
+      bedrockEvidence: { pricedAccountDays: 1, matchedAccountDays: 1, unverifiedModelDays: 0 } });
     expect(JSON.stringify(publication)).not.toContain("fixture-");
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
   });
@@ -348,7 +348,29 @@ describe("item 4: attribution diagnostics", () => {
       return [];
     });
     expect((await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence)
-      .toEqual({ pricedAccountDays: 2, matchedAccountDays: 1 });
+      .toEqual({ pricedAccountDays: 2, matchedAccountDays: 1, unverifiedModelDays: 1 });
+  });
+
+  test("a token day outside one model span cannot corroborate the combined Bedrock account day", async () => {
+    const generation = "2026-09-15T00:00:00Z";
+    const row = { provider: "aws-bedrock", generation, imported_at: generation, identity: "fixture-a", zone: "Asia/Bangkok",
+      input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, est_cost_usd: 5 };
+    const day = "2026-09-10";
+    const { sql, texts } = mockSql(text => {
+      if (text.includes("SELECT paused")) return [{ paused: true }];
+      if (text.includes("SELECT h.source, h.generation")) return [
+        { ...row, source: "host-snapshot-models", model: "model-a", first_day: day, last_day: day },
+        { ...row, source: "host-snapshot-models", model: "model-b", first_day: "2026-09-11", last_day: "2026-09-12" },
+        { ...row, source: "host-snapshot-daily-tokens", day, input_tokens: 200, est_cost_usd: 0 },
+      ];
+      if (text.includes("SELECT identity, to_char(ts AT TIME ZONE")) return [
+        { identity: row.identity, day, project: "fixture-org/widget", tokens: 200 },
+      ];
+      return [];
+    });
+    expect((await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence)
+      .toEqual({ pricedAccountDays: 1, matchedAccountDays: 0, unverifiedModelDays: 1 });
+    expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
   });
 
   test("a failed publication check leaves the rest of the report available", async () => {

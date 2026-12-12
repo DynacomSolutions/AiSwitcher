@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import { HISTORICAL_INGEST_APP, canonicalGatewayProvider, isSharedTranscriptIdentity, type HistoricalUsageEvent } from "./historical-ingest.ts";
-import type { UsageHistoryStored } from "./types.ts";
+import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
 // Bump when publication semantics change so the latest stored inputs are rechecked.
@@ -205,6 +205,13 @@ function snapshotCoverage(source: readonly UsageHistoryStored[]): Map<string, Co
     }
   }
   return accounts;
+}
+
+/** Use the same model intervals as the publication guard. Never bridge gaps between stored spans. */
+export function snapshotModelDayCheck(source: readonly UsageHistoryStored[]) {
+  const accounts = snapshotCoverage(source);
+  return (provider: GatewayProvider, identity: string, model: string | null, day: string) =>
+    accounts.get(accountKey(provider, identity))?.modelSpans.get(model)?.some(span => day >= span.first && day <= span.last) ?? false;
 }
 
 /** Read only the active projection. A matching key proves source coverage, not balance or registry continuity. */
