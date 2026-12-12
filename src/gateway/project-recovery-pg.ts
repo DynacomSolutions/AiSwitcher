@@ -1,6 +1,6 @@
 import type { SQL } from "bun";
 import { deriveSessionIdentity, deriveSessionPathIdentity } from "./historical-ingest.ts";
-import { HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ingest-pg.ts";
+import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
   CLAUDE_SESSION_SQL, isRecovered, KEY_PROOF_TOOLS, resolveSessionProject, SAFE_SESSION_SQL, type RecoveryCategory, type SessionEvidence, type SessionRecordEvidence,
@@ -104,7 +104,8 @@ const provenSession = (a: string): string => {
       AND (${blankSessionKey(a)} OR btrim(${a}.session_key) = ${session}) THEN ${session} END`;
 };
 const codexEvidence = (a: string): string => `(${a}.provider = 'codex' AND COALESCE(${a}.est_cost_usd, 0) = 0 AND ${a}.input_tokens + ${a}.output_tokens > 0)`;
-const WINDOW = "g.historical_active AND g.ts >= $1::timestamptz AND g.ts < $2::timestamptz";
+const TIME_WINDOW = "g.ts >= $1::timestamptz AND g.ts < $2::timestamptz";
+const WINDOW = `g.historical_active AND ${TIME_WINDOW}`;
 const PROV = "gateway_usage_project_recovery_rows";
 const unknownPriorKey = (p: string): string => `(${p}.key_recovered AND NOT ${p}.previous_key_known)`;
 const matchesRetraction = (g: string, p: string): string =>
@@ -268,9 +269,9 @@ async function retireStaleProvenance(tx: SQL, lo: string, hi: string): Promise<s
   const rows = (await tx.unsafe(
     `WITH stale AS (
        SELECT p.historical_key, p.ts, ${codexEvidence("g")} AS codex_evidence
-       FROM ${PROV} p LEFT JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts AND ${WINDOW}
+       FROM ${PROV} p LEFT JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts AND ${TIME_WINDOW}
          AND g.app = 'historical-ingest'
-       WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND (
+       WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND g.historical_active IS NOT FALSE AND (
          (p.disposition = 'active' AND g.project IS DISTINCT FROM p.label) OR
          (p.disposition = 'retracted' AND (g.historical_key IS NULL OR NOT ${matchesRetraction("g", "p")})))),
      r AS (
@@ -633,7 +634,10 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     }
 
     if (totals.minTs !== null) await rewindProjectsState(tx, totals.minTs);
-    if (totals.codexChanged) await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
+    if (totals.codexChanged) {
+      await fenceHistoricalPublication(tx);
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
+    }
     // Work size: back up after a pass that stayed inside its bounds.
     const nextBudget = Math.min(maxSessions, Math.max(1, (state.budget ?? maxSessions) * 2));
     const behind = nextCursor <= today;
@@ -671,9 +675,9 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
          SELECT p.historical_key, p.ts, p.label, p.previous_project, p.key_recovered, p.previous_session_key, p.previous_key_known,
                 p.disposition, g.session_key AS current_key, ${keyChanged("g", "p")} AS manual_key,
                 ${codexEvidence("g")} AS codex_evidence
-         FROM ${PROV} p LEFT JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts AND ${WINDOW}
+         FROM ${PROV} p LEFT JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts AND ${TIME_WINDOW}
            AND g.app = 'historical-ingest'
-         WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND (
+         WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND g.historical_active IS NOT FALSE AND (
            p.disposition = 'active' OR
            (p.disposition = 'retracted' AND (g.historical_key IS NULL OR NOT ${matchesRetraction("g", "p")})))
          ORDER BY p.ts, p.historical_key LIMIT $3::int),
@@ -705,7 +709,10 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
     }
     const minTs = isoOf(r.min_ts);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
-    if (r.codex_changed === true) await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
+    if (r.codex_changed === true) {
+      await fenceHistoricalPublication(tx);
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
+    }
     return { reverted: num(r.changed), skippedChanged: num(r.taken) - num(r.changed), more: num(r.taken) >= limit, minTs };
   });
 }

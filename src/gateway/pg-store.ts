@@ -79,6 +79,7 @@ import historicalLedgerRevisions0076 from "./migrations/0076_historical_ledger_r
 import projectRecovery0074 from "./migrations/0074_project_recovery.sql" with { type: "text" };
 import projectRecoveryPreviousKey0075 from "./migrations/0075_project_recovery_previous_key.sql" with { type: "text" };
 import projectRecoveryOwnership0076 from "./migrations/0076_project_recovery_ownership.sql" with { type: "text" };
+import projectRecoveryOwnership0077 from "./migrations/0077_project_recovery_ownership.sql" with { type: "text" };
 import projectRecoveryProtocol0078 from "./migrations/0078_project_recovery_protocol.sql" with { type: "text" };
 import projectRecoverySpendRewind0079 from "./migrations/0079_project_recovery_spend_rewind.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
@@ -175,7 +176,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0075_project_recovery_previous_key", sql: projectRecoveryPreviousKey0075 },
   { version: "0076_project_recovery_ownership", sql: projectRecoveryOwnership0076 },
   // Both published versions install the same schema. Execute the idempotent SQL for either missing version.
-  { version: "0077_project_recovery_ownership", sql: projectRecoveryOwnership0076 },
+  { version: "0077_project_recovery_ownership", sql: projectRecoveryOwnership0077 },
   { version: "0078_project_recovery_protocol", sql: projectRecoveryProtocol0078 },
   { version: "0079_project_recovery_spend_rewind", sql: projectRecoverySpendRewind0079 },
 ];

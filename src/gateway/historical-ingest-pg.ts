@@ -1,10 +1,9 @@
 import { codexRefFromPath } from "../cli/sessions/codex-indexer.ts";
 import { createHash } from "node:crypto";
 import type { SQL } from "bun";
-import { parseIdentitiesFile } from "../identities/store.ts";
-import { aisBedrockRegistryPath } from "../shared/ais-home.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
+import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
   canonicalGatewayProvider,
   createHistoricalTranscriptExtractor,
@@ -21,7 +20,6 @@ import {
   deriveSessionIdentity,
   deriveSessionProjectKey,
 } from "./historical-ingest.ts";
-import type { HomeStoreClient } from "./home-store.ts";
 import { MAX_PART_BYTES as MAX_SESSION_PART_PLAIN_BYTES } from "./sessions/session-store.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
 import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
@@ -37,6 +35,7 @@ import {
   HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
   publishHistoricalRepair, rewindProjectsState, startHistoricalRepair, type ArchiveRepair,
 } from "./historical-ledger-pg.ts";
+export { readHistoricalBedrockIdentities } from "./historical-bedrock-identities.ts";
 export { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 /**
  * Version of the project attribution a session-archive file got, stored in
@@ -82,7 +81,7 @@ export interface HistoricalIngestOptions {
    * mode and tests without a sessions object store degrade cleanly.
    */
   sessionsArchive?: HistoricalSessionArchive;
-  loadBedrockIdentities?: () => Promise<readonly BedrockIdentityNames[]>;
+  loadBedrockIdentities?: () => Promise<HistoricalBedrockRegistrySnapshot | undefined>;
   /** Run the project recovery pass (`project-recovery-pg.ts`) once the archives are caught up. Off by default. */
   recoverProjects?: boolean;
   maxFiles?: number;
@@ -515,48 +514,54 @@ async function loadTranscriptCoverage(
   return out;
 }
 
-/** Stable fingerprint of the registry: order-independent, never empty (an empty registry has its own value). */
-export function bedrockRegistryFingerprint(registry: readonly BedrockIdentityNames[]): string {
+/** Stable fingerprint of effective alias evidence. An empty set has its own value. */
+export function bedrockRegistryFingerprint(
+  registry: readonly BedrockIdentityNames[],
+  registries?: HistoricalBedrockRegistrySnapshot["registries"],
+): string {
   const rows = registry
     .map(({ name, aliases }) => JSON.stringify([name, [...new Set(aliases ?? [])].sort()]))
     .sort();
-  return `v1:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
+  const prefix = registries === undefined ? "v1" : `v2:${[...registries].sort().join(",")}`;
+  return `${prefix}:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
 }
 
-/** Read only the Bedrock registry from the same store used for account management. */
-export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<readonly BedrockIdentityNames[]> {
-  const path = aisBedrockRegistryPath("");
-  const matches = (await store.list()).filter((row) => row.kind === "derived" && (row.path === path || row.path.endsWith(`/${path}`)));
-  if (matches.length !== 1) return [];
-  const [row] = await store.get([matches[0]!.path]);
-  if (!row) throw new Error("could not read the Bedrock identity registry");
-  try {
-    return parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))).identities;
-  } catch {
-    throw new Error("the Bedrock identity registry is invalid");
+function requireKnownBedrockRegistries(
+  fingerprints: Iterable<string>,
+  available: HistoricalBedrockRegistrySnapshot["registries"],
+): void {
+  for (const fingerprint of fingerprints) {
+    if (!fingerprint.startsWith("v2:")) continue;
+    const known = fingerprint.split(":")[1]!.split(",").filter(Boolean);
+    for (const tool of known) {
+      if (!available.some((present) => present === tool)) {
+        throw new Error(`could not read the previously seen ${tool} identity registry`);
+      }
+    }
   }
 }
 
+const isLegacyBedrockFingerprint = (fingerprint: string): boolean => /^v1:[0-9a-f]{64}$/.test(fingerprint);
+
 /**
- * Unpriced Codex transcript days that carry a project, for Bedrock identities: the evidence that
+ * Unpriced Codex transcript days including their blank share, for Bedrock identities. The evidence
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
 async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
   if (names.length === 0) return [];
   const rows = (await tx`
-      SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, lower(trim(project)) AS project,
+      SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, COALESCE(lower(trim(project)), '') AS project,
         COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
       FROM gateway_usage
       WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
-        AND NULLIF(trim(project), '') IS NOT NULL
         AND identity = ANY(${names}::text[])
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   const out: UnpricedProjectDayTotal[] = [];
   for (const r of rows) {
-    if (!r.day || !r.project) continue;
+    if (!r.day) continue;
     out.push({ identity: String(r.identity ?? ""), day: String(r.day), project: String(r.project), tokens: Number(r.tokens ?? 0) });
   }
   return out;
@@ -613,14 +618,27 @@ async function reconcileHistoryInTx(
       WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
         AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
     ) AS present`)[0]?.present === true;
-  const registry = hasBedrock && loadBedrockIdentities ? await loadBedrockIdentities() : undefined;
-  const fingerprint = registry !== undefined ? bedrockRegistryFingerprint(registry) : "";
-  const registryChanged = fingerprint !== "" &&
-    inputs.some((r) => current.find((d) => d.source === r.source)?.bedrock_registry_fingerprint !== fingerprint);
-  if (!archive && !stale(inputs, current) && !registryChanged) return EMPTY_RECONCILE;
-  if (hasBedrock && registry === undefined && current.some((r) => r.bedrock_registry_fingerprint)) {
-    throw new Error("the Bedrock identity registry is unavailable for host-history reconciliation");
+  const snapshot = hasBedrock ? await loadBedrockIdentities?.() : undefined;
+  const available = snapshot?.registries ?? [];
+  const bedrockIdentities = snapshot?.identities ?? [];
+  const previousFingerprints = new Map(current.map((row) => [row.source, row.bedrock_registry_fingerprint ?? ""]));
+  const legacyOriginUnknown = hasBedrock && !(available.includes("Bedrock") && available.includes("Codex"));
+  if (hasBedrock) {
+    requireKnownBedrockRegistries(previousFingerprints.values(), available);
+    if (legacyOriginUnknown) {
+      const legacyFingerprint = bedrockRegistryFingerprint(bedrockIdentities);
+      if ([...previousFingerprints.values()].some((value) => isLegacyBedrockFingerprint(value) && value !== legacyFingerprint)) {
+        throw new Error("could not verify the legacy Bedrock alias evidence with the available identity registries");
+      }
+    }
   }
+  const fingerprint = snapshot ? bedrockRegistryFingerprint(bedrockIdentities, available) : "";
+  const fingerprintFor = (source: string): string => {
+    const previous = previousFingerprints.get(source) ?? "";
+    return legacyOriginUnknown && isLegacyBedrockFingerprint(previous) ? previous : fingerprint || previous;
+  };
+  const registryChanged = inputs.some((r) => fingerprintFor(r.source) !== (previousFingerprints.get(r.source) ?? ""));
+  if (!archive && !stale(inputs, current) && !registryChanged) return EMPTY_RECONCILE;
   const historyRows = (await tx`
     SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
       h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
@@ -654,7 +672,6 @@ async function reconcileHistoryInTx(
   new Intl.DateTimeFormat("en-US", { timeZone: historyZone });
   const transcriptTotals = await loadTranscriptCoverage(tx, historyZone);
   const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
-  const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
   const bedrockNames = new Set([
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
@@ -674,7 +691,7 @@ async function reconcileHistoryInTx(
     poolLiveFirstMsByProvider: poolLiveCutoffs,
   });
 
-  const evidence = inputs.map((input) => ({ ...input, bedrockRegistryFingerprint: fingerprint, zone: historyZone }));
+  const evidence = inputs.map((input) => ({ ...input, bedrockRegistryFingerprint: fingerprintFor(input.source), zone: historyZone }));
   if (archive) {
     await tx`UPDATE gateway_usage_history_repairs SET inputs = ${JSON.stringify(evidence)}::text::jsonb WHERE id = ${archive.id}::bigint`;
   }
@@ -685,7 +702,7 @@ async function reconcileHistoryInTx(
     const genIso = toIso(r.generation);
     await tx`
       INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark, events_ingested, blocked_accounts, updated_at)
-      VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${blockedAccounts === 0 ? r.watermark : null}, ${inserted}, ${blockedAccounts}, now())
+      VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprintFor(r.source)}, ${blockedAccounts === 0 ? r.watermark : null}, ${inserted}, ${blockedAccounts}, now())
       ON CONFLICT (source) DO UPDATE SET
         generation = CASE WHEN EXCLUDED.blocked_accounts = 0 THEN EXCLUDED.generation
           ELSE gateway_usage_historical_history_state.generation END,

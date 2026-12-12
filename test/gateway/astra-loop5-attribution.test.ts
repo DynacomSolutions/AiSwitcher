@@ -120,6 +120,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     const committed = rows[rows.length - 1]!.endOffset;
     const existing = new Map<string, { project: string | null; tokens: number }>();
     const written: { stateAttribution: number | null; rewound: string | null; historyReset: number } = { stateAttribution: null, rewound: null, historyReset: 0 };
+    const historyState = { version: HISTORICAL_HISTORY_RECONCILE_VERSION, fingerprint: "synthetic-registry-fingerprint" };
     const { sql, texts } = mockSql((text, values) => {
       if (text.includes("post_cutoff_candidates")) return [];
       if (text.includes("FROM ais_session_file f")) {
@@ -165,12 +166,14 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
         return [];
       }
       if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
-        written.historyReset += 1;
+        expect(text).toContain("WHERE reconcile_version <> 0");
+        if (historyState.version !== 0) written.historyReset += 1;
+        historyState.version = 0;
         return [];
       }
       return [];
     });
-    return { sql, texts, existing, written, archive: { parts: objects, ageIdentity: keys.identity } };
+    return { sql, texts, existing, written, historyState, archive: { parts: objects, ageIdentity: keys.identity } };
   }
 
   test("the candidate query re-reads finished, project-less sessions below the attribution version", async () => {
@@ -236,11 +239,13 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     h.existing.set(keys[0]!, { project: null, tokens: 10_000 });
     h.written.rewound = null;
     h.written.historyReset = 0;
+    h.historyState.version = HISTORICAL_HISTORY_RECONCILE_VERSION;
     const second = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
     expect(second.eventsInserted).toBe(0);
     expect(h.existing.get(keys[0]!)).toEqual({ project: "acme-org/acme-app", tokens: 10_000 });
     expect(h.written.rewound as string | null).toBe("2026-05-02T08:01:00.000Z");
     expect(h.written.historyReset).toBe(1);
+    expect(h.historyState).toEqual({ version: 0, fingerprint: "synthetic-registry-fingerprint" });
     // A third pass changes nothing: the row is labelled now.
     h.written.rewound = null;
     await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
@@ -249,6 +254,8 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     h.existing.set(keys[0]!, { project: "other-org/other-app", tokens: 10_000 });
     await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
     expect(h.existing.get(keys[0]!)!.project).toBe("other-org/other-app");
+    expect(h.texts.filter((text) => text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0"))).toHaveLength(2);
+    expect(h.texts.join("\n")).not.toContain("DELETE FROM gateway_usage_historical_history_state");
   });
 
   test("migration 0069 adds the attribution version, rewinds the roll-up and is registered", async () => {
@@ -385,7 +392,12 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(all).toContain("provider = 'codex'");
     expect(all).toContain("COALESCE(est_cost_usd, 0) = 0");
     expect(all).toContain("identity = ANY(");
-    expect(all).toContain("NULLIF(trim(project), '') IS NOT NULL");
+    expect(all).toContain("COALESCE(lower(trim(project)), '') AS project");
+    expect(all).toContain("historical_active");
+    const lock = texts.findIndex((text) => text.includes("pg_try_advisory_xact_lock"));
+    expect(lock).toBeGreaterThanOrEqual(0);
+    expect(texts.findIndex((text) => text.includes("AS priced_input_tokens"))).toBeGreaterThan(lock);
+    expect(texts.findIndex((text) => text.includes("identity = ANY("))).toBeGreaterThan(lock);
   });
 });
 

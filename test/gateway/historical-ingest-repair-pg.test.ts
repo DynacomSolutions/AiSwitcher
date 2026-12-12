@@ -2,21 +2,25 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import type { HistoricalUsageEvent } from "../../src/gateway/historical-ingest.ts";
 import {
-  HISTORICAL_HISTORY_RECONCILE_VERSION,
+  bedrockRegistryFingerprint,
+  HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
   ingestHistoricalUsageBatch,
   insertEventsInTx,
+  readHistoricalBedrockIdentities,
   type HistoricalIngestOptions,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
 import { PgTranscriptIndex } from "../../src/gateway/transcripts/index-store.ts";
 import { advanceSessionIndex } from "../../src/cli/sessions/indexer.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
+import type { HomeFileRow } from "../../src/gateway/home-store.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
 import { authoriseHistoricalWriter, rollbackHistoricalRepair } from "../../src/gateway/historical-ledger-pg.ts";
 import { type UsageHistoryRow } from "../../src/gateway/types.ts";
+import { recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -91,44 +95,79 @@ if (!url && process.env.CI && !optOut) {
   });
 
   // Keep the reconcile and archive candidate scans isolated from other database tests.
-  async function withIngestTables(runTest: (db: SQL) => Promise<void>, hypertable = false): Promise<void> {
+  async function withIngestTables(runTest: (db: SQL, other: SQL) => Promise<void>, hypertable = false): Promise<void> {
     await migrate(url!);
+    const schema = `historical_repair_${crypto.randomUUID().replaceAll("-", "")}`;
     const db = new SQL(url!, { max: 1 });
-    const schema = `historical_repair_fixture_${process.pid}`;
+    const other = new SQL(url!, { max: 1 });
     try {
-      if (hypertable) {
-        await db.unsafe(`CREATE SCHEMA ${schema}`);
-        await db.unsafe(`SET search_path = ${schema}, public`);
-      }
+      await db`CREATE SCHEMA ${db(schema)}`;
+      await db`SET search_path = ${db(schema)}, public`;
+      await other`SET search_path = ${other(schema)}, public`;
       const tables = [
         "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily",
         "gateway_usage_historical_history_state", "gateway_usage_historical_file_state", "gateway_usage_historical_session_state",
         "gateway_usage_history_repairs", "gateway_usage_history_repair_control", "gateway_usage_historical_audit",
         "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows",
-        "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part",
+        "gateway_usage_project_recovery_row_history", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
+        "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part", "ais_session_path",
       ];
       const triggers = (await db`
         SELECT c.relname AS table_name, pg_get_triggerdef(t.oid) AS ddl
         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
         WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY(${tables}::text[]) AND NOT t.tgisinternal
-          AND t.tgname LIKE 'gateway_usage_%'`) as Array<{ table_name: string; ddl: string }>;
+          AND t.tgname NOT LIKE 'ts_%'`) as Array<{ table_name: string; ddl: string }>;
       for (const table of tables) {
-        const temporary = !hypertable || table !== "gateway_usage";
-        await db.unsafe(`CREATE ${temporary ? "TEMP " : ""}TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
+        await db`CREATE TABLE ${db(table)} (LIKE public.${db(table)} INCLUDING ALL)`;
       }
       if (hypertable) await db`SELECT create_hypertable('gateway_usage', 'ts')`;
       for (const t of triggers) {
-        const namespace = hypertable && t.table_name === "gateway_usage" ? schema : "pg_temp";
-        await db.unsafe(t.ddl.replace(new RegExp(` ON (?:public\\.)?${t.table_name} `, "u"), ` ON ${namespace}.${t.table_name} `));
+        await db.unsafe(t.ddl.replace(new RegExp(` ON (?:public\\.)?${t.table_name} `, "u"), ` ON ${schema}.${t.table_name} `));
       }
       await db`SET TIME ZONE 'UTC'`;
       await db`INSERT INTO gateway_usage_history_repair_control (id) VALUES (1)`;
-      await runTest(db);
+      await runTest(db, other);
     } finally {
-      if (hypertable) await db.unsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-      await db.close();
+      await other.close();
+      try {
+        await db`DROP SCHEMA IF EXISTS ${db(schema)} CASCADE`;
+      } finally {
+        await db.close();
+      }
     }
   }
+
+  const bedrockDay = "2026-10-09";
+  const historyIdentity = "legacy-fixture";
+  const archiveAlias = "archive-fixture";
+  const archiveProject = "fixture-org/fixture-repo";
+  const addBedrockSnapshot = (db: SQL, generation: string) => db`
+    INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+    VALUES ('host-snapshot-daily', ${generation}, ' AWS-BEDROCK ', ${historyIdentity}, ${bedrockDay}, 100, 5, 'UTC')`;
+  const codexAliasEvidence = (inputTokens = 100, project: string | null = archiveProject, index = 0): HistoricalUsageEvent => ({
+    ...event(`${bedrockDay}T08:00:00.000Z`, `tr:codex:${archiveAlias}:fixture-session:${index}`, project, inputTokens, 0),
+    provider: "codex", identity: archiveAlias, outputTokens: 0, sessionKey: "fixture-session", client: "codex",
+  });
+  const addCodexAliasEvidence = (db: SQL) => db.begin(async (tx) => {
+    await authoriseHistoricalWriter(tx);
+    return insertEventsInTx(tx, [codexAliasEvidence()]);
+  });
+  const bedrockRows = (db: SQL) => db`
+    SELECT historical_key, project, input_tokens, est_cost_usd FROM gateway_usage
+    WHERE provider = 'bedrock' AND historical_active ORDER BY historical_key`;
+  const watermark = (db: SQL) => db`SELECT * FROM gateway_usage_historical_history_state ORDER BY source`;
+  const registryFile = (tool: "Bedrock" | "Codex", name?: string, aliases: string[] = []): HomeFileRow => ({
+    path: tool === "Bedrock" ? ".ais/bedrock/identities.json" : ".codex/identities.json",
+    kind: tool === "Bedrock" ? "derived" : "registry",
+    account: null, sha256: "", version: 1,
+    content: Buffer.from(JSON.stringify({ version: 1, identities: name
+      ? [{ name, aliases, retired: tool === "Codex", label: "Fixture account", configDir: "~/fixture-profile" }]
+      : [] })),
+  });
+  const readTestRegistries = (listed: HomeFileRow[], readable = listed) => readHistoricalBedrockIdentities({
+    list: async () => listed.map(({ content: _content, ...meta }) => meta),
+    get: async (paths) => readable.filter(({ path }) => paths.includes(path)),
+  });
 
   test("reconcile retires wrongly attributed Bedrock slices and preserves active totals", async () => {
     await withIngestTables(async (db) => {
@@ -495,6 +534,10 @@ if (!url && process.env.CI && !optOut) {
     test(`${archiveKind} archive counts oversized UTF-8 records and retries exactly once${legacy ? " (legacy done row, limit 0)" : ""}`, async () => {
       await withIngestTables(async (db) => {
         const { identity: ageIdentity, recipient } = await makeKeys();
+        const fingerprint = bedrockRegistryFingerprint([], ["Bedrock"]);
+        await db`
+          INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint)
+          VALUES ('host-snapshot-daily', '2026-10-12T00:00:00.000Z', ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint})`;
         const objects = new FakeObjects();
         const session = "codex-synthetic-bounds";
         const line = (n: number, padding = "") => JSON.stringify({
@@ -570,6 +613,8 @@ if (!url && process.env.CI && !optOut) {
         });
         const exactCap = Buffer.byteLength(oversized);
         expect(await runBatch(exactCap)).toMatchObject({ filesProcessed: 1, eventsInserted: 3, behind: false });
+        const [invalidated] = await db`SELECT reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`;
+        expect(invalidated).toEqual({ reconcile_version: 0, bedrock_registry_fingerprint: fingerprint });
         expect(await runBatch(exactCap)).toMatchObject({ filesProcessed: 0, eventsInserted: 0, behind: false });
         expect(objects.reads).toHaveLength(4);
         const rows = await db`SELECT historical_key, input_tokens::int FROM gateway_usage ORDER BY ts`;
@@ -588,7 +633,12 @@ if (!url && process.env.CI && !optOut) {
         VALUES ('host-snapshot-daily', ${generation}, 'bedrock', 'first-bedrock', '2026-10-09', 100, 5, 'UTC')`;
       let registry: Array<{ name: string; aliases?: string[] }> = [];
       let loads = 0;
-      const opts = { loadBedrockIdentities: async () => { loads += 1; return registry as never; } };
+      const opts: HistoricalIngestOptions = {
+        loadBedrockIdentities: async () => {
+          loads += 1;
+          return { identities: registry, registries: ["Bedrock"] };
+        },
+      };
       expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(1);
       // Empty registry: stored once, no reconcile on later ticks.
       expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(0);
@@ -603,6 +653,194 @@ if (!url && process.env.CI && !optOut) {
       expect(await version()).toBe(withAlias);
       expect(loads).toBeGreaterThan(3);
       expect((await db`SELECT count(*)::int AS n FROM gateway_usage WHERE provider = 'bedrock'`)[0]!.n).toBe(1);
+    });
+  });
+
+  test("a missing or unreadable registry preserves published Bedrock rows and their fingerprint across workers", async () => {
+    await withIngestTables(async (db, restarted) => {
+      await addBedrockSnapshot(db, "2026-10-12T00:00:00.000Z");
+      await addCodexAliasEvidence(db);
+
+      const bedrock = registryFile("Bedrock", "other-bedrock-fixture", [archiveAlias]);
+      const codex = registryFile("Codex", historyIdentity, [archiveAlias]);
+      const runWorker = (listed: HomeFileRow[], readable = listed, connection = db) => ingestHistoricalUsageBatch(connection, {
+        loadBedrockIdentities: () => readTestRegistries(listed, readable),
+      });
+      expect((await runWorker([])).historyEventsInserted).toBe(1);
+      expect((await runWorker([])).historyEventsInserted).toBe(0);
+      // Without both registries, any change to the v1 effective aliases is ambiguous.
+      expect((await runWorker([bedrock])).historyEventsInserted).toBe(0);
+      await db`UPDATE gateway_usage_historical_history_state
+        SET bedrock_registry_fingerprint = ${bedrockRegistryFingerprint([{ name: "other-bedrock-fixture", aliases: [archiveAlias] }])}`;
+      const legacyWatermark = await watermark(db);
+      await expect(runWorker([codex])).rejects.toThrow("could not verify the legacy Bedrock alias evidence");
+      expect(await watermark(db)).toEqual(legacyWatermark);
+
+      // The collision blocks the legacy alias, so the effective set is empty even with both registries present.
+      expect((await runWorker([bedrock, codex])).historyEventsInserted).toBe(0);
+      const publishedRows = await bedrockRows(db);
+      await db`UPDATE gateway_usage_historical_history_state SET bedrock_registry_fingerprint = ${bedrockRegistryFingerprint([])}`;
+      const legacyConflictState = await watermark(db);
+      await expect(runWorker([codex])).rejects.toThrow("could not verify the legacy Bedrock alias evidence");
+      expect(await bedrockRows(db)).toEqual(publishedRows);
+      expect(await watermark(db)).toEqual(legacyConflictState);
+      expect((await runWorker([bedrock, codex])).historyEventsInserted).toBe(0);
+      const publishedWatermark = await watermark(db);
+      expect(publishedRows).toHaveLength(1);
+      expect(publishedRows[0]?.project).toBeNull();
+      expect(publishedWatermark[0]?.bedrock_registry_fingerprint).toBe(bedrockRegistryFingerprint([], ["Bedrock", "Codex"]));
+      await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+      const invalidated = await watermark(db);
+      expect(invalidated).toEqual(publishedWatermark.map((row) => ({ ...row, reconcile_version: 0 })));
+      await expect(runWorker([codex], [codex], restarted)).rejects.toThrow("previously seen Bedrock");
+      await addBedrockSnapshot(db, "2026-10-13T00:00:00.000Z");
+      await expect(runWorker([bedrock])).rejects.toThrow("previously seen Codex");
+      await expect(runWorker([bedrock, codex], [codex])).rejects.toThrow("could not read the Bedrock");
+      await expect(runWorker([{ ...bedrock, content: Buffer.from("{") }, codex])).rejects.toThrow("Bedrock identity registry is invalid");
+      expect(await bedrockRows(db)).toEqual(publishedRows);
+      expect(await watermark(db)).toEqual(invalidated);
+
+      const emptyBedrock = registryFile("Bedrock");
+      expect((await runWorker([emptyBedrock, codex])).historyEventsInserted).toBe(1);
+      const [reconciled] = await bedrockRows(db);
+      expect(reconciled).toMatchObject({ project: archiveProject });
+      expect(Number(reconciled?.input_tokens)).toBe(100);
+      expect(Number(reconciled?.est_cost_usd)).toBe(5);
+      expect((await runWorker([emptyBedrock, codex])).historyEventsInserted).toBe(0);
+      await expect(runWorker([codex])).rejects.toThrow("previously seen Bedrock");
+    });
+  });
+  for (const identities of [[], [{ name: historyIdentity, aliases: [archiveAlias] }]]) {
+    test(`Codex-only v1 upgrade preserves ${identities.length ? "nonempty" : "empty"} evidence until both registries are readable`, async () => {
+      await withIngestTables(async (db) => {
+        await addBedrockSnapshot(db, "2026-10-12T00:00:00.000Z");
+        await addCodexAliasEvidence(db);
+        const codexOnly = { identities, registries: ["Codex"] as const };
+        const v1 = bedrockRegistryFingerprint(identities);
+        const runWorker = (snapshot: Awaited<ReturnType<typeof readHistoricalBedrockIdentities>>) =>
+          ingestHistoricalUsageBatch(db, { loadBedrockIdentities: async () => snapshot });
+        expect((await runWorker(codexOnly)).historyEventsInserted).toBe(1);
+        await db`UPDATE gateway_usage_historical_history_state SET bedrock_registry_fingerprint = ${v1}`;
+        const priorRows = await bedrockRows(db);
+        const priorState = await watermark(db);
+        expect(priorRows[0]?.project).toBe(identities.length ? archiveProject : null);
+        expect(await runWorker(codexOnly)).toMatchObject({ historyEventsInserted: 0, skipped: false });
+        expect(await watermark(db)).toEqual(priorState);
+
+        await addBedrockSnapshot(db, "2026-10-13T00:00:00.000Z");
+        expect((await runWorker(codexOnly)).historyEventsInserted).toBe(0);
+        expect((await watermark(db))[0]?.bedrock_registry_fingerprint).toBe(v1);
+        const refreshedState = await watermark(db);
+        const changedIdentities = identities.length ? [] : [{ name: historyIdentity, aliases: [archiveAlias] }];
+        const changed = { ...codexOnly, identities: changedIdentities };
+        await expect(runWorker(changed)).rejects.toThrow("could not verify the legacy Bedrock alias evidence");
+        expect(await bedrockRows(db)).toEqual(priorRows);
+        expect(await watermark(db)).toEqual(refreshedState);
+
+        const complete = { ...changed, registries: ["Bedrock", "Codex"] as const };
+        expect((await runWorker(complete)).historyEventsInserted).toBe(1);
+        expect((await watermark(db))[0]?.bedrock_registry_fingerprint).toBe(bedrockRegistryFingerprint(changedIdentities, complete.registries));
+        expect((await bedrockRows(db))[0]?.project).toBe(changedIdentities.length ? archiveProject : null);
+        await expect(runWorker(changed)).rejects.toThrow("previously seen Bedrock");
+      });
+    });
+  }
+
+  test("reconciliation waits for concurrent transcript evidence even when the source is already invalidated", async () => {
+    await withIngestTables(async (db, other) => {
+      const generation = "2026-10-12T00:00:00.000Z";
+      await addBedrockSnapshot(db, generation);
+      await db`
+        INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', ${generation}, 'bedrock', 'unrelated-fixture', ${bedrockDay}, 100, 10, 'UTC')`;
+      const codex = registryFile("Codex", historyIdentity, [archiveAlias]);
+      const opts = { loadBedrockIdentities: () => readTestRegistries([registryFile("Bedrock"), codex]) };
+      await ingestHistoricalUsageBatch(db, opts);
+      const published = await watermark(db);
+      await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+      const invalidated = await watermark(db);
+      expect(invalidated[0]).toMatchObject({
+        reconcile_version: 0, bedrock_registry_fingerprint: published[0]?.bedrock_registry_fingerprint,
+        input_watermark: published[0]?.input_watermark,
+      });
+
+      const inserted = Promise.withResolvers<void>();
+      const commit = Promise.withResolvers<void>();
+      const writer = other.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY})`;
+        await authoriseHistoricalWriter(tx);
+        await insertEventsInTx(tx, [codexAliasEvidence(97), codexAliasEvidence(3, null, 1)]);
+        inserted.resolve();
+        await commit.promise;
+      });
+      try {
+        await Promise.race([inserted.promise, writer]);
+        expect(await ingestHistoricalUsageBatch(db, opts)).toMatchObject({ skipped: true, historyEventsInserted: 0 });
+        expect(await watermark(db)).toEqual(invalidated);
+        expect(await db`SELECT 1 FROM gateway_usage WHERE provider = 'codex'`).toHaveLength(0);
+      } finally {
+        commit.resolve();
+        await writer;
+      }
+
+      expect(await ingestHistoricalUsageBatch(db, opts)).toMatchObject({ skipped: false, historyEventsInserted: 2 });
+      expect<unknown>(await db`
+        SELECT provider, identity, project, input_tokens::int AS tokens, est_cost_usd AS cost
+        FROM gateway_usage WHERE historical_active ORDER BY provider, identity, project NULLS LAST`).toEqual([
+        { provider: "bedrock", identity: historyIdentity, project: archiveProject, tokens: 97, cost: 4.85 },
+        { provider: "bedrock", identity: historyIdentity, project: null, tokens: 3, cost: 0.15 },
+        { provider: "bedrock", identity: "unrelated-fixture", project: null, tokens: 100, cost: 10 },
+        { provider: "codex", identity: archiveAlias, project: archiveProject, tokens: 97, cost: 0 },
+        { provider: "codex", identity: archiveAlias, project: null, tokens: 3, cost: 0 },
+      ]);
+      expect(await ingestHistoricalUsageBatch(other, opts)).toMatchObject({ historyEventsInserted: 0 });
+    });
+  });
+
+  test("project recovery and revision rollback preserve ownership, operator edits and ledger rows", async () => {
+    await withIngestTables(async (db) => {
+      await addBedrockSnapshot(db, "2026-10-12T00:00:00.000Z");
+      const session = "fixture-session";
+      const key = codexAliasEvidence().historicalKey;
+      await db.begin(async (tx) => {
+        await authoriseHistoricalWriter(tx);
+        await insertEventsInTx(tx, [codexAliasEvidence(100, null)]);
+      });
+      await db`
+        INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, cwd, head_sha256)
+        VALUES ('node-fixture', '/srv/fixture-root', 'fixture-session.jsonl', 'codex', 'fixture', ${archiveAlias}, ${session},
+          '/srv/repositories/fixture-org/fixture-repo', 'fixture-head')`;
+      const opts = {
+        loadBedrockIdentities: () => readTestRegistries([registryFile("Bedrock", historyIdentity, [archiveAlias]), registryFile("Codex")]),
+      };
+      const recover = () => recoverHistoricalProjects(db, { now: new Date(`${bedrockDay}T12:00:00Z`) });
+      const ledgerKeys = () => db`SELECT historical_key FROM gateway_usage ORDER BY historical_key`;
+      await ingestHistoricalUsageBatch(db, opts);
+      const initial = await bedrockRows(db);
+      const published = (await watermark(db))[0];
+      expect((await recover()).rowsRecovered).toBe(1);
+      expect((await watermark(db))[0]).toMatchObject({
+        reconcile_version: 0, bedrock_registry_fingerprint: published?.bedrock_registry_fingerprint, input_watermark: published?.input_watermark,
+      });
+      expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(1);
+      expect((await bedrockRows(db))[0]?.project).toBe(archiveProject);
+      const allKeys = await ledgerKeys();
+      expect(allKeys).toHaveLength(3);
+      expect(await rollbackHistoricalRepair(db)).toMatchObject({ revision: "2" });
+      expect(await bedrockRows(db)).toEqual(initial);
+      expect(await ledgerKeys()).toEqual(allKeys);
+
+      await db`UPDATE gateway_usage SET project = 'fixture-org/manual-repo' WHERE historical_key = ${key}`;
+      await db`UPDATE gateway_usage SET project = 'fixture-org/manual-host' WHERE provider = 'bedrock' AND historical_active`;
+      await expect(rollbackHistoricalRepair(db)).rejects.toThrow("conflicts with a later ledger edit");
+      expect((await rollbackRecoveredProjects(db)).reverted).toBe(0);
+      expect<unknown>(await db`SELECT project FROM gateway_usage WHERE historical_key = ${key}`).toEqual([{ project: "fixture-org/manual-repo" }]);
+      expect((await bedrockRows(db))[0]?.project).toBe("fixture-org/manual-host");
+      expect<unknown>(await db`SELECT disposition FROM gateway_usage_project_recovery_rows`).toEqual([{ disposition: "manual_override" }]);
+      expect(await db`SELECT 1 FROM gateway_usage_project_recovery_row_history`).toHaveLength(1);
+      expect(await ledgerKeys()).toEqual(allKeys);
+      expect(await db`SELECT 1 FROM gateway_usage_history`).toHaveLength(1);
+      expect(await db`SELECT 1 FROM gateway_usage_historical_history_state`).toHaveLength(1);
     });
   });
 }
