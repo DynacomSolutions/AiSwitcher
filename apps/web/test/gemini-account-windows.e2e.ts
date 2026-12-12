@@ -135,6 +135,14 @@ describe("Google AI Ultra account card", () => {
 describe("Google AI Ultra allowance display", () => {
   const capturedAt = Date.parse("2026-12-12T12:00:00.000Z");
   const resetAt = Date.parse("2026-12-30T00:00:00.000Z");
+  const renderAllowance = (variant: "full" | "compact", usage: unknown, now = capturedAt) => {
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      return card(variant, allowance(usage));
+    } finally {
+      clock.mockRestore();
+    }
+  };
   const modelShares = [{ model: "gemini-4-neon", percent: 92.5 }, { model: "gemini-4-hydrogen", percent: 7.5 }];
   const allowance = (geminiUltra: unknown): ToolLimitResult[] => rowsOf({ limits: [{
     provider: "gemini", identity: "sample-ultra", status: "live", windows: [],
@@ -143,10 +151,10 @@ describe("Google AI Ultra allowance display", () => {
 
   for (const variant of ["full", "compact"] as const) {
     test(`${variant}: shows a monthly allowance with its reset, model shares and ledger`, () => {
-      const html = card(variant, allowance({ capturedAt, remainingPercent: 73.5, resetAt, modelShares }));
+      const html = renderAllowance(variant, { capturedAt, remainingPercent: 73.5, resetAt, modelShares });
       expect(html).toContain("73.5% remaining");
       expect(html).toContain("30 Dec");
-      expect(html).toContain("Reported");
+      expect(html).toContain("Checked");
       expect(html).toContain("Share of usage by model");
       expect(html).toContain("gemini-4-neon");
       expect(html).toContain("92.5%");
@@ -155,11 +163,17 @@ describe("Google AI Ultra allowance display", () => {
       expect(html).not.toContain("Quota unknown");
     });
 
+    test(`${variant}: hides a reading when it expires`, () => {
+      const expired = renderAllowance(variant, { capturedAt, remainingPercent: 73.5 }, capturedAt + 60_000);
+      expect(expired).toContain("Usage reading expired");
+      expect(expired).not.toContain("73.5% remaining");
+    });
+
     test(`${variant}: distinguishes zero remaining from an omitted percentage`, () => {
-      const exhausted = card(variant, allowance({ capturedAt, remainingPercent: 0 }));
+      const exhausted = renderAllowance(variant, { capturedAt, remainingPercent: 0 });
       expect(exhausted).toContain("0% remaining");
       expect(exhausted).toContain("Reset time unknown");
-      expect(card(variant, allowance({ capturedAt }))).not.toContain("% remaining");
+      expect(renderAllowance(variant, { capturedAt })).not.toContain("% remaining");
     });
   }
 });
