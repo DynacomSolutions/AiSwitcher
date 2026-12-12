@@ -258,8 +258,11 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      # The manifest carries the planned release tag, not the root package.json version (a manual release can differ).
       - name: Test and build the extension
         working-directory: apps/chrome-extension
+        env:
+          AIS_EXTENSION_VERSION: ${{ needs.plan.outputs.tag }}
         run: |
           bun test test
           bun run build
@@ -268,6 +271,12 @@ jobs:
         run: |
           (cd apps/chrome-extension/dist && zip -r -q ../../../ais-browser-extension.zip .)
           unzip -l ais-browser-extension.zip | grep -E ' manifest\.json$'
+
+      # Gate: the final zip must match the release tag before anything is published.
+      - name: Gate the zip against the release tag
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: bun scripts/ci/extension-zip-gate.ts ais-browser-extension.zip "$RELEASE_TAG"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

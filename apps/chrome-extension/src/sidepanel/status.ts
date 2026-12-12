@@ -165,6 +165,7 @@ const newer = (a: string | undefined, b: string): boolean => {
 export function updateView(u: UpdateInfo): { text: string; tone: "ok" | "warn" | "bad" | "idle"; canUpdate: boolean; canCheck: boolean } {
   if (u.waitingForIdle) return { text: "New version installed. AIS Browser restarts when the running agent step ends.", tone: "warn", canUpdate: false, canCheck: false };
   if (u.updating) return { text: "Updating...", tone: "warn", canUpdate: false, canCheck: false };
+  if (u.checking) return { text: "Checking for updates...", tone: "warn", canUpdate: false, canCheck: false };
   if (u.hostMissing) return { text: "Updates need the AIS helper on this computer. Run ais update once, then check again.", tone: "warn", canUpdate: false, canCheck: true };
   if (u.error) return { text: `Update check failed: ${u.error}`, tone: "bad", canUpdate: newer(u.latest, u.running), canCheck: true };
   if (newer(u.latest, u.running)) return { text: `Version ${u.latest} is available.`, tone: "warn", canUpdate: true, canCheck: true };
@@ -172,17 +173,24 @@ export function updateView(u: UpdateInfo): { text: string; tone: "ok" | "warn" |
   return { text: "Not checked yet.", tone: "idle", canUpdate: false, canCheck: true };
 }
 
+/** Sends an update request and refreshes at once (the background already shows Checking.../Updating...), then again when it answers. */
+function inProgress(msg: "ais-update-now" | "ais-update-check"): Promise<void> {
+  const done = send(msg);
+  void Promise.resolve().then(refresh);
+  return done.then(refresh);
+}
+
 function updatesCard(u: UpdateInfo): HTMLElement {
   const v = updateView(u);
   const buttons: HTMLElement[] = [];
   if (v.canUpdate) {
     const b = h("button", { type: "button", class: "small primary-small" }, "Update now");
-    b.addEventListener("click", () => void send("ais-update-now").then(refresh));
+    b.addEventListener("click", () => void inProgress("ais-update-now"));
     buttons.push(b);
   }
   if (v.canCheck) {
     const b = h("button", { type: "button", class: "small" }, "Check for updates");
-    b.addEventListener("click", () => void send("ais-update-check").then(refresh));
+    b.addEventListener("click", () => void inProgress("ais-update-check"));
     buttons.push(b);
   }
   const auto = h("input", { type: "checkbox", id: "ais-auto-update" });
@@ -192,6 +200,7 @@ function updatesCard(u: UpdateInfo): HTMLElement {
   return h("section", { class: "card", id: "updates" },
     h("h2", {}, "Updates"),
     h("p", { class: `update-text ${v.tone}` }, `Version ${u.running}. ${v.text}`),
+    h("p", { class: "hint", id: "update-versions" }, `Running ${u.running}. Installed ${u.installed ?? "unknown"}. Latest ${u.latest ?? "not checked"}.`),
     h("p", { class: "hint" }, `Updates come from the AIS releases, separately from the AIS command line.${checked}`),
     h("label", { class: "check" }, auto, h("span", {}, "Update automatically")),
     ...(buttons.length ? [h("div", { class: "row-actions" }, ...buttons)] : []));

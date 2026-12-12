@@ -78,6 +78,23 @@ describe("AIS Browser native helper", () => {
     }
   });
 
+  test("update that leaves a different version on disk is an error, never a success", async () => {
+    const ext = mkdtempSync(join(tmpdir(), "ais-ext-"));
+    try {
+      writeFileSync(join(ext, "manifest.json"), JSON.stringify({ version: "0.5.45" }));
+      const asked: string[] = [];
+      const update = async (v: string) => { asked.push(v); writeFileSync(join(ext, "manifest.json"), JSON.stringify({ version: "0.5.30" })); };
+      const r = await handleHostRequest({ type: "update" }, { extensionDir: ext, fetch: redirectTo("v0.5.46"), update });
+      expect(asked).toEqual(["0.5.46"]);
+      expect(r).toMatchObject({ ok: false });
+      expect((r as { error: string }).error).toContain("did not take");
+      const refused = await handleHostRequest({ type: "update" }, { extensionDir: ext, fetch: redirectTo("v0.5.46"), update: async () => { throw new Error("manifest mismatch"); } });
+      expect(refused).toEqual({ ok: false, error: "manifest mismatch" });
+    } finally {
+      rmSync(ext, { recursive: true, force: true });
+    }
+  });
+
   test("errors come back as a reply, and the host writes exactly one frame", async () => {
     const outs: Uint8Array[] = [];
     async function* input() { yield encodeFrame({ type: "check" }); }
@@ -89,8 +106,28 @@ describe("AIS Browser native helper", () => {
   });
 
   test("latest falls back to the API when there is no redirect", async () => {
-    const f = (async (url: string | URL | Request) => String(url).includes("api.github.com") ? Response.json({ tag_name: "v1.2.3" }) : new Response("", { status: 200 })) as typeof fetch;
+    const f = (async (url: string | URL | Request) => String(url).includes("api.github.com") ? Response.json([{ tag_name: "v1.2.3" }]) : new Response("", { status: 200 })) as typeof fetch;
     expect(await latestVersion(f)).toBe("1.2.3");
     expect(isNewer("1.2.3", "1.2.2")).toBe(true);
+  });
+
+  test("host-v as GitHub latest: the stable CLI release is still found (never a host-v, live-v or prerelease tag)", async () => {
+    const f = (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.endsWith("/releases/latest")) return new Response(null, { status: 302, headers: { location: "https://github.com/DynacomSolutions/AiSwitcher/releases/tag/host-v0.9.0" } });
+      if (u.includes("/releases?per_page=")) return Response.json([
+        { tag_name: "host-v0.9.0" }, { tag_name: "live-v1.0.0" }, { tag_name: "v0.5.273-rc.1", prerelease: true },
+        { tag_name: "v0.5.274", draft: true }, { tag_name: "v0.5.272" }, { tag_name: "v0.5.271" },
+      ]);
+      return new Response("nope", { status: 500 });
+    }) as typeof fetch;
+    expect(await latestVersion(f)).toBe("0.5.272");
+  });
+
+  test("host-v latest and no stable release is an honest error", async () => {
+    const f = (async (url: string | URL | Request) => String(url).endsWith("/releases/latest")
+      ? new Response(null, { status: 302, headers: { location: "https://github.com/DynacomSolutions/AiSwitcher/releases/tag/host-v0.9.0" } })
+      : Response.json([{ tag_name: "host-v0.9.0" }])) as typeof fetch;
+    await expect(latestVersion(f)).rejects.toThrow(/no stable/);
   });
 });

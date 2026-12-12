@@ -114,16 +114,24 @@ export function isNewer(a: string, b: string): boolean {
   return false;
 }
 
-/** Latest release version ("0.5.46"), read from GitHub's /releases/latest redirect (no API quota), else the API. */
+/** Latest stable CLI release version ("0.5.46"). Reads GitHub's /releases/latest redirect (no API quota). When "latest" is another
+ * kind of release (host-v*, live-v*, a prerelease), it scans the newest releases for the newest published stable vX.Y.Z tag. */
 export async function latestVersion(fetchImpl: typeof fetch): Promise<string> {
   const r = await fetchImpl(`https://github.com/${EXTENSION_REPO}/releases/latest`, { redirect: "manual" });
   const tag = /\/releases\/tag\/(v?[^/?#]+)$/.exec(r.headers.get("location") ?? "")?.[1];
   if (tag && parseVersion(tag)) return tag.replace(/^v/, "");
-  const api = await fetchImpl(`https://api.github.com/repos/${EXTENSION_REPO}/releases/latest`, { headers: { accept: "application/vnd.github+json" } });
+  const api = await fetchImpl(`https://api.github.com/repos/${EXTENSION_REPO}/releases?per_page=100`, { headers: { accept: "application/vnd.github+json" } });
   if (!api.ok) throw new Error(`could not look up the latest release: HTTP ${api.status}`);
-  const name = ((await api.json()) as { tag_name?: string }).tag_name ?? "";
-  if (!parseVersion(name)) throw new Error(`latest release has no x.y.z tag: ${name}`);
-  return name.replace(/^v/, "");
+  const releases = (await api.json()) as Array<{ tag_name?: string; draft?: boolean; prerelease?: boolean }>;
+  let best: string | undefined;
+  for (const rel of Array.isArray(releases) ? releases : []) {
+    const name = rel.tag_name ?? "";
+    if (rel.draft || rel.prerelease || !parseVersion(name)) continue;
+    const v = name.replace(/^v/, "");
+    if (!best || isNewer(v, best)) best = v;
+  }
+  if (!best) throw new Error(`no stable x.y.z release found (latest is ${tag ?? "unknown"})`);
+  return best;
 }
 
 export async function installedVersion(extensionDir: string): Promise<string | undefined> {
@@ -138,8 +146,8 @@ export async function installedVersion(extensionDir: string): Promise<string | u
 export interface HostDeps {
   extensionDir: string;
   fetch: typeof fetch;
-  /** Replaces the extension folder with the latest release. */
-  update(): Promise<void>;
+  /** Replaces the extension folder with exactly this checked release (x.y.z), or throws leaving the old folder in place. */
+  update(version: string): Promise<void>;
 }
 
 export type HostRequest = { type: "check" } | { type: "update" };
@@ -157,8 +165,10 @@ export async function handleHostRequest(req: unknown, deps: HostDeps): Promise<H
       const before = await installedVersion(deps.extensionDir);
       // Never downgrade or rewrite the same version.
       if (before && !isNewer(latest, before)) return { ok: true, latest, installed: before, updated: false };
-      await deps.update();
+      await deps.update(latest);
       const installed = await installedVersion(deps.extensionDir);
+      // Never report success unless the folder now holds the checked release.
+      if (installed !== latest) return { ok: false, error: `Update to ${latest} did not take: the installed version is ${installed ?? "unknown"}.` };
       return { ok: true, latest, ...(installed ? { installed } : {}), updated: true };
     }
     return { ok: false, error: "unknown request" };

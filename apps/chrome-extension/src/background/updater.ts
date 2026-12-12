@@ -38,6 +38,8 @@ export function isNewer(a: string | undefined, b: string): boolean {
   return false;
 }
 
+const same = (a: string | undefined, b: string | undefined): boolean => a !== undefined && b !== undefined && a.replace(/^v/, "") === b.replace(/^v/, "");
+
 /** The helper is missing (never registered) or not allowed for this extension id. */
 const isHostMissing = (msg: string): boolean => /not found|forbidden|has exited|native messaging host/i.test(msg);
 
@@ -57,7 +59,7 @@ export class Updater {
     const r = await this.deps.storage.get([AUTO_KEY, STATE_KEY]);
     this.auto = r[AUTO_KEY] !== false;
     const s = r[STATE_KEY] as UpdaterState | undefined;
-    if (s && typeof s === "object") this.state = { ...(s.latest ? { latest: s.latest } : {}), ...(s.checkedAt ? { checkedAt: s.checkedAt } : {}), ...(s.error ? { error: s.error } : {}), ...(s.hostMissing ? { hostMissing: true } : {}) };
+    if (s && typeof s === "object") this.state = { ...(s.latest ? { latest: s.latest } : {}), ...(s.checkedAt ? { checkedAt: s.checkedAt } : {}), ...(s.installed ? { installed: s.installed } : {}), ...(s.error ? { error: s.error } : {}), ...(s.hostMissing ? { hostMissing: true } : {}) };
   }
 
   info(): UpdateInfo {
@@ -80,16 +82,19 @@ export class Updater {
 
   /** Asks the helper for the latest release. Returns it, or undefined on failure (kept in the state for the panel). */
   async check(): Promise<string | undefined> {
+    if (this.busy || this.state.updating) return this.state.latest;
     this.busy = true;
+    this.state = { ...this.state, checking: true };
     try {
       const r = await this.call("check");
       if (!r) return undefined;
-      this.state = { latest: r.latest, checkedAt: this.now() };
+      this.state = { latest: r.latest, checkedAt: this.now(), ...(r.installed ? { installed: r.installed } : {}) };
       // Files already newer on disk (for example `ais browser extension update`): only a reload is missing.
       if (r.installed && isNewer(r.installed, this.deps.version)) this.reloadWhenIdle();
       return r.latest;
     } finally {
       this.busy = false;
+      delete this.state.checking;
       await this.save();
     }
   }
@@ -102,7 +107,13 @@ export class Updater {
     try {
       const r = await this.call("update");
       if (!r) return;
-      this.state = { ...this.state, latest: r.latest, checkedAt: this.now() };
+      this.state = { ...this.state, latest: r.latest, checkedAt: this.now(), ...(r.installed ? { installed: r.installed } : {}) };
+      // Success only when the files on disk are the checked release or newer (a newer install, for example from the CLI, is fine
+      // and only needs the reload); anything else is shown as an error, never a reload.
+      if (isNewer(r.latest, this.deps.version) && !same(r.installed, r.latest) && !(r.latest && isNewer(r.installed, r.latest))) {
+        this.state.error = `Update to ${r.latest} did not install: the files on disk are ${r.installed ?? "unknown"}.`;
+        return;
+      }
       if (r.installed && isNewer(r.installed, this.deps.version)) this.reloadWhenIdle();
     } finally {
       delete this.state.updating;
@@ -110,13 +121,23 @@ export class Updater {
     }
   }
 
+  /** One reload per pending request: a check and an update that both see newer files share one wait. */
+  private reloadPending = false;
+
   private reloadWhenIdle(): void {
+    if (this.reloadPending) return;
+    this.reloadPending = true;
+    this.pollIdle();
+  }
+
+  private pollIdle(): void {
     if (this.deps.isIdle()) {
-      void this.deps.reload();
+      delete this.state.waitingForIdle;
+      void this.deps.reload().catch(() => { this.reloadPending = false; });
       return;
     }
     this.state = { ...this.state, waitingForIdle: true };
-    this.later(() => { delete this.state.waitingForIdle; this.reloadWhenIdle(); }, 2_000);
+    this.later(() => this.pollIdle(), 2_000);
   }
 
   private async call(type: "check" | "update"): Promise<Extract<HostReply, { ok: true }> | undefined> {
@@ -141,9 +162,9 @@ export class Updater {
   }
 
   private async save(): Promise<void> {
-    const { latest, checkedAt, error, hostMissing } = this.state;
-    await this.deps.storage.set({ [STATE_KEY]: { ...(latest ? { latest } : {}), ...(checkedAt ? { checkedAt } : {}), ...(error ? { error } : {}), ...(hostMissing ? { hostMissing } : {}) } });
+    const { latest, checkedAt, error, hostMissing, installed } = this.state;
+    await this.deps.storage.set({ [STATE_KEY]: { ...(latest ? { latest } : {}), ...(installed ? { installed } : {}), ...(checkedAt ? { checkedAt } : {}), ...(error ? { error } : {}), ...(hostMissing ? { hostMissing } : {}) } });
   }
 }
 
-interface UpdaterState { latest?: string; checkedAt?: number; error?: string; hostMissing?: boolean }
+interface UpdaterState { latest?: string; installed?: string; checkedAt?: number; error?: string; hostMissing?: boolean }

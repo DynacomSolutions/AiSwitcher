@@ -26,6 +26,15 @@ const real = async (cmd: string[]): Promise<CommandResult> => {
   return { code, stderr, stdout };
 };
 
+const RELEASE = "https://github.com/DynacomSolutions/AiSwitcher/releases";
+/** Fake GitHub: /releases/latest redirects to `tag`; the pinned asset URL serves `zip`. Records every URL. */
+const releaseFetch = (tag: string, zip: string, seen: string[] = [], wrongTagBody?: string): typeof fetch => (async (url: string) => {
+  seen.push(url);
+  if (url === `${RELEASE}/latest`) return new Response(null, { status: 302, headers: { location: `${RELEASE}/tag/${tag}` } });
+  if (url === `${RELEASE}/download/${tag}/ais-browser-extension.zip`) return new Response(Bun.file(zip));
+  return new Response(wrongTagBody ?? "no", { status: 404 });
+}) as unknown as typeof fetch;
+
 const run = (line: string, extra: Record<string, unknown> = {}) => {
   const { positionals, flags } = parseArgs(line.split(" ").filter(Boolean));
   return runBrowserCommand(positionals.slice(1), flags, { extensionDir: target, home: join(dir, "user"), out: (s: string) => out.push(s), ...extra });
@@ -92,24 +101,36 @@ describe("ais browser extension", () => {
   });
 
   test("update downloads the public asset without credentials and installs", async () => {
-    const zip = await makeZip("pub", { "manifest.json": '{"version":"3"}' });
-    const seen: { url: string; auth: string | null }[] = [];
-    const fakeFetch = (async (url: string, init?: RequestInit) => {
-      seen.push({ url, auth: new Headers(init?.headers).get("authorization") });
-      return new Response(Bun.file(zip));
-    }) as unknown as typeof fetch;
-    await run("browser extension update", { fetch: fakeFetch, platform: "linux" });
-    expect(seen).toEqual([{ url: "https://github.com/DynacomSolutions/AiSwitcher/releases/latest/download/ais-browser-extension.zip", auth: null }]);
-    expect(readFileSync(join(target, "manifest.json"), "utf8")).toContain('"3"');
+    const zip = await makeZip("pub", { "manifest.json": '{"version":"0.5.3"}' });
+    const seen: string[] = [];
+    await run("browser extension update", { fetch: releaseFetch("v0.5.3", zip, seen), platform: "linux" });
+    // The download is pinned to the checked tag, never the moving /latest/download alias.
+    expect(seen).toEqual([`${RELEASE}/latest`, `${RELEASE}/download/v0.5.3/ais-browser-extension.zip`]);
+    expect(readFileSync(join(target, "manifest.json"), "utf8")).toContain('"0.5.3"');
+  });
+
+  test("a zip whose manifest is not the checked release is refused before the swap (stale-manifest release)", async () => {
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "manifest.json"), '{"version":"0.5.100"}');
+    const zip = await makeZip("stale", { "manifest.json": '{"version":"0.5.218"}', "bg.js": "x" });
+    await expect(run("browser extension update", { fetch: releaseFetch("v0.5.272", zip), platform: "linux" })).rejects.toThrow(/v0\.5\.272 holds manifest version 0\.5\.218/);
+    expect(readFileSync(join(target, "manifest.json"), "utf8")).toContain('"0.5.100"');
+    expect(existsSync(join(target, "bg.js"))).toBe(false);
+    expect(readdirSync(join(dir, "home"))).toEqual(["browser-extension"]);
+  });
+
+  test("a release not newer than the installed files never downgrades", async () => {
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "manifest.json"), '{"version":"0.5.300"}');
+    const zip = await makeZip("older", { "manifest.json": '{"version":"0.5.272"}' });
+    await expect(run("browser extension update", { fetch: releaseFetch("v0.5.272", zip), platform: "linux" })).rejects.toThrow(/not newer than the installed 0\.5\.300/);
+    expect(readFileSync(join(target, "manifest.json"), "utf8")).toContain('"0.5.300"');
   });
 
   test("a bad GITHUB_TOKEN and a gh that exits 401 do not block the public download", async () => {
-    const zip = await makeZip("bad-tok", { "manifest.json": '{"version":"4"}' });
+    const zip = await makeZip("bad-tok", { "manifest.json": '{"version":"0.5.4"}' });
     const seen: string[] = [];
-    const fakeFetch = (async (url: string) => {
-      seen.push(url);
-      return url.startsWith("https://api.github.com") ? new Response("Bad credentials", { status: 401 }) : new Response(Bun.file(zip));
-    }) as unknown as typeof fetch;
+    const fakeFetch = releaseFetch("v0.5.4", zip, seen, "Bad credentials");
     const calls: string[][] = [];
     const runCmd = async (cmd: string[]): Promise<CommandResult> => {
       calls.push(cmd);
@@ -126,7 +147,7 @@ describe("ais browser extension", () => {
     }
     expect(seen.every((u) => u.startsWith("https://github.com/"))).toBe(true);
     expect(calls.some((c) => c[0] === "gh")).toBe(false);
-    expect(readFileSync(join(target, "manifest.json"), "utf8")).toContain('"4"');
+    expect(readFileSync(join(target, "manifest.json"), "utf8")).toContain('"0.5.4"');
   });
 
   test("a failed download reports the HTTP status and keeps the old folder", async () => {
