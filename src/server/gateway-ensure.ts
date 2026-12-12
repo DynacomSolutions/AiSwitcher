@@ -20,7 +20,7 @@ import { BASALT_PROVIDER, basaltEnabled } from "../gateway/providers/basalt.ts";
 import { loadRegistryFor } from "../gateway/credentials.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { PRODUCT_APP_OWNER } from "./gateway-product-apps.ts";
-import { gatewayModeActive, readGatewaySubqState, type GatewayRegistryDeps } from "./gateway-registry.ts";
+import { gatewayModeActive, readGatewayGeminiAccounts, readGatewaySubqState, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { isInstancePrefix, parseToken } from "../gateway/tokens.ts";
 import { PIN_CONSUMER, POOL_CONSUMER, instanceIdsForApp } from "../t3/instances/plan.ts";
 import { HttpError } from "./types.ts";
@@ -197,6 +197,11 @@ export async function defaultCandidates(provider: string, over: { root?: string;
   if (provider === SUBQ_PROVIDER) return subqCandidates(over.root, over.registryPath, over.gatewayRegistry);
   if (provider === LOCALLLM_PROVIDER) return localllmCandidates(over.env);
   if (provider === BASALT_PROVIDER) return basaltCandidates(over.env);
+  if (provider === "gemini" && over.root === undefined && over.registryPath === undefined && (await gatewayModeActive(over.gatewayRegistry))) {
+    const { identities, members } = await readGatewayGeminiAccounts(over.gatewayRegistry ?? {});
+    const canonical = async (name: string): Promise<string> => findIdentityByNameOrAlias(identities, name)?.name ?? name;
+    return { pins: members, pool: members.length > 0, canonical };
+  }
   const root = over.root ?? memberStoreRoot();
   if (provider === "gemini") return geminiCandidates(root, over.registryPath ? [over.registryPath] : undefined);
   const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[provider];

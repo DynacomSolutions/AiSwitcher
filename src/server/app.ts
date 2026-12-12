@@ -1141,8 +1141,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/auth", async (c) => {
     if (portable) return c.json(await portable.auth());
     const status = await authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal);
-    // Google One AI logins are not a tool config: their rows come from the member store. A read problem leaves them out.
-    const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
+    const gemini = await deps.geminiLogins?.authEntries(deps.gatewayRegistry) ?? [];
     // SubQ API keys are not a tool config either: one row per identity of the SubQ registry. A read problem leaves them out.
     const subq = await (deps.subqAuthEntries?.() ?? ((await gatewayMode()) ? gatewaySubqAuthEntries(gw) : subqAuthEntries())).catch(() => []);
     // Bedrock keys live in the gateway store (gateway mode): write-only, so a row shows the region and a fingerprint only.
@@ -1221,7 +1220,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         route = body.route;
       }
       const opts = redirectUri || route ? { ...(redirectUri ? { redirectUri } : {}), ...(route ? { route } : {}) } : undefined;
-      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity"), opts) });
+      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity"), opts, deps.gatewayRegistry) });
     }
     if (!(toolName in TOOL_CONFIGS)) throw new HttpError(404, `unknown tool "${toolName}"`);
     return c.json(

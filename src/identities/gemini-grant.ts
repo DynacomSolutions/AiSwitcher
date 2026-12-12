@@ -149,6 +149,10 @@ export async function writeGeminiGrant(identity: string, grant: GeminiGrant, roo
 /** The revoked marker when it is for the refresh token the grant holds now; a marker of an older login reads as none. */
 export async function readGeminiRevoked(identity: string, root: string = memberStoreRoot()): Promise<GeminiRevoked | undefined> {
   const [text, grant] = await Promise.all([readFile(geminiRevokedPath(identity, root), "utf8").catch(() => undefined), readGeminiGrant(identity, root)]);
+  return parseGeminiRevoked(text, grant);
+}
+
+export function parseGeminiRevoked(text: string | undefined, grant: GeminiGrant | undefined): GeminiRevoked | undefined {
   if (text === undefined || !grant) return undefined;
   try {
     const m = JSON.parse(text) as Partial<GeminiRevoked>;
@@ -176,6 +180,10 @@ export async function clearGeminiRevoked(identity: string, root: string = member
  */
 export async function readGeminiBlocked(identity: string, root: string = memberStoreRoot()): Promise<GeminiBlocked | undefined> {
   const [text, grant] = await Promise.all([readFile(geminiBlockedPath(identity, root), "utf8").catch(() => undefined), readGeminiGrant(identity, root)]);
+  return parseGeminiBlocked(text, grant);
+}
+
+export function parseGeminiBlocked(text: string | undefined, grant: GeminiGrant | undefined): GeminiBlocked | undefined {
   if (text === undefined) return undefined;
   try {
     const m = JSON.parse(text) as Partial<GeminiBlocked>;
@@ -318,6 +326,16 @@ export async function geminiLoginStatus(identity: string, root: string = memberS
   const grant = await readGeminiGrant(identity, root);
   if (!grant) return undefined;
   const [revoked, blocked] = await Promise.all([readGeminiRevoked(identity, root), readGeminiBlocked(identity, root)]);
+  return geminiStatusFromGrant(identity, grant, revoked, blocked, now);
+}
+
+export function geminiStatusFromGrant(
+  identity: string,
+  grant: GeminiGrant,
+  revoked: GeminiRevoked | undefined,
+  blocked: GeminiBlocked | undefined,
+  now: number,
+): GeminiLoginStatus {
   // A token already past its expiry means no renewal ran for at least the renewal margin: the keep-alive is not working.
   const state: GeminiLoginState = blocked ? "blocked" : revoked ? "needs_signin" : grant.expiresAt - now < 0 ? "expired" : "ok";
   return {
