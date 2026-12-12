@@ -1,6 +1,6 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { categorizeByLabel, categorizeByMinutes } from "../cli/limits/bucket.ts";
-import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolName, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
+import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitLedger, LimitWindow, LimitsToolName, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
 import { providerForTool } from "../cli/usage/providers.ts";
 import { claudePlanLabel, redactUsageBody, resetGrantKind } from "./claude-usage-api.ts";
 import type { Identity } from "./types.ts";
@@ -31,6 +31,10 @@ export interface GatewayLimitRow {
   poolMember?: boolean;
   /** Gemini: the holds that stand now (a member held for a rate limit or a quota, a model with no capacity). */
   holds?: Array<{ kind: string; until: string; reason: string; model?: string; family?: string; replica?: string }>;
+  /** Gemini `google-ai-plan`: AIS cannot read the quota, so it is unknown. `error` holds the reason. */
+  quotaUnknown?: boolean;
+  /** Gemini: this login's own gateway traffic over a window (usage, never a quota). */
+  ledger?: unknown;
   /** Claude: the profile plan the gateway reads hourly (type and rate-limit tier). */
   plan?: { type: string; tier?: string; checkedAt?: string; stale?: boolean };
   /** Other providers: the short plan display label from the limits fetch. */
@@ -196,6 +200,27 @@ function parseHolds(raw: unknown): LimitHold[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+/** Defensive read of the Gemini ledger block: only well-formed counts survive, and a bad block is dropped, never zeroed. */
+function parseLedger(raw: unknown): LimitLedger | undefined {
+  const l = raw as Record<string, unknown> | null;
+  if (!l || typeof l !== "object" || (l.status !== "ok" && l.status !== "no-activity" && l.status !== "error")) return undefined;
+  if (typeof l.since !== "string" || typeof l.until !== "string" || !Number.isFinite(Date.parse(l.since)) || !Number.isFinite(Date.parse(l.until))) return undefined;
+  if (typeof l.days !== "number" || !Number.isFinite(l.days)) return undefined;
+  const count = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+  const out: LimitLedger = { status: l.status, since: new Date(l.since).toISOString(), until: new Date(l.until).toISOString(), days: l.days };
+  if (l.status === "ok") {
+    const requests = count(l.requests);
+    if (requests === undefined) return undefined;
+    out.requests = requests;
+    for (const k of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
+      const v = count(l[k]);
+      if (v !== undefined) out[k] = v;
+    }
+  }
+  if (l.status === "error") out.error = typeof l.error === "string" && l.error ? l.error : "the gateway ledger could not be read";
+  return out;
+}
+
 /** Options of the row mapping. `raw` keeps the redacted provider body on the row (`/api/limits?raw=1`); the default drops it. */
 export interface MapGatewayRowOptions {
   raw?: boolean;
@@ -207,7 +232,8 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
   const toolName = r.provider as LimitsToolName;
   const identity: Identity = { name: r.identity, label: r.identity, configDir: "" };
   const holds = parseHolds(r.holds);
-  const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
+  const ledger = r.provider === "gemini" ? parseLedger(r.ledger) : undefined;
+  const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(ledger ? { ledger } : {}), ...(r.provider === "gemini" && r.quotaUnknown === true ? { quotaUnknown: true as const } : {}), ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
   const windows: LimitWindow[] = [];
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;

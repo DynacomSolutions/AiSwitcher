@@ -144,6 +144,25 @@ export interface LimitHold {
   replica?: string;
 }
 
+/**
+ * The gateway ledger of one account over a window: requests and tokens the gateway served for this identity only.
+ * `ok` has activity, `no-activity` means the gateway saw no request in the window, `error` means the ledger could not be read.
+ * It is usage, never a quota: it says nothing about what Google allows.
+ */
+export interface LimitLedger {
+  status: "ok" | "no-activity" | "error";
+  /** ISO start and end of the window. */
+  since: string;
+  until: string;
+  days: number;
+  requests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  error?: string;
+}
+
 /** The tool of a limits row: a wrapped tool, or `gemini` (Google One AI Ultra), which has no wrapper and is read from the gateway only. */
 export type LimitsToolName = ToolConfig["toolName"] | "gemini";
 
@@ -193,6 +212,10 @@ export interface ToolLimitResult {
   extraUsage?: ExtraUsageInfo;
   /** Holds that stand now (Gemini). Absent when none. */
   holds?: LimitHold[];
+  /** Google AI Ultra: the quota is unknown because AIS cannot read it. `error` holds the reason. This is no failure and no zero. */
+  quotaUnknown?: true;
+  /** Gemini: this account's own gateway traffic over a window (ledger), never a quota figure. */
+  ledger?: LimitLedger;
   /** Gemini: a live reading with a part missing, and why (for example Google gave no weekly limit). Shown next to the windows, never a failure. */
   note?: string;
   /** Short human-readable account plan label, e.g. "Max 20x", "Pro", "Team",

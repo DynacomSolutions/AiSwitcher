@@ -256,6 +256,23 @@ describe("usage source", () => {
     expect(await src.get("claude", "id1")).toEqual(live(60));
   });
 
+  test("a Gemini login that moves to Google AI Ultra drops the old route's windows and reads as quota unknown, not stale", async () => {
+    let t = 0;
+    let ultra = false;
+    const unknown = { status: "unavailable" as const, windows: [], quotaUnknown: true as const, error: "SYNTHETIC quota unknown", capturedAt: "2026-12-12T00:00:00.000Z" };
+    const src = createUsageSource({ fetchUsage: async () => (ultra ? unknown : { ...live(40), windows: [{ label: "five-hour", utilization: 40 }] } as PoolUsage), ttlMs: 1000, now: () => t });
+    await src.prefill("gemini", "sample-ultra");
+    expect((await src.get("gemini", "sample-ultra"))?.windows?.length).toBeGreaterThan(0);
+    ultra = true;
+    t = 2000;
+    await src.get("gemini", "sample-ultra");
+    await src.idle();
+    const after = await src.get("gemini", "sample-ultra");
+    expect(after?.quotaUnknown).toBe(true);
+    expect(after?.windows).toEqual([]);
+    expect(after?.stale).toBeUndefined();
+  });
+
   test("unavailable means no figure, and a failing fetch keeps the old value", async () => {
     let mode: "unavailable" | "throw" = "unavailable";
     let t = 0;

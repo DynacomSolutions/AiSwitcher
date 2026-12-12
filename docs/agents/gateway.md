@@ -680,6 +680,19 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
+**Google AI Ultra (`google-ai-plan`) quota (board row 24.549, 12 Dec 2026).** AIS cannot read the quota of this route. We do not claim that
+Google offers no quota read: we found none that AIS can use. `createPerUserQuota` serves requests only, and `retrieveUserQuotaSummary` belongs
+to the Antigravity route. So `fetchGeminiUsage` returns `status: unavailable`, `quotaUnknown: true` and a fixed reason, with no window, no
+percentage and no zero. The console shows "Quota: Unknown". `ais limits` and `ais tui` show the same text and never a red failure.
+Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
+7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the
+gateway served no request) or `error` (the ledger could not be read or took too long, no count). The ledger is usage, never a quota. Holds
+(429) show beside it with their end time. No estimate is made and no login is mixed with another.
+The store scan has no provider filter, so the cost is bounded three ways: one shared read stands for `GEMINI_LEDGER_TTL_MS` (60 s) and a read
+in flight is joined; a caller waits only for its remaining answer budget (the existing `freshBudgetMs`), and a slower read goes on in the
+background and fills the cache; and the T3 quota answer (`/t3/quota`) never reads the ledger. A failed read is not cached. If AIS gains a
+quota read, add it in `gemini-quota.ts` and remove `quotaUnknown` for the logins it covers.
+
 **Risk note.** Google's terms do not allow this use of a subscription login. The owner chose to build it and to accept
 a suspension of the account (29 Nov 2026). The gateway never hides the risk: Google's suspension answer reaches the client as
 Google sent it, the member is blocked at once and the pool moves to the next member. Do not call the route stable.

@@ -64,6 +64,10 @@ pub struct ProviderSummary {
     /// live | cached | unavailable | pending, from the limits fetch.
     pub limit_status: Option<String>,
     pub error: Option<String>,
+    /// AIS cannot read the quota (Google AI Ultra). The error text is then no failure.
+    pub quota_unknown: bool,
+    /// Gateway usage line of a Gemini login, held count included.
+    pub gateway_usage: Option<String>,
 }
 
 impl ProviderSummary {
@@ -116,7 +120,19 @@ fn apply_limits(rows: &mut BTreeMap<RowKey, ProviderSummary>, result: &LimitResu
         .or_default();
     entry.provider = provider;
     entry.limit_status = result.status.clone();
-    entry.error = result.error.clone();
+    entry.quota_unknown = result.quota_unknown == Some(true);
+    entry.error = if entry.quota_unknown {
+        None
+    } else {
+        result.error.clone()
+    };
+    entry.gateway_usage = result.ledger.as_ref().map(|ledger| {
+        let mut text = ledger.text();
+        if !result.holds.is_empty() {
+            text.push_str(&format!(", held {}", result.holds.len()));
+        }
+        text
+    });
     entry.manual_resets = result
         .manual_reset
         .as_ref()
@@ -211,6 +227,9 @@ mod tests {
             captured_at: None,
             overage: None,
             manual_reset: None,
+            quota_unknown: None,
+            ledger: None,
+            holds: Vec::new(),
         }
     }
 

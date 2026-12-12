@@ -3,7 +3,7 @@ import { formatAutoResetClaim, formatAutoResetStatus } from "../gateway/auto-res
 import { bold, dim, gray } from "../colors.ts";
 import { canonicalUsageProvider, usageProviderLabel } from "../usage/providers.ts";
 import { renderBar, staleSuffix } from "./bar.ts";
-import type { LimitCategory, ToolLimitResult } from "./types.ts";
+import type { LimitCategory, LimitLedger, ToolLimitResult } from "./types.ts";
 
 function autoResetNote(result: ToolLimitResult): string | undefined {
   if (result.autoReset) return formatAutoResetStatus(result.autoReset);
@@ -208,6 +208,34 @@ function poolPointer(result: ToolLimitResult): string {
   return `→ members: ${members.join(", ")}`;
 }
 
+/** A token count in short form: 950, 12.3k, 4.5M. */
+function shortCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+/** The gateway usage of one login over its ledger window. It is usage, never a quota. An unread ledger shows no count. */
+export function ledgerText(ledger: LimitLedger): string {
+  const span = `last ${ledger.days} day${ledger.days === 1 ? "" : "s"}`;
+  if (ledger.status === "error") return `gateway usage, ${span}: not read (${ledger.error ?? "the gateway ledger could not be read"})`;
+  if (ledger.status === "no-activity") return `gateway usage, ${span}: no request through the gateway`;
+  const requests = ledger.requests ?? 0;
+  const parts = [`${requests} request${requests === 1 ? "" : "s"}`];
+  if (ledger.inputTokens !== undefined) parts.push(`${shortCount(ledger.inputTokens)} input`);
+  if (ledger.outputTokens !== undefined) parts.push(`${shortCount(ledger.outputTokens)} output`);
+  if (ledger.cacheReadTokens) parts.push(`${shortCount(ledger.cacheReadTokens)} cache read`);
+  return `gateway usage, ${span}: ${parts.join(", ")}`;
+}
+
+/** The compact form of the ledger for a one-line row. */
+function ledgerShort(ledger: LimitLedger): string {
+  if (ledger.status === "error") return "gateway usage not read";
+  if (ledger.status === "no-activity") return `no gateway use, ${ledger.days}d`;
+  const requests = ledger.requests ?? 0;
+  return `${requests} gateway request${requests === 1 ? "" : "s"}, ${ledger.days}d`;
+}
+
 /** One plain line per hold the gateway set (Gemini): what is held, why, and when it serves again. */
 function holdRows(result: ToolLimitResult, indent: string, now: Date): Row[] {
   return (result.holds ?? []).map((h) => {
@@ -225,7 +253,8 @@ function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx):
   const branch = `${connector}${identityHeading(result)}`;
 
   const note = autoResetNote(result);
-  const statusRows: Row[] = [...(note ? [{ indent: continuation, label: "", plain: note }] : []), ...holdRows(result, continuation, ctx.now)];
+  const ledgerRows: Row[] = result.ledger ? [{ indent: continuation, label: "", plain: ledgerText(result.ledger) }] : [];
+  const statusRows: Row[] = [...(note ? [{ indent: continuation, label: "", plain: note }] : []), ...ledgerRows, ...holdRows(result, continuation, ctx.now)];
   if (isMirroredPool(result, ctx.all)) {
     return { branch, rows: [{ indent: continuation, label: "", plain: poolPointer(result) }, ...statusRows] };
   }
@@ -233,7 +262,8 @@ function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx):
     return { branch, rows: [{ indent: continuation, label: "", plain: `${ctx.spinnerFrame} loading…` }] };
   }
   if (result.status === "unavailable" || result.windows.length === 0) {
-    return { branch, rows: [{ indent: continuation, label: "", plain: result.error ?? "no data" }, ...statusRows] };
+    const lead = result.quotaUnknown ? `quota unknown: ${result.error ?? "AIS cannot read the quota"}` : (result.error ?? "no data");
+    return { branch, rows: [{ indent: continuation, label: "", plain: lead }, ...statusRows] };
   }
 
   const rows: Row[] = result.windows.map((w) => ({
@@ -290,6 +320,10 @@ function compactLine(result: ToolLimitResult, nameWidth: number, labelWidth: num
   const autoReset = `${note ? `  ${gray(note)}` : ""}${result.holds?.length ? `  ${gray("held")}` : ""}`;
   if (isMirroredPool(result, ctx.all)) return `  ${bold(name)}  ${gray(poolPointer(result))}${autoReset}`;
   if (result.status === "pending") return `  ${bold(name)}  ${gray(`${ctx.spinnerFrame} loading…`)}`;
+  if (result.quotaUnknown && result.windows.length === 0) {
+    // Never the long reason in the one-line view: it says the quota is unknown and what the gateway served, so the row is not hidden.
+    return `  ${bold(name)}  ${gray(`quota unknown${result.ledger ? `; ${ledgerShort(result.ledger)}` : ""}`)}${autoReset}`;
+  }
   if (result.status === "unavailable" || result.windows.length === 0) {
     const text = (result.error ?? "no data").replace(/\s+/g, " ");
     const room = Math.max(10, (ctx.columns ? Math.min(ctx.wrapWidth, 60) : ctx.wrapWidth) - nameWidth - 4);

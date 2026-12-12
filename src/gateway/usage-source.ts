@@ -423,7 +423,7 @@ export function createUsageSource(opts: {
   /** Notes one upstream read. A provider with no usage reader has no source, so it never counts as a failure. */
   const noteOutcome = (provider: GatewayProvider, identity: string, u: PoolUsage | undefined, backoff: boolean): void => {
     if (!USAGE_READER_PROVIDERS.has(provider)) return;
-    const failed = backoff || !hasFigure(u);
+    const failed = backoff || (!hasFigure(u) && u?.quotaUnknown !== true);
     if (failed) setState(provider, identity, "failed", u?.error ?? (u ? u.status : "no reading"));
     else setState(provider, identity, "ok");
   };
@@ -433,9 +433,10 @@ export function createUsageSource(opts: {
   const random = opts.random ?? Math.random;
   /** Extra local life for an entry taken from the shared row, so the replicas do not all expire at the same moment. */
   const jitter = (): number => Math.floor(random() * (ttl / 3));
-  const geminiFailure = (r: PoolUsage): string | undefined => (r.stale || r.status === "unavailable") ? r.error : undefined;
+  // A quota-unknown reading (Google AI Ultra) is an answer, not a failure: it must never borrow the last-good windows of another route.
+  const geminiFailure = (r: PoolUsage): string | undefined => r.quotaUnknown === true ? undefined : (r.stale || r.status === "unavailable") ? r.error : undefined;
   const usableShared = (provider: GatewayProvider, r: PoolUsage): boolean =>
-    hasFigure(r) || (provider === "gemini" && geminiFailure(r) !== undefined);
+    hasFigure(r) || (provider === "gemini" && (geminiFailure(r) !== undefined || r.quotaUnknown === true));
   const capturedMs = (v: PoolUsage | undefined): number => Date.parse(v?.capturedAt ?? "") || 0;
   /** A shared store call never fails a read: it is bounded, logs once per outage and answers `fallback`. */
   const guarded = async <T>(call: (s: UsageReadings) => Promise<T>, fallback: T): Promise<T> => {
@@ -608,7 +609,7 @@ export function createUsageSource(opts: {
         if (readStartedAt !== undefined && u) {
           // Use one timestamp per request, even if writing the observation takes longer.
           let reading = u;
-          if (!hasFigure(u)) {
+          if (!hasFigure(u) && u.quotaUnknown !== true) {
             const error = redactText(redactLinks(u.error ?? u.status));
             const lastGood = shared && validGeminiObservation(identity, shared) && hasFigure(shared.reading) ? shared.reading : prev;
             reading = lastGood && hasFigure(lastGood)
@@ -644,6 +645,10 @@ export function createUsageSource(opts: {
             const age = Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
             await guarded((s) => s.save(provider, identity, u!, age), undefined);
           }
+        } else if (u?.quotaUnknown === true) {
+          // The login changed route (Antigravity to Ultra): the old route's windows stand for nothing now. Keep no last-good figure.
+          value = u;
+          if (opts.shared) await guarded((s) => s.save(provider, identity, u, 0), undefined);
         } else {
           value = await noFigure(prev);
         }

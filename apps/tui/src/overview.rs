@@ -191,6 +191,8 @@ pub struct IdentityOverview {
     pub reset: Option<String>,
     /// A spend-guard breach covers this identity's AWS account.
     pub breach: bool,
+    /// A login whose quota AIS cannot read (Google AI Ultra): one honest line in place of "no window data", with the gateway usage.
+    pub quota_note: Option<String>,
 }
 
 impl IdentityOverview {
@@ -253,6 +255,7 @@ pub fn build_rows(
             let (session, week, month, reset) = merge_windows(&results);
             IdentityOverview {
                 breach: breached.contains(&name),
+                quota_note: quota_note(&results),
                 est_cost: costs.get(name.as_str()).copied(),
                 name,
                 session,
@@ -262,6 +265,17 @@ pub fn build_rows(
             }
         })
         .collect()
+}
+
+/// "quota unknown, N gateway requests, 7d" for a login whose quota AIS cannot read and that has no window; none otherwise.
+fn quota_note(results: &[&models::LimitResult]) -> Option<String> {
+    let unknown = results
+        .iter()
+        .find(|r| r.quota_unknown == Some(true) && r.windows.is_empty())?;
+    Some(match &unknown.ledger {
+        Some(ledger) => format!("quota unknown, {}", ledger.text()),
+        None => "quota unknown".to_string(),
+    })
 }
 
 /// Worst (max) window percent per category across every provider reporting
@@ -397,7 +411,7 @@ fn full_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
         .collect();
     let mut line2: Vec<Span<'static>> = Vec::new();
     if categories.is_empty() {
-        line2.push(Span::from("  no window data").dark_gray());
+        line2.push(Span::from(format!("  {}", no_window_text(row, width))).dark_gray());
     } else {
         // Each group costs letter(1) + space(1) + bar + space(1) + pct(5);
         // groups are separated by two spaces, indented by two. The budget
@@ -445,6 +459,14 @@ fn full_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
     vec![Line::from(head), Line::from(line2)]
 }
 
+/// The no-window line: the quota-unknown note when the login has one, else the plain words.
+fn no_window_text(row: &IdentityOverview, width: usize) -> String {
+    match &row.quota_note {
+        Some(note) => widgets::ellipsize(note, width.saturating_sub(2).max(4)),
+        None => "no window data".to_string(),
+    }
+}
+
 fn compact_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
     let cost = cost_text(row);
     let name_budget = width.saturating_sub(cost.chars().count() + 2).max(4);
@@ -473,7 +495,7 @@ fn compact_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
                 Span::from(format!(" {pct:>3.0}%")).fg(color),
             ]
         }
-        None => vec![Span::from("  no window data").dark_gray()],
+        None => vec![Span::from(format!("  {}", no_window_text(row, width))).dark_gray()],
     };
     // Trim any overshoot defensively (rounding at very small widths).
     let mut used: usize = line2.iter().map(span_width).sum();
@@ -494,7 +516,9 @@ fn bars_line(row: &IdentityOverview, width: usize) -> Line<'static> {
             spans.push(Span::from(widgets::gauge(pct, bar_width)).fg(color));
             spans.push(Span::from(format!(" {pct:>3.0}%")).fg(color));
         }
-        None => spans.push(Span::from("no data").dark_gray()),
+        None => spans.push(
+            Span::from(if row.quota_note.is_some() { "quota ?" } else { "no data" }).dark_gray(),
+        ),
     }
     Line::from(spans)
 }
@@ -835,6 +859,9 @@ mod tests {
             captured_at: None,
             overage: None,
             manual_reset: None,
+            quota_unknown: None,
+            ledger: None,
+            holds: Vec::new(),
         }
     }
 
@@ -953,6 +980,7 @@ mod tests {
             month: None,
             reset: Some("Sep 14, 3:00 PM".to_string()),
             breach: false,
+            quota_note: None,
         };
         for width in [30, 34, 38, 42, 44, 60] {
             let lines = identity_lines(&row, Mode::Full, width);
@@ -1012,6 +1040,7 @@ mod tests {
             month: None,
             reset: None,
             breach: true,
+            quota_note: None,
         };
         let lines = identity_lines(&row, Mode::Full, 38);
         let head: String = lines[0]
@@ -1046,6 +1075,7 @@ mod tests {
             month: None,
             reset: Some("Sep 14".to_string()),
             breach: false,
+            quota_note: None,
         };
         for width in [22, 26, 29] {
             let lines = identity_lines(&row, Mode::Compact, width);
@@ -1088,6 +1118,7 @@ mod tests {
             month: None,
             reset: None,
             breach: false,
+            quota_note: None,
         };
         for width in [12, 18, 21] {
             let lines = identity_lines(&row, Mode::Bars, width);
@@ -1159,6 +1190,32 @@ mod tests {
     }
 
     #[test]
+    fn quota_unknown_row_says_so_with_gateway_usage_in_every_mode() {
+        let ultra: models::LimitResult = serde_json::from_str(
+            r#"{"provider":"gemini","identity":{"name":"sample-ultra"},"status":"unavailable","quotaUnknown":true,"error":"AIS cannot read the quota","windows":[],"ledger":{"status":"ok","days":7,"requests":42},"holds":[{"kind":"quota"}]}"#,
+        )
+        .expect("synthetic limit row");
+        let note = quota_note(&[&ultra]).expect("note");
+        assert_eq!(note, "quota unknown, 42 gateway requests, 7d");
+        let row = IdentityOverview {
+            name: "sample-ultra".to_string(),
+            quota_note: Some(note),
+            ..Default::default()
+        };
+        for (mode, width, line) in [(Mode::Full, 44, 1), (Mode::Compact, 30, 1)] {
+            let text: String = identity_lines(&row, mode, width)[line]
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect();
+            assert!(text.contains("quota unknown"), "{mode:?}: {text:?}");
+            assert!(!text.contains("no window data"));
+        }
+        let bars: String = bars_line(&row, 12).spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(bars, "quota ?");
+    }
+
+    #[test]
     fn windowless_rows_render_honestly_in_every_mode() {
         let row = IdentityOverview {
             name: "solo".to_string(),
@@ -1168,6 +1225,7 @@ mod tests {
             month: None,
             reset: None,
             breach: false,
+            quota_note: None,
         };
         let full = identity_lines(&row, Mode::Full, 38);
         let full_text: String = full[1]

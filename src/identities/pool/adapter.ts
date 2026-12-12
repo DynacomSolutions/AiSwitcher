@@ -71,6 +71,8 @@ export interface PoolUsage {
   error?: string;
   /** Gemini: a live reading with a part missing, and why (for example Google gave no weekly limit, so only the 5-hour limit shows). Never a failure. */
   note?: string;
+  /** Gemini `google-ai-plan`: AIS cannot read the quota of this route, so the limit is unknown (never zero, never estimated). Holds and the ledger still show. */
+  quotaUnknown?: true;
   retryAfterSeconds?: number;
   capturedAt: string;
   /** Gateway only: the last good figure, kept because the latest refresh failed or had no figure. Shown, never used to refuse. */

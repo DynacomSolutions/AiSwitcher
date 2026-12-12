@@ -23,7 +23,7 @@ import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./sessio
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
+import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -170,10 +170,29 @@ export interface LimitHoldRow {
   replica?: string;
 }
 
+/** The ledger days a Gemini limits row reports. */
+export const GEMINI_LEDGER_DAYS = 7;
+/** How long one ledger read stands before the next answer reads again. */
+export const GEMINI_LEDGER_TTL_MS = 60_000;
+
+/** One login's gateway traffic over a window. `error` says the ledger could not be read; `no-activity` says the gateway served no request. */
+export interface LimitLedgerRow {
+  status: "ok" | "no-activity" | "error";
+  since: string;
+  until: string;
+  days: number;
+  requests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  error?: string;
+}
+
 /** An identity that `GET /limits` reads, with its pool membership. */
 type LimitIdentity = { provider: GatewayProvider; identity: string; poolMember: boolean };
 
-export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** Gemini: this login's own gateway traffic over the ledger window. Usage, never a quota. */ ledger?: LimitLedgerRow; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -479,10 +498,46 @@ export function createAdminApp(deps: AdminDeps): Hono {
       .map((identity) => ({ provider, identity, poolMember: members.has(identity) })));
   }
 
+  /**
+   * The gateway ledger of the Gemini logins: one 7-day read of the usage ledger, shared by every answer. A read younger than
+   * `GEMINI_LEDGER_TTL_MS` stands, and a read in flight is joined, so a burst of refreshes is one scan. A caller waits only for its
+   * remaining answer budget: a slower read goes on in the background and fills the cache, and the row says the read took too long.
+   * A row never carries a count that was not read. The scan has no provider filter in the store, so it must stay rare.
+   */
+  let ledgerCache: { at: number; window: { since: string; until: string; days: number }; read: Promise<{ rows: IdentityUsageRow[] } | { error: string }> } | undefined;
+  async function gatewayLedger(identity: string, waitMs: number): Promise<LimitLedgerRow> {
+    const nowMs = deps.now().getTime();
+    if (!ledgerCache || nowMs - ledgerCache.at >= GEMINI_LEDGER_TTL_MS || nowMs < ledgerCache.at) {
+      const until = new Date(nowMs);
+      const since = new Date(nowMs - GEMINI_LEDGER_DAYS * 86400_000);
+      const read = store.usageByIdentity(since, until).then((rows) => ({ rows }), () => ({ error: "the gateway ledger could not be read" }));
+      const entry = { at: nowMs, window: { since: since.toISOString(), until: until.toISOString(), days: GEMINI_LEDGER_DAYS }, read };
+      ledgerCache = entry;
+      // A failed read must not stand for the whole period: the next answer reads again.
+      void read.then((r) => { if ("error" in r && ledgerCache === entry) ledgerCache = undefined; });
+    }
+    const { window, read } = ledgerCache;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([read, new Promise<{ error: string }>((resolve) => { timer = setTimeout(() => resolve({ error: "the gateway ledger read took too long; it continues in the background" }), waitMs); })]);
+    if (timer) clearTimeout(timer);
+    if ("error" in result) return { status: "error", ...window, error: result.error };
+    const mine = result.rows.filter((r) => r.provider === "gemini" && r.identity === identity);
+    const requests = mine.reduce((n, r) => n + r.requests, 0);
+    if (requests === 0) return { status: "no-activity", ...window };
+    const sum = (pick: (r: IdentityUsageRow) => number): number => mine.reduce((n, r) => n + pick(r), 0);
+    return { status: "ok", ...window, requests, inputTokens: sum((r) => r.inputTokens), outputTokens: sum((r) => r.outputTokens), cacheReadTokens: sum((r) => r.cacheReadTokens), cacheWriteTokens: sum((r) => r.cacheWriteTokens) };
+  }
+
   /** One row per identity that has a figure, a reset, or a reason to show no figure (the cached reading, never a fresh read). */
-  async function readLimitRows(identities: readonly LimitIdentity[], wantBody: boolean, budgetMs: number, answerStarted: number): Promise<AdminLimitRow[]> {
+  async function readLimitRows(identities: readonly LimitIdentity[], wantBody: boolean, budgetMs: number, answerStarted: number, withLedger = true): Promise<AdminLimitRow[]> {
     const limits = new Array<AdminLimitRow>();
     let next = 0;
+    // The ledger comes from one shared, short-lived read (see `gatewayLedger`). Only a Gemini login of a console answer asks for it:
+    // the T3 quota answer passes `withLedger: false`, so T3 never triggers a ledger scan.
+    const geminiLedger = async (identity: string): Promise<LimitLedgerRow> => {
+      const left = Math.max(ROW_PHASE_FLOOR_MS, budgetMs - (Date.now() - answerStarted));
+      return gatewayLedger(identity, left);
+    };
     const workers = Array.from({ length: Math.min(64, identities.length) }, async () => {
       while (next < identities.length) {
         const index = next++;
@@ -513,7 +568,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const { providerBody: storedBody, providerBodyAt: storedBodyAt, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
         const body = provider === "claude" ? redactUsageBody(storedBody) : undefined;
         const noSessionLimit = body !== undefined && bodyHasNoSessionLimit(body) && !(usage?.windows ?? []).some((w) => w.label === "five-hour");
-        limits[index] = { provider, identity, ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
+        const ledger = withLedger && provider === "gemini" ? await geminiLedger(identity) : undefined;
+        limits[index] = { provider, identity, ...(ledger ? { ledger } : {}), ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
     await Promise.all(workers);
@@ -567,7 +623,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // The T3 Code Usage -> Limits page reads this (an `http` usage limit source): the Gemini windows in T3's own quota shape.
   registerT3QuotaAdmin(hono, {
     enabled: () => deps.usageFor !== undefined,
-    rows: async (provider) => readLimitRows(await limitIdentities(provider, undefined), false, deps.freshBudgetMs ?? FRESH_BUDGET_MS, Date.now()),
+    rows: async (provider) => readLimitRows(await limitIdentities(provider, undefined), false, deps.freshBudgetMs ?? FRESH_BUDGET_MS, Date.now(), false),
     err,
   });
 

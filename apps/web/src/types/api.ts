@@ -383,6 +383,23 @@ export interface AccountInfo {
   sharedWith?: string[];
 }
 
+/**
+ * One Google One AI login's own gateway traffic over a window. Usage, never a quota.
+ * `no-activity` says the gateway served no request in the window. `error` says the ledger could not be read.
+ */
+export interface LimitLedger {
+  status: "ok" | "no-activity" | "error";
+  since: string;
+  until: string;
+  days: number;
+  requests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  error?: string;
+}
+
 /** A hold the gateway set on a Google One AI member or model: why it rests and when it serves again. */
 export interface LimitHold {
   kind: "rate" | "quota" | "model_capacity";
@@ -415,6 +432,10 @@ export interface ToolLimitResult {
   manualReset?: ManualResetInfo;
   /** Holds that stand now (Google One AI). */
   holds?: LimitHold[];
+  /** Google AI Ultra: AIS cannot read the quota, so it is unknown. `error` holds the reason. Not a failure, not zero. */
+  quotaUnknown?: true;
+  /** Google One AI: this login's own gateway traffic over a window. */
+  ledger?: LimitLedger;
   /** Google One AI: a live reading with a part missing, and why (for example Google gave no weekly limit). */
   note?: string;
   /** True when the Gateway credential store owns this provider identity. */
