@@ -3432,10 +3432,12 @@ Shipper settings (set in `.cluster`, not here):
   Not detected: a change in the middle of a shipped file that leaves the head and the last bytes as they were.
 - Live files: a file ships at most once per `AIS_TRANSCRIPT_FLUSH_GAP_SECONDS` (30), unless a whole part is waiting. A last line without a
   line end waits, and ships alone when the file did not change for `AIS_TRANSCRIPT_SETTLE_SECONDS` (300).
-- History import: the first pass walks the whole root and ships everything, newest file first, with `AIS_TRANSCRIPT_CONCURRENCY` (3) files at
-  once. The process sets CPU nice 10 and the idle IO class (class 3, level 0, `io-priority.ts`, Linux; a failed call is ignored). The node row in
+- History import: each pass first lists every file with its size and modification time (metadata only, one walk, no file reads). It then
+  ships newest first across the whole list, in bounded batches of 64 files with up to `AIS_TRANSCRIPT_CONCURRENCY` (3) files at once, so a live
+  file never waits behind an older backlog. The totals cover the full list from the first save. A stop during the walk saves nothing, so no
+  partial list can look complete. The process sets CPU nice 10 and the idle IO class (class 3, level 0, `io-priority.ts`, Linux; a failed call is ignored). The node row in
   `ais_transcript_node` counts `files_total`, `files_shipped`, `bytes_total`, `bytes_shipped`, `failures` and `last_ship_at`, and sets
-  `import_complete_at` once, in the first pass that leaves nothing pending. An empty or missing root never completes the import (it may be an
+  `import_complete_at` once, after the first uninterrupted pass that leaves nothing pending. An empty or missing root never completes the import (it may be an
   unmounted folder): the row stays open and `ais_transcript_root_empty` reads 1. A failed file waits (30 s, doubling, at most 15 minutes) and the
   other files go on. The error text holds the class and the code only, never a path, an endpoint or a key.
 - Settings (environment; a missing required one stops the start and the error names the variable, never a value):

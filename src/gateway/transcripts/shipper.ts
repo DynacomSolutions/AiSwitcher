@@ -38,6 +38,7 @@ export interface ShipperOptions {
   retryMs: number;
   /** Public age recipient (`age1...`). The shipper never holds the private key. */
   recipient: string;
+  walk?: typeof walkTranscripts;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -57,6 +58,7 @@ const validEventMs = (ms: number): number | null => (Number.isFinite(ms) && ms >
 const PG_TIMEOUT_MS = 60_000;
 const MAX_RETRY_MS = 15 * 60_000;
 const SAVE_EVERY_MS = 10_000;
+const SCAN_BATCH_SIZE = 64;
 
 const sha256 = sha256Hex;
 
@@ -649,48 +651,83 @@ export class TranscriptShipper {
       for (const row of await this.pg(() => this.o.index.loadNode(this.o.node))) this.tracked.set(trackKey(row), { row });
       this.loaded = true;
     }
+    const t0 = this.now();
+    // Metadata prepass: one walk (lstat only, no file reads) lists every file. The pass then ships newest-first across the
+    // whole list, so a live file never waits behind an older backlog, and the totals cover every file from the start.
     const files: TranscriptFile[] = [];
-    for await (const f of walkTranscripts(this.o.root)) {
+    for await (const f of (this.o.walk ?? walkTranscripts)(this.o.root)) {
       if (this.stopping) break;
       files.push(f);
+      this.beat();
     }
-    this.rootEmpty = files.length === 0 && !this.stopping;
-    this.beat();
-
-    const t0 = this.now();
-    const work = files.filter((f) => this.needsWork(f, t0)).sort((a, b) => b.mtimeMs - a.mtimeMs);
     const result = { shippedParts: 0, shippedBytes: 0, failures: 0, lastError: undefined as string | undefined };
-    let lastSave = this.now();
-    let next = 0;
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        if (this.stopping) return;
-        const f = work[next++];
-        if (!f) return;
-        try {
-          const r = await this.shipFile(f);
-          result.shippedParts += r.parts;
-          result.shippedBytes += r.bytes;
-          this.backoff.delete(trackKey(f));
-        } catch (err) {
-          result.failures += 1;
-          this.failuresTotal += 1;
-          result.lastError = safeError(err);
-          const key = trackKey(f);
-          const delay = Math.min((this.backoff.get(key)?.delay ?? this.o.retryMs / 2) * 2, MAX_RETRY_MS);
-          this.backoff.set(key, { until: this.now() + delay, delay });
-          this.log(`${f.tool}/${f.identity} ${f.sessionId}: ${result.lastError}`);
-        }
-        this.beat();
-        if (this.now() - lastSave >= SAVE_EVERY_MS) {
-          lastSave = this.now();
-          // A long import shows its progress while it runs. A failed save is retried at the end of the pass.
-          await this.saveProgress(files, result, false).catch(() => undefined);
-        }
+    if (this.stopping) {
+      // An interrupted walk knows only part of the list: it saves nothing, so no partial total can look complete.
+      this.ticks += 1;
+      this.beat();
+      const p = this.progress;
+      return { ...(p ?? { filesTotal: 0, filesShipped: 0, bytesTotal: 0, bytesShipped: 0, filesDiverged: 0, lastScanAtMs: this.lastScanMs, complete: false }), complete: false, shippedParts: 0, shippedBytes: 0, failures: 0 };
+    }
+    this.rootEmpty = files.length === 0;
+    this.beat();
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const shippedOf = (f: TranscriptFile): number => Math.min(this.tracked.get(trackKey(f))?.row.shippedBytes ?? 0, f.size);
+    const divergedOf = (f: TranscriptFile): boolean => (this.tracked.get(trackKey(f))?.row.generation ?? 0) > 0;
+    const counts = { filesTotal: files.length, filesShipped: 0, bytesTotal: 0, bytesShipped: 0, filesDiverged: 0 };
+    for (const f of files) {
+      counts.bytesTotal += f.size;
+      const shipped = shippedOf(f);
+      counts.bytesShipped += shipped;
+      if (shipped === f.size) counts.filesShipped += 1;
+      if (divergedOf(f)) counts.filesDiverged += 1;
+    }
+    let lastSave = t0;
+    const checkpoint = async (): Promise<void> => {
+      if (this.now() - lastSave >= SAVE_EVERY_MS) {
+        lastSave = this.now();
+        await this.saveProgress(counts, result).catch(() => undefined);
       }
     };
-    await Promise.all(Array.from({ length: Math.max(1, this.o.concurrency) }, worker));
-    const out = await this.saveProgress(files, result, true);
+    const processBatch = async (batch: TranscriptFile[]): Promise<void> => {
+      const work = batch.filter((f) => this.needsWork(f, t0));
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          if (this.stopping) return;
+          const f = work[next++];
+          if (!f) return;
+          const before = shippedOf(f);
+          const wasDiverged = divergedOf(f);
+          try {
+            const r = await this.shipFile(f);
+            result.shippedParts += r.parts;
+            result.shippedBytes += r.bytes;
+            this.backoff.delete(trackKey(f));
+          } catch (err) {
+            result.failures += 1;
+            this.failuresTotal += 1;
+            result.lastError = safeError(err);
+            const key = trackKey(f);
+            const delay = Math.min((this.backoff.get(key)?.delay ?? this.o.retryMs / 2) * 2, MAX_RETRY_MS);
+            this.backoff.set(key, { until: this.now() + delay, delay });
+            this.log(`${f.tool}/${f.identity} ${f.sessionId}: ${result.lastError}`);
+          }
+          const after = shippedOf(f);
+          counts.bytesShipped += after - before;
+          counts.filesShipped += Number(after === f.size) - Number(before === f.size);
+          counts.filesDiverged += Number(divergedOf(f)) - Number(wasDiverged);
+          this.beat();
+          await checkpoint();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(work.length, Math.max(1, this.o.concurrency)) }, worker));
+    };
+    for (let i = 0; i < files.length && !this.stopping; i += SCAN_BATCH_SIZE) {
+      await processBatch(files.slice(i, i + SCAN_BATCH_SIZE));
+      await checkpoint();
+    }
+    // A stop during shipping leaves the list fully counted, so the saved shipped counts stay honest but never complete.
+    const out = await this.saveProgress(counts, result, { walkComplete: !this.stopping });
     this.ticks += 1;
     this.beat();
     return { ...out, shippedParts: result.shippedParts, shippedBytes: result.shippedBytes, failures: result.failures };
@@ -731,22 +768,17 @@ export class TranscriptShipper {
     return true;
   }
 
-  private async saveProgress(files: TranscriptFile[], r: { failures: number; lastError: string | undefined; shippedBytes: number }, final: boolean): Promise<NodeProgress> {
-    let filesShipped = 0;
-    let bytesTotal = 0;
-    let bytesShipped = 0;
-    let diverged = 0;
-    for (const f of files) {
-      const row = this.tracked.get(trackKey(f))?.row;
-      const shipped = row ? Math.min(row.shippedBytes, f.size) : 0;
-      bytesTotal += f.size;
-      bytesShipped += shipped;
-      if (f.size === 0 || shipped >= f.size) filesShipped += 1;
-      if (row && row.generation > 0) diverged += 1;
-    }
-    const filesTotal = files.length;
-    const p: NodeProgress = { filesTotal, filesShipped, bytesTotal, bytesShipped, filesDiverged: diverged, lastScanAtMs: this.now(), // An empty or missing root never completes the import: it may be an unmounted folder, and the console shows "import 0 of 0".
-      complete: filesTotal > 0 && filesShipped === filesTotal };
+  private async saveProgress(
+    counts: Omit<NodeProgress, "lastScanAtMs" | "complete">,
+    r: { failures: number; lastError: string | undefined; shippedBytes: number },
+    final?: { walkComplete: boolean },
+  ): Promise<NodeProgress> {
+    const p: NodeProgress = {
+      ...counts,
+      lastScanAtMs: this.now(),
+      // An empty root may indicate a missing mount.
+      complete: final?.walkComplete === true && counts.filesTotal > 0 && counts.filesShipped === counts.filesTotal,
+    };
     this.progress = p;
     this.lastScanMs = p.lastScanAtMs;
     await this.pg(() => this.o.index.saveNode(this.o.node, p, { failuresDelta: final ? r.failures : 0, ...(r.lastError !== undefined ? { lastError: r.lastError } : {}), shippedNow: r.shippedBytes > 0 }));

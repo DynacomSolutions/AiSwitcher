@@ -214,6 +214,98 @@ describe("empty or missing root", () => {
 });
 
 describe("shutdown", () => {
+  test("an interrupted walk saves no partial total and cannot complete the import", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 2).join("\n") + "\n");
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    store.failPut = (key) => key.includes(UUID_B);
+    const first = await make(r, index, store).shipper.scanOnce();
+    expect(first).toMatchObject({ filesTotal: 2, filesShipped: 1, complete: false });
+    store.failPut = undefined;
+    const saved = index.nodes.get("node-a")!.filesTotal;
+
+    const files = await listed(r);
+    const interrupted = make(r, index, store, {
+      walk: async function* () {
+        yield files.find((f) => f.sessionId === UUID_A)!;
+        interrupted.shipper.requestStop();
+        yield files.find((f) => f.sessionId === UUID_B)!;
+      },
+    });
+    expect(await interrupted.shipper.scanOnce()).toMatchObject({ shippedParts: 0, complete: false });
+    expect(index.nodes.get("node-a")!.filesTotal).toBe(saved);
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).toBeNull();
+
+    const resumed = make(r, index, store);
+    expect(await resumed.shipper.scanOnce()).toMatchObject({ filesTotal: 2, filesShipped: 2, shippedParts: 1, complete: true });
+    const completedAt = index.nodes.get("node-a")!.importCompleteAtMs;
+    expect(completedAt).not.toBeNull();
+    expect(await resumed.shipper.scanOnce()).toMatchObject({ filesTotal: 2, filesShipped: 2, shippedParts: 0, complete: true });
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).toBe(completedAt);
+    expect(store.puts).toHaveLength(2);
+  });
+
+  test("a live file at the end of a list over 64 files ships before the older backlog", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 2).join("\n") + "\n");
+    const files = await listed(r);
+    const backlog = { ...files.find((f) => f.sessionId === UUID_A)!, mtimeMs: 1_000 };
+    const live = { ...files.find((f) => f.sessionId === UUID_B)!, mtimeMs: 9_000_000 };
+    const scan = make(r, undefined, undefined, {
+      walk: async function* () {
+        yield backlog;
+        for (let i = 0; i < 70; i += 1) yield { ...backlog, sessionId: `empty-${i}`, size: 0, mtimeMs: 2_000 + i };
+        yield live;
+      },
+    });
+    expect(await scan.shipper.scanOnce()).toMatchObject({ filesTotal: 72, filesShipped: 72, shippedParts: 2, complete: true });
+    expect(scan.store.puts[0]).toContain(UUID_B);
+    expect(scan.store.puts[1]).toContain(UUID_A);
+  });
+
+  test("a stop during shipping keeps full totals, never complete, and recovery finishes", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 2).join("\n") + "\n");
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    const a = make(r, index, store);
+    const put = store.put.bind(store);
+    store.put = async (key, bytes) => {
+      await put(key, bytes);
+      a.shipper.requestStop();
+    };
+    const out = await a.shipper.scanOnce();
+    expect(out).toMatchObject({ filesTotal: 2, filesShipped: 1, shippedParts: 1, complete: false });
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).toBeNull();
+    const b = make(r, index, store);
+    store.put = put;
+    expect(await b.shipper.scanOnce()).toMatchObject({ filesTotal: 2, filesShipped: 2, shippedParts: 1, complete: true });
+  });
+
+  test("a file missing at ship time stays unshipped, blocks completion and recovers on the next pass", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 2).join("\n") + "\n");
+    const files = await listed(r);
+    const gone = files.find((f) => f.sessionId === UUID_B)!;
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    const a = make(r, index, store, {
+      walk: async function* () {
+        yield files.find((f) => f.sessionId === UUID_A)!;
+        yield { ...gone, path: join(r, "vanished.jsonl") };
+      },
+    });
+    expect(await a.shipper.scanOnce()).toMatchObject({ filesTotal: 2, filesShipped: 1, complete: false });
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).toBeNull();
+    const b = make(r, index, store);
+    expect(await b.shipper.scanOnce()).toMatchObject({ filesTotal: 2, filesShipped: 2, complete: true });
+  });
+
   test("a stop request ends the pass between files, within one part", async () => {
     const r = await root();
     for (let i = 0; i < 40; i += 1) {

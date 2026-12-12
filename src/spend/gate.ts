@@ -33,7 +33,7 @@ import { join } from "node:path";
  *   - No cached state for the account (first launch after setup, cache
  *     deleted): the cap is unknowable offline, so the launch is ALLOWED but
  *     loudly warned, the local estimate is computed inline (fast, offline)
- *     for the warning, and a background refresh is queued. Never block on
+ *     for the warning, and the gate tries to start a background refresh. Never block on
  *     missing data; never silently skip either.
  *   - Degraded (cap unfetchable): allow, but say so out loud every launch.
  */
@@ -141,7 +141,7 @@ export function evaluateLaunchGate(toolName: ToolConfig["toolName"], identityNam
     refresh: true,
     warn:
       `AWS spend guard: no spend state cached for account ...${suffix} (cap unknown this launch); ` +
-      `local estimate so far this month $${inlineUsd.toFixed(2)}; background refresh queued — launches not gated until the first cycle`,
+      `local estimate so far this month $${inlineUsd.toFixed(2)}`,
   };
 }
 
@@ -216,9 +216,9 @@ function resolveInstalledAisBinary(): string | undefined {
 export function triggerBackgroundSpendRefresh(
   deps: { resolveBinary?: () => string | undefined; spawn?: (binary: string) => void } = {},
 ): boolean {
-  const binary = (deps.resolveBinary ?? resolveInstalledAisBinary)();
-  if (!binary) return false;
   try {
+    const binary = (deps.resolveBinary ?? resolveInstalledAisBinary)();
+    if (!binary) return false;
     const spawn = deps.spawn ?? ((bin: string) => {
       Bun.spawn([bin, "__spend_refresh"], {
         env: process.env,
@@ -248,6 +248,7 @@ export async function runLaunchGate(args: {
    * spend-guard config, whose absent-file/absent-key answer is "warn". */
   mode?: SpendGuardMode;
   configPath?: string;
+  awsProfileDeps?: AwsProfileDeps;
   refresh?: typeof triggerBackgroundSpendRefresh;
 }): Promise<LaunchGateOutcome> {
   const identityName = args.identity?.name ?? basename(args.configDir.replace(/\/$/, ""));
@@ -259,8 +260,22 @@ export async function runLaunchGate(args: {
     cache,
     intervalS: args.intervalS,
     mode: config.mode,
+    awsProfileDeps: args.awsProfileDeps,
     inlineEstimate: (periodStart: Date) => estimateIdentityLocalSpend(args.toolName, args.configDir, periodStart).usd,
   });
-  if (outcome.refresh) (args.refresh ?? triggerBackgroundSpendRefresh)();
+  if (!outcome.refresh) return outcome;
+
+  let started = false;
+  try {
+    started = (args.refresh ?? triggerBackgroundSpendRefresh)();
+  } catch {
+    // A refresh failure cannot prevent a launch when spend data is missing.
+  }
+  if (!outcome.state && outcome.warn) {
+    const status = started
+      ? "background refresh queued. Spend monitoring is unavailable until the first cycle"
+      : "background refresh could not start. Spend monitoring is degraded for this launch";
+    outcome.warn += `. ${status}.`;
+  }
   return outcome;
 }
