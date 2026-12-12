@@ -99,6 +99,19 @@ export async function compareRetainedProjects(tx: SQL, zone: string) {
   }));
 }
 
+/** Give the all-date evidence scan its own deadline, independent of the diagnostic recount. */
+export async function readRetainedSessionPreview(sql: SQL) {
+  return sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+    const [state] = await tx`SELECT zone FROM gateway_usage_projects_state
+      ORDER BY complete DESC, rolled_through DESC NULLS LAST, zone LIMIT 1`;
+    if (!state?.zone) return undefined;
+    const zone = String(state.zone);
+    const rows = await previewRetainedSessions(tx, zone);
+    return { zone, rows };
+  });
+}
+
 // A retained balance is not a request ID. Only examine groups where the full set of blank
 // live requests matches the movement and there was no earlier blank balance. Never write labels.
 export async function previewRetainedSessions(tx: SQL, zone: string) {
@@ -118,7 +131,9 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
            coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
     FROM losses l JOIN gateway_usage u ON u.provider = l.provider AND u.identity = l.identity
       AND coalesce(u.client, '') = l.client
-      AND u.ts >= l.day::timestamp AT TIME ZONE $1 AND u.ts < (l.day + 1)::timestamp AT TIME ZONE $1
+      AND (u.ts AT TIME ZONE $1::text)::date = l.day
+      AND u.ts >= (SELECT min(day) FROM losses)::timestamp AT TIME ZONE $1
+      AND u.ts < (SELECT max(day) + 1 FROM losses)::timestamp AT TIME ZONE $1
     WHERE u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
       AND nullif(u.project, '') IS NULL
       AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
@@ -293,17 +308,6 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   } catch {
     parts.projectRecovery.nestedClaudePreview = null;
   }
-  let retainedSessionPreview: ProjectsDiagnostics["retainedSessionPreview"] = null;
-  if (zone && retainedComparison?.rows.some(row => row.singleProjectLoss?.groups)) {
-    try {
-      retainedSessionPreview = await sql.begin("READ ONLY", async tx => {
-        await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
-        return previewRetainedSessions(tx, zone);
-      });
-    } catch {
-      // Keep other diagnostics available when request-level evidence is unavailable.
-    }
-  }
   const iso = (ms: number): string => new Date(ms).toISOString();
 
   const list: UnattributedBucket[] = parts.buckets.slice(0, DIAGNOSTICS_MAX_BUCKETS).map((r) => ({
@@ -334,7 +338,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     })),
     projectRecovery: parts.projectRecovery,
     historyPublication,
-    retainedComparison, retainedSessionPreview,
+    retainedComparison,
     unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
       transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),

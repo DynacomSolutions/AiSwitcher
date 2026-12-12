@@ -438,6 +438,11 @@ export interface ProjectRecoveryDiagnostics {
 }
 
 /** Read-only counts that show where unattributed usage comes from. Never holds a secret or a project name. */
+export interface RetainedSessionPreview {
+  zone: string;
+  rows: Array<{ provider: string; reason: string; requests: number; tokens: number; estCostUsd: number }>;
+}
+
 export interface ProjectsDiagnostics {
   generatedAt: string;
   unattributedByMonthSource: UnattributedBucket[];
@@ -453,7 +458,6 @@ export interface ProjectsDiagnostics {
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
   /** What the historical project recovery pass found: recovered rows and the categories that stay unresolved. */
   projectRecovery: ProjectRecoveryDiagnostics;
-  retainedSessionPreview?: Array<{ provider: string; reason: string; requests: number; tokens: number; estCostUsd: number }> | null;
   /** First retained replacement batch versus current daily balances. No request-level inference. */
   retainedComparison?: { zone: string; rows: Array<{
     provider: string; comparison: string; groups: number; previousBlankUsd: number | null; currentBlankUsd: number | null;

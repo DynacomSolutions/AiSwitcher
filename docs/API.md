@@ -1571,11 +1571,6 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   `different`, `retained_only` and `current_only` keep incomplete comparisons visible. A missing side has null spend.
   The journal records changed rows only. These groups cannot prove an individual request's project or reconstruct a complete earlier report.
   An unavailable comparison returns null.
-  `retainedSessionPreview` checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.
-  Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
-  For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
-  The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.
-  A null preview means the scan failed or did not run.
   `historyPublication` reports `paused`, `requiredVersion`, `snapshotSources`, `staleSources`, `missingSources` and `blockedAccounts`.
   Stale inputs have no matching published generation, version or watermark, or have blocked accounts.
   Missing sources have published state but no stored input. The batch count includes each blocked account once.
@@ -1584,6 +1579,12 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   With one zone, `coverage.bedrockEvidence` counts priced Bedrock account days and those with a matching direct Codex project split.
   This comparison includes model costs distributed across stored token days. It excludes fallback dates, registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
+- `GET /usage/projects/retained-sessions` (gateway admin) and `GET /api/usage/projects/retained-sessions` (console) return `zone` and aggregate `rows`.
+  This independent read has a separate timeout. A failed scan returns an error. It cannot delay the diagnostics request.
+  The preview checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.
+  Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
+  For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
+  The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.
 - `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
   body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
   and rewinds the project rollup for that app when the value changes. `404` when the app does not exist, `400` for a bad label.

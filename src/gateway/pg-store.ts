@@ -8,9 +8,9 @@ import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow,
 import { priceNullCostGroup } from "./usage.ts";
 import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
-import { readProjectsDiagnostics } from "./projects-diagnostics-pg.ts";
+import { readProjectsDiagnostics, readRetainedSessionPreview } from "./projects-diagnostics-pg.ts";
 import { readProjectSessions, readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
-import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
+import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
 import { planRollupRange, rollupAggregateSql, rollupSource } from "./usage-rollup.ts";
 import init0001 from "./migrations/0001_init.sql" with { type: "text" };
@@ -1172,6 +1172,10 @@ export class PgGatewayStore implements GatewayStore {
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {
     return readProjectsDaily(this.sql, filter, zone, maxRows);
+  }
+
+  usageRetainedSessions(): Promise<RetainedSessionPreview | undefined> {
+    return readRetainedSessionPreview(this.sql);
   }
 
   usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {

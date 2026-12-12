@@ -72,7 +72,7 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
 import { ledgerModelUsage, buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, loadGatewayProjectsDiagnostics, loadGatewayProjectSessions, type GatewayProjectsDiagnosticsResult, type GatewayProjectsView } from "./gateway-projects.ts";
-import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
+import { adminGet, loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
 import { isGatewayOnlyConsole, loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { databaseMetrics } from "../gateway/pg-db-metrics.ts";
@@ -1046,6 +1046,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       if (value !== undefined) params.set(key, value);
     }
     return await loadGatewayProjectSessions(params, portable ? { admin: await portable.adminConfig(), fetch: portable.adminDeps.fetch } : {});
+  });
+  app.get("/api/usage/projects/retained-sessions", async (c) => {
+    const got = await adminGet("/usage/projects/retained-sessions", { timeoutMs: 30_000 });
+    if (!got.configured || !got.res) throw new HttpError(503, "retained session preview unavailable");
+    const view = await got.res.json().catch(() => undefined) as { zone?: string; rows?: unknown[] } | undefined;
+    if (!view?.zone || !Array.isArray(view.rows)) throw new HttpError(502, "invalid retained session preview");
+    return c.json(view, 200, { "cache-control": "no-store" });
   });
   // Read-only counts that show where unattributed usage comes from (no project names, no secrets). 503 without a gateway database.
   app.get("/api/usage/projects/diagnostics", async (c) => {
