@@ -1,4 +1,5 @@
 import { codexRefFromPath } from "../cli/sessions/codex-indexer.ts";
+import { parseMetaLine } from "../cli/sessions/codex.ts";
 import { createHash } from "node:crypto";
 import type { SQL } from "bun";
 import { contextOfKnown } from "../shared/project-context.ts";
@@ -145,6 +146,7 @@ interface CutoffRow {
 
 interface SessionCutoffRow {
   provider: string;
+  identity: string;
   session_key: string;
   first_ts: Date | string;
 }
@@ -233,21 +235,23 @@ async function readLiveCutoffs(
   }
   return { identities, pools };
 }
+const sessionCutoffKey = (provider: string, identity: string, session: string): string => `${provider}\u0000${identity}\u0000${session}`;
+
 async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<Map<string, number>> {
   if (sessionIds.length === 0) return new Map();
   const rows = (await sql`
-    SELECT provider, session_key, min(ts) AS first_ts
+    SELECT provider, identity, session_key, min(ts) AS first_ts
     FROM gateway_usage
     WHERE app <> ${HISTORICAL_INGEST_APP}
       AND app NOT LIKE 'e2e-%'
       AND app NOT LIKE 'smoke-%'
       AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
       AND session_key = ANY(${sessionIds}::text[])
-    GROUP BY provider, session_key`) as SessionCutoffRow[];
+    GROUP BY provider, identity, session_key`) as SessionCutoffRow[];
   const out = new Map<string, number>();
   for (const r of rows) {
     const ms = toMs(r.first_ts);
-    if (Number.isFinite(ms)) out.set(`${r.provider}\u0000${r.session_key}`, ms);
+    if (Number.isFinite(ms)) out.set(sessionCutoffKey(r.provider, r.identity, r.session_key), ms);
   }
   return out;
 }
@@ -736,7 +740,11 @@ async function reconcileHistoryPass(
   });
 }
 
-type PreparedArchive = { file: { id: string; rel_path: string | null }; events: HistoricalUsageEvent[] };
+type PreparedArchive = {
+  file: { id: string; rel_path: string | null };
+  events: HistoricalUsageEvent[];
+  verifiedCodexHeader?: boolean;
+};
 
 async function prepareArchivePublication(
   tx: SQL, prepared: readonly PreparedArchive[], kind: "session" | "transcript",
@@ -744,18 +752,19 @@ async function prepareArchivePublication(
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
   await authoriseHistoricalWriter(tx);
   // A verified, filename-keyed pre-upgrade row already represents this event. Preserve its identity and payload.
-  for (const { file, events } of prepared) {
+  for (const { file, events, verifiedCodexHeader } of prepared) {
+    if (kind === "session" && !verifiedCodexHeader) continue;
     const filenameRef = file.rel_path ? codexRefFromPath(file.rel_path) : null;
     if (!filenameRef) continue;
     const canonicalIds = [...new Set(events.flatMap((e) =>
       e.client === "codex" && e.sessionKey && e.sessionKey !== filenameRef ? [e.sessionKey] : [],
     ))];
-    if (canonicalIds.length > 0) {
+    if (kind === "transcript" && canonicalIds.length > 0) {
       const cutoffs = await loadLiveSessionCutoffs(tx, canonicalIds);
       // A file can contain many events. Compact it in place without passing them as function arguments.
       let retained = 0;
       for (const e of events) {
-        const cutoff = e.sessionKey ? cutoffs.get(`${e.provider}\u0000${e.sessionKey}`) : undefined;
+        const cutoff = e.sessionKey ? cutoffs.get(sessionCutoffKey(e.provider, e.identity, e.sessionKey)) : undefined;
         if (cutoff === undefined || Date.parse(e.ts) < cutoff) events[retained++] = e;
       }
       events.length = retained;
@@ -779,17 +788,23 @@ async function prepareArchivePublication(
       FROM jsonb_to_recordset(${JSON.stringify(aliases)}::text::jsonb) AS a(
         ts timestamptz, canonical text, legacy text, identity text, input bigint, output bigint, cache_read bigint, cache_write bigint)
       JOIN gateway_usage g ON g.ts = a.ts AND g.historical_key = a.legacy
-      WHERE NOT EXISTS (SELECT 1 FROM gateway_usage c WHERE c.ts = a.ts AND c.historical_key = a.canonical AND c.historical_active)
+      WHERE (${kind}::text = 'transcript' OR g.historical_active)
+        AND NOT EXISTS (SELECT 1 FROM gateway_usage c WHERE c.ts = a.ts AND c.historical_key = a.canonical AND c.historical_active)
       `) as Array<{ canonical: string; historical_key: string; session_key: string; matches: boolean }>;
     if (rows.some((r) => !r.matches)) throw new ArchiveRepairDeferred("a Codex filename key has conflicting ledger data");
     const byKey = new Map(rows.map((r) => [r.canonical, r]));
+    let retained = 0;
     for (const event of events) {
       const row = byKey.get(event.historicalKey);
       if (row) {
+        // A native session keeps its reference. The verified legacy row already accounts for this event.
+        if (kind === "session") continue;
         event.historicalKey = row.historical_key;
         event.sessionKey = row.session_key;
       }
+      events[retained++] = event;
     }
+    events.length = retained;
   }
   const candidates = prepared.flatMap(({ events }) => events.map((e) => ({
     ts: e.ts, key: e.historicalKey, identity: e.identity, provider: e.provider, shared: isSharedTranscriptIdentity(e.identity),
@@ -1347,6 +1362,7 @@ export async function ingestSessionArchiveBatch(
   const bulkMarked = await markPostCutoffSessions(sql, tools, cutoffs, statementMs, lockMs);
 
   interface PreparedSession {
+    verifiedCodexHeader?: boolean;
     file: SessionCandidateRow;
     committedBytes: number;
     /** Derived from the row (the `identity` column is NULL in production), spelled as `ais_transcript_file` spells it. */
@@ -1421,7 +1437,7 @@ export async function ingestSessionArchiveBatch(
         const identity = identityByFile.get(file.id)!;
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
           const idCutoff = effectiveIdentityCutoff(provider, identity);
-          const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_ref}`);
+          const sessCutoff = sessionCutoffs.get(sessionCutoffKey(provider, identity, file.session_ref));
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
         };
@@ -1434,14 +1450,17 @@ export async function ingestSessionArchiveBatch(
           tool: file.kind,
           identity,
           sessionId: file.session_ref,
+          nativeSessionRef: true,
           projectKey: deriveSessionProjectKey(file.kind, file.rel_path),
           detectedProject: fallbackProject,
           knownProjects,
           cutoffForProvider,
         });
         let read: LineReadResult;
+        let verifiedCodexHeader: boolean | undefined;
         try {
           read = await streamSessionLines(partsByFile.get(file.id) ?? [], committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+            if (file.kind === "codex") verifiedCodexHeader ??= parseMetaLine(line)?.id === file.session_ref;
             extractor.pushLine(line);
           }, decodeStats);
         } catch (err) {
@@ -1470,7 +1489,7 @@ export async function ingestSessionArchiveBatch(
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
           }
         }
-        prepared.push({ file, committedBytes, identity, status: "done", error: null, project, events });
+        prepared.push({ file, committedBytes, identity, status: "done", error: null, project, events, verifiedCodexHeader });
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
@@ -1763,7 +1782,7 @@ async function ingestHistoricalUsageBatchInner(
         const shippedBytes = Number(file.shipped_bytes);
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
           const idCutoff = effectiveIdentityCutoff(provider, file.identity);
-          const sessCutoff = sessionCutoffs.get(`${provider}\u0000${file.session_id}`);
+          const sessCutoff = sessionCutoffs.get(sessionCutoffKey(provider, file.identity, file.session_id));
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
         };

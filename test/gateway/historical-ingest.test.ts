@@ -616,7 +616,7 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
         if (text.includes("FROM gateway_usage_projects_daily")) return [];
         if (text.includes("session_key = ANY")) {
           return [
-            { provider: "claude", session_key: "sess-pi", first_ts: "2026-10-15T00:00:00.000Z" },
+            { provider: "claude", identity: "acct-a", session_key: "sess-pi", first_ts: "2026-10-15T00:00:00.000Z" },
           ];
         }
         if (text.includes("FROM ais_transcript_part")) {

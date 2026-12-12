@@ -3306,8 +3306,10 @@ Current project rollups and diagnostics count active rows.
   COMMIT;
   ```
 
-- Both Codex archive paths use the first record's `session_meta.id` for the event key. The filename remains the fallback.
+- The Codex transcript archive uses the first record's `session_meta.id` for the event key, with the filename as a fallback.
+  The session archive uses its native reference. Metadata with a different reference supplies no project evidence.
   A verified filename-keyed ledger row retains its key and usage. The source paths, archive indexes and objects remain available.
+  Live session cutoffs match the provider, account and session reference.
 - The audit starts at this migration. It has no evidence for rows overwritten or deleted before it.
 
 ### Kimi usage restore, 2 to 6 December 2026
