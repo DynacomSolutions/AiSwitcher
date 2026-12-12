@@ -633,7 +633,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     }
 
     if (totals.minTs !== null) await rewindProjectsState(tx, totals.minTs);
-    if (totals.codexChanged) await tx`DELETE FROM gateway_usage_historical_history_state`;
+    if (totals.codexChanged) await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     // Work size: back up after a pass that stayed inside its bounds.
     const nextBudget = Math.min(maxSessions, Math.max(1, (state.budget ?? maxSessions) * 2));
     const behind = nextCursor <= today;
@@ -705,7 +705,7 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
     }
     const minTs = isoOf(r.min_ts);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
-    if (r.codex_changed === true) await tx`DELETE FROM gateway_usage_historical_history_state`;
+    if (r.codex_changed === true) await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     return { reverted: num(r.changed), skippedChanged: num(r.taken) - num(r.changed), more: num(r.taken) >= limit, minTs };
   });
 }

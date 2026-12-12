@@ -3,14 +3,25 @@ SELECT pg_advisory_xact_lock(7410160);
 SET LOCAL ais.project_recovery_protocol = '2';
 
 -- Preserve provenance when recovery releases a row. An unknown key stays unknown across algorithm versions.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute WHERE attrelid = 'gateway_usage_project_recovery_rows'::regclass
+      AND attname = 'previous_key_known' AND NOT attisdropped
+  ) THEN
+    ALTER TABLE gateway_usage_project_recovery_rows
+      ADD COLUMN previous_key_known boolean NOT NULL DEFAULT false;
+
+    -- Only pre-ownership provenance can infer certainty from a non-null value.
+    UPDATE gateway_usage_project_recovery_rows
+    SET previous_key_known = true WHERE previous_session_key IS NOT NULL;
+  END IF;
+END;
+$$;
+
 ALTER TABLE gateway_usage_project_recovery_rows
-  ADD COLUMN IF NOT EXISTS previous_key_known boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS disposition text NOT NULL DEFAULT 'active'
     CHECK (disposition IN ('active', 'retracted', 'manual_override'));
-
--- A non-null value proves that the earlier pass captured it.
-UPDATE gateway_usage_project_recovery_rows
-SET previous_key_known = true WHERE previous_session_key IS NOT NULL AND NOT previous_key_known;
 
 CREATE TABLE IF NOT EXISTS gateway_usage_project_recovery_row_history (
   historical_key text NOT NULL,

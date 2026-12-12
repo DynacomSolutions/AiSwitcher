@@ -1307,7 +1307,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(sql).toContain("complete = false");
   });
 
-  test("multi-batch ingest clears history state in commit tx, defers reconcile while behind, and retries safely after lock contention", async () => {
+  test("multi-batch ingest invalidates history state in commit tx, defers reconcile while behind, and retries after lock contention", async () => {
     const ageIdentity = await generateIdentity();
     const recipient = await identityToRecipient(ageIdentity);
     const file1Text = JSON.stringify({
@@ -1333,7 +1333,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     ]);
     let historyRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
     const trRows: Array<{ ts: string; provider: string; identity: string; est_cost_usd: number | null; historical_key: string }> = [];
-    let historyStateClearedInTx = false;
+    let historyStateInvalidatedInTx = false;
     let inTx = false;
     let failHistoryLockOnce = true;
     let lockCalls = 0;
@@ -1366,9 +1366,9 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             reconcile_version: entry.reconcileVersion,
           }));
         }
-        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
-          if (inTx) historyStateClearedInTx = true;
-          historyState.clear();
+        if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+          if (inTx) historyStateInvalidatedInTx = true;
+          for (const entry of historyState.values()) entry.reconcileVersion = 0;
           return [];
         }
         if (text.includes("INSERT INTO gateway_usage_historical_history_state")) {
@@ -1491,14 +1491,14 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
 
     const sql = makeSql();
 
-    // Batch 1 (maxFiles: 1): inserts tr: for file 501, clears history state in commit tx, and defers reconcile while behind=true.
+    // Batch 1 inserts tr: for file 501 and invalidates history state without discarding it.
     const batch1 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
     expect(batch1.filesProcessed).toBe(1);
     expect(batch1.eventsInserted).toBe(1);
     expect(batch1.historyEventsInserted).toBe(0);
     expect(batch1.behind).toBe(true);
-    expect(historyStateClearedInTx).toBe(true);
-    expect(historyState.size).toBe(0);
+    expect(historyStateInvalidatedInTx).toBe(true);
+    expect(historyState.get("host-snapshot-daily")?.reconcileVersion).toBe(0);
     expect(historyRows).toHaveLength(0);
 
     // Batch 2 (final file 502 is post-cutoff so eventsInserted=0): runs reconcileHistoryPass, hits lock contention, leaves state dirty.
@@ -1507,7 +1507,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     expect(batch2.eventsInserted).toBe(0);
     expect(batch2.historyEventsInserted).toBe(0);
     expect(batch2.behind).toBe(true);
-    expect(historyState.size).toBe(0);
+    expect(historyState.get("host-snapshot-daily")?.reconcileVersion).toBe(0);
 
     // Batch 3 (retry with no remaining files): reconciles hh: against complete tr: set and restores history state.
     const batch3 = await ingestHistoricalUsageBatch(sql, { maxFiles: 1, archive: { objects, ageIdentity } });
@@ -1810,8 +1810,8 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           });
           return [];
         }
-        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
-          historyState.clear();
+        if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+          for (const entry of historyState.values()) entry.reconcileVersion = 0;
           return [];
         }
         if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {

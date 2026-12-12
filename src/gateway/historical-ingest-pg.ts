@@ -702,7 +702,8 @@ async function reconcileHistoryPass(
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
           reconcile_version = EXCLUDED.reconcile_version,
-          bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
+          bedrock_registry_fingerprint = COALESCE(NULLIF(EXCLUDED.bedrock_registry_fingerprint, ''),
+            gateway_usage_historical_history_state.bedrock_registry_fingerprint),
           events_ingested = EXCLUDED.events_ingested,
           updated_at = now()`;
     }
@@ -1416,7 +1417,7 @@ export async function ingestSessionArchiveBatch(
     if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
       // Recovered session usage lowers the host-history residuals: reconcile `hh:` again.
-      await tx`DELETE FROM gateway_usage_historical_history_state`;
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
     return { skipped: false as const, inserted, minTs };
   });
@@ -1732,7 +1733,7 @@ async function ingestHistoricalUsageBatchInner(
     }
     if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
-      await tx`DELETE FROM gateway_usage_historical_history_state`;
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
     let bulkMarked = 0;
     if (behind && postCutoffSkipped > 0) {
@@ -1830,7 +1831,7 @@ async function ingestHistoricalUsageBatchInner(
   }
 
   // Defer host-history residual reconciliation while catching up on a transcript or session backlog.
-  // Clearing `gateway_usage_historical_history_state` inside the commit transaction ensures
+  // Invalidating the history version in the commit transaction preserves registry evidence and ensures
   // the final (`!behind`) batch, or a retry after lock contention, reconciles `hh:` against
   // the complete `tr:` set.
   const sessionPass = behind ? undefined : await runSessionPass();

@@ -6,8 +6,9 @@ import { migrate } from "../../src/gateway/pg-store.ts";
 import {
   PROJECT_RECOVERY_VERSION, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
 } from "../../src/gateway/project-recovery-pg.ts";
-import ownershipMigration from "../../src/gateway/migrations/0077_project_recovery_ownership.sql" with { type: "text" };
+import ownershipMigration from "../../src/gateway/migrations/0076_project_recovery_ownership.sql" with { type: "text" };
 import protocolMigration from "../../src/gateway/migrations/0078_project_recovery_protocol.sql" with { type: "text" };
+import spendRewindMigration from "../../src/gateway/migrations/0079_project_recovery_spend_rewind.sql" with { type: "text" };
 import { legacyApply, legacyCleanup, legacyRevise, legacyRollback } from "./fixtures/project-recovery-v2.ts";
 
 /** All data is synthetic. The tables are shadowed by temp tables, so the shared test database is never touched. */
@@ -86,6 +87,16 @@ if (!url && process.env.CI && !optOut) {
     }
     await d`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', '2026-06-30', true)`;
   };
+  const seedHistoryState = async (d: SQL) => {
+    await d`INSERT INTO gateway_usage_historical_history_state
+              (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested, updated_at)
+            VALUES ('host-snapshot-daily', '2026-06-01', 12, ${`v2:Bedrock:${"a".repeat(64)}`}, 17, '2026-06-02')
+            ON CONFLICT (source) DO UPDATE SET reconcile_version = EXCLUDED.reconcile_version`;
+    return await readHistoryState(d);
+  };
+  const readHistoryState = async (d: SQL) =>
+    [...await d`SELECT * FROM gateway_usage_historical_history_state ORDER BY source`];
+
   const rereadAll = async (d: SQL) => {
     await d`UPDATE gateway_usage_project_recovery_state SET done_through = NULL, resume_provider = NULL, resume_identity = NULL, resume_session = NULL`;
   };
@@ -507,7 +518,7 @@ if (!url && process.env.CI && !optOut) {
       await d`UPDATE gateway_usage SET project = ${`${ORG}/manual`} WHERE session_key = ${manualProject}`;
       await d`UPDATE gateway_usage SET session_key = 'independent-key' WHERE session_key = ${manualKey}`;
       await d`INSERT INTO gateway_usage_project_recovery_state (id, version, done_through) VALUES (1, 2, '2026-06-21')`;
-      await d`INSERT INTO gateway_usage_historical_history_state (source, generation) VALUES ('fixture', now())`;
+      const historyState = await seedHistoryState(d);
 
       const before = await totals(d);
       const ledger = () => d`SELECT historical_key, project, session_key FROM gateway_usage ORDER BY historical_key`;
@@ -547,7 +558,7 @@ if (!url && process.env.CI && !optOut) {
       ]);
       expect(await provenance()).toHaveLength(6);
       expect(await d`SELECT historical_key FROM gateway_usage_project_recovery_row_history`).toHaveLength(5);
-      expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(0);
+      expect(await readHistoryState(d)).toEqual([{ ...historyState[0], reconcile_version: 0 }]);
       expect(await d`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS day, complete FROM gateway_usage_projects_state` as Array<{ day: string; complete: boolean }>).toEqual([
         { day: "2026-06-02", complete: false },
       ]);
@@ -752,7 +763,7 @@ if (!url && process.env.CI && !optOut) {
         await d`UPDATE gateway_usage SET project = CASE WHEN session_key = 'codex-edited-first' THEN NULL ELSE 'acme-org/manual' END`;
         const setFreshState = async () => {
           await d`UPDATE gateway_usage_projects_state SET rolled_through = '2026-06-30', complete = true`;
-          await d`INSERT INTO gateway_usage_historical_history_state (source, generation) VALUES ('fixture', now())`;
+          return await seedHistoryState(d);
         };
         const rollupState = () => d`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS day, complete FROM gateway_usage_projects_state`;
         const run = async () => {
@@ -760,15 +771,15 @@ if (!url && process.env.CI && !optOut) {
           await rereadAll(d);
           return await recoverHistoricalProjects(d, { now: NOW });
         };
-        await setFreshState();
+        const historyState = await setFreshState();
         await d`CREATE OR REPLACE FUNCTION pg_temp.reject_history_invalidation() RETURNS trigger
                 LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt history invalidation'; END; $$`;
-        await d`CREATE TRIGGER reject_history_invalidation BEFORE DELETE ON gateway_usage_historical_history_state
+        await d`CREATE TRIGGER reject_history_invalidation BEFORE UPDATE OF reconcile_version ON gateway_usage_historical_history_state
                 FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.reject_history_invalidation()`;
         try {
           await expect(run()).rejects.toThrow("interrupt history invalidation");
           expect([...await rollupState()]).toEqual([{ day: "2026-06-30", complete: true }]);
-          expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(1);
+          expect(await readHistoryState(d)).toEqual(historyState);
           expect(await d`SELECT historical_key FROM gateway_usage_project_recovery_rows WHERE disposition = 'manual_override'`).toHaveLength(0);
         } finally {
           await d`DROP TRIGGER reject_history_invalidation ON gateway_usage_historical_history_state`;
@@ -776,15 +787,79 @@ if (!url && process.env.CI && !optOut) {
         expect(await run()).toMatchObject({ minTs: new Date(firstTs).toISOString(),
           ...(operation === "rollback" ? { reverted: 0, skippedChanged: 2 } : { rowsRecovered: 0, rowsRevised: 0 }) });
         expect([...await rollupState()]).toEqual([{ day: "2026-06-02", complete: false }]);
-        expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(0);
+        expect(await readHistoryState(d)).toEqual([{ ...historyState[0], reconcile_version: 0 }]);
         await setFreshState();
         expect(await run()).toMatchObject({ minTs: null });
         expect([...await rollupState()]).toEqual([{ day: "2026-06-30", complete: true }]);
-        expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(1);
+        expect(await readHistoryState(d)).toEqual(historyState);
         expect(await projectOf(d, "codex-edited-first", ACCT, "codex")).toEqual([null]);
         expect(await projectOf(d, "codex-edited-second", ACCT, "codex")).toEqual([`${ORG}/manual`]);
       });
     }
+
+    test("Codex recovery and rollback invalidate history while preserving registry evidence", async () => {
+      const d = await open();
+      await reset(d);
+      const session = "codex-recovered";
+      await addSession(d, { ref: session, kind: "codex", cwd: repo() });
+      await addRow(d, { ts: "2026-06-02T10:00:00Z", session, provider: "codex", cost: null });
+      const historyState = await seedHistoryState(d);
+      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      expect(await readHistoryState(d)).toEqual([{ ...historyState[0], reconcile_version: 0 }]);
+
+      await seedHistoryState(d);
+      expect((await rollbackRecoveredProjects(d)).reverted).toBe(1);
+      expect(await readHistoryState(d)).toEqual([{ ...historyState[0], reconcile_version: 0 }]);
+
+      await seedHistoryState(d);
+      expect((await rollbackRecoveredProjects(d)).reverted).toBe(0);
+      expect(await readHistoryState(d)).toEqual(historyState);
+    });
+
+    test("upgrade rewinds old Codex overrides without altering ledger rows or provenance", async () => {
+      const d = await open();
+      await reset(d);
+      const historyState = await seedHistoryState(d);
+      const snapshot = async () => ({
+        ledger: [...await d`SELECT * FROM gateway_usage ORDER BY ts`],
+        provenance: [...await d`SELECT * FROM gateway_usage_project_recovery_rows ORDER BY ts`],
+        history: [...await d`SELECT * FROM gateway_usage_project_recovery_row_history ORDER BY ts`],
+      });
+      const cursor = async () => [...await d`SELECT zone, to_char(rolled_through, 'YYYY-MM-DD') AS day, complete
+                                           FROM gateway_usage_projects_state ORDER BY zone`];
+      for (const [provider, session, ts] of [
+        ["codex", "recent-override", "2026-06-01T00:00:00Z"],
+        ["claude", "unrelated-override", "2026-06-01T01:00:00Z"],
+        ["codex", "older-override", "2026-06-03T01:00:00Z"],
+        ["codex", "second-override", "2026-06-04T01:00:00Z"],
+      ] as const) {
+        await addRow(d, { ts, session, provider, project: "acme-org/manual", cost: null });
+      }
+      await d`INSERT INTO gateway_usage_project_recovery_rows
+                (historical_key, ts, provider, identity, session_key, label, previous_project, version)
+              SELECT historical_key, ts, provider, identity, session_key, ${LABEL}, ' ',
+                     CASE session_key WHEN 'recent-override' THEN 5 WHEN 'older-override' THEN 2 ELSE 4 END
+              FROM gateway_usage`;
+      await d`UPDATE gateway_usage_project_recovery_rows SET disposition = 'manual_override'
+              WHERE session_key IN ('recent-override', 'unrelated-override')`;
+      await d.begin(async (tx) => { await tx.unsafe(spendRewindMigration); });
+      expect(await readHistoryState(d)).toEqual(historyState);
+      expect(await cursor()).toEqual([{ zone: "UTC", day: "2026-06-30", complete: true }]);
+
+      await d`UPDATE gateway_usage_project_recovery_rows SET disposition = 'manual_override'
+              WHERE session_key IN ('older-override', 'second-override')`;
+      await d`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete)
+              VALUES ('America/Los_Angeles', '2026-06-30', true), ('Etc/UTC', '2026-06-01', false)`;
+      const before = await snapshot();
+      await d.begin(async (tx) => { await tx.unsafe(spendRewindMigration); });
+      expect(await readHistoryState(d)).toEqual([{ ...historyState[0], reconcile_version: 0 }]);
+      expect(await cursor()).toEqual([
+        { zone: "America/Los_Angeles", day: "2026-06-02", complete: false },
+        { zone: "Etc/UTC", day: "2026-06-01", complete: false },
+        { zone: "UTC", day: "2026-06-03", complete: false },
+      ]);
+      expect(await snapshot()).toEqual(before);
+    });
 
     test("replays ownership and protocol migrations over existing columns, triggers and history", async () => {
       const d = await open();
@@ -802,9 +877,9 @@ if (!url && process.env.CI && !optOut) {
         await tx`SET LOCAL search_path = project_recovery_migration_fixture, pg_temp, public`;
         await tx.unsafe(ownershipMigration);
         await tx`INSERT INTO gateway_usage_project_recovery_rows
-                 (historical_key, ts, provider, identity, session_key, label, key_recovered, disposition, version)
+                 (historical_key, ts, provider, identity, session_key, label, key_recovered, previous_session_key, disposition, version)
                  VALUES ('tr:claude:acct-alpha:legacy-fixture:1', '2026-06-02T10:00:00Z', 'claude', 'acct-alpha',
-                         'legacy-fixture', 'acme-org/acme-app', true, 'retracted', 4)`;
+                         'legacy-fixture', 'acme-org/acme-app', true, ' ', 'retracted', 4)`;
         await tx.unsafe(protocolMigration);
         const snapshot = async () => ({
           provenance: [...await tx`SELECT expected_session_key, expected_key_known, previous_key_known

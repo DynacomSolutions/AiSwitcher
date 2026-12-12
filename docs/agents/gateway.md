@@ -3048,14 +3048,17 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   A conflict invalidates the primary record, including its project and working folder. An alternate path must independently prove the same account.
   When evidence changes or disappears, the pass re-evaluates its own labels and restores the previous values it no longer supports.
   A failed evidence read rolls back the pass. Recovery stores the exact prior key for new writes, including a known NULL.
-  Migration 0077 tracks prior-key certainty separately from the recovery version and retains earlier provenance.
+  Migration `0076_project_recovery_ownership` tracks prior-key certainty and retains earlier provenance.
+  Migration `0077_project_recovery_ownership` applies the same schema for compatibility with earlier builds.
   Recovery preserves an unknown original key and reports `previous_key_unknown`. It can still retract a project it owns.
   Recovery records the exact project and key it leaves after retraction. It retries only when both still match.
   An independent project edit or key clear records a durable manual override. Replay, sweeps and rollback respect it.
   Migration 0078 requires a transaction-local protocol marker on recovery writes. Old workers fail before they can alter recovery state or provenance.
   Historical ingest and independent ledger edits still use their usual write paths.
   It rejects conflicts between the recorded project and working folder, and disables learned folders for raw and encoded archive paths.
-  An unpriced Codex project change, rollback or newly observed manual override rewinds the project rollup and invalidates host-history reconciliation in the same transaction.
+  An unpriced Codex project change, rollback or newly observed manual override rewinds the project rollup and invalidates host-history reconciliation in one transaction.
+  Invalidation resets the reconciliation version and retains the Bedrock registry fingerprint.
+  Migration 0079 rewinds the rollup once for existing Codex overrides from recovery v4 or earlier and invalidates reconciliation.
   Reconcile version 12 reads the Codex evidence under the historical ingest lock and keeps a separate blank share for a matched Bedrock day.
   The identity and token tolerance checks still apply to the whole day. The split preserves cost and all token totals.
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is

@@ -263,9 +263,17 @@ if (!url && process.env.CI && !optOut) {
           provider: "codex", identity: "fixtures-account", inputTokens: 100, model: "gpt-5.2-codex",
           outputTokens: 0, sessionKey: session, client: "codex",
         }]));
+        const fingerprint = `v2:Bedrock:${"a".repeat(64)}`;
+        await db`INSERT INTO gateway_usage_historical_history_state
+                  (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested)
+                 VALUES ('host-snapshot-daily', '2026-10-09', 12, ${fingerprint}, 17)`;
+        const historyState = async () => [...await db`SELECT * FROM gateway_usage_historical_history_state`];
+        const before = await historyState();
         const exactCap = Buffer.byteLength(oversized);
         expect(await runBatch(exactCap)).toMatchObject({ filesProcessed: 1, eventsInserted: 3, behind: false });
+        expect(await historyState()).toEqual([{ ...before[0], reconcile_version: 0 }]);
         expect(await runBatch(exactCap)).toMatchObject({ filesProcessed: 0, eventsInserted: 0, behind: false });
+        expect(await historyState()).toEqual([{ ...before[0], reconcile_version: 0 }]);
         expect(objects.reads).toHaveLength(4);
         const rows = await db`SELECT historical_key, input_tokens::int FROM gateway_usage ORDER BY ts`;
         expect(rows).toEqual([100, 200, 300, 400].map((tokens, index) => ({
