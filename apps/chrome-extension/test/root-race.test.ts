@@ -434,6 +434,117 @@ describe("wait_for_user across a real browser restart", () => {
   });
 });
 
+describe("wait_for_user survives an explicit session end and a browser restart", () => {
+  const J = (r: { ok: boolean; content?: Array<{ type: string; text?: string }> }): Record<string, any> => JSON.parse(r.ok && r.content?.[0]?.type === "text" ? r.content[0].text! : "{}");
+  const records = (t: ReturnType<typeof setup>) => (t.api.store.agentGroups ?? []) as Array<Record<string, any>>;
+  async function ended() {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const held = J(await t.call("tabs_create", { url: "https://portal.example.com/login", newTab: true }, a)).tabId as number;
+    const plain = J(await t.call("tabs_create", { url: "https://portal.example.com/docs", newTab: true }, a)).tabId as number;
+    await t.call("wait_for_user", { tabId: held, reason: "sign-in at https://secret.example.com/token" }, a);
+    await t.tabs.refreshAgents();
+    await t.tabs.closeSession("a");
+    return { t, a, held, plain };
+  }
+  async function reboot(t: ReturnType<typeof setup>) {
+    const ids = t.api.restart();
+    clock += 3_600_000;
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    return { ids, fresh };
+  }
+
+  test("the explicit end closes the unheld tab, keeps the held tab, and leaves a hold-only record", async () => {
+    const { t, held, plain } = await ended();
+    expect(t.api.tabList.has(held)).toBe(true);
+    expect(t.api.tabList.has(plain)).toBe(false);
+    const [rec] = records(t);
+    expect(rec).toMatchObject({ holdOnly: true, identity: "alice", rootChatId: ROOT });
+    expect(rec!.tabs).toEqual([{ id: held, url: "https://portal.example.com/login", owned: false, adopted: false, hold: true }]);
+    expect(rec!.chatId).toBeUndefined();
+    const stored = JSON.stringify(t.api.store.agentGroups);
+    expect(stored).not.toContain("secret.example.com");
+    expect(stored).not.toContain("sign-in");
+  });
+
+  test("after a browser restart the held tab stays protected and unowned, and no session can reclaim its group", async () => {
+    const { t, a, held } = await ended();
+    const { ids, fresh } = await reboot(t);
+    const nid = ids.get(held)!;
+    expect(fresh.isUserWait(nid)).toBe(true);
+    expect(fresh.ownerOf(nid)).toBeUndefined();
+    expect(await fresh.reclaim({ ...a, id: "a2" })).toBe(false); // same identity, root and title: still no authority
+    expect(fresh.ownerOf(nid)).toBeUndefined();
+    clock += 100 * 3_600_000;
+    fresh.expireIdle();
+    await fresh.pruneGone();
+    expect(t.api.tabList.has(nid)).toBe(true);
+    expect(fresh.mayReleaseHold({ id: "z", identity: "alice", label: TITLE, rootChatId: "thread:other" }, nid)).toBe(false);
+    expect(fresh.mayReleaseHold({ id: "z", identity: "alice", label: TITLE, rootChatId: ROOT }, nid)).toBe(true);
+  });
+
+  test("a new session of the chat gets its own group and never the held group", async () => {
+    const { t, a, held } = await ended();
+    const { ids, fresh } = await reboot(t);
+    const made = await fresh.create({ ...a, id: "a2" }, "https://new.example.com/");
+    expect(t.api.tabList.get(made.id)!.groupId).not.toBe(t.api.tabList.get(ids.get(held)!)!.groupId);
+    expect(fresh.sessions.get("a2")!.tabIds.has(ids.get(held)!)).toBe(false);
+    expect(fresh.isUserWait(ids.get(held)!)).toBe(true);
+  });
+
+  test("release deletes the record, and the next restart brings nothing back", async () => {
+    const { t, held } = await ended();
+    const { ids, fresh } = await reboot(t);
+    const nid = ids.get(held)!;
+    fresh.releaseUserHold(nid, "user");
+    await fresh.refreshAgents();
+    expect(records(t)).toEqual([]);
+    const again = await reboot(t);
+    expect(again.fresh.isUserWait(again.ids.get(nid)!)).toBe(false);
+    expect(t.api.tabList.size).toBe(1); // the tab itself is left alone
+  });
+
+  test("removing the held tab deletes the record", async () => {
+    const { t, held } = await ended();
+    t.api.closeTab(held);
+    await t.tabs.refreshAgents();
+    expect(records(t)).toEqual([]);
+  });
+
+  test("same title in two roots: each hold stays with its own root", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const b = mk("b", "thread:rootB", "thread:rootB", TITLE);
+    const ha = J(await t.call("tabs_create", { url: "https://portal.example.com/a", newTab: true }, a)).tabId as number;
+    const hb = J(await t.call("tabs_create", { url: "https://portal.example.com/b", newTab: true }, b)).tabId as number;
+    await t.call("wait_for_user", { tabId: ha }, a);
+    await t.call("wait_for_user", { tabId: hb }, b);
+    await t.tabs.refreshAgents();
+    await t.tabs.closeSession("a");
+    await t.tabs.closeSession("b");
+    const { ids, fresh } = await reboot(t);
+    expect(fresh.isUserWait(ids.get(ha)!)).toBe(true);
+    expect(fresh.isUserWait(ids.get(hb)!)).toBe(true);
+    expect(fresh.mayReleaseHold({ id: "x", identity: "alice", label: TITLE, rootChatId: ROOT }, ids.get(ha)!)).toBe(true);
+    expect(fresh.mayReleaseHold({ id: "x", identity: "alice", label: TITLE, rootChatId: ROOT }, ids.get(hb)!)).toBe(false);
+    expect(fresh.mayReleaseHold({ id: "y", identity: "alice", label: TITLE, rootChatId: "thread:rootB" }, ids.get(ha)!)).toBe(false);
+  });
+
+  test("a flag written while the group shrinks is stored at once", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const w = J(await t.call("tabs_create", { url: "https://portal.example.com/login", newTab: true }, a)).tabId as number;
+    const gone = J(await t.call("tabs_create", { url: "https://portal.example.com/docs", newTab: true }, a)).tabId as number;
+    await t.tabs.refreshAgents();
+    t.api.closeTab(gone); // the group shrinks: the record keeps its tabs for a while
+    await t.tabs.refreshAgents();
+    await t.call("wait_for_user", { tabId: w }, a);
+    await t.tabs.refreshAgents();
+    expect(records(t)[0]!.tabs.find((x: { id: number }) => x.id === w)).toMatchObject({ hold: true });
+  });
+});
+
 describe("provisional titles", () => {
   test("a verified title replaces the folder title on the first verified call, and never replaces a verified title", async () => {
     const t = setup();

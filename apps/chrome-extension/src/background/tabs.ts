@@ -74,7 +74,7 @@ export interface SavedGroup { name: string; title: string; color: GroupColor; gr
 /** One tab of an agent group record. `owned` is false for a tab that sits in the group but never belonged to the session (a tab the user added). */
 export interface AgentTab { id: number; url: string; adopted: boolean; owned: boolean; /** A tab of a group the user approved with request_group: no session of the chat closes or ungroups it. */ approved?: true; /** The agent marked the tab with wait_for_user. Only this flag is stored: no note, no extra URL. After a browser restart the tab ids change and chrome.storage.session is gone, so the flag is the only thing that can protect the tab. */ hold?: true }
 /** A group that an agent session created. It outlives the session and the browser run, and stays with the chat (identity plus label). */
-export interface AgentGroup { identity: string; label: string; title: string; color: GroupColor; groupId: number; tabs: AgentTab[]; /** The session that last held the group. */ holder: string; /** Stable chat id of the holder (T3 thread id). Two chats with one label never share a record when both have an id. */ chatId?: string; /** Root T3 thread of the holder. Two roots with one label never share a record when both have a root. */ rootChatId?: string; updatedAt: number }
+export interface AgentGroup { identity: string; label: string; title: string; color: GroupColor; groupId: number; tabs: AgentTab[]; /** The session that last held the group. */ holder: string; /** Stable chat id of the holder (T3 thread id). Two chats with one label never share a record when both have an id. */ chatId?: string; /** Root T3 thread of the holder. Two roots with one label never share a record when both have a root. */ rootChatId?: string; /** The session ended explicitly while a tab waited for the user: only the wait_for_user flags remain. Such a record only protects. It never grants a session a group, a tab, an owner flag or a chat link, and it holds no chat id. It is deleted when no flagged tab is left. */ holdOnly?: true; updatedAt: number }
 export interface GroupOverview { groupId: number; title: string; tabCount: number; scope: "own" | "granted" | "saved" | "other"; /** Only for the own group of another session with the same identity. */ holderLabel?: string; holderLive?: boolean; /** Tabs of the group that no list in the response shows, because another session owns them. */ hiddenTabCount: number }
 export type SaveResult = { ok: true; groupId: number; tabCount: number } | { ok: false; code: "bad_args" | "forbidden_tab" | "internal"; message: string };
 export type OpenResult =
@@ -655,7 +655,7 @@ export class TabManager {
   private static rootFits(stored: string | undefined, asked: string | undefined): boolean { return stored === undefined || asked === undefined || stored === asked; }
 
   private chatRecords(identity: string, label: string, chatId?: string, rootChatId?: string): AgentGroup[] {
-    return [...this.agents.values()].filter(r => r.identity === identity && TabManager.rootFits(r.rootChatId, rootChatId) && ((label !== "" && r.label === label) || (chatId !== undefined && r.chatId === chatId)));
+    return [...this.agents.values()].filter(r => r.holdOnly !== true && r.identity === identity && TabManager.rootFits(r.rootChatId, rootChatId) && ((label !== "" && r.label === label) || (chatId !== undefined && r.chatId === chatId)));
   }
 
   /** True when the session made a call within HOLDER_LIVE_MS. A session that is unknown (after a reload), ended or expired is not live. */
@@ -734,7 +734,7 @@ export class TabManager {
       let r = this.chatRecords(s.identity, s.label, undefined, s.rootChatId).find(x => x.groupId === s.groupId);
       if (!r) {
         const main = this.agents.get(TabManager.agentKey(s.identity, s.label));
-        if (main && TabManager.rootFits(main.rootChatId, s.rootChatId)) {
+        if (main && main.holdOnly !== true && TabManager.rootFits(main.rootChatId, s.rootChatId)) {
           const live = await this.liveAgent(main, all);
           if (live && main.holder !== sid) continue; // another session of the same chat holds a live group
           if (live) { this.agents.delete(TabManager.agentKey(s.identity, s.label)); } // this session moved to a new group
@@ -755,7 +755,21 @@ export class TabManager {
     }
     for (const [key, r] of this.agents) {
       const live = await this.liveAgent(r, all);
-      if (!live) { this.shrinkSince.delete(`agent:${key}`); continue; }
+      if (!live) {
+        this.shrinkSince.delete(`agent:${key}`);
+        // A hold-only record of a group that is gone has nothing left to protect. An unlinked one (group id -1) waits for the relink after a browser restart.
+        if (r.holdOnly === true && r.groupId !== -1 && !(await this.api.tabGroups.get(r.groupId))) { this.agents.delete(key); changed = true; }
+        continue;
+      }
+      if (r.holdOnly === true) {
+        // Hold-only: keep the flagged tabs and the tabs the record already had (the relink needs the same ordered URLs). Never owned, adopted, or new.
+        const kept = live.filter(t => this.userHolds.get(t.id)?.user === true || r.tabs.some(x => x.id === t.id));
+        if (!kept.some(t => this.userHolds.get(t.id)?.user === true)) { this.agents.delete(key); this.shrinkSince.delete(`agent:${key}`); changed = true; continue; } // released, or the flagged tab closed
+        r.tabs = kept.map(t => TabManager.agentTab(t, false, false, r.tabs.find(x => x.id === t.id)?.approved === true, this.userHolds.get(t.id)?.user === true));
+        r.updatedAt = this.now();
+        changed = true;
+        continue;
+      }
       const hs = this.sessions.get(r.holder);
       const mine = hs !== undefined && hs.groupId === r.groupId ? hs : undefined;
       const next: AgentTab[] = live.map(t => {
@@ -770,6 +784,8 @@ export class TabManager {
       const liveIds = new Set(live.map(t => t.id));
       const commit = (): void => { r.tabs = next; r.updatedAt = this.now(); this.shrinkSince.delete(`agent:${key}`); };
       if (!r.tabs.some(x => !liveIds.has(x.id))) { commit(); continue; }
+      // The record keeps its tabs while the group shrinks, but a wait_for_user flag is written at once: a restart in the shrink window must still find it.
+      for (const t of r.tabs) { const h = this.userHolds.get(t.id)?.user === true; if (h && t.hold !== true) t.hold = true; else if (!h && t.hold === true) delete t.hold; }
       const since = this.shrinkSince.get(`agent:${key}`);
       if (since === undefined) { this.shrinkSince.set(`agent:${key}`, this.now()); later = true; } else if (this.now() - since >= SHRINK_COMMIT_MS) commit(); else later = true;
     }
@@ -983,14 +999,14 @@ export class TabManager {
     for (const [id, o] of this.sessions) if (id !== ref.id && o.groupId === groupId && !this.sameRoot(id, ref.id) && this.holderLive(id)) return { ok: false, code: "forbidden_tab", message: `Group ${groupId} is the own group of another live session.` };
     // Safe only because the live-holder refusal above runs first: every other session that owns this group is not live. Keep that order.
     const deadSameIdentity = [...this.sessions].some(([id, o]) => id !== ref.id && o.groupId === groupId && o.identity === ref.identity && !o.chat);
-    for (const r of this.agents.values()) if (r.groupId === groupId && !(r.identity === ref.identity && (r.label === ref.label || deadSameIdentity || (r.chatId !== undefined && [...this.sessions].some(([id, o]) => o.groupId === groupId && this.sameRoot(id, ref.id) && o.chatId === r.chatId))))) return { ok: false, code: "forbidden_tab", message: `Group ${groupId} belongs to another chat.` };
+    for (const r of this.agents.values()) if (r.holdOnly !== true && r.groupId === groupId && !(r.identity === ref.identity && (r.label === ref.label || deadSameIdentity || (r.chatId !== undefined && [...this.sessions].some(([id, o]) => o.groupId === groupId && this.sameRoot(id, ref.id) && o.chatId === r.chatId))))) return { ok: false, code: "forbidden_tab", message: `Group ${groupId} belongs to another chat.` };
     let shared = false;
     for (const [id, o] of this.sessions) {
       if (id === ref.id || o.groupId !== groupId) continue;
       if (o.identity !== ref.identity) return { ok: false, code: "forbidden_tab", message: `Group ${groupId} was made by a session of another identity.` };
       shared = true;
     }
-    for (const r of this.agents.values()) if (r.groupId === groupId && r.holder !== ref.id) shared = true;
+    for (const r of this.agents.values()) if (r.holdOnly !== true && r.groupId === groupId && r.holder !== ref.id) shared = true;
     if (s && s.groupId !== -1 && s.tabIds.size > 0 && await this.api.tabGroups.get(s.groupId)) return { ok: false, code: "bad_args", message: "This session already has an own group with tabs. This session already has its own group. Save it with save_group, then use another chat for the other group." };
     if (allowClose) {
       for (const r of this.agents.values()) {
@@ -1266,7 +1282,19 @@ export class TabManager {
       this.dropInterests(id);
       this.endSession(id);
       let dropped = false;
-      for (const [k, r] of [...this.agents]) if (r.holder === id && (identity === undefined || r.identity === identity)) { this.agents.delete(k); dropped = true; }
+      let live: TabInfo[] | undefined;
+      for (const [k, r] of [...this.agents]) {
+        if (r.holder !== id || (identity !== undefined && r.identity !== identity)) continue;
+        // A tab that waits for the user keeps only its flag: the record turns hold-only, so a browser restart cannot lose the protection. No authority stays.
+        const held = r.tabs.some(t => this.userHolds.get(t.id)?.user === true);
+        const members = held && r.groupId !== -1 ? (live ??= await this.queryTabs()).filter(t => t.groupId === r.groupId) : [];
+        if (members.some(t => this.userHolds.get(t.id)?.user === true)) {
+          const ids = new Set(r.tabs.map(t => t.id));
+          const keep = members.filter(t => ids.has(t.id)).sort((x, y) => x.windowId - y.windowId || x.index - y.index);
+          this.agents.set(k, { identity: r.identity, label: r.label, title: r.title, color: r.color, groupId: r.groupId, tabs: keep.map(t => TabManager.agentTab(t, false, false, r.tabs.find(x => x.id === t.id)?.approved === true, this.userHolds.get(t.id)?.user === true)), holder: r.holder, ...(r.rootChatId !== undefined ? { rootChatId: r.rootChatId } : {}), holdOnly: true, updatedAt: this.now() });
+        } else this.agents.delete(k);
+        dropped = true;
+      }
       // A record of a group with no live tab is an orphan: Chrome removes the empty group itself.
       for (const [k, r] of [...this.agents]) if (s && (identity === undefined || identity === s.identity) && r.identity === s.identity && r.groupId === s.groupId && s.groupId !== -1 && !(await this.api.tabGroups.get(r.groupId))) { this.agents.delete(k); dropped = true; }
       if (dropped) await this.persistAgents();
