@@ -74,3 +74,28 @@ describe("ledgerNotes unpriced models", () => {
     expect(ledgerNotes({ projectDataFrom: "2026-12-02", complete: true }, 5, []).join(" ")).toContain("prices stored requests in the background");
   });
 });
+
+import { ledgerUsageView, type UsageState } from "../src/lib/usage-view";
+
+describe("shared Overview and Projects gateway ledger", () => {
+  const state: UsageState = { provider: [], identity: [], app: [], pool: [], model: [], since: 0, metric: "cost", g: "day", from: "", to: "" };
+  const ledger = { rows: [...rows, row({ provider: "codex", cost: 9, unpriced: 2, model: "fixture-model", app: "fixture" }), row({ provider: "bedrock", cost: 0, unpriced: 1 })] };
+  function read(filters: Partial<UsageState>) {
+    return ledgerUsageView(ledger, { ...state, ...filters }, { providers: [] }, "2026-12-09");
+  }
+  test("all amounts and token types reconcile including unlabelled and unpriced usage", () => {
+    const { view, selected, unpriced, unattributed } = read({});
+    expect(projectTotals(groupProjects(selected, "project"))).toEqual({ tokens: 108, count: 18, cost: 19 });
+    expect(view.totals).toMatchObject({ tokens: 108, messages: 18, costEstimate: 19, cacheWrite: 6, cacheRead: 12 });
+    expect(view.chart.buckets.flatMap(b => Object.values(b.values)).reduce((a,b) => a+b, 0)).toBe(19);
+    expect(unpriced).toBe(3);
+    expect(unattributed).toBe(13);
+  });
+  test("account keys include the provider and the selected days are inclusive", () => {
+    expect(read({ identity: ["codex.alice"] }).view.totals.costEstimate).toBe(9);
+    expect(read({ provider: ["anthropic", "openai"], since: 7 }).view.totals.costEstimate).toBe(2);
+    expect(read({ identity: ["bedrock.alice"] }).unpriced).toBe(1);
+    expect(read({ pool: ["codex.absent"] }).selected).toEqual([]);
+    expect(read({ app: ["fixture"], model: ["fixture-model"] }).view.totals.costEstimate).toBe(9);
+  });
+});

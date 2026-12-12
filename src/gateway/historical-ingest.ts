@@ -1,3 +1,4 @@
+import { claudeRefsFromPath } from "../cli/sessions/claude-indexer.ts";
 import { parseMetaLine } from "../cli/sessions/codex.ts";
 import type { Identity } from "../identities/types.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
@@ -16,11 +17,8 @@ import { codexSessionMetaId, codexSessionMetaProject } from "../cli/sessions/cod
 
 /**
  * Synthetic gateway app name for pre-gateway historical usage ingested into `gateway_usage`.
- * Live gateway endpoints (`usageByModel`, `usageByModelDaily`, `usageByIdentity`, `usageByApp`,
- * `tokensToday`, `usageBySession`, and `tools-rollup-pg.ts`) exclude this app so `/api/usage`
- * never double-counts against `gateway_usage_history` and daily app caps stay untouched.
- * `projects-rollup-pg.ts` includes it so `/api/usage/projects` reflects the full all-time
- * usage history with real project, repo, and org attribution.
+ * Live rate and cap queries exclude this app. Console usage and project reports include
+ * active imported events once, alongside live events. Never add snapshot totals to them.
  */
 export const HISTORICAL_INGEST_APP = "historical-ingest";
 
@@ -173,7 +171,7 @@ function resolveExplicitProject(input: TranscriptStreamExtractInput): string | n
     if (valid) return valid;
   }
   if (input.projectKey && input.projectKey !== "_") {
-    const decoded = decodeProjectKey(input.projectKey, input.knownProjects ?? []);
+    const decoded = decodeProjectKey(input.projectKey, input.knownProjects ?? [], { learned: false });
     if (decoded) return decoded;
   }
   return null;
@@ -1685,4 +1683,12 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
   // A path relative to the projects directory starts at the encoded project folder.
   if (/^-[a-z0-9._-]+$/iu.test(first) || absolutePathFromProjectKey(first)) return claudeProjectFolder(rel) ?? "_";
   return "_";
+}
+
+/** Only the project folder of the exact archived Claude session can supply path evidence. */
+export function verifiedSessionFolder(place: SessionFilePlace, identity: string, session: string): string {
+  if (place.kind !== "claude" || !place.relPath || !sessionFileMatchesIdentity(place, identity)) return "_";
+  const path = place.relPath.replaceAll("\\", "/");
+  if (claudeRefsFromPath(path).sessionRef !== session) return "_";
+  return deriveSessionProjectKey(place.kind, path);
 }

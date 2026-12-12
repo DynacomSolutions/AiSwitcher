@@ -826,6 +826,8 @@ export interface BreakdownSeriesResponse {
 
 /** One row of GET /api/usage/projects: a workspace's usage on one local day for one provider, identity and tool. */
 export interface UsageProjectRow {
+  model?: string;
+  app?: string;
   path: string;
   repo?: string;
   org?: string;

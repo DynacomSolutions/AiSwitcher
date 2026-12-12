@@ -57,7 +57,7 @@ describe("loop 2 fix 1: default_project precedence", () => {
     expect(dflt).toBeGreaterThan(start);
     expect(dflt).toBeLessThan(win);
     const base = src.indexOf("), base AS", start);
-    expect(src.slice(base, src.indexOf("), top AS", base))).not.toContain("default_project");
+    expect(src.slice(base, src.indexOf("), classified AS", base))).not.toContain("default_project");
   });
 });
 

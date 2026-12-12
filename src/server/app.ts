@@ -31,7 +31,7 @@ import { accountKey, collectAccounts } from "../identities/account-info.ts";
 import { invalidateLimitsCache, runScanIsolated, scanTimeoutAboveTokscale } from "./workers.ts";
 import { loadGatewayModelUsage, loadGatewayUsage, loadGatewayUsageHistory, type PoolMembership, type GatewayModelUsageView, type GatewayUsageHistoryView, type GatewayUsageView } from "../gateway/usage-view.ts";
 import { loadGatewayLimits, mergeGatewayLimits, useClaudeResetViaGateway, useCodexResetViaGateway, type GatewayLimitsView } from "./gateway-limits.ts";
-import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory, usageBucketZone } from "./gateway-usage.ts";
+import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsage, mergeGatewayUsageWithHistory, usageBucketZone } from "./gateway-usage.ts";
 import { createHash } from "node:crypto";
 import { buildUsageSeries, encodeUsageSeries, etagMatches, type UsageSeriesCube } from "./usage-series.ts";
 import * as gatewayApps from "./gateway-apps.ts";
@@ -71,7 +71,7 @@ import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from ".
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
-import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, loadGatewayProjectsDiagnostics, loadGatewayProjectSessions, type GatewayProjectsDiagnosticsResult, type GatewayProjectsView } from "./gateway-projects.ts";
+import { ledgerModelUsage, buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, loadGatewayProjectsDiagnostics, loadGatewayProjectSessions, type GatewayProjectsDiagnosticsResult, type GatewayProjectsView } from "./gateway-projects.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
 import { isGatewayOnlyConsole, loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
@@ -304,14 +304,23 @@ async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string;
   return withRowAccounts(payload);
 }
 
-/** The host usage snapshot or the gateway ledger merged with imported history, and the gateway view behind it (absent for a host scan). */
+/** Gateway consoles project usage from the same ledger as Projects. */
 async function loadUsageSources(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, byApp = false): Promise<{ payload: unknown; gateway?: GatewayModelUsageView }> {
   const portable = portableReaders(deps);
   if (portable) return portable.usage(filters, byApp);
-  // With a gateway admin configured, everything comes from the gateway: the ledger plus the imported host history
-  // for the days before the ledger. The host scan never runs. A failed gateway read is an honest 502, never host numbers.
-  const gateway = await (deps.gatewayModelUsage ?? (() => loadGatewayModelUsage(GATEWAY_USAGE_WINDOW_DAYS, { zone: usageBucketZone(), ...(byApp ? { byApp: true } : {}) })))().catch((): GatewayModelUsageView => ({ configured: true, rows: [], error: "admin unreachable" }));
-  if (gateway.configured) {
+  if (!deps.gatewayModelUsage) {
+    const report = await (deps.gatewayProjectsDaily ?? loadGatewayProjectsDaily)();
+    if (report.configured) {
+      if (!report.view || report.view.truncated) throw new HttpError(502, "complete gateway usage unavailable");
+      const gateway = ledgerModelUsage(report.view, byApp);
+      const base = { results: [], generatedAt: report.view.updatedAt, stale: !report.view.backfilled, pending: false };
+      return { payload: await mergeGatewayUsage(base, gateway, filters, async () => [], async () => [], report.view.zone), gateway };
+    }
+    if (isGatewayOnlyConsole(deps.env ?? process.env)) throw new HttpError(503, "gateway usage unavailable");
+  }
+  // Compatibility for explicitly supplied legacy readers.
+  const gateway = await deps.gatewayModelUsage?.().catch((): GatewayModelUsageView => ({ configured: true, rows: [], error: "admin unreachable" }));
+  if (gateway?.configured) {
     if (gateway.error) throw new HttpError(502, `gateway usage unavailable: ${gateway.error}`);
     const history = await (deps.gatewayUsageHistory ?? (() => loadGatewayUsageHistory()))().catch((): GatewayUsageHistoryView => ({ configured: true, rows: [], error: "admin unreachable" }));
     if (history.configured && history.error) throw new HttpError(502, `gateway usage history unavailable: ${history.error}`);
@@ -368,7 +377,7 @@ async function loadUsageSeriesCube(deps: ConsoleAppDeps): Promise<UsageSeriesCub
     ? await Promise.all([loadUsageSources(deps, {}, true), portable.usagePools(), portable.usageCounterInputRate().then((rate) => rate ?? null)])
     : await loadUsageSources(deps, {}, true).then(async (sources) =>
       [sources, await (deps.usagePools ?? loadPoolsByProvider)().catch(() => undefined), undefined] as const);
-  const zone = portable ? consoleUsageZone(deps.env ?? process.env) : usageBucketZone();
+  const zone = gateway?.dailyZone ?? (portable ? consoleUsageZone(deps.env ?? process.env) : usageBucketZone());
   // An unchanged refresh costs nothing: the cube is reused while the digest of its inputs stays the same.
   // The digest leaves out the clock fields (`generatedAt`), which change on every refresh.
   const digest = createHash("sha256")

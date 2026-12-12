@@ -286,6 +286,31 @@ describe("item 3: setAppDefaultProject", () => {
 });
 
 describe("item 4: attribution diagnostics", () => {
+  test("reports stale inputs and the paused batch once without disclosing source evidence", async () => {
+    const generation = "2026-09-10T00:00:00Z";
+    const { sql } = mockSql(text => {
+      if (text.includes("SELECT paused")) return [{ paused: true }];
+      if (text.includes("WITH latest AS")) return ["a", "b", "c"].map(source => ({ source, generation, watermark: "current" }));
+      if (text.includes("FROM gateway_usage_historical_history_state")) return ["a", "b", "removed"].map(source => ({
+        source, generation, reconcile_version: source === "a" ? 0 : HISTORICAL_HISTORY_RECONCILE_VERSION,
+        input_watermark: "current", blocked_accounts: source === "a" ? 0 : 2, bedrock_registry_fingerprint: "private-fixture",
+      }));
+      return [];
+    });
+    expect((await readProjectsDiagnostics(sql)).historyPublication).toEqual({
+      paused: true, requiredVersion: HISTORICAL_HISTORY_RECONCILE_VERSION,
+      snapshotSources: 3, staleSources: 3, missingSources: 1, blockedAccounts: 2,
+    });
+  });
+
+  test("a failed publication check leaves the rest of the report available", async () => {
+    const { sql } = mockSql(text => {
+      if (text.includes("SELECT paused")) throw new Error("timeout");
+      return [];
+    });
+    expect(await readProjectsDiagnostics(sql)).toMatchObject({ historyPublication: null, unattributedTotals: [] });
+  });
+
   test("reads bounded, read-only counts and cutoffs", async () => {
     const buckets = Array.from({ length: DIAGNOSTICS_MAX_BUCKETS + 1 }, (_, i) => ({
       kind: "b", month: "2026-11", source: i === 0 ? "tr" : "live", provider: "claude", identity: `id${i}`, app: "svc", requests: "2", cost: "1.5", tokens: "10",

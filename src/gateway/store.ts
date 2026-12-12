@@ -6,9 +6,9 @@ import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter
 import { priceNullCostGroup } from "./usage.ts";
 import { addDays, attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
-import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS, PROJECT_SESSION_EVIDENCE_NEXT_DAYS, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import { projectLabelFromSession, PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS, PROJECT_SESSION_EVIDENCE_NEXT_DAYS, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
-import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -743,8 +743,7 @@ export class MemoryGatewayStore implements GatewayStore {
     };
 
     const primaryByRow = new Map<UsageRow, string | undefined>();
-    const appIdentityCounts = new Map<string, Array<{ project: string; weight: number }>>();
-    const appCounts = new Map<string, Array<{ project: string; weight: number }>>();
+    const appLabels = new Map<string, Set<string>>();
     for (const r of this.usage) {
       if (!hasBillableUsage(r)) continue;
       const exact = resolveExact(r);
@@ -753,20 +752,14 @@ export class MemoryGatewayStore implements GatewayStore {
       if (exact && r.app && r.app !== HISTORICAL_INGEST_APP) {
         const day = dayOf.format(new Date(r.ts));
         const aik = `${day}\u0000${r.provider}\u0000${r.identity}\u0000${r.app}`;
-        const ak = `${day}\u0000${r.provider}\u0000${r.app}`;
-        (appIdentityCounts.get(aik) ?? (appIdentityCounts.set(aik, []), appIdentityCounts.get(aik)!)).push({ project: exact, weight: 1 });
-        (appCounts.get(ak) ?? (appCounts.set(ak, []), appCounts.get(ak)!)).push({ project: exact, weight: 1 });
+        const labels = appLabels.get(aik) ?? new Set<string>();
+        labels.add(exact);
+        appLabels.set(aik, labels);
       }
     }
     const appIdentityDayProject = new Map<string, string>();
-    for (const [k, list] of appIdentityCounts) {
-      const winner = dominantWeightedProject(list);
-      if (winner) appIdentityDayProject.set(k, winner);
-    }
-    const appDayProject = new Map<string, string>();
-    for (const [k, list] of appCounts) {
-      const unique = new Set(list.map((e) => e.project));
-      if (unique.size === 1) appDayProject.set(k, unique.values().next().value!);
+    for (const [k, labels] of appLabels) {
+      if (labels.size === 1) appIdentityDayProject.set(k, labels.values().next().value!);
     }
 
     const resolvedProject = (r: UsageRow): string | undefined => {
@@ -775,24 +768,9 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.sessionKey) return undefined;
       if (!r.app) return undefined;
       const day = dayOf.format(new Date(r.ts));
-      return (
-        appIdentityDayProject.get(`${day}\u0000${r.provider}\u0000${r.identity}\u0000${r.app}`) ??
-        appDayProject.get(`${day}\u0000${r.provider}\u0000${r.app}`)
-      );
+      if (!r.identity || r.identity === "-") return undefined;
+      return appIdentityDayProject.get(`${day}\u0000${r.provider}\u0000${r.identity}\u0000${r.app}`);
     };
-    // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
-    const perDay = new Map<string, Map<string, number>>();
-    for (const r of this.usage) {
-      if (!hasBillableUsage(r)) continue;
-      const proj = resolvedProject(r);
-      if (!proj) continue;
-      const key = [dayOf.format(new Date(r.ts)), r.provider, r.identity].join("\u0000");
-      const counts = perDay.get(key) ?? new Map<string, number>();
-      counts.set(proj, (counts.get(proj) ?? 0) + 1);
-      perDay.set(key, counts);
-    }
-    const kept = new Map<string, Set<string>>();
-    for (const [key, counts] of perDay) kept.set(key, new Set([...counts].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).slice(0, PROJECTS_PER_IDENTITY_DAY_MAX).map(([name]) => name)));
     for (const r of this.usage) {
       if (!hasBillableUsage(r)) continue;
       const day = dayOf.format(new Date(r.ts));
@@ -800,14 +778,14 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.ts > lastTs) lastTs = r.ts;
       if ((dates.from && day < dates.from) || (dates.to && day > dates.to)) continue;
       if ((filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
-      const rawProject = resolvedProject(r);
-      const project = rawProject !== undefined && kept.get([day, r.provider, r.identity].join("\u0000"))?.has(rawProject) ? rawProject : "";
+      const project = resolvedProject(r) ?? "";
       if (project !== "" && (projectDataFrom === null || day < projectDataFrom)) projectDataFrom = day;
       const client = filter.byClient === true ? r.client ?? "" : "";
-      const key = [day, r.provider, r.identity, client, project].join("\u0000");
+      const detail = filter.detail ? { model: r.model ?? "", app: r.app ?? "" } : {};
+      const key = [day, r.provider, r.identity, client, project, detail.model, detail.app].join("\u0000");
       let a = by.get(key);
       if (!a) {
-        a = { day, provider: r.provider, identity: r.identity, client, project, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, lastTs: null };
+        a = { ...detail, day, provider: r.provider, identity: r.identity, client, project, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, lastTs: null };
         by.set(key, a);
       }
       a.requests += 1;

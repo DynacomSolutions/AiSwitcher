@@ -471,23 +471,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   reads (no git subprocess) and memoised per collection run. The
   projection cache and snapshot schema versions were bumped to 2 for this.
 
-- **Gateway-backed usage rows leave out non-usage (row 24.471, 30 Nov 2026).**
-  Cause of the wrong rows on the live console: `GET /api/usage` has no `days`
-  parameter, so it always showed all-time imported host history plus 90 days of
-  ledger. That history held `ali` rows (client `host`, from before the tool left
-  in v0.5.145). The ledger also held rows with no model and no tokens (refusals,
-  probes, model lists, account calls), and `Gateway (no account)` turned them
-  into `(unknown)` entries with request counts and zero tokens. Rules now, in
-  `src/server/gateway-usage.ts`: (1) a provider in `REMOVED_USAGE_PROVIDERS`
-  (`src/cli/usage/providers.ts`) builds no row from the ledger or the history.
-  The stored rows stay in the gateway store, so a later decision can show them
-  again as retired history. (2) A ledger or per-day row with no tokens and no
-  cost builds nothing when it has no model or belongs to the no-account
-  identity. The test runs on the sum of a provider, identity and model bucket
-  over all apps and days, so a ledger row and its per-day rows fall together.
-  Only the retired `ali` name is hidden; `alibaba` through a live tool stays. A named model with no tokens and no cost builds nothing either (every request for a model id that does not exist fails, so it has requests only). It is not a used model on Pricing and has no usage row, legend entry or model row on Usage. Its tokens are none, so no total changes. (3) A group
-  with no entries makes no row. Request counts of refusals belong on the agents
-  and sessions views (board row 463), never in the usage table.
+- **Gateway reporting.** The [gateway ledger](gateway.md#usage-authority-and-recovery) supplies all deployed usage reports.
+  Standalone collectors and their local files are outside this read path. Keep historical accounts and unpriced requests visible.
 
 ## Placeholder model ids
 
@@ -496,32 +481,9 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
 - **Usage day cube, `GET /api/usage/series` (2 Dec 2026, `src/server/usage-series.ts`).** The Usage page filters on the
   client, so it needs one data shape with day x provider x identity x pool x app x consumer x model x source. Read this
   before changing it.
-  - **Real grain of each source.** Gateway ledger: day x provider x identity x model (admin `/usage/models/daily`), and
-    x app with `by=app` (the console asks for it; an older admin ignores it and the cube then has `app` null, flagged by
-    `gatewayAppGrain: false`). Host transcripts and imported host history: day x provider x identity only
-    (`dailyTotals`). The host has per-model TOTALS but no per-day model split, so each host row (dated or undated) is shared across the report models in proportion to their host totals
-    (`splitHostRows`, 5 Dec 2026; before it the host rows kept `model` null and the Models tab showed 46 percent of tokens as
-    "(no model reported)"). The identity and provider totals stay exact; the day split of a model is an estimate. The old
-    splice (`spliceHostWithGateway`) scales pre-coverage model entries by a day ratio. The cube first refused to do that
-    (a filter must be exact), but the owner requires a model on every row (5 Dec 2026), so the cube now splits host rows
-    in proportion to the model weights, limited to the span of each model, with parts below one token dropped. Exact:
-    the total of an identity and a provider, and every gateway row. Estimate: the day split of a host model; the total of
-    a model is exact only when the host day totals equal the sum of the model totals.
-    Method (`splitHostRows`): one pass over the host rows per field, in whole units (cost in millionths of a dollar).
-    Each model target is its weight scaled to the sum of the rows. Each row is shared by the pace a model still needs,
-    inside the bounds that keep an exact split reachable, and rounded by largest remainder, so a small model gets its
-    units later and every model with a target of one unit or more appears. The shares of a row always add up to its
-    value, so day, identity and provider totals are exact even when no exact model split exists (no usage is invented).
-    A repair step then moves units along rows from models over their target to models under it, inside the spans. The
-    leftover units are given in one step, so the run time does not grow with the token size. The cube of
-    `GET /api/usage/series` is cached by a digest of its inputs (`loadUsageSeriesCube`), so an unchanged refresh costs nothing. Models count only inside their span. If the
-    rows pass `MAX_SERIES_ROWS`, the fold to week grain starts at the oldest week start that makes the count fit (never
-    newer than 180 days back), so day grain stays as long as the cap allows, and totals and models stay exact.
-  - **No double count.** The cube is built from the merged `/api/usage` payload (`mergeGatewayUsageWithHistory` or the host
-    scan) and the same gateway view behind it. The merge already cuts each provider and identity at its first gateway day.
-    The cube follows that cut: a day with gateway rows takes them from the gateway, any other day is a host row. So the
-    sum of the cube equals `dailyTotals` of `/api/usage` per provider and identity, tested in `test/server/usage-series.test.ts`.
-    Reuse this rule. Do not read the host or the ledger a second time for the cube.
+  - The gateway groups active rows by calendar day, provider, account, model, app and project.
+    The console requests `/usage/projects/daily?by=detail`. Aggregate those same rows for the chart and model list.
+    The older snapshot split only applies to standalone inputs. Never splice it into the gateway report.
   - **Estimates and real spend.** Rows carry `costKind`. The cube holds estimates only. Real spend (`realCost`, Bedrock)
     never enters it, and a client never adds the two kinds.
   - **Models.** Ids pass through `src/shared/model-id.ts` (`reportableModelOrLabel`). Junk ids fold under the fixed label

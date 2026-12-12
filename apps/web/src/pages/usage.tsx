@@ -24,14 +24,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hooks/queries";
+import { useGatewayUsageQuery, useUsageProjectsQuery, useUsageQuery, useUsageSeriesQuery } from "@/hooks/queries";
 import { usePageFilters } from "@/lib/filter-preferences";
 import { expandSelection, type AccountTree } from "@/lib/account-tree";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
 import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
 import { decodeUsageSeries } from "@/lib/usage-cube";
 import {
-  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterCounterEvidence, filterSources, gatewayUsageDays, tokenSegments, usageOptions, USAGE_SCHEMA,
+  activeFilterCount, ledgerUsageView, buildUsageView, chartColour, cubeToken, dayInZone, filterCounterEvidence, filterSources, gatewayUsageDays, tokenSegments, usageOptions, USAGE_SCHEMA,
   type UsageMetric, type UsagePeriod, type UsageState, type UsageView,
 } from "@/lib/usage-view";
 import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
@@ -239,16 +239,16 @@ function noteText(view: UsageView, errorCount: number, since: UsagePeriod): stri
     parts.push(`Model filter on: usage with no model reported is left out (${formatCount(view.modelLeftOut)} tokens).`);
   }
   if (view.hostModelEstimate !== null) {
-    parts.push(`Model filter on: host usage is included, and its per-day model values are estimates (${formatCount(view.hostModelEstimate)} tokens).`);
+    parts.push(`Model filter on: imported usage is included, and its per-day model values are estimates (${formatCount(view.hostModelEstimate)} tokens).`);
   }
   if (view.appLeftOut !== null) {
-    parts.push(`App filter on: host usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
+    parts.push(`App filter on: imported usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
   }
   if (view.undatedLeftOut !== null) {
     parts.push(
       since > 0
-        ? `Period filter on: legacy host totals have no per-day split and are left out (${formatCount(view.undatedLeftOut)} tokens).`
-        : `Undated legacy host totals (${formatCount(view.undatedLeftOut)} tokens) count in the summary totals, not in the time-series chart.`,
+        ? `Period filter on: legacy source totals have no per-day split and are left out (${formatCount(view.undatedLeftOut)} tokens).`
+        : `Undated source totals (${formatCount(view.undatedLeftOut)} tokens) count in the source estimate, not in the time-series chart.`,
     );
   }
   if (errorCount > 0) parts.push(`${errorCount} usage ${errorCount === 1 ? "source" : "sources"} could not be read, so totals may be partial.`);
@@ -414,7 +414,7 @@ function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: bool
       <CardHeader>
         <CardTitle className="text-section">By model</CardTitle>
         <CardDescription>
-          Per-model totals for the selected filters and period. Host history has no per-day model data, so the per-day model values of host usage are estimates. Gateway usage is exact.
+          Per-model totals for the selected filters and period. Host history has no per-day model data, so the per-day model values of imported usage are estimates. Gateway usage is exact.
         </CardDescription>
         <p className="min-h-5 text-sm tabular-nums">{view ? `${formatCount(total)} tokens · ${formatCount(view.totals.messages)} requests / messages · ${formatMoney(view.totals.costEstimate)} estimated` : null}</p>
       </CardHeader>
@@ -597,7 +597,7 @@ function singleScope(state: UsageState, tree: AccountTree): { provider: string; 
   const tokens = [...expandSelection(tree, { identity: state.identity, pool: state.pool })].map(cubeToken);
   const only = tokens.length === 1 ? tokens[0]! : undefined;
   return {
-    provider: state.provider.length === 1 ? state.provider[0]! : "all",
+    provider: only ? only.slice(0, only.indexOf(".")) : state.provider.length === 1 ? state.provider[0]! : "all",
     identity: only ? only.slice(only.indexOf(".") + 1) : "all",
     widened: state.provider.length > 1 || tokens.length > 1,
   };
@@ -616,8 +616,10 @@ export function UsagePage() {
   const legacyTab = legacyUsageTab(routeTab);
 
   const cube = useMemo(() => (series.data ? decodeUsageSeries(series.data) : undefined), [series.data]);
+  const projects = useUsageProjectsQuery(active === "overview" || active === "projects" || active === "repos");
+  const ledger = projects.data?.source === "gateway-ledger" ? projects.data : undefined;
   const fallbackZone = active === "sources" && series.isError && !cube ? SOURCES_FALLBACK_ZONE : undefined;
-  const zone = cube?.zone ?? fallbackZone;
+  const zone = ledger?.zone || cube?.zone || fallbackZone;
   const today = zone ? dayInZone(Date.now(), zone) : "";
   const range = useMemo(() => state.since === 0 || today ? periodRange(state.since, today) : undefined, [state.since, today]);
   const needsTree = state.pool.length + state.identity.length > 0 && tree === undefined;
@@ -625,9 +627,14 @@ export function UsagePage() {
     () => (cube && !needsTree ? buildUsageView(cube, state, tree ?? EMPTY_TREE, today) : undefined),
     [cube, needsTree, state, tree, today],
   );
+  const shared = useMemo(
+    () => ledger && range && !needsTree ? ledgerUsageView(ledger, state, tree ?? EMPTY_TREE, today) : undefined,
+    [ledger, range, needsTree, state, tree, today],
+  );
+  const overview = ledger ? shared?.view : projects.isLoading ? undefined : view;
   const options = useMemo(() => (cube ? usageOptions(cube.rows) : undefined), [cube]);
   const counterEvidence = filterCounterEvidence(series.data?.counterEvidence, state, Date.now());
-  const providers = [...new Set([...(options?.providers ?? []), ...(series.data?.counterEvidence ?? []).map((record) => record.provider)])].sort();
+  const providers = [...new Set([...(options?.providers ?? []), ...(shared?.view.chart.series ?? []), ...(series.data?.counterEvidence ?? []).map((record) => record.provider)])].sort();
   const errorCount = series.data?.errors.length ?? 0;
 
   if (legacyTab) return <PageTabRedirect to={`${USAGE_BASE}/${legacyTab}${search}`} />;
@@ -648,8 +655,8 @@ export function UsagePage() {
     <div className="space-y-5">
       <PageHeader
         title="Usage"
-        description="Local token and cost estimates per upstream provider, aggregated by the server."
-        updatedAt={series.dataUpdatedAt}
+        description="Token counts and estimated costs by provider."
+        updatedAt={ledger ? projects.dataUpdatedAt : series.dataUpdatedAt}
         reserveUpdated
       />
 
@@ -674,15 +681,24 @@ export function UsagePage() {
       <UsageTabBoundary key={active}>
         {active === "overview" ? (
           <>
-            <QueryBoundary query={series} skeleton={<SummarySkeleton />} errorLabel="Usage data could not be loaded.">
-              {() => (view ? <SummaryCards view={view} period={period} /> : <SummarySkeleton />)}
-            </QueryBoundary>
+            {ledger ? (
+              overview ? <SummaryCards view={overview} period={period} /> : <SummarySkeleton />
+            ) : <QueryBoundary query={series} skeleton={<SummarySkeleton />} errorLabel="Usage data could not be loaded.">
+              {() => (overview ? <SummaryCards view={overview} period={period} /> : <SummarySkeleton />)}
+            </QueryBoundary>}
+            {projects.isError ? <ErrorBanner message={ledger ? "Ledger refresh failed. Showing the last ledger snapshot." : "Project ledger unavailable."} /> : null}
+            {shared && ledger ? (
+              <div className="space-y-1 text-sm tabular-nums" data-testid="ledger-coverage">
+                <p>Gateway ledger · {formatMoney(shared.unattributed)} unattributed · {formatCount(shared.unpriced)} {shared.unpriced === 1 ? "request" : "requests"} without a price.</p>
+                {!ledger.complete || ledger.truncatedBefore ? <p>Partial report. {ledger.truncatedBefore ? 'Coverage starts on ' + ledger.truncatedBefore + '.' : 'The ledger is rebuilding.'}</p> : null}
+              </div>
+            ) : null}
             <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
               {view ? noteText(view, errorCount, state.since) : ""}
             </p>
             <ChartCard
-              view={view}
-              failed={series.isError && !series.data}
+              view={overview}
+              failed={!overview && series.isError && !series.data}
               metric={state.metric}
               granularity={state.g}
               range={state.from && state.to ? { from: state.from, to: state.to } : null}
@@ -700,7 +716,7 @@ export function UsagePage() {
 
         {active === "projects" || active === "repos" ? (
           <>
-            {scope.widened ? (
+            {scope.widened && !ledger ? (
               <p className="text-meta text-muted-foreground">This tab follows one provider and one identity. With several selected it shows all of them.</p>
             ) : null}
             <UsageProjects
@@ -709,7 +725,8 @@ export function UsagePage() {
               range={range}
               provider={scope.provider}
               identity={scope.identity}
-              usageTotals={view?.totals}
+              ledgerRows={shared?.selected}
+              multiple={scope.widened || state.model.length + state.app.length > 0}
               usageSettled={view !== undefined || series.isError}
               after={(
                 <>

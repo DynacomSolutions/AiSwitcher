@@ -1118,9 +1118,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const identity = c.req.query("identity");
     if (identity !== undefined && (identity === "" || identity.length > 256 || /[\u0000-\u001f\u007f]/u.test(identity))) return err(400, "identity must be 1 to 256 characters with no control character");
     const by = c.req.query("by");
-    if (by !== undefined && by !== "client") return err(400, "by must be client");
-    const view = await store.usageProjectsDaily({ ...(recent ? { recentAt: deps.now() } : {}), ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}) }, deps.toolsZone ?? "UTC");
+    if (by !== undefined && by !== "client" && by !== "detail") return err(400, "by must be client or detail");
+    const view = await store.usageProjectsDaily({ ...(recent ? { recentAt: deps.now() } : {}), ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}), ...(by === "detail" ? { detail: true } : {}) }, deps.toolsZone ?? "UTC");
     if (!view) return Response.json({ error: "the project rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
+    if (by === "detail") {
+      const consumers = new Map((await read.listApps()).map(a => [a.name, appConsumer(a)]));
+      return c.json({ ...view, by, estimate: true, rows: view.rows.map(r =>
+        r.app ? { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) } : r) });
+    }
     return c.json({ ...view, ...(by === "client" ? { by: "client" } : {}), estimate: true });
   });
 

@@ -159,17 +159,32 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect(((await res.json()) as { code?: string }).code).toBe("rollup_not_run");
   });
 
-  test("more than 200 projects of one account and day: the busiest 200 stay, the rest count under no project", async () => {
+  test("detail keeps model and app grain without transferring a project to another account", async () => {
+    const ts = "2026-11-21T10:00:00Z";
+    const { call } = await admin([
+      row(ts, { app: "fixture", model: "one", project: "acme/one" }),
+      row(ts, { app: "fixture", model: "two", identity: "other", estCostUsd: undefined }),
+      row(ts, { app: "fixture", model: "two", project: "acme/two" }),
+      row(ts, { app: "fixture", model: "one", project: "acme/one" }),
+      row(ts, { app: "fixture", model: "three" }),
+    ]);
+    const result = await (await call("/usage/projects/daily?by=detail")).json() as { rows: Array<Record<string, any>> };
+    expect(result.rows).toContainEqual(expect.objectContaining({ identity: "other", project: "", unpricedRequests: 1 }));
+    expect(result.rows).toContainEqual(expect.objectContaining({ identity: "alice", model: "three", project: "" }));
+    expect(result.rows).toContainEqual(expect.objectContaining({ app: "fixture", model: "one", project: "acme/one", requests: 2 }));
+    expect(result.rows.reduce((n, r) => n + r.estCostUsd, 0)).toBe(4);
+  });
+
+  test("more than 200 projects of one account and day: all known labels survive", async () => {
     const many: UsageRow[] = [];
     for (let i = 0; i < 205; i += 1) many.push(row("2026-11-21T10:00:00.000Z", { project: `acme/repo-${String(i).padStart(3, "0")}`, inputTokens: 1 }));
-    // repo-204 is the busiest, so it stays; the last by name among the ties go.
     many.push(row("2026-11-21T11:00:00.000Z", { project: "acme/repo-204", inputTokens: 1 }));
     const { call } = await admin(many);
     const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>> };
     const named = body.rows.filter((r) => r.project !== "");
-    expect(named).toHaveLength(200);
+    expect(named).toHaveLength(205);
     expect(named.some((r) => r.project === "acme/repo-204")).toBe(true);
-    expect(body.rows.find((r) => r.project === "")!.requests).toBe(5);
+    expect(body.rows.some((r) => r.project === "")).toBe(false);
     expect(body.rows.reduce((n, r) => n + r.requests, 0)).toBe(206);
   });
 

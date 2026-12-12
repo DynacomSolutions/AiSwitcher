@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { loadLiveCutoffs } from "./historical-ingest-pg.ts";
+import { ARCHIVED_PROJECT_METADATA_VERSION, loadLiveCutoffs, readHistoryPublication } from "./historical-ingest-pg.ts";
 import { readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
 import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
@@ -56,7 +56,8 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
       .filter((r) => r.kind === "t")
       .sort((x, y) => String(y.month).localeCompare(String(x.month)) || String(x.source).localeCompare(String(y.source)));
     const files = (await tx`
-      SELECT tool, COALESCE(detected_project, '') <> '' AS has_project, metadata_version < ${TRANSCRIPT_METADATA_VERSION} AS stale, count(*) AS files
+      SELECT tool, COALESCE(detected_project, '') <> '' AS has_project, (metadata_version < ${TRANSCRIPT_METADATA_VERSION}
+        OR (tool = 'claude' AND COALESCE(detected_project, '') = '' AND metadata_version < ${ARCHIVED_PROJECT_METADATA_VERSION})) AS stale, count(*) AS files
       FROM ais_transcript_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
     const states = (await tx`
       SELECT status, error, count(*) AS files, sum(skipped_records) AS skipped_records
@@ -120,6 +121,15 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   } catch (error) {
     cutoffError = error instanceof Error ? error.message : String(error);
   }
+  let historyPublication: ProjectsDiagnostics["historyPublication"] = null;
+  try {
+    historyPublication = await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async (tx) => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+      return readHistoryPublication(tx);
+    });
+  } catch {
+    // A failed watermark scan must not hide the ledger counts. Null means unknown.
+  }
   const iso = (ms: number): string => new Date(ms).toISOString();
 
   const list: UnattributedBucket[] = parts.buckets.slice(0, DIAGNOSTICS_MAX_BUCKETS).map((r) => ({
@@ -149,6 +159,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
       month: String(r.month), estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
     })),
     projectRecovery: parts.projectRecovery,
+    historyPublication,
     unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
       transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),

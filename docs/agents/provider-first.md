@@ -2,6 +2,11 @@
 
 _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 2853-3056). Read before touching this area._
 
+Gateway reports use the [active ledger](gateway.md#usage-authority-and-recovery) for all nodes.
+Group by provider and account before aggregation. Keep retired accounts in historical totals.
+A shared login does not prove that two sessions belong together. Keep account slices when a gateway record proves a swap.
+A monthly provider allowance is a separate measurement from estimated usage cost.
+
 ### Provider-first views for limits and usage
 
 Both `ais limits` and `ais usage` group results by PROVIDER + identity.

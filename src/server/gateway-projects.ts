@@ -1,3 +1,4 @@
+import type { GatewayModelUsageView } from "../gateway/usage-view.ts";
 import type { ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "../gateway/types.ts";
 import { adminGet, type LoadGatewayToolsDeps } from "./gateway-tools.ts";
 
@@ -20,15 +21,18 @@ export const PROJECTS_OUTDATED_MESSAGE = "gateway not yet updated: it has no pro
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const n = (v: unknown): number => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
 
-/** Maps the admin body to a view. Malformed rows are dropped. */
+/** Maps the admin body to a view. Reject incomplete reports instead of dropping a row. */
 export function mapGatewayProjectsDaily(json: unknown): ProjectsDailyView | undefined {
   const b = json as Record<string, unknown> | null;
   if (!b || typeof b.zone !== "string" || typeof b.rolledThrough !== "string" || !Array.isArray(b.rows)) return undefined;
   const rows: ProjectsDailyRow[] = [];
   for (const raw of b.rows) {
     const r = raw as Record<string, unknown> | null;
-    if (!r || typeof r.day !== "string" || typeof r.provider !== "string" || typeof r.identity !== "string") continue;
+    if (!r || typeof r.day !== "string" || typeof r.provider !== "string" || typeof r.identity !== "string") return undefined;
     rows.push({
+      ...(typeof r.model === "string" ? { model: r.model } : {}),
+      ...(typeof r.app === "string" ? { app: r.app } : {}),
+      ...(typeof r.consumer === "string" ? { consumer: r.consumer } : {}),
       day: r.day, provider: r.provider, identity: r.identity, client: str(r.client), project: str(r.project), requests: n(r.requests),
       inputTokens: n(r.inputTokens), outputTokens: n(r.outputTokens), cacheReadTokens: n(r.cacheReadTokens), cacheWriteTokens: n(r.cacheWriteTokens),
       estCostUsd: n(r.estCostUsd), unpricedRequests: n(r.unpricedRequests), lastTs: typeof r.lastTs === "string" ? r.lastTs : null,
@@ -41,9 +45,9 @@ export function mapGatewayProjectsDaily(json: unknown): ProjectsDailyView | unde
   };
 }
 
-/** Reads the bounded report in the served zone, with clients summed. */
+/** Reads every available day in the served zone, with clients summed. */
 export async function loadGatewayProjectsDaily(deps: LoadGatewayToolsDeps = {}): Promise<GatewayProjectsView> {
-  const got = await adminGet("/usage/projects/daily?recent=1", deps);
+  const got = await adminGet("/usage/projects/daily?by=detail", deps);
   if (!got.configured) return { configured: false };
   if (!got.res) {
     // The tool helper words a 404 for the tool rollup. Say the project version here.
@@ -83,6 +87,8 @@ export async function loadGatewayProjectSessions(params: URLSearchParams, deps: 
 
 /** One row as `GET /api/usage/projects` serves it. `path` is always empty: the ledger holds a repository label, never a folder. */
 export interface LedgerProjectApiRow {
+  model?: string;
+  app?: string;
   path: "";
   /** The label `org/repo`, or "" for requests that reported no project. */
   project: string;
@@ -124,7 +130,7 @@ export function buildLedgerProjects(view: ProjectsDailyView): LedgerProjectsResp
   const rows = view.rows.map((r): LedgerProjectApiRow => {
     const slash = r.project.lastIndexOf("/");
     return {
-      path: "", project: r.project, ...(r.project !== "" ? { repo: r.project, ...(slash > 0 ? { org: r.project.slice(0, slash) } : {}) } : {}),
+      path: "", ...(r.model ? { model: r.model } : {}), ...(r.app ? { app: r.app } : {}), project: r.project, ...(r.project !== "" ? { repo: r.project, ...(slash > 0 ? { org: r.project.slice(0, slash) } : {}) } : {}),
       source: "ledger", provider: r.provider, identity: r.identity, tool: r.client, date: r.day,
       cost: r.estCostUsd, input: r.inputTokens, output: r.outputTokens, cacheRead: r.cacheReadTokens, cacheWrite: r.cacheWriteTokens,
       messages: r.requests, lastMs: r.lastTs ? Date.parse(r.lastTs) || 0 : 0, ...(r.unpricedRequests > 0 ? { unpriced: r.unpricedRequests } : {}),
@@ -133,5 +139,22 @@ export function buildLedgerProjects(view: ProjectsDailyView): LedgerProjectsResp
   return {
     source: "gateway-ledger", complete: view.backfilled, projectDataFrom: view.projectDataFrom, generatedAt: view.updatedAt, zone: view.zone,
     ...(view.truncated && view.truncatedBefore ? { truncatedBefore: view.truncatedBefore } : {}), rows,
+  };
+}
+
+/** Both projections use the same served days. No snapshot splice or model-based price recalculation. */
+export function ledgerModelUsage(view: ProjectsDailyView, byApp: boolean): GatewayModelUsageView {
+  const daily = view.rows.map(r => ({
+    day: r.day, provider: r.provider, identity: r.identity, model: r.model || null,
+    ...(byApp ? { app: r.app ?? "", consumer: r.consumer } : {}),
+    inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens,
+    cacheWriteTokens: r.cacheWriteTokens, requests: r.requests, estCostUsd: r.estCostUsd, unpricedRequests: r.unpricedRequests,
+  }));
+  return {
+    configured: true, ledgerReport: true, dailyZone: view.zone, daily,
+    rows: daily.map((r, i) => {
+      const stamp = view.rows[i]!.lastTs ?? undefined;
+      return { ...r, app: r.app ?? "", firstTs: stamp, lastTs: stamp };
+    }),
   };
 }

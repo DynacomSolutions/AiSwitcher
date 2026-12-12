@@ -946,15 +946,10 @@ Explorer or Budgets), so a retired Bedrock identity reports local tokens and
 the estimated cost with no `realCost` and never errors because its AWS
 profile or account is gone. Breakdown results for them carry `retired: true`.
 
-`/api/usage` takes no `days` parameter (an unknown query key is ignored). With a
-gateway admin configured, a read returns the imported host history (all time)
-plus the gateway ledger of the last 90 days. The page narrows the window itself
-from the per-day figures. Two kinds of ledger or history row never build a usage
-row: a row of a removed provider (`ali`, removed in v0.5.145) and a row with no
-tokens and no cost that has either no model or no account (a refusal, health
-probe, model list, account call, search call or speech call). Only the retired `ali` tool name is hidden: `alibaba`
-usage through a live tool stays. The stored rows stay in the gateway store;
-only this answer leaves them out.
+Gateway consoles read `/api/usage`, `/api/usage/series` and `/api/usage/projects` from one daily projection of active gateway requests.
+The console requests all available dates. It uses the served calendar zone. Model and app filters select the same rows as project filters.
+Unattributed spend, retired accounts and requests without a price remain visible. Never add imported snapshots to the active totals.
+A missing gateway does not trigger a local scan in the cluster.
 
 `/api/usage` is stale-while-revalidate. Once a scan
 has succeeded, a request older than the server TTL returns the last-good
@@ -1020,26 +1015,8 @@ The records sit outside the cube columns and all usage totals.
   column indexes `dict.day`, which holds only the days of the answer.
 - Provider and identity follow the provider-first rule (never grouped by tool).
   `provider` is the canonical usage provider, as in `/api/usage`.
-- Day grain by source. Gateway rows are day x provider x identity x model, and
-  also x app when the admin answers a per-app day read (`gatewayAppGrain` true).
-  Host rows (transcripts and imported host history) are day x provider x
-  identity only. The host has per-model totals but no per-day model split, so
-  each host row (dated or undated) is shared across the models of the report
-  in proportion to their host totals (the report total of a model minus what the
-  ledger holds for it). A model counts on a day only inside the first and last
-  day that the history names for it (a day with no such model falls back to all
-  models). Shares are fitted so each model gets close to its report total. Parts
-  below one token, one message and a millionth of a dollar make no row. The
-  total of an identity and of a provider is exact. The total of a model is exact
-  only when the host day totals equal the sum of the model totals (example:
-  report a 60, b 40 and a day total of 150 give a 90, b 60). The day split of a
-  model is an estimate. Host rows keep `app` and `consumer` null. `model` is
-  null only where the report names no model.
-- No usage counts twice. For one provider and identity, a day that has gateway
-  rows takes its rows from the gateway only. Every other day of the `/api/usage`
-  answer is a host row. This is the same cut as the splice that `/api/usage`
-  applies, so the sum of the cube equals the day totals of `/api/usage` for each
-  provider and identity.
+- Gateway rows retain day, provider, account, model and app. The series aggregates over project labels, including the blank label.
+  Stored source snapshots do not supply additional rows. Standalone clients can still supply local series data.
 - A placeholder model id (`src/shared/model-id.ts`) never appears in
   `dict.model`. Its tokens stay in the rows, under `noModelLabel`, which a client
   leaves out of model filters. A row with no tokens, no cost and no messages is
@@ -1221,7 +1198,7 @@ change in that target's files.
 
 Per project, repository and org usage for the Projects, Repos and Orgs tabs. Two sources, named in the answer:
 
-- **`source: "gateway-ledger"`** (a console with gateway admin credentials: every cluster console, and a host install that holds them, as for Breakdown). All time includes up to 367 calendar days through today in the served report zone. `truncatedBefore` gives the oldest day when the response reaches its row limit. The rows come from the daily project rollup
+- **`source: "gateway-ledger"`** (a console with gateway admin credentials: every cluster console, and a host install that holds them, as for Breakdown). All time requests all available days in the served report zone. Session queries cover up to 367 days each. `truncatedBefore` gives the oldest day when the response reaches its row limit. The rows come from the daily project rollup
   of the gateway database (`GET /usage/projects/daily`, see below). The host file is never read there. The answer is
   `{ source, complete, projectDataFrom, generatedAt, zone, truncatedBefore?, rows }`. `complete` is true once a full rollup pass reached
   today. `projectDataFrom` is the first day with a reported project (`null` when none yet): the tabs say "Project data starts on <day>".
@@ -1573,9 +1550,13 @@ object is missing or damaged, or a part failed its length or SHA-256 check (the 
 
 - `GET /usage/projects/diagnostics` (gateway admin) and `GET /api/usage/projects/diagnostics` (console): read-only, bounded counts. They hold
   `unattributedByMonthSource` (at most 100 buckets by month, source `tr`/`hh`/`live`, provider, identity and app, plus complete monthly
-  totals), `transcriptFileStats`, `historicalFileStateStats`, `historicalSessionStateStats` (session archive state by status, error, project known and attribution version), `projectRecovery` (the historical recovery pass: `version`, `stateVersion`, `doneThrough`, counts by month, provider and category with `sessionDays`, `rows`, `unpricedRows`, `nonbillableRows`, `tokens` and `estCostUsd` (`recovered`, `ambiguous_evidence`, `parent_uncorroborated`, `no_session_record`, `no_folder_evidence`, `folder_not_attributable`, `no_session_key`, `unsupported_key`, `nonbillable`, `compressed_chunk`, `pending`, `timed_out`, `host_history_only`; the categories of a month add up to its blank or recovered rows), `compression` and `reconciliation` against a live recount; aggregates only), `postRollupUnattributed` (+ monthly totals, from the rolled-up table), `unpricedByProviderModel` (the top 20 `(provider, model)` pairs of rows with tokens and no price, with `requests` and `tokens`: the models still to price), `archiveCoverageByMonth` (transcript and session file counts by month, tool and project known) and `liveCutoffs` (a failed or timed-out cutoff query sets `liveCutoffs.error` and never drops the other parts; live cutoffs ignore `e2e-*` and `smoke-*` apps and
+  totals), `historyPublication` (see below), `transcriptFileStats`, `historicalFileStateStats`, `historicalSessionStateStats` (session archive state by status, error, project known and attribution version), `projectRecovery` (the historical recovery pass: `version`, `stateVersion`, `doneThrough`, counts by month, provider and category with `sessionDays`, `rows`, `unpricedRows`, `nonbillableRows`, `tokens` and `estCostUsd` (`recovered`, `ambiguous_evidence`, `parent_uncorroborated`, `no_session_record`, `no_folder_evidence`, `folder_not_attributable`, `no_session_key`, `unsupported_key`, `nonbillable`, `compressed_chunk`, `pending`, `timed_out`, `host_history_only`; the categories of a month add up to its blank or recovered rows), `compression` and `reconciliation` against a live recount; aggregates only), `postRollupUnattributed` (+ monthly totals, from the rolled-up table), `unpricedByProviderModel` (the top 20 `(provider, model)` pairs of rows with tokens and no price, with `requests` and `tokens`: the models still to price), `archiveCoverageByMonth` (transcript and session file counts by month, tool and project known) and `liveCutoffs` (a failed or timed-out cutoff query sets `liveCutoffs.error` and never drops the other parts; live cutoffs ignore `e2e-*` and `smoke-*` apps and
   requests that are not `ok` or have no usage). Both historical state lists report `partial` with error `oversized_record` and a
   `skippedRecords` count when the archive importer found oversized records. They never hold a project name or a secret. `503` without a gateway database.
+  `historyPublication` reports `paused`, `requiredVersion`, `snapshotSources`, `staleSources`, `missingSources` and `blockedAccounts`.
+  Stale inputs have no matching published generation, version or watermark, or have blocked accounts.
+  Missing sources have published state but no stored input. The batch count includes each blocked account once.
+  A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
 - `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
   body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
   and rewinds the project rollup for that app when the value changes. `404` when the app does not exist, `400` for a bad label.
@@ -1589,7 +1570,7 @@ project rollup that the gateway pod keeps in the database (`gateway_usage_projec
 - `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone (`AIS_USAGE_DAY_ZONE`). A bad day or `from` after `to` answers 400.
 - `recent=1` uses the same 367-day limit as the session drilldown. The last day is today in the served rollup zone. Omit `from` and `to` when using this option.
 - `provider` must be a known provider (400 otherwise). `identity` is 1 to 256 characters with no control character.
-- `by=client` keeps the clients (user agent families) apart. Without it clients are summed and each row has `client: ""`. Any other `by` is a 400.
+- `by=client` keeps the clients (user agent families) apart. The default groups all clients. `by=detail` groups clients and retains model, app and consumer. Other values return 400.
 - 503 until the rollup has run once, with the body `{ "error": ..., "code": "rollup_not_run" }`; the console treats a 503 as "not run yet" only with that code. Rows are capped at 200,000: the NEWEST days are kept (`truncated`, `truncatedBefore`). The read has a 20 s statement limit.
 - The answer carries `zone`, `rolledThrough`, `projectDataFrom` (first day with a reported project), `backfilled`, `updatedAt` and `estimate: true`.
 
@@ -1601,7 +1582,7 @@ project rollup that the gateway pod keeps in the database (`gateway_usage_projec
               "lastTs": "2026-12-02T10:00:00.000Z" } ] }
 ```
 
-`project` is `org/repo` (2 to 3 segments, lower case) as the wrapper reported it in the request header `X-AIS-Project`, or `""` when the request reported none or when the account had more than 200 projects that day (the busiest 200 stay).
+`project` is `org/repo` (2 to 3 segments, lower case) as the wrapper reported it in the request header `X-AIS-Project`, or `""` when the request reported none and no verified evidence resolves it.
 
 ### Project session spend
 

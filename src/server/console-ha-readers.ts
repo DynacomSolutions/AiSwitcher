@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import type { HomeFileMeta } from "../gateway/home-store.ts";
-import { loadGatewayAppRoutes, loadGatewayIdentityUsage, loadGatewayModelUsage, loadGatewayRecentUsage, loadGatewaySessions, loadGatewayUsage, loadGatewayUsageHistory } from "../gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayIdentityUsage, loadGatewayRecentUsage, loadGatewaySessions, loadGatewayUsage } from "../gateway/usage-view.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { GEMINI_BLOCKED_FILE, GEMINI_REVOKED_FILE } from "../identities/gemini-grant.ts";
 import { GEMINI_POOL_NAME, geminiPoolIdentity } from "../identities/pool/gemini-pool.ts";
@@ -20,10 +20,10 @@ import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createGatewaySessionsSource } from "./gateway-sessions.ts";
 import { geminiStoreLoginNames } from "./gemini-registry-migrate.ts";
 import { loadGatewayLimits } from "./gateway-limits.ts";
-import { loadGatewayProjectsDaily } from "./gateway-projects.ts";
+import { ledgerModelUsage, loadGatewayProjectsDaily } from "./gateway-projects.ts";
 import { readGatewayRegistries, registryStorePath, withGatewayStore, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { loadGatewayRenewal } from "./gateway-renewal.ts";
-import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory } from "./gateway-usage.ts";
+import { mergeGatewayUsage } from "./gateway-usage.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery } from "./gateway-tools.ts";
 import { poolRefsFromFile, poolsByProvider, poolsUsage } from "./pools-usage.ts";
 import { readSharedInputRate } from "./pricing-snapshot.ts";
@@ -307,18 +307,13 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
       return { results, cached: false, fetchedAt: new Date().toISOString() };
     },
     usage: async (filters: { tool?: string; identity?: string }, byApp: boolean) => {
-      const timeZone = zone();
-      const [view, history, snapshot] = await Promise.all([
-        loadGatewayModelUsage(GATEWAY_USAGE_WINDOW_DAYS, { ...options(), zone: timeZone, byApp }),
-        loadGatewayUsageHistory(options()),
-        readRegistry(),
-      ]);
-      const gateway = requireView(view, "gateway usage");
-      if (gateway.dailyError || !gateway.daily) throw sharedReadUnavailable("gateway daily usage");
-      // The gateway prices ledger rows. Imported history already carries its estimated costs.
-      const payload = await mergeGatewayUsageWithHistory(gateway, requireView(history, "gateway usage history"), filters,
+      const [report, snapshot] = await Promise.all([loadGatewayProjectsDaily(options()), readRegistry()]);
+      const { view } = requireView(report, "gateway usage");
+      if (!view || view.truncated) throw sharedReadUnavailable("complete gateway usage");
+      const gateway = ledgerModelUsage(view, byApp);
+      const payload = await mergeGatewayUsage({ results: [], generatedAt: view.updatedAt, stale: !view.backfilled, pending: false }, gateway, filters,
         async () => snapshot.registries.map(({ tool, file }) => ({ cfg: { toolName: tool }, file: { ...file, identities: file.identities.map(publicIdentity) } })),
-        timeZone);
+        async () => [], view.zone);
       return { payload, gateway };
     },
     poolsUsage: async () => {

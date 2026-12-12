@@ -184,6 +184,28 @@ if (!url && process.env.CI && !optOut) {
       expect(await projectOf(d, alternate)).toEqual([LABEL]);
     });
 
+    test("alternate Claude folders must match both the native reference and the pool", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      await addSession(d, { ref: "known-fixture", cwd: repo() });
+      for (const ref of ["matched-copy", "wrong-file", "wrong-pool"]) {
+        await addSession(d, { ref });
+        const name = ref === "wrong-file" ? "another-session" : ref;
+        const path = `claude/${ACCT}.projects/${encodeURIComponent(repo())}/${name}.jsonl`;
+        await d`INSERT INTO ais_session_path (file_id, node, root, rel_path, origin, pool)
+          SELECT id, 'node-fixture', '/srv/fixture-root', ${path}, 'fixture', ${ref === "wrong-pool" ? "other-pool" : null}
+          FROM ais_session_file WHERE session_ref = ${ref}`;
+        await addRow(d, { ts, session: ref, keyless: true });
+      }
+      const before = await totals(d);
+      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      expect(await projectOf(d, "matched-copy")).toEqual([LABEL]);
+      expect(await projectOf(d, "wrong-file")).toEqual([null]);
+      expect(await projectOf(d, "wrong-pool")).toEqual([null]);
+      expect(await totals(d)).toEqual(before);
+    });
+
     test("compares Claude root and relative-path accounts even when the stored account is absent", async () => {
       const d = await open();
       await reset(d);

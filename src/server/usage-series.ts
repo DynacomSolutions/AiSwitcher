@@ -541,7 +541,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     const daily = gw.daily ?? [];
     const noUsage = noUsageBuckets(gw.rows, daily);
     for (const row of daily) {
-      if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
+      if (!gw.ledgerReport && (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row)))) continue;
       if (row.app !== undefined) appGrain = true;
       const identity = row.identity === NO_ACCOUNT_LEDGER_IDENTITY ? GATEWAY_NO_ACCOUNT_NAME : row.identity;
       const key = keyOf(PROVIDER_BY_TOOL[row.provider] ?? row.provider, identity);

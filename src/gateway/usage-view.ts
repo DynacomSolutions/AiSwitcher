@@ -149,6 +149,8 @@ export async function loadGatewayIdentityUsage(since: Date, deps: LoadGatewayUsa
 }
 
 export interface GatewayModelUsageView {
+  /** The active report already includes only billable requests. Keep retired accounts and zero-token requests. */
+  ledgerReport?: boolean;
   configured: boolean;
   rows: ModelUsageRow[];
   /** Per-day rows over the same window as `rows`, bucketed in `dailyZone`. Absent when the daily route failed (`dailyError` says why). */

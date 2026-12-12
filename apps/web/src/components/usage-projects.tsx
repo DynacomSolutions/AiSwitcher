@@ -15,7 +15,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
 import { filterProjectRows, groupProjects, ledgerNotes, normalizeProjectProvider, projectTotals, type ProjectGrouping } from "@/lib/usage-projects";
 import { type UsageDayRange } from "@/lib/usage-period";
-import type { CubeTotals } from "@/lib/usage-cube";
 import { buildOrgTree, collapseAll, avatarView, toggleCollapsed, type OrgNode, type OrgTree } from "@/lib/usage-org-tree";
 import { cn } from "@/lib/utils";
 
@@ -261,9 +260,10 @@ function ProjectsTableSkeleton({ head, rows, ledger }: { head: string; rows: num
 
 function projectSessionScope(data: UsageProjectsResponse | undefined, rows: UsageProjectRow[], provider: string, identity: string) {
   if (data?.source !== "gateway-ledger" || !data.zone || rows.length === 0) return undefined;
-  // The filtered report already applies the gateway history window and truncation.
+  // The drilldown query has a bounded range. Keep older days in the report.
   const from = rows.reduce((day, row) => row.date < day ? row.date : day, rows[0]!.date);
   const to = rows.reduce((day, row) => row.date > day ? row.date : day, rows[0]!.date);
+  if (Date.parse(to) - Date.parse(from) >= 367 * 86_400_000) return undefined;
   return {
     from, to, zone: data.zone,
     provider: provider === "all" ? undefined : normalizeProjectProvider(provider),
@@ -278,7 +278,8 @@ export function UsageProjects({
   range,
   provider,
   identity,
-  usageTotals,
+  ledgerRows,
+  multiple,
   usageSettled,
   after,
 }: {
@@ -287,8 +288,8 @@ export function UsageProjects({
   range: UsageDayRange | undefined;
   provider: string;
   identity: string;
-  /** The totals shown in Overview, with its active filters. */
-  usageTotals: CubeTotals | undefined;
+  ledgerRows?: UsageProjectRow[];
+  multiple?: boolean;
   /** True once the total is in or its read has failed for good. */
   usageSettled: boolean;
   /** The page's status box. It shows below this card and only when every late part of the card is known (see `after` at the end). */
@@ -298,15 +299,16 @@ export function UsageProjects({
   const copy = COPY[grouping];
 
   const filtered = useMemo(
-    () => range ? filterProjectRows(query.data?.rows ?? [], { provider, identity }, range) : [],
-    [query.data, provider, identity, range],
+    () => query.data?.source === "gateway-ledger" ? ledgerRows ?? [] : range ? filterProjectRows(query.data?.rows ?? [], { provider, identity }, range) : [],
+    [query.data, provider, identity, range, ledgerRows],
   );
   const rows = useMemo(() => groupProjects(filtered, grouping), [filtered, grouping]);
-  const drilldown = grouping === "project" ? projectSessionScope(query.data, filtered, provider, identity) : undefined;
+  const drilldown = grouping === "project" && !multiple ? projectSessionScope(query.data, filtered, provider, identity) : undefined;
   const totals = useMemo(() => projectTotals(rows), [rows]);
   // Long tails (hundreds of task folders) would make the tab as long as the old page.
   const [showAll, setShowAll] = useState(false);
-  const shown = showAll ? rows : rows.slice(0, ROW_LIMIT);
+  // Keep the unlabelled bucket visible even when its spend falls below the first page.
+  const shown = showAll ? rows : rows.filter((row, i) => i < ROW_LIMIT || row.key === "ledger:");
   // Repos view: an org tree. The set holds the collapsed orgs, so the default (empty) is every org expanded.
   const isTree = grouping === "repo";
   const tree = useMemo(() => buildOrgTree(filtered), [filtered]);
@@ -326,7 +328,7 @@ export function UsageProjects({
   // The words above the table are fixed text. Only the source can change them, and the Slot holds the taller of the two.
   const filters = " The project tabs use provider, identity and period filters.";
   const intro = (isLedger: boolean) => (isLedger
-    ? `This tab counts every successful gateway request, including zero-token requests. Overview includes usage from failed requests and omits gateway groups without usage. The difference in totals is partly unexplained.${filters}`
+    ? `Overview and Projects use the same gateway ledger, including unattributed requests. Both use the same filters.`
     : `Estimated cost per ${copy.noun}, ${period}, from local session records.${filters}`);
   const description = <Slot visible={intro(ledger)} reserved={[intro(true), intro(false)]} />;
   // Text that the answer fills in has no length known in advance (the notes list grows with the rollup state, the amounts carry
@@ -337,7 +339,8 @@ export function UsageProjects({
       {ledger ? (
         <>
           <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced, unpricedModels).join(" ")}</p>
-          <p>Gateway-only estimated spend with no project rows appears only in Overview in this comparison.</p>
+          {ledger && grouping === "project" && !multiple && !drilldown && filtered.length > 0 && query.data?.zone ? <p>Select up to 367 days for session details.</p> : null}
+          {multiple ? <p>For session details, clear model and app filters and select at most one provider and account.</p> : null}
         </>
       ) : null}
     </div>
@@ -353,7 +356,7 @@ export function UsageProjects({
   }, [query.data, rows.length, grouping, isTree, tree]);
 
   let body: React.ReactNode;
-  if (query.isLoading || (!range && !usageSettled) || (query.data?.pending && (query.data.rows.length === 0))) {
+  if ((query.data?.source === "gateway-ledger" && !ledgerRows && !usageSettled) || query.isLoading || (!range && !usageSettled) || (query.data?.pending && (query.data.rows.length === 0))) {
     const skeleton = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} ledger={ledger} />;
     body = isTree ? (
       <>
@@ -425,7 +428,7 @@ export function UsageProjects({
         </TableBody>
       </Table>
     );
-    if (!isTree && rows.length > ROW_LIMIT) {
+    if (!isTree && (showAll || shown.length < rows.length)) {
       body = (
         <>
           {body}
@@ -453,10 +456,6 @@ export function UsageProjects({
             <Slot
               visible={query.data && range && !query.data.pending ? `Project tabs · ${formatCount(totals.tokens)} tokens · ${formatCount(totals.count)} ${ledger ? "requests" : "turns"} · ${formatMoney(totals.cost)} estimated` : null}
               reserved={["Project tabs · 000,000,000,000 tokens · 0,000,000 requests · $000,000.00 estimated"]}
-            />
-            <Slot
-              visible={usageTotals ? `Overview (also uses model and app filters) · ${formatCount(usageTotals.tokens)} tokens · ${formatCount(usageTotals.messages)} requests / messages · ${formatMoney(usageTotals.costEstimate)} estimated` : null}
-              reserved={["Overview (also uses model and app filters) · 000,000,000,000 tokens · 0,000,000 requests / messages · $000,000.00 estimated"]}
             />
           </div>
         </CardHeader>
