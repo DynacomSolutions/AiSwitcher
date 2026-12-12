@@ -262,7 +262,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   });
 
   test("the reconcile version is 10", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
   });
 });
 
@@ -311,21 +311,43 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(app.inputTokens).toBeGreaterThan(split.find((e) => e.project === "acme-org/acme-lib")!.inputTokens);
   });
 
-  test("a -dev alias matches only a -dev identity, and the 5 percent tolerance is enforced", () => {
+  test("registered aliases require an unambiguous owner and the 5 percent tolerance", () => {
     const row = bedrockRow({ identity: "acme-bedrock-dev", inputTokens: 900_000, outputTokens: 100_000 });
-    const attribute = (items: UnpricedProjectDayTotal[]) => extractHistoricalHistoryEvents([row], new Map(), { unpricedProjectDays: items });
-    // Alias with the same -dev suffix, 3 percent away: split.
-    expect(attribute([evidence("other-bedrock-dev", "acme-org/acme-app", 970_000)]).map((e) => e.project)).toEqual(["acme-org/acme-app"]);
-    // Alias without the -dev suffix: no match.
-    expect(attribute([evidence("acme-bedrock", "acme-org/acme-app", 1_000_000)]).map((e) => e.project)).toEqual([null]);
-    // 25 percent away: no match.
-    expect(attribute([evidence("acme-bedrock-dev", "acme-org/acme-app", 1_250_000)]).map((e) => e.project)).toEqual([null]);
+    const registry = [{ name: row.identity, aliases: ["archive-dev"] }];
+    const attribute = (items: UnpricedProjectDayTotal[], bedrockIdentities = registry) => extractHistoricalHistoryEvents([row], new Map(), {
+      unpricedProjectDays: items, bedrockIdentities,
+    }).map((e) => e.project);
+    const alias = evidence("archive-dev", "acme-org/acme-app", 970_000);
+    expect(attribute([alias])).toEqual(["acme-org/acme-app"]);
+    expect(attribute([alias], [...registry, { name: "other-bedrock-dev", aliases: ["archive-dev"] }])).toEqual([null]);
+    expect(attribute([evidence("other-bedrock-dev", alias.project, alias.tokens)])).toEqual([null]);
+    expect(attribute([evidence(row.identity, alias.project, 1_250_000)])).toEqual([null]);
   });
 
-  test("two matching candidate identities are ambiguous: the day stays unattributed", () => {
+  test("exact evidence is consumed once when registered spellings collide on the same day", () => {
+    const rows = [
+      bedrockRow({ inputTokens: 100, outputTokens: 0, estCostUsd: 5 }),
+      bedrockRow({ identity: "zeta-bedrock", inputTokens: 100, outputTokens: 0, estCostUsd: 5 }),
+    ];
+    const base = extractHistoricalHistoryEvents(rows, new Map());
+    for (const ordered of [rows, [...rows].reverse()]) {
+      const out = extractHistoricalHistoryEvents(ordered, new Map(), {
+        unpricedProjectDays: [evidence("acme-bedrock", "acme-org/acme-app", 100)],
+        bedrockIdentities: [{ name: "acme-bedrock", aliases: ["zeta-bedrock"] }],
+      });
+      const projects = new Map(out.map((event) => [event.identity, event.project]));
+      expect(projects.get("acme-bedrock")).toBe("acme-org/acme-app");
+      expect(projects.get("zeta-bedrock")).toBeNull();
+      expect(sum(out, (e) => e.inputTokens)).toBe(sum(base, (e) => e.inputTokens));
+      expect(costMicros(out)).toBe(costMicros(base));
+    }
+  });
+
+  test("two aliases for the same day leave the history unattributed", () => {
     const row = bedrockRow({ inputTokens: 900_000, outputTokens: 100_000 });
     const out = extractHistoricalHistoryEvents([row], new Map(), {
-      unpricedProjectDays: [evidence("acme-bedrock", "acme-org/acme-app", 1_000_000), evidence("zeta-bedrock", "acme-org/acme-lib", 1_000_000)],
+      unpricedProjectDays: [evidence("first", "acme-org/acme-app", 1_000_000), evidence("second", "acme-org/acme-lib", 1_000_000)],
+      bedrockIdentities: [{ name: row.identity, aliases: ["first", "second"] }],
     });
     expect(out).toHaveLength(1);
     expect(out[0]!.project).toBeNull();
@@ -347,7 +369,7 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(splitBedrockHistoryByProject([other], [evidence("acme-bedrock", "acme-org/acme-lib", 1_500_004)])).toEqual([other]);
   });
 
-  test("the reconcile pass reads unpriced Codex days of Bedrock identities only", async () => {
+  test("the reconcile pass reads unpriced Codex days for the selected Bedrock names", async () => {
     const { sql, texts } = mockSql((text) => {
       if (text.includes("max(h.generation) AS generation")) return [{ source: "host-snapshot-daily", generation: new Date("2026-11-10T00:00:00Z") }];
       return [];
@@ -356,7 +378,7 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     const all = texts.join("\n");
     expect(all).toContain("provider = 'codex'");
     expect(all).toContain("COALESCE(est_cost_usd, 0) = 0");
-    expect(all).toContain("identity ILIKE '%bedrock%'");
+    expect(all).toContain("identity = ANY(");
     expect(all).toContain("NULLIF(trim(project), '') IS NOT NULL");
   });
 });

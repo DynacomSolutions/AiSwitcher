@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { S3Client } from "bun";
 import type { SessionPartRow } from "./session-store.ts";
 import type { SessionsEnrichConfig } from "./enrich-config.ts";
@@ -70,9 +71,9 @@ export async function decodePartBytes(stored: Uint8Array, part: Pick<SessionPart
   }
   let plain: Uint8Array;
   try {
-    plain = Bun.gunzipSync(new Uint8Array(gz));
+    plain = gunzipSync(gz, { maxOutputLength: Math.max(1, part.plainBytes) });
   } catch {
-    throw new PartReadError("integrity", "the part is not valid gzip");
+    throw new PartReadError("integrity", "the part is not valid gzip or is longer than its index row");
   }
   if (plain.byteLength !== part.plainBytes) throw new PartReadError("integrity", "the part has the wrong length");
   if (createHash("sha256").update(plain).digest("hex") !== part.plainSha256) throw new PartReadError("integrity", "the part hash differs from the index");

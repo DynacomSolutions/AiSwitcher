@@ -1568,7 +1568,8 @@ object is missing or damaged, or a part failed its length or SHA-256 check (the 
 - `GET /usage/projects/diagnostics` (gateway admin) and `GET /api/usage/projects/diagnostics` (console): read-only, bounded counts. They hold
   `unattributedByMonthSource` (at most 100 buckets by month, source `tr`/`hh`/`live`, provider, identity and app, plus complete monthly
   totals), `transcriptFileStats`, `historicalFileStateStats`, `historicalSessionStateStats` (session archive state by status, error, project known and attribution version), `postRollupUnattributed` (+ monthly totals, from the rolled-up table), `unpricedByProviderModel` (the top 20 `(provider, model)` pairs of rows with tokens and no price, with `requests` and `tokens`: the models still to price), `archiveCoverageByMonth` (transcript and session file counts by month, tool and project known) and `liveCutoffs` (a failed or timed-out cutoff query sets `liveCutoffs.error` and never drops the other parts; live cutoffs ignore `e2e-*` and `smoke-*` apps and
-  requests that are not `ok` or have no usage). They never hold a project name or a secret. `503` without a gateway database.
+  requests that are not `ok` or have no usage). Both historical state lists report `partial` with error `oversized_record` and a
+  `skippedRecords` count when the archive importer found oversized records. They never hold a project name or a secret. `503` without a gateway database.
 - `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
   body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
   and rewinds the project rollup for that app when the value changes. `404` when the app does not exist, `400` for a bad label.

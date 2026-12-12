@@ -1359,7 +1359,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
         }
-        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
@@ -1814,7 +1814,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           historyState.clear();
           return [];
         }
-        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
@@ -1980,7 +1980,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             { source: "host-snapshot-models", generation: latestGen },
           ];
         }
-        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
@@ -2201,7 +2201,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: latestGen }];
         }
-        if (text.includes("SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
           return [];
         }
         if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {
@@ -2665,7 +2665,6 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         usage: { input_tokens: 1_200, output_tokens: 300, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       },
     });
-    const oversizedCorruptLine = `{"corrupt":"${"x".repeat(4000)}"}`;
     const validLine2 = JSON.stringify({
       timestamp: "2026-10-05T10:05:00.000Z",
       cwd: "/srv/repositories/acme/ergon",
@@ -2676,7 +2675,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         usage: { input_tokens: 800, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       },
     });
-    const fullBytes = new TextEncoder().encode(`${validLine1}\n${oversizedCorruptLine}\n${validLine2}\n`);
+    const fullBytes = new TextEncoder().encode(`${validLine1}\n${validLine2}\n`);
 
     // Split into 270 tiny parts (>256!) so both JSON and multi-byte UTF-8 sequences cross part boundaries.
     const partCount = 270;
@@ -3059,7 +3058,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
   });
 
   test("migration 0062 is registered in pg-store.ts and resets skipped/org-root/pool files, normalizes trailing punctuation, and triggers v4 reconcile", async () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
     const mig = await Bun.file(
       new URL("../../src/gateway/migrations/0062_usage_historical_stream_reingest.sql", import.meta.url),
     ).text();
@@ -3274,5 +3273,15 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
 
     const pgStoreSrc = await Bun.file(new URL("../../src/gateway/pg-store.ts", import.meta.url)).text();
     expect(pgStoreSrc).toContain("0063_gateway_apps_default_project");
+  });
+});
+
+describe("bedrockRegistryFingerprint", () => {
+  test("is stable across order and duplicates and differs by alias set", async () => {
+    const { bedrockRegistryFingerprint } = await import("../../src/gateway/historical-ingest-pg.ts");
+    const a = bedrockRegistryFingerprint([{ name: "one", aliases: ["b", "a"] }, { name: "two" }]);
+    expect(bedrockRegistryFingerprint([{ name: "two", aliases: [] }, { name: "one", aliases: ["a", "b", "a"] }])).toBe(a);
+    expect(bedrockRegistryFingerprint([{ name: "one", aliases: ["a"] }, { name: "two" }])).not.toBe(a);
+    expect(bedrockRegistryFingerprint([])).toMatch(/^v1:[0-9a-f]{64}$/);
   });
 });

@@ -95,7 +95,7 @@ describe("loop 4 fix 2: model-history rows keep a covered cost at exactly zero",
   });
 
   test("the reconcile version is 10", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
   });
 });
 

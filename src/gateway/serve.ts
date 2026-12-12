@@ -86,7 +86,7 @@ import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
 import { FIRST_PASS, runUsageRestoreTick, SECOND_PASS, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
-import { ingestHistoricalUsageBatch, type HistoricalIngestArchive, type HistoricalIngestResult } from "./historical-ingest-pg.ts";
+import { historicalIngestLineLimit, ingestHistoricalUsageBatch, readHistoricalBedrockIdentities, type HistoricalIngestArchive, type HistoricalIngestResult } from "./historical-ingest-pg.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
 import type { GatewayStore } from "./store.ts";
@@ -2345,7 +2345,11 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     try {
       behind = await runToolsRollupPasses({
         ...(!hooks.openStore && ledger.depth <= 100
-          ? { runHistorical: () => ingestHistoricalUsageBatch(sharedSql, historicalArchive ? { archive: historicalArchive } : {}) }
+          ? { runHistorical: () => ingestHistoricalUsageBatch(sharedSql, {
+            archive: historicalArchive,
+            maxLineBytes: historicalIngestLineLimit(process.env),
+            ...(homeStore ? { loadBedrockIdentities: () => readHistoricalBedrockIdentities(homeStore) } : {}),
+          }) }
           : {}),
         backfillCosts: () => store.backfillCosts(wide ? { wide: true } : {}),
         rollupToolsDaily: () => store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {}),
@@ -2633,6 +2637,9 @@ export async function runToolsRollupPasses(deps: ToolsRollupPassDeps): Promise<b
     try {
       const hist = await deps.runHistorical();
       behind = behind || hist.behind || hist.skipped;
+      if (hist.partialFiles) {
+        warn(JSON.stringify({ event: "historical_usage_partial_files", files: hist.partialFiles, skippedRecords: hist.skippedRecords }));
+      }
       if (hist.filesProcessed > 0 || hist.eventsInserted > 0 || hist.historyEventsInserted > 0) {
         info(JSON.stringify({
           event: "historical_usage_ingest",

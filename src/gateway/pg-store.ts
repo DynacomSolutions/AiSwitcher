@@ -73,6 +73,8 @@ import usageHistoricalSessionState0067 from "./migrations/0067_usage_historical_
 import usageProjectsBogusLabelRewind0068 from "./migrations/0068_usage_projects_bogus_label_rewind.sql" with { type: "text" };
 import astraLoop5Attribution0069 from "./migrations/0069_astra_loop5_attribution.sql" with { type: "text" };
 import astraLoop6CleanBogusProjects0070 from "./migrations/0070_loop6_clean_bogus_projects.sql" with { type: "text" };
+import historicalPartialFiles0072 from "./migrations/0072_historical_partial_files.sql" with { type: "text" };
+import historicalBedrockRegistryFingerprint0073 from "./migrations/0073_historical_bedrock_registry_fingerprint.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -160,6 +162,8 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0068_usage_projects_bogus_label_rewind", sql: usageProjectsBogusLabelRewind0068 },
   { version: "0069_astra_loop5_attribution", sql: astraLoop5Attribution0069 },
   { version: "0070_loop6_clean_bogus_projects", sql: astraLoop6CleanBogusProjects0070 },
+  { version: "0072_historical_partial_files", sql: historicalPartialFiles0072 },
+  { version: "0073_historical_bedrock_registry_fingerprint", sql: historicalBedrockRegistryFingerprint0073 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

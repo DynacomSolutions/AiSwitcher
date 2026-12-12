@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
 import type { SQL } from "bun";
+import { parseIdentitiesFile } from "../identities/store.ts";
+import { aisBedrockRegistryPath } from "../shared/ais-home.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import {
@@ -8,6 +11,7 @@ import {
   HISTORICAL_INGEST_APP,
   HISTORICAL_TRANSCRIPT_TOOLS,
   isPoolIdentity,
+  type BedrockIdentityNames,
   type HistoricalTranscriptExtractor,
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
@@ -15,6 +19,8 @@ import {
   deriveSessionIdentity,
   deriveSessionProjectKey,
 } from "./historical-ingest.ts";
+import type { HomeStoreClient } from "./home-store.ts";
+import { MAX_PART_BYTES as MAX_SESSION_PART_PLAIN_BYTES } from "./sessions/session-store.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
 import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
@@ -31,7 +37,7 @@ export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 10;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 11;
 /**
  * Version of the project attribution a session-archive file got, stored in
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
@@ -41,8 +47,14 @@ export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 3;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
-/** Maximum length (chars) buffered for a single JSONL line across part boundaries before discarding that corrupt line. */
+/** Maximum number of UTF-8 bytes buffered for one JSONL record, excluding the newline. */
 export const HISTORICAL_INGEST_MAX_LINE_BYTES = 16 * 1024 * 1024;
+/** Both import workers use the same configured cap so increasing it enables a partial-file retry. */
+export function historicalIngestLineLimit(env: Record<string, string | undefined>): number | undefined {
+  const limit = Number(env.AIS_HISTORICAL_INGEST_MAX_LINE_BYTES);
+  return Number.isSafeInteger(limit) && limit >= 1024 ? limit : undefined;
+}
+
 export const HISTORICAL_INGEST_MAX_BATCH_BYTES = 64 * 1024 * 1024;
 export const HISTORICAL_INGEST_CONCURRENCY = 4;
 export const HISTORICAL_INGEST_INSERT_BATCH = 500;
@@ -70,6 +82,7 @@ export interface HistoricalIngestOptions {
    * mode and tests without a sessions object store degrade cleanly.
    */
   sessionsArchive?: HistoricalSessionArchive;
+  loadBedrockIdentities?: () => Promise<readonly BedrockIdentityNames[]>;
   maxFiles?: number;
   maxLineBytes?: number;
   maxBatchBytes?: number;
@@ -88,6 +101,9 @@ export interface HistoricalIngestResult {
   detectedProjectsBackfilled?: number;
   /** Session archive files read or marked in this tick (already included in `filesProcessed`). */
   sessionFilesProcessed?: number;
+  /** Files held for retry and oversized records found in this batch. */
+  partialFiles?: number;
+  skippedRecords?: number;
   minInsertedTs: string | null;
   behind: boolean;
   skipped: boolean;
@@ -317,57 +333,65 @@ export async function rewindProjectsState(tx: SQL, minTs: string): Promise<void>
         complete = s.complete AND s.rolled_through <= (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
 }
 
-/**
- * Splits decoded text chunks into lines across part boundaries. A line longer than `maxLineBytes` is discarded.
- * `onLine` returns true to stop early. `end()` flushes the final line without a newline.
- */
-function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolean | void) {
-  let carry = "";
-  let discardingOversizedLine = false;
-  let stopped = false;
+type LineReadResult = { skippedRecords: number } | { miss: string };
 
-  const feed = (chunk: string): void => {
-    if (chunk.length === 0 || stopped) return;
-    let start = 0;
-    let nl = chunk.indexOf("\n", start);
-    while (nl !== -1) {
-      if (discardingOversizedLine) {
-        discardingOversizedLine = false;
-        carry = "";
-      } else {
-        const piece = chunk.slice(start, nl);
-        if (carry.length + piece.length <= maxLineBytes) {
-          const line = carry.length > 0 ? carry + piece : piece;
-          carry = "";
-          if (onLine(line) === true) {
-            stopped = true;
-            return;
-          }
-        } else {
-          carry = "";
-        }
-      }
-      start = nl + 1;
-      nl = chunk.indexOf("\n", start);
-    }
-    if (start < chunk.length && !discardingOversizedLine && !stopped) {
-      const tail = chunk.slice(start);
-      if (carry.length + tail.length > maxLineBytes) {
-        carry = "";
-        discardingOversizedLine = true;
-      } else {
-        carry += tail;
-      }
-    }
+/** Frame on raw LF bytes so a split UTF-8 character counts once and decodes with the rest of its record. */
+function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolean | void) {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  let carry = new Uint8Array(0);
+  let length = 0;
+  let discarding = false;
+  let stopped = false;
+  let firstLine = true;
+  let skippedRecords = 0;
+
+  const emit = (bytes: Uint8Array): void => {
+    if (skippedRecords > 0) return;
+    const decoded = decoder.decode(bytes);
+    stopped = onLine(firstLine ? decoded.replace(/^\uFEFF/u, "") : decoded) === true;
+    firstLine = false;
   };
 
   return {
-    feed,
+    feed(chunk: Uint8Array): void {
+      for (let start = 0; start < chunk.length && !stopped;) {
+        const newline = chunk.indexOf(10, start);
+        const end = newline < 0 ? chunk.length : newline;
+        const size = end - start;
+        if (!discarding && length + size > maxLineBytes) {
+          skippedRecords += 1;
+          discarding = true;
+          length = 0;
+        }
+        if (!discarding) {
+          const piece = chunk.subarray(start, end);
+          if (length === 0 && newline >= 0) {
+            emit(piece);
+          } else {
+            if (length + size > carry.length) {
+              const next = new Uint8Array(Math.min(maxLineBytes, Math.max(length + size, carry.length * 2)));
+              next.set(carry.subarray(0, length));
+              carry = next;
+            }
+            carry.set(piece, length);
+            length += size;
+            if (newline >= 0) emit(carry.subarray(0, length));
+          }
+        }
+        if (newline < 0) break;
+        length = 0;
+        discarding = false;
+        start = newline + 1;
+      }
+    },
     get stopped(): boolean {
       return stopped;
     },
+    get skippedRecords(): number {
+      return skippedRecords;
+    },
     end(): void {
-      if (!stopped && !discardingOversizedLine && carry.length > 0) onLine(carry);
+      if (!stopped && !discarding && length > 0) emit(carry.subarray(0, length));
     },
   };
 }
@@ -379,9 +403,8 @@ async function streamTranscriptLines(
   objectTimeoutMs: number,
   maxLineBytes: number,
   onLine: (line: string) => boolean | void,
-): Promise<{ ok: true } | { miss: string }> {
+): Promise<LineReadResult> {
   if (parts.length === 0) return { miss: "no_parts" };
-  const decoder = new TextDecoder("utf-8", { fatal: false });
   const lines = createLineFeeder(maxLineBytes, onLine);
 
   let end = 0;
@@ -404,14 +427,13 @@ async function streamTranscriptLines(
       throw err;
     });
     if (!plain) return { miss: "corrupt_part" };
-    lines.feed(decoder.decode(plain, { stream: true }));
+    lines.feed(plain);
     end = Number(part.end_offset);
-    if (lines.stopped) return { ok: true };
+    if (lines.stopped) return { skippedRecords: lines.skippedRecords };
   }
   if (end !== shippedBytes) return { miss: "incomplete" };
-  lines.feed(decoder.decode());
   lines.end();
-  return { ok: true };
+  return { skippedRecords: lines.skippedRecords };
 }
 
 async function streamTranscriptEvents(
@@ -421,12 +443,13 @@ async function streamTranscriptEvents(
   objectTimeoutMs: number,
   maxLineBytes: number,
   extractor: HistoricalTranscriptExtractor,
-): Promise<{ events: HistoricalUsageEvent[] } | { miss: string }> {
+): Promise<{ events: HistoricalUsageEvent[]; skippedRecords: number } | { miss: string }> {
   const res = await streamTranscriptLines(parts, shippedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
     extractor.pushLine(line);
   });
   if ("miss" in res) return res;
-  return { events: extractor.finish() };
+  // A missing record can change subsequent event keys, model context or project evidence.
+  return { events: res.skippedRecords === 0 ? extractor.finish() : [], skippedRecords: res.skippedRecords };
 }
 
 function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<GatewayProvider, number> {
@@ -488,11 +511,33 @@ async function loadTranscriptCoverage(
   return out;
 }
 
+/** Stable fingerprint of the registry: order-independent, never empty (an empty registry has its own value). */
+export function bedrockRegistryFingerprint(registry: readonly BedrockIdentityNames[]): string {
+  const rows = registry
+    .map(({ name, aliases }) => JSON.stringify([name, [...new Set(aliases ?? [])].sort()]))
+    .sort();
+  return `v1:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
+}
+
+/** Read only the Bedrock registry from the same store used for account management. */
+export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<readonly BedrockIdentityNames[]> {
+  const path = aisBedrockRegistryPath("");
+  const matches = (await store.list()).filter((row) => row.kind === "derived" && (row.path === path || row.path.endsWith(`/${path}`)));
+  if (matches.length !== 1) return [];
+  const [row] = await store.get([matches[0]!.path]);
+  if (!row) throw new Error("could not read the Bedrock identity registry");
+  try {
+    return parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))).identities;
+  } catch {
+    throw new Error("the Bedrock identity registry is invalid");
+  }
+}
+
 /**
  * Unpriced Codex transcript days that carry a project, for Bedrock identities: the evidence that
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
-async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: string): Promise<UnpricedProjectDayTotal[]> {
+async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
   const rows = await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     return (await tx`
@@ -504,7 +549,7 @@ async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: stri
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
         AND NULLIF(trim(project), '') IS NOT NULL
-        AND identity ILIKE '%bedrock%'
+        AND identity = ANY(${names}::text[])
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   });
   const out: UnpricedProjectDayTotal[] = [];
@@ -521,6 +566,7 @@ async function reconcileHistoryPass(
   getPoolLiveCutoffs: () => Promise<Map<GatewayProvider, number>>,
   statementMs: number,
   lockMs: number,
+  loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"],
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
   const latest = (await sql`
     SELECT h.source, max(h.generation) AS generation
@@ -530,10 +576,11 @@ async function reconcileHistoryPass(
   if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
 
   const done = (await sql`
-    SELECT source, generation, reconcile_version FROM gateway_usage_historical_history_state`) as Array<{
+    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
     source: string;
     generation: Date | string;
     reconcile_version?: number | string | null;
+    bedrock_registry_fingerprint?: string | null;
   }>;
   const doneBySource = new Map(
     done.map((r) => [
@@ -541,10 +588,11 @@ async function reconcileHistoryPass(
       {
         generation: toIso(r.generation),
         reconcileVersion: Number(r.reconcile_version ?? 1),
+        fingerprint: r.bedrock_registry_fingerprint ?? "",
       },
     ]),
   );
-  const needsWork = latest.some((r) => {
+  const staleByState = latest.some((r) => {
     const prev = doneBySource.get(r.source);
     return (
       !prev ||
@@ -552,7 +600,28 @@ async function reconcileHistoryPass(
       prev.reconcileVersion < HISTORICAL_HISTORY_RECONCILE_VERSION
     );
   });
-  if (!needsWork) return { inserted: 0, minTs: null, skipped: false };
+
+  // The registry is read only when Bedrock history exists. One small read per tick: a whole scan runs only when its
+  // fingerprint differs from the one stored by the last reconcile, so an unchanged (or empty) registry never loops.
+  const hasBedrock = (await sql`
+    SELECT EXISTS (
+      SELECT 1 FROM gateway_usage_history
+      WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+        AND lower(provider) = 'bedrock'
+    ) AS present`)[0]?.present === true;
+  let registry: readonly BedrockIdentityNames[] | undefined;
+  let registryError: unknown;
+  if (hasBedrock && loadBedrockIdentities) {
+    try {
+      registry = await loadBedrockIdentities();
+    } catch (err) {
+      registryError = err;
+    }
+  }
+  if (registryError !== undefined && staleByState) throw registryError;
+  const fingerprint = hasBedrock && registry !== undefined ? bedrockRegistryFingerprint(registry) : "";
+  const staleByRegistry = fingerprint !== "" && latest.some((r) => (doneBySource.get(r.source)?.fingerprint ?? "") !== fingerprint);
+  if (!staleByState && !staleByRegistry) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
   const poolLiveCutoffs = await getPoolLiveCutoffs();
@@ -586,7 +655,13 @@ async function reconcileHistoryPass(
 
   const historyZone = mapped[0]?.zone || "UTC";
   const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
-  const unpricedProjectDays = await loadUnpricedProjectDays(sql, statementMs, historyZone);
+  const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
+  const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
+  const bedrockNames = new Set([
+    ...bedrockHistory.map((row) => row.identity),
+    ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
+  ]);
+  const unpricedProjectDays = await loadUnpricedProjectDays(sql, statementMs, historyZone, [...bedrockNames]);
 
   const liveFirstDayByKey = new Map<string, string>();
   for (const [k, ms] of liveCutoffs) {
@@ -595,6 +670,7 @@ async function reconcileHistoryPass(
   const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
     transcriptTotals,
     unpricedProjectDays,
+    bedrockIdentities,
     liveFirstMsByKey: liveCutoffs,
     poolLiveFirstMsByProvider: poolLiveCutoffs,
   });
@@ -623,11 +699,12 @@ async function reconcileHistoryPass(
     for (const r of latest) {
       const genIso = toIso(r.generation);
       await tx`
-        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, events_ingested, updated_at)
-        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${inserted}, now())
+        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested, updated_at)
+        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${inserted}, now())
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
           reconcile_version = EXCLUDED.reconcile_version,
+          bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
           events_ingested = EXCLUDED.events_ingested,
           updated_at = now()`;
     }
@@ -663,7 +740,7 @@ export async function backfillTranscriptDetectedProjects(
   opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs"> = {},
 ): Promise<DetectedProjectBackfillResult> {
   const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
-  const maxLineBytes = Math.max(1024, opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES);
+  const maxLineBytes = Math.max(1024, Math.trunc(opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES));
   const maxBatchBytes = Math.max(1024, opts.maxBatchBytes ?? HISTORICAL_INGEST_MAX_BATCH_BYTES);
   const concurrency = Math.max(1, Math.min(8, Math.trunc(opts.concurrency ?? HISTORICAL_INGEST_CONCURRENCY)));
   const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
@@ -738,7 +815,7 @@ export async function backfillTranscriptDetectedProjects(
         const file = toRead[nextIndex++]!;
         const shippedBytes = Number(file.shipped_bytes);
         const tracker = new TranscriptProjectTracker(knownProjects);
-        let read: { ok: true } | { miss: string };
+        let read: LineReadResult;
         try {
           read = await streamTranscriptLines(
             partsByFile.get(file.id) ?? [],
@@ -770,7 +847,7 @@ export async function backfillTranscriptDetectedProjects(
           }
           continue;
         }
-        const detected = tracker.resolve({ allowPlurality: true }) ?? null;
+        const detected = read.skippedRecords === 0 ? tracker.resolve({ allowPlurality: true }) ?? null : null;
         const eventTs = detected && file.event_ts ? toIso(file.event_ts) : null;
         outcomes.push({ id: file.id, detectedProject: detected, eventTs });
       }
@@ -921,11 +998,24 @@ interface SessionPartDbRow {
 }
 
 export interface HistoricalSessionPassResult {
+  partialFiles?: number;
+  skippedRecords?: number;
   filesProcessed: number;
   eventsInserted: number;
   minTs: string | null;
   behind: boolean;
   skipped: boolean;
+}
+
+function partialReadStats(files: readonly { skippedRecords?: number }[]): { partialFiles?: number; skippedRecords?: number } {
+  let partialFiles = 0;
+  let skippedRecords = 0;
+  for (const file of files) {
+    if (!file.skippedRecords) continue;
+    partialFiles += 1;
+    skippedRecords += file.skippedRecords;
+  }
+  return partialFiles === 0 ? {} : { partialFiles, skippedRecords };
 }
 
 const EMPTY_SESSION_PASS: HistoricalSessionPassResult = { filesProcessed: 0, eventsInserted: 0, minTs: null, behind: false, skipped: false };
@@ -972,13 +1062,14 @@ async function streamSessionLines(
   maxLineBytes: number,
   onLine: (line: string) => boolean | void,
   stats: DecodeStats = { decoded: 0, decryptFailed: 0 },
-): Promise<{ ok: true } | { miss: string }> {
+): Promise<LineReadResult> {
   if (parts.length === 0) return { miss: "no_parts" };
-  const decoder = new TextDecoder("utf-8", { fatal: false });
   const lines = createLineFeeder(maxLineBytes, onLine);
   let end = 0;
   for (const part of parts) {
-    if (Number(part.object_bytes) > MAX_PART_STORED_BYTES) return { miss: "part_too_large" };
+    if (Number(part.object_bytes) > MAX_PART_STORED_BYTES || Number(part.plain_bytes) > MAX_SESSION_PART_PLAIN_BYTES) {
+      return { miss: "part_too_large" };
+    }
     if (Number(part.start_offset) !== end) return { miss: "gap" };
     let plain: Uint8Array;
     try {
@@ -1002,14 +1093,13 @@ async function streamSessionLines(
       }
       return { miss: err.kind === "missing" ? "missing_object" : "corrupt_part" };
     }
-    lines.feed(decoder.decode(plain, { stream: true }));
+    lines.feed(plain);
     end = Number(part.end_offset);
-    if (lines.stopped) return { ok: true };
+    if (lines.stopped) return { skippedRecords: lines.skippedRecords };
   }
   if (end !== committedBytes) return { miss: "incomplete" };
-  lines.feed(decoder.decode());
   lines.end();
-  return { ok: true };
+  return { skippedRecords: lines.skippedRecords };
 }
 
 /**
@@ -1080,6 +1170,8 @@ async function markPostCutoffSessions(
         project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
         status = EXCLUDED.status,
         error = EXCLUDED.error,
+        skipped_records = 0,
+        line_limit_bytes = 0,
         updated_at = now()
       RETURNING 1`) as unknown[];
     return res.length;
@@ -1101,7 +1193,7 @@ export async function ingestSessionArchiveBatch(
   opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs"> = {},
 ): Promise<HistoricalSessionPassResult> {
   const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
-  const maxLineBytes = Math.max(1024, opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES);
+  const maxLineBytes = Math.max(1024, Math.trunc(opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES));
   const maxBatchBytes = Math.max(1024, opts.maxBatchBytes ?? HISTORICAL_INGEST_MAX_BATCH_BYTES);
   const concurrency = Math.max(1, Math.min(8, Math.trunc(opts.concurrency ?? HISTORICAL_INGEST_CONCURRENCY)));
   const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
@@ -1120,12 +1212,15 @@ export async function ingestSessionArchiveBatch(
         s.file_id IS NULL
         OR s.generation <> f.generation
         OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+        OR (s.status = 'partial' AND s.line_limit_bytes < ${maxLineBytes})
+        OR (s.status = 'done' AND s.line_limit_bytes = 0 AND COALESCE(s.error, '') <> 'post_cutoff' AND f.committed_bytes > ${maxLineBytes})
         OR (s.error = 'no_identity' AND s.updated_at < now() - interval '1 day')
         OR (
           s.status = 'done'
           AND COALESCE(s.error, '') <> 'post_cutoff'
           AND s.project IS NULL
           AND s.attribution_version < ${HISTORICAL_SESSION_ATTRIBUTION_VERSION}
+          AND s.line_limit_bytes <= ${maxLineBytes}
         )
       )
       AND NOT EXISTS (
@@ -1153,7 +1248,8 @@ export async function ingestSessionArchiveBatch(
     committedBytes: number;
     /** Derived from the row (the `identity` column is NULL in production), spelled as `ais_transcript_file` spells it. */
     identity: string | null;
-    status: "done" | "skipped";
+    status: "done" | "partial" | "skipped";
+    skippedRecords?: number;
     error: string | null;
     project: string | null;
     events: HistoricalUsageEvent[];
@@ -1240,7 +1336,7 @@ export async function ingestSessionArchiveBatch(
           knownProjects,
           cutoffForProvider,
         });
-        let read: { ok: true } | { miss: string };
+        let read: LineReadResult;
         try {
           read = await streamSessionLines(partsByFile.get(file.id) ?? [], committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
             extractor.pushLine(line);
@@ -1254,6 +1350,11 @@ export async function ingestSessionArchiveBatch(
         }
         if ("miss" in read) {
           prepared.push({ file, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
+          continue;
+        }
+        if (read.skippedRecords > 0) {
+          // A missing record can change later event keys and project evidence, so nothing of this read is written.
+          prepared.push({ file, committedBytes, identity, status: "partial", error: "oversized_record", project: fallbackProject, events: [], skippedRecords: read.skippedRecords });
           continue;
         }
         let events = extractor.finish();
@@ -1292,8 +1393,8 @@ export async function ingestSessionArchiveBatch(
       changed += res.inserted + res.updated;
       if (res.minTs !== null && (minTs === null || res.minTs < minTs)) minTs = res.minTs;
       await tx`
-        INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, attribution_version, updated_at)
-        VALUES (${item.file.id}::bigint, ${item.file.kind}, ${item.identity}, ${item.file.session_ref}, ${item.file.generation}, ${item.committedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, ${HISTORICAL_SESSION_ATTRIBUTION_VERSION}, now())
+        INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, attribution_version, skipped_records, line_limit_bytes, updated_at)
+        VALUES (${item.file.id}::bigint, ${item.file.kind}, ${item.identity}, ${item.file.session_ref}, ${item.file.generation}, ${item.committedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, ${HISTORICAL_SESSION_ATTRIBUTION_VERSION}, ${item.skippedRecords ?? 0}, ${maxLineBytes}, now())
         ON CONFLICT (file_id) DO UPDATE SET
           tool = EXCLUDED.tool,
           identity = EXCLUDED.identity,
@@ -1305,7 +1406,14 @@ export async function ingestSessionArchiveBatch(
           status = EXCLUDED.status,
           error = EXCLUDED.error,
           attribution_version = EXCLUDED.attribution_version,
-          updated_at = now()`;
+          skipped_records = EXCLUDED.skipped_records,
+          line_limit_bytes = EXCLUDED.line_limit_bytes,
+          updated_at = now()
+        WHERE (EXCLUDED.generation, EXCLUDED.committed_bytes) > (gateway_usage_historical_session_state.generation, gateway_usage_historical_session_state.committed_bytes)
+          OR ((EXCLUDED.generation, EXCLUDED.committed_bytes) = (gateway_usage_historical_session_state.generation, gateway_usage_historical_session_state.committed_bytes)
+              AND (EXCLUDED.status <> 'partial' OR gateway_usage_historical_session_state.line_limit_bytes = 0
+                   OR (gateway_usage_historical_session_state.status <> 'done'
+                       AND EXCLUDED.line_limit_bytes >= gateway_usage_historical_session_state.line_limit_bytes)))`;
     }
     if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
@@ -1315,7 +1423,7 @@ export async function ingestSessionArchiveBatch(
     return { skipped: false as const, inserted, minTs };
   });
   if (commit.skipped) return { filesProcessed: 0, eventsInserted: 0, minTs: null, behind: true, skipped: true };
-  return { filesProcessed: prepared.length + bulkMarked, eventsInserted: commit.inserted, minTs: commit.minTs, behind, skipped: false };
+  return { filesProcessed: prepared.length + bulkMarked, ...partialReadStats(prepared), eventsInserted: commit.inserted, minTs: commit.minTs, behind, skipped: false };
 }
 
 /**
@@ -1328,7 +1436,7 @@ export async function ingestHistoricalUsageBatch(
   opts: HistoricalIngestOptions = {},
 ): Promise<HistoricalIngestResult> {
   const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
-  const maxLineBytes = Math.max(1024, opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES);
+  const maxLineBytes = Math.max(1024, Math.trunc(opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES));
   const maxBatchBytes = Math.max(1024, opts.maxBatchBytes ?? HISTORICAL_INGEST_MAX_BATCH_BYTES);
   const concurrency = Math.max(1, Math.min(8, Math.trunc(opts.concurrency ?? HISTORICAL_INGEST_CONCURRENCY)));
   const statementMs = opts.statementTimeoutMs ?? HISTORICAL_INGEST_STATEMENT_TIMEOUT_MS;
@@ -1351,8 +1459,15 @@ export async function ingestHistoricalUsageBatch(
   const sessionPassOpts = { maxFiles, maxLineBytes, maxBatchBytes, concurrency, statementTimeoutMs: statementMs, lockTimeoutMs: lockMs, objectTimeoutMs };
   const runSessionPass = async (): Promise<HistoricalSessionPassResult | undefined> =>
     opts.sessionsArchive ? ingestSessionArchiveBatch(sql, opts.sessionsArchive, loadCutoffs, sessionPassOpts) : undefined;
-  const sessionFields = (r: HistoricalSessionPassResult | undefined): { sessionFilesProcessed?: number } =>
-    r && r.filesProcessed > 0 ? { sessionFilesProcessed: r.filesProcessed } : {};
+  const sessionFields = (r: HistoricalSessionPassResult | undefined, prepared: readonly { skippedRecords?: number }[] = []) => {
+    const stats = partialReadStats(prepared);
+    const partialFiles = (stats.partialFiles ?? 0) + (r?.partialFiles ?? 0);
+    const skippedRecords = (stats.skippedRecords ?? 0) + (r?.skippedRecords ?? 0);
+    return {
+      ...(r && r.filesProcessed > 0 ? { sessionFilesProcessed: r.filesProcessed } : {}),
+      ...(partialFiles > 0 ? { partialFiles, skippedRecords } : {}),
+    };
+  };
   const earliest = (a: string | null, b: string | null): string | null => (a === null ? b : b === null || a < b ? a : b);
   const SKIPPED: HistoricalIngestResult = { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: true, skipped: true };
 
@@ -1362,9 +1477,15 @@ export async function ingestHistoricalUsageBatch(
     // Defer the host-history reconcile while session backlog remains, exactly as for transcripts.
     const historyPass = sessionPass?.behind
       ? { inserted: 0, minTs: null, skipped: false }
-      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
+      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
     if (historyPass.skipped) {
-      return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
+      return {
+        ...SKIPPED,
+        filesProcessed: sessionPass?.filesProcessed ?? 0,
+        eventsInserted: sessionPass?.eventsInserted ?? 0,
+        minInsertedTs: sessionPass?.minTs ?? null,
+        ...sessionFields(sessionPass),
+      };
     }
     return {
       filesProcessed: sessionPass?.filesProcessed ?? 0,
@@ -1389,6 +1510,8 @@ export async function ingestHistoricalUsageBatch(
         s.file_id IS NULL
         OR s.generation <> f.generation
         OR (s.shipped_bytes <> f.shipped_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+        OR (s.status = 'partial' AND s.line_limit_bytes < ${maxLineBytes})
+        OR (s.status = 'done' AND s.line_limit_bytes = 0 AND COALESCE(s.error, '') <> 'post_cutoff' AND f.shipped_bytes > ${maxLineBytes})
       )
     ORDER BY COALESCE(f.first_event_at, f.last_event_at, f.created_at) ASC, f.id ASC
     LIMIT ${maxFiles + 1}`) as CandidateFileRow[];
@@ -1400,9 +1523,15 @@ export async function ingestHistoricalUsageBatch(
     if (sessionPass?.skipped) return SKIPPED;
     const historyPass = sessionPass?.behind
       ? { inserted: 0, minTs: null, skipped: false }
-      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
+      : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
     if (historyPass.skipped) {
-      return { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: false, skipped: true };
+      return {
+        ...SKIPPED,
+        filesProcessed: sessionPass?.filesProcessed ?? 0,
+        eventsInserted: sessionPass?.eventsInserted ?? 0,
+        minInsertedTs: sessionPass?.minTs ?? null,
+        ...sessionFields(sessionPass),
+      };
     }
     const backfill = await backfillTranscriptDetectedProjects(sql, opts.archive, {
       maxFiles,
@@ -1429,7 +1558,8 @@ export async function ingestHistoricalUsageBatch(
   interface PreparedFile {
     file: CandidateFileRow;
     shippedBytes: number;
-    status: "done" | "skipped";
+    status: "done" | "partial" | "skipped";
+    skippedRecords?: number;
     error: string | null;
     project: string | null;
     events: HistoricalUsageEvent[];
@@ -1512,7 +1642,7 @@ export async function ingestHistoricalUsageBatch(
           cutoffForProvider,
         });
 
-        let read: { events: HistoricalUsageEvent[] } | { miss: string };
+        let read: { events: HistoricalUsageEvent[]; skippedRecords: number } | { miss: string };
         try {
           read = await streamTranscriptEvents(
             partsByFile.get(file.id) ?? [],
@@ -1535,7 +1665,12 @@ export async function ingestHistoricalUsageBatch(
         }
         const events = read.events;
         const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
-        prepared.push({ file, shippedBytes, status: "done", error: null, project, events });
+        prepared.push({
+          file, shippedBytes, project, events,
+          status: read.skippedRecords > 0 ? "partial" : "done",
+          error: read.skippedRecords > 0 ? "oversized_record" : null,
+          skippedRecords: read.skippedRecords,
+        });
       }
     };
 
@@ -1562,8 +1697,8 @@ export async function ingestHistoricalUsageBatch(
       changed += res.inserted + res.updated;
       if (res.minTs !== null && (minTs === null || res.minTs < minTs)) minTs = res.minTs;
       await tx`
-        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, updated_at)
-        VALUES (${item.file.id}::bigint, ${item.file.generation}, ${item.shippedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, now())
+        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, skipped_records, line_limit_bytes, updated_at)
+        VALUES (${item.file.id}::bigint, ${item.file.generation}, ${item.shippedBytes}, ${count}, ${item.project}, ${item.status}, ${item.error}, ${item.skippedRecords ?? 0}, ${maxLineBytes}, now())
         ON CONFLICT (file_id) DO UPDATE SET
           generation = EXCLUDED.generation,
           shipped_bytes = EXCLUDED.shipped_bytes,
@@ -1571,7 +1706,14 @@ export async function ingestHistoricalUsageBatch(
           project = COALESCE(EXCLUDED.project, gateway_usage_historical_file_state.project),
           status = EXCLUDED.status,
           error = EXCLUDED.error,
-          updated_at = now()`;
+          skipped_records = EXCLUDED.skipped_records,
+          line_limit_bytes = EXCLUDED.line_limit_bytes,
+          updated_at = now()
+        WHERE (EXCLUDED.generation, EXCLUDED.shipped_bytes) > (gateway_usage_historical_file_state.generation, gateway_usage_historical_file_state.shipped_bytes)
+          OR ((EXCLUDED.generation, EXCLUDED.shipped_bytes) = (gateway_usage_historical_file_state.generation, gateway_usage_historical_file_state.shipped_bytes)
+              AND (EXCLUDED.status <> 'partial' OR gateway_usage_historical_file_state.line_limit_bytes = 0
+                   OR (gateway_usage_historical_file_state.status <> 'done'
+                       AND EXCLUDED.line_limit_bytes >= gateway_usage_historical_file_state.line_limit_bytes)))`;
     }
     if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
@@ -1649,6 +1791,8 @@ export async function ingestHistoricalUsageBatch(
               project = COALESCE(EXCLUDED.project, gateway_usage_historical_file_state.project),
               status = EXCLUDED.status,
               error = EXCLUDED.error,
+              skipped_records = 0,
+              line_limit_bytes = 0,
               updated_at = now()
             RETURNING 1
           )
@@ -1678,7 +1822,7 @@ export async function ingestHistoricalUsageBatch(
   const deferHistory = behind || Boolean(sessionPass?.behind) || Boolean(sessionPass?.skipped);
   const historyPass = deferHistory
     ? { inserted: 0, minTs: null, skipped: false }
-    : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs);
+    : await reconcileHistoryPass(sql, getLiveCutoffs, getPoolLiveCutoffs, statementMs, lockMs, opts.loadBedrockIdentities);
   const backfill = deferHistory || historyPass.skipped
     ? { filesScanned: 0, projectsBackfilled: 0, minBackfilledTs: null, behind: false, skipped: false }
     : await backfillTranscriptDetectedProjects(sql, opts.archive, {
@@ -1698,7 +1842,7 @@ export async function ingestHistoricalUsageBatch(
     filesProcessed: prepared.length + commit.bulkMarked + (sessionPass?.filesProcessed ?? 0),
     eventsInserted: commit.inserted + (sessionPass?.eventsInserted ?? 0),
     historyEventsInserted: historyPass.inserted,
-    ...sessionFields(sessionPass),
+    ...sessionFields(sessionPass, prepared),
     ...(backfill.projectsBackfilled > 0 ? { detectedProjectsBackfilled: backfill.projectsBackfilled } : {}),
     minInsertedTs,
     behind: deferHistory || historyPass.skipped || backfill.behind || backfill.skipped,
