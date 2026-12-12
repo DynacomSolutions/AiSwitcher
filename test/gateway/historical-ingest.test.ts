@@ -8,6 +8,7 @@ import {
 } from "../../src/gateway/historical-ingest.ts";
 import {
   ARCHIVED_PROJECT_METADATA_VERSION,
+  codexCopyProof,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
 } from "../../src/gateway/historical-ingest-pg.ts";
@@ -3279,4 +3280,26 @@ describe("bedrockRegistryFingerprint", () => {
     expect(bedrockRegistryFingerprint([{ name: "one", aliases: ["a"] }, { name: "two" }])).not.toBe(a);
     expect(bedrockRegistryFingerprint([])).toMatch(/^v1:[0-9a-f]{64}$/);
   });
+});
+
+test("Codex archive proof compares exact plaintext across part boundaries", () => {
+  const bytes = Buffer.from("fixture one\nfixture two\n");
+  const range = (start: number, end: number): [number, number, string] =>
+    [start, end, sha256Hex(bytes.subarray(start, end))];
+  const whole = [range(0, bytes.length)];
+  const split = [range(0, 12), range(12, bytes.length)];
+  const gap = [range(0, 12), range(13, bytes.length)];
+  const proof = codexCopyProof([whole, split, gap]);
+  proof.feed(bytes.subarray(0, 7));
+  expect(proof.matches(whole)).toBe(false);
+  proof.feed(bytes.subarray(7));
+  expect(proof.matches(split)).toBe(true);
+  expect(proof.matches(whole)).toBe(true);
+  expect(proof.matches(gap)).toBe(false);
+  expect(proof.matches([range(0, 7), range(7, bytes.length)])).toBeUndefined();
+  const changed = codexCopyProof([split]);
+  changed.feed(Buffer.from("fixture one\nfixture xxx\n"));
+  expect(changed.matches(split)).toBe(false);
+  proof.feed(Buffer.from("extra"));
+  expect(proof.matches(whole)).toBe(false);
 });

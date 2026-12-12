@@ -346,6 +346,7 @@ if (!url && process.env.CI && !optOut) {
   async function setupCodexArchives(db: SQL, tokens: number, opts: {
     identity?: string;
     nativeRef?: string;
+    splitSession?: boolean;
     projectMeta?: Record<string, unknown>;
   } = {}) {
     const { identity: ageIdentity, recipient } = await makeKeys();
@@ -380,14 +381,22 @@ if (!url && process.env.CI && !optOut) {
       (node, root, rel_path, kind, origin, session_ref, committed_bytes, head_sha256)
       VALUES ('fixture-node', 'fixture-root', ${relative}, 'codex', 'fixture', ${opts.nativeRef ?? indexed.fields.sessionRef}, ${plain.length}, ${checksum})
       RETURNING id`;
-    await db`INSERT INTO ais_session_part
-      (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
-      VALUES (${session!.id}, 0, ${plain.length}, ${plain.length}, ${stored.length}, 3, ${checksum}, ${key})`;
+    const split = plain.indexOf(10) + 1;
+    const ranges = opts.splitSession ? [[0, split], [split, plain.length]] as const : [[0, plain.length]] as const;
+    for (const [start, end] of ranges) {
+      const bytes = plain.subarray(start, end);
+      const part = opts.splitSession ? (await sealPart(bytes, recipient)).stored : stored;
+      const partKey = opts.splitSession ? `synthetic-session-part-${start}` : key;
+      objects.objects.set(partKey, part);
+      await db`INSERT INTO ais_session_part
+        (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
+        VALUES (${session!.id}, ${start}, ${end}, ${bytes.length}, ${part.length}, ${bytes.toString().split("\n").length - 1}, ${sha(bytes)}, ${partKey})`;
+    }
     expect<unknown>(await db`SELECT session_ref FROM ais_session_file`).toEqual([{ session_ref: opts.nativeRef ?? codexId }]);
     const originals = () => db`
       SELECT t.session_id, t.rel_path, p.sha256, p.object_key, s.session_ref, q.plain_sha256
       FROM ais_transcript_file t JOIN ais_transcript_part p ON p.file_id = t.id
-      JOIN ais_session_file s ON s.rel_path = t.rel_path JOIN ais_session_part q ON q.file_id = s.id`;
+      JOIN ais_session_file s ON s.rel_path = t.rel_path JOIN ais_session_part q ON q.file_id = s.id ORDER BY p.start_offset, q.start_offset`;
     return {
       identity, originals, objects, stored, key, plain, recipient,
       transcript: { archive: { ageIdentity, objects: { get: (k: string) => objects.read(k) } } },
@@ -445,11 +454,11 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
-  for (const first of ["session", "transcript"] as const) {
-    test(`identical Codex archive bytes count once despite a mismatched header (${first} first)`, async () => {
+  for (const splitSession of [false, true]) for (const first of ["session", "transcript"] as const) {
+    test(`identical Codex archive bytes count once despite a mismatched header (${first} first, split=${splitSession})`, async () => {
       await withIngestTables(async (db) => {
         const nativeRef = "synthetic-native-id";
-        const files = await setupCodexArchives(db, 30, { nativeRef });
+        const files = await setupCodexArchives(db, 30, { nativeRef, splitSession });
         const originals = await files.originals();
         const second = first === "session" ? "transcript" : "session";
         expect((await ingestHistoricalUsageBatch(db, files[first])).eventsInserted).toBe(1);

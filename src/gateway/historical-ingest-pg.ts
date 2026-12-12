@@ -420,6 +420,7 @@ async function streamTranscriptLines(
   objectTimeoutMs: number,
   maxLineBytes: number,
   onLine: (line: string) => boolean | void,
+  proof?: CodexCopyProof,
 ): Promise<LineReadResult> {
   if (parts.length === 0) return { miss: "no_parts" };
   const lines = createLineFeeder(maxLineBytes, onLine);
@@ -444,6 +445,7 @@ async function streamTranscriptLines(
       throw err;
     });
     if (!plain) return { miss: "corrupt_part" };
+    proof?.feed(plain);
     lines.feed(plain);
     end = Number(part.end_offset);
     if (lines.stopped) return { skippedRecords: lines.skippedRecords };
@@ -461,12 +463,13 @@ async function streamTranscriptEvents(
   maxLineBytes: number,
   extractor: HistoricalTranscriptExtractor,
   tool: string,
+  proof?: CodexCopyProof,
 ): Promise<{ events: HistoricalUsageEvent[]; skippedRecords: number; codexHeader?: string | null } | { miss: string }> {
   let codexHeader: string | null | undefined;
   const res = await streamTranscriptLines(parts, shippedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
     if (tool === "codex" && codexHeader === undefined) codexHeader = parseMetaLine(line)?.id ?? null;
     extractor.pushLine(line);
-  });
+  }, proof);
   if ("miss" in res) return res;
   // A missing record can change subsequent event keys, model context or project evidence.
   return { events: res.skippedRecords === 0 ? extractor.finish() : [], skippedRecords: res.skippedRecords, codexHeader };
@@ -829,7 +832,71 @@ type PreparedArchive = {
   parts?: readonly (PartRow | SessionPartDbRow)[];
   events: HistoricalUsageEvent[];
   codexHeader?: string | null;
+  copyProof?: CodexCopyProof;
 };
+
+type CopyPart = [number, number, string];
+type CodexCopyProof = { feed: (bytes: Uint8Array) => void; matches: (parts: CopyPart[]) => boolean | undefined };
+
+// Hash the verified plaintext in the other archive's ranges, without retaining file contents.
+export function codexCopyProof(manifests: CopyPart[][]): CodexCopyProof {
+  const checks = new Map(manifests.map(parts => [JSON.stringify(parts), {
+    parts, index: 0, offset: 0, digest: createHash("sha256"), valid: true,
+  }]));
+  return {
+    feed(bytes) {
+      for (const check of checks.values()) {
+        let pos = 0;
+        while (check.valid && pos < bytes.length) {
+          const part = check.parts[check.index];
+          if (!part || part[0] > check.offset || part[1] <= check.offset) {
+            check.valid = false;
+            break;
+          }
+          const count = Math.min(bytes.length - pos, part[1] - check.offset);
+          check.digest.update(bytes.subarray(pos, pos + count));
+          pos += count;
+          check.offset += count;
+          if (check.offset === part[1]) {
+            check.valid = check.digest.digest("hex") === part[2] && part[0] === (check.parts[check.index - 1]?.[1] ?? 0);
+            check.index++;
+            check.digest = createHash("sha256");
+          }
+        }
+      }
+    },
+    matches(parts) {
+      const check = checks.get(JSON.stringify(parts));
+      return check && check.valid && check.index === parts.length && parts.length > 0;
+    },
+  };
+}
+
+async function codexPeers(sql: SQL, kind: ArchiveKind, ids: string[]) {
+  const session = kind === "session";
+  const source = session ? sql`s.id` : sql`t.id`;
+  const peer = session ? sql`SELECT p.start_offset, p.end_offset, p.sha256 AS hash FROM ais_transcript_part p WHERE p.file_id = t.id`
+    : sql`SELECT p.start_offset, p.end_offset, p.plain_sha256 AS hash FROM ais_session_part p WHERE p.file_id = s.id`;
+  return await sql`
+    SELECT ${source}::text AS source_id, t.identity AS transcript_identity, s.kind, s.identity, s.root, s.rel_path, s.pool, s.session_ref,
+      (SELECT jsonb_agg(jsonb_build_array(r.start_offset, r.end_offset, r.hash) ORDER BY r.start_offset)
+       FROM (${peer}) r) AS manifest
+    FROM ais_transcript_file t JOIN ais_session_file s ON s.node = t.node AND s.rel_path = t.rel_path
+    WHERE t.tool = 'codex' AND s.kind = 'codex' AND t.shipped_bytes = s.committed_bytes
+      AND ${source} = ANY(${ids}::bigint[])` as Array<Pick<SessionCandidateRow, "kind" | "identity" | "root" | "rel_path" | "pool" | "session_ref">
+        & { source_id: string; transcript_identity: string; manifest: CopyPart[] | null }>;
+}
+
+async function prepareCopyProofs(sql: SQL, kind: ArchiveKind, ids: string[]) {
+  const manifests = new Map<string, CopyPart[][]>();
+  if (ids.length) for (const peer of await codexPeers(sql, kind, ids)) {
+    if (!peer.manifest) continue;
+    const list = manifests.get(peer.source_id) ?? [];
+    list.push(peer.manifest);
+    manifests.set(peer.source_id, list);
+  }
+  return new Map(Array.from(manifests, ([id, list]) => [id, codexCopyProof(list)]));
+}
 
 // Scope exact plaintext manifests to the same Codex account and source file.
 async function reuseCopiedCodexKeys(tx: SQL, item: PreparedArchive, kind: ArchiveKind): Promise<void> {
@@ -838,20 +905,16 @@ async function reuseCopiedCodexKeys(tx: SQL, item: PreparedArchive, kind: Archiv
   if (!codexHeader || !sample?.sessionKey || sample.provider !== "codex" || sample.client !== "codex") return;
   if (kind === "session" && sample.sessionKey === codexHeader) return;
 
-  const sourceFile = kind === "session" ? tx`s.id = ${file.id}::bigint` : tx`t.id = ${file.id}::bigint`;
-  const copies = await tx`
-    SELECT s.kind, s.identity, s.root, s.rel_path, s.pool, s.session_ref
-    FROM ais_transcript_file t JOIN ais_session_file s ON s.node = t.node AND s.rel_path = t.rel_path
-    WHERE t.tool = 'codex' AND s.kind = 'codex' AND t.identity = ${sample.identity}
-      AND t.shipped_bytes = s.committed_bytes
-      AND ${sourceFile}
-      AND ARRAY(SELECT jsonb_build_array(p.start_offset, p.end_offset, p.sha256)
-        FROM ais_transcript_part p WHERE p.file_id = t.id ORDER BY p.start_offset)
-        = ARRAY(SELECT jsonb_build_array(p.start_offset, p.end_offset, p.plain_sha256)
-        FROM ais_session_part p WHERE p.file_id = s.id ORDER BY p.start_offset)` as Array<Pick<SessionCandidateRow, "kind" | "identity" | "root" | "rel_path" | "pool" | "session_ref">>;
-  const refs = new Set(copies.filter((copy) =>
-    deriveSessionIdentity({ kind: copy.kind, identity: copy.identity, root: copy.root, relPath: copy.rel_path, pool: copy.pool }) === sample.identity
-  ).map((copy) => copy.session_ref));
+  const copies = await codexPeers(tx, kind, [file.id]);
+  const refs = new Set<string>();
+  for (const copy of copies) {
+    if (copy.transcript_identity !== sample.identity || deriveSessionIdentity({
+      kind: copy.kind, identity: copy.identity, root: copy.root, relPath: copy.rel_path, pool: copy.pool,
+    }) !== sample.identity) continue;
+    const matches = copy.manifest && item.copyProof?.matches(copy.manifest);
+    if (matches == null) throw new ArchiveRepairDeferred("the Codex archive copy changed during the read", false);
+    if (matches) refs.add(copy.session_ref);
+  }
   if (refs.size === 0) return;
   if (refs.size > 1) throw new ArchiveRepairDeferred("the Codex archive copy has ambiguous native references", false);
   const alternate = kind === "session" ? codexHeader : refs.values().next().value;
@@ -1347,6 +1410,7 @@ async function streamSessionLines(
   maxLineBytes: number,
   onLine: (line: string) => boolean | void,
   stats: DecodeStats = { decoded: 0, decryptFailed: 0 },
+  proof?: CodexCopyProof,
 ): Promise<LineReadResult> {
   if (parts.length === 0) return { miss: "no_parts" };
   const lines = createLineFeeder(maxLineBytes, onLine);
@@ -1378,6 +1442,7 @@ async function streamSessionLines(
       }
       return { miss: err.kind === "missing" ? "missing_object" : "corrupt_part" };
     }
+    proof?.feed(plain);
     lines.feed(plain);
     end = Number(part.end_offset);
     if (lines.stopped) return { skippedRecords: lines.skippedRecords };
@@ -1566,10 +1631,11 @@ export async function ingestSessionArchiveBatch(
 
   if (toRead.length > 0) {
     const readFileIds = toRead.map((f) => f.id);
-    const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
+    const [knownProjects, sessionCutoffs, allParts, proofs] = await Promise.all([
       loadKnownProjects(sql),
       loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_ref).filter(Boolean))]),
       readSessionParts(sql, readFileIds),
+      prepareCopyProofs(sql, "session", toRead.filter(f => f.kind === "codex").map(f => f.id)),
     ]);
     const partsByFile = new Map<string, SessionPartDbRow[]>();
     for (const p of allParts) {
@@ -1616,7 +1682,7 @@ export async function ingestSessionArchiveBatch(
           read = await streamSessionLines(parts, committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
             if (file.kind === "codex" && codexHeader === undefined) codexHeader = parseMetaLine(line)?.id ?? null;
             extractor.pushLine(line);
-          }, decodeStats);
+          }, decodeStats, proofs.get(file.id));
         } catch (err) {
           if (err instanceof PartReadError && err.kind === "decrypt") throw err;
           transientErrors += 1;
@@ -1643,7 +1709,7 @@ export async function ingestSessionArchiveBatch(
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
           }
         }
-        prepared.push({ file, parts, committedBytes, identity, status: "done", error: null, project, events, codexHeader });
+        prepared.push({ file, parts, committedBytes, identity, status: "done", error: null, project, events, codexHeader, copyProof: proofs.get(file.id) });
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
@@ -1914,10 +1980,11 @@ async function ingestHistoricalUsageBatchInner(
 
   if (toRead.length > 0) {
     const readFileIds = toRead.map((f) => f.id);
-    const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
+    const [knownProjects, sessionCutoffs, allParts, proofs] = await Promise.all([
       loadKnownProjects(sql),
       loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_id).filter(Boolean))]),
       readTranscriptParts(sql, readFileIds),
+      prepareCopyProofs(sql, "transcript", toRead.filter(f => f.tool === "codex").map(f => f.id)),
     ]);
 
     const partsByFile = new Map<string, PartRow[]>();
@@ -1964,6 +2031,7 @@ async function ingestHistoricalUsageBatchInner(
             maxLineBytes,
             extractor,
             file.tool,
+            proofs.get(file.id),
           );
         } catch (err) {
           if (err instanceof SealError && err.kind === "decrypt") throw err;
@@ -1979,7 +2047,7 @@ async function ingestHistoricalUsageBatchInner(
         const events = read.events;
         const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
         prepared.push({
-          file, parts, shippedBytes, project, events, codexHeader: read.codexHeader,
+          file, parts, shippedBytes, project, events, codexHeader: read.codexHeader, copyProof: proofs.get(file.id),
           status: read.skippedRecords > 0 ? "partial" : "done",
           error: read.skippedRecords > 0 ? "oversized_record" : null,
           skippedRecords: read.skippedRecords,

@@ -3316,7 +3316,8 @@ Current project rollups and diagnostics count active rows.
   Check `blocked_accounts` in `gateway_usage_historical_history_state`. Mixed snapshot zones or a registry read failure stop publication.
 - Before publishing, both archive workers check the current file generation, part descriptors and ingest checkpoint under the ingest lock.
   A stale read leaves the ledger, host balance and checkpoints unchanged.
-- For duplicate Codex copies with different native and header references, both archives must match on node, path, account and the ordered plaintext part hashes.
+- For duplicate Codex copies with different native and header references, both archives must match on node, path, account and all plaintext bytes.
+  The reader hashes verified bytes at the other archive’s part boundaries. Publication checks the hashes again against the current part list.
   The importer reuses a matching ledger event and keeps its project. Time and token counts alone cannot establish a match.
 - Inspect `gateway_usage_history_repairs` and its audit entries by `repair_id`.
   From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
