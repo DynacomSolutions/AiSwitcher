@@ -78,6 +78,17 @@ export async function loadGatewayProjectsDiagnostics(deps: LoadGatewayToolsDeps 
   return { configured: true, diagnostics: body };
 }
 
+/** Read an on-demand page without entering the project polling cache. */
+export async function loadGatewayProjectSessions(params: URLSearchParams, deps: LoadGatewayToolsDeps = {}): Promise<Response> {
+  const got = await adminGet(`/usage/projects/sessions?${params}`, deps);
+  if (!got.configured || !got.res) {
+    const status = !got.configured || got.outdated ? 503 : got.status ?? 502;
+    const error = status === 400 ? "Invalid project session filters." : "Project session breakdown unavailable.";
+    return Response.json({ error }, { status, headers: { "cache-control": "no-store" } });
+  }
+  return new Response(got.res.body, { headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+
 /** One row as `GET /api/usage/projects` serves it. `path` is always empty: the ledger holds a repository label, never a folder. */
 export interface LedgerProjectApiRow {
   path: "";

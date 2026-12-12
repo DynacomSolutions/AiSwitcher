@@ -8,6 +8,8 @@ import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { TOOLS_ROLLUP_LOCK_KEY } from "../../src/gateway/tools-rollup-pg.ts";
 import { PROJECTS_ROLLUP_LOCK_KEY, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
+import { authoriseHistoricalWriter } from "../../src/gateway/historical-ledger-pg.ts";
+import type { HistoricalUsageEvent } from "../../src/gateway/historical-ingest.ts";
 import { insertEventsInTx, rewindProjectsState } from "../../src/gateway/historical-ingest-pg.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
@@ -1271,6 +1273,97 @@ if (!url && process.env.CI && !optOut) {
       await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
       expect((await s.usageProjectsDaily({}, ZONE))!.rows).toEqual([expect.objectContaining({ requests: 2, estCostUsd: 2, unpricedRequests: 1, project: "acme/widget" })]);
     });
+
+    test("project session slices preserve archive accounts, isolation, unknown sessions and active totals", async () => {
+      const store = await fresh();
+      const db = new SQL(url as string);
+      const project = "fixture-org/widget";
+      const identity = "fixture-first";
+      const switched = "fixture-second";
+      const unrelated = "fixture-third";
+      const ts = "2026-11-18T18:00:00.000Z"; // 19 November in the served zone.
+      const day = "2026-11-19";
+      const live = (account: string): UsageRow => ({
+        ...base, ts: at(1), identity: account, sessionKey: "swapped", project, inputTokens: 1, outputTokens: 2, estCostUsd: 1,
+      });
+      const archive = (account: string, sessionKey: string | null, extra: Partial<HistoricalUsageEvent> = {}): HistoricalUsageEvent => ({
+        ts, provider: "claude", client: "claude", identity: account, model: "fixture-model", sessionKey, project,
+        historicalKey: `tr:claude:${account}:${sessionKey}:event`,
+        inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4, estCostUsd: 1,
+        ...extra,
+      });
+      const canonical = archive(identity, "swapped");
+      const events = [
+        canonical, { ...canonical, historicalKey: canonical.historicalKey + "-second-turn" },
+        archive(switched, "swapped", { estCostUsd: null }),
+        archive(unrelated, "swapped"),
+        archive(identity, "independent"),
+        archive(identity, "swapped", { provider: "codex", client: "codex", historicalKey: "tr:codex:fixture-first:swapped:event" }),
+        archive(identity, "retired"),
+        archive(identity, "outside-window", { ts: "2026-11-18T16:59:59.999Z" }),
+        archive(identity, "other-repo", { project: "fixture-org/other" }),
+        archive(unrelated, "independent", { project: null }),
+        archive(identity, null, { client: "host-history", historicalKey: "hh:daily:claude:fixture-first:fixture-day", estCostUsd: 2 }),
+        archive(identity, null, { project: null, historicalKey: "hh:models:claude:fixture-first:fixture-day" }),
+      ];
+      const pagedProject = "fixture-org/paged";
+      const pagedEvents = Array.from({ length: 51 }, (_, index) =>
+        archive(identity, `page-session-${String(index).padStart(2, "0")}`, { project: pagedProject }));
+      try {
+        await store.appendUsage([live(identity), live(switched)]);
+        await db.begin(async (tx) => {
+          await authoriseHistoricalWriter(tx);
+          await insertEventsInTx(tx, [...events, ...pagedEvents]);
+          // A replay of the same ledger event from the other archive adds no request.
+          expect((await insertEventsInTx(tx, [canonical])).inserted).toBe(0);
+          await tx`UPDATE gateway_usage SET historical_active = false WHERE historical_key = 'tr:claude:fixture-first:retired:event'`;
+        });
+        await store.rollupProjectsDaily(ZONE, { now: NOW });
+        const filter = { project, from: day, to: day, zone: ZONE, offset: 0 };
+        const before = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`;
+        const found = (await store.usageProjectSessions(filter, "UTC"))!;
+        expect(found.zone).toBe(ZONE);
+        expect(found.slices.map(({ provider, sessionKey, identity, app, requests, projectVerified }) => [provider, sessionKey, identity, app, requests, projectVerified])).toEqual([
+          ["claude", "independent", identity, null, 1, true],
+          ["claude", "independent", unrelated, null, 1, false],
+          ["claude", "swapped", identity, "web", 2, true],
+          ["claude", "swapped", switched, "web", 1, true],
+          ["claude", "swapped", unrelated, null, 1, true],
+          ["codex", "swapped", identity, null, 1, true],
+        ]);
+        expect(found.slices.filter((slice) => slice.app === "web").map(({ accountCount, sessionTotal }) => [accountCount, sessionTotal.requests, sessionTotal.unpricedRequests]))
+          .toEqual([[2, 3, 1], [2, 3, 1]]);
+        expect(found.totals).toMatchObject({
+          sessions: { requests: 6, inputTokens: 60, outputTokens: 12, cacheReadTokens: 18, cacheWriteTokens: 24, unpricedRequests: 1, estCostUsd: 5 },
+          withoutSession: { requests: 1, estCostUsd: 2 },
+          unverifiedProject: { requests: 1, estCostUsd: 1 },
+          other: { requests: 2, estCostUsd: 2 },
+        });
+        const report = (await store.usageProjectsDaily({ from: day, to: day }, ZONE))!.rows.filter((row) => row.project === project);
+        for (const metric of ["requests", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "unpricedRequests", "estCostUsd"] as const) {
+          expect(Object.values(found.totals).reduce((sum, total) => sum + total[metric], 0)).toBe(report.reduce((sum, row) => sum + row[metric], 0));
+        }
+        const scoped = (await store.usageProjectSessions({ ...filter, provider: "claude", identity }, ZONE))!;
+        expect(scoped.slices.map((slice) => slice.sessionKey)).toEqual(["independent", "swapped"]);
+        expect(scoped.totals.sessions.requests).toBe(3);
+        const unattributed = (await store.usageProjectSessions({ ...filter, project: "" }, ZONE))!;
+        expect(unattributed.slices).toEqual([]);
+        expect(unattributed.totals.withoutSession.requests).toBe(1);
+        expect(await store.usageProjectSessions({ ...filter, zone: "UTC" }, ZONE)).toBeUndefined();
+        expect(await store.usageProjectSessions(filter, ZONE)).toEqual(found);
+        const firstPage = (await store.usageProjectSessions({ ...filter, project: pagedProject }, ZONE))!;
+        expect(firstPage.slices).toHaveLength(50);
+        expect(firstPage.nextOffset).toBe(50);
+        const nextPage = (await store.usageProjectSessions({ ...filter, project: pagedProject, offset: firstPage.nextOffset! }, ZONE))!;
+        expect(nextPage.slices.map((slice) => slice.sessionKey)).toEqual(["page-session-50"]);
+        expect(nextPage.nextOffset).toBeNull();
+        expect(nextPage.totals).toEqual(firstPage.totals);
+        expect(nextPage.totals.sessions.requests).toBe(51);
+        expect<unknown>(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`).toEqual(before);
+      } finally {
+        await db.close();
+      }
+    }, 30_000);
 
     test("a pass that loses the lock reports skipped and runs again; a late row inside the trailing window is picked up", async () => {
       const s = await fresh();

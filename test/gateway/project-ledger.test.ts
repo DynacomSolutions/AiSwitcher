@@ -105,6 +105,16 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect(byClient.rows.find((r) => r.project === "acme/other")!.client).toBe("codex_exec");
   });
 
+  test("project session drilldown requires a bounded window, a zone and an explicit project", async () => {
+    const { call } = await admin([]);
+    const base = "/usage/projects/sessions?from=2026-11-20&to=2026-11-21&zone=UTC";
+    expect((await call(base)).status).toBe(400);
+    expect((await call(`${base}&project=&offset=-1`)).status).toBe(400);
+    expect((await call(base.replace("2026-11-20", "2024-11-20") + "&project=")).status).toBe(400);
+    expect((await call(base.replace("zone=UTC", "zone=fixture-zone") + "&project=")).status).toBe(400);
+    expect((await call(`${base}&project=`)).status).toBe(503);
+  });
+
   test("filters, bad queries and the empty ledger", async () => {
     const { call } = await admin([row("2026-11-21T10:00:00.000Z", { project: "acme/widget" }), row("2026-11-21T10:00:00.000Z", { project: "acme/x", provider: "codex" })]);
     const only = (await (await call("/usage/projects/daily?provider=codex&from=2026-11-21&to=2026-11-21")).json()) as { rows: Array<Record<string, any>> };

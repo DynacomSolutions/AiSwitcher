@@ -66,7 +66,7 @@ export function mapGatewayToolsDaily(json: unknown): ToolsDailyView | undefined 
   return { ...rev, rows, truncated: body.truncated === true, truncatedBefore: typeof body.truncatedBefore === "string" ? body.truncatedBefore : null };
 }
 
-export async function adminGet(path: string, deps: LoadGatewayToolsDeps): Promise<{ configured: false } | { configured: true; res?: Response; error?: string; outdated?: true; notRun?: true }> {
+export async function adminGet(path: string, deps: LoadGatewayToolsDeps): Promise<{ configured: false } | { configured: true; res?: Response; status?: number; error?: string; outdated?: true; notRun?: true }> {
   const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
   const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false };
@@ -76,7 +76,7 @@ export async function adminGet(path: string, deps: LoadGatewayToolsDeps): Promis
     if (res.status === 404) return { configured: true, error: OUTDATED_MESSAGE, outdated: true };
     // A 503 means "not run yet" only when the body says so (code `rollup_not_run`). Any other 503 is a failure, never an empty answer.
     if (res.status === 503 && ((await res.json().catch(() => undefined)) as { code?: unknown } | undefined)?.code === "rollup_not_run") return { configured: true, error: "the gateway tool rollup has not run yet", notRun: true };
-    return { configured: true, error: `admin answered ${res.status}` };
+    return { configured: true, status: res.status, error: `admin answered ${res.status}` };
   } catch {
     return { configured: true, error: "admin unreachable" };
   }

@@ -3,7 +3,7 @@ import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, isRepoScopedProjectKey, labelFromCwd, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
-import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
+import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision, ProjectSessionsFilter, ProjectSessionsView, ProjectSessionAmounts } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
 /**
@@ -81,14 +81,12 @@ export function projectLabelFromSession(project: string | null | undefined, cwd?
  * Each pair does one index lookup on `ais_session_file_session_generation (kind, session_ref, generation)` and normalises `project` or `cwd`
  * to the same lower-case 2-to-3 segment shape as `validProjectLabel`. `top` keeps the busiest projects of each provider, account and day.
  */
-export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_daily
-  (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
-WITH raw_base AS (
+const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
   SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(app, '') AS app, COALESCE(client, '') AS client,
          CASE WHEN project ~* '/(\\.base|\\.worktrees|node_modules(\\..*)?|\\.git|\\.gitignore)$' OR project ~* '(^|/)creating-and-managing-repositories(/|$)' OR project ~ '^[^/]*\\.[^/]*/' THEN NULL ELSE NULLIF(regexp_replace(project, '([^/])\\.git$', '\\1', 'i'), '') END AS project,
          NULLIF(session_key, '') AS session_key,
          COALESCE(historical_key, '') AS historical_key,
-         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
+         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts, status, route_kind
   FROM gateway_usage
   WHERE historical_active AND ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
     AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
@@ -155,7 +153,7 @@ WITH raw_base AS (
     x.provider, x.identity, x.bucket, x.day, x.project
   FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, day date, project text)
 ), resolved_primary AS (
-  SELECT r.day, r.provider, r.identity, r.app, r.client, r.session_key,
+  SELECT r.day, r.provider, r.identity, r.app, r.client, r.session_key, r.historical_key, r.status, r.route_kind, r.project AS stored_project,
          (ks.session_key IS NOT NULL) AS is_known_session,
          COALESCE(r.project, sp.project, ap.project, lsp.project) AS exact_project,
          COALESCE(
@@ -192,7 +190,7 @@ WITH raw_base AS (
   GROUP BY day, provider, app
   HAVING count(DISTINCT exact_project) = 1
 ), base AS (
-  SELECT rp.day, rp.provider, rp.identity, rp.client,
+  SELECT rp.day, rp.provider, rp.identity, rp.client, rp.app, rp.session_key, rp.historical_key, rp.status, rp.route_kind, rp.stored_project,
          COALESCE(
            rp.project,
            CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN COALESCE(aidp.project, adp.project) ELSE NULL END,
@@ -207,14 +205,23 @@ WITH raw_base AS (
     SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
     FROM base WHERE project <> '' GROUP BY day, provider, identity, project
   ) ranked WHERE rn <= $4::int
-)
-SELECT $1::text, b.day, b.provider, b.identity, b.client, COALESCE(t.project, ''),
-  COUNT(*), COALESCE(SUM(b.input_tokens), 0), COALESCE(SUM(b.output_tokens), 0), COALESCE(SUM(b.cache_read_tokens), 0), COALESCE(SUM(b.cache_write_tokens), 0),
-  COALESCE(SUM(b.est_cost_usd), 0),
-  COUNT(*) FILTER (WHERE b.est_cost_usd IS NULL AND (COALESCE(b.input_tokens, 0) + COALESCE(b.output_tokens, 0) + COALESCE(b.cache_read_tokens, 0) + COALESCE(b.cache_write_tokens, 0)) > 0),
-  MAX(b.ts)
-FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
-GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`;
+), classified AS (
+  SELECT b.*, COALESCE(t.project, '') AS report_project
+  FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
+)`;
+
+const PROJECT_AMOUNTS_SQL = `COUNT(*) AS requests,
+  COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
+  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+  COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
+  COUNT(*) FILTER (WHERE est_cost_usd IS NULL AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0) AS unpriced_requests`;
+
+export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_daily
+  (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
+${PROJECT_ATTRIBUTION_SQL}
+SELECT $1::text, day, provider, identity, client, report_project, ${PROJECT_AMOUNTS_SQL}, MAX(ts)
+FROM classified
+GROUP BY day, provider, identity, client, report_project`;
 
 interface ArchiveRow { provider: string; session_key: string; project_key: string }
 interface BucketRow { provider: string; identity: string; bucket: Date | string; day: string; day_start: Date | string; day_end: Date | string }
@@ -569,4 +576,107 @@ export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, z
       lastTs: r.last_ts instanceof Date ? r.last_ts.toISOString() : r.last_ts === null || r.last_ts === undefined ? null : new Date(String(r.last_ts)).toISOString(),
     })),
   };
+}
+
+const PROJECT_SESSION_PAGE_SIZE = 50;
+
+/**
+ * Use the same project classification and billable amounts as the daily report. Historical IDs
+ * are local to a provider, client and account unless the gateway ties those accounts to the same
+ * app and session in this project. A conflicting app or stored project prevents that link.
+ */
+const PROJECT_SESSIONS_SQL = `${PROJECT_ATTRIBUTION_SQL},
+live_anchors AS (
+  SELECT provider, identity, session_key,
+    regexp_replace(client, '[-_](cli|exec)$', '') AS native_client,
+    min(app) AS app
+  FROM classified
+  WHERE stored_project IS NOT NULL AND historical_key = '' AND app <> '' AND app <> 'historical-ingest'
+    AND status = 'ok' AND identity NOT IN ('', '-') AND session_key IS NOT NULL
+    AND (route_kind IS NULL OR route_kind = 'model') AND $7 <> ''
+  GROUP BY provider, identity, session_key, regexp_replace(client, '[-_](cli|exec)$', '')
+  HAVING COUNT(DISTINCT app) = 1 AND COUNT(DISTINCT stored_project) = 1 AND min(stored_project) = $7
+), selected AS (
+  SELECT b.*, CASE
+    WHEN b.historical_key = '' AND b.app <> 'historical-ingest' THEN 'other'
+    WHEN b.session_key IS NULL OR b.historical_key LIKE 'hh:%' THEN 'without_session'
+    WHEN b.stored_project IS NULL AND b.report_project <> '' THEN 'unverified_project'
+    ELSE 'sessions'
+  END AS category
+  FROM classified b
+  WHERE b.report_project = $7 AND ($8::text IS NULL OR b.provider = $8) AND ($9::text IS NULL OR b.identity = $9)
+), slices AS (
+  SELECT b.provider, b.client, b.session_key, b.identity, a.app AS session_app,
+    CASE WHEN a.app IS NULL THEN b.identity ELSE '' END AS account_scope,
+    b.category = 'sessions' AS project_verified,
+    ${PROJECT_AMOUNTS_SQL}
+  FROM selected b
+  LEFT JOIN live_anchors a ON a.provider = b.provider AND a.identity = b.identity
+    AND a.session_key = b.session_key AND a.native_client = b.client AND b.stored_project = $7
+  WHERE b.category IN ('sessions', 'unverified_project')
+  GROUP BY b.provider, b.client, b.session_key, b.identity, a.app, b.category
+), page AS (
+  SELECT *, COUNT(*) OVER session_group AS account_count,
+    SUM(requests) OVER session_group AS session_requests,
+    SUM(input_tokens) OVER session_group AS session_input_tokens,
+    SUM(output_tokens) OVER session_group AS session_output_tokens,
+    SUM(cache_read_tokens) OVER session_group AS session_cache_read_tokens,
+    SUM(cache_write_tokens) OVER session_group AS session_cache_write_tokens,
+    SUM(est_cost_usd) OVER session_group AS session_est_cost_usd,
+    SUM(unpriced_requests) OVER session_group AS session_unpriced_requests
+  FROM slices
+  WINDOW session_group AS (PARTITION BY provider, client, session_key, session_app, account_scope, project_verified)
+  ORDER BY provider, client, session_key, session_app NULLS LAST, account_scope, project_verified DESC, identity
+  LIMIT ${PROJECT_SESSION_PAGE_SIZE + 1} OFFSET $10
+), totals AS (
+  SELECT category, ${PROJECT_AMOUNTS_SQL} FROM selected GROUP BY category
+)
+SELECT
+  (SELECT jsonb_agg(to_jsonb(p) ORDER BY provider, client, session_key, session_app NULLS LAST, account_scope, project_verified DESC, identity) FROM page p) AS slices,
+  (SELECT jsonb_object_agg(category, to_jsonb(t)) FROM totals t) AS totals`;
+
+function readProjectAmounts(row?: Record<string, unknown>, prefix = ""): ProjectSessionAmounts {
+  const read = (name: string) => num(row?.[prefix + name]);
+  return {
+    requests: read("requests"), inputTokens: read("input_tokens"), outputTokens: read("output_tokens"),
+    cacheReadTokens: read("cache_read_tokens"), cacheWriteTokens: read("cache_write_tokens"),
+    estCostUsd: read("est_cost_usd"), unpricedRequests: read("unpriced_requests"),
+  };
+}
+
+export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilter, zone: string): Promise<ProjectSessionsView | undefined> {
+  return await sql.begin(async (tx) => {
+    await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    await tx.unsafe(`SET LOCAL statement_timeout = ${PROJECTS_READ_TIMEOUT_MS}`);
+    await tx`SELECT CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL
+      THEN set_config('transaction_timeout', ${String(PROJECTS_READ_TIMEOUT_MS)}, true) END`;
+    const state = await servedState(tx, zone);
+    if (!state) return undefined;
+    const from = filter.from;
+    const to = addDays(filter.to, 1);
+    // Use the zone in the project report. It can be the previous zone during a rebuild.
+    if (state.zone !== filter.zone) return undefined;
+    const archive = await archiveProjects(tx, state.zone, from, to, sql);
+    const [found] = await tx.unsafe(PROJECT_SESSIONS_SQL, [
+      state.zone, from, to, PROJECTS_PER_IDENTITY_DAY_MAX, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour),
+      filter.project, filter.provider ?? null, filter.identity ?? null, filter.offset,
+    ]) as Array<{ slices: Array<Record<string, unknown>> | null; totals: Record<string, Record<string, unknown>> | null }>;
+    const slices = found?.slices ?? [];
+    return {
+      project: filter.project, from: filter.from, to: filter.to, zone: state.zone, estimate: true,
+      slices: slices.slice(0, PROJECT_SESSION_PAGE_SIZE).map((row) => ({
+        provider: String(row.provider), client: String(row.client), sessionKey: String(row.session_key),
+        identity: String(row.identity), projectVerified: row.project_verified === true, app: typeof row.session_app === "string" ? row.session_app : null,
+        accountCount: num(row.account_count), sessionTotal: readProjectAmounts(row, "session_"),
+        ...readProjectAmounts(row),
+      })),
+      nextOffset: slices.length > PROJECT_SESSION_PAGE_SIZE ? filter.offset + PROJECT_SESSION_PAGE_SIZE : null,
+      totals: {
+        sessions: readProjectAmounts(found?.totals?.sessions),
+        withoutSession: readProjectAmounts(found?.totals?.without_session),
+        unverifiedProject: readProjectAmounts(found?.totals?.unverified_project),
+        other: readProjectAmounts(found?.totals?.other),
+      },
+    };
+  });
 }

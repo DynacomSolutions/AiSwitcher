@@ -8,7 +8,7 @@ import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
-import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
+import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -101,6 +101,7 @@ export interface GatewayStore {
   /** Prices stored rows that have tokens and no cost, a bounded part per call (cost-backfill-pg.ts). The memory store has nothing to do. */
   backfillCosts(opts?: { wide?: boolean; now?: Date; ready?: () => boolean }): Promise<CostBackfillSummary>;
   /** The daily project rollup rows, or undefined when the rollup has never run. */
+  usageProjectSessions(filter: ProjectSessionsFilter, zone: string): Promise<ProjectSessionsView | undefined>;
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
   /** Read-only counts that show where unattributed usage comes from. Undefined when the store has no database (the memory store). */
   usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined>;
@@ -611,6 +612,8 @@ export class MemoryGatewayStore implements GatewayStore {
   async usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {
     return undefined;
   }
+
+  async usageProjectSessions(): Promise<undefined> { return undefined; }
 
   async usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ProjectsDailyView | undefined> {
     const hasBillableUsage = (r: UsageRow): boolean =>

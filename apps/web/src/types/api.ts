@@ -854,6 +854,8 @@ export interface UsageProjectsResponse {
   pending?: boolean;
   /** `gateway-ledger` on a cluster console, `file` on a host install (absent on an old console). */
   source?: "gateway-ledger" | "file";
+  /** Ledger only: the time zone used for the report days. */
+  zone?: string;
   /** Ledger only: a full pass of the rollup reached today. */
   complete?: boolean;
   /** Ledger only: first day with a reported project, or null when none yet. */

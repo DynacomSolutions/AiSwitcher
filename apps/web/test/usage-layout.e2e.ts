@@ -107,7 +107,48 @@ const PROJECT_LABELS = Array.from({ length: 30 }, (_, i) => `synthetic-org-${i %
 /** legacy: 30 labelled rows (first block). live: the live console, one unlabelled row and no project data start. many: 20 labelled rows. */
 type Shape = "legacy" | "live" | "many" | "long";
 let shape: Shape = "legacy";
-function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; projectDataFrom?: string; truncatedBefore?: string } {
+const SESSION_PROJECT = "synthetic-org/session-report";
+let projectSessionsFixture = false;
+const sessionQueries: URLSearchParams[] = [];
+
+function fixtureAmounts(requests: number, estCostUsd: number, unpricedRequests = 0) {
+  return { requests, estCostUsd, unpricedRequests, inputTokens: requests * 10, outputTokens: requests * 2, cacheReadTokens: requests * 3, cacheWriteTokens: requests };
+}
+
+function sessionFixture(params: URLSearchParams) {
+  const unattributed = params.get("project") === "";
+  const offset = Number(params.get("offset"));
+  const slice = (sessionKey: string, identity: string, app: string | null, requests: number, cost: number, unpriced = 0) => ({
+    provider: "claude", client: "claude", sessionKey, identity, app, projectVerified: true, accountCount: app ? 2 : 1,
+    sessionTotal: app ? fixtureAmounts(3, 2, 1) : fixtureAmounts(requests, cost, unpriced),
+    ...fixtureAmounts(requests, cost, unpriced),
+  });
+  return {
+    slices: unattributed ? [] : offset > 0
+      ? [slice("synthetic-session-next", "fixture-account-a", null, 1, 0.25)]
+      : [
+        slice("synthetic-session-independent", "fixture-account-a", null, 1, 1),
+        slice("synthetic-session-swapped", "fixture-account-a", "fixture-gateway-app", 2, 2),
+        slice("synthetic-session-swapped", "fixture-account-b", "fixture-gateway-app", 1, 0, 1),
+        slice("synthetic-session-swapped", "fixture-account-c", null, 1, 1),
+      ],
+    nextOffset: unattributed || offset > 0 ? null : 50,
+    totals: {
+      sessions: unattributed ? fixtureAmounts(0, 0) : fixtureAmounts(6, 4.25, 1),
+      withoutSession: unattributed ? fixtureAmounts(1, 3) : fixtureAmounts(1, 2),
+      unverifiedProject: fixtureAmounts(0, 0), other: fixtureAmounts(0, 0),
+    },
+  };
+}
+
+function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; zone?: string; projectDataFrom?: string; truncatedBefore?: string } {
+  if (projectSessionsFixture) {
+    const row = (project: string, requests: number, cost: number, unpriced = 0): UsageProjectRow => ({
+      path: "", source: "ledger", project, provider: "claude", identity: "fixture-account-a", tool: "", date: dayKey(0),
+      cost, messages: requests, input: requests * 10, output: requests * 2, cacheRead: requests * 3, cacheWrite: requests, lastMs: NOW, unpriced,
+    });
+    return { rows: [row(SESSION_PROJECT, 7, 6.25, 1), row("", 1, 3)], generatedAt: iso(0), source: "gateway-ledger", complete: true, zone: "Asia/Bangkok" };
+  }
   if (shape === "long") {
     // The live shape that broke the reserved height: one unlabelled row (the 573 ledger rows folded into it), a catching-up rollup, a cut-off date and unpriced requests, so the note and the "Covers" line wrap to the most lines on a phone.
     const row = { path: "", project: "", source: "ledger", provider: "anthropic", identity: IDENTITIES[0]!.name, tool: "claude", date: dayKey(0), cost: 123_456.78, input: 90_000, output: 4_000, cacheRead: 0, cacheWrite: 0, messages: 40, lastMs: NOW - 3_600_000, unpriced: 1_234_567 } as UsageProjectRow;
@@ -193,6 +234,10 @@ function body(path: string): unknown {
 async function serve(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (seriesUnavailable && url.pathname === "/api/usage/series") return json({ error: "synthetic failure" }, 503);
+  if (projectSessionsFixture && url.pathname === "/api/usage/projects/sessions") {
+    sessionQueries.push(url.searchParams);
+    return json(sessionFixture(url.searchParams));
+  }
   const doc = body(url.pathname);
   if (doc !== undefined) {
     await sleep(DELAYS[url.pathname] ?? 0);
@@ -312,6 +357,60 @@ const ROUTES: { path: string; needs: string[] }[] = [
 ];
 
 describe("Usage comparisons", () => {
+  test("Projects opens imported session and account pages on demand at desktop and phone widths", async () => {
+    const browser = await playwright.chromium.connectOverCDP(browserEndpoint);
+    projectSessionsFixture = true;
+    try {
+      for (const width of [1440, 390]) {
+        const mobile = width === 390;
+        const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 1080 }, isMobile: mobile, hasTouch: mobile });
+        try {
+          sessionQueries.length = 0;
+          const projects = await context.newPage();
+          await projects.goto(`${base}/usage/projects?provider=anthropic&since=30`);
+          const trigger = projects.getByRole("button", { name: SESSION_PROJECT });
+          await trigger.waitFor();
+          expect(sessionQueries).toHaveLength(0);
+          await trigger.click();
+          const panel = projects.getByRole("dialog", { name: SESSION_PROJECT });
+          await panel.getByText("fixture-account-b", { exact: true }).waitFor();
+          expect(await panel.getByText("synthetic-session-swapped", { exact: true }).count()).toBe(2);
+          expect(await panel.getByText("fixture-account-a", { exact: true }).count()).toBe(2);
+          expect(await panel.innerText()).toContain("Imported without a session ID");
+          expect(await panel.innerText()).toContain("Session total · 2 accounts");
+          expect(await panel.innerText()).toContain("$6.25 est.");
+          expect(await panel.innerText()).not.toContain("Project report minus current ledger");
+          expect(Object.fromEntries(sessionQueries[0]!)).toMatchObject({
+            project: SESSION_PROJECT, provider: "claude", offset: "0", zone: "Asia/Bangkok", from: dayKey(29), to: dayKey(0),
+          });
+          expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+          if (evidence) {
+            await projects.screenshot({ path: join(evidence, `project-sessions-${width}.png`) });
+            if (mobile) {
+              await panel.getByText("fixture-account-c", { exact: true }).scrollIntoViewIfNeeded();
+              await projects.screenshot({ path: join(evidence, "project-sessions-390-accounts.png") });
+            }
+          }
+          await panel.getByRole("button", { name: "Next accounts" }).click();
+          await panel.getByText("synthetic-session-next", { exact: true }).waitFor();
+          expect(sessionQueries.at(-1)?.get("offset")).toBe("50");
+          await panel.getByRole("button", { name: "Close" }).click();
+          await projects.getByRole("button", { name: "(no project reported)" }).click();
+          const blank = projects.getByRole("dialog", { name: "(no project reported)" });
+          await blank.getByText("No imported session slices in this range.").waitFor();
+          expect(await blank.innerText()).toContain("$3.00 est.");
+          expect(sessionQueries.at(-1)?.get("project")).toBe("");
+          if (evidence && mobile) await projects.screenshot({ path: join(evidence, "project-sessions-unattributed-390.png") });
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      projectSessionsFixture = false;
+      await browser.close();
+    }
+  }, 45_000);
+
   test("Overview fits the SubQ counter note on mobile and desktop", async () => {
     const browser = await playwright.chromium.connectOverCDP(browserEndpoint);
     showCounterEvidence = true;

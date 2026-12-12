@@ -1596,6 +1596,26 @@ project rollup that the gateway pod keeps in the database (`gateway_usage_projec
 
 `project` is `org/repo` (2 to 3 segments, lower case) as the wrapper reported it in the request header `X-AIS-Project`, or `""` when the request reported none or when the account had more than 200 projects that day (the busiest 200 stay).
 
+### Project session spend
+
+`GET /usage/projects/sessions` on the gateway admin API is also available at `GET /api/usage/projects/sessions` on the console.
+The request needs `project`, `zone`, and inclusive `from` and `to` days, with a maximum span of 367 days.
+Use an empty `project` for unattributed usage and the `zone` from the project report.
+Optional `provider` and `identity` filters match the project report.
+The default `offset` is zero. Use `nextOffset` for the next page of up to 50 account slices.
+
+Each slice gives the provider, client, native session ID, account, request count, four token counts, estimated USD and unpriced request count.
+The session total and account count cover the complete filtered window, even when some accounts are on another page.
+An `app` names corroborating gateway traffic from that account in the same provider, client, project and session.
+Without this evidence the session reference stays scoped to the account.
+`projectVerified: false` marks a project inferred by the report that the import did not name.
+
+The four `totals` entries cover the complete filtered window on every page.
+`sessions`, `withoutSession` and `unverifiedProject` sum to the imported total. Adding `other` gives the current ledger total.
+Each entry includes the same amount fields as a slice. A request without a price adds to the unpriced count when it carries tokens.
+The console compares the current ledger total with the project rollup and displays any difference.
+A 503 indicates that the read is unavailable or the served report uses a different time zone.
+
 ### Daily tool rollup (gateway admin API)
 
 `GET /usage/tools/daily?from=&to=&app=&provider=&identity=` on the gateway admin API (same bearer token as its siblings). It reads

@@ -97,6 +97,7 @@ function fixture() {
     "/usage/tools/revision": revision,
     "/usage/tools/daily": { ...revision, rows: [{ ...row, day, kind: "conversation", name: "conversation" }] },
     "/usage/projects/daily": { ...revision, rows: [{ ...row, day, project: "example/sample", client: "claude" }] },
+    "/usage/projects/sessions": { slices: [], nextOffset: null },
     "/usage/sessions": { sessions: [] },
   };
   const calls: Array<{ url: URL; method: string }> = [];
@@ -216,6 +217,20 @@ test("HA usage carries gateway costs, uses one zone and resolves series selector
   expect((await getJson(server, "/api/usage/projects")).source).toBe("gateway-ledger");
   expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/models/daily"))
     .every(({ url }) => url.searchParams.get("tz") === revision.zone)).toBe(true);
+});
+
+test("HA project session drilldown forwards the unattributed project and report filters", async () => {
+  const fake = fixture();
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const result = await server.request("/api/usage/projects/sessions?project=&from=2026-12-01&to=2026-12-02&provider=claude&identity=fixture-account&zone=Asia%2FBangkok&offset=50", { headers });
+  expect(result.status).toBe(200);
+  expect(result.headers.get("cache-control")).toBe("no-store");
+  expect(await result.json()).toEqual({ slices: [], nextOffset: null });
+  const call = fake.calls.find(({ url }) => url.pathname.endsWith("/usage/projects/sessions"));
+  expect(Object.fromEntries(call!.url.searchParams)).toEqual({
+    project: "", from: "2026-12-01", to: "2026-12-02", provider: "claude",
+    identity: "fixture-account", zone: "Asia/Bangkok", offset: "50",
+  });
 });
 
 // The fixture must not depend on the real clock: the ledger series compares `rolledThrough` (a day) with today.

@@ -1120,6 +1120,29 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json({ ...view, ...(by === "client" ? { by: "client" } : {}), estimate: true });
   });
 
+  // On-demand imported session slices for one project, using the dates and zone of the project report.
+  hono.get("/usage/projects/sessions", async (c) => {
+    const project = c.req.query("project");
+    const from = c.req.query("from");
+    const to = c.req.query("to");
+    const zone = c.req.query("zone");
+    const provider = c.req.query("provider");
+    const identity = c.req.query("identity");
+    const offset = c.req.query("offset") ?? "0";
+    const validText = (value: string) => value.length <= 320 && !/[\u0000-\u001f\u007f]/u.test(value);
+    if (project === undefined || !validText(project)) return err(400, "project is required (empty selects unattributed usage)");
+    if (!from || !to || !validDay(from) || !validDay(to) || from > to || Date.parse(to) - Date.parse(from) > 366 * 86_400_000) {
+      return err(400, "from and to must be inclusive dates spanning at most 367 days");
+    }
+    if (!zone || (!TOKSCALE_TIME_ZONE_NAMES.has(zone) && zone !== "UTC")) return err(400, "zone must be an IANA time zone name");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    if (identity !== undefined && (!identity || !validText(identity))) return err(400, "invalid identity");
+    if (!/^\d{1,10}$/u.test(offset) || Number(offset) > 2_147_483_647) return err(400, "invalid offset");
+    const view = await store.usageProjectSessions({ project, from, to, zone, provider, identity, offset: Number(offset) }, deps.toolsZone ?? "UTC");
+    if (!view) return err(503, "session breakdown unavailable for this project report");
+    return c.json(view, 200, { "cache-control": "no-store" });
+  });
+
   // Read-only counts of unattributed usage (no project names, no secrets). 503 when the store has no database.
   hono.get("/usage/projects/diagnostics", async (c) => {
     const view = await store.usageProjectsDiagnostics();

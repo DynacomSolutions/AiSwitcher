@@ -71,7 +71,7 @@ import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from ".
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
-import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, loadGatewayProjectsDiagnostics, type GatewayProjectsDiagnosticsResult, type GatewayProjectsView } from "./gateway-projects.ts";
+import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, loadGatewayProjectsDiagnostics, loadGatewayProjectSessions, type GatewayProjectsDiagnosticsResult, type GatewayProjectsView } from "./gateway-projects.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
 import { isGatewayOnlyConsole, loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
@@ -1002,6 +1002,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // Per-project usage. With a gateway admin (a cluster console) it comes from the ledger project rollup; on a host install it comes from the
   // collector's projects.json. Read only: this request never scans anything.
   app.get("/api/usage/projects", async (c) => c.json(await events.read("usage-projects")));
+  app.get("/api/usage/projects/sessions", async (c) => {
+    const params = new URLSearchParams();
+    for (const key of ["project", "from", "to", "zone", "provider", "identity", "offset"]) {
+      const value = c.req.query(key);
+      if (value !== undefined) params.set(key, value);
+    }
+    return await loadGatewayProjectSessions(params, portable ? { admin: await portable.adminConfig(), fetch: portable.adminDeps.fetch } : {});
+  });
   // Read-only counts that show where unattributed usage comes from (no project names, no secrets). 503 without a gateway database.
   app.get("/api/usage/projects/diagnostics", async (c) => {
     const got = await (deps.gatewayProjectsDiagnostics ?? (() => loadGatewayProjectsDiagnostics()))();
