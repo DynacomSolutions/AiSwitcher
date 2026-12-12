@@ -229,7 +229,7 @@ export const api = {
   setAutoReset: (provider: AutoResetProvider, pool: string, enabled: boolean) =>
     request<{ provider: string; name: string; enabled: boolean }>(`/api/limits/${provider}/auto-reset/pool`, { method: "PUT", body: { name: pool, enabled } }),
 
-  getLimits: (freshCodexIdentity?: string, signal?: AbortSignal) => request<LimitsResponse>(`/api/limits?maxAge=${freshCodexIdentity ? 5 : 45}${freshCodexIdentity ? `&tool=codex&identity=${encodeURIComponent(freshCodexIdentity)}&freshCodex=${encodeURIComponent(freshCodexIdentity)}` : ""}`, { signal }),
+  getLimits: (freshCodexIdentity?: string, signal?: AbortSignal, maxAge = 45) => request<LimitsResponse>(`/api/limits?maxAge=${freshCodexIdentity ? 5 : maxAge}${freshCodexIdentity ? `&tool=codex&identity=${encodeURIComponent(freshCodexIdentity)}&freshCodex=${encodeURIComponent(freshCodexIdentity)}` : ""}`, { signal }),
 
   /** A manual refresh: the server reads the provider again for this tool (and identity), past its 45 second caches. */
   refreshLimits: (tool: string, identity?: string) =>

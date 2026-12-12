@@ -684,7 +684,10 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 `e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e`. Install that build at `/opt/ais/usage-opencode/bin/opencode` outside PATH.
 Standard agent OpenCode and the OpenCode Go reader use their existing paths.
 
-Normal account polling and manual refresh use the existing gateway `/limits` path. Each Ultra read starts an authenticated loopback OpenCode
+Normal account polling and manual refresh use the existing gateway `/limits` path.
+The console checks managed Gemini accounts every 15 seconds or sooner near expiry. It requests a maximum console cache age of five seconds.
+The gateway shares each reading for 45 seconds. On a cold or expired read, Limits waits for OpenCode and verifies the login again.
+Proxy selection continues without waiting. Each Ultra read starts an authenticated loopback OpenCode
 server with a private, empty profile and an in-memory credential database. On Linux, the gateway refuses to run it if `/etc/opencode`
 exists. OpenCode has project config discovery disabled and receives a new home and XDG directories. The gateway removes the profile after
 the read. The service process has a deadline and the gateway limits concurrent processes.

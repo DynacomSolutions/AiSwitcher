@@ -61,7 +61,13 @@ export function reconcileLimits(current: LimitsResponse | undefined, incoming: L
 
 export function limitsRefetchInterval(data: LimitsResponse | undefined, now = Date.now()): number | false {
   const pending = data?.results.some((row) => row.toolName === "codex" && row.resetPendingUntil && row.resetPendingUntil > now);
-  return pending ? 2_000 : false;
+  if (pending) return 2_000;
+  // Recheck the shared Limits response even when the event stream is quiet or the last Ultra read failed.
+  const managed = data?.results.filter(row => row.toolName === "gemini" && row.gatewayManaged);
+  if (!managed?.length) return false;
+  return Math.min(15_000, ...managed.map(({ geminiUltra }) => geminiUltra
+    ? Math.max(5_000, Math.min(geminiUltra.capturedAt + 45_000, geminiUltra.resetAt ?? Infinity) - now)
+    : 15_000));
 }
 
 /**

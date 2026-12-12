@@ -128,7 +128,9 @@ export function useLimitsQuery() {
           ? { ...authoritative, identity: row.identity } : row);
         return reconcileLimits(latest, { ...latest, results, fetchedAt: scoped.fetchedAt });
       }
-      const incoming = await api.getLimits(undefined, signal);
+      // A second 45-second cache can outlive the allowance. Keep gateway deduplication and avoid forcing a provider read.
+      const managedGemini = current?.results.some(row => row.toolName === "gemini" && row.gatewayManaged);
+      const incoming = await api.getLimits(undefined, signal, managedGemini ? 5 : 45);
       return reconcileLimits(client.getQueryData<LimitsResponse>(qk.limits), incoming);
     },
     refetchInterval: (query) => limitsRefetchInterval(query.state.data),

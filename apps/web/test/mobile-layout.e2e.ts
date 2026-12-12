@@ -1674,7 +1674,7 @@ for (const width of [360, 1280]) {
       toolName: "gemini", provider: "gemini", identity: { name, ...SYNTHETIC_IDENTITY },
       status: "live", gatewayManaged: true, windows: [{ label: "month", category: "month", usedPercent: 100 }],
       capturedAt: new Date(capturedAt).toISOString(),
-      geminiUltra: { capturedAt, remainingPercent: 0, resetAt: RESET_AT, modelShares: [{ model: "gemini-example", percent: 100 }] },
+      geminiUltra: { capturedAt, remainingPercent: 0, resetAt: RESET_AT },
     };
     const unknown: LimitsResponse["results"][number] = {
       ...account, identity: { name: "synthetic-other", ...SYNTHETIC_IDENTITY },
@@ -1704,7 +1704,17 @@ for (const width of [360, 1280]) {
           const url = new URL(input instanceof Request ? input.url : input, location.href);
           if (url.pathname === '/api/limits' && url.searchParams.get('refresh') === '1' &&
               url.searchParams.get('tool') === 'gemini' && url.searchParams.get('identity') === ${JSON.stringify(name)}) {
-            return Promise.resolve(Response.json(${JSON.stringify(refreshed)}));
+            const failed = ${JSON.stringify(refreshed)};
+            failed.results[0].capturedAt = new Date().toISOString();
+            return Promise.resolve(Response.json(failed));
+          }
+          if (url.pathname === '/api/limits' && url.searchParams.get('maxAge') === '5' && !url.searchParams.has('refresh')) {
+            const next = ${JSON.stringify(answers["/api/limits"])};
+            const row = next.results[0];
+            row.capturedAt = new Date().toISOString();
+            row.geminiUltra.capturedAt = Date.now();
+            row.geminiUltra.remainingPercent = 72;
+            return Promise.resolve(Response.json(next));
           }
           return read(input, init);
         };`,
@@ -1716,9 +1726,10 @@ for (const width of [360, 1280]) {
         const allowance = `${card}?.querySelector('[data-slot=gemini-ultra-allowance]')`;
         await waitFor(`${variant} Ultra allowance`, 10_000, () => page.eval<boolean>(`!!(${allowance})`));
         const text = await page.eval<string>(`(${allowance}).innerText`);
-        for (const label of ["Monthly allowance", "0% remaining", "Resets", "Checked", "gemini-example", "100%"]) {
+        for (const label of ["Monthly allowance", "0% remaining", "Resets", "Checked", "100% used"]) {
           expect(text).toContain(label);
         }
+        expect(text).not.toContain("Model usage shares unavailable");
         if (variant === "compact") {
           expect(await page.eval(`!!document.querySelector('[data-key="gemini/synthetic-other"] [data-slot=quota-unknown]')`)).toBe(true);
         }
@@ -1728,6 +1739,10 @@ for (const width of [360, 1280]) {
           await mkdir(evidence, { recursive: true });
           await page.eval(`(${allowance}).scrollIntoView({ block: 'center' })`);
           await writeFile(join(evidence, `gemini-ultra-${variant}-${width}.png`), await page.screenshot());
+        }
+        if (variant === "full" && width === 360) {
+          await waitFor("automatic allowance renewal without a button click", 22_000, () =>
+            page.eval<boolean>(`!!(${allowance})?.innerText.includes("28% used")`));
         }
         await page.eval(`${card}.querySelector('button[aria-label="Refresh ${name}"]').click()`);
         await waitFor("refused account refresh clears allowance", 5_000, () => page.eval<boolean>(`

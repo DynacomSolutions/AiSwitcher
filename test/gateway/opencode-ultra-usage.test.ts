@@ -142,11 +142,7 @@ test("gateway account refresh reads the isolated OpenCode API and discards misma
       return JSON.parse(body).limits[0];
     };
 
-    let first = await read(A);
-    for (let attempt = 0; !first?.geminiUltra && attempt < 60; attempt++) {
-      await Bun.sleep(50);
-      first = await read(A);
-    }
+    const first = await read(A);
     expect(first).toMatchObject({ identity: A, status: "live", windows: [], geminiUltra: { remainingPercent: 0, resetAt, modelShares: [{ model: "gemini-example", percent: 100 }] } });
     expect(await read(B, true)).toMatchObject({ identity: B, geminiUltra: { remainingPercent: 85 } });
     const view = await loadGatewayLimits({ admin: { url: base, token: ADMIN }, provider: "gemini" });
@@ -169,7 +165,8 @@ test("gateway account refresh reads the isolated OpenCode API and discards misma
     expect((await read(A)).geminiUltra).toBeUndefined();
     now += 16_000;
     expect(await read(A, true)).toMatchObject({ quotaUnknown: true, windows: [] });
-    expect((await read(B)).geminiUltra).toBeUndefined();
+    // The ordinary Limits poll waits for a new observation after the shared reading expires.
+    expect(await read(B)).toMatchObject({ status: "live", geminiUltra: { remainingPercent: 85, capturedAt: now } });
     storeGrant(A, grant("subject-SYNTHETIC_FIXTURE-a"));
     now += 16_000;
     expect(await read(A, true)).toMatchObject({ geminiUltra: { remainingPercent: 0 } });

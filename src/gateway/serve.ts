@@ -1614,7 +1614,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       : {}),
     identityState: hooks.identityState ?? defaultIdentityState,
     // The same cached usage reads the proxy selects on: the console Limits page shows them through GET /limits.
-    usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity))),
+    usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity), true)),
     refreshUsageFor: async (provider, identity) => usage.refreshManual(provider, await canonical(provider, identity)),
     usageFailureFor: async (provider, identity) => usage.lastFailure(provider, await canonical(provider, identity)),
     loginRevokedFor: async (provider, identity) => provider === "gemini" ? (await readGeminiRevoked(await canonical(provider, identity))) !== undefined : (memberStoreEnabled() && isMemberStoreTool(provider) ? readLoginRevoked(provider, await canonical(provider, identity)) !== undefined : false),

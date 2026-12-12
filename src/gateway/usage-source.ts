@@ -679,7 +679,7 @@ export function createUsageSource(opts: {
   };
 
   return {
-    async get(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined> {
+    async get(provider: GatewayProvider, identity: string, waitForUltra = false): Promise<PoolUsage | undefined> {
       const key = keyOf(provider, identity);
       if (opts.shared) {
         const beforeLoad = entries.get(key);
@@ -710,6 +710,14 @@ export function createUsageSource(opts: {
       const e = entries.get(key);
       const readAt = now();
       const crossed = e ? hasCrossedResetBoundary(e.value, readAt, e.freshnessAt ?? e.at) : false;
+      // Only a Limits request can wait for the account-bound OpenCode read. Proxy selection stays non-blocking.
+      // Re-read once after the shared poll so login changes and resets still invalidate the result.
+      if (waitForUltra && provider === "gemini" && opts.ultraBinding &&
+          (!e || crossed || readAt - (e.freshnessAt ?? e.at) >= ttl) &&
+          await opts.ultraBinding(identity).catch(() => undefined)) {
+        await refresh(provider, identity);
+        return this.get(provider, identity);
+      }
       if (e?.value?.geminiUltra) {
         const current = await boundToLogin(identity, e.value);
         const expired = now() - (e.freshnessAt ?? e.at) >= ttl;
