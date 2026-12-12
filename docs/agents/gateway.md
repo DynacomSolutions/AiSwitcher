@@ -680,14 +680,19 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) monthly allowance (board row 24.549).** AIS shows "Quota unknown" for this route on normal and manual refreshes.
-The existing integration calls `interactions:createPerUserQuota` for generation and sends an OpenCode user agent.
-The login requests the `generative-language.peruserquota` OAuth scope. Google approval for the AIS OAuth client to call `getUsagePerUserQuota` under its own identity is unverified.
+**Google AI Ultra (`google-ai-plan`) monthly allowance (board row 24.549).** AIS shows "Quota unknown" on normal and manual refreshes.
+Google permits use of the plan through listed apps, including OpenCode. Its terms prohibit unlisted apps, unofficial plugins and proxies.
+AIS has no approved Google AI Ultra quota read. [Google AI Studio eligibility and terms](https://aistudio.google.com/docs/google-ai-plan-in-other-apps.md)
 
-OpenCode reads monthly `remainingPercentage`, optional `resetTime` and optional `modelUsages` with its own integration.
-Those fields inform the allowance display tests. AIS needs Google approval for its own client and a verified read for the same login.
-Until then the gateway returns no monthly percentage, reset or model shares. Gateway traffic and holds still appear below.
+OpenCode shows the active connection's monthly allowance in `/usage`. Its local server exposes `GET /api/experimental/usage/limits`.
+The route takes a location and returns that location with percentage, optional reset and model shares for OpenCode's active Google connection.
+The response has no connection ID or Google account identifier. The integration API lists OpenCode connection IDs in a separate response.
+A connection can change between the two reads, so AIS cannot tie a usage value to a selected connection or gateway identity.
+[OpenCode server API](https://opencode.ai/docs/server/)
 [OpenCode quota reader](https://github.com/anomalyco/opencode/blob/e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e/packages/core/src/usage-limits.ts)
+
+The allowance fields inform the display tests. Monthly figures for an AIS account require a permitted source that binds the reading to that account.
+Gateway traffic and holds still appear below.
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the
