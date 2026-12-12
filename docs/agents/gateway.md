@@ -3316,7 +3316,13 @@ cwd, project, model, times, message count, parent). It is off by default.
 
 ### Refresh stored project evidence
 
-Historical session attribution version 4 re-reads eligible finished imports with blank projects from their stored parts.
+Claude archive records can split the tool and account between the stored root and the relative path.
+Only a literal `claude` root permits `account/projects` or `account.projects` at the start of that path.
+A root can also end in `claude/account/projects/<encoded-folder>` or `claude/account.projects/<encoded-folder>`.
+Only the matching session file or its exact subagent path completes this layout.
+Recovery version 7 verifies the native session and account before using that folder. Existing ledger keys remain unchanged.
+
+Historical session attribution version 6 re-reads eligible finished imports with blank projects from their stored parts.
 The archive metadata pass rechecks blank Claude projects with metadata versions below 7.
 It can store a verified label from the archived folder key.
 When it needs transcript records, it reads all shipped Claude parts before it marks the evidence complete.

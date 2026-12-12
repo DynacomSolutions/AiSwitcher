@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 
 const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
@@ -95,6 +95,34 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
   };
   const call = (extra: Partial<ConsoleAppDeps>) => appWith(extra).request("/api/usage/projects", { headers });
 
+  test("staggered usage, chart and project reads change revision together", async () => {
+    let now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    let reads = 0;
+    const server = appWith({ usagePools: async () => new Map(), gatewayProjectsDaily: async () => {
+      const factor = ++reads;
+      return { configured: true, view: { ...view, rows: view.rows.map(row => ({ ...row, estCostUsd: row.estCostUsd * factor })) } };
+    } });
+    const read = async (suffix: string) => (await (await server.request("/api/usage" + suffix, { headers })).json()) as any;
+    try {
+      expect((await read("/projects")).rows[0].cost).toBe(0.5);
+      now += 50_000;
+      const total = (result: any) => result.results.reduce((n: number, r: any) => n + r.report.totalCost, 0);
+      const chart = (result: any) => result.columns.cost.reduce((n: number, c: number) => n + c, 0);
+      expect(total(await read(""))).toBe(0.75);
+      expect(chart(await read("/series"))).toBe(0.75);
+      expect(reads).toBe(1);
+      now += 11_000;
+      const [usage, series, projects] = await Promise.all(["", "/series", "/projects"].map(read));
+      expect(total(usage)).toBe(1.5);
+      expect(chart(series)).toBe(1.5);
+      expect(projects.rows[0]).toMatchObject({ cost: 1, project: "" });
+      expect(reads).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("a configured gateway answers from the ledger with source and complete, never from the host file", async () => {
     const res = await call({ gatewayProjectsDaily: async () => ({ configured: true, view }), env: {} });
     expect(res.status).toBe(200);
@@ -152,6 +180,12 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
       expect(ok.view?.rows).toHaveLength(2);
       // All time includes every stored day.
       expect(seen).toEqual(["http://gateway.invalid/usage/projects/daily?by=detail"]);
+      const mixed = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async (u: string | URL | Request) => {
+        seen.push(String(u));
+        return String(u).endsWith("?by=detail") ? new Response("by must be client", { status: 400 }) : Response.json(view);
+      }) as unknown as typeof fetch });
+      expect(seen.slice(1)).toEqual(["http://gateway.invalid/usage/projects/daily?by=detail", "http://gateway.invalid/usage/projects/daily"]);
+      expect(mixed.view).toEqual(ok.view);
       const old = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("", { status: 404 })) as unknown as typeof fetch });
       expect(old.outdated).toBe(true);
       expect(old.error).toContain("project rollup");

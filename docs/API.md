@@ -59,7 +59,7 @@ The server caches expensive reads.
 | `/api/logs/resets` | 60s, first page only (a page opened with "Load more" stops the poll) |
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
-| `/api/usage/projects` | 120s (gateway rollup read on a cluster console; file read on a host install, the host collector rewrites it each cycle) |
+| `/api/usage/projects` | 60s (gateway rollup read on a cluster console; file read on a host install, the host collector rewrites it each cycle) |
 | `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway). `ais tui` polls it every 60s (3s after an answer with a `building` identity, never overlapping; 30s request ceiling) |
 
 ## Endpoints
@@ -946,6 +946,7 @@ Explorer or Budgets), so a retired Bedrock identity reports local tokens and
 the estimated cost with no `realCost` and never errors because its AWS
 profile or account is gone. Breakdown results for them carry `retired: true`.
 
+Each console shares one gateway read across the three reports for 60 seconds. An incomplete rollup expires after five seconds.
 Gateway consoles read `/api/usage`, `/api/usage/series` and `/api/usage/projects` from one daily projection of active gateway requests.
 The console requests all available dates. It uses the served calendar zone. Model and app filters select the same rows as project filters.
 Unattributed spend, retired accounts and requests without a price remain visible. Never add imported snapshots to the active totals.
