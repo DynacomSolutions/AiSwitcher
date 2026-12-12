@@ -120,7 +120,9 @@ if (!url && process.env.CI && !optOut) {
       for (const table of tables) {
         await db`CREATE TABLE ${db(table)} (LIKE public.${db(table)} INCLUDING ALL)`;
       }
-      if (hypertable) await db`SELECT create_hypertable('gateway_usage', 'ts')`;
+      if (hypertable && (await db`SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'`).length > 0) {
+        await db`SELECT create_hypertable('gateway_usage', 'ts')`;
+      }
       for (const t of triggers) {
         await db.unsafe(t.ddl.replace(new RegExp(` ON (?:public\\.)?${t.table_name} `, "u"), ` ON ${schema}.${t.table_name} `));
       }
@@ -794,7 +796,7 @@ if (!url && process.env.CI && !optOut) {
         { provider: "codex", identity: archiveAlias, project: null, tokens: 3, cost: 0 },
       ]);
       expect(await ingestHistoricalUsageBatch(other, opts)).toMatchObject({ historyEventsInserted: 0 });
-    });
+    }, true);
   });
 
   test("project recovery and revision rollback preserve ownership, operator edits and ledger rows", async () => {
@@ -841,6 +843,6 @@ if (!url && process.env.CI && !optOut) {
       expect(await ledgerKeys()).toEqual(allKeys);
       expect(await db`SELECT 1 FROM gateway_usage_history`).toHaveLength(1);
       expect(await db`SELECT 1 FROM gateway_usage_historical_history_state`).toHaveLength(1);
-    });
+    }, true);
   });
 }
