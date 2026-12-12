@@ -179,6 +179,7 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/usage/series",
   "/api/usage/breakdown/series",
   "/api/usage/projects",
+  "/api/usage/projects/sessions",
   "/api/sessions/gateway",
   "/api/sessions/tree",
   "/api/sessions/transcript",

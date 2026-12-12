@@ -90,6 +90,7 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `GET /api/usage/series` | Change. Same figures, local pool membership and local zone. Keep content-derived ETags. |
 | `GET /api/usage/breakdown/series` | Change. Gateway tool rollup and revision are portable. Grouping and selector metadata need shared registries. Keep the local rollup branch for local installations. |
 | `GET /api/usage/projects` | Direct with gateway admin. Database rollup. Local console reads collector output. |
+| `GET /api/usage/projects/sessions` | Direct. Read a page of imported project session account slices from the gateway ledger. |
 | `GET /api/sessions/gateway` | Direct. Gateway session ledger. |
 | `GET /api/sessions/tree` | Direct in cluster mode. Transcript archive index. Local console can use scan workers. |
 | `GET /api/sessions/transcript` | Direct in cluster mode. Archive index and encrypted object parts. Keep the existing tool normalisation rules. |
@@ -137,6 +138,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/usage/series` | Gateway daily ledger, imported history, registries and shared prices | Build the cube with pool attribution and a content-derived ETag. Price counter evidence from the shared snapshot. |
 | `GET /api/usage/breakdown/series` | Gateway tool rollup and registry rows | Resolve pool and identity filters. Include registry inputs in the ETag. |
 | `GET /api/usage/projects` | Gateway project rollup | Report ledger costs. Return HTTP 200 with a pending state before the first rollup runs. Return HTTP 503 on a source outage. |
+| `GET /api/usage/projects/sessions` | Active gateway ledger | Read imported session account slices on demand in the served project zone. |
 | `GET /api/sessions/gateway` | Gateway session ledger | Apply the existing time and account filters. |
 | `GET /api/sessions/tree` | Transcript archive index | Use the archive on every replica. |
 | `GET /api/sessions/transcript` | Transcript archive index and object store | Keep tool normalisation and return 404 for a missing session. |

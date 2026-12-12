@@ -10,7 +10,7 @@ import {
 import { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_SESSION_ATTRIBUTION_VERSION, storedProjectLabel } from "../../src/gateway/historical-ingest-pg.ts";
 import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
-import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
+import { PROJECTS_ROLLUP_INSERT_SQL, rollupSessionLabel } from "../../src/gateway/projects-rollup-pg.ts";
 import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd } from "../../src/gateway/transcript-project.ts";
 import { extractCanonicalRepoProjects, TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import type { UsageHistoryStored } from "../../src/gateway/types.ts";
@@ -85,12 +85,14 @@ describe("loop 6 fix D: a worktree folder names a repository only in the reposit
     expect(contextOfKnown(buildKnownProjectIndex(known))).toBeDefined();
   });
 
-  test("the roll-up SQL reads task worktrees under repositories only and rejects the junk shapes", () => {
-    const session = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("), session_projects"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), archive_projects"));
-    expect(session).toContain("/repositories/\\.worktrees/[^./][^/]*/[^/]+/");
-    expect(session).not.toMatch(/WHEN f\.cwd ~ '\/\\\.worktrees\//u);
-    expect(session).toContain("'^[0-9]+/'");
-    expect(session).toContain("bun\\.lock");
+  test("the rollup recognises repository worktrees and rejects junk session labels", () => {
+    const known = attachProjectContext(["acme-org/acme-app"], buildProjectContext({ explicitLabels: ["acme-org/acme-app"] }));
+    expect(rollupSessionLabel(null, "/srv/repositories/.worktrees/acme-org/task/acme-app/src", known)).toBe("acme-org/acme-app");
+    expect(rollupSessionLabel(null, "/srv/work/.worktrees/acme-org/task/acme-app/src", known)).toBeUndefined();
+    for (const junk of ["12345/acme-app", "acme-org/bun.lock", "mdx-demo/apps"]) {
+      expect(rollupSessionLabel(junk, null, known)).toBeUndefined();
+      expect(rollupSessionLabel(null, "/srv/repositories/" + junk, known)).toBeUndefined();
+    }
     expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("gateway_usage_projects_daily\n  WHERE");
   });
 

@@ -1,3 +1,5 @@
+import type { UsageProjectsResponse, UsageProjectRow } from "@/types/api";
+import { ProjectSessionsLink } from "@/components/project-sessions";
 import { ShareBar } from "@/components/data/share-bar";
 import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -11,7 +13,7 @@ import { usePricingQuery, useUsageProjectsQuery } from "@/hooks/queries";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { filterProjectRows, groupProjects, ledgerNotes, projectTotals, type ProjectGrouping } from "@/lib/usage-projects";
+import { filterProjectRows, groupProjects, ledgerNotes, normalizeProjectProvider, projectTotals, type ProjectGrouping } from "@/lib/usage-projects";
 import { type UsageDayRange } from "@/lib/usage-period";
 import type { CubeTotals } from "@/lib/usage-cube";
 import { buildOrgTree, collapseAll, avatarView, toggleCollapsed, type OrgNode, type OrgTree } from "@/lib/usage-org-tree";
@@ -257,6 +259,18 @@ function ProjectsTableSkeleton({ head, rows, ledger }: { head: string; rows: num
   );
 }
 
+function projectSessionScope(data: UsageProjectsResponse | undefined, rows: UsageProjectRow[], provider: string, identity: string) {
+  if (data?.source !== "gateway-ledger" || !data.zone || rows.length === 0) return undefined;
+  // The filtered report already applies the gateway history window and truncation.
+  const from = rows.reduce((day, row) => row.date < day ? row.date : day, rows[0]!.date);
+  const to = rows.reduce((day, row) => row.date > day ? row.date : day, rows[0]!.date);
+  return {
+    from, to, zone: data.zone,
+    provider: provider === "all" ? undefined : normalizeProjectProvider(provider),
+    identity: identity === "all" ? undefined : identity,
+  };
+}
+
 /** Per project / repository / GitHub org usage from the native usage store. */
 export function UsageProjects({
   grouping,
@@ -288,6 +302,7 @@ export function UsageProjects({
     [query.data, provider, identity, range],
   );
   const rows = useMemo(() => groupProjects(filtered, grouping), [filtered, grouping]);
+  const drilldown = grouping === "project" ? projectSessionScope(query.data, filtered, provider, identity) : undefined;
   const totals = useMemo(() => projectTotals(rows), [rows]);
   // Long tails (hundreds of task folders) would make the tab as long as the old page.
   const [showAll, setShowAll] = useState(false);
@@ -386,9 +401,15 @@ export function UsageProjects({
             <TableRow key={row.key}>
               <TableCell className="max-w-72">
                 <span className="flex flex-wrap items-center gap-2">
-                  <span className="truncate font-mono text-xs" title={row.title ?? row.label}>
-                    {row.label}
-                  </span>
+                  {drilldown ? (
+                    <ProjectSessionsLink
+                      label={row.label}
+                      filter={{ ...drilldown, project: row.key.slice("ledger:".length) }}
+                      reportRows={filtered}
+                    />
+                  ) : (
+                    <span className="truncate font-mono text-xs" title={row.title ?? row.label}>{row.label}</span>
+                  )}
                   {row.noRemote && grouping !== "org" ? <Badge variant="muted">no remote</Badge> : null}
                   {row.missing ? <Badge variant="muted">not on this host</Badge> : null}
                 </span>

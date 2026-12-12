@@ -9,8 +9,8 @@ import { priceNullCostGroup } from "./usage.ts";
 import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
 import { readProjectsDiagnostics } from "./projects-diagnostics-pg.ts";
-import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
-import type { ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
+import { readProjectSessions, readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
 import { planRollupRange, rollupAggregateSql, rollupSource } from "./usage-rollup.ts";
 import init0001 from "./migrations/0001_init.sql" with { type: "text" };
@@ -82,8 +82,8 @@ import projectRecoveryOwnership0076 from "./migrations/0076_project_recovery_own
 import projectRecoveryOwnership0077 from "./migrations/0077_project_recovery_ownership.sql" with { type: "text" };
 import projectRecoveryProtocol0078 from "./migrations/0078_project_recovery_protocol.sql" with { type: "text" };
 import projectRecoverySpendRewind0079 from "./migrations/0079_project_recovery_spend_rewind.sql" with { type: "text" };
-
 import codexIndexConflict0080 from "./migrations/0080_codex_index_conflict.sql" with { type: "text" };
+import projectSessionEvidence0080 from "./migrations/0080_project_session_evidence.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -182,8 +182,8 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0077_project_recovery_ownership", sql: projectRecoveryOwnership0077 },
   { version: "0078_project_recovery_protocol", sql: projectRecoveryProtocol0078 },
   { version: "0079_project_recovery_spend_rewind", sql: projectRecoverySpendRewind0079 },
-
   { version: "0080_codex_index_conflict", sql: codexIndexConflict0080 },
+  { version: "0080_project_session_evidence", sql: projectSessionEvidence0080 },
   { version: "0081_archived_project_retries", sql: archivedProjectRetries0081 },
 ];
 
@@ -1162,6 +1162,10 @@ export class PgGatewayStore implements GatewayStore {
       console.warn(`gateway: cost backfill failed, the next tick retries (${err instanceof Error ? err.message : String(err)})`);
       return { ...none, failed: true };
     }
+  }
+
+  usageProjectSessions(filter: ProjectSessionsFilter, zone: string): Promise<ProjectSessionsView | undefined> {
+    return readProjectSessions(this.sql, filter, zone);
   }
 
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {

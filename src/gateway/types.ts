@@ -367,6 +367,8 @@ export interface ProjectsDailyRow {
 }
 
 export interface ProjectsDailyFilter {
+  /** Use the bounded console window, in the zone of the report that is served. */
+  recentAt?: Date;
   /** Inclusive "YYYY-MM-DD" days in the rollup zone. */
   from?: string;
   to?: string;
@@ -456,5 +458,54 @@ export interface ProjectsDiagnostics {
     pools: Array<{ provider: string; cutoff: string }>;
     /** Set when a cutoff query failed or timed out; the other diagnostics parts stay intact. */
     error?: string;
+  };
+}
+
+export interface ProjectSessionsFilter {
+  project: string;
+  from: string;
+  to: string;
+  zone: string;
+  provider?: string;
+  identity?: string;
+  offset: number;
+}
+
+export interface ProjectSessionAmounts {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  estCostUsd: number;
+  unpricedRequests: number;
+}
+
+export interface ProjectSessionSlice extends ProjectSessionAmounts {
+  provider: string;
+  client: string;
+  sessionKey: string;
+  identity: string;
+  accountCount: number;
+  sessionTotal: ProjectSessionAmounts;
+  /** False when the report inferred a project that the imported ledger row did not name. */
+  projectVerified: boolean;
+  /** A corroborating gateway app. Without one the native session is scoped to its account. */
+  app: string | null;
+}
+
+export interface ProjectSessionsView {
+  project: string;
+  from: string;
+  to: string;
+  zone: string;
+  estimate: true;
+  slices: ProjectSessionSlice[];
+  nextOffset: number | null;
+  totals: {
+    sessions: ProjectSessionAmounts;
+    withoutSession: ProjectSessionAmounts;
+    unverifiedProject: ProjectSessionAmounts;
+    other: ProjectSessionAmounts;
   };
 }

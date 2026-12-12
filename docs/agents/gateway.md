@@ -3030,11 +3030,18 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Each chunk checks the PostgreSQL cursor row version before it commits. If a rewind changed that version, the chunk rolls back and the next pass reads the new cursor.
   The ledger scan holds no lock on the cursor row. Zone completion also checks the row version so a concurrent rewind stays incomplete.
 - *Session fallback.* When a served request carries no `X-AIS-Project` (for example T3 Code threads in cluster pods that call the gateway directly)
-  and has a `session_key`, the rollup joins distinct missing `(provider, session_key)` pairs against `ais_session_file` by
-  `(kind = provider, session_ref = session_key)` on the newest generation that holds `project` or `cwd` (normalised with the `projectFromCwd`
+  and has a `session_key`, the rollup looks up missing project labels by provider, account and session reference in `ais_session_file` on the newest generation that holds `project` or `cwd` (normalised with the `projectFromCwd`
   layout rule to lower-case `org/repo` matching `validProjectLabel`). Requests with `X-AIS-Project` always keep it, unmatched requests stay under
   `''` ("(no project reported)"), and totals never double-count. Migration `0037_usage_projects_session_backfill.sql` rewinds
   `gateway_usage_projects_state` while keeping existing rows readable until replaced.
+- *Session drilldown evidence.* Exact session evidence matches provider, account and session reference.
+  Claude session paths supply folder evidence only when the path names the same session and the account evidence agrees.
+  Conflicting archive labels block weaker ledger and activity guesses. Duplicate copies contribute one session match.
+  Nearby ledger labels and live app evidence use the event's UTC day, the preceding seven days and the following day.
+  Report filters and rollup chunk boundaries do not change this window.
+  Live rows with a blank project can contradict the app link. A link needs one app and a matching explicit project.
+  Keyed rows can use archive activity for their own account. Keyless rows retain the shared-account activity fallback.
+  Migration `0080` rewinds the project rollup. It preserves the ledger and keeps existing daily rows readable during the rebuild.
 - *Transcript archive rule (5 Dec 2026, owner decision: restore from stored data, no new files, no shipper).* Cause of the lost attribution: the project of a
   request without the header came only from `ais_session_file.cwd/project`, which the enrichment loop (`sessions/enrich.ts`) fills OLDEST file first, 128 MiB
   per pass, claude and codex only. Against an archive of 25,000 files the loop stopped near 28 Nov 2026, so newer sessions had no cwd (inferred from the code and
@@ -3089,7 +3096,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is
   the first day with a reported or session-attributed project, and the tabs say "Project data starts on <day>".
 - *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway
-  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console reads the last 366 days only ("All time" on these tabs means that) and the admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
+  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console reads up to 367 inclusive calendar days through today in the served rollup zone. The admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
 - *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
   entrypoint are in another repository; `AIS_PROJECT_LABEL` is the optional explicit hook there (the pod override; Codex's own variable is `AIS_PROJECT_HEADER_VALUE`). Tests: `test/gateway/project-ledger.test.ts`,
   the Postgres block "daily project rollup" in `test/gateway/pg-store.test.ts` (needs `AIS_GATEWAY_TEST_DATABASE_URL`), `test/shared/project-label.test.ts`.

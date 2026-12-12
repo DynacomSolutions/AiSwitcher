@@ -7,6 +7,8 @@ import type {
   AuthResponse,
   BreakdownSeriesResponse,
   UsageProjectsResponse,
+  ProjectSessionsFilter,
+  ProjectSessionsView,
   AddGatewayIdentityBody,
   AddGatewayIdentityResponse,
   CreateIdentityBody,
@@ -289,6 +291,12 @@ export const api = {
   getBreakdownSeries: (params: Record<string, string>, signal?: AbortSignal) =>
     request<BreakdownSeriesResponse>(withParams("/api/usage/breakdown/series", params), { signal }),
 
+  getProjectSessions: ({ project, from, to, zone, provider, identity, offset }: ProjectSessionsFilter, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ project, from, to, zone, offset: String(offset) });
+    if (provider) params.set("provider", provider);
+    if (identity) params.set("identity", identity);
+    return request<ProjectSessionsView>(`/api/usage/projects/sessions?${params}`, { signal });
+  },
   getUsageProjects: (signal?: AbortSignal) => request<UsageProjectsResponse>("/api/usage/projects", { signal }),
 
 

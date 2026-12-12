@@ -1,14 +1,15 @@
+import { projectReportDates } from "./project-report-dates.ts";
 import type { CostBackfillSummary } from "./cost-backfill-pg.ts";
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
-import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
+import { addDays, attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
-import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS, PROJECT_SESSION_EVIDENCE_NEXT_DAYS, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, dominantWeightedProject, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
-import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
+import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -101,6 +102,7 @@ export interface GatewayStore {
   /** Prices stored rows that have tokens and no cost, a bounded part per call (cost-backfill-pg.ts). The memory store has nothing to do. */
   backfillCosts(opts?: { wide?: boolean; now?: Date; ready?: () => boolean }): Promise<CostBackfillSummary>;
   /** The daily project rollup rows, or undefined when the rollup has never run. */
+  usageProjectSessions(filter: ProjectSessionsFilter, zone: string): Promise<ProjectSessionsView | undefined>;
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
   /** Read-only counts that show where unattributed usage comes from. Undefined when the store has no database (the memory store). */
   usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined>;
@@ -563,7 +565,7 @@ export class MemoryGatewayStore implements GatewayStore {
     meta: { project?: string | null; cwd?: string | null; identity?: string | null; pool?: string | null; startedAt?: string; updatedAt?: string; committedBytes?: number },
   ): void {
     const label = projectLabelFromSession(meta.project, meta.cwd);
-    const key = `${provider}\u0000${sessionKey}`;
+    const key = `${provider}\u0000${meta.identity ?? meta.pool ?? ""}\u0000${sessionKey}`;
     if (label) {
       this.sessionProjects.set(key, label);
       const startMs = meta.startedAt ? Date.parse(meta.startedAt) : meta.updatedAt ? Date.parse(meta.updatedAt) : undefined;
@@ -612,7 +614,10 @@ export class MemoryGatewayStore implements GatewayStore {
     return undefined;
   }
 
+  async usageProjectSessions(): Promise<undefined> { return undefined; }
+
   async usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ProjectsDailyView | undefined> {
+    const dates = filter.recentAt ? projectReportDates(zone, filter.recentAt) : filter;
     const hasBillableUsage = (r: UsageRow): boolean =>
       r.status === "ok" ||
       r.inputTokens > 0 ||
@@ -626,7 +631,7 @@ export class MemoryGatewayStore implements GatewayStore {
     let last = "";
     let lastTs = "";
     const known = new Set<string>();
-    const ledgerSessionSets = new Map<string, Set<string>>();
+    const ledgerSessions = new Map<string, Array<{ day: string; project: string }>>();
     const ownIds = new Map<string, Set<string>>();
     for (const r of this.usage) {
       if (!hasBillableUsage(r)) continue;
@@ -638,23 +643,15 @@ export class MemoryGatewayStore implements GatewayStore {
       ids.add(r.identity);
       if (r.project && r.project !== "") {
         known.add(r.project);
-        if (r.sessionKey) {
-          const sk = `${r.provider}\u0000${r.sessionKey}`;
-          let set = ledgerSessionSets.get(sk);
-          if (!set) {
-            set = new Set<string>();
-            ledgerSessionSets.set(sk, set);
-          }
-          set.add(r.project);
+        if (r.sessionKey && r.identity && r.identity !== "-") {
+          const key = `${r.provider}\u0000${r.identity}\u0000${r.sessionKey}`;
+          const labels = ledgerSessions.get(key) ?? [];
+          labels.push({ day: new Date(r.ts).toISOString().slice(0, 10), project: r.project });
+          ledgerSessions.set(key, labels);
         }
       }
     }
-    const ledgerSessionProjects = new Map<string, string>();
     const knownSessions = new Set<string>();
-    for (const [sk, set] of ledgerSessionSets) {
-      if (set.size === 1) ledgerSessionProjects.set(sk, [...set][0]!);
-      else if (set.size > 1) knownSessions.add(sk);
-    }
     for (const [sk, label] of this.sessionProjects) {
       known.add(label);
       knownSessions.add(sk);
@@ -663,7 +660,7 @@ export class MemoryGatewayStore implements GatewayStore {
       f.detectedProject && f.detectedProject !== "" ? f.detectedProject : f.projectKey !== "_" ? f.projectKey : undefined;
     for (const f of this.archiveFiles) {
       if (f.detectedProject) known.add(f.detectedProject);
-      if (effectiveArchiveKey(f) !== undefined) knownSessions.add(`${f.tool}\u0000${f.sessionId}`);
+      if (effectiveArchiveKey(f) !== undefined) knownSessions.add(`${f.tool}\u0000${f.identity}\u0000${f.sessionId}`);
     }
     const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && effectiveArchiveKey(f) !== undefined);
 
@@ -702,42 +699,47 @@ export class MemoryGatewayStore implements GatewayStore {
       const dayStr = dayOf.format(new Date(tsMs));
       const dayStartMs = Date.parse(`${dayStr}T00:00:00Z`);
       const dayEndMs = dayStartMs + 86_400_000;
-      const bk = `${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}`;
+      const bk = `${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}\u0000${Boolean(r.sessionKey)}`;
       if (!bucketMap.has(bk)) {
-        bucketMap.set(bk, { provider: r.provider, identity: r.identity, bucketMs, bucketIso: new Date(bucketMs).toISOString(), day: dayStr, dayStartMs, dayEndMs });
+        bucketMap.set(bk, { provider: r.provider, identity: r.identity, bucketMs, bucketIso: new Date(bucketMs).toISOString(), day: dayStr, dayStartMs, dayEndMs, keyed: Boolean(r.sessionKey) });
       }
     }
     const windowProjects = new Map<string, string>();
     for (const w of resolveWindowProjects([...bucketMap.values()], activities, known, ownIds)) {
-      windowProjects.set(`${w.provider}\u0000${w.identity}\u0000${Date.parse(w.bucket)}\u0000${w.day ?? ""}`, w.project);
+      windowProjects.set(`${w.provider}\u0000${w.identity}\u0000${Date.parse(w.bucket)}\u0000${w.day ?? ""}\u0000${Boolean(w.keyed)}`, w.project);
     }
 
+    const ambiguousRows = new Set<UsageRow>();
     const resolveExact = (r: UsageRow): string | undefined => {
       if (r.project && r.project !== "") return r.project;
       if (r.sessionKey) {
-        const sk = `${r.provider}\u0000${r.sessionKey}`;
+        const sk = `${r.provider}\u0000${r.identity}\u0000${r.sessionKey}`;
         const fromSession = this.sessionProjects.get(sk);
         if (fromSession) return fromSession;
         const file = archive
-          .filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey)
+          .filter((f) => f.tool === r.provider && f.identity === r.identity && f.sessionId === r.sessionKey)
           .sort((x, y) => Number(Boolean(y.detectedProject)) - Number(Boolean(x.detectedProject)) || y.generation - x.generation)[0];
         const key = file ? effectiveArchiveKey(file) : undefined;
         const fromArchive = key ? decodeProjectKey(key, known) : undefined;
         if (fromArchive) return fromArchive;
-        const fromLedger = ledgerSessionProjects.get(sk);
-        if (fromLedger) return fromLedger;
+        const day = new Date(r.ts).toISOString().slice(0, 10);
+        const first = addDays(day, -PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS);
+        const last = addDays(day, PROJECT_SESSION_EVIDENCE_NEXT_DAYS);
+        const labels = new Set((ledgerSessions.get(sk) ?? []).filter((row) => row.day >= first && row.day <= last).map((row) => row.project));
+        if (labels.size === 1) return labels.values().next().value;
+        if (labels.size > 1) ambiguousRows.add(r);
       }
       return undefined;
     };
 
     const resolvePrimary = (r: UsageRow, exact: string | undefined): string | undefined => {
       if (exact) return exact;
-      if (r.sessionKey && knownSessions.has(`${r.provider}\u0000${r.sessionKey}`)) return undefined;
+      if (r.sessionKey && (ambiguousRows.has(r) || knownSessions.has(`${r.provider}\u0000${r.identity}\u0000${r.sessionKey}`))) return undefined;
       if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
       const tsMs = Date.parse(r.ts);
       const bucketMs = Math.floor(tsMs / 3_600_000) * 3_600_000;
       const dayStr = dayOf.format(new Date(tsMs));
-      return windowProjects.get(`${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}`);
+      return windowProjects.get(`${r.provider}\u0000${r.identity}\u0000${bucketMs}\u0000${dayStr}\u0000${Boolean(r.sessionKey)}`);
     };
 
     const primaryByRow = new Map<UsageRow, string | undefined>();
@@ -796,7 +798,7 @@ export class MemoryGatewayStore implements GatewayStore {
       const day = dayOf.format(new Date(r.ts));
       if (day > last) last = day;
       if (r.ts > lastTs) lastTs = r.ts;
-      if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue;
+      if ((dates.from && day < dates.from) || (dates.to && day > dates.to)) continue;
       if ((filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
       const rawProject = resolvedProject(r);
       const project = rawProject !== undefined && kept.get([day, r.provider, r.identity].join("\u0000"))?.has(rawProject) ? rawProject : "";

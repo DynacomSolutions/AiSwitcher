@@ -54,12 +54,14 @@ describe("loop 3 fix 2: dedicated-app default_project precedence", () => {
     const start = PROJECTS_ROLLUP_INSERT_SQL.indexOf("resolved_primary AS");
     const coalesce = PROJECTS_ROLLUP_INSERT_SQL.indexOf("COALESCE(\n           r.project,", start);
     const dflt = PROJECTS_ROLLUP_INSERT_SQL.indexOf("lower(trim(ga.default_project))", coalesce);
-    const sess = PROJECTS_ROLLUP_INSERT_SQL.indexOf("sp.project", coalesce);
+    const sess = PROJECTS_ROLLUP_INSERT_SQL.indexOf("ap.project", coalesce);
     const win = PROJECTS_ROLLUP_INSERT_SQL.indexOf("wp.project", coalesce);
     expect(coalesce).toBeGreaterThan(start);
     expect(dflt).toBeGreaterThan(coalesce);
     expect(dflt).toBeLessThan(sess);
-    expect(sess).toBeLessThan(win);
+    const ledger = PROJECTS_ROLLUP_INSERT_SQL.indexOf("THEN ls.project END", coalesce);
+    expect(sess).toBeLessThan(ledger);
+    expect(ledger).toBeLessThan(win);
   });
 
   test("migration 0066 is registered in pg-store", async () => {

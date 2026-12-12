@@ -264,6 +264,9 @@ export function uniqueProject(keys: Iterable<string>, known: Iterable<string> = 
 }
 
 export interface WindowBucket {
+  /** A known session key prevents borrowing another account's window. */
+  keyed?: boolean;
+  ownIdentities?: ReadonlySet<string>;
   provider: string;
   identity: string;
   bucketMs: number;
@@ -285,6 +288,7 @@ export interface WindowActivity {
 }
 
 export interface ResolvedWindowProject {
+  keyed?: boolean;
   provider: string;
   identity: string;
   bucket: string;
@@ -370,8 +374,8 @@ export function resolveWindowProjects(
       const sameIdDay = list.filter((a) => a.identity === b.identity && overlaps(a, b.dayStartMs, b.dayEndMs));
       if (sameIdDay.length > 0) {
         resolved = dominantWeightedProject(sameIdDay);
-      } else {
-        const ownIds = ownIdentitiesByProvider.get(b.provider);
+      } else if (!b.keyed) {
+        const ownIds = b.ownIdentities ?? ownIdentitiesByProvider.get(b.provider);
         const poolEligible = (a: Decoded): boolean =>
           b.provider === "gemini" ||
           (a.pool !== null && a.pool !== "") ||
@@ -394,6 +398,7 @@ export function resolveWindowProjects(
         identity: b.identity,
         bucket: b.bucketIso,
         ...(b.day !== undefined ? { day: b.day } : {}),
+        ...(b.keyed !== undefined ? { keyed: b.keyed } : {}),
         project: resolved,
       });
     }

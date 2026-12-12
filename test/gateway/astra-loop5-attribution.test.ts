@@ -17,7 +17,7 @@ import {
   insertEventsInTx,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
-import { PROJECTS_ROLLUP_INSERT_SQL } from "../../src/gateway/projects-rollup-pg.ts";
+import { PROJECTS_ROLLUP_INSERT_SQL, rollupSessionLabel } from "../../src/gateway/projects-rollup-pg.ts";
 import { extractCanonicalRepoProjects } from "../../src/gateway/transcripts/shipper.ts";
 import type { UsageHistoryStored } from "../../src/gateway/types.ts";
 import { validProjectLabel } from "../../src/shared/project-label.ts";
@@ -484,17 +484,16 @@ describe("loop 5 part 3: bogus labels and .git aliases", () => {
     expect(projectFromCwd("/srv/repositories/acme-org/acme-app/.worktrees/feature/.github")).toBe("acme-org/acme-app");
   });
 
-  test("the roll-up SQL canonicalises .git and rejects the bogus shapes in raw_base and session_projects", () => {
+  test("the ledger and session rollups canonicalise .git and reject bogus labels", () => {
     const raw = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("WITH raw_base"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), missing_keys"));
     expect(raw).toContain("regexp_replace(project, '([^/])\\.git$', '\\1', 'i')");
     expect(raw).toContain("\\.gitignore");
     expect(raw).toContain("node_modules(\\..*)?");
     expect(raw).toContain("creating-and-managing-repositories");
-    const session = PROJECTS_ROLLUP_INSERT_SQL.slice(PROJECTS_ROLLUP_INSERT_SQL.indexOf("), session_projects"), PROJECTS_ROLLUP_INSERT_SQL.indexOf("), archive_projects"));
-    expect(session).toContain("'([^/])\\.git$', '\\1', 'i') AS raw_proj");
-    expect(session).toContain("\\.gitignore");
-    expect(session).toContain("node_modules(\\..*)?");
-    expect(session).toContain("creating-and-managing-repositories");
+    expect(rollupSessionLabel("acme-org/acme-app.git", null, [])).toBe("acme-org/acme-app");
+    for (const name of [".gitignore", "node_modules", "node_modules.cache", "creating-and-managing-repositories"]) {
+      expect(rollupSessionLabel("acme-org/" + name, null, [])).toBeUndefined();
+    }
   });
 });
 
