@@ -23,7 +23,7 @@ import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./sessio
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
+import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -170,10 +170,27 @@ export interface LimitHoldRow {
   replica?: string;
 }
 
+/** The ledger days a Gemini limits row reports. */
+export const GEMINI_LEDGER_DAYS = 7;
+
+/** One login's gateway traffic over a window. `error` says the ledger could not be read; `no-activity` says the gateway served no request. */
+export interface LimitLedgerRow {
+  status: "ok" | "no-activity" | "error";
+  since: string;
+  until: string;
+  days: number;
+  requests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  error?: string;
+}
+
 /** An identity that `GET /limits` reads, with its pool membership. */
 type LimitIdentity = { provider: GatewayProvider; identity: string; poolMember: boolean };
 
-export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** Gemini: this login's own gateway traffic over the ledger window. Usage, never a quota. */ ledger?: LimitLedgerRow; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -483,6 +500,21 @@ export function createAdminApp(deps: AdminDeps): Hono {
   async function readLimitRows(identities: readonly LimitIdentity[], wantBody: boolean, budgetMs: number, answerStarted: number): Promise<AdminLimitRow[]> {
     const limits = new Array<AdminLimitRow>();
     let next = 0;
+    // One ledger read per answer, only when a Gemini login is listed: this login's own requests and tokens, summed over its apps.
+    const ledgerUntil = deps.now();
+    const ledgerSince = new Date(ledgerUntil.getTime() - GEMINI_LEDGER_DAYS * 86400_000);
+    const ledgerWindow = { since: ledgerSince.toISOString(), until: ledgerUntil.toISOString(), days: GEMINI_LEDGER_DAYS };
+    let ledgerRead: Promise<{ rows: IdentityUsageRow[] } | { error: string }> | undefined;
+    const geminiLedger = async (identity: string): Promise<LimitLedgerRow> => {
+      ledgerRead ??= store.usageByIdentity(ledgerSince, ledgerUntil).then((rows) => ({ rows }), () => ({ error: "the gateway ledger could not be read" }));
+      const read = await ledgerRead;
+      if ("error" in read) return { status: "error", ...ledgerWindow, error: read.error };
+      const mine = read.rows.filter((r) => r.provider === "gemini" && r.identity === identity);
+      const requests = mine.reduce((n, r) => n + r.requests, 0);
+      if (requests === 0) return { status: "no-activity", ...ledgerWindow };
+      const sum = (pick: (r: IdentityUsageRow) => number): number => mine.reduce((n, r) => n + pick(r), 0);
+      return { status: "ok", ...ledgerWindow, requests, inputTokens: sum((r) => r.inputTokens), outputTokens: sum((r) => r.outputTokens), cacheReadTokens: sum((r) => r.cacheReadTokens), cacheWriteTokens: sum((r) => r.cacheWriteTokens) };
+    };
     const workers = Array.from({ length: Math.min(64, identities.length) }, async () => {
       while (next < identities.length) {
         const index = next++;
@@ -513,7 +545,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const { providerBody: storedBody, providerBodyAt: storedBodyAt, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
         const body = provider === "claude" ? redactUsageBody(storedBody) : undefined;
         const noSessionLimit = body !== undefined && bodyHasNoSessionLimit(body) && !(usage?.windows ?? []).some((w) => w.label === "five-hour");
-        limits[index] = { provider, identity, ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
+        const ledger = provider === "gemini" ? await geminiLedger(identity) : undefined;
+        limits[index] = { provider, identity, ...(ledger ? { ledger } : {}), ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
     await Promise.all(workers);

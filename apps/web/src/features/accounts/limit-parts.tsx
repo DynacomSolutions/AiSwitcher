@@ -6,10 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
-import { clampPercent, formatMoney } from "@/lib/format";
+import { clampPercent, formatCount, formatMoney, formatTokens } from "@/lib/format";
 import { formatResetTimes } from "@/lib/reset-time";
 import { cn } from "@/lib/utils";
-import type { LimitFetchStatus, LimitHold, LimitWindow, OverageInfo } from "@/types/api";
+import type { LimitFetchStatus, LimitHold, LimitLedger, LimitWindow, OverageInfo } from "@/types/api";
 
 export function StatusBadge({ status }: { status: LimitFetchStatus }) {
   switch (status) {
@@ -132,6 +132,46 @@ export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/** The limit of a Google AI Ultra login: Google gives no per-user quota read, so the sentence says it is unknown. It shows no bar and no percentage. */
+export function QuotaUnknownRow({ reason }: { reason?: string }) {
+  return (
+    <div data-slot="quota-unknown" className="space-y-1">
+      <div className="flex items-baseline justify-between gap-3 text-sm">
+        <span>Quota</span>
+        <span className="text-xs text-muted-foreground">Unknown</span>
+      </div>
+      {reason ? <p className="text-xs text-muted-foreground">{reason}</p> : null}
+    </div>
+  );
+}
+
+/** The span of a ledger, for example "last 7 days". */
+const ledgerSpan = (ledger: LimitLedger): string => `last ${ledger.days} day${ledger.days === 1 ? "" : "s"}`;
+
+/**
+ * This login's own traffic through the gateway. It is usage that the gateway served, not a quota and not a bill.
+ * A window with no request says so in words. A ledger that could not be read says so, and shows no count.
+ */
+export function LedgerBlock({ ledger }: { ledger: LimitLedger }) {
+  return (
+    <div data-slot="gateway-usage" data-status={ledger.status} className="space-y-0.5 text-xs text-muted-foreground">
+      <div className="text-sm text-foreground">Gateway usage, {ledgerSpan(ledger)}</div>
+      {ledger.status === "error" ? (
+        <p>{ledger.error ?? "The gateway ledger could not be read."}</p>
+      ) : ledger.status === "no-activity" ? (
+        <p>No request through the gateway in this period.</p>
+      ) : (
+        <p>
+          {formatCount(ledger.requests ?? 0)} request{ledger.requests === 1 ? "" : "s"}
+          {ledger.inputTokens !== undefined ? `, ${formatTokens(ledger.inputTokens)} input` : ""}
+          {ledger.outputTokens !== undefined ? `, ${formatTokens(ledger.outputTokens)} output` : ""}
+          {ledger.cacheReadTokens ? `, ${formatTokens(ledger.cacheReadTokens)} cache read` : ""}
+        </p>
+      )}
     </div>
   );
 }
