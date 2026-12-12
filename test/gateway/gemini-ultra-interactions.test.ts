@@ -251,8 +251,9 @@ describe("Google AI Ultra Interactions API translator", () => {
     );
     expect(called).toBe(false);
     expect(usage.status).toBe("unavailable");
+    expect(usage.quotaUnknown).toBe(true);
+    expect(usage.error).toContain("Google AI Ultra");
     expect(usage.windows).toEqual([]);
-    expect(usage.note).toContain("Google AI Ultra");
   });
 });
 
@@ -293,7 +294,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
       },
       usageFor: async (_provider, identity) =>
         routes[identity] === "google-ai-plan"
-          ? { status: "unavailable", windows: [], note: "Google AI Ultra plan: tracked via 429 holds", capturedAt: "2026-12-01T00:00:00.000Z" }
+          ? { status: "unavailable", windows: [], quotaUnknown: true, error: "Google AI Ultra quota unknown", capturedAt: "2026-12-01T00:00:00.000Z" }
           : { status: "live", windows: [{ label: "five-hour", utilization: 20 }], capturedAt: "2026-12-01T00:00:00.000Z" },
       poolMembers: async () => Object.keys(routes),
       fetch: fetchImpl,

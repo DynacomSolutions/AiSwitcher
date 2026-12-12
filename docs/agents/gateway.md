@@ -680,6 +680,15 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
+**Google AI Ultra (`google-ai-plan`) quota (board row 24.549, 12 Dec 2026).** Google gives no per-user quota read for this route.
+`createPerUserQuota` serves requests only, and `retrieveUserQuotaSummary` belongs to the Antigravity route. So `fetchGeminiUsage` returns
+`status: unavailable`, `quotaUnknown: true` and a fixed reason, with no window, no percentage and no zero. The console shows "Quota: Unknown".
+Every Gemini row of `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last 7 days
+(`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the gateway
+served no request) or `error` (the ledger could not be read, no count). The ledger is usage, never a quota. Holds (429) show beside it with
+their end time. No estimate is made and no login is mixed with another. If Google adds a quota read, add it in `gemini-quota.ts` and
+remove `quotaUnknown` for the logins it covers.
+
 **Risk note.** Google's terms do not allow this use of a subscription login. The owner chose to build it and to accept
 a suspension of the account (29 Nov 2026). The gateway never hides the risk: Google's suspension answer reaches the client as
 Google sent it, the member is blocked at once and the pool moves to the next member. Do not call the route stable.

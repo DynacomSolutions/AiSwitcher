@@ -12,7 +12,7 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AccountMenu, LoginActions } from "@/features/accounts/account-actions";
-import { CompactWindow, GeminiWindows, HoldList, NoSessionLimitRow, OverageBlock, RefreshButton, StatusBadge, WindowRow } from "@/features/accounts/limit-parts";
+import { CompactWindow, GeminiWindows, HoldList, LedgerBlock, NoSessionLimitRow, OverageBlock, QuotaUnknownRow, RefreshButton, StatusBadge, WindowRow } from "@/features/accounts/limit-parts";
 import type { Account, SectionState } from "@/features/accounts/model";
 import { accountPath } from "@/features/accounts/paths";
 import { useAccountRefresh } from "@/features/accounts/refresh-context";
@@ -129,7 +129,9 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
   const gemini = result.toolName === "gemini";
   return (
     <div className="space-y-4" data-slot="limit-block">
-      {gemini && !result.identity.swapPool ? (
+      {result.quotaUnknown ? (
+        <QuotaUnknownRow reason={result.error} />
+      ) : gemini && !result.identity.swapPool ? (
         <GeminiWindows windows={unavailable ? [] : result.windows} />
       ) : !unavailable && result.windows.length > 0 ? (
         <div className="space-y-4">
@@ -139,7 +141,7 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
           ))}
         </div>
       ) : null}
-      {unavailable ? (
+      {unavailable && !result.quotaUnknown ? (
         <p className="text-sm text-muted-foreground">{result.error ?? "Quota information is not available for this identity."}</p>
       ) : null}
       {result.status === "cached" && result.error ? <p className="text-sm text-muted-foreground">{result.error}</p> : null}
@@ -163,6 +165,7 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
         </div>
       ) : null}
       {result.holds?.length ? <HoldList holds={result.holds} /> : null}
+      {result.ledger ? <LedgerBlock ledger={result.ledger} /> : null}
     </div>
   );
 }
@@ -250,7 +253,8 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
   const geminiExtra = result.toolName === "gemini" && !unavailable && geminiCreditsLabel(result.extraUsage) ? result.extraUsage : null;
   const overage = visibleOverage(result.overage) ?? null;
   const holds = result.holds?.length ? result.holds : null;
-  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds) return null;
+  const ledger = result.ledger ?? null;
+  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds && !ledger) return null;
   return (
     <>
       {cachedError ? <p className="text-xs text-muted-foreground">{cachedError}</p> : null}
@@ -269,6 +273,7 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
         </div>
       ) : null}
       {holds ? <HoldList holds={holds} /> : null}
+      {ledger ? <LedgerBlock ledger={ledger} /> : null}
     </>
   );
 }
@@ -300,7 +305,7 @@ function CompactLimits({ account, state, place }: { account: Account; state: Sec
       ) : account.limits.length === 0 ? (
         <p className="text-meta text-muted-foreground">{state === "error" ? "Limits could not be loaded." : "No limit data."}</p>
       ) : (
-        <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
+        unavailable?.quotaUnknown ? <QuotaUnknownRow reason={unavailable.error} /> : <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
       )}
       {account.limits.map((row, index) => <CompactRowExtras key={`${row.provider}/${index}`} result={row} />)}
       {lines.credits.length > 0 ? (
