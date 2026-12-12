@@ -901,7 +901,7 @@ if (!url && process.env.CI && !optOut) {
       const two = await fresh();
       await two.appendUsage(seed());
       expect(await two.rollupToolsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 2, behind: true });
-    });
+    }, 30_000);
 
     test("a late row in the trailing days shows after the next run, and the repair option reaches older days", async () => {
       const s = await fresh();

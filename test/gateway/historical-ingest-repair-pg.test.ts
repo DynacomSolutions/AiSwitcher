@@ -691,7 +691,7 @@ if (!url && process.env.CI && !optOut) {
       expect(publishedWatermark[0]?.bedrock_registry_fingerprint).toBe(bedrockRegistryFingerprint([], ["Bedrock", "Codex"]));
       await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
       const invalidated = await watermark(db);
-      expect(invalidated).toEqual(publishedWatermark.map((row) => ({ ...row, reconcile_version: 0 })));
+      expect(invalidated).toEqual([{ ...publishedWatermark[0], reconcile_version: 0 }]);
       await expect(runWorker([codex], [codex], restarted)).rejects.toThrow("previously seen Bedrock");
       await addBedrockSnapshot(db, "2026-10-13T00:00:00.000Z");
       await expect(runWorker([bedrock])).rejects.toThrow("previously seen Codex");
