@@ -1,0 +1,151 @@
+import { contextOfKnown } from "../shared/project-context.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
+import { deriveSessionProjectKey } from "./historical-ingest.ts";
+import { storedProjectLabel } from "./historical-ingest-pg.ts";
+import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
+
+/**
+ * Recovery of the project of historical usage rows from STORED evidence only (Astra loop 6, part 2). Pure functions: the database
+ * pass is `project-recovery-pg.ts`. A session gets a label only when every piece of evidence of its OWN that names a project names the
+ * SAME one. Two labels are ambiguous and give none. Nothing is guessed:
+ *  - the evidence of one session never mixes accounts or tools (the caller loads it for one provider, one identity and one session id);
+ *  - the parent session can contradict a label but can never give one (no uncorroborated parent fallback);
+ *  - a folder name alone never gives a label (no weak "owner of a repository name" tier);
+ *  - the ledger rows of this recovery and of the historical ingest are never evidence (the caller reads live rows only).
+ */
+
+export type RecoveryCategory =
+  | "recovered"
+  | "ambiguous_evidence"
+  | "no_session_record"
+  | "no_folder_evidence"
+  | "folder_not_attributable"
+  /** Only the parent session names a project. The session itself names none, so nothing is given. */
+  | "parent_uncorroborated";
+
+/** Where the label came from: kept in the provenance of every written row. */
+export type EvidenceSource = "record" | "path" | "transcript" | "ledger" | "parent";
+
+export interface SessionRecordEvidence {
+  kind: string;
+  project: string | null;
+  cwd: string | null;
+  paths: ReadonlyArray<{ root: string | null; relPath: string | null }>;
+}
+
+export interface SessionEvidence {
+  kind: string;
+  /** Records of the session itself (every generation and copy of the SAME provider and identity). */
+  records: readonly SessionRecordEvidence[];
+  /** Records of the parent session (`parent_ref`, same provider and identity). Contradicts only. */
+  parents: ReadonlyArray<{ project: string | null; cwd: string | null }>;
+  transcripts: ReadonlyArray<{ detectedProject: string | null; projectKey: string | null }>;
+  /** Distinct labels of the LIVE ledger rows of the same provider, identity and session. Never historical rows. */
+  ledgerLabels: readonly string[];
+}
+
+export interface SessionResolution {
+  category: RecoveryCategory;
+  label?: string;
+  /** The kinds of evidence that named the label (only for `recovered`). */
+  sources?: EvidenceSource[];
+}
+
+const clean = (v: string | null | undefined): string => (typeof v === "string" ? v.trim() : "");
+
+/**
+ * The label of a session record: its own `project` column (plausible and under an explicit owner), else its working folder. The folder
+ * resolves only through the repository layout or an exact `<org>/<repo>` pair of a known label. The learned folder lookup (other sessions
+ * that worked in the same folder) is NOT used: it would let one account's folder decide another account's session.
+ */
+function labelOfRecord(row: { project: string | null; cwd: string | null }, known: string[]): string | undefined {
+  const direct = storedProjectLabel(row.project, known);
+  if (direct !== undefined) return direct;
+  const cwd = clean(row.cwd);
+  return cwd === "" ? undefined : labelFromCwd(cwd, known, { learned: false });
+}
+
+/** Decides one session. `known` is the list from `loadProjectKnowledge` (the explicit evidence is attached to it). */
+export function resolveSessionProject(ev: SessionEvidence, known: string[]): SessionResolution {
+  const context = contextOfKnown(known);
+  const own = new Map<string, Set<EvidenceSource>>();
+  const add = (label: string | null | undefined, source: EvidenceSource): void => {
+    if (!label) return;
+    const set = own.get(label) ?? new Set<EvidenceSource>();
+    set.add(source);
+    own.set(label, set);
+  };
+
+  let hasFolderEvidence = false;
+  for (const rec of ev.records) {
+    add(labelOfRecord(rec, known), "record");
+    if (clean(rec.project) !== "" || clean(rec.cwd) !== "") hasFolderEvidence = true;
+    for (const path of rec.paths) {
+      // A storage path counts only through its Claude project folder key (the encoded working folder). The storage root and the file name are
+      // places of the archive, not of the work, so they never name a project.
+      const key = deriveSessionProjectKey(rec.kind, path.relPath);
+      if (key !== "_") {
+        add(decodeProjectKey(key, known), "path");
+        hasFolderEvidence = true;
+      }
+    }
+  }
+  for (const t of ev.transcripts) {
+    add(storedProjectLabel(t.detectedProject, known), "transcript");
+    const key = clean(t.projectKey);
+    if (key !== "" && key !== "_") {
+      add(decodeProjectKey(key, known), "transcript");
+      hasFolderEvidence = true;
+    }
+    if (clean(t.detectedProject) !== "") hasFolderEvidence = true;
+  }
+  for (const raw of ev.ledgerLabels) {
+    add(validProjectLabel(raw, context), "ledger");
+    hasFolderEvidence = true;
+  }
+  const parentLabels = new Set<string>();
+  for (const parent of ev.parents) {
+    const label = labelOfRecord(parent, known);
+    if (label) parentLabels.add(label);
+    if (clean(parent.project) !== "" || clean(parent.cwd) !== "") hasFolderEvidence = true;
+  }
+
+  if (own.size > 1) return { category: "ambiguous_evidence" };
+  if (own.size === 1) {
+    const [label, sources] = [...own][0]!;
+    // A parent that names another repository contradicts the session: ambiguous. A parent that agrees only adds its name to the sources.
+    for (const p of parentLabels) if (p !== label) return { category: "ambiguous_evidence" };
+    const all = new Set(sources);
+    if (parentLabels.size > 0) all.add("parent");
+    return { category: "recovered", label, sources: [...all].sort() };
+  }
+  if (parentLabels.size > 0) return { category: "parent_uncorroborated" };
+  if (ev.records.length === 0 && ev.transcripts.length === 0 && ev.parents.length === 0 && ev.ledgerLabels.length === 0) {
+    return { category: "no_session_record" };
+  }
+  return { category: hasFolderEvidence ? "folder_not_attributable" : "no_folder_evidence" };
+}
+
+/** Categories that recover a label. */
+export const isRecovered = (c: RecoveryCategory): boolean => c === "recovered";
+
+/** The tools whose historical `tr:` keys carry the session id as the first segment after the identity. Pi is not one: its key has another shape. */
+export const KEY_PROOF_TOOLS = ["claude", "codex", "kimi", "gemini", "subq"] as const;
+
+/**
+ * The session id that a historical `tr:` key names for one row, or null. The key is `tr:<provider>:<identity>:<session>:<rest>` for the
+ * tools in `KEY_PROOF_TOOLS` (`createClaudeExtractor`, `createCodexExtractor`, `createKimiExtractor`, `createGenericJsonlExtractor`). The
+ * prefix must equal the row's OWN provider and identity exactly, so a key of another account or tool, a Pi key (`tr:pi:<provider>:...`)
+ * or a key with no session segment gives null. The database pass computes the same value in SQL (`DERIVED_KEY_SQL`); a test pins both.
+ */
+export function sessionFromHistoricalKey(provider: string, identity: string, historicalKey: string | null | undefined): string | null {
+  if (!(KEY_PROOF_TOOLS as readonly string[]).includes(provider) || identity === "" || typeof historicalKey !== "string") return null;
+  const prefix = `tr:${provider}:${identity}:`;
+  if (!historicalKey.startsWith(prefix)) return null;
+  const session = historicalKey.slice(prefix.length).split(":")[0] ?? "";
+  return SAFE_SESSION.test(session) ? session : null;
+}
+
+/** A session id that is safe to read out of a key: no separator, no path character, 6 to 128 characters. */
+export const SAFE_SESSION = /^[A-Za-z0-9][A-Za-z0-9_.-]{5,127}$/u;
+export const SAFE_SESSION_SQL = "^[A-Za-z0-9][A-Za-z0-9_.-]{5,127}$";

@@ -405,6 +405,29 @@ export interface UnattributedBucket {
   tokens: number;
 }
 
+/** Aggregate counts of the historical project recovery pass. Never holds a session id, a folder or a label. */
+export interface ProjectRecoveryDiagnostics {
+  /** The pass version of this build. */
+  version: number;
+  /** The version the stored cursor belongs to (null before the first pass). */
+  stateVersion: number | null;
+  /** The pass has read every UTC day before this one. */
+  doneThrough: string | null;
+  /**
+   * Counts of every blank or recovered historical `tr:` and `hh:` row, by month, provider and category. The categories of a month add up to
+   * its rows. `rows` counts priced and unpriced rows, billable or not; `unpricedRows` (no price, so no cost in `estCostUsd`) and
+   * `nonbillableRows` are included in `rows`. `sessionDays` counts distinct sessions per day, so a month adds a session once per day.
+   */
+  byMonthProviderCategory: Array<{ month: string; provider: string; category: string; sessionDays: number; rows: number; unpricedRows: number; nonbillableRows: number; tokens: number; estCostUsd: number }>;
+  /** TimescaleDB compression of the ledger: null when the ledger is not a hypertable. A compressed day is read but never changed. */
+  compression: { compressedChunks: number; policy: boolean } | null;
+  /**
+   * The statistics above against a live recount of the same rows in the ledger, by month, for the days before `doneThrough`. A month
+   * with a difference holds rows that the ingest added after their day was read. Null when the recount timed out.
+   */
+  reconciliation: Array<{ month: string; ledgerRows: number; statsRows: number; ledgerTokens: number; statsTokens: number; ledgerCostUsd: number; statsCostUsd: number }> | null;
+}
+
 /** Read-only counts that show where unattributed usage comes from. Never holds a secret or a project name. */
 export interface ProjectsDiagnostics {
   generatedAt: string;
@@ -419,6 +442,8 @@ export interface ProjectsDiagnostics {
   /** Rows left in the rolled-up table with no project, by month, provider and identity (largest cost first). */
   postRollupUnattributed: Array<{ month: string; provider: string; identity: string; estCostUsd: number; requests: number; tokens: number }>;
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
+  /** What the historical project recovery pass found: recovered rows and the categories that stay unresolved. */
+  projectRecovery: ProjectRecoveryDiagnostics;
   /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */
   unpricedByProviderModel: Array<{ provider: string; model: string; requests: number; tokens: number }>;
   /** Archive file counts by month, tool and whether a project is known. `kind` names the tool for session files. */

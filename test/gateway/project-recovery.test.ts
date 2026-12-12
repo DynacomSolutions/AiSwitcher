@@ -1,0 +1,76 @@
+import { describe, expect, test } from "bun:test";
+import { attachProjectContext, buildProjectContext } from "../../src/shared/project-context.ts";
+import { resolveSessionProject, sessionFromHistoricalKey, type SessionEvidence } from "../../src/gateway/project-recovery.ts";
+
+const labels = ["acme-org/acme-app", "acme-org/acme-tools", "other-org/shared-lib", "second-org/shared-lib"];
+const context = buildProjectContext({ explicitLabels: labels });
+const known = attachProjectContext([...labels], context);
+
+const evidence = (over: Partial<SessionEvidence>): SessionEvidence => ({ kind: "claude", records: [], parents: [], transcripts: [], ledgerLabels: [], ...over });
+const record = (cwd: string | null, project: string | null = null) => ({ kind: "claude", project, cwd, paths: [] });
+
+describe("resolveSessionProject", () => {
+  test("a canonical folder and a subfolder of it are recovered", () => {
+    expect(resolveSessionProject(evidence({ records: [record("/srv/repositories/acme-org/acme-app")] }), known)).toMatchObject({ category: "recovered", label: "acme-org/acme-app" });
+    expect(resolveSessionProject(evidence({ records: [record("/srv/repositories/acme-org/acme-app/src/deep/dir")] }), known)).toMatchObject({ category: "recovered", label: "acme-org/acme-app" });
+    expect(resolveSessionProject(evidence({ records: [record("/srv/repositories/.worktrees/acme-org/task-a/acme-app/src")] }), known)).toMatchObject({ label: "acme-org/acme-app" });
+  });
+  test("two different repositories are ambiguous", () => {
+    const r = resolveSessionProject(evidence({ records: [record("/srv/repositories/acme-org/acme-app"), record("/srv/repositories/acme-org/acme-tools")] }), known);
+    expect(r).toEqual({ category: "ambiguous_evidence" });
+  });
+  test("a live ledger label and a folder that disagree are ambiguous", () => {
+    const r = resolveSessionProject(evidence({ records: [record("/srv/repositories/acme-org/acme-app")], ledgerLabels: ["acme-org/acme-tools"] }), known);
+    expect(r.category).toBe("ambiguous_evidence");
+  });
+  test("a transcript detection and a folder agree; a parent that agrees only corroborates", () => {
+    const r = resolveSessionProject(evidence({
+      transcripts: [{ detectedProject: "acme-org/acme-app", projectKey: "_" }],
+      records: [record("/srv/repositories/acme-org/acme-app/src")],
+      parents: [{ project: null, cwd: "/srv/repositories/acme-org/acme-app" }],
+    }), known);
+    expect(r).toMatchObject({ category: "recovered", label: "acme-org/acme-app" });
+    expect(r.sources).toContain("parent");
+  });
+  test("a fork: its own subfolder plus the same parent is recovered; a conflicting parent makes it ambiguous", () => {
+    const own = [record("/srv/repositories/acme-org/acme-app/packages/x")];
+    expect(resolveSessionProject(evidence({ records: own, parents: [{ project: null, cwd: "/srv/repositories/acme-org/acme-app" }] }), known).category).toBe("recovered");
+    expect(resolveSessionProject(evidence({ records: own, parents: [{ project: null, cwd: "/srv/repositories/acme-org/acme-tools" }] }), known).category).toBe("ambiguous_evidence");
+    expect(resolveSessionProject(evidence({ records: own, parents: [{ project: null, cwd: "/srv/repositories/acme-org/acme-app" }, { project: null, cwd: "/srv/repositories/acme-org/acme-tools" }] }), known).category).toBe("ambiguous_evidence");
+  });
+  test("a parent alone never gives a label", () => {
+    const r = resolveSessionProject(evidence({ records: [record(null)], parents: [{ project: null, cwd: "/srv/repositories/acme-org/acme-app" }] }), known);
+    expect(r).toEqual({ category: "parent_uncorroborated" });
+  });
+  test("a folder name alone never gives a label (no unique-owner tier)", () => {
+    expect(resolveSessionProject(evidence({ records: [record("/work/stuff/acme-app")] }), known).category).toBe("folder_not_attributable");
+    expect(resolveSessionProject(evidence({ records: [record("/work/stuff/acme-app/src")] }), known).label).toBeUndefined();
+  });
+  test("categories for no evidence", () => {
+    expect(resolveSessionProject(evidence({}), known).category).toBe("no_session_record");
+    expect(resolveSessionProject(evidence({ records: [record(null)] }), known).category).toBe("no_folder_evidence");
+    expect(resolveSessionProject(evidence({ records: [record("/home/fixture-user")] }), known).category).toBe("folder_not_attributable");
+  });
+});
+
+describe("sessionFromHistoricalKey", () => {
+  test("reads the session only from the row's own provider and identity", () => {
+    expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:sess-0001:msg:1")).toBe("sess-0001");
+    expect(sessionFromHistoricalKey("codex", "acct-a", "tr:codex:acct-a:sess-0001:7")).toBe("sess-0001");
+    expect(sessionFromHistoricalKey("kimi", "acct-a", "tr:kimi:acct-a:sess-0001:10:20")).toBe("sess-0001");
+    // Another account or another tool in the key: no proof.
+    expect(sessionFromHistoricalKey("claude", "acct-b", "tr:claude:acct-a:sess-0001:1")).toBeNull();
+    expect(sessionFromHistoricalKey("codex", "acct-a", "tr:claude:acct-a:sess-0001:1")).toBeNull();
+    // An identity that is a prefix of another does not match.
+    expect(sessionFromHistoricalKey("claude", "acct", "tr:claude:acct-a:sess-0001:1")).toBeNull();
+  });
+  test("skips Pi, host history, unknown tools, an empty or unsafe session and a missing key", () => {
+    expect(sessionFromHistoricalKey("anthropic", "acct-a", "tr:pi:anthropic:acct-a:sess-0001:1")).toBeNull();
+    expect(sessionFromHistoricalKey("pi", "acct-a", "tr:pi:acct-a:sess-0001:1")).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", "hh:claude:acct-a:2026-06-01")).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a::1")).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:a/b:1")).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:short:1")).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", null)).toBeNull();
+  });
+});

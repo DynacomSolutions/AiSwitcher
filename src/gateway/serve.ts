@@ -2347,6 +2347,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         ...(!hooks.openStore && ledger.depth <= 100
           ? { runHistorical: () => ingestHistoricalUsageBatch(sharedSql, {
             archive: historicalArchive,
+            recoverProjects: true,
             maxLineBytes: historicalIngestLineLimit(process.env),
             ...(homeStore ? { loadBedrockIdentities: () => readHistoricalBedrockIdentities(homeStore) } : {}),
           }) }

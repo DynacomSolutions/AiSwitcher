@@ -26,6 +26,7 @@ import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
+import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
@@ -83,6 +84,8 @@ export interface HistoricalIngestOptions {
    */
   sessionsArchive?: HistoricalSessionArchive;
   loadBedrockIdentities?: () => Promise<readonly BedrockIdentityNames[]>;
+  /** Run the project recovery pass (`project-recovery-pg.ts`) once the archives are caught up. Off by default. */
+  recoverProjects?: boolean;
   maxFiles?: number;
   maxLineBytes?: number;
   maxBatchBytes?: number;
@@ -99,6 +102,8 @@ export interface HistoricalIngestResult {
   eventsInserted: number;
   historyEventsInserted: number;
   detectedProjectsBackfilled?: number;
+  /** Blank rows that the project recovery pass labelled in this tick. */
+  projectRowsRecovered?: number;
   /** Session archive files read or marked in this tick (already included in `filesProcessed`). */
   sessionFilesProcessed?: number;
   /** Files held for retry and oversized records found in this batch. */
@@ -922,7 +927,7 @@ interface SessionCandidateRow {
 }
 
 /** The label of one stored session path: the Claude project folder key first, then the working-folder layouts. */
-function labelOfSessionPath(kind: string, root: string | null, relPath: string | null, known: Iterable<string>): string | null {
+export function labelOfSessionPath(kind: string, root: string | null, relPath: string | null, known: Iterable<string>): string | null {
   const key = deriveSessionProjectKey(kind, relPath);
   const fromKey = key === "_" ? undefined : decodeProjectKey(key, known);
   if (fromKey) return fromKey;
@@ -936,14 +941,14 @@ function labelOfSessionPath(kind: string, root: string | null, relPath: string |
 }
 
 /** The only distinct label of `labels`, else null: two different labels are ambiguous and give none. */
-function onlyLabel(labels: Iterable<string | null>): string | null {
+export function onlyLabel(labels: Iterable<string | null>): string | null {
   const set = new Set<string>();
   for (const label of labels) if (label) set.add(label);
   return set.size === 1 ? [...set][0]! : null;
 }
 
 /** The label of a session row's own `project` column, else of its working folder. */
-function labelOfSessionRow(row: { project: string | null; cwd: string | null }, known: Iterable<string>): string | null {
+export function labelOfSessionRow(row: { project: string | null; cwd: string | null }, known: Iterable<string>): string | null {
   const direct = storedProjectLabel(row.project, known);
   if (direct) return direct;
   const cwd = row.cwd?.trim() ?? "";
@@ -1432,6 +1437,23 @@ export async function ingestSessionArchiveBatch(
  * statement timeouts, and rewinds `gateway_usage_projects_state` automatically when older rows land.
  */
 export async function ingestHistoricalUsageBatch(
+  sql: SQL,
+  opts: HistoricalIngestOptions = {},
+): Promise<HistoricalIngestResult> {
+  const result = await ingestHistoricalUsageBatchInner(sql, opts);
+  if (opts.recoverProjects !== true || result.skipped || result.behind) return result;
+  // Archive files are caught up: recover the project of blank rows from the stored evidence (bounded, idempotent).
+  const recovery = await recoverHistoricalProjects(sql);
+  if (recovery.skipped) return { ...result, behind: true };
+  return {
+    ...result,
+    projectRowsRecovered: recovery.rowsRecovered,
+    minInsertedTs: result.minInsertedTs === null || (recovery.minTs !== null && recovery.minTs < result.minInsertedTs) ? (recovery.minTs ?? result.minInsertedTs) : result.minInsertedTs,
+    behind: recovery.behind,
+  };
+}
+
+async function ingestHistoricalUsageBatchInner(
   sql: SQL,
   opts: HistoricalIngestOptions = {},
 ): Promise<HistoricalIngestResult> {
