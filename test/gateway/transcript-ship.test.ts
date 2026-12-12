@@ -192,6 +192,9 @@ describe("classifyTranscript", () => {
       new TextEncoder().encode(JSON.stringify({ type: "session_meta", payload: { cwd } })),
     );
     expect(detect("C:\\work\\repositories\\.worktrees\\Fixture-Org\\task\\Fixture-Repo")).toBe("fixture-org/fixture-repo");
+    expect(detect("/srv/repositories/fixture-org\\fixture-repo")).toBeUndefined();
+    expect(detect("\\repositories\\fixture-org\\fixture-repo")).toBeUndefined();
+    expect(detect("C:repositories\\fixture-org\\fixture-repo")).toBeUndefined();
     expect(detect("/srv/repositories/fixture-org/fixture-repo/..")).toBeUndefined();
     expect(detect("/srv/repositories/fixture-org/fixture-repo/repositories/other-org/other-repo")).toBeUndefined();
     expect(detect("https://example.com/repositories/fixture-org/fixture-repo")).toBeUndefined();

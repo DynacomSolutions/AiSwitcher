@@ -410,9 +410,9 @@ describe("enrichment loop", () => {
     for (const payload of conflicts) {
       expect(wholePass("codex", rel, [JSON.stringify({ type: "session_meta", payload })]).fields.project).toBeNull();
     }
-    const canonical = { id: "fixture-native-id", cwd: "C:\\work\\repositories\\Fixture-Org\\Other", git: { repository_url } };
+    const canonical = { id: "fixture-native-id", cwd: "C:\\work\\repositories\\Fixture-Org\\Fixture-Repo", git: { repository_url } };
     expect(wholePass("codex", rel, [JSON.stringify({ type: "session_meta", payload: canonical })]).fields)
-      .toMatchObject({ cwd: canonical.cwd, project: "Fixture-Org/Other" });
+      .toMatchObject({ cwd: canonical.cwd, project: "fixture-org/fixture-repo" });
   });
 
   test("start runs the loop until stop, and stop waits for the pass", async () => {

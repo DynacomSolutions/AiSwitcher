@@ -2,7 +2,8 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Identity } from "../../identities/types.ts";
 import { listRecentFilesAsync } from "../../shared/local-spend.ts";
-import { labelFromRemoteUrl } from "../../shared/project-label.ts";
+import { labelFromRemoteUrl, validProjectLabel } from "../../shared/project-label.ts";
+import { projectFromCwd } from "./indexer-shared.ts";
 import { truncateLabel } from "../resume/label.ts";
 import { type TranscriptDto, type TranscriptTurnDto, type TreeNodeDto } from "./types.ts";
 import {
@@ -53,19 +54,30 @@ import { TurnCollector } from "./turn-collector.ts";
 interface CodexMeta {
   id?: string;
   cwd?: string;
-  remoteProject?: string;
+  headerProject?: string | null;
   parentThreadId?: string;
   threadSource?: string;
   agentNickname?: string;
   startedAt?: number;
 }
 
-/** A hosted repository named by the metadata. Alternate fields must agree when more than one gives a label. */
-export function projectFromSessionMetaRemote(payload: Record<string, unknown>): string | undefined {
-  if (typeof payload.id === "string" && typeof payload.session_id === "string" && payload.id !== payload.session_id) return undefined;
+/** The native id is usable only when the aliases agree. */
+export function codexSessionMetaId(payload: Record<string, unknown>): string | undefined {
+  const { id, session_id: sessionId } = payload;
+  if (id != null && sessionId != null && id !== sessionId) return undefined;
+  const ref = id ?? sessionId;
+  return typeof ref === "string" && ref.trim() !== "" ? ref : undefined;
+}
+
+/** Null means the header names competing projects. Undefined means it gives no project. */
+export function codexSessionMetaProject(payload: Record<string, unknown>, cwdProject: string | null): string | null | undefined {
   const git = payload.git;
   const fields = git && typeof git === "object" && !Array.isArray(git) ? git as Record<string, unknown> : undefined;
   const labels = new Set<string>();
+  const explicit = validProjectLabel(payload.project);
+  const cwd = validProjectLabel(cwdProject);
+  if (cwd) labels.add(cwd);
+  if (explicit) labels.add(explicit);
   for (const raw of [fields?.repository_url, fields?.url, payload.repository_url]) {
     if (typeof raw !== "string") continue;
     const url = raw.trim();
@@ -73,7 +85,7 @@ export function projectFromSessionMetaRemote(payload: Record<string, unknown>): 
     const project = labelFromRemoteUrl(url);
     if (project) labels.add(project);
   }
-  return labels.size === 1 ? labels.values().next().value : undefined;
+  return labels.size > 1 ? null : labels.values().next().value;
 }
 
 export function parseMetaLine(line: string | undefined): CodexMeta | undefined {
@@ -82,12 +94,13 @@ export function parseMetaLine(line: string | undefined): CodexMeta | undefined {
   if (!entry || entry.type !== "session_meta") return undefined;
   const payload = entry.payload as Record<string, unknown> | undefined;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-  const id = payload.id ?? payload.session_id;
-  const remoteProject = typeof id === "string" && id.trim() !== "" ? projectFromSessionMetaRemote(payload) : undefined;
+  const id = codexSessionMetaId(payload);
+  const cwd = typeof payload.cwd === "string" ? payload.cwd : undefined;
+  const headerProject = id === undefined ? undefined : codexSessionMetaProject(payload, projectFromCwd(cwd));
   return {
     ...(typeof id === "string" ? { id } : {}),
-    ...(typeof payload.cwd === "string" ? { cwd: payload.cwd } : {}),
-    ...(remoteProject ? { remoteProject } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(headerProject !== undefined ? { headerProject } : {}),
     ...(typeof payload.parent_thread_id === "string" ? { parentThreadId: payload.parent_thread_id } : {}),
     ...(typeof payload.thread_source === "string" ? { threadSource: payload.thread_source } : {}),
     ...(typeof payload.agent_nickname === "string" ? { agentNickname: payload.agent_nickname } : {}),

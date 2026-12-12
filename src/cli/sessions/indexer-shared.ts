@@ -75,7 +75,10 @@ const validPair = (org: string | undefined, repo: string | undefined): string | 
 
 /** Normalise a filesystem path for evidence checks. Keep the original value for storage and display. */
 export function absoluteProjectPath(value: string): string | undefined {
-  const path = value.trim().replace(/\\/g, "/");
+  const trimmed = value.trim();
+  const driveQualified = /^[a-z]:[\\/]/i.test(trimmed);
+  if (!driveQualified && trimmed.includes("\\")) return undefined;
+  const path = driveQualified ? trimmed.replace(/\\/g, "/") : trimmed;
   if (!/^(?:\/|[a-z]:\/)/i.test(path) || path.includes("//") || /[\x00-\x1f\x7f]/.test(value)) return undefined;
   const parts = path.split("/");
   if (parts.some((part) => part === "." || part === "..")) return undefined;

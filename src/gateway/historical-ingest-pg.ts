@@ -153,6 +153,7 @@ interface SessionCutoffRow {
 const toMs = (v: Date | string | null | undefined): number =>
   v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : Number.NaN;
 
+const earliest = (a: string | null, b: string | null): string | null => (a === null ? b : b === null || a < b ? a : b);
 const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : new Date(v).toISOString());
 
 /** The known project labels with their explicit evidence attached (`project-knowledge-pg.ts`). Never read from the rolled-up table. */
@@ -717,12 +718,16 @@ async function reconcileHistoryPass(
   });
 }
 
+// The archive pass can use project knowledge that is unavailable to the shipper.
+export const ARCHIVED_PROJECT_METADATA_VERSION = TRANSCRIPT_METADATA_VERSION + 1;
+
 interface BackfillCandidateRow {
   id: string;
   tool: string;
+  session_id: string;
+  generation: number;
   project_key: string;
   shipped_bytes: number | string;
-  event_ts?: Date | string | null;
 }
 
 export interface DetectedProjectBackfillResult {
@@ -735,8 +740,7 @@ export interface DetectedProjectBackfillResult {
 
 /**
  * Bounded console-side pass that populates `ais_transcript_file.detected_project` for already-shipped
- * transcripts whose `project_key` does not decode cleanly (such as `_` Codex rows and org-root Claude
- * sessions). Uses `metadata_version < TRANSCRIPT_METADATA_VERSION` so each file runs once, and rewinds
+ * transcripts using a decoded Claude folder key or evidence from the stored lines. Uses `metadata_version < ARCHIVED_PROJECT_METADATA_VERSION` so each file runs once, and rewinds
  * `gateway_usage_projects_state` for dates that gained a detected project.
  */
 export async function backfillTranscriptDetectedProjects(
@@ -754,14 +758,14 @@ export async function backfillTranscriptDetectedProjects(
 
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   const candidates = (await sql`
-    SELECT tf.id::text, tf.tool, tf.project_key, tf.shipped_bytes,
-           COALESCE(tf.first_event_at, tf.last_event_at, tf.created_at) AS event_ts
+    SELECT tf.id::text, tf.tool, tf.session_id, tf.generation, tf.project_key, tf.shipped_bytes
     FROM ais_transcript_file tf
     WHERE tf.diverged_at IS NULL
       AND tf.shipped_bytes > 0
       AND tf.tool = ANY(${tools}::text[])
       AND COALESCE(tf.detected_project, '') = ''
-      AND tf.metadata_version < ${TRANSCRIPT_METADATA_VERSION}
+      AND (tf.metadata_version < ${TRANSCRIPT_METADATA_VERSION}
+           OR (tf.tool = 'claude' AND tf.metadata_version < ${ARCHIVED_PROJECT_METADATA_VERSION}))
     ORDER BY COALESCE(tf.last_event_at, tf.first_event_at, tf.created_at) DESC, tf.id DESC
     LIMIT ${maxFiles + 1}`) as BackfillCandidateRow[];
 
@@ -773,18 +777,17 @@ export async function backfillTranscriptDetectedProjects(
 
   const knownProjects = await loadKnownProjects(sql);
   interface BackfillOutcome {
-    id: string;
+    file: BackfillCandidateRow;
     detectedProject: string | null;
-    eventTs: string | null;
   }
   const outcomes: BackfillOutcome[] = [];
   const toRead: BackfillCandidateRow[] = [];
   let batchBytes = 0;
 
   for (const file of batch) {
-    const decoded = decodeProjectKey(file.project_key, knownProjects);
+    const decoded = decodeProjectKey(file.project_key, knownProjects, { learned: false });
     if (decoded !== undefined) {
-      outcomes.push({ id: file.id, detectedProject: null, eventTs: null });
+      outcomes.push({ file, detectedProject: file.tool === "claude" ? decoded : null });
       continue;
     }
     const shippedBytes = Number(file.shipped_bytes);
@@ -819,7 +822,7 @@ export async function backfillTranscriptDetectedProjects(
       while (nextIndex < toRead.length) {
         const file = toRead[nextIndex++]!;
         const shippedBytes = Number(file.shipped_bytes);
-        const tracker = new TranscriptProjectTracker(knownProjects);
+        const tracker = new TranscriptProjectTracker(knownProjects, file.tool === "codex" ? file.session_id : undefined);
         let read: LineReadResult;
         try {
           read = await streamTranscriptLines(
@@ -846,15 +849,14 @@ export async function backfillTranscriptDetectedProjects(
             read.miss === "gap" ||
             read.miss === "missing_object"
           ) {
-            outcomes.push({ id: file.id, detectedProject: null, eventTs: null });
+            outcomes.push({ file, detectedProject: null });
           } else {
             behind = true;
           }
           continue;
         }
         const detected = read.skippedRecords === 0 ? tracker.resolve({ allowPlurality: true }) ?? null : null;
-        const eventTs = detected && file.event_ts ? toIso(file.event_ts) : null;
-        outcomes.push({ id: file.id, detectedProject: detected, eventTs });
+        outcomes.push({ file, detectedProject: detected });
       }
     };
 
@@ -873,27 +875,40 @@ export async function backfillTranscriptDetectedProjects(
 
     let backfilled = 0;
     let minTs: string | null = null;
-    for (const item of outcomes) {
-      if (item.detectedProject !== null) {
-        await tx`
-          UPDATE ais_transcript_file
-          SET detected_project = COALESCE(NULLIF(detected_project, ''), ${item.detectedProject}),
-              metadata_version = GREATEST(metadata_version, ${TRANSCRIPT_METADATA_VERSION}),
-              metadata_updated_at = now()
-          WHERE id = ${item.id}::bigint`;
-        backfilled += 1;
-        if (item.eventTs !== null && (minTs === null || item.eventTs < minTs)) {
-          minTs = item.eventTs;
-        }
-      } else {
-        await tx`
-          UPDATE ais_transcript_file
-          SET metadata_version = GREATEST(metadata_version, ${TRANSCRIPT_METADATA_VERSION})
-          WHERE id = ${item.id}::bigint`;
+    let firstEvidenceTs: string | null = null;
+    let unknownStart = false;
+    for (const { file, detectedProject } of outcomes) {
+      const updated = await tx`
+        UPDATE ais_transcript_file
+        SET detected_project = COALESCE(${detectedProject}, detected_project),
+            metadata_version = ${ARCHIVED_PROJECT_METADATA_VERSION},
+            metadata_updated_at = CASE WHEN ${detectedProject}::text IS NULL THEN metadata_updated_at ELSE now() END
+        WHERE id = ${file.id}::bigint AND generation = ${file.generation} AND shipped_bytes = ${file.shipped_bytes}::bigint
+          AND project_key = ${file.project_key} AND diverged_at IS NULL
+          AND COALESCE(detected_project, '') = '' AND metadata_version < ${ARCHIVED_PROJECT_METADATA_VERSION}
+        RETURNING first_event_at, COALESCE(first_event_at, last_event_at, created_at) AS event_ts`;
+      if (updated.length === 0) {
+        behind = true;
+        continue;
       }
+      if (detectedProject === null) continue;
+      backfilled += 1;
+      minTs = earliest(minTs, toIso(updated[0]!.event_ts));
+      const first = updated[0]!.first_event_at;
+      if (first === null) unknownStart = true;
+      else firstEvidenceTs = earliest(firstEvidenceTs, toIso(first));
     }
-    if (backfilled > 0 && minTs !== null) {
-      await rewindProjectsState(tx, minTs);
+    if (backfilled > 0) {
+      // Revisit old blank ledger rows using the same bounded pass as late session evidence.
+      // Reset the keyset on the earliest affected day, including when that day was partly scanned.
+      const from = unknownStart ? null : firstEvidenceTs;
+      await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
+      await tx`
+        UPDATE gateway_usage_project_recovery_state
+        SET done_through = (${from}::timestamptz AT TIME ZONE 'UTC')::date,
+            resume_provider = NULL, resume_identity = NULL, resume_session = NULL, updated_at = now()
+        WHERE id = 1 AND (${from}::timestamptz IS NULL OR done_through >= (${from}::timestamptz AT TIME ZONE 'UTC')::date)`;
+      if (minTs !== null) await rewindProjectsState(tx, minTs);
     }
     return { skipped: false as const, backfilled, minTs };
   });
@@ -1331,7 +1346,7 @@ export async function ingestSessionArchiveBatch(
         const cwd = file.cwd?.trim() ?? "";
         const fallbackProject =
           storedProjectLabel(file.project, knownProjects) ??
-          (cwd !== "" ? (labelFromCwd(cwd, knownProjects) ?? null) : null);
+          (file.kind !== "codex" && cwd !== "" ? (labelFromCwd(cwd, knownProjects) ?? null) : null);
         const extractor = createHistoricalTranscriptExtractor({
           tool: file.kind,
           identity,
@@ -1365,9 +1380,9 @@ export async function ingestSessionArchiveBatch(
         }
         let events = extractor.finish();
         let project = events.find((e) => e.project !== null)?.project ?? fallbackProject;
-        if (project === null) {
+        if (project === null && !extractor.hasProjectConflict) {
           // Nothing in the row or the lines named a repository: try the other paths and the parent session.
-          const recovered = await recoverSessionProject(sql, file, knownProjects);
+          const recovered = (cwd === "" ? undefined : labelFromCwd(cwd, knownProjects)) ?? await recoverSessionProject(sql, file, knownProjects);
           if (recovered) {
             project = recovered;
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
@@ -1491,7 +1506,6 @@ async function ingestHistoricalUsageBatchInner(
       ...(partialFiles > 0 ? { partialFiles, skippedRecords } : {}),
     };
   };
-  const earliest = (a: string | null, b: string | null): string | null => (a === null ? b : b === null || a < b ? a : b);
   const SKIPPED: HistoricalIngestResult = { filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0, minInsertedTs: null, behind: true, skipped: true };
 
   if (!opts.archive) {

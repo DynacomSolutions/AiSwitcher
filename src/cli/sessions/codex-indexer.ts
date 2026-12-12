@@ -19,7 +19,8 @@ export interface CodexIndexState {
   lines: number;
   metaId?: string;
   cwd?: string;
-  remoteProject?: string;
+  remoteProject?: string; // Read existing index state written before headerProject.
+  headerProject?: string | null;
   parentThreadId?: string;
   threadSource?: string;
   agentNickname?: string;
@@ -57,7 +58,7 @@ export function advanceCodexIndex(prev: CodexIndexState | null, chunk: IndexChun
       if (meta) {
         if (meta.id !== undefined) s.metaId = meta.id;
         if (meta.cwd !== undefined) s.cwd = meta.cwd;
-        if (meta.remoteProject !== undefined && projectFromCwd(meta.cwd) === null) s.remoteProject = meta.remoteProject;
+        if (meta.headerProject !== undefined) s.headerProject = meta.headerProject;
         if (meta.parentThreadId !== undefined) s.parentThreadId = meta.parentThreadId;
         if (meta.threadSource !== undefined) s.threadSource = meta.threadSource;
         if (meta.agentNickname !== undefined) s.agentNickname = meta.agentNickname;
@@ -94,13 +95,14 @@ export function codexIndexFields(s: CodexIndexState): SessionIndexFields {
   if (title === undefined) title = s.firstUser;
   if (title === undefined && isChild) title = s.threadSource;
   const titleLabel = title === undefined ? "" : label(title);
+  const project = s.headerProject === undefined ? projectFromCwd(s.cwd) ?? s.remoteProject ?? null : s.headerProject;
   return {
     sessionRef: s.metaId ?? codexRefFromPath(s.relPath),
     parentRef: s.parentThreadId ?? null,
     agentName: isChild ? (s.agentNickname ?? null) : null,
     title: titleLabel === "" ? null : titleLabel,
-    cwd: s.cwd ?? null,
-    project: projectFromCwd(s.cwd) ?? s.remoteProject ?? null,
+    cwd: s.headerProject === null || s.metaId === undefined ? null : s.cwd ?? null,
+    project: s.metaId === undefined ? null : project,
     model: s.model ?? null,
     startedAt: s.metaStartedAt ?? s.firstTs ?? null,
     updatedAt: s.lastTs ?? null,

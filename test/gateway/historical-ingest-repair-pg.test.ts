@@ -2,11 +2,13 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import type { HistoricalUsageEvent } from "../../src/gateway/historical-ingest.ts";
 import {
+  ARCHIVED_PROJECT_METADATA_VERSION,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
   insertEventsInTx,
   type HistoricalIngestOptions,
 } from "../../src/gateway/historical-ingest-pg.ts";
+import { PROJECT_RECOVERY_VERSION } from "../../src/gateway/project-recovery-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
@@ -92,7 +94,9 @@ if (!url && process.env.CI && !optOut) {
       for (const table of [
         "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily",
         "gateway_usage_historical_history_state", "gateway_usage_historical_file_state", "gateway_usage_historical_session_state",
-        "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part",
+        "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part", "ais_session_path",
+        "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows",
+        "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
       ]) {
         await db.unsafe(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
       }
@@ -155,6 +159,88 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("completed transcript-only import recovers blank projects once from the archived Claude key", async () => {
+    await withIngestTables(async (db) => {
+      const ts = new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const day = ts.slice(0, 10);
+      const today = new Date().toISOString().slice(0, 10);
+      const session = "fixture-claude-completed";
+      const identity = "fixture-claude-account";
+      const project = "fixture-org/fixture-repo";
+      const manual = "fixture-org/manual";
+      const key = (index: number) => `tr:claude:${identity}:${session}:${index}`;
+
+      await db`
+        INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, created_at, default_project)
+        VALUES ('fixture-app', 'fixture-owner', 'fixture', 'claude', 'anthropic', '{}'::jsonb, 'active', now(), ${project})`;
+      const [file] = await db`
+        INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, first_event_at, metadata_version)
+        VALUES ('fixture-node', 'claude', ${identity}, '-srv-repositories-fixture-org-fixture-repo', ${session}, 'fixture.jsonl', 128, ${ts}, ${TRANSCRIPT_METADATA_VERSION})
+        RETURNING id`;
+      await db`
+        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, status, line_limit_bytes)
+        VALUES (${file!.id}, 0, 128, 2, 'done', 1024)`;
+      await db.begin(async (tx) => {
+        await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
+        await tx`
+          INSERT INTO gateway_usage_project_recovery_state (id, version, done_through, sweep_day, sweep_at)
+          VALUES (1, ${PROJECT_RECOVERY_VERSION}, ${today}::date + 1, ${today}, now())`;
+        await tx`SELECT set_config('ais.history_writer', ${String(HISTORICAL_HISTORY_RECONCILE_VERSION)}, true)`;
+        await insertEventsInTx(tx, [
+          { ...event(ts, key(0), null), identity, sessionKey: session },
+          { ...event(ts, key(1), manual, 25, 0.75), identity, sessionKey: session },
+        ]);
+      });
+      await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', ${today}, true)`;
+      await db`
+        INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, detected_project, metadata_version)
+        VALUES ('fixture-node', 'claude', ${identity}, '-srv-repositories-fixture-org-fixture-repo', 'fixture-other-session',
+                'prior.jsonl', 128, ${manual}, ${ARCHIVED_PROJECT_METADATA_VERSION + 1})`;
+      await db`
+        INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, status, line_limit_bytes)
+        SELECT id, generation, shipped_bytes, 0, 'done', 1024 FROM ais_transcript_file WHERE rel_path = 'prior.jsonl'`;
+
+      const readRows = () => db<Array<{
+        historical_key: string; project: string | null; input_tokens: string; output_tokens: string;
+        cache_read_tokens: string; cache_write_tokens: string; est_cost_usd: number | null;
+      }>>`
+        SELECT historical_key, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd
+        FROM gateway_usage ORDER BY historical_key`;
+      const before = await readRows();
+      const { identity: ageIdentity } = await makeKeys();
+      const objects = new FakeObjects();
+      const options = { recoverProjects: true, archive: { ageIdentity, objects: { get: (name: string) => objects.read(name) } } };
+      expect(await ingestHistoricalUsageBatch(db, options)).toMatchObject({
+        filesProcessed: 0, eventsInserted: 0, detectedProjectsBackfilled: 1, projectRowsRecovered: 1, behind: false,
+      });
+      const after = before.map((row, i) => i === 0 ? { ...row, project } : row);
+      expect(await readRows()).toEqual(after);
+      expect(await db<Array<{ detected_project: string | null; metadata_version: number }>>`
+        SELECT detected_project, metadata_version FROM ais_transcript_file ORDER BY rel_path`).toEqual([
+        { detected_project: project, metadata_version: ARCHIVED_PROJECT_METADATA_VERSION },
+        { detected_project: manual, metadata_version: ARCHIVED_PROJECT_METADATA_VERSION + 1 },
+      ]);
+      expect(await db<Array<{ historical_key: string; label: string; previous_project: string | null }>>`
+        SELECT historical_key, label, previous_project FROM gateway_usage_project_recovery_rows`).toEqual([
+        { historical_key: key(0), label: project, previous_project: null },
+      ]);
+      expect(await db<Array<{ rolled_through: string; complete: boolean }>>`
+        SELECT rolled_through::text, complete FROM gateway_usage_projects_state`).toEqual([
+        { rolled_through: day, complete: false },
+      ]);
+
+      const provenance = await db`SELECT * FROM gateway_usage_project_recovery_rows`;
+      const importState = await db`SELECT * FROM gateway_usage_historical_file_state`;
+      expect(await ingestHistoricalUsageBatch(db, options)).toMatchObject({
+        filesProcessed: 0, eventsInserted: 0, projectRowsRecovered: 0, behind: false,
+      });
+      expect(await readRows()).toEqual(after);
+      expect(await db`SELECT * FROM gateway_usage_project_recovery_rows`).toEqual(provenance);
+      expect(await db`SELECT * FROM gateway_usage_historical_file_state`).toEqual(importState);
+      expect(objects.reads).toEqual([]);
+    });
+  });
+
   for (const [archiveKind, legacy] of [["transcript", false], ["session", false], ["transcript", true], ["session", true]] as const) {
     test(`${archiveKind} archive counts oversized UTF-8 records and retries exactly once${legacy ? " (legacy done row, limit 0)" : ""}`, async () => {
       await withIngestTables(async (db) => {
@@ -177,7 +263,7 @@ if (!url && process.env.CI && !optOut) {
         const [file] = archiveKind === "transcript"
           ? await db`
               INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes, metadata_version)
-              VALUES ('fixture-node', 'codex', 'fixtures-account', '_', ${session}, 'session.jsonl', ${total.length}, ${TRANSCRIPT_METADATA_VERSION})
+              VALUES ('fixture-node', 'codex', 'fixtures-account', '_', ${session}, 'session.jsonl', ${total.length}, ${ARCHIVED_PROJECT_METADATA_VERSION})
               RETURNING id`
           : await db`
               INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, committed_bytes, head_sha256)

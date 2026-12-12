@@ -7,13 +7,13 @@ import {
   isPoolIdentity,
 } from "../../src/gateway/historical-ingest.ts";
 import {
+  ARCHIVED_PROJECT_METADATA_VERSION,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
-import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { rollupSource, planRollupRange } from "../../src/gateway/usage-rollup.ts";
 import {
   PROJECTS_ROLLUP_INSERT_SQL,
@@ -3120,10 +3120,10 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         if (text.includes("FROM gateway_usage_history")) return [];
         if (text.includes("FROM ais_transcript_file tf")) {
           return files
-            .filter((f) => !f.detected_project && f.metadata_version < 4)
-            .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
+            .filter((f) => !f.detected_project && f.metadata_version < ARCHIVED_PROJECT_METADATA_VERSION)
+            .map((f) => ({ ...f, generation: 0, session_id: `fixture-${f.id}` }));
         }
-        if (text.includes("FROM gateway_usage_projects_daily")) {
+        if (text.includes("FROM gateway_usage") && text.includes("default_project")) {
           return [{ project: "acme/app-one" }, { project: "acme/service-bff" }];
         }
         if (text.includes("FROM ais_transcript_part")) {
@@ -3154,19 +3154,12 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
         if (text.includes("UPDATE ais_transcript_file")) {
-          if (text.includes("SET detected_project")) {
-            const [proj, ver, id] = values as [string, number, string];
-            const row = files.find((f) => f.id === String(id));
-            if (row) {
-              row.detected_project = proj;
-              row.metadata_version = Math.max(row.metadata_version, Number(ver));
-            }
-          } else {
-            const [ver, id] = values as [number, string];
-            const row = files.find((f) => f.id === String(id));
-            if (row) row.metadata_version = Math.max(row.metadata_version, Number(ver));
-          }
-          return [];
+          const [project, version, , id] = values as [string | null, number, unknown, string];
+          const row = files.find((f) => f.id === id);
+          if (!row) return [];
+          row.detected_project = project;
+          row.metadata_version = version;
+          return [{ first_event_at: row.event_ts, event_ts: row.event_ts }];
         }
         if (text.includes("UPDATE gateway_usage_projects_state")) {
           rewound.target = String(values[0]);
@@ -3198,11 +3191,11 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     };
 
     const first = await ingestHistoricalUsageBatch(makeSql(), { archive });
-    expect(first.detectedProjectsBackfilled).toBe(2);
+    expect(first.detectedProjectsBackfilled).toBe(3);
     expect(s3Reads).toBe(2); // File 503 decoded directly and skipped S3 reads.
     expect(files.find((f) => f.id === "501")!.detected_project).toBe("acme/app-one");
     expect(files.find((f) => f.id === "502")!.detected_project).toBe("acme/service-bff");
-    expect(files.every((f) => f.metadata_version === TRANSCRIPT_METADATA_VERSION)).toBe(true);
+    expect(files.every((f) => f.metadata_version === ARCHIVED_PROJECT_METADATA_VERSION)).toBe(true);
     expect(rewound.target).toBe("2026-12-05T11:30:00.000Z");
 
     // Second pass runs once per file: zero additional S3 reads.
@@ -3224,8 +3217,8 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         if (text.includes("FROM gateway_usage_history")) return [];
         if (text.includes("FROM ais_transcript_file tf")) {
           return files
-            .filter((f) => !f.detected_project && f.metadata_version < 4)
-            .map((f) => ({ id: f.id, tool: f.tool, project_key: f.project_key, shipped_bytes: f.shipped_bytes, event_ts: f.event_ts }));
+            .filter((f) => !f.detected_project && f.metadata_version < ARCHIVED_PROJECT_METADATA_VERSION)
+            .map((f) => ({ ...f, generation: 0, session_id: `fixture-${f.id}` }));
         }
         if (text.includes("FROM gateway_usage_projects_daily")) return [];
         if (text.includes("FROM ais_transcript_part")) {
@@ -3238,10 +3231,11 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
         }
         if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
         if (text.includes("UPDATE ais_transcript_file")) {
-          const [ver, id] = values as [number, string];
+          const [, ver, , id] = values as [unknown, number, unknown, string];
           const row = files.find((f) => f.id === String(id));
-          if (row) row.metadata_version = Math.max(row.metadata_version, Number(ver));
-          return [];
+          if (!row) return [];
+          row.metadata_version = Math.max(row.metadata_version, Number(ver));
+          return [{ first_event_at: row.event_ts, event_ts: row.event_ts }];
         }
         return [];
       };
@@ -3261,7 +3255,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
     const archive = { objects: { get: async () => undefined }, ageIdentity };
     const res = await ingestHistoricalUsageBatch(makeSql(), { archive });
     expect(res.behind).toBe(false);
-    expect(files.every((f) => f.metadata_version === TRANSCRIPT_METADATA_VERSION)).toBe(true);
+    expect(files.every((f) => f.metadata_version === ARCHIVED_PROJECT_METADATA_VERSION)).toBe(true);
   });
 
   test("migration 0063 adds gateway_apps.default_project, rewinds projects state, and is registered in pg-store.ts", async () => {

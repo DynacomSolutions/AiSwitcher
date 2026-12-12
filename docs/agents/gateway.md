@@ -3221,9 +3221,9 @@ cwd, project, model, times, message count, parent). It is off by default.
   age decrypt, gunzip, check length and SHA-256 against the part row, split into lines and call `advanceSessionIndex`.
   The fields and the new `scan_state` go to the row in one `UPDATE ... WHERE indexed_bytes = <value read>`. Another
   runner that got there first makes that update a no-op, so a leader change never double-writes.
-- A Codex index takes a hosted Git remote from the first `session_meta` record when the working folder gives no project.
-  Remote fields that give different labels are ambiguous. The index stores only the canonical label and checks the native session reference on write.
-  Existing project labels take precedence.
+- The Codex index and historical importer use project fields from the first `session_meta` record for the matching native session.
+  The working folder, explicit project and hosted Git remotes must agree if they name a repository.
+  The index stores the canonical label and preserves existing projects.
 - Resume: the stored `scan_state` is continued only when it has the known version and kind, belongs to the same path and
   ends at `indexed_bytes`. Anything else is read again from byte 0. A crash loses nothing: the state moves only with the
   write.
@@ -3242,8 +3242,10 @@ cwd, project, model, times, message count, parent). It is off by default.
 ### Refresh stored project evidence
 
 Historical session attribution version 4 re-reads eligible finished imports with blank projects from their stored parts.
-Transcript metadata version 5 rechecks shipped files with blank labels through the shipper or the archive metadata backfill.
+The archive metadata pass rechecks blank Claude projects with metadata versions below 6. It can store a verified label from the archived folder key.
+A new label rewinds the bounded project recovery cursor to the first event day. The recovery pass records each ledger change and rewinds the roll-up.
 Both passes use the existing keys and preserve previously attributed rows.
+Only drive-qualified working folders can use Windows backslashes as separators.
 
 To refresh a completed Codex session tree index, select a bounded batch of affected file IDs with blank projects.
 Reset `indexed_bytes` to zero and `scan_state` to `'{}'::jsonb` in one update.

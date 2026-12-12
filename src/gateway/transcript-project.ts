@@ -63,11 +63,9 @@ export function labelFromCwd(cwd: string, known?: Iterable<string>, opts: { lear
 export function matchProjectFromLegacyCwd(cwd: string, known: Iterable<string>): string | undefined {
   const labels = buildKnownProjectIndex(known);
   if (labels.size === 0) return undefined;
-  const segments = cwd
-    .trim()
-    .toLowerCase()
-    .split(/[\\/]+/u)
-    .filter((seg) => seg !== "");
+  const path = absoluteProjectPath(cwd);
+  if (!path) return undefined;
+  const segments = path.toLowerCase().split("/").filter((seg) => seg !== "");
   const hits = new Set<string>();
   for (let i = 0; i + 1 < segments.length; i++) {
     const pair = `${segments[i]}/${segments[i + 1]}`;
@@ -111,7 +109,7 @@ export function absolutePathFromProjectKey(key: string): string | undefined {
  *       repo name (`.base` worktrees `<org>--base-<repo>` and T3 worktrees `<org>-t3-<c>-<hex>-<repo>`), so
  *       subdirectories are never absorbed into the repo name. Ambiguous keys stay undefined.
  */
-export function decodeProjectKey(projectKey: string, known: Iterable<string> = []): string | undefined {
+export function decodeProjectKey(projectKey: string, known: Iterable<string> = [], opts: { learned?: boolean } = {}): string | undefined {
   const trimmed = projectKey.trim();
   if (trimmed === "" || trimmed === "_") return undefined;
 
@@ -123,7 +121,7 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
 
   // 2. Raw or percent-encoded filesystem path (e.g. Grok `%2Fsrv%2Frepositories%2F...`).
   const path = absolutePathFromProjectKey(trimmed);
-  if (path) return labelFromCwd(path, known);
+  if (path) return labelFromCwd(path, known, opts);
   if (!/^-[a-z0-9._-]+$/iu.test(trimmed)) return undefined;
 
   // 3. Lossy `-`-encoded path (Claude `-srv-...`, Pi `--srv-...--`).

@@ -75,24 +75,30 @@ if (!url && process.env.CI && !optOut) {
       const objects = new FakeObjects();
       const repository_url = "https://example.com/fixture-org/fixture-repo.git";
       const cwd = "/srv/short-checkout";
-      const refs = ["fixture-native-a", "fixture-native-b", "fixture-native-c"];
+      const refs = ["fixture-native-a", "fixture-native-b", "fixture-native-c", "fixture-native-d", "fixture-native-e", "fixture-native-f"];
       for (const [i, sessionRef] of refs.entries()) {
         const rel = `archived_sessions/renamed-${i}.jsonl`;
-        const id = i === 1 ? refs[0] : sessionRef;
-        const lines = [JSON.stringify({ type: "session_meta", payload: { id, cwd, git: { repository_url } } })];
+        const id = i === 1 ? refs[0] : i === 4 ? undefined : sessionRef;
+        const project = i === 3 ? "fixture-org/other" : i === 5 ? "Fixture-Org/Fixture-Repo" : undefined;
+        const lines = [JSON.stringify({ type: "session_meta", payload: { id, cwd, project, git: { repository_url } } })];
         await ingestLines(store, objects, rel, `remote-${i}`, lines, 1, 0, 0, { kind: "codex", sessionRef, root: `/srv/codex/fixture-account-${i}` });
       }
       await admin`UPDATE ais_session_file SET project = 'fixture-org/independent' WHERE session_ref = ${refs[2]!}`;
       const enricher = new SessionEnricher({ store, source: objects, identity: keys.identity, isLeader: () => true });
-      expect(await enricher.runOnce()).toMatchObject({ enriched: 3, errors: 0 });
-      const indexed = await admin<Array<{ session_ref: string; project: string | null; cwd: string; scan_state: unknown }>>`
+      expect(await enricher.runOnce()).toMatchObject({ enriched: 6, errors: 0 });
+      const indexed = await admin<Array<{ session_ref: string; project: string | null; cwd: string | null; scan_state: unknown }>>`
         SELECT session_ref, project, cwd, scan_state FROM ais_session_file ORDER BY session_ref`;
       expect(indexed.map(({ session_ref, project, cwd }) => ({ session_ref, project, cwd }))).toEqual([
         { session_ref: refs[0], project: "fixture-org/fixture-repo", cwd },
-        { session_ref: refs[1], project: null, cwd },
+        { session_ref: refs[1], project: null, cwd: null },
         { session_ref: refs[2], project: "fixture-org/independent", cwd },
+        { session_ref: refs[3], project: null, cwd: null },
+        { session_ref: refs[4], project: null, cwd: null },
+        { session_ref: refs[5], project: "fixture-org/fixture-repo", cwd },
       ]);
-      expect(JSON.stringify(indexed[1]!.scan_state)).not.toContain("remoteProject");
+      expect(indexed[1]!.scan_state).not.toHaveProperty("headerProject");
+      expect(indexed[3]!.scan_state).toMatchObject({ headerProject: null });
+      expect(await enricher.runOnce()).toMatchObject({ enriched: 0, errors: 0 });
       expect(JSON.stringify(indexed)).not.toContain(repository_url);
     });
 

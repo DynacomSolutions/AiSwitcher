@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { stat, type FileHandle } from "node:fs/promises";
+import { codexSessionMetaId, codexSessionMetaProject } from "../../cli/sessions/codex.ts";
 import { absoluteProjectPath, projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
 import { contextOfKnown } from "../../shared/project-context.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
@@ -385,12 +386,14 @@ function pickPlurality(
  */
 export class TranscriptProjectTracker {
   private directProject: string | undefined;
+  private firstLine = true;
+  private conflictingHeader = false;
   private readonly known: KnownProjectIndex;
   private readonly toolCallCounts = new Map<string, number>();
   private readonly contentCounts = new Map<string, number>();
 
   /** `known` (`org/repo` labels) enables matching legacy working folders that `projectFromCwd` rejects. */
-  constructor(known?: Iterable<string>) {
+  constructor(known?: Iterable<string>, private readonly codexSessionId?: string) {
     this.known = buildKnownProjectIndex(known);
   }
 
@@ -471,11 +474,23 @@ export class TranscriptProjectTracker {
   }
 
   observeLine(line: string): TranscriptLineProjects {
-    if (line.trim() === "") return { toolProjects: [], contentProjects: [] };
+    const isHeader = this.firstLine;
+    this.firstLine = false;
+    if (this.conflictingHeader || line.trim() === "") return { toolProjects: [], contentProjects: [] };
     try {
       const parsed = JSON.parse(line);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         return { toolProjects: [], contentProjects: [] };
+      }
+      if (this.codexSessionId !== undefined && parsed.type === "session_meta") {
+        const payload = parsed.payload;
+        if (!isHeader || !payload || typeof payload !== "object" || Array.isArray(payload) ||
+            codexSessionMetaId(payload) !== this.codexSessionId) return { toolProjects: [], contentProjects: [] };
+        const cwd = typeof payload.cwd === "string" ? labelFromCwd(payload.cwd, this.known, { learned: false }) : undefined;
+        const project = codexSessionMetaProject(payload, cwd ?? null);
+        this.conflictingHeader = project === null;
+        if (project) this.directProject = project;
+        return { ...(project ? { directProject: project } : {}), toolProjects: [], contentProjects: [] };
       }
       return this.observeEntry(parsed as Record<string, unknown>);
     } catch {
@@ -484,7 +499,7 @@ export class TranscriptProjectTracker {
   }
 
   resolve(opts?: { allowPlurality?: boolean }): string | undefined {
-    if (this.directProject) return this.directProject;
+    if (this.conflictingHeader || this.directProject) return this.directProject;
     const allowPlurality = opts?.allowPlurality === true;
     if (this.toolCallCounts.size > 0) {
       if (allowPlurality) {
@@ -515,14 +530,14 @@ export class TranscriptProjectTracker {
  * `Active Workspaces:`, `Workspace Path:`, `<cwd>`), and canonical repository paths in `tool_calls`/`tool_use` args or unambiguous `content` paths.
  */
 export function detectProjectFromTranscriptBytes(
-  _tool: string,
+  tool: string,
   plain: Uint8Array,
-  opts?: { allowPlurality?: boolean },
+  opts?: { allowPlurality?: boolean; sessionId?: string },
 ): string | undefined {
   if (plain.byteLength === 0) return undefined;
   const slice = plain.byteLength <= PROJECT_SCAN_BYTES ? plain : plain.subarray(0, PROJECT_SCAN_BYTES);
   const lines = new TextDecoder().decode(slice).split("\n");
-  const tracker = new TranscriptProjectTracker();
+  const tracker = new TranscriptProjectTracker(undefined, tool === "codex" ? opts?.sessionId : undefined);
   for (const line of lines) {
     const hit = tracker.observeLine(line);
     if (hit.directProject) return hit.directProject;
@@ -827,15 +842,15 @@ export class TranscriptShipper {
       if (this.needsMetadataBackfill(row) && size > 0) {
         const headBuf = await readAt(fh, 0, Math.min(size, PROJECT_SCAN_BYTES));
         const headTimes = eventTimesOfBytes(headBuf);
-        let detectedProject = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, headBuf, { allowPlurality }) : undefined;
+        let detectedProject = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, headBuf, { allowPlurality, sessionId: f.sessionId }) : undefined;
         let firstEventAtMs = row.firstEventAtMs === null ? headTimes.first : null;
         let lastEventAtMs = row.lastEventAtMs === null ? headTimes.last : null;
-        if (size > PROJECT_SCAN_BYTES && (row.lastEventAtMs === null || (!row.detectedProject && !detectedProject))) {
+        if (size > PROJECT_SCAN_BYTES && (row.lastEventAtMs === null || (f.tool !== "codex" && !row.detectedProject && !detectedProject))) {
           const tailLen = Math.min(size, TIME_WINDOW_BYTES);
           const tailBuf = await readAt(fh, size - tailLen, tailLen);
           const tailTimes = eventTimesOfBytes(tailBuf);
           if (row.lastEventAtMs === null && tailTimes.last !== null) lastEventAtMs = tailTimes.last;
-          if (!row.detectedProject && !detectedProject) detectedProject = detectProjectFromTranscriptBytes(f.tool, tailBuf, { allowPlurality });
+          if (f.tool !== "codex" && !row.detectedProject && !detectedProject) detectedProject = detectProjectFromTranscriptBytes(f.tool, tailBuf, { allowPlurality });
         }
         const fallbackMs = validEventMs(mtimeMs);
         if (row.firstEventAtMs === null && firstEventAtMs === null && fallbackMs !== null) firstEventAtMs = lastEventAtMs ?? fallbackMs;
@@ -875,7 +890,8 @@ export class TranscriptShipper {
           const fallbackMs = offset === 0 && end >= size && times.first === null && times.last === null ? validEventMs(mtimeMs) : null;
           const firstEventAtMs = times.first ?? fallbackMs;
           const lastEventAtMs = times.last ?? fallbackMs;
-          const detectedProject: string | undefined = !row.detectedProject ? detectProjectFromTranscriptBytes(f.tool, plain, { allowPlurality }) : undefined;
+          const detectedProject: string | undefined = !row.detectedProject && (f.tool !== "codex" || offset === 0)
+            ? detectProjectFromTranscriptBytes(f.tool, plain, { allowPlurality, sessionId: f.sessionId }) : undefined;
           const metadataVersion: number = offset === 0 ? TRANSCRIPT_METADATA_VERSION : (row.metadataVersion ?? 0);
           const tailLen = Math.min(HEAD_BYTES, plain.byteLength);
           const part: PartRecord = {

@@ -11,7 +11,7 @@ import {
 } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 import { estimateCost, type UsageCounts } from "./usage.ts";
-import { projectFromSessionMetaRemote } from "../cli/sessions/codex.ts";
+import { codexSessionMetaId, codexSessionMetaProject } from "../cli/sessions/codex.ts";
 
 /**
  * Synthetic gateway app name for pre-gateway historical usage ingested into `gateway_usage`.
@@ -120,6 +120,7 @@ export interface TranscriptExtractInput extends TranscriptStreamExtractInput {
 }
 
 export interface HistoricalTranscriptExtractor {
+  readonly hasProjectConflict?: boolean;
   pushLine(line: string): void;
   finish(): HistoricalUsageEvent[];
 }
@@ -383,11 +384,13 @@ function createCodexExtractor(
     firstModel ??= model;
   };
   let cwdProject: string | null = null;
+  let conflictingHeader = false;
   let lastSeenProject: string | null = null;
   let lastTotalSig: string | undefined;
   let idx = 0;
 
   return {
+    get hasProjectConflict() { return conflictingHeader; },
     pushLine(line: string): void {
       const relevant = line.includes("token_count") || line.includes("turn_context") || line.includes("session_meta");
       const isHeader = firstRecord;
@@ -407,7 +410,7 @@ function createCodexExtractor(
       } catch {
         return;
       }
-      const projects = explicitProject === null ? tracker.observeEntry(parsed) : undefined;
+      const projects = explicitProject === null && parsed.type !== "session_meta" ? tracker.observeEntry(parsed) : undefined;
       if (projects) {
         const lineProj = pickLineProject(projects);
         if (lineProj) lastSeenProject = lineProj;
@@ -416,17 +419,18 @@ function createCodexExtractor(
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
-        // The folder wins; a short checkout path (no `repositories/` or `.worktrees/` segment) falls back to the git remote.
-        // The learned folder lookup is the weakest evidence: the git remote of the session itself comes first.
-        const matchesSession = !input.requireMatchingSessionMeta ||
-          (input.sessionId !== "" && (payload.id ?? payload.session_id) === input.sessionId);
-        const p =
-          projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false }) ??
-          explicitProject ??
-          validProjectLabel(payload.project) ??
-          (isHeader && matchesSession ? projectFromSessionMetaRemote(payload) : undefined) ??
-          projectFromCwdSafe(payload.cwd, knownIndex(input));
-        if (p) cwdProject = p;
+        if (isHeader && explicitProject === null) {
+          const id = codexSessionMetaId(payload);
+          const cwd = projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false });
+          if (id !== undefined && id === input.sessionId) {
+            const project = codexSessionMetaProject(payload, cwd);
+            conflictingHeader = project === null;
+            cwdProject = project === undefined ? projectFromCwdSafe(payload.cwd, knownIndex(input)) : project;
+          } else if (!input.requireMatchingSessionMeta && payload.id == null && payload.session_id == null) {
+            // Older transcripts without a native id can still provide their working folder.
+            cwdProject = cwd;
+          }
+        }
         if (model === null) noteModel(payload.model);
         return;
       }
@@ -473,7 +477,7 @@ function createCodexExtractor(
           cacheWriteTokens: cacheWrite,
           sessionKey: input.sessionId || null,
           client: "codex",
-          project: cwdProject ?? explicitProject ?? lastSeenProject,
+          project: explicitProject ?? (conflictingHeader ? null : cwdProject ?? lastSeenProject),
           historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
         };
         const ev = makeEvent(params);
@@ -492,7 +496,7 @@ function createCodexExtractor(
         }
       }
       const fallbackProject =
-        cwdProject ?? explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
+        explicitProject ?? (conflictingHeader ? null : cwdProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject);
       if (fallbackProject !== null) {
         for (const ev of out) {
           if (ev.project === null) ev.project = fallbackProject;

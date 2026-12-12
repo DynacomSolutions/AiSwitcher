@@ -68,19 +68,19 @@ describe("loop 5 part 1: Codex git remote and Claude project key", () => {
   const extract = (text: string) => extractHistoricalTranscriptEvents({ tool: "codex", identity: "acct-codex", sessionId: "codex-git-1", projectKey: "_", text });
 
   test("a short checkout path falls back to git.repository_url", () => {
-    const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
+    const events = extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
     expect(events).toHaveLength(1);
     expect(events[0]!.project).toBe("acme-org/acme-app");
   });
 
   test("git.url and payload.repository_url are read as well", () => {
-    expect(extract(codexText({ cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
-    expect(extract(codexText({ cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
+    expect(extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
+    expect(extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
   });
 
-  test("a folder that names the repository wins over the remote", () => {
-    const events = extract(codexText({ cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
-    expect(events[0]!.project).toBe("acme-org/acme-app");
+  test("a folder and remote that name different repositories leave the project blank", () => {
+    const events = extract(codexText({ id: "codex-git-1", cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
+    expect(events[0]!.project).toBeNull();
   });
 
   test("a remote that is a filesystem path gives no project", () => {
@@ -107,6 +107,14 @@ describe("loop 5 part 1: Codex git remote and Claude project key", () => {
       id: input.sessionId, cwd: "/srv/short-checkout", git: { repository_url, url: "https://example.com/fixture-org/other" },
     });
     expect(extractHistoricalTranscriptEvents({ ...input, text: conflicting })).toEqual(mismatch);
+    const payloadProject = (project: string, id = input.sessionId) => codexText({
+      id, cwd: "/srv/short-checkout", project, git: { repository_url },
+    });
+    expect(extractHistoricalTranscriptEvents({ ...input, text: payloadProject("Fixture-Org/Fixture-Repo") })).toEqual(supported);
+    for (const text of [payloadProject("fixture-org/other"), payloadProject("fixture-org/fixture-repo", "other-native")]) {
+      expect(extractHistoricalTranscriptEvents({ ...input, text })).toEqual(mismatch);
+      expect(extractHistoricalTranscriptEvents({ ...input, text, detectedProject: "fixture-org/independent" })).toEqual(independent);
+    }
   });
 
   test("deriveSessionProjectKey reads an encoded project folder at the start of the path", () => {
