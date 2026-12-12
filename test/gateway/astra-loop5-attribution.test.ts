@@ -236,6 +236,24 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     rel_path: `claude/${account}.projects/${encodeURIComponent("/srv/repositories/acme-org/" + repo)}/${session}.jsonl`,
   });
 
+  test("a project-rooted archive requires the exact account, encoded folder and session", async () => {
+    const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
+    for (const [root, file, accepted] of [
+      [`claude/acct-a.projects/${key}`, SESSION, true],
+      [`claude/acct-a/projects/${key}`, SESSION, true],
+      [`claude/acct-b/projects/${key}`, SESSION, false],
+      [`claude/acct-a/projects/${key}`, "other-session", false],
+      [`backup/acct-a/projects/${key}`, SESSION, false],
+      [`claude/acct-a/projects/${key}`, "../" + SESSION, false],
+    ] as const) {
+      const h = await harness({ paths: [{ root: "/srv/archive/" + root, rel_path: file + ".jsonl" }] });
+      for (let pass = 0; pass < 2; pass++) {
+        await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+        expect([...h.existing.values()]).toEqual([{ project: accepted ? "acme-org/acme-app" : null, tokens: 10_000 }]);
+      }
+    }
+  });
+
   test("a new split root uses its account and a replay preserves its original key", async () => {
     const relPath = copy().rel_path.slice("claude/".length);
     for (const checkpoint of [undefined, "default"]) {

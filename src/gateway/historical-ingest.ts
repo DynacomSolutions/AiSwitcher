@@ -1691,6 +1691,15 @@ export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: st
 /** The Claude project folder key of a session path (`projects/<key>/...`), else `_` like `NO_PROJECT`. */
 export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined, root?: string | null): string {
   if (kind !== "claude" || !relPath || /[\x00-\x1f\x7f]/.test(relPath)) return "_";
+  // Some archive roots include the encoded folder. Only accept the complete
+  // shipper layout and a session tail, never a repository name from the root.
+  const archive = root?.replaceAll("\\", "/").replace(/\/+$/, "");
+  const tail = relPath.replaceAll("\\", "/");
+  const layout = archive?.match(/(?:^|\/)(claude\/(?:[^/]+\.projects|[^/]+\/projects)\/[^/]+)$/u)?.[1];
+  if (layout && /^(?:[^/]+|[^/]+\/subagents\/agent-[^/]+)\.jsonl$/u.test(tail)) {
+    const ref = classifyTranscript(layout + "/" + tail);
+    if (ref && (/^-[a-z0-9._-]+$/iu.test(ref.projectKey) || absolutePathFromProjectKey(ref.projectKey))) return ref.projectKey;
+  }
   const split = splitClaudeRef(root, relPath);
   if (split) return split.projectKey;
   const rel = relPath.replace(/\\/g, "/").split("/");
