@@ -145,7 +145,7 @@ describe("evaluateLaunchGate", () => {
     expect(outcome.warn).toContain("SSO");
   });
 
-  test("no cached state -> allow with warn + refresh queued; the inline estimate shows in the warn", () => {
+  test("no cached state allows launch and requests a refresh with the inline estimate in the warning", () => {
     const outcome = evaluateLaunchGate("codex", "guarded", {
       ...MAPPED,
       cache: cache({}),
@@ -154,6 +154,7 @@ describe("evaluateLaunchGate", () => {
     expect(outcome.decision).toBe("allow");
     expect(outcome.warn).toContain("no spend state cached");
     expect(outcome.warn).toContain("$12.50");
+    expect(outcome.warn).not.toContain("queued");
     expect(outcome.refresh).toBe(true);
   });
 
@@ -169,6 +170,49 @@ describe("evaluateLaunchGate", () => {
     });
     expect(staleBreach.decision).toBe("block");
     expect(staleBreach.refresh).toBe(true);
+  });
+});
+
+describe("runLaunchGate on a cache miss", () => {
+  test.each([
+    ["refresh starts", (): boolean => true, true],
+    ["refresh returns false", (): boolean => false, false],
+    ["refresh throws", (): boolean => { throw new Error("SYNTHETIC_FIXTURE refresh failure"); }, false],
+  ] as const)("%s", async (_name, refresh, started) => {
+    const dir = mkdtempSync(join(tmpdir(), "ais-gate-refresh-"));
+    let attempts = 0;
+    try {
+      const outcome = await runLaunchGate({
+        toolName: "codex",
+        configDir: join(dir, "guarded"),
+        cachePath: join(dir, "missing-cache.json"),
+        mode: "enforce",
+        awsProfileDeps: {
+          awsProfilesPath: "mapping",
+          awsConfigPath: "config",
+          readText: (path) => path === "mapping"
+            ? JSON.stringify({ version: 1, identities: { guarded: { profile: "fake-profile" } } })
+            : "[profile fake-profile]\nsso_account_id = 123456789012\nregion = eu-west-2\n",
+        },
+        refresh: () => {
+          attempts += 1;
+          return refresh();
+        },
+      });
+      expect(attempts).toBe(1);
+      expect(outcome).toMatchObject({ applies: true, decision: "allow", refresh: true });
+      expect(outcome.warn).toContain("no spend state cached for account ...9012");
+      if (started) {
+        expect(outcome.warn).toContain("background refresh queued");
+      } else {
+        expect(outcome.warn).toContain("background refresh could not start");
+        expect(outcome.warn).toContain("Spend monitoring is degraded for this launch");
+        expect(outcome.warn).not.toContain("queued");
+        expect(outcome.warn).not.toContain("SYNTHETIC_FIXTURE");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
