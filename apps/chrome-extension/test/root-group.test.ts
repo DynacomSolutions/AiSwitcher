@@ -22,7 +22,7 @@ function setup() {
   const executor = new Executor({ api, tabs, state: new State(api.storage) });
   const call = (tool: BrowserTool, args: Record<string, unknown>, s: typeof rootS) => executor.run({ id: `r${++n}`, session: s, tool, args } as CallRequest);
   const json = (r: Awaited<ReturnType<typeof call>>) => JSON.parse(r.ok && r.content[0]?.type === "text" ? r.content[0].text : "{}");
-  const create = async (s: typeof rootS): Promise<number> => json(await call("tabs_create", { url: "https://jobs.example.com/x" }, s)).tabId;
+  const create = async (s: typeof rootS): Promise<number> => json(await call("tabs_create", { url: "https://jobs.example.com/x", newTab: true }, s)).tabId;
   return { api, tabs, call, json, create };
 }
 

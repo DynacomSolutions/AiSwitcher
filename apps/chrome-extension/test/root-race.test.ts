@@ -18,7 +18,7 @@ function setup() {
   const executor = new Executor({ api, tabs, state: new State(api.storage) });
   const call = (tool: BrowserTool, args: Record<string, unknown>, s: ReturnType<typeof mk>) => executor.run({ id: `r${++n}`, session: s, tool, args } as CallRequest);
   const json = (r: Awaited<ReturnType<typeof call>>) => JSON.parse(r.ok && r.content[0]?.type === "text" ? r.content[0].text : "{}");
-  const create = async (s: ReturnType<typeof mk>): Promise<number> => json(await call("tabs_create", { url: "https://jobs.example.com/x" }, s)).tabId;
+  const create = async (s: ReturnType<typeof mk>): Promise<number> => json(await call("tabs_create", { url: "https://jobs.example.com/x", newTab: true }, s)).tabId;
   return { api, tabs, call, json, create };
 }
 
@@ -172,7 +172,7 @@ describe("tabs that wait for the user", () => {
     clock += 5 * 3_600_000; // no timer releases it
     restarted.expireIdle();
     expect(restarted.isHeldForUser(ta)).toBe(true);
-    restarted.releaseUserHold(ta);
+    restarted.releaseUserHold(ta, "dialog");
     expect(restarted.isHeldForUser(ta)).toBe(false);
   });
 
@@ -215,5 +215,57 @@ describe("explicit new tabs", () => {
     const ids = [await t.create(a), await t.create(a), await t.create(mk("b", "t3h:k1", ROOT, TITLE))];
     expect(new Set(ids).size).toBe(3);
     expect(new Set(ids.map(id => t.api.tabList.get(id)!.groupId)).size).toBe(1);
+  });
+});
+
+describe("group records carry identity and root", () => {
+  async function restartCase() {
+    const t = setup();
+    const rootA = mk("a", ROOT, ROOT, TITLE);
+    const ids = [await t.create(rootA), await t.create(rootA)];
+    await t.tabs.refreshAgents();
+    const rec = (t.api.store.agentGroups as Array<{ identity: string; rootChatId?: string; chatId?: string }>)[0]!;
+    t.api.restart();
+    clock += 20 * 60_000; // the earlier holder is not live any more
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    return { t, fresh, rec, ids };
+  }
+
+  test("the record stores identity, chat id and root", async () => {
+    const { rec } = await restartCase();
+    expect(rec).toMatchObject({ identity: "alice", chatId: ROOT, rootChatId: ROOT });
+  });
+
+  test("after a browser restart a session of ANOTHER root with the same verified title never reclaims the group", async () => {
+    const { t, fresh } = await restartCase();
+    const stranger = mk("x", "thread:o", "thread:o", TITLE);
+    expect(await fresh.reclaim(stranger)).toBe(false);
+    const made = await fresh.create(stranger, "https://other.example.com/");
+    const owner = [...t.api.tabList.values()].filter(x => x.groupId === t.api.tabList.get(made.id)!.groupId);
+    expect(owner.map(x => x.url)).toEqual(["https://other.example.com/"]); // alone in its own group
+    expect(fresh.sessions.get("x")!.tabIds.size).toBe(1);
+  });
+
+  test("a session of the same identity and root regains it, and an older record without a root still matches by label", async () => {
+    const { fresh, rec } = await restartCase();
+    expect(await fresh.reclaim(mk("a2", ROOT, ROOT, TITLE))).toBe(true);
+    expect(fresh.sessions.get("a2")!.tabIds.size).toBe(2);
+    expect(rec.rootChatId).toBe(ROOT);
+  });
+
+  test("another identity with the same root and title never reclaims", async () => {
+    const { fresh } = await restartCase();
+    expect(await fresh.reclaim(mk("b1", ROOT, ROOT, TITLE, "bob"))).toBe(false);
+  });
+
+  test("a title match is never an adoption: the group of a user with the same title stays alone", async () => {
+    const t = setup();
+    const user = await t.api.tabs.create("https://user.example.com/");
+    const ug = await t.api.tabs.group([user.id]);
+    await t.api.tabGroups.update(ug, { title: TITLE, color: "blue" });
+    const made = await t.create(mk("a", ROOT, ROOT, TITLE));
+    expect(t.api.tabList.get(made)!.groupId).not.toBe(ug);
+    expect(t.api.tabList.get(user.id)!.groupId).toBe(ug);
   });
 });

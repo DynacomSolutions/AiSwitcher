@@ -376,7 +376,7 @@ describe("args and tools", () => {
   });
 
   test("every tool except list_browsers has a schema", () => {
-    expect(Object.keys(TOOL_SCHEMAS)).toHaveLength(28);
+    expect(Object.keys(TOOL_SCHEMAS)).toHaveLength(29);
     expect(Object.keys(TOOL_SCHEMAS)).toContain("close_group");
     expect(Object.keys(TOOL_SCHEMAS)).toContain("handle_dialog");
     expect(Object.keys(TOOL_SCHEMAS)).toContain("upload_file");
