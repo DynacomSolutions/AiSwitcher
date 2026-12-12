@@ -297,7 +297,8 @@ export class Executor {
         // Browser and extension pages are left out: no agent tool may use them.
         const usable = (t: TabInfo) => !isInternalUrl(t.url);
         const own = listed.own.filter(usable), granted = listed.granted.filter(usable), other = listed.other.filter(usable);
-        const view = (t: TabInfo) => ({ tabId: t.id, url: t.url, title: t.title, active: t.active, groupId: t.groupId, ...(t.splitViewId !== undefined && t.splitViewId !== -1 ? { splitViewId: t.splitViewId } : {}) });
+        const waiting = (t: TabInfo) => { const h = this.tabs.userHold(t.id); return h?.user && h.identity === session.identity ? { waitingForUser: true, ...(h.note !== undefined ? { waitReason: h.note } : {}) } : {}; };
+        const view = (t: TabInfo) => ({ tabId: t.id, url: t.url, title: t.title, active: t.active, groupId: t.groupId, ...(t.splitViewId !== undefined && t.splitViewId !== -1 ? { splitViewId: t.splitViewId } : {}), ...waiting(t) });
         const dialog = (t: TabInfo) => {
           const d = this.dialogs.get(t.id);
           return d ? { dialog: { type: d.type, message: d.message, url: d.url, ...(d.defaultPrompt !== undefined ? { defaultPrompt: d.defaultPrompt } : {}) } } : {};
@@ -307,11 +308,11 @@ export class Executor {
         const mineGroup = this.tabs.sessions.get(session.id)?.groupId;
         // `scope` and `grantedGroups` are additive: "own" tabs are in this session's own group, "granted" tabs sit in a group the user granted.
         const ownView = (t: TabInfo) => (t.groupId !== -1 && t.groupId !== mineGroup && this.tabs.grantee(t.groupId) === session.id ? grantedView(t) : { ...actionable(t), scope: "own" });
-        return text(JSON.stringify({ sessionTabs: [...own.map(ownView), ...granted.map(grantedView)], otherTabs: other.map(view), grantedGroups: this.tabs.grantedGroups(session.id), groups: await this.tabs.groupsOverview(session.id), savedGroups: await this.tabs.savedGroups(session.identity), note: "groupId is -1 for a tab that is in no group. A group in groups with scope other can be asked for with request_group (the user must approve). groups lists every open tab group: scope own is the group of this session, granted is a group the user granted, saved is a saved group, other is any other group. otherTabs are read-only; use adopt_tab to control one. scope \"granted\" tabs belong to a group the user granted: use and open tabs in them (tabs_create with groupId), but you cannot rename or close that group. savedGroups are named groups that outlive a session: open one with open_group. A tab with \"dialog\" has a JavaScript dialog open: other calls on it fail with dialog_open until you answer it with handle_dialog." }));
+        return text(JSON.stringify({ sessionTabs: [...own.map(ownView), ...granted.map(grantedView)], otherTabs: other.map(view), grantedGroups: this.tabs.grantedGroups(session.id), groups: await this.tabs.groupsOverview(session.id), savedGroups: await this.tabs.savedGroups(session.identity), note: "groupId is -1 for a tab that is in no group. A group in groups with scope other can be asked for with request_group (the user must approve). groups lists every open tab group: scope own is the group of this session, granted is a group the user granted, saved is a saved group, other is any other group. otherTabs are read-only; use adopt_tab to control one. scope \"granted\" tabs belong to a group the user granted: use and open tabs in them (tabs_create with groupId), but you cannot rename or close that group. savedGroups are named groups that outlive a session: open one with open_group. A tab with \"dialog\" has a JavaScript dialog open: other calls on it fail with dialog_open until you answer it with handle_dialog. A tab with waitingForUser was marked with wait_for_user: it stays open until released. Reuse a tab listed here (navigate it) instead of opening another with tabs_create." }));
       }
       case "tabs_create": {
         this.throwIfAborted(sig);
-        const { url, groupId, splitWithTabId } = a("tabs_create");
+        const { url, groupId, splitWithTabId, newTab } = a("tabs_create");
         const target = url ? this.normaliseUrl(url) : undefined;
         if (session.chat === true && groupId !== undefined) throw new ToolError("forbidden_tab", "A chat cannot open tabs in a granted group.");
         if (splitWithTabId !== undefined) {
@@ -336,7 +337,15 @@ export class Executor {
           await this.markControlled(made.id, session);
           return text(JSON.stringify({ tabId: made.id, url: made.url, groupId }));
         }
-        const tab = await this.tabs.create(session, target);
+        // An ordinary repeat open of an exact URL this session (or its root) already has returns that tab. newTab, a split, a group, a chat and any busy,
+        // waiting, popup, adopted, approved, granted or saved tab always open a new one. Nothing is navigated or moved.
+        // The look-up and the open run as one step per root and URL, so two parallel identical calls open one tab.
+        const opened = await this.openOrReuse(session, target, newTab === true);
+        if (opened.reused) {
+          await this.markControlled(opened.tab.id, session);
+          return text(JSON.stringify({ tabId: opened.tab.id, url: opened.tab.url, reused: true, ...(opened.tab.groupId !== -1 ? { groupId: opened.tab.groupId } : {}), note: "This session already had a tab on this exact URL, so no tab was opened. Use this tabId. Pass newTab true to open another tab on purpose." }));
+        }
+        const tab = opened.tab;
         if (session.chat === true) {
           // The gateway must accept the new tab before the agent can use it.
           const links = [...new Set([...this.tabs.chatLinks(session.id), tab.id])];
@@ -526,6 +535,22 @@ export class Executor {
           return text(`Adopted tab ${tabId}: ${tab.title}. ${this.dialogError(tabId, d).message}`);
         }
         return text(`Adopted tab ${tabId}: ${tab.title}`);
+      }
+      case "wait_for_user": {
+        const { tabId, reason, release } = a("wait_for_user");
+        this.throwIfAborted(sig);
+        if (session.chat === true) throw new ToolError("bad_args", "A chat session cannot mark a tab as waiting for the user: its tabs stay until the chat closes.");
+        const held = this.tabs.userHold(tabId);
+        if (release === true) {
+          // A tab the session ended with is released by a session of the same identity and root: it has no owner but stays held until then.
+          if (!held?.user) return text(`Tab ${tabId} was not marked with wait_for_user.`);
+          if (!this.tabs.mayReleaseHold(session, tabId)) throw new ToolError("forbidden_tab", `Tab ${tabId} waits for the user on behalf of another session. It cannot be released from this one.`);
+          this.tabs.releaseUserHold(tabId, "user");
+          return text(`Tab ${tabId} is an ordinary tab again. It closes with the session unless you saved or released the group.`);
+        }
+        await this.ownedTab(req, tabId);
+        this.tabs.holdForUser(session.id, tabId, "user", reason);
+        return text(`Tab ${tabId} is marked as waiting for the user${reason ? ` (${reason})` : ""}. It stays open and grouped, and no session end, cleanup or close_group closes it. Ask the user now, naming the browser profile and the tab title. Call wait_for_user with release true when the user is done.`);
       }
       case "wait": {
         await this.sleepFn(a("wait").seconds * 1000, signal);
@@ -727,6 +752,7 @@ export class Executor {
     // Only tabs this session opened or adopted: tabs that merely sit in a granted group are the user's.
     if (!this.tabs.owns(session.id, tabId, session.identity)) return `Tab ${tabId} was not opened by this session, so it cannot be closed.`;
     if (this.tabs.isApproved(session.id, tabId)) return `Tab ${tabId} is in a group the user approved for this session. The session never closes these tabs.`;
+    if (this.tabs.isUserWait(tabId)) return `Tab ${tabId} waits for the user (wait_for_user). Call wait_for_user with release true when the user is done, then close it.`;
     return undefined;
   }
 
@@ -826,6 +852,9 @@ export class Executor {
       ...(sessionId === undefined ? {} : { sessionId }),
     };
     this.dialogs.set(tabId, d);
+    // The tab waits for the user: a session end must not close it, and no timer releases it.
+    const owner = this.tabs.ownerOf(tabId);
+    if (owner !== undefined) this.tabs.holdForUser(owner, tabId, "dialog");
     for (const w of watchers) w.reject(this.dialogError(tabId, d));
   }
 
@@ -839,9 +868,10 @@ export class Executor {
     } catch (e) {
       if (e instanceof ToolError) throw e;
       this.dialogs.delete(tabId);
+      this.tabs.releaseUserHold(tabId, "dialog");
       throw new ToolError("bad_args", `No JavaScript dialog is open on tab ${tabId} any more (${(e as Error).message}).`);
     }
-    if (this.dialogs.get(tabId) === d) this.dialogs.delete(tabId);
+    if (this.dialogs.get(tabId) === d) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId, "dialog"); }
     const what = `${args.accept ? "Accepted" : "Dismissed"} the ${d.type} dialog "${clip(d.message)}".`;
     if (d.type !== "beforeunload") return text(what);
     return text(args.accept
@@ -1013,7 +1043,7 @@ export class Executor {
       this.autoAttached.get(tabId)?.delete(p.sessionId);
     }
     if (method === "Page.javascriptDialogOpening") this.onDialogOpening(tabId, p, sessionId);
-    else if (method === "Page.javascriptDialogClosed" && this.dialogs.get(tabId)?.sessionId === sessionId) this.dialogs.delete(tabId);
+    else if (method === "Page.javascriptDialogClosed" && this.dialogs.get(tabId)?.sessionId === sessionId) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId, "dialog"); }
     // Console, network and navigation state describe the top page only.
     if (sessionId !== undefined) return;
     if (method === "Page.frameNavigated" && !(p.frame as { parentId?: string } | undefined)?.parentId) this.domReady.delete(tabId);
@@ -1053,6 +1083,29 @@ export class Executor {
   }
 
   // ---- tools -------------------------------------------------------------
+
+  private readonly openLocks = new Map<string, Promise<unknown>>();
+
+  /** Returns a reusable tab, or opens a new one. Calls with the same identity, root (or session) and URL run one after the other. */
+  private async openOrReuse(session: SessionRef, target: string | undefined, forceNew: boolean): Promise<{ tab: TabInfo; reused: boolean }> {
+    const work = async (): Promise<{ tab: TabInfo; reused: boolean }> => {
+      if (target !== undefined && !forceNew && session.chat !== true) {
+        const same = await this.tabs.findReusable(session, target, id => this.tabBusy(id));
+        if (same) return { tab: same, reused: true };
+      }
+      return { tab: await this.tabs.create(session, target), reused: false };
+    };
+    if (target === undefined || forceNew || session.chat === true) return work();
+    const key = `${session.identity}\u0000${session.rootChatId ?? session.id}\u0000${target}`;
+    const run = (this.openLocks.get(key) ?? Promise.resolve()).then(work, work);
+    const tail = run.then(() => undefined, () => undefined);
+    this.openLocks.set(key, tail);
+    void tail.then(() => { if (this.openLocks.get(key) === tail) this.openLocks.delete(key); });
+    return run;
+  }
+
+  /** True while a call works on the tab or a dialog is open on it. Such a tab is never reused. */
+  private tabBusy(tabId: number): boolean { return this.dialogs.has(tabId) || this.state.busyTab(tabId); }
 
   private normaliseUrl(raw: string): string {
     const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;

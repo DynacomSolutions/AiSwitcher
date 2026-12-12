@@ -376,7 +376,7 @@ describe("args and tools", () => {
   });
 
   test("every tool except list_browsers has a schema", () => {
-    expect(Object.keys(TOOL_SCHEMAS)).toHaveLength(28);
+    expect(Object.keys(TOOL_SCHEMAS)).toHaveLength(29);
     expect(Object.keys(TOOL_SCHEMAS)).toContain("close_group");
     expect(Object.keys(TOOL_SCHEMAS)).toContain("handle_dialog");
     expect(Object.keys(TOOL_SCHEMAS)).toContain("upload_file");
@@ -971,6 +971,20 @@ describe("JavaScript dialogs", () => {
     expect(answers(api)).toEqual([{ tabId: tab.id, method: "Page.handleJavaScriptDialog", params: { accept: false } }]);
     expect(JSON.parse(textOf(await executor.run(call("tabs_context")))).sessionTabs[0].dialog).toBeUndefined();
     expect(await executor.run(call("handle_dialog", { tabId: tab.id, accept: true }))).toMatchObject({ ok: false, error: "bad_args" });
+  });
+
+  test("a tab with an open dialog waits for the user: a session end leaves it open until the dialog closes", async () => {
+    const { api, tabs, executor } = setup();
+    const tab = await tabs.create(session);
+    const other = await tabs.create(session);
+    await executor.run(call("javascript", { tabId: tab.id, code: "1" })); // attached
+    api.emit(tab.id, "Page.javascriptDialogOpening", { type: "alert", message: "Sign in again", url: "https://example.test/" });
+    expect(tabs.isHeldForUser(tab.id)).toBe(true);
+    await executor.run({ id: "end1", session, tool: "session_end", args: {} } as never);
+    expect(api.tabList.has(tab.id)).toBe(true); // held
+    expect(api.tabList.has(other.id)).toBe(false); // ordinary created tab closes
+    api.emit(tab.id, "Page.javascriptDialogClosed", {});
+    expect(tabs.isHeldForUser(tab.id)).toBe(false);
   });
 
   test("a prompt is answered with promptText; the text is only sent when accepting", async () => {
