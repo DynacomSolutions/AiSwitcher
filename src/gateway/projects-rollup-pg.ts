@@ -195,28 +195,38 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       AND ($4::text IS NULL OR provider = $4) AND ($5::text IS NULL OR identity = $5)`;
   const args = [fromDay, toDay, zone, filter?.provider ?? null, filter?.identity ?? null];
   // Older records can lack the identity column. Their root or relative path must prove account ownership.
-  const sessionRows = await tx.unsafe(`
-    SELECT k.*, f.project, f.cwd, f.identity AS file_identity, f.root, f.rel_path, f.pool
-    FROM (${missingSessions}) k
+  // The full-history drilldown previously scanned the active ledger separately for each archive source.
+  // Materialise only the distinct missing keys. Keep each source separate so conflicting copies remain visible.
+  const archiveRows = await tx.unsafe(`
+    WITH missing AS MATERIALIZED (${missingSessions})
+    SELECT 'file' AS source, k.*, f.project, f.cwd, f.identity AS file_identity, f.root, f.rel_path, f.pool,
+           NULL::text AS copy_root, NULL::text AS copy_path, NULL::text AS copy_pool,
+           NULL::text AS detected_project, NULL::text AS project_key
+    FROM missing k
     JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
       AND (NULLIF(trim(f.identity), '') IS NULL OR trim(f.identity) = k.identity)
     WHERE NULLIF(trim(f.project), '') IS NOT NULL OR NULLIF(trim(f.cwd), '') IS NOT NULL
-       OR (f.kind = 'claude' AND NULLIF(f.rel_path, '') IS NOT NULL)`, args) as SessionRecordRow[];
-  // One physical file can have several gateway archive paths. A copy proves only
-  // its own folder and account. Never carry the original file’s project or cwd across accounts.
-  const copies = await tx.unsafe(`
-    SELECT DISTINCT k.*, f.identity AS file_identity, f.root, f.rel_path, f.pool,
-           p.root AS copy_root, p.rel_path AS copy_path, p.pool AS copy_pool
-    FROM (${missingSessions}) k
+       OR (f.kind = 'claude' AND NULLIF(f.rel_path, '') IS NOT NULL)
+    UNION ALL
+    SELECT DISTINCT 'copy', k.*, NULL, NULL, f.identity, f.root, f.rel_path, f.pool,
+           p.root, p.rel_path, p.pool, NULL, NULL
+    FROM missing k
     JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
     JOIN ais_session_path p ON p.file_id = f.id
-    WHERE k.provider = 'claude' AND (p.root, p.rel_path) IS DISTINCT FROM (f.root, f.rel_path)`, args) as
-    Array<Omit<SessionRecordRow, "project" | "cwd"> & { copy_root: string; copy_path: string; copy_pool: string | null }>;
-  const bySessionRows = await tx.unsafe(`
-    SELECT DISTINCT k.*, f.detected_project, f.project_key
-    FROM (${missingSessions}) k
+    WHERE k.provider = 'claude' AND (p.root, p.rel_path) IS DISTINCT FROM (f.root, f.rel_path)
+    UNION ALL
+    SELECT DISTINCT 'transcript', k.*, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, f.detected_project, f.project_key
+    FROM missing k
     JOIN ais_transcript_file f ON f.tool = k.provider AND f.identity = k.identity AND f.session_id = k.session_key
-    WHERE COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'`, args) as ArchiveRow[];
+    WHERE COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'`, args) as Array<
+      | (SessionRecordRow & { source: "file" })
+      | (Omit<SessionRecordRow, "project" | "cwd"> & { source: "copy"; copy_root: string; copy_path: string; copy_pool: string | null })
+      | (ArchiveRow & { source: "transcript" })
+    >;
+  const sessionRows = archiveRows.filter(row => row.source === "file");
+  const copies = archiveRows.filter(row => row.source === "copy");
+  const bySessionRows = archiveRows.filter(row => row.source === "transcript");
   // A second copy can supply missing evidence or contradict a label. Never multiply a usage row by joining multiple copies.
   const evidence = new Map<string, { key: SessionKey; labels: Set<string> }>();
   function observe(key: SessionKey, label: string | undefined, scoped = false) {

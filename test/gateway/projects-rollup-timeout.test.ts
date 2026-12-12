@@ -251,35 +251,34 @@ describe("session-based project attribution helpers", () => {
     const tx = Object.assign(tag, {
       unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
         if (text.includes("JOIN ais_session_path p")) {
-          const copy = { provider: "claude", identity: "fixture-account", session_key: "copy", root: "archive",
+          expect(text.match(/FROM gateway_usage\b/g)).toHaveLength(1);
+          expect(text.match(/FROM missing k/g)).toHaveLength(3);
+          const copy = { source: "copy", provider: "claude", identity: "fixture-account", session_key: "copy", root: "archive",
             file_identity: "fixture-account", copy_root: "archive",
             copy_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fwidget/copy.jsonl", copy_pool: null };
-          return Promise.resolve([copy, { ...copy, identity: "other" }, { ...copy, session_key: "other" },
-            { ...copy, file_identity: "other", session_key: "foreign", copy_path: copy.copy_path.replace("copy.jsonl", "foreign.jsonl") }]);
-        }
-        if (text.includes("JOIN ais_session_file f")) {
-          const file = {
+          const copies = [copy, { ...copy, identity: "other" }, { ...copy, session_key: "other" },
+            { ...copy, file_identity: "other", session_key: "foreign", copy_path: copy.copy_path.replace("copy.jsonl", "foreign.jsonl") }];
+          const file = { source: "file",
             provider: "claude", identity: "fixture-account", file_identity: "fixture-account", root: "fixture-root",
             rel_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fwidget/session.jsonl",
             project: null, cwd: null, pool: null,
           };
-          return Promise.resolve([
+          const files = [
             { ...file, session_key: "session" },
             { ...file, session_key: "session" },
             { ...file, session_key: "foreign-session" },
             { ...file, session_key: "session", file_identity: "foreign-account", project: "acme/app" },
             { ...file, session_key: "conflict", rel_path: file.rel_path.replace("session.jsonl", "conflict.jsonl") },
-          ]);
-        }
-        if (text.includes("JOIN ais_transcript_file f")) {
-          return Promise.resolve([
+          ];
+          const transcripts = [
             { provider: "claude", identity: "fixture-account", session_key: "conflict", project_key: "_", detected_project: "acme/app" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-known", project_key: "-srv-repositories--worktrees-Acme-task-9-Widget" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project_key: "-srv-repositories--worktrees-Acme-task-9-my-repo" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project_key: "-srv-repositories-acme-app-server" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-org-root", project_key: "-srv-repositories-acme" },
             { provider: "claude", identity: "fixture-account", session_key: "sess-home", project_key: "-home-user" },
-          ]);
+          ];
+          return Promise.resolve([...files, ...copies, ...transcripts.map(row => ({ ...row, source: "transcript" }))]);
         }
         if (text.includes("INSERT INTO gateway_usage_projects_daily")) {
           capturedBySession = JSON.parse(String(vals[3])) as typeof capturedBySession;
