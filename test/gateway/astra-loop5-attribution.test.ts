@@ -182,7 +182,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
     expect(q).toContain("s.project IS NULL");
     expect(q).toContain("s.attribution_version <");
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(2);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(3);
     expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
   });
 
@@ -261,8 +261,8 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(sqlText).toContain("complete = false");
   });
 
-  test("the reconcile version is 9", () => {
-    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(9);
+  test("the reconcile version is 10", () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(10);
   });
 });
 

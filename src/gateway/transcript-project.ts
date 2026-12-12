@@ -1,4 +1,5 @@
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { attachProjectContext, contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 
 /**
@@ -24,13 +25,32 @@ const builtIndexes = new WeakSet<object>();
 
 export function buildKnownProjectIndex(known: Iterable<string> | undefined): KnownProjectIndex {
   if (known && builtIndexes.has(known as object)) return known as KnownProjectIndex;
+  const context = contextOfKnown(known);
   const labels = new Set<string>();
   for (const raw of known ?? []) {
-    const norm = validProjectLabel(raw);
+    const norm = validProjectLabel(raw, context);
     if (norm?.includes("/")) labels.add(norm);
   }
   builtIndexes.add(labels);
-  return labels;
+  // The explicit evidence (owners, repository owners, learned folders) travels with the labels.
+  return context ? attachProjectContext(labels, context) : labels;
+}
+
+/**
+ * The label of a working folder, from the strongest evidence to the weakest:
+ *  1. the repository layout (`projectFromCwd`, which resolves a repo-local worktree through the one known owner of its repository),
+ *  2. an exact consecutive `<org>/<repo>` pair of the path that matches one known label,
+ *  3. the learned folder lookup (`CwdPrefixIndex`): a folder where every explicit session agrees on one label.
+ * Junk shapes (`isPlausibleLabel`) never pass. Returns undefined when nothing matches, or more than one label does.
+ */
+export function labelFromCwd(cwd: string, known?: Iterable<string>, opts: { learned?: boolean } = {}): string | undefined {
+  const context = contextOfKnown(known);
+  const direct = validProjectLabel(projectFromCwd(cwd, context), context);
+  if (direct) return direct;
+  const legacy = known ? matchProjectFromLegacyCwd(cwd, known) : undefined;
+  if (legacy) return legacy;
+  const learned = opts.learned === false ? undefined : context?.cwdIndex?.lookup(cwd.trim());
+  return learned === undefined ? undefined : validProjectLabel(learned, context);
 }
 
 /**
@@ -95,10 +115,7 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
         decoded = trimmed;
       }
     }
-    if (decoded.includes("/")) {
-      const fromPath = projectFromCwd(decoded);
-      return fromPath ? validProjectLabel(fromPath) : matchProjectFromLegacyCwd(decoded, known);
-    }
+    if (decoded.includes("/")) return labelFromCwd(decoded, known);
   }
 
   // 3. Lossy `-`-encoded path (Claude `-srv-...`, Pi `--srv-...--`).
@@ -199,7 +216,7 @@ export function isRepoScopedProjectKey(projectKey: string, known: Iterable<strin
       }
     }
     if (decoded.includes("/")) {
-      const fromPath = projectFromCwd(decoded);
+      const fromPath = projectFromCwd(decoded, contextOfKnown(known));
       return fromPath ? validProjectLabel(fromPath) !== undefined : false;
     }
   }
@@ -241,6 +258,8 @@ export const decodeClaudeProjectKey = decodeProjectKey;
 /** The only label when every key decodes to the same one, else undefined (nothing decoded, or two or more projects). */
 export function uniqueProject(keys: Iterable<string>, known: Iterable<string> = []): string | undefined {
   const knownList = [...known];
+  const context = contextOfKnown(known);
+  if (context) attachProjectContext(knownList, context);
   let only: string | undefined;
   for (const k of keys) {
     const label = decodeProjectKey(k, knownList);
@@ -326,6 +345,8 @@ export function resolveWindowProjects(
 ): ResolvedWindowProject[] {
   if (buckets.length === 0 || activities.length === 0) return [];
   const knownList = [...known];
+  const knownContext = contextOfKnown(known);
+  if (knownContext) attachProjectContext(knownList, knownContext);
   type Decoded = { identity: string | null; pool: string | null; project: string; startMs: number; endMs: number; weight: number };
   const byProvider = new Map<string, Decoded[]>();
   for (const a of activities) {

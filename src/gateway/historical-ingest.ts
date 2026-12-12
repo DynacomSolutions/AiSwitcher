@@ -1,6 +1,6 @@
-import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { contextOfKnown } from "../shared/project-context.ts";
 import { labelFromRemoteUrl, validProjectLabel } from "../shared/project-label.ts";
-import { buildKnownProjectIndex, decodeProjectKey, matchProjectFromLegacyCwd, type KnownProjectIndex } from "./transcript-project.ts";
+import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
 import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
 import {
   stripTrailingRepoPunctuation,
@@ -152,12 +152,10 @@ function knownIndex(input: { knownProjects?: Iterable<string> }): KnownProjectIn
   return idx;
 }
 
-function projectFromCwdSafe(cwd: unknown, known?: Iterable<string>): string | null {
+/** `learned: false` skips the learned folder lookup, for a caller that has stronger evidence to try first (a git remote). */
+function projectFromCwdSafe(cwd: unknown, known?: Iterable<string>, opts: { learned?: boolean } = {}): string | null {
   if (typeof cwd !== "string" || cwd.trim() === "") return null;
-  const cleaned = stripTrailingRepoPunctuation(cwd);
-  const direct = validProjectLabel(projectFromCwd(cleaned));
-  if (direct) return direct;
-  return (known ? matchProjectFromLegacyCwd(cleaned, known) : undefined) ?? null;
+  return labelFromCwd(stripTrailingRepoPunctuation(cwd), known, opts) ?? null;
 }
 
 /** The `org/repo` of a Codex `session_meta` payload's git remote (`git.repository_url`, `git.url`, `repository_url`), else null. */
@@ -174,7 +172,7 @@ export function projectFromSessionMetaRemote(payload: Record<string, unknown>): 
 
 function resolveExplicitProject(input: TranscriptStreamExtractInput): string | null {
   if (input.detectedProject) {
-    const valid = validProjectLabel(stripTrailingRepoPunctuation(input.detectedProject));
+    const valid = validProjectLabel(stripTrailingRepoPunctuation(input.detectedProject), contextOfKnown(input.knownProjects));
     if (valid) return valid;
   }
   if (input.projectKey && input.projectKey !== "_") {
@@ -382,6 +380,14 @@ function createCodexExtractor(
   const out: HistoricalUsageEvent[] = [];
   const tracker = new TranscriptProjectTracker(knownIndex(input));
   let model: string | null = null;
+  /** The first model name of the file. A turn that came before any model line takes it (an unpriced row cannot be repriced later). */
+  let firstModel: string | null = null;
+  const modelless: Array<{ index: number; params: Parameters<typeof makeEvent>[0] }> = [];
+  const noteModel = (raw: unknown): void => {
+    if (typeof raw !== "string" || raw.trim() === "") return;
+    model = raw.trim();
+    firstModel ??= model;
+  };
   let cwdProject: string | null = null;
   let lastSeenProject: string | null = null;
   let lastTotalSig: string | undefined;
@@ -414,14 +420,21 @@ function createCodexExtractor(
 
       if (parsed.type === "session_meta") {
         // The folder wins; a short checkout path (no `repositories/` or `.worktrees/` segment) falls back to the git remote.
-        const p = projectFromCwdSafe(payload.cwd, knownIndex(input)) ?? projectFromSessionMetaRemote(payload);
+        // The learned folder lookup is the weakest evidence: the git remote of the session itself comes first.
+        const p =
+          projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false }) ??
+          projectFromSessionMetaRemote(payload) ??
+          projectFromCwdSafe(payload.cwd, knownIndex(input));
         if (p) cwdProject = p;
+        if (model === null) noteModel(payload.model);
         return;
       }
       if (parsed.type === "turn_context") {
         const p = projectFromCwdSafe(payload.cwd, knownIndex(input));
         if (p) cwdProject = p;
-        if (typeof payload.model === "string" && payload.model.trim() !== "") model = payload.model.trim();
+        // The model of a turn: the plain field, else the collaboration settings of newer Codex versions. A turn with neither keeps the last one.
+        const mode = payload.collaboration_mode as { settings?: { model?: unknown } } | undefined;
+        noteModel(payload.model ?? mode?.settings?.model);
         return;
       }
       if (parsed.type === "event_msg" && payload.type === "token_count") {
@@ -446,11 +459,13 @@ function createCodexExtractor(
         const uncachedInput = Math.max(0, rawInput - cached - cacheWrite);
         const output = nonNegInt(usage.output_tokens);
 
-        const ev = makeEvent({
+        // A `token_count` carries no model of its own (the last turn_context or session_meta names it): the carried-forward name prices the row.
+        const ownModel = typeof info?.model === "string" && info.model.trim() !== "" ? info.model.trim() : null;
+        const params: Parameters<typeof makeEvent>[0] = {
           tsMs,
           provider: "codex",
           identity: input.identity,
-          model,
+          model: ownModel ?? model,
           inputTokens: uncachedInput,
           outputTokens: output,
           cacheReadTokens: cached,
@@ -459,11 +474,22 @@ function createCodexExtractor(
           client: "codex",
           project: cwdProject ?? explicitProject ?? lastSeenProject,
           historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
-        });
-        if (ev) out.push(ev);
+        };
+        const ev = makeEvent(params);
+        if (ev) {
+          if (params.model === null) modelless.push({ index: out.length, params });
+          out.push(ev);
+        }
       }
     },
     finish(): HistoricalUsageEvent[] {
+      // A turn that came before any model line takes the first model of the file, so no Codex row stays blank and unpriced.
+      if (firstModel !== null) {
+        for (const { index, params } of modelless) {
+          const ev = makeEvent({ ...params, model: firstModel });
+          if (ev) out[index] = ev;
+        }
+      }
       const fallbackProject =
         cwdProject ?? explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
       if (fallbackProject !== null) {
@@ -764,6 +790,14 @@ export interface HistoricalTranscriptTotal {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   estCostUsd: number;
+  /**
+   * Tokens of the rows in this total that carry a price (`est_cost_usd IS NOT NULL`). Absent means no row is known to be priced, so a host
+   * cost is never dropped on the strength of this total. An unpriced transcript row holds real spend that only the host history reports.
+   */
+  pricedInputTokens?: number;
+  pricedOutputTokens?: number;
+  pricedCacheReadTokens?: number;
+  pricedCacheWriteTokens?: number;
 }
 
 /**
@@ -800,6 +834,12 @@ interface UsageTotals {
   costCovered?: boolean;
 }
 
+/** A deduction: the totals to take off, and which part of those tokens comes from rows that carry a price. */
+interface DeductTotals extends UsageTotals {
+  /** Tokens of the deduction that come from priced rows (`est_cost_usd IS NOT NULL`). Absent means: none are known to be priced. */
+  pricedTokens?: UsageTotals;
+}
+
 const emptyTotals = (): UsageTotals => ({
   inputTokens: 0,
   outputTokens: 0,
@@ -814,6 +854,26 @@ function addTotals(dst: UsageTotals, src: UsageTotals): void {
   dst.cacheReadTokens += src.cacheReadTokens;
   dst.cacheWriteTokens += src.cacheWriteTokens;
   dst.estCostUsd += src.estCostUsd;
+}
+
+function addDeduct(dst: DeductTotals, src: DeductTotals): void {
+  addTotals(dst, src);
+  if (src.pricedTokens !== undefined) {
+    dst.pricedTokens ??= emptyTotals();
+    addTotals(dst.pricedTokens, src.pricedTokens);
+  }
+}
+
+/** The pricing evidence of a deduction: true when every token the items hold is covered by PRICED rows. Cost never drops on unpriced rows. */
+function tokensCoveredByPriced(sum: UsageTotals, priced: UsageTotals | undefined): boolean {
+  if (priced === undefined) return false;
+  const pairs: Array<[number, number]> = [
+    [sum.inputTokens, priced.inputTokens],
+    [sum.outputTokens, priced.outputTokens],
+    [sum.cacheReadTokens, priced.cacheReadTokens],
+    [sum.cacheWriteTokens, priced.cacheWriteTokens],
+  ];
+  return sum.inputTokens + sum.outputTokens + sum.cacheReadTokens + sum.cacheWriteTokens > 0 && pairs.every(([have, covered]) => have <= covered);
 }
 
 function dayInZoneSafe(ms: number, zone: string): string {
@@ -892,7 +952,7 @@ const COST_COVERED_EPSILON = 1e-6;
  * fully covered keeps an exact cost 0 (`costCovered`) and its remaining tokens; the emitter passes the explicit 0,
  * so the tokens never reprice as phantom extra USD.
  */
-function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefined): UsageTotals {
+function deductProportionally(items: UsageTotals[], deduct: DeductTotals | undefined): UsageTotals {
   const leftover = emptyTotals();
   if (!deduct) return leftover;
   const sum = emptyTotals();
@@ -911,6 +971,8 @@ function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefi
   const rCr = ratio(sum.cacheReadTokens, deduct.cacheReadTokens);
   const rCw = ratio(sum.cacheWriteTokens, deduct.cacheWriteTokens);
   const rCost = ratio(sum.estCostUsd, deduct.estCostUsd);
+  // The tokens of these items are all inside PRICED transcript rows: a cost the transcripts did not absorb is a repeat of their spend, not new spend.
+  const coveredByPriced = tokensCoveredByPriced(sum, deduct.pricedTokens);
   for (const item of items) {
     const hadCost = item.estCostUsd > COST_COVERED_EPSILON;
     item.inputTokens = Math.round(item.inputTokens * rIn);
@@ -918,7 +980,7 @@ function deductProportionally(items: UsageTotals[], deduct: UsageTotals | undefi
     item.cacheReadTokens = Math.round(item.cacheReadTokens * rCr);
     item.cacheWriteTokens = Math.round(item.cacheWriteTokens * rCw);
     item.estCostUsd = item.estCostUsd * rCost;
-    if (hadCost && item.estCostUsd <= COST_COVERED_EPSILON) {
+    if (hadCost && (item.estCostUsd <= COST_COVERED_EPSILON || coveredByPriced)) {
       item.estCostUsd = 0;
       item.costCovered = true;
     }
@@ -1057,35 +1119,42 @@ export function extractHistoricalHistoryEvents(
   };
 
   // Index already-ingested transcript (`tr:...`) totals.
-  const trByIdDay = new Map<string, UsageTotals>();
-  const trByIdPreCutoff = new Map<string, UsageTotals>();
-  const poolTrByProvDay = new Map<string, UsageTotals>();
+  const trByIdDay = new Map<string, DeductTotals>();
+  const trByIdPreCutoff = new Map<string, DeductTotals>();
+  const poolTrByProvDay = new Map<string, DeductTotals>();
   for (const t of opts.transcriptTotals ?? []) {
     const idKey = `${t.provider}\u0000${t.identity}`;
-    const totals: UsageTotals = {
+    const totals: DeductTotals = {
       inputTokens: nonNegInt(t.inputTokens),
       outputTokens: nonNegInt(t.outputTokens),
       cacheReadTokens: nonNegInt(t.cacheReadTokens),
       cacheWriteTokens: nonNegInt(t.cacheWriteTokens),
       estCostUsd: Number.isFinite(t.estCostUsd) && t.estCostUsd > 0 ? t.estCostUsd : 0,
+      pricedTokens: {
+        inputTokens: nonNegInt(t.pricedInputTokens),
+        outputTokens: nonNegInt(t.pricedOutputTokens),
+        cacheReadTokens: nonNegInt(t.pricedCacheReadTokens),
+        cacheWriteTokens: nonNegInt(t.pricedCacheWriteTokens),
+        estCostUsd: 0,
+      },
     };
     const idDayKey = `${idKey}\u0000${t.day}`;
     const existingDay = trByIdDay.get(idDayKey) ?? emptyTotals();
-    addTotals(existingDay, totals);
+    addDeduct(existingDay, totals);
     trByIdDay.set(idDayKey, existingDay);
 
     const bucket = byKey.get(idKey);
     const idCutoff = bucket ? cutoffFor(idKey, bucket.zone) : liveFirstDayByKey.get(idKey);
     if (idCutoff === undefined || t.day < idCutoff) {
-      const existingAll = trByIdPreCutoff.get(idKey) ?? emptyTotals();
-      addTotals(existingAll, totals);
+      const existingAll: DeductTotals = trByIdPreCutoff.get(idKey) ?? emptyTotals();
+      addDeduct(existingAll, totals);
       trByIdPreCutoff.set(idKey, existingAll);
     }
 
     if (isSharedTranscriptIdentity(t.identity) && !byKey.has(idKey)) {
       const provDayKey = `${t.provider}\u0000${t.day}`;
-      const existingPool = poolTrByProvDay.get(provDayKey) ?? emptyTotals();
-      addTotals(existingPool, totals);
+      const existingPool: DeductTotals = poolTrByProvDay.get(provDayKey) ?? emptyTotals();
+      addDeduct(existingPool, totals);
       poolTrByProvDay.set(provDayKey, existingPool);
     }
   }
@@ -1335,9 +1404,9 @@ export function extractHistoricalHistoryEvents(
   // Deduct remaining pre-cutoff pool-identity transcript totals across `host-snapshot-models` items
   // when a provider has no daily rows on those days, so pool transcripts never double-count `hh:models:`.
   // Strictly per (provider, day): a leftover only deducts from `hh:models:` items that cover that day.
-  const poolForModelsByProvDay = new Map<string, UsageTotals>();
+  const poolForModelsByProvDay = new Map<string, DeductTotals>();
   for (const [provDayKey, leftover] of poolLeftoverByProvDay) {
-    const existing = poolForModelsByProvDay.get(provDayKey) ?? emptyTotals();
+    const existing: DeductTotals = poolForModelsByProvDay.get(provDayKey) ?? emptyTotals();
     addTotals(existing, leftover);
     poolForModelsByProvDay.set(provDayKey, existing);
   }
@@ -1348,8 +1417,8 @@ export function extractHistoricalHistoryEvents(
     const day = provDayKey.slice(sep + 1);
     const provCutoff = providerCutoffDay(provider);
     if (provCutoff !== undefined && day >= provCutoff) continue;
-    const existing = poolForModelsByProvDay.get(provDayKey) ?? emptyTotals();
-    addTotals(existing, totals);
+    const existing: DeductTotals = poolForModelsByProvDay.get(provDayKey) ?? emptyTotals();
+    addDeduct(existing, totals);
     poolForModelsByProvDay.set(provDayKey, existing);
   }
 

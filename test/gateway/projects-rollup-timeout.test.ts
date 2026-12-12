@@ -83,7 +83,7 @@ describe("session-based project attribution helpers", () => {
   test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes, supports dot-prefixed repos, and uses bounded cross-day session lookback and app-day fallback", () => {
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
-    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/repositories/\\.worktrees/[^./][^/]*/[^/]+/(\\.?[a-zA-Z0-9_-][^/]*)'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("!~ '/\\.git$'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
     expect(PROJECTS_ROLLUP_INSERT_SQL).not.toContain("workspaces?");
@@ -277,10 +277,11 @@ describe("session-based project attribution helpers", () => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
       if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03" }]);
-      if (text.includes("SELECT project FROM gateway_usage_projects_daily")) {
+      // Explicit evidence only: the labels of live request headers. The rolled-up table is never read back.
+      if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
         return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app" }]);
       }
-      if (text.includes("FROM k JOIN LATERAL")) {
+      if (text.includes("FROM k JOIN LATERAL") && text.includes("f.project_key")) {
         return Promise.resolve([
           { provider: "claude", session_key: "sess-known", project_key: "-srv-repositories--worktrees-Acme-task-9-Widget" },
           { provider: "claude", session_key: "sess-unknown-repo", project_key: "-srv-repositories--worktrees-Acme-task-9-my-repo" },
