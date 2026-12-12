@@ -826,6 +826,9 @@ export class Executor {
       ...(sessionId === undefined ? {} : { sessionId }),
     };
     this.dialogs.set(tabId, d);
+    // The tab waits for the user: a session end must not close it, and no timer releases it.
+    const owner = this.tabs.ownerOf(tabId);
+    if (owner !== undefined) this.tabs.holdForUser(owner, tabId, "dialog");
     for (const w of watchers) w.reject(this.dialogError(tabId, d));
   }
 
@@ -839,9 +842,10 @@ export class Executor {
     } catch (e) {
       if (e instanceof ToolError) throw e;
       this.dialogs.delete(tabId);
+      this.tabs.releaseUserHold(tabId);
       throw new ToolError("bad_args", `No JavaScript dialog is open on tab ${tabId} any more (${(e as Error).message}).`);
     }
-    if (this.dialogs.get(tabId) === d) this.dialogs.delete(tabId);
+    if (this.dialogs.get(tabId) === d) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId); }
     const what = `${args.accept ? "Accepted" : "Dismissed"} the ${d.type} dialog "${clip(d.message)}".`;
     if (d.type !== "beforeunload") return text(what);
     return text(args.accept
@@ -1013,7 +1017,7 @@ export class Executor {
       this.autoAttached.get(tabId)?.delete(p.sessionId);
     }
     if (method === "Page.javascriptDialogOpening") this.onDialogOpening(tabId, p, sessionId);
-    else if (method === "Page.javascriptDialogClosed" && this.dialogs.get(tabId)?.sessionId === sessionId) this.dialogs.delete(tabId);
+    else if (method === "Page.javascriptDialogClosed" && this.dialogs.get(tabId)?.sessionId === sessionId) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId); }
     // Console, network and navigation state describe the top page only.
     if (sessionId !== undefined) return;
     if (method === "Page.frameNavigated" && !(p.frame as { parentId?: string } | undefined)?.parentId) this.domReady.delete(tabId);
