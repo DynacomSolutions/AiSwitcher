@@ -292,7 +292,7 @@ ETA: 2026-11-28 01:20 ICT
 | 419 | AIS Browser: free the tabs of an ended session | done | claude | browser-free-ended-tabs | 6.415 | | https://github.com/DynacomSolutions/AiSwitcher/pull/951 merged 29 Nov, ships in v0.5.134 (extension zip).<br>adopt_tab takes a tab from a session of the same identity that is not live. A live session keeps its tabs.<br>The chat reclaim also matches on the chat id. Three Opus reviews, last one clean. |
 | 406 | Stop agents on the tab when the user cancels Chrome debugging | done | codex | ais-cancel-no-pause | | | https://github.com/DynacomSolutions/AiSwitcher/pull/924<br>672 extension unit tests and 30 Chromium checks passed.<br>Both review findings fixed. |
 | 550 | Reuse T3 browser groups, show root titles and clean up finished agent tabs | in_review | ais-coordinator | | | 2026-12-12 16:00 ICT | [PR 1492](https://github.com/DynacomSolutions/AiSwitcher/pull/1492) serialises concurrent tab placement. Resolve five local test failures, protect user steps and verify root isolation before merge. |
-| 551 | Repair Check for updates and Update now in AIS Browser | in_progress | ais-coordinator | | | 2026-12-12 15:45 ICT | Release v0.5.272 contains extension manifest 0.5.218. Verify packaged and installed versions. |
+| 551 | Repair Check for updates and Update now in AIS Browser | in_review | ais-coordinator | | | 2026-12-12 15:45 ICT | [PR 1493](https://github.com/DynacomSolutions/AiSwitcher/pull/1493) stamps the planned tag and verifies the ZIP. Confirm CI, both buttons and the published manifest. |
 
 ## 7. Profile-sync watcher CPU on shared hosts
 ETA: 2026-11-15 23:00 ICT
