@@ -25,6 +25,7 @@ export async function rewindProjectsState(tx: SQL, minTs: string): Promise<void>
 
 async function rewindHistoricalRepair(tx: SQL, minTs: string): Promise<void> {
   await rewindProjectsState(tx, minTs);
+  await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
   // These are derived statistics. Re-evaluate the affected days without losing attribution decisions.
   await tx`
     UPDATE gateway_usage_project_recovery_state

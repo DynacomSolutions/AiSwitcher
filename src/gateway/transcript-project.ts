@@ -95,13 +95,13 @@ const restoreDotPrefix = (repo: string): string => (repo.startsWith("-") ? `.${r
  *       repo name (`.base` worktrees `<org>--base-<repo>` and T3 worktrees `<org>-t3-<c>-<hex>-<repo>`), so
  *       subdirectories are never absorbed into the repo name. Ambiguous keys stay undefined.
  */
-export function decodeProjectKey(projectKey: string, known: Iterable<string> = []): string | undefined {
+export function decodeProjectKey(projectKey: string, known: Iterable<string> = [], opts: { learned?: boolean } = {}): string | undefined {
   const trimmed = projectKey.trim();
   if (trimmed === "" || trimmed === "_") return undefined;
 
   // 1. Direct `org/repo` label (no leading `/` or `-`, not percent-encoded).
   if (!trimmed.startsWith("/") && !trimmed.startsWith("-") && !trimmed.includes("%")) {
-    const direct = validProjectLabel(trimmed);
+    const direct = validProjectLabel(trimmed, contextOfKnown(known));
     if (direct) return direct;
   }
 
@@ -115,7 +115,7 @@ export function decodeProjectKey(projectKey: string, known: Iterable<string> = [
         decoded = trimmed;
       }
     }
-    if (decoded.includes("/")) return labelFromCwd(decoded, known);
+    if (decoded.includes("/")) return labelFromCwd(decoded, known, opts);
   }
 
   // 3. Lossy `-`-encoded path (Claude `-srv-...`, Pi `--srv-...--`).

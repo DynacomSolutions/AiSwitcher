@@ -1511,7 +1511,7 @@ export async function ingestSessionArchiveBatch(
         getCutoffs: async () => cutoffs, loadBedrockIdentities: opts.loadBedrockIdentities,
       }, archiveRepair);
     } else if (changed > 0) {
-      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
     if (changed > 0) await fenceHistoricalPublication(tx);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
@@ -1842,7 +1842,7 @@ async function ingestHistoricalUsageBatchInner(
       if (changed === 0) throw new ArchiveRepairDeferred("the overlapping archive could not write a ledger row");
       history = await reconcileHistoryInTx(tx, { getCutoffs: loadCutoffs, loadBedrockIdentities: opts.loadBedrockIdentities }, archiveRepair);
     } else if (changed > 0) {
-      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
     if (changed > 0) await fenceHistoricalPublication(tx);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
