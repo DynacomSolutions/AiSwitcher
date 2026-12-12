@@ -42,7 +42,8 @@ import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
 import { geminiFreshUsage } from "./gemini-fresh.ts";
-import { earliestReserveReset, geminiReserveRefusal } from "./gemini-reserve-limit.ts";
+import { earliestReserveReset, geminiReserveRefusal, geminiReserveResetAt } from "./gemini-reserve-limit.ts";
+import { AGY_QUOTA_HEADER, AGY_QUOTA_PATH, agyQuotaKey, agyQuotaModel } from "../shared/agy-quota.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { classifiedPath, collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, parseResetMs, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
@@ -274,7 +275,7 @@ export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredenti
   const headers = new Headers(incoming);
   stripHopByHop(headers);
   // `x-ais-project` is the wrapper's project label for the ledger. It stays at the gateway and never goes to a provider.
-  for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding", PROJECT_HEADER.toLowerCase()]) headers.delete(h);
+  for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding", PROJECT_HEADER.toLowerCase(), AGY_QUOTA_HEADER]) headers.delete(h);
   // Cloudflare (tunnel, Access) adds its own headers, including Access JWTs and client ids/secrets: none of them goes to a provider.
   // Proxy metadata (client and pod addresses, request ids, envoy/forwarding headers) stays inside too.
   for (const name of [...headers.keys()]) if (name.startsWith("cf-") || name.startsWith("x-envoy-") || name.startsWith("x-forwarded-") || PROXY_METADATA.has(name)) headers.delete(name);
@@ -740,6 +741,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     deps.metrics.authFailure("bad-token", app.name);
     return providerError(style, 401, "invalid or missing gateway token", "bad_token");
   }
+  const agyKey = app.provider === "gemini" ? agyQuotaKey(req.headers.get(AGY_QUOTA_HEADER)) : undefined;
+  if (app.provider === "gemini" && rest === AGY_QUOTA_PATH && req.method === "GET") {
+    const lookupModel = agyQuotaModel(url.searchParams.get("model"));
+    const receipt = agyKey && lookupModel ? await geminiState.quotaReceipt(app.name, agyKey, lookupModel, deps.now().getTime()) : undefined;
+    return new Response(receipt ? JSON.stringify(receipt) : null, {
+      status: receipt ? 200 : 404,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    });
+  }
 
   const canon = async (name: string): Promise<string> => {
     try {
@@ -1000,6 +1010,25 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** A public model call (`/v1beta/models/<m>:<method>`): it takes the same model path as a Code Assist call, with its body and answer converted by the adapter. */
   const publicCall = geminiPost ? parsePublicCall(rest) : undefined;
   const codeAssist = geminiPost ? (parseCodeAssistPath(rest) ?? (publicCall ? { method: publicCall.method, model: true } : undefined)) : undefined;
+  const noteAgyReset = (resetAt: number | undefined): void => {
+    if (!agyKey || req.signal.aborted || (codeAssist?.method !== "generateContent" && codeAssist?.method !== "streamGenerateContent")) return;
+    // ACP selects the levelled model. The public path can name its base model.
+    const requested = agyQuotaModel(model);
+    const nowMs = deps.now().getTime();
+    if (requested) geminiState.noteQuotaReceipt(app.name, agyKey, requested, { startedAt: startedWallMs, resetAt: resetAt !== undefined && resetAt > nowMs ? resetAt : null }, nowMs);
+  };
+  const providerAgyReset = (bytes: Uint8Array, nowMs: number): number | undefined => {
+    // RetryInfo is a retry hint. Only the provider's quota timestamp or quota reset delay proves its reset.
+    // Google can name either the public path model or the thinking-level model used for this call.
+    const models = [model, publicCall?.model].filter((id): id is string => id !== undefined);
+    const seconds = geminiQuotaResetAt(bytes, nowMs, models);
+    return seconds === undefined ? undefined : seconds * 1000;
+  };
+  const agyUsageReset = (usages: Array<PoolUsage | undefined>, nowMs: number): number | undefined => {
+    if (!agyKey) return undefined;
+    const reset = earliestReserveReset(usages, 100, nowMs, (usage) => creditsCoverFullWindow(app, usage, nowMs));
+    return reset === undefined ? undefined : geminiReserveResetAt(reset);
+  };
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
@@ -1699,6 +1728,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const nowMs = deps.now().getTime();
     const resetAt = earliestReserveReset(readings, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowMs, (usage) => creditsCoverFullWindow(app, usage, nowMs));
     if (resetAt !== undefined) {
+      noteAgyReset(geminiReserveResetAt(resetAt));
       deps.metrics.rejection(app.name, "reserve");
       record(identityForRow, "rejected", 429, undefined, false, undefined, model, "reserve");
       log(JSON.stringify({ event: "gemini_reserve_refusal", app: app.name, ...(model !== undefined ? { model } : {}), members: members.length, reset: new Date(resetAt).toISOString() }));
@@ -1997,6 +2027,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * (`RESOURCE_EXHAUSTED`, with a `RetryInfo` delay or without) is a short refusal: the member rests for that delay (at most a
    * minute) and the pool serves the call from the next member. Both are quota answers for the failover: the next member gets the call.
    */
+  const agyQuotaMembers = new Map<string, number | undefined>();
   const geminiQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response }> => {
     const p = await peek(res, ERROR_PEEK_BYTES, signal);
     if (ctrl.signal.aborted) {
@@ -2006,6 +2037,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (!p.whole) return { quota: false, res: p.res };
     const now = deps.now().getTime();
     const limit = classifyGeminiError(429, p.bytes, now);
+    if (agyKey && limit.kind === "quota") agyQuotaMembers.set(name, providerAgyReset(p.bytes, now));
     // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said: the member, the model,
     // Google's error code and Google's reset time when it gave one. This line is written for a REAL Google refusal only.
     const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
@@ -2892,15 +2924,29 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         req.signal.removeEventListener("abort", onAbort);
         const g = geminiFirstRefusal;
         const nowDate = deps.now();
-        const upstreamMessage = summariseUpstreamError(g.bytes)?.message;
-        if (g.resetAtSec === undefined && !hasValidResetText(upstreamMessage, nowDate.getTime()) && (g.kind === "provider_quota" || isSubscriptionUsageBody(g.bytes))) {
-          const usages = await memberUsages(app, deps, model);
-          const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
-          if (!info.guessed) {
-            record(identity, "rejected", 429, undefined, false, undefined, model, g.kind);
-            return geminiReserveRefusal(model, info.resetAtSec * 1000, nowDate.getTime(), true);
+        const nowMs = nowDate.getTime();
+        let knownReset: number | undefined;
+        if (agyKey && agyQuotaMembers.size > 0) {
+          const members = await eligibleMembers(app, deps).catch(() => []);
+          if (members.length > 0 && members.every((name) => agyQuotaMembers.has(name))) {
+            const resets = members.map((name) => agyQuotaMembers.get(name)).filter((reset): reset is number => reset !== undefined && reset > nowMs);
+            if (resets.length > 0) knownReset = Math.min(...resets);
           }
         }
+        const upstreamMessage = summariseUpstreamError(g.bytes)?.message;
+        if (g.resetAtSec === undefined && !hasValidResetText(upstreamMessage, nowMs) && (g.kind === "provider_quota" || isSubscriptionUsageBody(g.bytes))) {
+          const usages = await memberUsages(app, deps, model);
+          knownReset ??= agyUsageReset(usages, nowMs);
+          const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
+          if (!info.guessed) {
+            noteAgyReset(knownReset);
+            record(identity, "rejected", 429, undefined, false, undefined, model, g.kind);
+            return geminiReserveRefusal(model, info.resetAtSec * 1000, nowMs, true);
+          }
+        } else if (agyQuotaMembers.size > 0 && g.kind === "provider_quota" && g.resetAtSec !== undefined) {
+          knownReset ??= agyUsageReset(await memberUsages(app, deps, model), nowMs);
+        }
+        if (g.kind === "provider_quota" || knownReset !== undefined) noteAgyReset(knownReset);
         record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
         return new Response(g.bytes, { status: g.status, statusText: g.statusText, headers: g.headers });
       }
@@ -2938,15 +2984,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const limit = classifyGeminiError(429, p.bytes, nowDate.getTime());
           const limitResetAtSec = limit.kind === "quota" ? limit.resetAtSec : undefined;
           if (limitResetAtSec === undefined && (limit.kind === "quota" || isSubscriptionUsageBody(p.bytes))) {
+            const nowMs = nowDate.getTime();
             const usages = await memberUsages(app, deps, model);
             const info = summariseLimit(usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, nowDate, limitResets);
             if (!info.guessed) {
+              noteAgyReset(agyUsageReset(usages, nowMs));
               await discard(up);
               body = { kind: "none" };
               releaseBody?.();
               req.signal.removeEventListener("abort", onAbort);
               record(identity, "rejected", 429, undefined, false, undefined, model, "provider_quota");
-              return geminiReserveRefusal(model, info.resetAtSec * 1000, nowDate.getTime(), true);
+              return geminiReserveRefusal(model, info.resetAtSec * 1000, nowMs, true);
             }
           }
         } else if (isSubscriptionUsageBody(p.bytes)) {
@@ -3052,6 +3100,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const p = await peek(up, ERROR_PEEK_BYTES);
     up = p.res;
     const limit = p.whole ? classifyGeminiError(up.status, p.bytes, deps.now().getTime()) : { kind: "other" as const };
+    if (agyKey && app.target.kind === "pin" && limit.kind === "quota") noteAgyReset(providerAgyReset(p.bytes, deps.now().getTime()));
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;

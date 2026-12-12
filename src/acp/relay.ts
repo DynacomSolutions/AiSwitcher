@@ -44,7 +44,8 @@
  */
 import { redactText } from "../gateway/upstream-error.ts";
 import { fromButtonAnswer, toButtonForm, type FormMap } from "./question-form.ts";
-import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, MAX_RESET_MS, resetFromRetryDelay, resetFromText, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
+import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, MAX_RESET_MS, resetFromRetryDelay, resetFromText, USAGE_LIMIT_RPC_CODE, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
+import type { AgyQuota } from "./agy-quota.ts";
 
 /** Why a turn failed, from the agent's own records. */
 export interface TurnFailure {
@@ -106,6 +107,7 @@ export interface RelayOptions {
    * completed) and the thread is snoozed and woken at the reset (limit-snooze.ts). On for agy only.
    */
   limitInMessage?: boolean;
+  agyQuota?: AgyQuota;
   /**
    * An `elicitation/create` or `session/request_permission` request that the client never answers is cancelled towards the
    * agent when the next `session/prompt` of its session arrives (see the header). Needs `toAgent`. On for agy only.
@@ -143,6 +145,8 @@ export function limitTextAtEnd(tail: string | undefined): string | undefined {
 }
 
 const LIMIT_PREFIX = "You've hit your ";
+const AGY_QUOTA_TEXT = "You have exhausted your quota on this model.";
+const AGY_QUOTA_LINE = /^\s*⚠\uFE0F?\s*You have exhausted your quota on this model\.\s*$/u;
 /** Longest text held back while it may still be the limit sentence (the real sentence is shorter). */
 const HOLD_MAX = 1000;
 
@@ -162,6 +166,7 @@ export function mayBeLimitMessage(text: string): boolean {
   if (text.length > HOLD_MAX) return false;
   const norm = text.replace(/^\s*(?:⚠\uFE0F?\s*)?/u, "").replace(/\u2019/g, "'");
   if (norm === "") return text.length <= 64;
+  if (/^\s*⚠/u.test(text) && AGY_QUOTA_TEXT.startsWith(norm.trimEnd())) return true;
   if (LIMIT_PREFIX.startsWith(norm)) return true;
   if (!norm.startsWith(LIMIT_PREFIX)) return false;
   const rest = norm.slice(LIMIT_PREFIX.length);
@@ -240,6 +245,7 @@ interface Prompt {
   sessionId: string;
   /** What the adapter returned before the prompt went to the agent. */
   mark: unknown;
+  quotaLookup?: { model: string; startedAt: number };
   /** The session's output count when the prompt was sent. */
   outputAtStart: number;
   /** The client cancelled or steered the prompt, so an empty end is not a silent failure. */
@@ -366,8 +372,17 @@ export class AcpRelay {
       this.dropForm(line);
     }
     const injected = this.opts.browserEntry && /"session\/(new|load|resume)"/.test(line) ? this.injectBrowser(line, this.opts.browserEntry) : undefined;
+    let quotaAuth: string | undefined;
+    if (this.opts.agyQuota && /"(?:authenticate|session\/[^"]+)"/.test(line)) {
+      try {
+        const msg = obj(JSON.parse(line));
+        if (msg) quotaAuth = this.opts.agyQuota.fromClient(msg);
+      } catch {
+        // Pass through an unparseable line.
+      }
+    }
     this.trackClient(injected ?? line);
-    return injected;
+    return quotaAuth ?? injected;
   }
 
   /**
@@ -528,7 +543,12 @@ export class AcpRelay {
     const sessionId = str(obj(msg.params)?.sessionId);
     if (key === undefined || sessionId === undefined) return;
     this.cancelOrphans(sessionId);
-    for (const p of this.prompts.values()) if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
+    // The launcher key covers one agent process. Overlapping prompts cannot safely share one reset receipt.
+    const quotaModel = this.prompts.size === 0 ? this.opts.agyQuota?.model(sessionId) : undefined;
+    for (const p of this.prompts.values()) {
+      if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
+      p.quotaLookup = undefined;
+    }
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
@@ -536,7 +556,8 @@ export class AcpRelay {
       mark = undefined;
     }
     this.messageTail.delete(sessionId);
-    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
+    const quotaLookup = quotaModel === undefined ? undefined : { model: quotaModel, startedAt: this.now() };
+    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, quotaLookup, outputAtStart: this.output.get(sessionId) ?? 0 });
   }
 
   /** `session/cancel` or `$/cancelRequest` from the client: the matching open prompts are marked cancelled. */
@@ -641,6 +662,8 @@ export class AcpRelay {
     this.held.clear();
     this.inMessage.clear();
     this.messageTail.clear();
+    this.opts.agyQuota?.resetPending();
+    for (const prompt of this.prompts.values()) prompt.quotaLookup = undefined;
     this.busyAlone.clear();
     this.orphanCancelled = false;
   }
@@ -741,7 +764,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
+    if (!this.opts.agyQuota && this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -749,6 +772,7 @@ export class AcpRelay {
       return [line];
     }
     if (!msg) return [line];
+    this.opts.agyQuota?.fromAgent(msg);
     if (msg.method === "session/update") {
       const params = obj(msg.params);
       const update = obj(params?.update);
@@ -802,7 +826,7 @@ export class AcpRelay {
     this.held.delete(prompt.sessionId);
     this.inMessage.delete(prompt.sessionId);
     this.limitAnswered = false;
-    const answer = await this.answerPrompt(msg, prompt, line);
+    const answer = await this.answerPrompt(msg, prompt, line, held?.text);
     // Held chunks are the limit sentence only when the turn is answered with the usage-limit error: then T3 gets the error and no chat text.
     return held && !this.limitAnswered ? [...held.lines, ...answer] : answer;
   }
@@ -825,7 +849,7 @@ export class AcpRelay {
     if (held) {
       held.lines.push(line);
       held.text += chunk;
-      if (mayBeLimitMessage(held.text)) return [];
+      if (held.lines.length <= HOLD_MAX && mayBeLimitMessage(held.text)) return [];
       this.held.delete(sessionId);
       this.inMessage.add(sessionId);
       return held.lines;
@@ -846,7 +870,7 @@ export class AcpRelay {
     return out;
   }
 
-  private async answerPrompt(msg: Json, prompt: Prompt, line: string): Promise<string[]> {
+  private async answerPrompt(msg: Json, prompt: Prompt, line: string, heldText?: string): Promise<string[]> {
     const hadOutput = (this.output.get(prompt.sessionId) ?? 0) > prompt.outputAtStart;
     if (!this.promptOpen(prompt.sessionId)) this.output.delete(prompt.sessionId);
     if (hadOutput) this.busyAlone.delete(prompt.sessionId);
@@ -868,15 +892,23 @@ export class AcpRelay {
       return [line];
     }
 
-    const limitText = this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
+    const strippedQuota = heldText !== undefined && AGY_QUOTA_LINE.test(heldText);
+    const limitText = prompt.cancelled ? undefined : strippedQuota ? AGY_QUOTA_TEXT : this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
     if (limitText !== undefined) {
-      this.limitFailure(prompt.sessionId, limitText, 429);
+      const lookup = prompt.quotaLookup;
+      const reset = strippedQuota && lookup
+        ? await this.opts.agyQuota?.reset(lookup.model, lookup.startedAt, () => this.now())
+        : resetFromText(limitText, this.now());
+      const resetAt = reset?.toISOString();
+      const failureText = strippedQuota
+        ? `${limitText} ${resetAt === undefined ? "Reset time is unavailable." : `Resets at ${resetAt}.`}`
+        : limitText;
+      this.limitFailure(prompt.sessionId, failureText, 429, USAGE_LIMIT_RPC_CODE);
       await this.opts.limit?.flushSession(prompt.sessionId);
       this.limitAnswered = true;
       this.opts.log?.("acp-relay: a usage limit shown as the final message, the turn is reported as an error");
-      const resetAt = resetFromText(limitText, this.now())?.toISOString();
       const data = { source: ERROR_SOURCE, code: "usage_limit", status: 429, retryable: true, ...(resetAt !== undefined ? { resetAt } : {}) };
-      return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: redactText(limitText, MESSAGE_MAX), data } })];
+      return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: redactText(failureText, MESSAGE_MAX), data } })];
     }
 
     let outcome: TurnOutcome;

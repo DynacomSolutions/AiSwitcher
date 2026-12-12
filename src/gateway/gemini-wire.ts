@@ -948,10 +948,12 @@ export function geminiQuotaExhausted(bytes: Uint8Array): boolean {
 export type GeminiResetSource = "quota_timestamp" | "quota_delay";
 
 /** Google can report the same reset as an absolute timestamp and a relative delay. Prefer the timestamp. */
-function geminiQuotaReset(bytes: Uint8Array, nowMs: number): { resetAtSec: number; resetSource: GeminiResetSource } | undefined {
+function geminiQuotaReset(bytes: Uint8Array, nowMs: number, models?: readonly string[]): { resetAtSec: number; resetSource: GeminiResetSource } | undefined {
   let relative: number | undefined;
   for (const d of errorInfos(bytes)) {
     if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
+    const named = d.metadata.model;
+    if (models !== undefined && typeof named === "string" && !models.some((id) => id.replace(/^models\//, "") === named.replace(/^models\//, ""))) continue;
     const stamp = d.metadata.quotaResetTimeStamp;
     if (typeof stamp === "string" && /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) {
       const at = Date.parse(stamp);
@@ -977,8 +979,8 @@ export function geminiQuotaModel(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
-export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | undefined {
-  return geminiQuotaReset(bytes, nowMs)?.resetAtSec;
+export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number, models?: readonly string[]): number | undefined {
+  return geminiQuotaReset(bytes, nowMs, models)?.resetAtSec;
 }
 
 /** The `RetryInfo.retryDelay` of a Google error body in seconds (any detail that carries a `retryDelay`), or undefined. */

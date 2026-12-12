@@ -15,6 +15,10 @@ const RETRY_INFO = "type.googleapis.com/google.rpc.RetryInfo";
 const DOMAIN = "cloudcode-pa.googleapis.com";
 export const GEMINI_RESERVE_REASON = "reserve";
 
+export function geminiReserveResetAt(resetAtMs: number): number {
+  return (Math.ceil(resetAtMs / 1000) + RESET_SETTLE_BUFFER_SEC) * 1000;
+}
+
 /**
  * The earliest time (epoch ms) at which a member of the pool is back under the reserve, by the resets of its own blocking windows, or
  * `undefined` when the pool cannot be refused: a member has headroom, no figure, a blocking window with no reset time, or its reset has passed.
@@ -40,9 +44,9 @@ export function earliestReserveReset(readings: ReadonlyArray<PoolUsage | undefin
   return earliest !== undefined && earliest > nowMs ? earliest : undefined;
 }
 
-/** The refusal. `resetAtMs` is rounded up to a whole second and buffered unless `buffered` is true. */
+/** The refusal. The reset is rounded up to a whole second and buffered unless it already includes the settle buffer. */
 export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number, buffered = false): Response {
-  const resetSec = Math.ceil(resetAtMs / 1000) + (buffered ? 0 : RESET_SETTLE_BUFFER_SEC);
+  const resetSec = buffered ? Math.ceil(resetAtMs / 1000) : geminiReserveResetAt(resetAtMs) / 1000;
   const delay = Math.max(1, resetSec - Math.floor(nowMs / 1000));
   const stamp = new Date(resetSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const local = `resets ${formatLimitTimes(resetSec * 1000)}`;
