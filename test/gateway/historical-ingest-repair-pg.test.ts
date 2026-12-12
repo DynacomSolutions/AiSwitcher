@@ -173,6 +173,31 @@ if (!url && process.env.CI && !optOut) {
     get: async (paths) => readable.filter(({ path }) => paths.includes(path)),
   });
 
+  for (const [zone, ts] of [
+    ["Asia/Bangkok", "2026-10-08T17:01:00Z"],
+    ["America/Los_Angeles", "2026-10-10T06:59:00Z"],
+  ] as const) {
+    test(`Bedrock evidence uses the stored account day in ${zone}`, async () => {
+      await withIngestTables(async (db) => {
+        await db`
+          INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+          VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${archiveAlias}, ${bedrockDay}, 100, 5, ${zone})`;
+        await db.begin(async tx => {
+          await authoriseHistoricalWriter(tx);
+          return insertEventsInTx(tx, [{ ...codexAliasEvidence(), ts }]);
+        });
+        expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({ paused: false, staleSources: 1 });
+        await ingestHistoricalUsageBatch(db);
+        expect(await bedrockRows(db)).toMatchObject([{ project: archiveProject, est_cost_usd: 5 }]);
+        expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({ staleSources: 0, blockedAccounts: 0 });
+        expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+        const [balance] = await db`SELECT sum(input_tokens)::int AS tokens, sum(est_cost_usd) AS cost
+          FROM gateway_usage WHERE historical_active AND provider = 'bedrock'`;
+        expect(balance).toEqual({ tokens: 100, cost: 5 });
+      });
+    });
+  }
+
   test("reconcile retires wrongly attributed Bedrock slices and preserves active totals", async () => {
     await withIngestTables(async (db) => {
       const ts = "2026-10-09T12:00:00.000Z";
@@ -284,6 +309,7 @@ if (!url && process.env.CI && !optOut) {
       expect(await rollbackHistoricalRepair(db)).toMatchObject({ revision: "2" });
       expect(await state()).toEqual(publishedState);
       expect<unknown>(await db`SELECT paused FROM gateway_usage_history_repair_control`).toEqual([{ paused: true }]);
+      expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({ paused: true, staleSources: 1 });
       expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_active`).toEqual([{ est_cost_usd: 1.125 }]);
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
       expect(await rollbackHistoricalRepair(db)).toMatchObject({ revision: "1" });

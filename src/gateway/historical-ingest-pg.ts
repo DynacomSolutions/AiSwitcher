@@ -1,3 +1,4 @@
+import { dayInZone } from "./tools-rollup.ts";
 import { codexRefFromPath } from "../cli/sessions/codex-indexer.ts";
 import { parseMetaLine } from "../cli/sessions/codex.ts";
 import { createHash } from "node:crypto";
@@ -600,6 +601,45 @@ interface HistoryReconcileOptions {
 
 const EMPTY_RECONCILE = { inserted: 0, minTs: null as string | null, skipped: false };
 
+const readInputs = async (db: SQL) => (await db`
+  WITH latest AS (
+    SELECT h.source, max(h.generation) AS generation
+    FROM gateway_usage_history h
+    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+    GROUP BY h.source
+  )
+  SELECT l.source, l.generation, md5(string_agg(extract(epoch FROM h.imported_at)::text, ',' ORDER BY h.provider, h.identity, h.day, h.model)) AS watermark
+  FROM latest l JOIN gateway_usage_history h USING (source, generation)
+  GROUP BY l.source, l.generation ORDER BY l.source`) as Array<{ source: string; generation: Date | string; watermark: string }>;
+const readState = async (db: SQL) => (await db`
+  SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark, blocked_accounts
+  FROM gateway_usage_historical_history_state`) as Array<{
+    source: string; generation: Date | string; reconcile_version: number;
+    bedrock_registry_fingerprint: string; input_watermark: string | null; blocked_accounts: number;
+  }>;
+const stale = (inputs: Awaited<ReturnType<typeof readInputs>>, done: Awaited<ReturnType<typeof readState>>) =>
+  inputs.some((input) => {
+    const row = done.find((r) => r.source === input.source);
+    return !row || toIso(row.generation) !== toIso(input.generation) ||
+      Number(row.reconcile_version) < HISTORICAL_HISTORY_RECONCILE_VERSION || row.input_watermark !== input.watermark || row.blocked_accounts > 0;
+  });
+
+/** Check the same stored inputs as the publisher. Never read registries or expose their fingerprints. */
+export async function readHistoryPublication(tx: SQL) {
+  const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
+  const inputs = await readInputs(tx);
+  const state = await readState(tx);
+  return {
+    paused: typeof control?.paused === "boolean" ? control.paused : null,
+    requiredVersion: HISTORICAL_HISTORY_RECONCILE_VERSION,
+    snapshotSources: inputs.length,
+    staleSources: inputs.filter(input => stale([input], state)).length,
+    missingSources: state.filter(row => !inputs.some(input => input.source === row.source)).length,
+    // Each source records the same batch count.
+    blockedAccounts: Math.max(0, ...state.map(row => Number(row.blocked_accounts))),
+  };
+}
+
 async function reconcileHistoryInTx(
   tx: SQL,
   { getCutoffs, loadBedrockIdentities }: HistoryReconcileOptions,
@@ -610,28 +650,6 @@ async function reconcileHistoryInTx(
     if (archive) throw new ArchiveRepairDeferred("host-history publication is paused");
     return EMPTY_RECONCILE;
   }
-  const readInputs = async (db: SQL) => (await db`
-    WITH latest AS (
-      SELECT h.source, max(h.generation) AS generation
-      FROM gateway_usage_history h
-      WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-      GROUP BY h.source
-    )
-    SELECT l.source, l.generation, md5(string_agg(extract(epoch FROM h.imported_at)::text, ',' ORDER BY h.provider, h.identity, h.day, h.model)) AS watermark
-    FROM latest l JOIN gateway_usage_history h USING (source, generation)
-    GROUP BY l.source, l.generation ORDER BY l.source`) as Array<{ source: string; generation: Date | string; watermark: string }>;
-  const readState = async (db: SQL) => (await db`
-    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark, blocked_accounts
-    FROM gateway_usage_historical_history_state`) as Array<{
-      source: string; generation: Date | string; reconcile_version: number;
-      bedrock_registry_fingerprint: string; input_watermark: string | null; blocked_accounts: number;
-    }>;
-  const stale = (inputs: Awaited<ReturnType<typeof readInputs>>, done: Awaited<ReturnType<typeof readState>>) =>
-    inputs.some((input) => {
-      const row = done.find((r) => r.source === input.source);
-      return !row || toIso(row.generation) !== toIso(input.generation) ||
-        Number(row.reconcile_version) < HISTORICAL_HISTORY_RECONCILE_VERSION || row.input_watermark !== input.watermark || row.blocked_accounts > 0;
-    });
   const inputs = await readInputs(tx);
   if (inputs.length === 0) {
     if (archive) throw new ArchiveRepairDeferred("host-history snapshots are unavailable");
@@ -707,7 +725,7 @@ async function reconcileHistoryInTx(
   const { identities: liveCutoffs, pools: poolLiveCutoffs } = await getCutoffs();
   const liveFirstDayByKey = new Map<string, string>();
   for (const [k, ms] of liveCutoffs) {
-    liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
+    liveFirstDayByKey.set(k, dayInZone(new Date(ms), historyZone));
   }
   const projectHistory = (totals: HistoricalTranscriptTotal[]) => extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
     transcriptTotals: totals,

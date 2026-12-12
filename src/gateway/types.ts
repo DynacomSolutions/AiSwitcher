@@ -450,6 +450,15 @@ export interface ProjectsDiagnostics {
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
   /** What the historical project recovery pass found: recovered rows and the categories that stay unresolved. */
   projectRecovery: ProjectRecoveryDiagnostics;
+  /** Missing on older gateways. Null when the read-only publication check failed. */
+  historyPublication?: {
+    paused: boolean | null;
+    requiredVersion: number;
+    snapshotSources: number;
+    staleSources: number;
+    missingSources: number;
+    blockedAccounts: number;
+  } | null;
   /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */
   unpricedByProviderModel: Array<{ provider: string; model: string; requests: number; tokens: number }>;
   /** Archive file counts by month, tool and whether a project is known. `kind` names the tool for session files. */
