@@ -1577,7 +1577,9 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   During a pause, `coverage` reports active historical snapshot rows, uncovered rows and accounts, and the number of snapshot time zones.
   `coverage.gaps` groups uncovered rows by provider and reason. Reasons include account, key, suffix, day, model and modelSpan.
   With one zone, `coverage.bedrockEvidence` counts priced Bedrock account days and those with a matching direct Codex project split.
-  This comparison includes model costs distributed across stored token days. It excludes fallback dates, registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
+  `unverifiedModelDays` counts account days with a model outside its stored date range or without a stored token day.
+  This count can include fallback dates outside the priced day count. A single such model prevents a match for the entire account day.
+  The comparison excludes registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
 - `GET /usage/projects/retained-sessions` (gateway admin) and `GET /api/usage/projects/retained-sessions` (console) return `zone` and aggregate `rows`.
   This independent read has a separate timeout. A failed scan returns an error. It cannot delay the diagnostics request.

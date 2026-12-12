@@ -3402,6 +3402,8 @@ Current project rollups and diagnostics count active rows.
   Inspect `retainedComparison` for previous changes. The first retained batch can omit unchanged rows. Never restore labels from aggregate balances.
   During the pause, check `historyPublication.coverage` in project diagnostics. The publisher and diagnostics use the same local day and model coverage rules.
   A zero `blockedAccounts` from the last publication cannot prove current coverage.
+  Check `coverage.bedrockEvidence.unverifiedModelDays` before using a direct day match. The splitter compares all models on the account day together.
+  A fallback date or a gap in any stored model interval invalidates that day as evidence. The preview preserves every original balance.
   Check for one snapshot zone, no missing sources and no uncovered rows. Check registry continuity and account balances separately.
   Use a reviewed release step for the transition. Do not change the production database directly.
 

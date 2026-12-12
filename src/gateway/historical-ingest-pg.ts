@@ -37,7 +37,7 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 import {
   ArchiveRepairDeferred, authoriseHistoricalWriter, fenceHistoricalPublication,
   HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
-  inspectSnapshotCoverage, publishHistoricalRepair, rewindProjectsState, startHistoricalRepair, type ArchiveRepair,
+  inspectSnapshotCoverage, snapshotModelDayCheck, publishHistoricalRepair, rewindProjectsState, startHistoricalRepair, type ArchiveRepair,
 } from "./historical-ledger-pg.ts";
 export { readHistoricalBedrockIdentities } from "./historical-bedrock-identities.ts";
 export { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
@@ -666,16 +666,26 @@ async function pausedCoverage(tx: SQL) {
     row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens > 0)
     .map(row => JSON.stringify([row.identity, row.day])));
   const projected = extractHistoricalHistoryEvents(bedrock, new Map(), { unpricedProjectDays });
+  const coversModelDay = snapshotModelDayCheck(bedrock);
   const accountDays = new Set<string>();
   const withEvidence = new Set<string>();
+  const unverified = new Set<string>();
   for (const event of projected) {
-    if (!(Number(event.estCostUsd) > 0)) continue;
-    const key = JSON.stringify([event.identity, event.ts.slice(0, 10)]);
-    if (event.historicalKey.startsWith("hh:models:") && !weightedDays.has(key)) continue;
+    const day = event.ts.slice(0, 10);
+    const key = JSON.stringify([event.identity, day]);
+    const modelDay = event.historicalKey.startsWith("hh:models:");
+    // The splitter compares the whole account day. Even an unpriced fallback can change its token match.
+    if (modelDay && (!weightedDays.has(key) || !coversModelDay(event.provider, event.identity, event.model, day))) {
+      unverified.add(key);
+    }
+    if (!(Number(event.estCostUsd) > 0) || (modelDay && !weightedDays.has(key))) continue;
     accountDays.add(key);
     if (event.project) withEvidence.add(key);
   }
-  return { ...coverage, bedrockEvidence: { pricedAccountDays: accountDays.size, matchedAccountDays: withEvidence.size } };
+  for (const key of unverified) withEvidence.delete(key);
+  return { ...coverage, bedrockEvidence: {
+    pricedAccountDays: accountDays.size, matchedAccountDays: withEvidence.size, unverifiedModelDays: unverified.size,
+  } };
 }
 
 /** Check the same stored inputs as the publisher. Never read registries or expose their fingerprints. */
