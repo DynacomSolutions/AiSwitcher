@@ -311,6 +311,9 @@ export class Executor {
       }
       case "tabs_create": {
         this.throwIfAborted(sig);
+        // A caller whose identity differs from the stored session's identity (same session id, other token) never opens a tab: it would be untracked.
+        const stored = this.tabs.sessions.get(session.id);
+        if (stored && stored.identity !== session.identity) throw new ToolError("forbidden_tab", "This session id belongs to another identity.");
         const { url, groupId, splitWithTabId } = a("tabs_create");
         const target = url ? this.normaliseUrl(url) : undefined;
         if (session.chat === true && groupId !== undefined) throw new ToolError("forbidden_tab", "A chat cannot open tabs in a granted group.");
