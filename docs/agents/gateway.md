@@ -3045,7 +3045,9 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   A registry that has never been present is optional. A failed read or the disappearance of a previously present registry stops reconciliation and preserves the published history.
   A valid empty registry is authoritative. Changes to registry presence or eligible aliases trigger a reconcile.
   Archive imports request reconciliation by invalidating the history version and keep the last published fingerprint.
-  Older fingerprints prove prior Bedrock registry presence only when they contain identity evidence.
+  Older fingerprints record effective aliases only. With either registry absent, reconciliation requires the same effective aliases and keeps the old fingerprint.
+  The next reconcile records both registries when both are readable.
+  A reconcile retries if another worker changes any published source state while it prepares evidence.
   The importer retries after the file changes or `AIS_HISTORICAL_INGEST_MAX_LINE_BYTES` increases above the attempted limit. The default is 16 MiB.
   Diagnostics report `skippedRecords` for affected archive state groups. Existing state rows have no skip count from earlier imports.
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is

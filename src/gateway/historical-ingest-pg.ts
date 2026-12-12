@@ -532,18 +532,31 @@ function requireKnownBedrockRegistries(
   fingerprints: Iterable<string>,
   available: HistoricalBedrockRegistrySnapshot["registries"],
 ): void {
-  const emptyLegacyFingerprint = bedrockRegistryFingerprint([]);
   for (const fingerprint of fingerprints) {
-    // Before v2, only a nonempty Bedrock-only fingerprint proves a registry was present.
-    const known = fingerprint.startsWith("v2:")
-      ? fingerprint.split(":")[1]!.split(",").filter(Boolean)
-      : /^v1:[0-9a-f]{64}$/.test(fingerprint) && fingerprint !== emptyLegacyFingerprint ? ["Bedrock"] : [];
+    if (!fingerprint.startsWith("v2:")) continue;
+    const known = fingerprint.split(":")[1]!.split(",").filter(Boolean);
     for (const tool of known) {
       if (!available.some((present) => present === tool)) {
         throw new Error(`could not read the previously seen ${tool} identity registry`);
       }
     }
   }
+}
+
+const isLegacyBedrockFingerprint = (fingerprint: string): boolean => /^v1:[0-9a-f]{64}$/.test(fingerprint);
+
+function readPublishedHistoryState(sql: SQL) {
+  return sql`
+    SELECT source, generation::text AS generation, reconcile_version, bedrock_registry_fingerprint,
+      events_ingested, updated_at::text AS updated_at
+    FROM gateway_usage_historical_history_state ORDER BY source` as Promise<Array<{
+      source: string;
+      generation: string;
+      reconcile_version: number;
+      bedrock_registry_fingerprint: string;
+      events_ingested: number;
+      updated_at: string;
+    }>>;
 }
 
 /**
@@ -588,29 +601,14 @@ async function reconcileHistoryPass(
     GROUP BY h.source`) as Array<{ source: string; generation: Date | string }>;
   if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
 
-  const done = (await sql`
-    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
-    source: string;
-    generation: Date | string;
-    reconcile_version?: number | string | null;
-    bedrock_registry_fingerprint?: string | null;
-  }>;
-  const doneBySource = new Map(
-    done.map((r) => [
-      r.source,
-      {
-        generation: toIso(r.generation),
-        reconcileVersion: Number(r.reconcile_version ?? 1),
-        fingerprint: r.bedrock_registry_fingerprint ?? "",
-      },
-    ]),
-  );
+  const done = await readPublishedHistoryState(sql);
+  const doneBySource = new Map(done.map((r) => [r.source, r]));
   const staleByState = latest.some((r) => {
     const prev = doneBySource.get(r.source);
     return (
       !prev ||
-      prev.generation !== toIso(r.generation) ||
-      prev.reconcileVersion < HISTORICAL_HISTORY_RECONCILE_VERSION
+      toIso(prev.generation) !== toIso(r.generation) ||
+      Number(prev.reconcile_version) < HISTORICAL_HISTORY_RECONCILE_VERSION
     );
   });
 
@@ -624,11 +622,26 @@ async function reconcileHistoryPass(
     ) AS present`)[0]?.present === true;
   const snapshot = hasBedrock ? await loadBedrockIdentities?.() : undefined;
   const available = snapshot?.registries ?? [];
+  const bedrockIdentities = snapshot?.identities ?? [];
+  const legacyOriginUnknown = hasBedrock && !(available.includes("Bedrock") && available.includes("Codex"));
   if (hasBedrock) {
-    requireKnownBedrockRegistries(done.map((r) => r.bedrock_registry_fingerprint ?? ""), available);
+    const fingerprints = done.map((r) => r.bedrock_registry_fingerprint ?? "");
+    requireKnownBedrockRegistries(fingerprints, available);
+    if (legacyOriginUnknown && fingerprints.some(isLegacyBedrockFingerprint)) {
+      // v1 hashed only the effective aliases. Missing registries could have rejected claims.
+      const legacyFingerprint = bedrockRegistryFingerprint(bedrockIdentities);
+      if (fingerprints.some((value) => isLegacyBedrockFingerprint(value) && value !== legacyFingerprint)) {
+        throw new Error("could not verify the legacy Bedrock alias evidence with the available identity registries");
+      }
+    }
   }
-  const fingerprint = snapshot ? bedrockRegistryFingerprint(snapshot.identities, available) : "";
-  const staleByRegistry = fingerprint !== "" && latest.some((r) => (doneBySource.get(r.source)?.fingerprint ?? "") !== fingerprint);
+  const fingerprint = snapshot ? bedrockRegistryFingerprint(bedrockIdentities, available) : "";
+  const fingerprintFor = (source: string): string => {
+    const previous = doneBySource.get(source)?.bedrock_registry_fingerprint ?? "";
+    // Keep the unresolved v1 origin until both registries are readable.
+    return legacyOriginUnknown && isLegacyBedrockFingerprint(previous) ? previous : fingerprint || previous;
+  };
+  const staleByRegistry = latest.some((r) => fingerprintFor(r.source) !== (doneBySource.get(r.source)?.bedrock_registry_fingerprint ?? ""));
   if (!staleByState && !staleByRegistry) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
@@ -664,7 +677,6 @@ async function reconcileHistoryPass(
   const historyZone = mapped[0]?.zone || "UTC";
   const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
   const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
-  const bedrockIdentities = snapshot?.identities ?? [];
   const bedrockNames = new Set([
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
@@ -688,12 +700,9 @@ async function reconcileHistoryPass(
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
-    if (hasBedrock) {
-      // Another worker may have recorded a registry while this pass prepared its rows.
-      const published = (await tx`SELECT bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
-        bedrock_registry_fingerprint: string;
-      }>;
-      requireKnownBedrockRegistries(published.map((r) => r.bedrock_registry_fingerprint ?? ""), available);
+    const published = await readPublishedHistoryState(tx);
+    if (JSON.stringify(published) !== JSON.stringify(done)) {
+      return { inserted: 0, minTs: null, skipped: true };
     }
     const prev = (await tx`
       SELECT min(ts) AS min_ts
@@ -715,12 +724,11 @@ async function reconcileHistoryPass(
       const genIso = toIso(r.generation);
       await tx`
         INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested, updated_at)
-        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${inserted}, now())
+        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprintFor(r.source)}, ${inserted}, now())
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
           reconcile_version = EXCLUDED.reconcile_version,
-          bedrock_registry_fingerprint = COALESCE(NULLIF(EXCLUDED.bedrock_registry_fingerprint, ''),
-            gateway_usage_historical_history_state.bedrock_registry_fingerprint),
+          bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
           events_ingested = EXCLUDED.events_ingested,
           updated_at = now()`;
     }

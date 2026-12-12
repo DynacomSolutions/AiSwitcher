@@ -1359,7 +1359,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: "2026-11-10T00:00:00.000Z" }];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation::text AS generation, reconcile_version, bedrock_registry_fingerprint")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
@@ -1814,7 +1814,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           for (const entry of historyState.values()) entry.reconcileVersion = 0;
           return [];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation::text AS generation, reconcile_version, bedrock_registry_fingerprint")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
@@ -1980,7 +1980,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             { source: "host-snapshot-models", generation: latestGen },
           ];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation::text AS generation, reconcile_version, bedrock_registry_fingerprint")) {
           return [...historyState.entries()].map(([source, entry]) => ({
             source,
             generation: entry.generation,
@@ -2201,7 +2201,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
         if (text.includes("SELECT h.source, max(h.generation)")) {
           return [{ source: "host-snapshot-daily", generation: latestGen }];
         }
-        if (text.includes("SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state")) {
+        if (text.includes("SELECT source, generation::text AS generation, reconcile_version, bedrock_registry_fingerprint")) {
           return [];
         }
         if (text.includes("FROM gateway_usage") && text.includes("GROUP BY u.provider, u.identity") && !text.includes("historical_key")) {

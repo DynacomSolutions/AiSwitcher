@@ -88,22 +88,60 @@ if (!url && process.env.CI && !optOut) {
   });
 
   // Keep the reconcile and archive candidate scans isolated from other database tests.
-  async function withIngestTables(runTest: (db: SQL) => Promise<void>): Promise<void> {
+  async function withIngestTables(runTest: (db: SQL, other: SQL) => Promise<void>): Promise<void> {
     await migrate(url!);
+    const schema = `historical_repair_${crypto.randomUUID().replaceAll("-", "")}`;
     const db = new SQL(url!, { max: 1 });
+    const other = new SQL(url!, { max: 1 });
     try {
+      await db`CREATE SCHEMA ${db(schema)}`;
+      await db`SET search_path = ${db(schema)}, public`;
+      await other`SET search_path = ${other(schema)}, public`;
       for (const table of [
         "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily",
         "gateway_usage_historical_history_state", "gateway_usage_historical_file_state", "gateway_usage_historical_session_state",
         "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part",
       ]) {
-        await db.unsafe(`CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
+        await db`CREATE TABLE ${db(table)} (LIKE public.${db(table)} INCLUDING ALL)`;
       }
-      await runTest(db);
+      await runTest(db, other);
     } finally {
-      await db.close();
+      await other.close();
+      try {
+        await db`DROP SCHEMA IF EXISTS ${db(schema)} CASCADE`;
+      } finally {
+        await db.close();
+      }
     }
   }
+
+  const bedrockDay = "2026-10-09";
+  const historyIdentity = "legacy-fixture";
+  const archiveAlias = "archive-fixture";
+  const archiveProject = "fixture-org/fixture-repo";
+  const addBedrockSnapshot = (db: SQL, generation: string) => db`
+    INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+    VALUES ('host-snapshot-daily', ${generation}, ' AWS-BEDROCK ', ${historyIdentity}, ${bedrockDay}, 100, 5, 'UTC')`;
+  const addCodexAliasEvidence = (db: SQL) => db.begin((tx) => insertEventsInTx(tx as unknown as SQL, [{
+    ...event(`${bedrockDay}T08:00:00.000Z`, "tr:codex:archive-fixture:fixture-session:0", archiveProject, 100, 0),
+    provider: "codex", identity: archiveAlias, outputTokens: 0, client: "codex",
+  }]));
+  const bedrockRows = (db: SQL) => db`
+    SELECT historical_key, project, input_tokens, est_cost_usd FROM gateway_usage
+    WHERE provider = 'bedrock' ORDER BY historical_key`;
+  const watermark = (db: SQL) => db`SELECT * FROM gateway_usage_historical_history_state ORDER BY source`;
+  const registryFile = (tool: "Bedrock" | "Codex", name?: string, aliases: string[] = []): HomeFileRow => ({
+    path: tool === "Bedrock" ? ".ais/bedrock/identities.json" : ".codex/identities.json",
+    kind: tool === "Bedrock" ? "derived" : "registry",
+    account: null, sha256: "", version: 1,
+    content: Buffer.from(JSON.stringify({ version: 1, identities: name
+      ? [{ name, aliases, retired: tool === "Codex", label: "Fixture account", configDir: "~/fixture-profile" }]
+      : [] })),
+  });
+  const readTestRegistries = (listed: HomeFileRow[], readable = listed) => readHistoricalBedrockIdentities({
+    list: async () => listed.map(({ content: _content, ...meta }) => meta),
+    get: async (paths) => readable.filter(({ path }) => paths.includes(path)),
+  });
 
   test("reconcile version 11 replaces wrongly attributed Bedrock slices and preserves the ledger totals", async () => {
     await withIngestTables(async (db) => {
@@ -283,72 +321,132 @@ if (!url && process.env.CI && !optOut) {
 
   test("a missing or unreadable registry preserves published Bedrock rows and their fingerprint across workers", async () => {
     await withIngestTables(async (db) => {
-      const day = "2026-10-09";
-      const ts = `${day}T08:00:00.000Z`;
-      const identity = "legacy-fixture";
-      const alias = "archive-fixture";
-      const project = "fixture-org/fixture-repo";
-      const snapshot = (generation: string) => db`
-        INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
-        VALUES ('host-snapshot-daily', ${generation}, ' AWS-BEDROCK ', ${identity}, ${day}, 100, 5, 'UTC')`;
-      await snapshot("2026-10-12T00:00:00.000Z");
-      await db.begin((tx) => insertEventsInTx(tx as unknown as SQL, [{
-        ...event(ts, "tr:codex:archive-fixture:fixture-session:0", project, 100, 0),
-        provider: "codex", identity: alias, outputTokens: 0, client: "codex",
-      }]));
+      await addBedrockSnapshot(db, "2026-10-12T00:00:00.000Z");
+      await addCodexAliasEvidence(db);
 
-      const registry = (path: string, kind: HomeFileRow["kind"], name?: string, retired = false): HomeFileRow => ({
-        path, kind, account: null, sha256: "", version: 1,
-        content: Buffer.from(JSON.stringify({ version: 1, identities: name
-          ? [{ name, aliases: [alias], retired, label: "Fixture account", configDir: "~/fixture-profile" }]
-          : [] })),
-      });
-      const bedrock = registry(".ais/bedrock/identities.json", "derived", "other-bedrock-fixture");
-      const codex = registry(".codex/identities.json", "registry", identity, true);
+      const bedrock = registryFile("Bedrock", "other-bedrock-fixture", [archiveAlias]);
+      const codex = registryFile("Codex", historyIdentity, [archiveAlias]);
       const runWorker = (listed: HomeFileRow[], readable = listed) => ingestHistoricalUsageBatch(db, {
-        loadBedrockIdentities: () => readHistoricalBedrockIdentities({
-          list: async () => listed.map(({ content: _content, ...meta }) => meta),
-          get: async (paths) => readable.filter(({ path }) => paths.includes(path)),
-        }),
+        loadBedrockIdentities: () => readTestRegistries(listed, readable),
       });
-      const rows = () => db`
-        SELECT historical_key, project, input_tokens, est_cost_usd FROM gateway_usage
-        WHERE provider = 'bedrock' ORDER BY historical_key`;
-      const watermark = () => db`SELECT * FROM gateway_usage_historical_history_state ORDER BY source`;
-
       expect((await runWorker([])).historyEventsInserted).toBe(1);
       expect((await runWorker([])).historyEventsInserted).toBe(0);
-      // Old nonempty fingerprints can only come from the Bedrock registry.
+      // Without both registries, any change to the v1 effective aliases is ambiguous.
       expect((await runWorker([bedrock])).historyEventsInserted).toBe(1);
       await db`UPDATE gateway_usage_historical_history_state
-        SET bedrock_registry_fingerprint = ${bedrockRegistryFingerprint([{ name: "other-bedrock-fixture", aliases: [alias] }])}`;
-      const legacyWatermark = await watermark();
-      await expect(runWorker([codex])).rejects.toThrow("previously seen Bedrock");
-      expect(await watermark()).toEqual(legacyWatermark);
+        SET bedrock_registry_fingerprint = ${bedrockRegistryFingerprint([{ name: "other-bedrock-fixture", aliases: [archiveAlias] }])}`;
+      const legacyWatermark = await watermark(db);
+      await expect(runWorker([codex])).rejects.toThrow("could not verify the legacy Bedrock alias evidence");
+      expect(await watermark(db)).toEqual(legacyWatermark);
 
       // The collision blocks the legacy alias, so the effective set is empty even with both registries present.
       expect((await runWorker([bedrock, codex])).historyEventsInserted).toBe(1);
-      const publishedRows = await rows();
-      const publishedWatermark = await watermark();
+      const publishedRows = await bedrockRows(db);
+      await db`UPDATE gateway_usage_historical_history_state SET bedrock_registry_fingerprint = ${bedrockRegistryFingerprint([])}`;
+      const legacyConflictState = await watermark(db);
+      await expect(runWorker([codex])).rejects.toThrow("could not verify the legacy Bedrock alias evidence");
+      expect(await bedrockRows(db)).toEqual(publishedRows);
+      expect(await watermark(db)).toEqual(legacyConflictState);
+      expect((await runWorker([bedrock, codex])).historyEventsInserted).toBe(1);
+      const publishedWatermark = await watermark(db);
       expect(publishedRows).toHaveLength(1);
       expect(publishedRows[0]?.project).toBeNull();
       expect(publishedWatermark[0]?.bedrock_registry_fingerprint).toBe(bedrockRegistryFingerprint([], ["Bedrock", "Codex"]));
       await expect(runWorker([codex])).rejects.toThrow("previously seen Bedrock");
-      await snapshot("2026-10-13T00:00:00.000Z");
+      await addBedrockSnapshot(db, "2026-10-13T00:00:00.000Z");
       await expect(runWorker([bedrock])).rejects.toThrow("previously seen Codex");
       await expect(runWorker([bedrock, codex], [codex])).rejects.toThrow("could not read the Bedrock");
       await expect(runWorker([{ ...bedrock, content: Buffer.from("{") }, codex])).rejects.toThrow("Bedrock identity registry is invalid");
-      expect(await rows()).toEqual(publishedRows);
-      expect(await watermark()).toEqual(publishedWatermark);
+      expect(await bedrockRows(db)).toEqual(publishedRows);
+      expect(await watermark(db)).toEqual(publishedWatermark);
 
-      const emptyBedrock = registry(bedrock.path, bedrock.kind);
+      const emptyBedrock = registryFile("Bedrock");
       expect((await runWorker([emptyBedrock, codex])).historyEventsInserted).toBe(1);
-      const [reconciled] = await rows();
-      expect(reconciled).toMatchObject({ project });
+      const [reconciled] = await bedrockRows(db);
+      expect(reconciled).toMatchObject({ project: archiveProject });
       expect(Number(reconciled?.input_tokens)).toBe(100);
       expect(Number(reconciled?.est_cost_usd)).toBe(5);
       expect((await runWorker([emptyBedrock, codex])).historyEventsInserted).toBe(0);
       await expect(runWorker([codex])).rejects.toThrow("previously seen Bedrock");
     });
   });
+  for (const identities of [[], [{ name: historyIdentity, aliases: [archiveAlias] }]]) {
+    test(`Codex-only v1 upgrade preserves ${identities.length ? "nonempty" : "empty"} evidence until both registries are readable`, async () => {
+      await withIngestTables(async (db) => {
+        await addBedrockSnapshot(db, "2026-10-12T00:00:00.000Z");
+        await addCodexAliasEvidence(db);
+        const codexOnly = { identities, registries: ["Codex"] as const };
+        const v1 = bedrockRegistryFingerprint(identities);
+        const runWorker = (snapshot: Awaited<ReturnType<typeof readHistoricalBedrockIdentities>>) =>
+          ingestHistoricalUsageBatch(db, { loadBedrockIdentities: async () => snapshot });
+        expect((await runWorker(codexOnly)).historyEventsInserted).toBe(1);
+        await db`UPDATE gateway_usage_historical_history_state SET bedrock_registry_fingerprint = ${v1}`;
+        const priorRows = await bedrockRows(db);
+        const priorState = await watermark(db);
+        expect(priorRows[0]?.project).toBe(identities.length ? archiveProject : null);
+        expect(await runWorker(codexOnly)).toMatchObject({ historyEventsInserted: 0, skipped: false });
+        expect(await watermark(db)).toEqual(priorState);
+
+        await addBedrockSnapshot(db, "2026-10-13T00:00:00.000Z");
+        expect((await runWorker(codexOnly)).historyEventsInserted).toBe(1);
+        expect((await watermark(db))[0]?.bedrock_registry_fingerprint).toBe(v1);
+        const refreshedState = await watermark(db);
+        const changedIdentities = identities.length ? [] : [{ name: historyIdentity, aliases: [archiveAlias] }];
+        const changed = { ...codexOnly, identities: changedIdentities };
+        await expect(runWorker(changed)).rejects.toThrow("could not verify the legacy Bedrock alias evidence");
+        expect(await bedrockRows(db)).toEqual(priorRows);
+        expect(await watermark(db)).toEqual(refreshedState);
+
+        const complete = { ...changed, registries: ["Bedrock", "Codex"] as const };
+        expect((await runWorker(complete)).historyEventsInserted).toBe(1);
+        expect((await watermark(db))[0]?.bedrock_registry_fingerprint).toBe(bedrockRegistryFingerprint(changedIdentities, complete.registries));
+        expect((await bedrockRows(db))[0]?.project).toBe(changedIdentities.length ? archiveProject : null);
+        await expect(runWorker(changed)).rejects.toThrow("previously seen Bedrock");
+      });
+    });
+  }
+
+  test("a paused worker retries after another worker publishes conflicting aliases from the same registries", async () => {
+    await withIngestTables(async (db, other) => {
+      await addBedrockSnapshot(db, "2026-10-12T00:00:00.000Z");
+      await addCodexAliasEvidence(db);
+      const registries = ["Bedrock", "Codex"] as const;
+      const codex = registryFile("Codex", historyIdentity, [archiveAlias]);
+      const clean = () => readTestRegistries([registryFile("Bedrock"), codex]);
+      const conflict = () => readTestRegistries([registryFile("Bedrock", "other-bedrock-fixture", [archiveAlias]), codex]);
+      const initial = () => readTestRegistries([registryFile("Bedrock"),
+        registryFile("Codex", historyIdentity, [archiveAlias, "extra-fixture"])]);
+      expect((await ingestHistoricalUsageBatch(db, { loadBedrockIdentities: initial })).historyEventsInserted).toBe(1);
+      expect((await bedrockRows(db))[0]?.project).toBe(archiveProject);
+
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const stale = ingestHistoricalUsageBatch(db, {
+        loadBedrockIdentities: async () => {
+          entered.resolve();
+          await resume.promise;
+          return clean();
+        },
+      });
+      try {
+        await Promise.race([entered.promise, stale.then(() => { throw new Error("worker did not prepare alias evidence"); })]);
+        expect((await ingestHistoricalUsageBatch(other, { loadBedrockIdentities: conflict })).historyEventsInserted).toBe(1);
+        const conflictState = await watermark(other);
+        const conflictRows = await bedrockRows(other);
+        expect(conflictState[0]?.bedrock_registry_fingerprint).toBe(bedrockRegistryFingerprint([], registries));
+        expect(conflictRows[0]?.project).toBeNull();
+
+        resume.resolve();
+        expect(await stale).toMatchObject({ skipped: true, behind: true, historyEventsInserted: 0 });
+        expect(await watermark(db)).toEqual(conflictState);
+        expect(await bedrockRows(db)).toEqual(conflictRows);
+        expect(await ingestHistoricalUsageBatch(db, { loadBedrockIdentities: conflict }))
+          .toMatchObject({ skipped: false, behind: false, historyEventsInserted: 0 });
+      } finally {
+        resume.resolve();
+        await stale;
+      }
+    });
+  });
+
 }

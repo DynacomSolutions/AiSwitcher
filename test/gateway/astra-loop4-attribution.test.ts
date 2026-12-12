@@ -8,6 +8,7 @@ import {
 } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import {
+  bedrockRegistryFingerprint,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
   loadLiveCutoffs,
@@ -184,6 +185,7 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     keys: Map<string, { project: string | null }>;
     state: Map<string, { status: string; error: string | null; events: number }>;
     rewound: string | null;
+    historyState: { version: number; fingerprint: string };
     historyStateDeleted: number;
     cutoffScans: number;
     objectReads: number;
@@ -212,7 +214,13 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     const objects = new FakeObjects();
     const rows = await storeParts(objects, keys.recipient, "f1", over.lines ?? LINES, 2);
     const committed = rows[rows.length - 1]!.endOffset;
-    const ledger: Ledger = { keys: new Map(), state: new Map(), rewound: null, historyStateDeleted: 0, cutoffScans: 0, objectReads: 0 };
+    const historyState = {
+      version: HISTORICAL_HISTORY_RECONCILE_VERSION,
+      fingerprint: bedrockRegistryFingerprint([], ["Bedrock", "Codex"]),
+    };
+    const ledger: Ledger = {
+      keys: new Map(), state: new Map(), rewound: null, historyState, historyStateDeleted: 0, cutoffScans: 0, objectReads: 0,
+    };
     for (const k of over.preseedKeys ?? []) ledger.keys.set(k, { project: null });
     const { sql } = mockSql((text, values) => {
       if (text.includes("post_cutoff_candidates")) return [];
@@ -266,6 +274,10 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
         ledger.rewound = String(values[0]);
         return [];
       }
+      if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+        ledger.historyState.version = 0;
+        return [];
+      }
       if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
         ledger.historyStateDeleted += 1;
         return [];
@@ -298,7 +310,8 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(h.ledger.keys.size).toBe(2);
     for (const v of h.ledger.keys.values()) expect(v.project).toBe("acme-org/ergon-repo");
     expect(h.ledger.rewound).toBe("2026-05-02T08:01:00.000Z");
-    expect(h.ledger.historyStateDeleted).toBeGreaterThan(0);
+    expect(h.ledger.historyState).toEqual({ version: 0, fingerprint: bedrockRegistryFingerprint([], ["Bedrock", "Codex"]) });
+    expect(h.ledger.historyStateDeleted).toBe(0);
     expect(h.ledger.state.get("7")).toEqual({ status: "done", error: null, events: 2 });
   });
 
