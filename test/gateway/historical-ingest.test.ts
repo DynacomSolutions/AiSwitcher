@@ -2347,15 +2347,15 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return stateRow.complete ? [] : [{ zone: stateRow.zone }];
         }
         if (text.includes("SELECT to_char(rolled_through")) {
-          return [{ rolled_through: stateRow.rolled_through, updated_at: null }];
+          return [{ rolled_through: stateRow.rolled_through, updated_at: null, revision: "1" }];
         }
-        if (text.includes("INSERT INTO gateway_usage_projects_state")) {
-          stateRow = { ...stateRow, rolled_through: String(values[1]) };
-          return [];
+        if (text.includes("SET rolled_through = greatest")) {
+          stateRow = { ...stateRow, rolled_through: String(values[0]) };
+          return [{ revision: "1" }];
         }
         if (text.includes("SET complete = true")) {
           stateRow = { ...stateRow, complete: true };
-          return [];
+          return [{ zone: stateRow.zone }];
         }
         return [];
       };

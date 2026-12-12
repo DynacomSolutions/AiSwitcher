@@ -13,8 +13,11 @@ function fakeSql(limitDays: number): { sql: SQL; written: number[]; tried: numbe
   const days = (a: unknown, b: unknown): number => Math.round((Date.parse(String(b)) - Date.parse(String(a))) / 86_400_000);
   const run = (text: string): unknown[] => {
     if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
-    if (text.includes("SELECT to_char(rolled_through")) return [];
-    if (text.includes("min(ts) AT TIME ZONE")) return [{ day: "2026-01-01" }];
+    if (text.includes("SELECT to_char(rolled_through") || text.includes("INSERT INTO gateway_usage_projects_state")) {
+      return [{ rolled_through: "2026-01-01", revision: "1" }];
+    }
+    if (text.includes("RETURNING xmin::text AS revision")) return [{ revision: "1" }];
+    if (text.includes("SET complete = true")) return [{ zone: "UTC" }];
     return [];
   };
   const tag = (strings: TemplateStringsArray): Promise<unknown[]> => Promise.resolve(run(strings.join("?")));
@@ -106,7 +109,8 @@ describe("session-based project attribution helpers", () => {
     const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
-      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03" }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03", revision: "1" }]);
+      if (text.includes("RETURNING xmin::text AS revision")) return Promise.resolve([{ revision: "1" }]);
       if (text.includes("AS day_start")) {
         // Asia/Kolkata (UTC+05:30): UTC hour 18:00Z spans 2026-12-03 (23:30-23:59 IST) and 2026-12-04 (00:00-00:29 IST).
         return Promise.resolve([
@@ -188,14 +192,14 @@ describe("session-based project attribution helpers", () => {
     const tag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
-      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve(rolledThrough ? [{ rolled_through: rolledThrough }] : []);
-      if (text.includes("INSERT INTO gateway_usage_projects_state")) {
-        rolledThrough = String(vals[1]);
-        return Promise.resolve([]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve(rolledThrough ? [{ rolled_through: rolledThrough, revision: "1" }] : []);
+      if (text.includes("SET rolled_through = greatest")) {
+        rolledThrough = String(vals[0]);
+        return Promise.resolve([{ revision: "1" }]);
       }
       if (text.includes("SET complete = true")) {
         completed = true;
-        return Promise.resolve([]);
+        return Promise.resolve([{ zone: "UTC" }]);
       }
       return Promise.resolve([]);
     };
@@ -232,18 +236,18 @@ describe("session-based project attribution helpers", () => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
       if (text.includes("SELECT to_char(rolled_through")) {
-        return Promise.resolve([{ rolled_through: rolledThrough, updated_at: "2026-12-08T08:00:00.000Z" }]);
+        return Promise.resolve([{ rolled_through: rolledThrough, updated_at: "2026-12-08T08:00:00.000Z", revision: "1" }]);
       }
       if (text.includes("metadata_updated_at >")) return Promise.resolve([{ day: "2026-11-20" }]);
       if (text.includes("min(ts)")) return Promise.resolve([{ day: "2026-11-02" }]);
       if (text.includes("SET rolled_through = LEAST")) {
         rewound.push(String(vals[0]));
         rolledThrough = String(vals[0]);
-        return Promise.resolve([]);
+        return Promise.resolve([{ revision: "1" }]);
       }
-      if (text.includes("INSERT INTO gateway_usage_projects_state")) {
-        rolledThrough = String(vals[1]);
-        return Promise.resolve([]);
+      if (text.includes("SET rolled_through = greatest")) {
+        rolledThrough = String(vals[0]);
+        return Promise.resolve([{ revision: "1" }]);
       }
       return Promise.resolve([]);
     };
@@ -276,7 +280,8 @@ describe("session-based project attribution helpers", () => {
     const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
       const text = strings.join("?");
       if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
-      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03" }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03", revision: "1" }]);
+      if (text.includes("RETURNING xmin::text AS revision")) return Promise.resolve([{ revision: "1" }]);
       // Explicit evidence only: the labels of live request headers. The rolled-up table is never read back.
       if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
         return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app" }]);

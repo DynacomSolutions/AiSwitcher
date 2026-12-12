@@ -7,7 +7,8 @@ import { PgResetCreditInvalidations } from "../../src/gateway/reset-credit-cache
 import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { TOOLS_ROLLUP_LOCK_KEY } from "../../src/gateway/tools-rollup-pg.ts";
-import { PROJECTS_ROLLUP_LOCK_KEY } from "../../src/gateway/projects-rollup-pg.ts";
+import { PROJECTS_ROLLUP_LOCK_KEY, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
+import { insertEventsInTx, rewindProjectsState } from "../../src/gateway/historical-ingest-pg.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { consumerOf, type UsageRow } from "../../src/gateway/types.ts";
@@ -1299,6 +1300,82 @@ if (!url && process.env.CI && !optOut) {
       await s.rollupProjectsDaily(ZONE, { now: NOW });
       expect((await s.usageProjectsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.requests, 0)).toBe(before + 1);
     });
+
+    test.each(["between chunks", "during a chunk on the cursor day", "before completion"] as const)(
+      "preserves a historical correction %s",
+      async (phase) => {
+        await fresh();
+        const rollup = new SQL({ url, max: 1 });
+        const ingest = new SQL({ url, max: 1 });
+        const ts = at(34);
+        const day = ts.slice(0, 10);
+        const project = "fixture-org/corrected-repo";
+        const event = {
+          ts, provider: "claude" as const, identity: "rollup-race-fixture", model: "fixture-model", inputTokens: 10, outputTokens: 5,
+          cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.25, sessionKey: "fixture-session", client: "claude",
+          project: null, historicalKey: "tr:fixture-rollup-race",
+        };
+        const opts = { zone: ZONE, now: NOW, trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, maxChunks: 20 };
+        const state = async () => (await ingest`
+          SELECT rolled_through::text AS day, complete FROM gateway_usage_projects_state WHERE zone = ${ZONE}`)[0];
+        const oldest = async () => await ingest`
+          SELECT project, requests::int, input_tokens::int FROM gateway_usage_projects_daily WHERE zone = ${ZONE} AND day = ${day}::date`;
+        try {
+          await ingest.begin((tx) => insertEventsInTx(tx, [event]));
+          expect(await rollupProjectsDaily(rollup, opts)).toMatchObject({ behind: false, skipped: false });
+          expect(await oldest()).toEqual([{ project: "", requests: 1, input_tokens: 10 }]);
+          const duringChunk = phase === "during a chunk on the cursor day";
+          if (duringChunk) {
+            await ingest.begin((tx) => rewindProjectsState(tx, ts));
+            expect(await state()).toEqual({ day, complete: false });
+          }
+
+          let repairs = 0;
+          const repair = async () => {
+            repairs += 1;
+            await ingest.begin(async (tx) => {
+              await tx`SET LOCAL lock_timeout = '500ms'`;
+              const inserted = await insertEventsInTx(tx, [{ ...event, project }], { repairBlankProject: true });
+              expect(inserted).toMatchObject({ updated: 1, minTs: ts });
+              const start = performance.now();
+              await rewindProjectsState(tx, ts);
+              console.info(`projects rewind ${phase}: ${(performance.now() - start).toFixed(2)} ms with 500 ms lock timeout`);
+            });
+          };
+          let transactions = 0;
+          const interleaved = new Proxy(rollup, {
+            get(target, key) {
+              if (key !== "begin") return Reflect.get(target, key);
+              return async (run: (tx: SQL) => Promise<unknown>) => {
+                transactions += 1;
+                if (!duringChunk && transactions === 2) await repair();
+                return await target.begin(async (tx) => run(new Proxy(tx, {
+                  get(inner, method) {
+                    if (method !== "unsafe" || !duringChunk) return Reflect.get(inner, method);
+                    return async (query: string, values?: unknown[]) => {
+                      const result = await inner.unsafe(query, values);
+                      if (query.startsWith("INSERT INTO gateway_usage_projects_daily")) await repair();
+                      return result;
+                    };
+                  },
+                })));
+              };
+            },
+          });
+          const pass = await rollupProjectsDaily(interleaved, { ...opts, chunkDays: phase === "before completion" ? 30 : 7 });
+          expect(repairs).toBe(1);
+          expect(pass).toMatchObject({ chunks: duringChunk ? 0 : 1, behind: true, skipped: true });
+          expect(await state()).toEqual({ day, complete: false });
+          expect(await oldest()).toEqual([{ project: "", requests: 1, input_tokens: 10 }]);
+
+          expect(await rollupProjectsDaily(rollup, opts)).toMatchObject({ behind: false, skipped: false });
+          expect(await state()).toEqual({ day: "2026-11-21", complete: true });
+          expect(await oldest()).toEqual([{ project, requests: 1, input_tokens: 10 }]);
+        } finally {
+          await Promise.all([rollup.close(), ingest.close()]);
+        }
+      },
+    );
 
     test("a new day zone is built next to the old one and is served only once it is complete", async () => {
       const s = await fresh();

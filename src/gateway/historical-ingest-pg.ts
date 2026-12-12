@@ -309,12 +309,12 @@ export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsage
   return result;
 }
 
-async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
+export async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
+  // Touch the cursor even when the date stays the same. An in-flight chunk can already be reading that day.
   await tx`
     UPDATE gateway_usage_projects_state s
     SET rolled_through = LEAST(s.rolled_through, (${minTs}::timestamptz AT TIME ZONE s.zone)::date),
-        complete = false
-    WHERE s.rolled_through > (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
+        complete = s.complete AND s.rolled_through <= (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
 }
 
 /**
