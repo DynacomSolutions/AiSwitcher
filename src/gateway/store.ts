@@ -9,7 +9,7 @@ import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS, PROJECT_SESSION_EVIDENCE_NEXT_DAYS, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
-import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics } from "./types.ts";
+import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -105,6 +105,7 @@ export interface GatewayStore {
   usageProjectSessions(filter: ProjectSessionsFilter, zone: string): Promise<ProjectSessionsView | undefined>;
   usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
   /** Read-only counts that show where unattributed usage comes from. Undefined when the store has no database (the memory store). */
+  usageRetainedSessions(): Promise<RetainedSessionPreview | undefined>;
   usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined>;
   /**
    * Imports history rows by source, generation, provider, identity, day and model.
@@ -609,6 +610,8 @@ export class MemoryGatewayStore implements GatewayStore {
   async rollupProjectsDaily(): Promise<RollupProjectsResult> {
     return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
   }
+
+  async usageRetainedSessions(): Promise<RetainedSessionPreview | undefined> { return undefined; }
 
   async usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined> {
     return undefined;

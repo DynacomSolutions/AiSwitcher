@@ -1152,6 +1152,12 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json(view, 200, { "cache-control": "no-store" });
   });
 
+  hono.get("/usage/projects/retained-sessions", async (c) => {
+    const view = await store.usageRetainedSessions();
+    if (!view) return err(503, "retained session preview needs a gateway report");
+    return c.json(view, 200, { "cache-control": "no-store" });
+  });
+
   // Read-only counts of unattributed usage (no project names, no secrets). 503 when the store has no database.
   hono.get("/usage/projects/diagnostics", async (c) => {
     const view = await store.usageProjectsDiagnostics();

@@ -388,6 +388,26 @@ describe("item 4: attribution diagnostics", () => {
     expect(all).not.toMatch(/\b(INSERT|DELETE|UPDATE)\b/u);
   });
 
+  test("the retained session preview runs independently of project diagnostics", async () => {
+    const inner = new MemoryGatewayStore();
+    const store = new CachedGatewayStore(inner);
+    await store.warm();
+    try {
+      const admin = createAdminApp({ store, adminToken: ADMIN, now: () => new Date() });
+      const read = () => admin.request("/usage/projects/retained-sessions", { headers: { authorization: `Bearer ${ADMIN}` } });
+      expect((await read()).status).toBe(503);
+      inner.usageProjectsDiagnostics = async () => { throw new Error("unexpected full recount"); };
+      const preview = { zone: "UTC", rows: [{ provider: "claude", reason: "no_session", requests: 2, tokens: 10, estCostUsd: 1 }] };
+      inner.usageRetainedSessions = async () => preview;
+      const response = await read();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual(preview);
+    } finally {
+      store.stop();
+    }
+  });
+
   test("admin route answers 503 without a database and the console maps results", async () => {
     const store = new CachedGatewayStore(new MemoryGatewayStore());
     await store.warm();

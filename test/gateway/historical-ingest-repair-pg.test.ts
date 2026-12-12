@@ -16,7 +16,7 @@ import { PgTranscriptIndex } from "../../src/gateway/transcripts/index-store.ts"
 import { advanceSessionIndex } from "../../src/cli/sessions/indexer.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import type { HomeFileRow } from "../../src/gateway/home-store.ts";
-import { compareRetainedProjects, previewRetainedSessions, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { compareRetainedProjects, readRetainedSessionPreview, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
@@ -240,9 +240,12 @@ if (!url && process.env.CI && !optOut) {
           ('2026-09-02T00:00Z','a','other','mixed',NULL,1,1)
         ) AS events(ts,account,app,session,project,inp,cost)`);
       await db`UPDATE gateway_usage_projects_daily SET project = ''`;
+      expect(await readRetainedSessionPreview(db)).toBeUndefined();
+      await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('Asia/Bangkok','2026-09-11',true)`;
       for (let pass = 0; pass < 2; pass++) {
-        const rows = await db.begin("READ ONLY", tx => previewRetainedSessions(tx, "Asia/Bangkok"));
-        expect(rows).toEqual([
+        const preview = await readRetainedSessionPreview(db);
+        expect(preview?.zone).toBe("Asia/Bangkok");
+        expect(preview?.rows).toEqual([
           { provider: "claude", reason: "conflict", requests: 1, tokens: 10, estCostUsd: 3 },
           { provider: "claude", reason: "no_session", requests: 1, tokens: 10, estCostUsd: 4 },
           { provider: "claude", reason: "same_session", requests: 1, tokens: 10, estCostUsd: 1 },
