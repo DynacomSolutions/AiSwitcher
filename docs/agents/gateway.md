@@ -3380,6 +3380,9 @@ Current project rollups and diagnostics count active rows.
   It also stops older transcript writers for providers with an active host projection.
   Older readers lack the active-row filter. Drain all old gateway and console readers, rollup workers and historical ingest writers before resuming.
   Verify that the current registry is readable and that the accepted snapshots cover the active host rows.
+  During the pause, check `historyPublication.coverage` in project diagnostics. The publisher and diagnostics use the same local day and model coverage rules.
+  A zero `blockedAccounts` from the last publication cannot prove current coverage.
+  Check for one snapshot zone, no missing sources and no uncovered rows. Check registry continuity and account balances separately.
   Use a reviewed release step for the transition. Do not change the production database directly.
 
 - The Codex transcript archive uses the first record's `session_meta.id` for the event key, with the filename as a fallback.

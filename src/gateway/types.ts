@@ -458,6 +458,13 @@ export interface ProjectsDiagnostics {
     staleSources: number;
     missingSources: number;
     blockedAccounts: number;
+    coverage?: {
+      activeRows: number;
+      uncoveredRows: number;
+      uncoveredAccounts: number;
+      snapshotZones: number;
+      bedrockEvidence: { pricedAccountDays: number; matchedAccountDays: number } | null;
+    };
   } | null;
   /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */
   unpricedByProviderModel: Array<{ provider: string; model: string; requests: number; tokens: number }>;
