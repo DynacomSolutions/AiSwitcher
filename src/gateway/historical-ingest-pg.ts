@@ -480,6 +480,7 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
 async function loadTranscriptCoverage(
   tx: SQL,
   zone: string,
+  beforeRepairId: string | null = null,
 ): Promise<HistoricalTranscriptTotal[]> {
   const rows = (await tx`
       SELECT provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day,
@@ -492,9 +493,16 @@ async function loadTranscriptCoverage(
         COALESCE(SUM(output_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_output_tokens,
         COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_read_tokens,
         COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_write_tokens
-      FROM gateway_usage
+      FROM gateway_usage g
       WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
+        AND (${beforeRepairId}::bigint IS NULL OR NOT EXISTS (
+          SELECT 1 FROM gateway_usage_historical_audit a
+          WHERE a.repair_id = ${beforeRepairId}::bigint AND a.table_name = 'gateway_usage'
+            AND a.ts = g.ts AND a.historical_key = g.historical_key
+            AND NOT COALESCE((a.old_row->>'historical_active')::boolean, false)
+            AND (a.new_row->>'historical_active')::boolean
+        ))
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
@@ -687,8 +695,8 @@ async function reconcileHistoryInTx(
   for (const [k, ms] of liveCutoffs) {
     liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
   }
-  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
-    transcriptTotals,
+  const projectHistory = (totals: HistoricalTranscriptTotal[]) => extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
+    transcriptTotals: totals,
     unpricedProjectDays,
     bedrockIdentities,
     liveFirstMsByKey: liveCutoffs,
@@ -700,7 +708,11 @@ async function reconcileHistoryInTx(
     await tx`UPDATE gateway_usage_history_repairs SET inputs = ${JSON.stringify(evidence)}::text::jsonb WHERE id = ${archive.id}::bigint`;
   }
   const { inserted, minTs, blockedAccounts } = await publishHistoricalRepair(
-    tx, evidence, mapped, events, HISTORICAL_HISTORY_RECONCILE_VERSION, archive,
+    tx, evidence, mapped, projectHistory(transcriptTotals), HISTORICAL_HISTORY_RECONCILE_VERSION,
+    archive && {
+      ...archive,
+      projectBeforeActivation: async () => projectHistory(await loadTranscriptCoverage(tx, historyZone, archive.id)),
+    },
   );
   for (const r of inputs) {
     const genIso = toIso(r.generation);
@@ -1555,7 +1567,7 @@ export async function ingestSessionArchiveBatch(
     return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted };
   }).catch((err: unknown) => {
     if (!(err instanceof ArchiveRepairDeferred)) throw err;
-    return { skipped: true as const, deferredOverlap: true };
+    return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
   });
   if (commit.skipped) return { ...EMPTY_SESSION_PASS, deferredOverlap: commit.deferredOverlap, behind: true, skipped: true };
   return { filesProcessed: prepared.length + bulkMarked, ...partialReadStats(prepared), eventsInserted: commit.inserted, historyEventsInserted: commit.historyEventsInserted, minTs: commit.minTs, behind, skipped: false };
@@ -1967,7 +1979,7 @@ async function ingestHistoricalUsageBatchInner(
     return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted, bulkMarked };
   }).catch((err: unknown) => {
     if (!(err instanceof ArchiveRepairDeferred)) throw err;
-    return { skipped: true as const, deferredOverlap: true };
+    return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
   });
 
   if (commit.skipped) return commit.deferredOverlap ? reconcileHeldBatch() : SKIPPED;
