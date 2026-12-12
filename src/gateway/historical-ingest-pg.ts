@@ -46,7 +46,7 @@ export { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, rewin
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
  * older version is read again, so new evidence (git remote or verified alternate paths) can label its rows.
  */
-export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 5;
+export const HISTORICAL_SESSION_ATTRIBUTION_VERSION = 6;
 
 export const HISTORICAL_INGEST_MAX_FILES = 40;
 export const HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT = 5_000;
@@ -1274,6 +1274,7 @@ export async function backfillTranscriptDetectedProjects(
 }
 
 interface SessionCandidateRow extends ArchiveCandidateVersion {
+  checkpoint_identity?: string | null;
   kind: string;
   identity: string | null;
   root: string | null;
@@ -1285,6 +1286,12 @@ interface SessionCandidateRow extends ArchiveCandidateVersion {
   cwd: string | null;
   project: string | null;
   started_at: Date | string | null;
+}
+
+// A later path decoder must never give existing events new ledger keys on replay.
+function sessionImportIdentity(file: SessionCandidateRow): string | null {
+  const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
+  return deriveSessionIdentity(place, file.checkpoint_identity);
 }
 
 /** Storage roots and parent sessions cannot establish a working folder. */
@@ -1449,7 +1456,7 @@ async function markPostCutoffSessions(
   const earliestIso = new Date(Math.min(...allMs)).toISOString();
   const candidates = (await tx`
     /* post_cutoff_candidates */
-    SELECT f.id::text AS id, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
+    SELECT f.id::text AS id, f.kind, f.identity, s.identity AS checkpoint_identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
     FROM ais_session_file f
     LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
     WHERE f.kind = ANY(${eligible}::text[])
@@ -1465,7 +1472,7 @@ async function markPostCutoffSessions(
   const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
   for (const f of candidates) {
     const provider = canonicalGatewayProvider(f.kind);
-    const identity = deriveSessionIdentity({ kind: f.kind, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool });
+    const identity = sessionImportIdentity(f);
     if (!provider || !identity) continue;
     const cutoff = effectiveIdentityCutoff(provider, identity);
     const startedMs = toMs(f.started_at);
@@ -1522,7 +1529,7 @@ export async function ingestSessionArchiveBatch(
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   // The newest copy of a (kind, identity, session) only: older generations and smaller copies are superseded.
   const candidates = (await sql`
-    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at,
+    SELECT f.id::text, f.kind, f.identity, s.identity AS checkpoint_identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at,
       f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
     FROM ais_session_file f
     LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
@@ -1579,7 +1586,7 @@ export async function ingestSessionArchiveBatch(
 
   for (const file of batch) {
     const committedBytes = Number(file.committed_bytes);
-    const identity = deriveSessionIdentity({ kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool }) ?? "";
+    const identity = sessionImportIdentity(file) ?? "";
     if (identity === "") {
       // Recorded honestly: the ledger key needs an identity. `no_identity` is retried after a day, never final.
       prepared.push({ file, committedBytes, identity: null, status: "skipped", error: "no_identity", project: validProjectLabel(file.project) ?? null, events: [] });

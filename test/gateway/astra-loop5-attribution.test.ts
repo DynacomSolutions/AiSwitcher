@@ -137,6 +137,8 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   ];
 
   interface Options {
+    splitRoot?: boolean;
+    checkpoint?: string;
     relPath?: string;
     parentRef?: string | null;
     paths?: Array<{ pool?: string; root: string | null; rel_path: string | null }>;
@@ -155,7 +157,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
       if (text.includes("post_cutoff_candidates")) return [];
       if (text.includes("FROM ais_session_file f")) {
         return [{
-          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: over.relPath ?? null, pool: null, session_ref: SESSION,
+          id: "9", kind: "claude", identity: over.splitRoot ? null : "acct-a", checkpoint_identity: over.checkpoint, root: over.splitRoot ? "/srv/archive/claude" : null, rel_path: over.relPath ?? null, pool: null, session_ref: SESSION,
           parent_ref: over.parentRef ?? null, generation: 0, committed_bytes: committed, cwd: null, project: null, started_at: new Date("2026-05-02T08:00:00Z"),
         }];
       }
@@ -215,7 +217,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
     expect(q).toContain("s.project IS NULL");
     expect(q).toContain("s.attribution_version <");
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(5);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(6);
     expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
   });
 
@@ -232,6 +234,27 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   const copy = (repo = "acme-app", account = "acct-a", session = SESSION) => ({
     root: "/srv/archive",
     rel_path: `claude/${account}.projects/${encodeURIComponent("/srv/repositories/acme-org/" + repo)}/${session}.jsonl`,
+  });
+
+  test("a new split root uses its account and a replay preserves its original key", async () => {
+    const relPath = copy().rel_path.slice("claude/".length);
+    for (const checkpoint of [undefined, "default"]) {
+      const h = await harness({ relPath, splitRoot: true, checkpoint });
+      await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+      expect([...h.existing.keys()][0]).toContain("tr:claude:" + (checkpoint ?? "acct-a") + ":");
+      expect([...h.existing.values()]).toEqual([{ project: checkpoint ? null : "acme-org/acme-app", tokens: 10_000 }]);
+    }
+  });
+
+  test("a split Claude root verifies the account and session before replay", async () => {
+    for (const [prefix, expected] of [["acct-a.projects", true], ["acct-a/projects", true], ["acct-b.projects", false]] as const) {
+      const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
+      const h = await harness({ paths: [{ root: "/srv/archive/claude", rel_path: `${prefix}/${key}/${SESSION}.jsonl` }] });
+      for (let pass = 0; pass < 2; pass++) {
+        await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+        expect([...h.existing.values()]).toEqual([{ project: expected ? "acme-org/acme-app" : null, tokens: 10_000 }]);
+      }
+    }
   });
 
   test("a verified alternate folder supplies its own project, even with different path separators", async () => {

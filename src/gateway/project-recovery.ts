@@ -91,7 +91,7 @@ export function resolveSessionProject(ev: SessionEvidence, known: string[]): Ses
     for (const path of rec.paths) {
       // A storage path counts only through its Claude project folder key (the encoded working folder). The storage root and the file name are
       // places of the archive, not of the work, so they never name a project.
-      const key = deriveSessionProjectKey(rec.kind, path.relPath);
+      const key = deriveSessionProjectKey(rec.kind, path.relPath, path.root);
       if (key !== "_") {
         add(decodeProjectKey(key, known, { learned: false }), "path");
         hasFolderEvidence = true;

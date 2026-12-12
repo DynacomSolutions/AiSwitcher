@@ -189,17 +189,19 @@ if (!url && process.env.CI && !optOut) {
       await reset(d);
       const ts = "2026-06-02T10:00:00Z";
       await addSession(d, { ref: "known-fixture", cwd: repo() });
-      for (const ref of ["matched-copy", "wrong-file", "wrong-pool"]) {
+      for (const ref of ["matched-copy", "split-copy", "wrong-file", "wrong-pool"]) {
         await addSession(d, { ref });
         const name = ref === "wrong-file" ? "another-session" : ref;
         const path = `claude/${ACCT}.projects/${encodeURIComponent(repo())}/${name}.jsonl`;
         await d`INSERT INTO ais_session_path (file_id, node, root, rel_path, origin, pool)
-          SELECT id, 'node-fixture', '/srv/fixture-root', ${path}, 'fixture', ${ref === "wrong-pool" ? "other-pool" : null}
+          SELECT id, 'node-fixture', ${ref === "split-copy" ? "/srv/fixture-root/claude" : "/srv/fixture-root"},
+            ${ref === "split-copy" ? path.slice("claude/".length) : path}, 'fixture', ${ref === "wrong-pool" ? "other-pool" : null}
           FROM ais_session_file WHERE session_ref = ${ref}`;
         await addRow(d, { ts, session: ref, keyless: true });
       }
       const before = await totals(d);
-      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      expect((await catchUp(d)).rowsRecovered).toBe(2);
+      expect(await projectOf(d, "split-copy")).toEqual([LABEL]);
       expect(await projectOf(d, "matched-copy")).toEqual([LABEL]);
       expect(await projectOf(d, "wrong-file")).toEqual([null]);
       expect(await projectOf(d, "wrong-pool")).toEqual([null]);

@@ -27,7 +27,7 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 6;
+export const PROJECT_RECOVERY_VERSION = 7;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;

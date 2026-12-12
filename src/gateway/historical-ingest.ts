@@ -1644,7 +1644,7 @@ export function deriveSessionPathIdentity(place: Pick<SessionFilePlace, "kind" |
  * Order: the stored column; the explicit path layouts; the swap pool folder; `default` for a bare `.<tool>` root;
  * any other plain folder name. Returns null only when nothing names an identity (the file is then retried, never dropped).
  */
-export function deriveSessionIdentity(place: SessionFilePlace): string | null {
+export function deriveSessionIdentity(place: SessionFilePlace, checkpoint?: string | null): string | null {
   const direct = place.identity?.trim();
   if (direct) return direct;
   const kind = place.kind;
@@ -1654,9 +1654,23 @@ export function deriveSessionIdentity(place: SessionFilePlace): string | null {
   const base = root[root.length - 1];
   const pool = place.pool?.trim();
   if (pool) return pool;
+  if (kind === "claude") {
+    const split = splitClaudeRef(place.root, place.relPath);
+    // Keep the original account key on replay. A different account cannot supply folder evidence.
+    if (split) return checkpoint?.trim() || split.identity;
+  }
   if (base === `.${kind}` || base === kind) return "default";
   if (base && !base.startsWith(".")) return base;
   return null;
+}
+
+// A session archive can split the shipper path immediately after the tool directory.
+// Only join a literal tool root and a complete relative account layout. Never re-key an imported event.
+function splitClaudeRef(root?: string | null, relative?: string | null) {
+  if (!root || !relative || !/(?:^|[\\/])claude[\\/]*$/u.test(root)) return undefined;
+  const path = relative.replaceAll("\\", "/");
+  if (path.startsWith("claude/") || path.startsWith("projects/")) return undefined;
+  return classifyTranscript("claude/" + path);
 }
 
 /** Checks the account of session-file evidence. Claude requires all explicit sources to agree. */
@@ -1665,6 +1679,7 @@ export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: st
   const defaultRoot = /(?:^|[\\\/])\.claude(?:[\\\/](?:projects|sessions|archived_sessions))*[\\\/]*$/;
   const identities = [
     place.identity?.trim(),
+    splitClaudeRef(place.root, place.relPath)?.identity,
     place.pool?.trim(),
     defaultRoot.test(place.root ?? "") ? "default" : null,
     deriveSessionPathIdentity({ kind: place.kind, root: null, relPath: place.relPath }),
@@ -1674,8 +1689,10 @@ export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: st
 }
 
 /** The Claude project folder key of a session path (`projects/<key>/...`), else `_` like `NO_PROJECT`. */
-export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined): string {
+export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined, root?: string | null): string {
   if (kind !== "claude" || !relPath || /[\x00-\x1f\x7f]/.test(relPath)) return "_";
+  const split = splitClaudeRef(root, relPath);
+  if (split) return split.projectKey;
   const rel = relPath.replace(/\\/g, "/").split("/");
   const first = rel[0]!;
   if (first === "claude") return classifyTranscript(rel.join("/"))?.projectKey ?? "_";
@@ -1690,5 +1707,5 @@ export function verifiedSessionFolder(place: SessionFilePlace, identity: string,
   if (place.kind !== "claude" || !place.relPath || !sessionFileMatchesIdentity(place, identity)) return "_";
   const path = place.relPath.replaceAll("\\", "/");
   if (claudeRefsFromPath(path).sessionRef !== session) return "_";
-  return deriveSessionProjectKey(place.kind, path);
+  return deriveSessionProjectKey(place.kind, path, place.root);
 }
