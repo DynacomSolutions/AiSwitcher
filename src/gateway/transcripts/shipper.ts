@@ -652,8 +652,35 @@ export class TranscriptShipper {
       this.loaded = true;
     }
     const t0 = this.now();
-    const counts = { filesTotal: 0, filesShipped: 0, bytesTotal: 0, bytesShipped: 0, filesDiverged: 0 };
+    // Metadata prepass: one walk (lstat only, no file reads) lists every file. The pass then ships newest-first across the
+    // whole list, so a live file never waits behind an older backlog, and the totals cover every file from the start.
+    const files: TranscriptFile[] = [];
+    for await (const f of (this.o.walk ?? walkTranscripts)(this.o.root)) {
+      if (this.stopping) break;
+      files.push(f);
+      this.beat();
+    }
     const result = { shippedParts: 0, shippedBytes: 0, failures: 0, lastError: undefined as string | undefined };
+    if (this.stopping) {
+      // An interrupted walk knows only part of the list: it saves nothing, so no partial total can look complete.
+      this.ticks += 1;
+      this.beat();
+      const p = this.progress;
+      return { ...(p ?? { filesTotal: 0, filesShipped: 0, bytesTotal: 0, bytesShipped: 0, filesDiverged: 0, lastScanAtMs: this.lastScanMs, complete: false }), complete: false, shippedParts: 0, shippedBytes: 0, failures: 0 };
+    }
+    this.rootEmpty = files.length === 0;
+    this.beat();
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const shippedOf = (f: TranscriptFile): number => Math.min(this.tracked.get(trackKey(f))?.row.shippedBytes ?? 0, f.size);
+    const divergedOf = (f: TranscriptFile): boolean => (this.tracked.get(trackKey(f))?.row.generation ?? 0) > 0;
+    const counts = { filesTotal: files.length, filesShipped: 0, bytesTotal: 0, bytesShipped: 0, filesDiverged: 0 };
+    for (const f of files) {
+      counts.bytesTotal += f.size;
+      const shipped = shippedOf(f);
+      counts.bytesShipped += shipped;
+      if (shipped === f.size) counts.filesShipped += 1;
+      if (divergedOf(f)) counts.filesDiverged += 1;
+    }
     let lastSave = t0;
     const checkpoint = async (): Promise<void> => {
       if (this.now() - lastSave >= SAVE_EVERY_MS) {
@@ -661,65 +688,46 @@ export class TranscriptShipper {
         await this.saveProgress(counts, result).catch(() => undefined);
       }
     };
-    const tally = (f: TranscriptFile): void => {
-      const row = this.tracked.get(trackKey(f))?.row;
-      const shipped = Math.min(row?.shippedBytes ?? 0, f.size);
-      counts.bytesShipped += shipped;
-      if (shipped === f.size) counts.filesShipped += 1;
-      if (row && row.generation > 0) counts.filesDiverged += 1;
-    };
-    const batch: TranscriptFile[] = [];
-    const processBatch = async (): Promise<void> => {
-      const work = batch.filter((f) => {
-        if (!this.stopping && this.needsWork(f, t0)) return true;
-        tally(f);
-        return false;
-      }).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const processBatch = async (batch: TranscriptFile[]): Promise<void> => {
+      const work = batch.filter((f) => this.needsWork(f, t0));
       let next = 0;
       const worker = async (): Promise<void> => {
         for (;;) {
+          if (this.stopping) return;
           const f = work[next++];
           if (!f) return;
-          if (!this.stopping) {
-            try {
-              const r = await this.shipFile(f);
-              result.shippedParts += r.parts;
-              result.shippedBytes += r.bytes;
-              this.backoff.delete(trackKey(f));
-            } catch (err) {
-              result.failures += 1;
-              this.failuresTotal += 1;
-              result.lastError = safeError(err);
-              const key = trackKey(f);
-              const delay = Math.min((this.backoff.get(key)?.delay ?? this.o.retryMs / 2) * 2, MAX_RETRY_MS);
-              this.backoff.set(key, { until: this.now() + delay, delay });
-              this.log(`${f.tool}/${f.identity} ${f.sessionId}: ${result.lastError}`);
-            }
+          const before = shippedOf(f);
+          const wasDiverged = divergedOf(f);
+          try {
+            const r = await this.shipFile(f);
+            result.shippedParts += r.parts;
+            result.shippedBytes += r.bytes;
+            this.backoff.delete(trackKey(f));
+          } catch (err) {
+            result.failures += 1;
+            this.failuresTotal += 1;
+            result.lastError = safeError(err);
+            const key = trackKey(f);
+            const delay = Math.min((this.backoff.get(key)?.delay ?? this.o.retryMs / 2) * 2, MAX_RETRY_MS);
+            this.backoff.set(key, { until: this.now() + delay, delay });
+            this.log(`${f.tool}/${f.identity} ${f.sessionId}: ${result.lastError}`);
           }
-          tally(f);
+          const after = shippedOf(f);
+          counts.bytesShipped += after - before;
+          counts.filesShipped += Number(after === f.size) - Number(before === f.size);
+          counts.filesDiverged += Number(divergedOf(f)) - Number(wasDiverged);
           this.beat();
           await checkpoint();
         }
       };
       await Promise.all(Array.from({ length: Math.min(work.length, Math.max(1, this.o.concurrency)) }, worker));
-      batch.length = 0;
-      await checkpoint();
     };
-    for await (const f of (this.o.walk ?? walkTranscripts)(this.o.root)) {
-      if (this.stopping) break;
-      counts.filesTotal += 1;
-      counts.bytesTotal += f.size;
-      batch.push(f);
-      this.beat();
-      if (batch.length === SCAN_BATCH_SIZE) {
-        await processBatch();
-        if (this.stopping) break;
-      }
+    for (let i = 0; i < files.length && !this.stopping; i += SCAN_BATCH_SIZE) {
+      await processBatch(files.slice(i, i + SCAN_BATCH_SIZE));
+      await checkpoint();
     }
-    const walkComplete = !this.stopping;
-    this.rootEmpty = walkComplete && counts.filesTotal === 0;
-    if (batch.length > 0) await processBatch();
-    const out = await this.saveProgress(counts, result, { walkComplete: walkComplete && !this.stopping });
+    // A stop during shipping leaves the list fully counted, so the saved shipped counts stay honest but never complete.
+    const out = await this.saveProgress(counts, result, { walkComplete: !this.stopping });
     this.ticks += 1;
     this.beat();
     return { ...out, shippedParts: result.shippedParts, shippedBytes: result.shippedBytes, failures: result.failures };
