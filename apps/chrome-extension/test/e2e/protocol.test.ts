@@ -10,7 +10,7 @@ import { MemoryGatewayStore } from "../../../../src/gateway/store.ts";
 import { generateToken } from "../../../../src/gateway/tokens.ts";
 import { Executor } from "../../src/background/executor.ts";
 import { State } from "../../src/background/state.ts";
-import { ABANDONED_MS, TabManager } from "../../src/background/tabs.ts";
+import { TabManager } from "../../src/background/tabs.ts";
 import { FakeChrome } from "../fakes.ts";
 
 const ROOT = "thread:rootE";
@@ -172,8 +172,8 @@ describe("wait_for_user over the real protocol", () => {
     const restarted = new TabManager(api, () => clock);
     await restarted.load();
     expect(restarted.isUserWait(a.tabId)).toBe(true);
-    clock += ABANDONED_MS * 2;
-    await restarted.sweepAbandoned();
+    clock += 100 * 3_600_000;
+    await restarted.pruneGone();
     expect(api.tabList.has(a.tabId)).toBe(true);
   });
 
@@ -217,26 +217,35 @@ describe("session_end and orphans", () => {
     expect(tabs.sessions.has("s1")).toBe(false);
   });
 
-  test("a client that never sends DELETE leaves no orphan: the sweep ends the abandoned session, keeping held, adopted and active tabs", async () => {
+  test("a live session that stays silent for days keeps every tab: time alone never closes anything", async () => {
     const a = await json("tabs_create", { url: URL_A }, session("s1"));
     const held = await json("tabs_create", { url: "https://portal.example.com/2fa", newTab: true }, session("s1"));
-    const looked = await json("tabs_create", { url: "https://portal.example.com/looked", newTab: true }, session("s1"));
+    await tool("wait_for_user", { tabId: held.tabId, reason: "2FA" }, session("s1"));
     const mine = api.addTab(971, "https://user.example.com/mine");
     await tool("adopt_tab", { tabId: mine.id }, session("s1"));
-    await tool("wait_for_user", { tabId: held.tabId, reason: "2FA" }, session("s1"));
-    api.tabList.get(looked.tabId)!.active = true; // the user is looking at it
-    clock += ABANDONED_MS - 60_000;
-    expect(await tabs.sweepAbandoned()).toEqual([]); // not abandoned yet
-    expect(api.tabList.has(a.tabId)).toBe(true);
-    clock += 120_000;
-    expect(await tabs.sweepAbandoned()).toEqual(["s1"]);
+    const bg = api.addTab(972, "https://user.example.com/background"); // the user's own background tab
+    for (let day = 1; day <= 5; day++) { clock += 24 * 3_600_000; tabs.expireIdle(); await tabs.pruneGone(); }
+    expect([a.tabId, held.tabId, 971, 972].every(id => api.tabList.has(id))).toBe(true);
+    expect(bg.groupId).toBe(-1);
+    expect(tabs.isUserWait(held.tabId)).toBe(true);
+    // Only the explicit end closes the created tab.
+    await end(session("s1"));
+    await Bun.sleep(20);
     expect(api.tabList.has(a.tabId)).toBe(false);
     expect(api.tabList.has(held.tabId)).toBe(true);
-    expect(api.tabList.has(looked.tabId)).toBe(true);
-    expect(api.tabList.has(971)).toBe(true);
+    expect(api.tabList.has(972)).toBe(true);
   });
 
-  test("a live sibling keeps the shared tabs when one session of the root ends or is swept", async () => {
+  test("pruneGone drops records of tabs the user closed and keeps the rest", async () => {
+    const a = await json("tabs_create", { url: URL_A }, session("s1"));
+    const b = await json("tabs_create", { url: "https://portal.example.com/b", newTab: true }, session("s1"));
+    api.tabList.delete(a.tabId);
+    await tabs.pruneGone();
+    expect(tabs.owns("s1", a.tabId, "id1")).toBe(false);
+    expect(tabs.owns("s1", b.tabId, "id1")).toBe(true);
+  });
+
+  test("a live sibling keeps the shared tabs when one session of the root ends", async () => {
     const a = await json("tabs_create", { url: URL_A }, session("s1", ROOT));
     await json("tabs_create", { url: "https://portal.example.com/kid" }, session("s2", "t3h:kid")); // joins the shared group
     await end(session("s1", ROOT));
@@ -249,8 +258,8 @@ describe("session_end and orphans", () => {
     const a = await json("tabs_create", { url: URL_A }, session("s1"));
     const saved = await json("save_group", { name: "keep" }, session("s1"));
     expect(saved.groupId ?? saved.tabCount).toBeDefined();
-    clock += ABANDONED_MS * 2;
-    await tabs.sweepAbandoned();
+    clock += 100 * 3_600_000;
+    await tabs.pruneGone();
     expect(api.tabList.has(a.tabId)).toBe(true);
   });
 });

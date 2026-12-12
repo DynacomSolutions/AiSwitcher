@@ -5,7 +5,7 @@ import { UnsupportedApiError } from "./chrome-api.ts";
 import type { ChromeApi, GroupColor, TabInfo } from "./chrome-api.ts";
 
 /** `adopted` is the subset of `tabIds` the session did not create itself (adopt_tab, or tabs opened inside a user-granted group): they outlive it. */
-export interface SessionTabs { groupId: number; tabIds: Set<number>; adopted: Set<number>; identity: string; label: string; /** Stable chat id from the shim (T3 thread id), the same across compaction. Absent for an older shim. */ chatId?: string; /** Chat id of the ROOT T3 thread. Sessions of one identity and one root share one tab group. */ rootChatId?: string; chat?: true; color?: string; /** Tabs of a group the user approved with request_group: never closed and never ungrouped by the session. */ approved?: Set<number>; /** Time of the last call, persisted: the abandoned-session sweep reads it after a service worker restart. */ lastCallAt?: number }
+export interface SessionTabs { groupId: number; tabIds: Set<number>; adopted: Set<number>; identity: string; label: string; /** Stable chat id from the shim (T3 thread id), the same across compaction. Absent for an older shim. */ chatId?: string; /** Chat id of the ROOT T3 thread. Sessions of one identity and one root share one tab group. */ rootChatId?: string; chat?: true; color?: string; /** Tabs of a group the user approved with request_group: never closed and never ungrouped by the session. */ approved?: Set<number>; }
 export interface SessionRef { id: string; identity: string; label: string; chatId?: string; rootChatId?: string; chat?: true; color?: string }
 
 const SESSIONS_KEY = "sessions";
@@ -15,10 +15,8 @@ const RUN_STARTED_KEY = "runStartedAt";
 const GRANTS_KEY = "grants";
 const USER_HOLDS_KEY = "userHolds";
 const POPUPS_KEY = "popupTabs";
-/** Time of the last call of each session, in the session storage: the abandoned-session sweep reads it after a service worker restart. */
-const SEEN_KEY = "seenAt";
-/** A session with no call for this long made no clean end (a killed shim, a client that never sent DELETE): its created tabs are closed. Held, approved, adopted and popup tabs stay. */
-export const ABANDONED_MS = 12 * 3_600_000;
+/** Sibling interest in reused tabs, in the session storage. */
+const INTERESTS_KEY = "tabInterests";
 const HANDOVER_KEY = "handover";
 const CHAT_LINKS_KEY = "chatLinks";
 const SAVED_KEY = "savedGroups";
@@ -60,6 +58,8 @@ export type RequestCheck = { ok: true; already: boolean; title: string; tabCount
 export type UserHoldReason = "dialog" | "user";
 /** What waits on a held tab. A tab can have both. `identity` and `rootChatId` are the holder's, kept after the session ends so only the same identity and root can release it. */
 export interface UserHold { sessionId: string; identity: string; rootChatId?: string; at: number; dialog: boolean; user: boolean; note?: string }
+/** A session of a root that reused a tab another session of the root made. It keeps the tab open until that session ends explicitly, however long it stays quiet. Never read for liveness. */
+export interface TabInterest { sessionId: string; identity: string; label: string; chatId?: string; rootChatId: string }
 export type GrantResult = "ok" | "no_session" | "no_group" | "in_use";
 
 /** One tab of a saved group. `split` is a pair label (1, 2, ...) shared by the two tabs of a split view; absent when the tab is not in one. */
@@ -72,7 +72,7 @@ export interface SavedFlag { owned: boolean; approved: boolean }
 /** A named tab group that outlives the agent session. `groupId` is -1 while the group is closed. `tabIds` are the live tab ids, used to check that a group id still means this group. */
 export interface SavedGroup { name: string; title: string; color: GroupColor; groupId: number; identity: string; tabIds: number[]; tabs: SavedTab[]; /** One entry per `tabIds` entry, same order, so it survives a relink. Absent in older entries: nothing is known to be owned and every tab counts as approved. */ flags?: SavedFlag[]; /** The session that last held the group: it regains the grant after idling out. */ holder?: string; /** The chat (session label) that saved the group. A later session of the same identity and chat regains the group. Absent in entries from older versions. */ label?: string; /** Stable chat id of the saving chat. When the entry and the caller both have one, they must match. Absent in older entries: the label rule alone applies. */ chatId?: string; /** Root T3 thread of the saving chat. When both the entry and the caller have one, they must match. */ rootChatId?: string }
 /** One tab of an agent group record. `owned` is false for a tab that sits in the group but never belonged to the session (a tab the user added). */
-export interface AgentTab { id: number; url: string; adopted: boolean; owned: boolean; /** A tab of a group the user approved with request_group: no session of the chat closes or ungroups it. */ approved?: true }
+export interface AgentTab { id: number; url: string; adopted: boolean; owned: boolean; /** A tab of a group the user approved with request_group: no session of the chat closes or ungroups it. */ approved?: true; /** The agent marked the tab with wait_for_user. Only this flag is stored: no note, no extra URL. After a browser restart the tab ids change and chrome.storage.session is gone, so the flag is the only thing that can protect the tab. */ hold?: true }
 /** A group that an agent session created. It outlives the session and the browser run, and stays with the chat (identity plus label). */
 export interface AgentGroup { identity: string; label: string; title: string; color: GroupColor; groupId: number; tabs: AgentTab[]; /** The session that last held the group. */ holder: string; /** Stable chat id of the holder (T3 thread id). Two chats with one label never share a record when both have an id. */ chatId?: string; /** Root T3 thread of the holder. Two roots with one label never share a record when both have a root. */ rootChatId?: string; updatedAt: number }
 export interface GroupOverview { groupId: number; title: string; tabCount: number; scope: "own" | "granted" | "saved" | "other"; /** Only for the own group of another session with the same identity. */ holderLabel?: string; holderLive?: boolean; /** Tabs of the group that no list in the response shows, because another session owns them. */ hiddenTabCount: number }
@@ -142,6 +142,8 @@ export class TabManager {
    * new tab ids and clears them). A held tab is never closed by a session end. Nothing releases it on a timer.
    */
   private readonly userHolds = new Map<number, UserHold>();
+  /** tabId -> sessions of the same identity and root that reused the tab. Only an explicit end (closeSession) removes an entry, never time. Persisted with the sessions. */
+  private readonly interests = new Map<number, Map<string, TabInterest>>();
   /** Tabs that a page in a session tab opened (target=_blank, window.open): never reused by tabs_create. Persisted with the sessions. */
   private readonly popups = new Set<number>();
   constructor(private readonly api: ChromeApi, private readonly now: () => number = Date.now) {
@@ -266,6 +268,9 @@ export class TabManager {
       if ("name" in item) { item.groupId = id; item.tabIds = members.map(t => t.id); savedChanged = true; } else { const old = item.tabs; item.tabs = members.map((t, i) => ({ ...old[i]!, id: t.id })); item.groupId = id; agentsChanged = true; }
       linked.add(it.item);
     }
+    let holdsChanged = false;
+    for (const it of linked) if (!("name" in it) && this.restoreHolds(it)) holdsChanged = true;
+    if (holdsChanged) this.persist();
     if (savedChanged) await this.persistSaved();
     if (agentsChanged) await this.persistAgents();
     return linked;
@@ -632,8 +637,8 @@ export class TabManager {
 
   // ---- agent groups ------------------------------------------------------
 
-  private static agentTab(t: TabInfo, owned: boolean, adopted: boolean, approved: boolean): AgentTab {
-    return { id: t.id, url: t.url, owned, adopted, ...(approved ? { approved: true as const } : {}) };
+  private static agentTab(t: TabInfo, owned: boolean, adopted: boolean, approved: boolean, hold = false): AgentTab {
+    return { id: t.id, url: t.url, owned, adopted, ...(approved ? { approved: true as const } : {}), ...(hold ? { hold: true as const } : {}) };
   }
 
   private static agentKey(identity: string, label: string): string { return `${identity}\u0000${label}`; }
@@ -676,6 +681,21 @@ export class TabManager {
 
   private async persistAgents(): Promise<void> {
     await this.api.storage.set({ [AGENTS_KEY]: [...this.agents.values()] }).catch(() => {});
+  }
+
+  /**
+   * A record became linked to a live group (a unique link after a browser restart): its wait_for_user flags protect the tabs again.
+   * The link needs the same title and the same ordered URLs, and must be unique. Ambiguous or missing links restore nothing: the tabs stay unowned and are never closed.
+   * Nothing is adopted by title or URL alone: a hold only protects, it never gives any session a tab.
+   */
+  private restoreHolds(r: AgentGroup): boolean {
+    let any = false;
+    for (const t of r.tabs) {
+      if (t.hold !== true || this.userHolds.has(t.id)) continue;
+      this.userHolds.set(t.id, { sessionId: r.holder, identity: r.identity, ...(r.rootChatId !== undefined ? { rootChatId: r.rootChatId } : {}), at: this.now(), dialog: false, user: true });
+      any = true;
+    }
+    return any;
   }
 
   /** Forgets the record of this group: a saved or granted group is held by other means. */
@@ -725,7 +745,7 @@ export class TabManager {
         for (const [k, o] of [...this.agents]) if (o.groupId === s.groupId) this.agents.delete(k); // the chat was renamed
         const members = all.filter(t => t.groupId === s.groupId).sort((x, y) => x.windowId - y.windowId || x.index - y.index);
         if (members.length === 0) continue;
-        r = { identity: s.identity, label: s.label, title: info.title, color: info.color ?? colorForIdentity(s.identity), groupId: s.groupId, tabs: members.map(t => TabManager.agentTab(t, s.tabIds.has(t.id), s.adopted.has(t.id), s.approved?.has(t.id) === true)), holder: sid, ...(s.chatId !== undefined ? { chatId: s.chatId } : {}), ...(s.rootChatId !== undefined ? { rootChatId: s.rootChatId } : {}), updatedAt: this.now() };
+        r = { identity: s.identity, label: s.label, title: info.title, color: info.color ?? colorForIdentity(s.identity), groupId: s.groupId, tabs: members.map(t => TabManager.agentTab(t, s.tabIds.has(t.id), s.adopted.has(t.id), s.approved?.has(t.id) === true, this.userHolds.get(t.id)?.user === true)), holder: sid, ...(s.chatId !== undefined ? { chatId: s.chatId } : {}), ...(s.rootChatId !== undefined ? { rootChatId: s.rootChatId } : {}), updatedAt: this.now() };
         this.agents.set(this.freeKey(r), r);
         changed = true;
       }
@@ -742,7 +762,7 @@ export class TabManager {
         const prev = r.tabs.find(x => x.id === t.id);
         const inSession = mine?.tabIds.has(t.id) === true;
         const owned = inSession || (prev?.owned ?? false); // a tab once owned stays owned while it lives: a join by title must not clear it
-        return TabManager.agentTab(t, owned, inSession ? mine!.adopted.has(t.id) : (prev?.adopted ?? false), mine?.approved?.has(t.id) === true || prev?.approved === true);
+        return TabManager.agentTab(t, owned, inSession ? mine!.adopted.has(t.id) : (prev?.adopted ?? false), mine?.approved?.has(t.id) === true || prev?.approved === true, this.userHolds.get(t.id)?.user === true);
       });
       const info = await this.api.tabGroups.get(r.groupId);
       if (info) { r.title = info.title; if (info.color) r.color = info.color; }
@@ -784,8 +804,6 @@ export class TabManager {
     const stored = this.callStored.get(id);
     this.lastCall.set(id, now);
     this.lastSeen.set(id, now);
-    const sess = this.sessions.get(id);
-    if (sess) sess.lastCallAt = now;
     // The stored call time only has to be fresh within HOLDER_LIVE_MS: write it at most once per CALL_STORE_MS.
     if (stored === undefined || now - stored >= CALL_STORE_MS) { this.callStored.set(id, now); this.persist(); }
   }
@@ -877,7 +895,7 @@ export class TabManager {
       r.holder = ref.id;
       if (ref.chatId !== undefined) r.chatId = ref.chatId;
       if (ref.rootChatId !== undefined) r.rootChatId = ref.rootChatId;
-      r.tabs = live.map(t => TabManager.agentTab(t, s.tabIds.has(t.id), s.adopted.has(t.id), s.approved?.has(t.id) === true));
+      r.tabs = live.map(t => TabManager.agentTab(t, s.tabIds.has(t.id), s.adopted.has(t.id), s.approved?.has(t.id) === true, this.userHolds.get(t.id)?.user === true));
       r.updatedAt = this.now();
       this.persist();
       await this.persistAgents();
@@ -1088,6 +1106,27 @@ export class TabManager {
     if (dropped) this.persist();
   }
 
+  private hasInterest(sessionId: string): boolean {
+    for (const m of this.interests.values()) if (m.has(sessionId)) return true;
+    return false;
+  }
+
+  /** A sibling reused the tab: it stays open until that sibling ends too. */
+  private addInterest(ref: SessionRef, tabId: number): void {
+    const root = ref.rootChatId ?? this.sessions.get(ref.id)?.rootChatId;
+    if (root === undefined) return;
+    const m = this.interests.get(tabId) ?? new Map<string, TabInterest>();
+    const s = this.sessions.get(ref.id);
+    m.set(ref.id, { sessionId: ref.id, identity: ref.identity, label: s?.label || ref.label, ...((s?.chatId ?? ref.chatId) !== undefined ? { chatId: (s?.chatId ?? ref.chatId)! } : {}), rootChatId: root });
+    this.interests.set(tabId, m);
+    this.persist();
+  }
+
+  /** The session ended explicitly: it no longer holds any interest. */
+  private dropInterests(sessionId: string): void {
+    for (const [t, m] of [...this.interests]) if (m.delete(sessionId) && m.size === 0) this.interests.delete(t);
+  }
+
   /** The live sibling of the same root that uses the same group as `s`: it takes over the tabs of a session that ends. Never a session of another group, root or identity. */
   private heirOf(id: string, s: SessionTabs): SessionTabs | undefined {
     if (s.groupId === -1) return undefined;
@@ -1100,7 +1139,18 @@ export class TabManager {
 
   // ---- tabs that wait for the user ---------------------------------------
 
-  /** A tab waits for the user (a dialog, or wait_for_user): a session end and the abandoned sweep never close it, and no timer releases it. Persisted. */
+  /** A sibling of the same identity and root that reused the tab and has not ended. It need not be live. */
+  private interestHeir(id: string, s: SessionTabs, tabId: number): TabInterest | undefined {
+    for (const i of this.interests.get(tabId)?.values() ?? []) {
+      if (i.sessionId === id || i.identity !== s.identity || s.rootChatId === undefined || i.rootChatId !== s.rootChatId) continue;
+      const o = this.sessions.get(i.sessionId);
+      if (o && (o.identity !== i.identity || (o.groupId !== -1 && o.groupId !== s.groupId))) continue; // it moved to another group: no sharing
+      return i;
+    }
+    return undefined;
+  }
+
+  /** A tab waits for the user (a dialog, or wait_for_user): a session end never closes it, and no timer releases it. Persisted. */
   holdForUser(sessionId: string, tabId: number, reason: UserHoldReason, note?: string): void {
     const s = this.sessions.get(sessionId);
     const old = this.userHolds.get(tabId);
@@ -1109,7 +1159,11 @@ export class TabManager {
     const h: UserHold = { sessionId, identity, ...(rootChatId !== undefined ? { rootChatId } : {}), at: old?.at ?? this.now(), dialog: old?.dialog === true || reason === "dialog", user: old?.user === true || reason === "user", ...(note !== undefined && note !== "" ? { note: note.slice(0, 200) } : old?.note !== undefined ? { note: old.note } : {}) };
     this.userHolds.set(tabId, h);
     this.persist();
+    this.recordHolds();
   }
+
+  /** Writes the wait_for_user flags into the group record at once, so a browser restart right after the mark still finds them. */
+  private recordHolds(): void { void this.refreshAgents().catch(() => {}); }
 
   /** One kind of wait ended (the dialog closed, or wait_for_user release). The tab becomes ordinary when no wait is left. */
   releaseUserHold(tabId: number, reason?: UserHoldReason): void {
@@ -1118,6 +1172,7 @@ export class TabManager {
     if (reason === "dialog") h.dialog = false; else if (reason === "user") { h.user = false; delete h.note; } else { h.dialog = false; h.user = false; }
     if (!h.dialog && !h.user) this.userHolds.delete(tabId);
     this.persist();
+    this.recordHolds();
   }
 
   /** True while the tab waits for the user. */
@@ -1185,8 +1240,17 @@ export class TabManager {
           if (s.approved?.has(tabId)) continue; // an approved tab is never closed
           const tab = await this.api.tabs.get(tabId).catch(() => undefined);
           if (!tab) continue; // the user already closed it
-          if (opts.keepActive === true && tab.active) continue; // the sweep never closes a tab the user is looking at
+          if (opts.keepActive === true && tab.active) continue; // a caller may ask to keep the tab the user is looking at
           if (heir && tab.groupId === s.groupId) { heir.tabIds.add(tabId); continue; }
+          // A sibling that reused this tab and has not ended keeps it, however long it was quiet. It becomes the owner (a created tab, not adopted).
+          const keeper = tab.groupId === s.groupId && s.groupId !== -1 ? this.interestHeir(id, s, tabId) : undefined;
+          if (keeper) {
+            const ks = this.session({ id: keeper.sessionId, identity: keeper.identity, label: keeper.label, ...(keeper.chatId !== undefined ? { chatId: keeper.chatId } : {}), rootChatId: keeper.rootChatId });
+            ks.tabIds.add(tabId);
+            if (ks.groupId === -1) ks.groupId = s.groupId;
+            this.interests.get(tabId)?.delete(keeper.sessionId);
+            continue;
+          }
           if (this.userHolds.has(tabId)) continue; // waits for the user: left open and grouped, owned by nobody
           await this.api.tabs.remove(tabId).catch(() => {});
         }
@@ -1199,6 +1263,7 @@ export class TabManager {
         }
       }
       this.sessions.delete(id);
+      this.dropInterests(id);
       this.endSession(id);
       let dropped = false;
       for (const [k, r] of [...this.agents]) if (r.holder === id && (identity === undefined || r.identity === identity)) { this.agents.delete(k); dropped = true; }
@@ -1231,8 +1296,16 @@ export class TabManager {
     // An empty label (a caller that does not know the name) never renames the group.
     const renamed = before !== undefined && ref.label !== "" && before !== ref.label;
     if (renamed) void this.retitle(ref).catch(() => {});
+    else if (stored && stored.groupId !== -1 && ref.label !== "" && !isFallbackLabel(ref.label) && !this.titleChecked.has(ref.id)) {
+      // First verified title of this session: a group that still shows a provisional (folder or generic) title gets it. A verified title is never replaced here.
+      this.titleChecked.add(ref.id);
+      void this.serial(ref.id, async () => { const s = this.sessions.get(ref.id); if (s && s.groupId !== -1) await this.refreshTitle(ref, s.groupId, this.groupColour(ref, s)); }).catch(() => {});
+    }
     return renamed;
   }
+
+  /** Sessions whose verified title was already offered to their group. */
+  private readonly titleChecked = new Set<string>();
 
   /** Retitles the session's OWN group. A group the user granted keeps the user's title. */
   private retitle(ref: SessionRef): Promise<void> {
@@ -1241,7 +1314,10 @@ export class TabManager {
       if (!s || s.groupId === -1 || this.grants.has(s.groupId)) return;
       // A child of a root thread never renames the shared group: only the root thread names it.
       if (s.rootChatId !== undefined && s.chatId !== s.rootChatId && this.siblingIds(ref.id).some(id => this.sessions.get(id)!.groupId === s.groupId)) { await this.refreshTitle(ref, s.groupId, this.groupColour(ref, s)); return; }
-      if (!(await this.api.tabGroups.get(s.groupId))) return;
+      const info = await this.api.tabGroups.get(s.groupId);
+      if (!info) return;
+      // A fallback label never overwrites a verified title: only a provisional one.
+      if (isFallbackLabel(ref.label) && !isProvisionalTitle(info.title)) return;
       await this.api.tabGroups.update(s.groupId, { title: groupTitle(ref.label), color: this.groupColour(ref, this.sessions.get(ref.id)) });
     });
   }
@@ -1256,24 +1332,23 @@ export class TabManager {
       if (seen === undefined) this.lastSeen.set(id, this.now());
       else if (this.now() - seen > SESSION_END_MS) { this.endSession(id); this.onExpired?.(id); }
     }
-    void this.sweepAbandoned().catch(() => {});
+    void this.pruneGone().catch(() => {});
   }
 
   /**
-   * A session that made no call for ABANDONED_MS never ended cleanly (a killed shim or a client that sent no DELETE): it ends like a session_end.
-   * Its created tabs close, as at a session_end. A tab held for the user, an approved, adopted, granted or saved tab, a tab the user is looking at, and a chat session are never touched.
-   * The time is stored with the session, so a service worker restart does not reset it. A session that never made a call is dated at its first sweep.
+   * Drops records of tabs that are genuinely gone (the user closed them, or Chrome did). Time alone never closes, releases or hands over a tab:
+   * only an explicit session end (closeSession) or the user does. A session with no tab left, no grant and no queued work is dropped.
    */
-  async sweepAbandoned(): Promise<string[]> {
-    const ended: string[] = [];
+  async pruneGone(): Promise<void> {
+    const live = new Set((await this.queryTabs()).map(t => t.id));
+    let changed = false;
     for (const [id, s] of [...this.sessions]) {
-      if (s.chat === true || s.lastCallAt === undefined) { if (s.chat !== true && s.lastCallAt === undefined) { s.lastCallAt = this.now(); this.persist(); } continue; }
-      if (this.now() - s.lastCallAt <= ABANDONED_MS || this.holderLive(id) || (this.busy.get(id) ?? 0) > 0 || this.queues.has(id) || this.grantedGroups(id).length > 0) continue;
-      await this.closeSession(id, s.identity, { keepActive: true });
-      this.onExpired?.(id);
-      ended.push(id);
+      for (const t of [...s.tabIds]) if (!live.has(t)) { s.tabIds.delete(t); s.adopted.delete(t); s.approved?.delete(t); changed = true; }
+      if (s.tabIds.size === 0 && !this.queues.has(id) && this.grantedGroups(id).length === 0 && !this.hasInterest(id)) { this.sessions.delete(id); changed = true; }
     }
-    return ended;
+    for (const t of [...this.interests.keys()]) if (!live.has(t)) { this.interests.delete(t); changed = true; }
+    for (const t of [...this.userHolds.keys()]) if (!live.has(t)) { this.userHolds.delete(t); changed = true; }
+    if (changed) this.persist();
   }
 
   /** True when the tab sits in a group the user granted to this session. */
@@ -1405,6 +1480,8 @@ export class TabManager {
     this.tombstones.delete(removedTabId);
     const hold = this.userHolds.get(removedTabId);
     if (hold) { this.userHolds.delete(removedTabId); this.userHolds.set(addedTabId, hold); touched = true; }
+    const intr = this.interests.get(removedTabId);
+    if (intr) { this.interests.delete(removedTabId); this.interests.set(addedTabId, intr); touched = true; }
     if (this.popups.delete(removedTabId)) { this.popups.add(addedTabId); touched = true; }
     const changed: string[] = [];
     for (const [id, set] of this.links) if (swapSet(set)) { changed.push(id); touched = true; }
@@ -1443,6 +1520,7 @@ export class TabManager {
       if (s.tabIds.size === 0 && !this.queues.has(id) && this.grantedGroups(id).length === 0) this.sessions.delete(id); // session over: Chrome drops the empty group itself
     }
     this.userHolds.delete(tabId);
+    this.interests.delete(tabId);
     this.popups.delete(tabId);
     const changed: string[] = [];
     for (const [id, set] of this.links) if (set.delete(tabId)) { changed.push(id); if (set.size === 0) this.links.delete(id); }
@@ -1452,12 +1530,12 @@ export class TabManager {
 
   private snapshot(): Record<string, unknown> {
     const data = [...this.sessions].map(([id, s]) => ({ id, groupId: s.groupId, identity: s.identity, label: s.label, ...(s.chatId !== undefined ? { chatId: s.chatId } : {}), ...(s.rootChatId !== undefined ? { rootChatId: s.rootChatId } : {}), tabIds: [...s.tabIds], adoptedTabIds: [...s.adopted], ...(s.approved && s.approved.size > 0 ? { approvedTabIds: [...s.approved] } : {}), ...(s.chat ? { chat: true } : {}), ...(s.color !== undefined ? { color: s.color } : {}) }));
-    const seenAt = Object.fromEntries([...this.sessions].filter(([, s]) => s.lastCallAt !== undefined).map(([id, s]) => [id, s.lastCallAt!]));
+    const interests = [...this.interests].map(([tabId, m]) => ({ tabId, sessions: [...m.values()] }));
     const grants = [...this.grants].map(([groupId, sessionId]) => ({ groupId, sessionId }));
     const userHolds = [...this.userHolds].map(([tabId, h]) => ({ tabId, ...h }));
     const popups = [...this.popups];
     const chatLinks = [...this.links].map(([sessionId, tabIds]) => ({ sessionId, tabIds: [...tabIds] }));
-    return { [SESSIONS_KEY]: data, [GRANTS_KEY]: grants, [CHAT_LINKS_KEY]: chatLinks, [LAST_CALLS_KEY]: Object.fromEntries([...this.lastCall].filter(([, at]) => this.now() - at <= HOLDER_LIVE_MS)), [USER_HOLDS_KEY]: userHolds, [POPUPS_KEY]: popups, [SEEN_KEY]: seenAt };
+    return { [SESSIONS_KEY]: data, [GRANTS_KEY]: grants, [CHAT_LINKS_KEY]: chatLinks, [LAST_CALLS_KEY]: Object.fromEntries([...this.lastCall].filter(([, at]) => this.now() - at <= HOLDER_LIVE_MS)), [USER_HOLDS_KEY]: userHolds, [POPUPS_KEY]: popups, [INTERESTS_KEY]: interests };
   }
 
   private persist(): void {
@@ -1499,13 +1577,13 @@ export class TabManager {
   }
 
   private async loadSessions(): Promise<void> {
-    let stored = await this.api.sessionStorage.get([SESSIONS_KEY, GRANTS_KEY, CHAT_LINKS_KEY, LAST_CALLS_KEY, USER_HOLDS_KEY, POPUPS_KEY, SEEN_KEY]);
+    let stored = await this.api.sessionStorage.get([SESSIONS_KEY, GRANTS_KEY, CHAT_LINKS_KEY, LAST_CALLS_KEY, USER_HOLDS_KEY, POPUPS_KEY, INTERESTS_KEY]);
     const handed = (await this.api.storage.get([HANDOVER_KEY]))[HANDOVER_KEY] as ({ at?: number } & Record<string, unknown>) | undefined;
     if (handed) {
       await this.api.storage.remove([HANDOVER_KEY]);
       if (!Array.isArray(stored[SESSIONS_KEY]) && typeof handed.at === "number" && this.now() - handed.at < HANDOVER_MAX_AGE_MS) {
         stored = handed;
-        await this.api.sessionStorage.set({ [SESSIONS_KEY]: handed[SESSIONS_KEY], [GRANTS_KEY]: handed[GRANTS_KEY], [CHAT_LINKS_KEY]: handed[CHAT_LINKS_KEY] ?? [], [LAST_CALLS_KEY]: handed[LAST_CALLS_KEY] ?? {}, [USER_HOLDS_KEY]: handed[USER_HOLDS_KEY] ?? [], [POPUPS_KEY]: handed[POPUPS_KEY] ?? [], [SEEN_KEY]: handed[SEEN_KEY] ?? {}, ...(typeof handed[RUN_STARTED_KEY] === "number" ? { [RUN_STARTED_KEY]: handed[RUN_STARTED_KEY] } : {}) });
+        await this.api.sessionStorage.set({ [SESSIONS_KEY]: handed[SESSIONS_KEY], [GRANTS_KEY]: handed[GRANTS_KEY], [CHAT_LINKS_KEY]: handed[CHAT_LINKS_KEY] ?? [], [LAST_CALLS_KEY]: handed[LAST_CALLS_KEY] ?? {}, [USER_HOLDS_KEY]: handed[USER_HOLDS_KEY] ?? [], [POPUPS_KEY]: handed[POPUPS_KEY] ?? [], [INTERESTS_KEY]: handed[INTERESTS_KEY] ?? [], ...(typeof handed[RUN_STARTED_KEY] === "number" ? { [RUN_STARTED_KEY]: handed[RUN_STARTED_KEY] } : {}) });
       }
     }
     const raw = stored[SESSIONS_KEY];
@@ -1520,6 +1598,16 @@ export class TabManager {
         const dialog = h.dialog === true || !user;
         const root = typeof h.rootChatId === "string" ? h.rootChatId : undefined;
         this.userHolds.set(h.tabId, { sessionId: h.sessionId, identity: typeof h.identity === "string" ? h.identity : "", ...(root !== undefined ? { rootChatId: root } : {}), at: typeof h.at === "number" ? h.at : this.now(), dialog, user, ...(typeof h.note === "string" ? { note: h.note } : {}) });
+      }
+    }
+    const storedInterests = stored[INTERESTS_KEY];
+    if (Array.isArray(storedInterests) && storedInterests.length > 0) {
+      const present = new Set((await this.queryTabs()).map(t => t.id));
+      for (const e of storedInterests as Array<{ tabId?: unknown; sessions?: unknown }>) {
+        if (typeof e.tabId !== "number" || !present.has(e.tabId) || !Array.isArray(e.sessions)) continue;
+        const m = new Map<string, TabInterest>();
+        for (const i of e.sessions as Array<Partial<TabInterest>>) if (typeof i.sessionId === "string" && typeof i.identity === "string" && typeof i.label === "string" && typeof i.rootChatId === "string") m.set(i.sessionId, { sessionId: i.sessionId, identity: i.identity, label: i.label, ...(typeof i.chatId === "string" ? { chatId: i.chatId } : {}), rootChatId: i.rootChatId });
+        if (m.size > 0) this.interests.set(e.tabId, m);
       }
     }
     const storedPopups = stored[POPUPS_KEY];
@@ -1545,8 +1633,6 @@ export class TabManager {
       const tabIds = new Set(e.tabIds.filter(id => live.has(id)));
       const adopted = new Set((e.adoptedTabIds ?? []).filter(id => tabIds.has(id))); // older data has no split: every tab counts as created
       if (tabIds.size > 0 || grants.some(g => g.sessionId === e.id)) this.sessions.set(e.id, { groupId: e.groupId, tabIds, adopted, ...(e.approvedTabIds?.some(id => tabIds.has(id)) ? { approved: new Set(e.approvedTabIds.filter(id => tabIds.has(id))) } : {}), identity: e.identity, label: e.label, ...(typeof e.chatId === "string" ? { chatId: e.chatId } : {}), ...(typeof e.rootChatId === "string" ? { rootChatId: e.rootChatId } : {}), ...(e.chat ? { chat: true as const } : {}), ...(typeof e.color === "string" ? { color: e.color } : {})});
-      const seen = (stored[SEEN_KEY] as Record<string, unknown> | undefined)?.[e.id];
-      if (typeof seen === "number" && this.sessions.has(e.id)) this.sessions.get(e.id)!.lastCallAt = seen;
     }
     for (const g of grants) if (this.sessions.has(g.sessionId)) this.grants.set(g.groupId, g.sessionId);
     await this.pruneGrants();
@@ -1734,6 +1820,7 @@ export class TabManager {
         const tab = await this.api.tabs.get(id).catch(() => undefined);
         if (!tab || tab.groupId !== h.groupId || tab.splitViewId !== -1 || tab.pinned || TabManager.sameUrlKey(tab.url) !== want) continue;
         if (this.savedHeldElsewhere(id, ref.id) || this.inSavedGroup(id)) continue;
+        if (hid !== ref.id) this.addInterest(ref, id); // a sibling's tab: the owner's end no longer closes it while this session lives on
         return tab;
       }
     }

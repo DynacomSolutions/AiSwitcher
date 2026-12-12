@@ -269,3 +269,186 @@ describe("group records carry identity and root", () => {
     expect(t.api.tabList.get(user.id)!.groupId).toBe(ug);
   });
 });
+
+describe("no time-only closure", () => {
+  test("a live session silent for many days keeps every tab", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const ta = await t.create(a);
+    const user = t.api.addTab(800, "https://user.example.com/bg"); // a user's background tab
+    for (let d = 0; d < 10; d++) { clock += 24 * 3_600_000; t.tabs.expireIdle(); await t.tabs.pruneGone(); }
+    expect(t.api.tabList.has(ta)).toBe(true);
+    expect(t.api.tabList.has(user.id)).toBe(true);
+    expect(t.tabs.owns("a", ta, "alice")).toBe(true);
+  });
+
+  test("a restarted worker with no idle session never closes tabs by time", async () => {
+    const t = setup();
+    const ta = await t.create(mk("a", ROOT, ROOT, TITLE));
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    clock += 200 * 3_600_000;
+    fresh.expireIdle();
+    await fresh.pruneGone();
+    expect(t.api.tabList.has(ta)).toBe(true);
+  });
+});
+
+describe("sibling interest in a reused tab", () => {
+  const A = mk("a", ROOT, ROOT, TITLE);
+  const B = mk("b", "t3h:k1", ROOT, TITLE);
+  async function reuseCase() {
+    const t = setup();
+    const url = "https://jobs.example.com/shared";
+    const ta = json0(await t.call("tabs_create", { url }, A), t).tabId;
+    const reused = json0(await t.call("tabs_create", { url }, B), t);
+    expect(reused.reused).toBe(true);
+    expect(reused.tabId).toBe(ta);
+    return { t, ta };
+  }
+  function json0(r: { ok: boolean; content?: Array<{ type: string; text?: string }> } , _t: unknown): Record<string, any> { return JSON.parse(r.ok && r.content?.[0]?.type === "text" ? r.content[0].text! : "{}"); }
+
+  test("owner ends first, the sibling stays quiet for 30+ minutes: the reused tab stays, the last end cleans up", async () => {
+    const { t, ta } = await reuseCase();
+    clock += 45 * 60_000; // b is quiet: not live, session idle-expired
+    t.tabs.expireIdle();
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(true);
+    expect(t.tabs.owns("b", ta, "alice")).toBe(true);
+    await t.tabs.closeSession("b", "alice");
+    expect(t.api.tabList.has(ta)).toBe(false);
+  });
+
+  test("reuser ends first: the owner keeps the tab, and its end closes it", async () => {
+    const { t, ta } = await reuseCase();
+    await t.tabs.closeSession("b", "alice");
+    expect(t.api.tabList.has(ta)).toBe(true);
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(false);
+  });
+
+  test("a quiet sibling survives a pruneGone and a worker restart, still protecting the tab", async () => {
+    const { t, ta } = await reuseCase();
+    clock += 3 * 3_600_000;
+    await t.tabs.pruneGone();
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    await fresh.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(true);
+  });
+
+  test("a sibling of another root or identity never gains an interest or the tab", async () => {
+    const t = setup();
+    const url = "https://jobs.example.com/shared";
+    const ta = json0(await t.call("tabs_create", { url }, A), t).tabId;
+    const other = json0(await t.call("tabs_create", { url }, mk("x", "thread:o", "thread:o", "Other")), t);
+    const bob = json0(await t.call("tabs_create", { url }, mk("y", "t3h:y", ROOT, TITLE, "bob")), t);
+    expect(other.tabId).not.toBe(ta);
+    expect(bob.tabId).not.toBe(ta);
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(false);
+  });
+});
+
+describe("wait_for_user across a real browser restart", () => {
+  async function restarted() {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const url = "https://portal.example.com/login";
+    const waiting = json0b(await t.call("tabs_create", { url, newTab: true }, a)).tabId as number;
+    const plain = json0b(await t.call("tabs_create", { url: "https://portal.example.com/docs", newTab: true }, a)).tabId as number;
+    const user = t.api.addTab(900, "https://user.example.com/background");
+    await t.call("wait_for_user", { tabId: waiting, reason: "sign-in at https://secret.example.com/token" }, a);
+    await t.tabs.refreshAgents();
+    const stored = JSON.stringify(t.api.store.agentGroups);
+    const ids = t.api.restart(); // new tab ids, no chrome.storage.session
+    clock += 3_600_000;
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    return { t, fresh, stored, ids, waiting, plain, user };
+  }
+  function json0b(r: { ok: boolean; content?: Array<{ type: string; text?: string }> }): Record<string, any> { return JSON.parse(r.ok && r.content?.[0]?.type === "text" ? r.content[0].text! : "{}"); }
+
+  test("the marked tab stays protected under its new id, nothing else is protected or owned", async () => {
+    const { t, fresh, ids, waiting, plain, user } = await restarted();
+    expect(fresh.isUserWait(ids.get(waiting)!)).toBe(true);
+    expect(fresh.isUserWait(ids.get(plain)!)).toBe(false);
+    expect(fresh.isUserWait(ids.get(user.id)!)).toBe(false);
+    expect(fresh.ownerOf(ids.get(waiting)!)).toBeUndefined(); // restored tabs stay unowned
+    clock += 100 * 3_600_000;
+    fresh.expireIdle();
+    await fresh.pruneGone();
+    expect(t.api.tabList.has(ids.get(waiting)!)).toBe(true);
+    expect(t.api.tabList.has(ids.get(user.id)!)).toBe(true);
+  });
+
+  test("the stored hold keeps no note and no extra URL", async () => {
+    const { stored } = await restarted();
+    expect(stored).not.toContain("secret.example.com");
+    expect(stored).not.toContain("sign-in");
+  });
+
+  test("the hold lasts until release, and release by the same root works", async () => {
+    const { fresh, ids, waiting } = await restarted();
+    const nid = ids.get(waiting)!;
+    expect(fresh.mayReleaseHold({ id: "later", identity: "alice", label: TITLE, rootChatId: ROOT }, nid)).toBe(true);
+    expect(fresh.mayReleaseHold({ id: "o", identity: "alice", label: "O", rootChatId: "thread:o" }, nid)).toBe(false);
+    expect(fresh.mayReleaseHold({ id: "later", identity: "bob", label: TITLE, rootChatId: ROOT }, nid)).toBe(false);
+    fresh.releaseUserHold(nid, "user");
+    expect(fresh.isUserWait(nid)).toBe(false);
+  });
+
+  test("an ambiguous match restores nothing: two identical groups are left unowned and unprotected by guess", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const w = json0b(await t.call("tabs_create", { url: "https://portal.example.com/login", newTab: true }, a)).tabId as number;
+    await t.call("wait_for_user", { tabId: w }, a);
+    await t.tabs.refreshAgents();
+    const ids = t.api.restart();
+    // The user makes a second group with the same title and the same URLs.
+    const twin = await t.api.tabs.create("https://portal.example.com/login");
+    const g = await t.api.tabs.group([twin.id]);
+    await t.api.tabGroups.update(g, { title: TITLE, color: "blue" });
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    expect(fresh.isUserWait(ids.get(w)!)).toBe(false);
+    expect(fresh.isUserWait(twin.id)).toBe(false);
+    expect(fresh.ownerOf(ids.get(w)!)).toBeUndefined();
+    expect(fresh.ownerOf(twin.id)).toBeUndefined();
+  });
+
+  test("a record of another root never protects or owns a group of a different root", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const o = mk("o", "thread:o", "thread:o", "Other work");
+    const wa = json0b(await t.call("tabs_create", { url: "https://portal.example.com/a", newTab: true }, a)).tabId as number;
+    const wo = json0b(await t.call("tabs_create", { url: "https://portal.example.com/o", newTab: true }, o)).tabId as number;
+    await t.call("wait_for_user", { tabId: wa }, a);
+    await t.tabs.refreshAgents();
+    const ids = t.api.restart();
+    const fresh = new TabManager(t.api, () => clock);
+    await fresh.load();
+    expect(fresh.isUserWait(ids.get(wa)!)).toBe(true);
+    expect(fresh.isUserWait(ids.get(wo)!)).toBe(false);
+    expect(fresh.mayReleaseHold({ id: "o2", identity: "alice", label: "Other work", rootChatId: "thread:o" }, ids.get(wa)!)).toBe(false);
+  });
+});
+
+describe("provisional titles", () => {
+  test("a verified title replaces the folder title on the first verified call, and never replaces a verified title", async () => {
+    const t = setup();
+    const b = mk("b", "t3h:k1", ROOT, "Claude in repo (111111)");
+    const tb = await t.create(b);
+    const gid = t.api.tabList.get(tb)!.groupId;
+    expect((await t.api.tabGroups.get(gid))!.title).toBe("repo");
+    t.tabs.touch({ ...b, label: "Fix the checkout page" });
+    await Bun.sleep(20);
+    expect((await t.api.tabGroups.get(gid))!.title).toBe("Fix the checkout page");
+    // Another child with a fallback label never overwrites it.
+    const c = mk("c", "t3h:k2", ROOT, "Claude in repo (222222)");
+    await t.create(c);
+    t.tabs.touch({ ...c, label: "Claude in other (222222)" });
+    await Bun.sleep(20);
+    expect((await t.api.tabGroups.get(gid))!.title).toBe("Fix the checkout page");
+  });
+});
