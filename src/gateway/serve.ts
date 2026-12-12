@@ -50,7 +50,6 @@ import { hoardKvFromEnv, type HoardKvClient } from "./kv-cache.ts";
 import { affinityConfigFromEnv, PoolAffinity } from "./affinity.ts";
 import { readGeminiRevoked } from "../identities/gemini-grant.ts";
 import { withGeminiUsage } from "./gemini-quota.ts";
-import { hostOmpUltraLimits } from "./gemini-ultra-omp.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
@@ -1546,10 +1545,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const renewalAccounts = hooks.keepAliveAccounts ?? ((tool: string) => listGatewayManagedAccountsStrict(undefined, tool));
   const modelsCheckCache = createModelsCheckCache();
   const toolsZone = usageDayZoneFromEnv(process.env);
-  const geminiUltraLimits = baseCreds instanceof CredentialCache ? hostOmpUltraLimits(process.env, async (identity) => {
-    if (isManaged && !await isManaged("gemini", identity)) return undefined;
-    return baseCreds.geminiUltraSubject(identity);
-  }, clock) : undefined;
   const admin = createAdminApp({
     store,
     toolsZone,
@@ -1611,7 +1606,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     identityState: hooks.identityState ?? defaultIdentityState,
     // The same cached usage reads the proxy selects on: the console Limits page shows them through GET /limits.
     usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity))),
-    ...(geminiUltraLimits ? { geminiUltraLimits } : {}),
     refreshUsageFor: async (provider, identity) => usage.refreshManual(provider, await canonical(provider, identity)),
     usageFailureFor: async (provider, identity) => usage.lastFailure(provider, await canonical(provider, identity)),
     loginRevokedFor: async (provider, identity) => provider === "gemini" ? (await readGeminiRevoked(await canonical(provider, identity))) !== undefined : (memberStoreEnabled() && isMemberStoreTool(provider) ? readLoginRevoked(provider, await canonical(provider, identity)) !== undefined : false),

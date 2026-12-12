@@ -548,9 +548,8 @@ filters apply to both sources.
 `tool: "gemini"` (provider `google`) has no wrapper or host registry. For Antigravity, the gateway reads `retrieveUserQuotaSummary`.
 Each Antigravity window carries the 5-hour or weekly usage and reset time for one family of models.
 
-For Google AI Ultra, a gateway with an approved local omp source returns a verified account reading as `status: "live"`.
-The row contains `geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
-If the source or a current account match is unavailable, the gateway returns `quotaUnknown: true`.
+For Google AI Ultra, the gateway returns `quotaUnknown: true` because AIS has no approved monthly allowance read for its OAuth client.
+The console can display an allowance with `geminiUltra: { capturedAt, remainingPercent, resetAt?, modelShares?: [{ model, percent }] }`.
 Times inside `geminiUltra` are epoch milliseconds. Each model percentage is its share of total usage so far.
 
 The reset fields are `resetsAt` and `resetsAtMs`.

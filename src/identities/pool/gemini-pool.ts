@@ -42,7 +42,7 @@ function memberBlocked(r: ToolLimitResult, nowMs: number): boolean {
  */
 export function geminiPoolActive(memberRows: readonly ToolLimitResult[], nowMs: number = Date.now(), reservePercent?: number): string | undefined {
   const rows = memberRows.filter((r) => !memberBlocked(r, nowMs)).map((row) => {
-    // The local omp allowance is for the account display. The gateway router does not use it.
+    // The monthly allowance is for the account display only.
     const usage: PoolUsage | undefined = row.status === "live" && !row.geminiUltra && row.windows.length > 0 ? {
       status: "live",
       capturedAt: row.capturedAt ?? "",

@@ -434,7 +434,7 @@ export interface ToolLimitResult {
   holds?: LimitHold[];
   /** Google AI Ultra: AIS cannot read the quota, so it is unknown. `error` holds the reason. Not a failure, not zero. */
   quotaUnknown?: true;
-  /** Google AI Ultra allowance from the verified omp report. */
+  /** Monthly allowance reported by Google for this Google AI Ultra account. */
   geminiUltra?: {
     capturedAt: number;
     remainingPercent: number;

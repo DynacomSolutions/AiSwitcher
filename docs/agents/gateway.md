@@ -680,50 +680,14 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) quota (board row 24.549).** A database-backed gateway on a trusted host can read the monthly allowance from its local omp installation.
-Set `AIS_GATEWAY_HOST_OMP_ULTRA=1` on that host gateway to approve the binary and its local profile.
-Install the approved native executable at `/usr/local/bin/omp`.
-The executable and its parent directories must be root-owned, real paths without group or other write access.
-The gateway service account's home must already hold its own approved omp profile with the relevant Google AI Ultra login.
-Use a dedicated service home and the standard Google source, with no broker, endpoint overrides or dotenv overrides.
-Keep unrelated logins out of the profile because omp can collect other providers before it applies the output filter.
-AIS passes only the service home and a fixed system PATH to the executable.
+**Google AI Ultra (`google-ai-plan`) monthly allowance (board row 24.549).** AIS shows "Quota unknown" for this route on normal and manual refreshes.
+The existing integration calls `interactions:createPerUserQuota` for generation and sends an OpenCode user agent.
+The login requests the `generative-language.peruserquota` OAuth scope. Google approval for the AIS OAuth client to call `getUsagePerUserQuota` under its own identity is unverified.
 
-The normal gateway `GET /limits` poll and manual refresh run `omp usage --provider google-ai-ultra --json --no-extensions`.
-Concurrent requests share one process. Its result, including a failed attempt, is cached for one minute.
-The process has an eight-second timeout and a bounded output buffer.
-AIS accepts one account-wide monthly row and requires exact agreement between the metadata subject, scope subject and current AIS Google login.
-The report must be under five minutes old and any explicit reset must be in the future.
-The display accepts zero remaining and shows an unknown reset when the report omits it.
-The allowance appears in the account display, separate from the gateway's routing and reserve.
-
-Upstream `7d685506` drops `raw` from command JSON and masks both subject fields when asked to redact.
-The JSON supplies the quota shape and subject but omits the origin. Trust in that origin comes from the approved local omp profile.
-omp v19.5.1 emits per-model rows. AIS checks the export shape so any approved build with the account-wide format can work.
-See the [command JSON](https://github.com/can1357/oh-my-pi/blob/7d68550689745b6bc49b8c1b856f9dc91a875d05/packages/coding-agent/src/cli/usage-cli.ts) and [monthly report producer](https://github.com/can1357/oh-my-pi/blob/7d68550689745b6bc49b8c1b856f9dc91a875d05/packages/ai/src/usage/google-ai-ultra.ts).
-
-The cluster gateway runs in pods without the approved local omp profile. Its Limits panel shows "Quota unknown".
-
-The host store sync authenticates with the gateway admin bearer and the shared store key.
-The HA console uses the same credentials. The store verifies that a row decrypts and that its checksum matches.
-It cannot tell whether the approved host produced the row. See `src/gateway/admin-store.ts` and `src/server/console-ha.ts`.
-
-The private console host dispatch authenticates console requests to a fixed list of host routes.
-The gateway has no dispatch client for quota reads, and the host dispatch bearer also permits unrelated operations.
-Device pairing grants access to inference apps. SSH profile sync sends user files between homes.
-Neither integration establishes the origin of a quota reading.
-
-A cluster feed needs a separately approved producer identity restricted to quota reports and an approved local omp profile.
-The gateway must check the current managed grant and account match when it accepts a reading and when it serves one.
-All replicas must use the same validated snapshot.
-They must show unknown quota if the source is missing, the grant changes, the reading expires or the reset passes.
-Bound the host command and transport so a missing source cannot delay the Limits response.
-The feed must transfer only the allowance fields and an opaque account binding.
-The omp command and its login files stay on the approved host.
-
-Synthetic command tests cover the host limits path and both account layouts.
-A separate test runs the gateway in pod mode and checks that an uploaded report cannot change either layout.
-A live test still needs the approved host setup and an account match.
+OpenCode reads monthly `remainingPercentage`, optional `resetTime` and optional `modelUsages` with its own integration.
+Those fields inform the allowance display tests. AIS needs Google approval for its own client and a verified read for the same login.
+Until then the gateway returns no monthly percentage, reset or model shares. Gateway traffic and holds still appear below.
+[OpenCode quota reader](https://github.com/anomalyco/opencode/blob/e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e/packages/core/src/usage-limits.ts)
 
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the

@@ -24,7 +24,7 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  */
 
 /** Reason for an unavailable Google AI Ultra allowance. */
-export const GEMINI_ULTRA_QUOTA_UNKNOWN = "AIS has no supported allowance source that verifies this Google AI Ultra account.";
+export const GEMINI_ULTRA_QUOTA_UNKNOWN = "AIS has no approved Google AI Ultra quota read for its OAuth client.";
 
 const READ_TIMEOUT_MS = 10_000;
 /** The most bytes of a refusal body that are read: the rest is cancelled, never buffered. */
@@ -182,7 +182,7 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   if (cred.geminiRoute === "google-ai-plan") {
-    // This route requires a supported export bound to the Google account that supplied the allowance.
+    // Google AI Ultra generation access does not establish approval to read the monthly allowance.
     return { status: "unavailable", windows: [], quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN, capturedAt };
   }
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });

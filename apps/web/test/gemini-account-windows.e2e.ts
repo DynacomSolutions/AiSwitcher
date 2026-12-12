@@ -3,14 +3,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import { CredentialCache } from "../../../src/gateway/credentials.ts";
 import { GEMINI_ULTRA_QUOTA_UNKNOWN } from "../../../src/gateway/gemini-quota.ts";
 import { MemoryRefreshBackend } from "../../../src/gateway/refresh-guard.ts";
 import { startGateway } from "../../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../../src/gateway/store.ts";
+import { MANUAL_REFRESH_MIN_AGE_MS } from "../../../src/gateway/usage-source.ts";
 import { mapGatewayLimits } from "../../../src/identities/gateway-limits-reader.ts";
 import { ALL_EXPIRED, FULL, HEADROOM, MIXED, READ_FAILURE } from "../../../test/server/gemini-antigravity-fixture.ts";
-import { ULTRA_NOW, ULTRA_SUBJECT, ompLimitsFixture, ompPayload, ompReport } from "../../../test/gateway/helpers/gemini-ultra-omp.ts";
 import { AccountCard } from "../src/features/accounts/account-card.tsx";
 import type { Account } from "../src/features/accounts/model.ts";
 import { GeminiWindows, LedgerBlock, QuotaUnknownRow } from "../src/features/accounts/limit-parts.tsx";
@@ -133,99 +132,122 @@ describe("Google AI Ultra account card", () => {
   });
 });
 
-describe("Google AI Ultra allowance from a limits refresh", () => {
+describe("Google AI Ultra allowance display", () => {
+  const capturedAt = Date.parse("2026-12-12T12:00:00.000Z");
+  const resetAt = Date.parse("2026-12-30T00:00:00.000Z");
+  const modelShares = [{ model: "gemini-4-neon", percent: 92.5 }, { model: "gemini-4-hydrogen", percent: 7.5 }];
+  const allowance = (geminiUltra: unknown): ToolLimitResult[] => rowsOf({ limits: [{
+    provider: "gemini", identity: "sample-ultra", status: "live", windows: [],
+    ledger: { ...SINCE, status: "no-activity" }, geminiUltra,
+  }] });
+
   for (const variant of ["full", "compact"] as const) {
-    test(`${variant}: shows the monthly allowance and ledger, including zero with an unknown reset`, async () => {
-      const rig = await ompLimitsFixture();
-      try {
-        await rig.write(ompPayload(ompReport()));
-        const html = card(variant, rowsOf(await (await rig.limits()).json()));
-        expect(html).toContain("73.5% remaining");
-        expect(html).toContain("30 Dec");
-        expect(html).toContain("omp report");
-        expect(html).toContain("Share of usage by model");
-        expect(html).toContain("gemini-4-neon");
-        expect(html).toContain("92.5%");
-        expect(html).toContain("No request through the gateway in this period.");
-        expect(html).not.toContain("Antigravity");
-        expect(html).not.toContain("Quota unknown");
-        expect(html).not.toContain("No quota windows reported.");
-        rig.advance(60_000);
-        await rig.write(ompPayload(ompReport(0, null)));
-        const exhausted = card(variant, rowsOf(await (await rig.limits(true)).json()));
-        expect(exhausted).toContain("0% remaining");
-        expect(exhausted).toContain("Reset time unknown");
-        expect(exhausted).not.toContain("Quota unknown");
-      } finally {
-        await rig.clean();
-      }
+    test(`${variant}: shows a monthly allowance with its reset, model shares and ledger`, () => {
+      const html = card(variant, allowance({ capturedAt, remainingPercent: 73.5, resetAt, modelShares }));
+      expect(html).toContain("73.5% remaining");
+      expect(html).toContain("30 Dec");
+      expect(html).toContain("Reported");
+      expect(html).toContain("Share of usage by model");
+      expect(html).toContain("gemini-4-neon");
+      expect(html).toContain("92.5%");
+      expect(html).toContain("No request through the gateway in this period.");
+      expect(html).not.toContain("Antigravity");
+      expect(html).not.toContain("Quota unknown");
+    });
+
+    test(`${variant}: distinguishes zero remaining from an omitted percentage`, () => {
+      const exhausted = card(variant, allowance({ capturedAt, remainingPercent: 0 }));
+      expect(exhausted).toContain("0% remaining");
+      expect(exhausted).toContain("Reset time unknown");
+      expect(card(variant, allowance({ capturedAt }))).not.toContain("% remaining");
     });
   }
 });
 
-test("the cluster gateway refuses uploaded quota and both account layouts keep quota unknown", async () => {
-  const identity = "sample-ultra";
+test("pod limits keep the Ultra account unknown and the Antigravity reading separate", async () => {
   const adminToken = "SYNTHETIC_FIXTURE_cluster_gateway_admin";
-  const creds = new CredentialCache({ resolveConfigDir: async () => undefined });
-  const subjectLookup = spyOn(creds, "geminiUltraSubject").mockResolvedValue(ULTRA_SUBJECT);
-  const usage = {
-    status: "unavailable" as const, capturedAt: new Date(ULTRA_NOW).toISOString(), windows: [],
-    quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN,
-  };
-  const store = new MemoryGatewayStore();
+  const ultra = "sample-ultra";
+  const antigravity = "sample-antigravity";
+  const ultraToken = "SYNTHETIC_FIXTURE_ultra_access";
+  const antigravityToken = "SYNTHETIC_FIXTURE_antigravity_access";
+  const upstreamAccounts: Array<string | null> = [];
+  const credentialReads: string[] = [];
+  const realNow = Date.now;
+  let clockOffset = 0;
+  const clock = spyOn(Date, "now").mockImplementation(() => realNow() + clockOffset);
   const pod = Bun.env.KUBERNETES_SERVICE_HOST;
-  const omp = Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA;
   Bun.env.KUBERNETES_SERVICE_HOST = "kubernetes.test";
-  Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA = "1";
   let gateway: Awaited<ReturnType<typeof startGateway>> | undefined;
   try {
     gateway = await startGateway({ port: 0, adminPort: 0, databaseUrl: "postgres://unused", adminToken, handleSignals: false }, {
       host: "127.0.0.1",
       noHeartbeat: true,
-      openStore: () => store,
+      openStore: () => new MemoryGatewayStore(),
       migrate: async () => undefined,
       refreshBackend: new MemoryRefreshBackend(),
-      creds,
+      now: () => new Date(Date.now()),
+      creds: {
+        get: async (_provider, identity) => {
+          credentialReads.push(identity);
+          if (identity === ultra) return { identity, accessToken: ultraToken, geminiRoute: "google-ai-plan" };
+          if (identity === antigravity) return { identity, accessToken: antigravityToken, geminiRoute: "antigravity", projectId: "SYNTHETIC_FIXTURE_project" };
+          throw new Error("Unexpected credential request");
+        },
+        refreshAfter401: async () => { throw new Error("Unexpected credential refresh"); },
+      },
+      fetch: Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+        upstreamAccounts.push(new Headers(init?.headers).get("authorization"));
+        if (!String(input).endsWith(":retrieveUserQuotaSummary")) return new Response(null, { status: 403 });
+        return Response.json({ quotaSummary: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5 }] } });
+      }, { preconnect: () => {} }),
       canonical: async (_provider, name) => name,
       identityState: async () => "ok",
-      poolMembers: async (provider) => provider === "gemini" ? [identity] : [],
-      usageFor: async () => usage,
-      fetchUsage: async () => usage,
+      poolMembers: async (provider) => provider === "gemini" ? [ultra, antigravity] : [],
       keepAliveAccounts: async () => [],
       otel: null,
       drain: { settleQuietMs: 30, settleMaxMs: 300 },
     });
+    const deadline = Date.now() + 2_000;
+    while (!gateway.ready() && Date.now() < deadline) await Bun.sleep(10);
+    expect(gateway.ready()).toBe(true);
+
     const base = `http://127.0.0.1:${gateway.adminPort}`;
-    const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
-    const upload = await fetch(`${base}/limits/gemini/${identity}/ultra-report`, {
-      method: "PUT", headers,
-      body: JSON.stringify({ subject: ULTRA_SUBJECT, usage: { capturedAt: ULTRA_NOW, remainingPercent: 73.5 } }),
-    });
-    expect(upload.status).toBe(404);
-    for (const suffix of ["", "&fresh=1"]) {
+    const headers = { authorization: `Bearer ${adminToken}` };
+    for (const fresh of [false, true, false]) {
+      const readsBefore = credentialReads.length;
+      if (fresh) clockOffset += MANUAL_REFRESH_MIN_AGE_MS;
+      const suffix = fresh ? `&fresh=1&identity=${ultra}` : "";
       const response = await fetch(`${base}/limits?provider=gemini${suffix}`, { headers });
       expect(response.status).toBe(200);
       const body = await response.text();
-      expect(body).not.toContain(ULTRA_SUBJECT);
+      expect(body).not.toContain("SYNTHETIC_FIXTURE");
       const limits = rowsOf(JSON.parse(body));
-      expect(limits).toHaveLength(1);
-      expect(limits[0]).not.toHaveProperty("geminiUltra");
+      if (fresh) {
+        expect(limits).toHaveLength(1);
+        expect(credentialReads.slice(readsBefore)).toEqual([ultra]);
+      } else {
+        expect(limits).toHaveLength(2);
+        expect(login(limits, antigravity).windows).toMatchObject([{ usedPercent: 50 }]);
+      }
+      const ultraRow = login(limits, ultra);
+      expect(ultraRow).toMatchObject({ status: "unavailable", quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN, windows: [] });
+      expect(ultraRow).not.toHaveProperty("geminiUltra");
       for (const variant of ["full", "compact"] as const) {
-        const html = card(variant, limits);
+        const html = card(variant, [ultraRow]);
         expect(html).toContain("Quota unknown");
+        expect(html).toContain("No request through the gateway in this period.");
         expect(html).not.toMatch(/\d+(\.\d+)?%/);
       }
     }
-    expect(subjectLookup).not.toHaveBeenCalled();
+    expect(upstreamAccounts.length).toBeGreaterThan(0);
+    expect(new Set(upstreamAccounts)).toEqual(new Set([`Bearer ${antigravityToken}`]));
   } finally {
     try {
       await gateway?.stop();
     } finally {
       if (pod === undefined) delete Bun.env.KUBERNETES_SERVICE_HOST;
       else Bun.env.KUBERNETES_SERVICE_HOST = pod;
-      if (omp === undefined) delete Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA;
-      else Bun.env.AIS_GATEWAY_HOST_OMP_ULTRA = omp;
-      subjectLookup.mockRestore();
+      clock.mockRestore();
     }
   }
 });
