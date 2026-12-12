@@ -1368,7 +1368,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
             input_watermark: undefined,
           }));
         }
-        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
+        if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
           if (inTx) historyStateClearedInTx = true;
           historyState.clear();
           return [];
@@ -1809,7 +1809,7 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           });
           return [];
         }
-        if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
+        if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
           historyState.clear();
           return [];
         }

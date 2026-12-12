@@ -164,7 +164,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
         written.rewound = String(values[0]);
         return [];
       }
-      if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
+      if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
         written.historyReset += 1;
         return [];
       }

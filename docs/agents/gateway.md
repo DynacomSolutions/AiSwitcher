@@ -58,7 +58,7 @@ sources. Never add them together:
 Every row carries a `generation` (the snapshot's `aggregateGeneratedAt`), the
 first and last day of its host result, and the `zone` that buckets the days. A
 reader uses the days to trim the overlap with the ledger. Reimporting a generation
-updates only supplied keys. The audit table keeps each changed row's previous values.
+updates supplied keys when counters and coverage hold. The audit keeps prior values and rejected versions.
 An identical reimport adds no audit row. A newer snapshot adds a generation. `GET /usage/history` needs `source`, reads
 the `latest` generation by default (`generation=<ISO instant>` for another), and
 treats `since` and `until` as inclusive days (YYYY-MM-DD). The command reads back
@@ -3245,27 +3245,43 @@ The session store uses `ais_session_*` tables. Both stores use age encryption fo
 ### Historical ledger revisions
 
 Migration `0076` keeps historical usage rows and their original values.
-Reconcile version 13 records before and after images in `gateway_usage_historical_audit`.
+Reconcile version 14 records the logical ledger key and full row images in `gateway_usage_historical_audit`, including for TimescaleDB chunks.
 The ledger keeps superseded `hh:` rows with `historical_active = false`.
-Current project rollups and diagnostics count only active rows.
-Live usage rollups already exclude the historical ingest app.
+Current project rollups and diagnostics count active rows.
 
 - A repair needs source coverage of every active row for the provider and identity.
   A daily snapshot must cover the old local day. A model snapshot must cover the model and date span.
-- Accounts with missing coverage, detected operator edits or compressed ledger chunks keep their current rows.
-  Check `blocked_accounts` in `gateway_usage_historical_history_state`.
-- An empty input keeps the current projection. Mixed snapshot zones or a registry read failure stop publication.
-  A failed transaction keeps the previous projection and input watermark.
-- After validating a repair, inspect `gateway_usage_history_repairs` and the audit rows for its `repair_id`.
+  Unknown host keys, later edits and compressed chunks block the affected accounts.
+- A reimport under the same snapshot key needs all counters, messages, cost and date coverage to hold or increase.
+  The audit records the complete candidate and prior row as `REJECTED_UPDATE` if a field decreases, coverage narrows or the time zone changes.
+  The accepted snapshot remains available. A new generation also needs to preserve published totals unless an atomic transfer accounts for a decrease.
+- An overlapping archive batch adds transcript rows and debits the corresponding host balances in one transaction.
+  A pause or blocked coverage holds the batch and keeps its scan checkpoints.
+  A complete new snapshot can set a higher host balance before the next archive retry.
+  Resolve blocked coverage by supplying the complete snapshot or making the relevant chunks writable.
+  Check `blocked_accounts` in `gateway_usage_historical_history_state`. Mixed snapshot zones or a registry read failure stop publication.
+- Inspect `gateway_usage_history_repairs` and its audit entries by `repair_id`.
   From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
-  It fails atomically if a ledger row changed later. It pauses further publication until `gateway_usage_history_repair_control.paused` is cleared.
-- The audit also keeps corrected snapshot values, project recovery provenance, and changes to archive attribution.
-  The source objects and index generations stay in their archives. Scan watermarks and aggregate statistics can be rebuilt.
-- Migration `0076` pauses publication on databases with existing host history.
-  Clear `paused` after old readers have drained. Those readers lack the active-row filter.
-  The delete guard prevents the previous reconciler from deleting a historical projection.
-- A snapshot provides no completion manifest. Coverage checks can detect missing keys and spans, but cannot identify incomplete values under a present key.
-  The audit starts at this migration and cannot recover pre-existing deletions or overwritten values.
+  A later operator edit aborts the transaction, even if the row has the same value again.
+  Rollback pauses publication, marks any affected archive checkpoints for replay, and sets the reconcile version to zero.
+  The registry fingerprint and input watermark stay available.
+- Migration `0076` starts paused when existing host history is present.
+  During a mixed deployment, the database stops older host and Codex ledger writers.
+  It also stops older transcript writers for providers with an active host projection.
+  Older readers lack the active-row filter. Drain all old gateway and console readers, rollup workers and historical ingest writers before resuming.
+  Verify that the current registry is readable and that the accepted snapshots cover the active host rows.
+  Then clear the pause in a database transaction under the ingest lock:
+
+  ```sql
+  BEGIN;
+  SELECT pg_advisory_xact_lock(7410160);
+  UPDATE gateway_usage_history_repair_control SET paused = false WHERE id = 1;
+  COMMIT;
+  ```
+
+- Both Codex archive paths use the first record's `session_meta.id` for the event key. The filename remains the fallback.
+  A verified filename-keyed ledger row retains its key and usage. The source paths, archive indexes and objects remain available.
+- The audit starts at this migration. It has no evidence for rows overwritten or deleted before it.
 
 ### Kimi usage restore, 2 to 6 December 2026
 

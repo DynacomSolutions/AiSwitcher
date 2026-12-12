@@ -54,15 +54,15 @@ describe("admin /usage/history", () => {
     expect(daily.history).toHaveLength(1);
   });
 
-  test("the same generation replaces its rows exactly; a new generation adds rows and is the default", async () => {
+  test("a partial reimport keeps the accepted row and a new generation becomes the default", async () => {
     await call("/usage/history", { method: "POST", body: { rows: [row()] } });
     await call("/usage/history", { method: "POST", body: { rows: [row({ estCostUsd: 1 })] } });
     const get = async (q: string) => ((await (await call(`/usage/history?${SRC}${q}`)).json()) as any).history as any[];
-    expect((await get("")).map((r) => r.estCostUsd)).toEqual([1]);
+    expect((await get("")).map((r) => r.estCostUsd)).toEqual([6.5]);
     await call("/usage/history", { method: "POST", body: { rows: [row({ generation: G2, estCostUsd: 9 })] } });
     expect((await get("")).map((r) => `${r.generation}/${r.estCostUsd}`)).toEqual([`${G2}/9`]);
     expect((await get("&generation=latest")).map((r) => r.estCostUsd)).toEqual([9]);
-    expect((await get(`&generation=${G1}`)).map((r) => r.estCostUsd)).toEqual([1]);
+    expect((await get(`&generation=${G1}`)).map((r) => r.estCostUsd)).toEqual([6.5]);
     expect((await call(`/usage/history?${SRC}&generation=yesterday`)).status).toBe(400);
   });
 

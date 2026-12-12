@@ -1,3 +1,4 @@
+import { parseMetaLine } from "../cli/sessions/codex.ts";
 import type { Identity } from "../identities/types.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { labelFromRemoteUrl, validProjectLabel } from "../shared/project-label.ts";
@@ -44,7 +45,7 @@ export function isPoolIdentity(identity: string): boolean {
   return lower === "swap" || lower === "pool" || lower.endsWith("-pool");
 }
 
-function isSharedTranscriptIdentity(identity: string): boolean {
+export function isSharedTranscriptIdentity(identity: string): boolean {
   const lower = identity.trim().toLowerCase();
   return isPoolIdentity(lower) || lower === "shared" || lower === "default";
 }
@@ -393,9 +394,15 @@ function createCodexExtractor(
   let lastSeenProject: string | null = null;
   let lastTotalSig: string | undefined;
   let idx = 0;
+  let sessionId = input.sessionId;
+  let firstLine = true;
 
   return {
     pushLine(line: string): void {
+      if (firstLine) {
+        firstLine = false;
+        sessionId = parseMetaLine(line)?.id || sessionId;
+      }
       const relevant = line.includes("token_count") || line.includes("turn_context") || line.includes("session_meta");
       if (!relevant) {
         if (explicitProject === null && lineMayContainProject(line)) {
@@ -471,10 +478,10 @@ function createCodexExtractor(
           outputTokens: output,
           cacheReadTokens: cached,
           cacheWriteTokens: cacheWrite,
-          sessionKey: input.sessionId || null,
+          sessionKey: sessionId || null,
           client: "codex",
           project: cwdProject ?? explicitProject ?? lastSeenProject,
-          historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
+          historicalKey: `tr:codex:${input.identity}:${sessionId}:${eventIdx}`,
         };
         const ev = makeEvent(params);
         if (ev) {
