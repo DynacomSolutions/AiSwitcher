@@ -30,15 +30,15 @@ import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
-/** Own advisory lock key for historical ingestion, separate from tool and project rollups. */
-export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
+import { HISTORICAL_INGEST_LOCK_KEY, publishHistoricalRepair, rewindProjectsState } from "./historical-ledger-pg.ts";
+export { HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 /**
  * Monotonic version of the host-history reconciliation algorithm stored in
  * `gateway_usage_historical_history_state.reconcile_version`. Bump this whenever
  * `extractHistoricalHistoryEvents` or `reconcileHistoryPass` changes what rows it emits,
  * so rolling updates cannot let an older pod poison the watermark for the new reconciler.
  */
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 11;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 13;
 /**
  * Version of the project attribution a session-archive file got, stored in
  * `gateway_usage_historical_session_state.attribution_version`. A finished session that found no project at an
@@ -275,7 +275,8 @@ export function dedupeChunkByConflictKey(chunk: readonly HistoricalUsageEvent[])
 
 /**
  * Inserts historical events, never overwriting an existing row. With `repairBlankProject`, an existing row whose project is
- * blank gains the project of the same event. No other column (tokens, cost) and no non-blank project is ever changed.
+ * blank gains the project of the same event. A previously disabled row can be reactivated by a verified replay.
+ * Replays preserve the original tokens, cost and non-blank project.
  */
 export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[], opts: { repairBlankProject?: boolean } = {}): Promise<InsertEventsResult> {
   const result: InsertEventsResult = { inserted: 0, updated: 0, minTs: null };
@@ -307,9 +308,12 @@ export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsage
       ? await tx`
         INSERT INTO gateway_usage ${tx(values)}
         ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO UPDATE SET
-          project = EXCLUDED.project
-        WHERE COALESCE(NULLIF(trim(gateway_usage.project), ''), '') = ''
-          AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL
+          historical_active = true,
+          project = CASE WHEN COALESCE(trim(gateway_usage.project), '') = '' AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL
+            THEN EXCLUDED.project ELSE gateway_usage.project END
+        WHERE gateway_usage.app = EXCLUDED.app AND gateway_usage.provider = EXCLUDED.provider AND gateway_usage.identity = EXCLUDED.identity
+          AND (NOT gateway_usage.historical_active OR (COALESCE(trim(gateway_usage.project), '') = ''
+            AND NULLIF(trim(EXCLUDED.project), '') IS NOT NULL))
         RETURNING ts, (xmax = 0) AS inserted`
       : await tx`
         INSERT INTO gateway_usage ${tx(values)}
@@ -328,14 +332,6 @@ export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsage
     }
   }
   return result;
-}
-
-export async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
-  // Touch the cursor even when the date stays the same. An in-flight chunk can already be reading that day.
-  await tx`
-    UPDATE gateway_usage_projects_state s
-    SET rolled_through = LEAST(s.rolled_through, (${minTs}::timestamptz AT TIME ZONE s.zone)::date),
-        complete = s.complete AND s.rolled_through <= (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
 }
 
 type LineReadResult = { skippedRecords: number } | { miss: string };
@@ -472,13 +468,10 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
  * (`est_cost_usd IS NULL`) or a zero price holds spend that only the host history reports, so it never covers a host cost.
  */
 async function loadTranscriptCoverage(
-  sql: SQL,
-  statementMs: number,
+  tx: SQL,
   zone: string,
 ): Promise<HistoricalTranscriptTotal[]> {
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
+  const rows = (await tx`
       SELECT provider, identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day,
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -490,10 +483,9 @@ async function loadTranscriptCoverage(
         COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_read_tokens,
         COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NOT NULL AND est_cost_usd > 0), 0) AS priced_cache_write_tokens
       FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
+      WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
-  });
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
     const provider = canonicalGatewayProvider(String(r.provider ?? ""));
@@ -542,21 +534,19 @@ export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClien
  * Unpriced Codex transcript days that carry a project, for Bedrock identities: the evidence that
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
-async function loadUnpricedProjectDays(sql: SQL, statementMs: number, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    return (await tx`
+async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
+  if (names.length === 0) return [];
+  const rows = (await tx`
       SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, lower(trim(project)) AS project,
         COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
       FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
+      WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
         AND historical_key LIKE 'tr:%'
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
         AND NULLIF(trim(project), '') IS NOT NULL
         AND identity = ANY(${names}::text[])
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
-  });
   const out: UnpricedProjectDayTotal[] = [];
   for (const r of rows) {
     if (!r.day || !r.project) continue;
@@ -573,46 +563,39 @@ async function reconcileHistoryPass(
   lockMs: number,
   loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"],
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
-  const latest = (await sql`
-    SELECT h.source, max(h.generation) AS generation
-    FROM gateway_usage_history h
-    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-    GROUP BY h.source`) as Array<{ source: string; generation: Date | string }>;
+  const readInputs = async (db: SQL) => (await db`
+    WITH latest AS (
+      SELECT h.source, max(h.generation) AS generation
+      FROM gateway_usage_history h
+      WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+      GROUP BY h.source
+    )
+    SELECT l.source, l.generation, md5(string_agg(extract(epoch FROM h.imported_at)::text, ',' ORDER BY h.provider, h.identity, h.day, h.model)) AS watermark
+    FROM latest l JOIN gateway_usage_history h USING (source, generation)
+    GROUP BY l.source, l.generation ORDER BY l.source`) as Array<{ source: string; generation: Date | string; watermark: string }>;
+  const readState = async (db: SQL) => (await db`
+    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark
+    FROM gateway_usage_historical_history_state`) as Array<{
+      source: string; generation: Date | string; reconcile_version: number;
+      bedrock_registry_fingerprint: string; input_watermark: string | null;
+    }>;
+  const stale = (inputs: Awaited<ReturnType<typeof readInputs>>, done: Awaited<ReturnType<typeof readState>>) =>
+    inputs.some((input) => {
+      const row = done.find((r) => r.source === input.source);
+      return !row || toIso(row.generation) !== toIso(input.generation) ||
+        Number(row.reconcile_version) < HISTORICAL_HISTORY_RECONCILE_VERSION || row.input_watermark !== input.watermark;
+    });
+  const latest = await readInputs(sql);
   if (latest.length === 0) return { inserted: 0, minTs: null, skipped: false };
-
-  const done = (await sql`
-    SELECT source, generation, reconcile_version, bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
-    source: string;
-    generation: Date | string;
-    reconcile_version?: number | string | null;
-    bedrock_registry_fingerprint?: string | null;
-  }>;
-  const doneBySource = new Map(
-    done.map((r) => [
-      r.source,
-      {
-        generation: toIso(r.generation),
-        reconcileVersion: Number(r.reconcile_version ?? 1),
-        fingerprint: r.bedrock_registry_fingerprint ?? "",
-      },
-    ]),
-  );
-  const staleByState = latest.some((r) => {
-    const prev = doneBySource.get(r.source);
-    return (
-      !prev ||
-      prev.generation !== toIso(r.generation) ||
-      prev.reconcileVersion < HISTORICAL_HISTORY_RECONCILE_VERSION
-    );
-  });
-
+  const done = await readState(sql);
+  const staleByState = stale(latest, done);
   // The registry is read only when Bedrock history exists. One small read per tick: a whole scan runs only when its
   // fingerprint differs from the one stored by the last reconcile, so an unchanged (or empty) registry never loops.
   const hasBedrock = (await sql`
     SELECT EXISTS (
       SELECT 1 FROM gateway_usage_history
       WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-        AND lower(provider) = 'bedrock'
+        AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
     ) AS present`)[0]?.present === true;
   let registry: readonly BedrockIdentityNames[] | undefined;
   let registryError: unknown;
@@ -623,94 +606,98 @@ async function reconcileHistoryPass(
       registryError = err;
     }
   }
-  if (registryError !== undefined && staleByState) throw registryError;
   const fingerprint = hasBedrock && registry !== undefined ? bedrockRegistryFingerprint(registry) : "";
-  const staleByRegistry = fingerprint !== "" && latest.some((r) => (doneBySource.get(r.source)?.fingerprint ?? "") !== fingerprint);
+  const registryChanged = (state: Awaited<ReturnType<typeof readState>>) =>
+    fingerprint !== "" && latest.some((r) => state.find((d) => d.source === r.source)?.bedrock_registry_fingerprint !== fingerprint);
+  const staleByRegistry = registryChanged(done);
   if (!staleByState && !staleByRegistry) return { inserted: 0, minTs: null, skipped: false };
 
   const liveCutoffs = await getLiveCutoffs();
   const poolLiveCutoffs = await getPoolLiveCutoffs();
 
-  const historyRows = (await sql`
-    SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
-      h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
-      to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
-    FROM gateway_usage_history h
-    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-      AND h.generation = (SELECT max(m.generation) FROM gateway_usage_history m WHERE m.source = h.source)`) as Record<string, unknown>[];
-
-  const mapped: UsageHistoryStored[] = historyRows.map((r) => ({
-    source: String(r.source),
-    generation: toIso(r.generation as Date | string),
-    provider: String(r.provider),
-    identity: String(r.identity),
-    day: r.day === null || r.day === undefined ? null : String(r.day),
-    model: r.model === null || r.model === undefined ? null : String(r.model),
-    inputTokens: Number(r.input_tokens),
-    outputTokens: Number(r.output_tokens),
-    cacheReadTokens: Number(r.cache_read_tokens),
-    cacheWriteTokens: Number(r.cache_write_tokens),
-    messages: Number(r.messages),
-    estCostUsd: Number(r.est_cost_usd),
-    firstDay: r.first_day === null || r.first_day === undefined ? null : String(r.first_day),
-    lastDay: r.last_day === null || r.last_day === undefined ? null : String(r.last_day),
-    zone: String(r.zone),
-    importedAt: toIso(r.imported_at as Date | string),
-  }));
-
-  const historyZone = mapped[0]?.zone || "UTC";
-  const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
-  const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
-  const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
-  const bedrockNames = new Set([
-    ...bedrockHistory.map((row) => row.identity),
-    ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
-  ]);
-  const unpricedProjectDays = await loadUnpricedProjectDays(sql, statementMs, historyZone, [...bedrockNames]);
-
-  const liveFirstDayByKey = new Map<string, string>();
-  for (const [k, ms] of liveCutoffs) {
-    liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
-  }
-  const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
-    transcriptTotals,
-    unpricedProjectDays,
-    bedrockIdentities,
-    liveFirstMsByKey: liveCutoffs,
-    poolLiveFirstMsByProvider: poolLiveCutoffs,
-  });
-
   return await sql.begin(async (tx) => {
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+    await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
-    const prev = (await tx`
-      SELECT min(ts) AS min_ts
-      FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
-        AND historical_key LIKE 'hh:%'`) as Array<{ min_ts: Date | string | null }>;
-    const prevMinTs = prev[0]?.min_ts ? toIso(prev[0].min_ts) : null;
-    await tx`
-      DELETE FROM gateway_usage
-      WHERE app = ${HISTORICAL_INGEST_APP}
-        AND historical_key LIKE 'hh:%'`;
-    const inserted = (await insertEventsInTx(tx, events)).inserted;
-    let minTs: string | null = prevMinTs;
-    for (const e of events) {
-      if (minTs === null || e.ts < minTs) minTs = e.ts;
+    const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
+    if (control?.paused) return { inserted: 0, minTs: null, skipped: false };
+    const inputs = await readInputs(tx);
+    if (JSON.stringify(inputs) !== JSON.stringify(latest)) return { inserted: 0, minTs: null, skipped: true };
+    const current = await readState(tx);
+    if (!stale(inputs, current) && !registryChanged(current)) return { inserted: 0, minTs: null, skipped: false };
+    if (registryError !== undefined) throw registryError;
+    if (hasBedrock && registry === undefined && current.some((r) => r.bedrock_registry_fingerprint)) {
+      throw new Error("the Bedrock identity registry is unavailable for host-history reconciliation");
     }
-    if ((inserted > 0 || prevMinTs !== null) && minTs !== null) await rewindProjectsState(tx, minTs);
-    for (const r of latest) {
+    const historyRows = (await tx`
+      SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
+        h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
+        to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
+      FROM gateway_usage_history h
+      WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+        AND h.generation = (SELECT max(m.generation) FROM gateway_usage_history m WHERE m.source = h.source)`) as Record<string, unknown>[];
+
+    const mapped: UsageHistoryStored[] = historyRows.map((r) => ({
+      source: String(r.source),
+      generation: toIso(r.generation as Date | string),
+      provider: String(r.provider),
+      identity: String(r.identity),
+      day: r.day === null || r.day === undefined ? null : String(r.day),
+      model: r.model === null || r.model === undefined ? null : String(r.model),
+      inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens),
+      cacheReadTokens: Number(r.cache_read_tokens),
+      cacheWriteTokens: Number(r.cache_write_tokens),
+      messages: Number(r.messages),
+      estCostUsd: Number(r.est_cost_usd),
+      firstDay: r.first_day === null || r.first_day === undefined ? null : String(r.first_day),
+      lastDay: r.last_day === null || r.last_day === undefined ? null : String(r.last_day),
+      zone: String(r.zone),
+      importedAt: toIso(r.imported_at as Date | string),
+    }));
+
+    const zones = new Set(mapped.map((r) => r.zone || "UTC"));
+    if (zones.size !== 1) throw new Error("host-history reconciliation needs one snapshot time zone");
+    const historyZone = mapped[0]!.zone || "UTC";
+    new Intl.DateTimeFormat("en-US", { timeZone: historyZone });
+    const transcriptTotals = await loadTranscriptCoverage(tx, historyZone);
+    const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
+    const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
+    const bedrockNames = new Set([
+      ...bedrockHistory.map((row) => row.identity),
+      ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
+    ]);
+    const unpricedProjectDays = await loadUnpricedProjectDays(tx, historyZone, [...bedrockNames]);
+
+    const liveFirstDayByKey = new Map<string, string>();
+    for (const [k, ms] of liveCutoffs) {
+      liveFirstDayByKey.set(k, new Date(ms).toISOString().slice(0, 10));
+    }
+    const events = extractHistoricalHistoryEvents(mapped, liveFirstDayByKey, {
+      transcriptTotals,
+      unpricedProjectDays,
+      bedrockIdentities,
+      liveFirstMsByKey: liveCutoffs,
+      poolLiveFirstMsByProvider: poolLiveCutoffs,
+    });
+
+    const evidence = inputs.map((input) => ({ ...input, bedrockRegistryFingerprint: fingerprint, zone: historyZone }));
+    const { inserted, minTs, blockedAccounts } = await publishHistoricalRepair(tx, evidence, mapped, events, HISTORICAL_HISTORY_RECONCILE_VERSION);
+    for (const r of inputs) {
       const genIso = toIso(r.generation);
       await tx`
-        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, events_ingested, updated_at)
-        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${inserted}, now())
+        INSERT INTO gateway_usage_historical_history_state (source, generation, reconcile_version, bedrock_registry_fingerprint, input_watermark, events_ingested, blocked_accounts, updated_at)
+        VALUES (${r.source}, ${genIso}::timestamptz, ${HISTORICAL_HISTORY_RECONCILE_VERSION}, ${fingerprint}, ${r.watermark}, ${inserted}, ${blockedAccounts}, now())
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
           reconcile_version = EXCLUDED.reconcile_version,
           bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
+          input_watermark = EXCLUDED.input_watermark,
           events_ingested = EXCLUDED.events_ingested,
+          blocked_accounts = EXCLUDED.blocked_accounts,
           updated_at = now()`;
     }
     return { inserted, minTs, skipped: false };

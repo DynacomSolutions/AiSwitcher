@@ -237,7 +237,7 @@ const dayBounds = (day: string): [string, string] => [`${day}T00:00:00Z`, `${add
 async function dropStaleProvenance(tx: SQL, lo: string, hi: string): Promise<void> {
   await tx.unsafe(
     `DELETE FROM ${PROV} p WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND NOT EXISTS (
-       SELECT 1 FROM gateway_usage g WHERE g.historical_key = p.historical_key AND g.ts = p.ts AND g.ts >= $1::timestamptz AND g.ts < $2::timestamptz AND g.project = p.label)`,
+       SELECT 1 FROM gateway_usage g WHERE g.historical_key = p.historical_key AND g.ts = p.ts AND g.ts >= $1::timestamptz AND g.ts < $2::timestamptz AND g.project = p.label AND (NOT p.key_recovered OR g.session_key = p.session_key))`,
     [lo, hi]);
 }
 
@@ -247,7 +247,7 @@ async function readCandidates(tx: SQL, lo: string, hi: string, after: [string, s
     `SELECT provider, identity, sid FROM (
        SELECT g.provider, g.identity, ${provenSession("g")} AS sid
        FROM gateway_usage g CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS d) k
-       WHERE g.app = 'historical-ingest' AND ${WINDOW} AND g.historical_key LIKE 'tr:%' AND ${blank("g")} AND ${billable("g")}
+       WHERE g.historical_active AND g.app = 'historical-ingest' AND ${WINDOW} AND g.historical_key LIKE 'tr:%' AND ${blank("g")} AND ${billable("g")}
        UNION
        SELECT p.provider, p.identity, p.session_key
        FROM ${PROV} p JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts
@@ -272,23 +272,24 @@ async function applyRecovered(
   const out = (await tx.unsafe(
     `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[]) AS x(provider, identity, sid, label, archived)),
      t AS MATERIALIZED (
-       SELECT g.ts, g.historical_key, g.provider, g.identity, v.sid, v.label, g.project AS old_project, COALESCE(btrim(g.session_key), '') = '' AS key_recovered
+       SELECT g.ts, g.historical_key, g.provider, g.identity, v.sid, v.label, g.project AS old_project, g.session_key AS old_session_key, COALESCE(btrim(g.session_key), '') = '' AS key_recovered
        FROM gateway_usage g
        JOIN v ON v.provider = g.provider AND v.identity = g.identity
        CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS d) k
-       WHERE g.app = 'historical-ingest' AND ${WINDOW} AND g.historical_key LIKE 'tr:%' AND ${blank("g")} AND ${billable("g")}
+       WHERE g.historical_active AND g.app = 'historical-ingest' AND ${WINDOW} AND g.historical_key LIKE 'tr:%' AND ${blank("g")} AND ${billable("g")}
          AND k.d = v.sid
          AND (btrim(g.session_key) = v.sid OR (COALESCE(btrim(g.session_key), '') = '' AND v.archived))),
      u AS (
-       UPDATE gateway_usage g SET project = t.label, session_key = t.sid FROM t
+       UPDATE gateway_usage g SET project = t.label, session_key = CASE WHEN t.key_recovered THEN t.sid ELSE g.session_key END FROM t
        WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND ${blank("g")}
+         AND g.session_key IS NOT DISTINCT FROM t.old_session_key
        RETURNING g.historical_key, g.ts),
      i AS (
-       INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, version, written_at)
-       SELECT t.historical_key, t.ts, t.provider, t.identity, t.sid, t.label, t.old_project, t.key_recovered, $8::int, now()
+       INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, previous_session_key, key_recovered, version, written_at)
+       SELECT t.historical_key, t.ts, t.provider, t.identity, t.sid, t.label, t.old_project, t.old_session_key, t.key_recovered, $8::int, now()
        FROM t JOIN u ON u.historical_key = t.historical_key AND u.ts = t.ts
        ON CONFLICT (historical_key, ts) DO UPDATE SET provider = EXCLUDED.provider, identity = EXCLUDED.identity, session_key = EXCLUDED.session_key,
-         label = EXCLUDED.label, previous_project = EXCLUDED.previous_project, key_recovered = EXCLUDED.key_recovered, version = EXCLUDED.version, written_at = EXCLUDED.written_at
+         label = EXCLUDED.label, previous_project = EXCLUDED.previous_project, previous_session_key = EXCLUDED.previous_session_key, key_recovered = EXCLUDED.key_recovered, version = EXCLUDED.version, written_at = EXCLUDED.written_at
        RETURNING ts)
      SELECT count(*)::int AS changed, min(ts) AS min_ts FROM i`,
     [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label), list.map((l) => l.archived), PROJECT_RECOVERY_VERSION],
@@ -308,15 +309,15 @@ async function reviseOwn(
   const out = (await tx.unsafe(
     `WITH v AS (SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[]) AS x(provider, identity, sid, label)),
      t AS MATERIALIZED (
-       SELECT p.historical_key, p.ts, p.label AS old_label, p.previous_project, p.key_recovered, NULLIF(v.label, '') AS new_label
+       SELECT p.historical_key, p.ts, p.label AS old_label, p.previous_project, p.previous_session_key, p.session_key, p.key_recovered, NULLIF(v.label, '') AS new_label
        FROM ${PROV} p JOIN v ON v.provider = p.provider AND v.identity = p.identity AND v.sid = p.session_key
        JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts
        WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND ${WINDOW} AND g.app = 'historical-ingest'
          AND g.project = p.label AND p.label IS DISTINCT FROM NULLIF(v.label, '')),
      u AS (
        UPDATE gateway_usage g SET project = CASE WHEN t.new_label IS NULL THEN t.previous_project ELSE t.new_label END,
-              session_key = CASE WHEN t.new_label IS NULL AND t.key_recovered THEN NULL ELSE g.session_key END
-       FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND g.project = t.old_label
+              session_key = CASE WHEN t.new_label IS NULL AND t.key_recovered THEN t.previous_session_key ELSE g.session_key END
+       FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND g.project = t.old_label AND (NOT t.key_recovered OR g.session_key = t.session_key)
        RETURNING g.historical_key, g.ts),
      d AS (
        DELETE FROM ${PROV} p USING t, u
@@ -374,7 +375,7 @@ export async function recomputeDayStats(tx: SQL, day: string, compressed: boolea
        LEFT JOIN ${PROV} p ON p.historical_key = g.historical_key AND p.ts = g.ts
        LEFT JOIN gateway_usage_project_recovery_days d
          ON d.day = $3::date AND d.provider = g.provider AND d.identity = g.identity AND d.session_key = ${provenSession("g")}
-       WHERE g.app = 'historical-ingest' AND ${WINDOW} AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%')
+       WHERE g.historical_active AND g.app = 'historical-ingest' AND ${WINDOW} AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%')
          AND (${blank("g")} OR (p.label IS NOT NULL AND g.project = p.label))
      ) x GROUP BY provider, category`,
     [lo, hi, day, compressed]);
@@ -453,7 +454,7 @@ async function evaluateRange(ctx: Ctx, from: string, through: string, resume: [s
   const daysFound = (await tx.unsafe(
     `SELECT day FROM (
        SELECT ${dayExpr("g")} AS day FROM gateway_usage g
-       WHERE g.app = 'historical-ingest' AND ${WINDOW} AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%') AND ${blank("g")}
+       WHERE g.historical_active AND g.app = 'historical-ingest' AND ${WINDOW} AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%') AND ${blank("g")}
        GROUP BY 1
        UNION
        SELECT ${dayExpr("p")} FROM ${PROV} p WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz GROUP BY 1) d
@@ -539,7 +540,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     const totals: Totals = { sessions: 0, recovered: 0, revised: 0, minTs: null };
 
     const first = (await tx`
-      SELECT min(ts) AS ts FROM gateway_usage WHERE app = 'historical-ingest' AND (historical_key LIKE 'tr:%' OR historical_key LIKE 'hh:%')`) as Array<{ ts: Date | string | null }>;
+      SELECT min(ts) AS ts FROM gateway_usage WHERE historical_active AND app = 'historical-ingest' AND (historical_key LIKE 'tr:%' OR historical_key LIKE 'hh:%')`) as Array<{ ts: Date | string | null }>;
     const firstDay = first[0]?.ts ? dayOf(new Date(first[0].ts)) : null;
     if (firstDay === null) {
       await tx`UPDATE gateway_usage_project_recovery_state SET version = ${PROJECT_RECOVERY_VERSION}, done_through = ${addDays(today, 1)}::date, resume_provider = NULL, resume_identity = NULL, resume_session = NULL, updated_at = now() WHERE id = 1`;
@@ -618,12 +619,12 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
     if (got[0]?.got !== true) return { reverted: 0, skippedChanged: 0, more: true, minTs: null };
     const out = (await tx.unsafe(
       `WITH t AS MATERIALIZED (
-         SELECT p.historical_key, p.ts, p.label, p.previous_project, p.key_recovered FROM ${PROV} p
+         SELECT p.historical_key, p.ts, p.label, p.session_key, p.previous_project, p.previous_session_key, p.key_recovered FROM ${PROV} p
          WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz ORDER BY p.ts, p.historical_key LIMIT $3::int),
        u AS (
-         UPDATE gateway_usage g SET project = t.previous_project, session_key = CASE WHEN t.key_recovered THEN NULL ELSE g.session_key END
+         UPDATE gateway_usage g SET project = t.previous_project, session_key = CASE WHEN t.key_recovered THEN t.previous_session_key ELSE g.session_key END
          FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND g.ts >= $1::timestamptz AND g.ts < $2::timestamptz
-           AND g.app = 'historical-ingest' AND g.project = t.label
+           AND g.app = 'historical-ingest' AND g.project = t.label AND (NOT t.key_recovered OR g.session_key = t.session_key)
          RETURNING g.historical_key, g.ts),
        d AS (DELETE FROM ${PROV} p USING t WHERE p.historical_key = t.historical_key AND p.ts = t.ts RETURNING to_char(p.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day)
        SELECT (SELECT count(*) FROM t)::int AS taken, (SELECT count(*) FROM u)::int AS changed, (SELECT min(ts) FROM u) AS min_ts,
@@ -679,7 +680,7 @@ export async function readProjectRecoveryDiagnostics(tx: SQL): Promise<ProjectRe
       const live = (await sp.unsafe(
         `SELECT to_char(g.ts AT TIME ZONE 'UTC', 'YYYY-MM') AS month, count(*) AS rows, COALESCE(sum(${tokensOf("g")}), 0) AS tokens, COALESCE(sum(g.est_cost_usd), 0) AS cost
          FROM gateway_usage g LEFT JOIN ${PROV} p ON p.historical_key = g.historical_key AND p.ts = g.ts
-         WHERE g.app = 'historical-ingest' AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%')
+         WHERE g.historical_active AND g.app = 'historical-ingest' AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%')
            AND g.ts >= COALESCE((SELECT min(day) FROM gateway_usage_project_recovery_stats), $1::date)::timestamp AT TIME ZONE 'UTC'
            AND g.ts < $1::date::timestamp AT TIME ZONE 'UTC'
            AND (${blank("g")} OR (p.label IS NOT NULL AND g.project = p.label))

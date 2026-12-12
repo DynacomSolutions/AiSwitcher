@@ -179,7 +179,7 @@ export class PgArchiveReadStore implements ArchiveReadStore {
               COALESCE(sum(est_cost_usd), 0) AS est_cost_usd,
               min(ts) AS first_ts, max(ts) AS last_ts
          FROM gateway_usage
-        WHERE ts >= to_timestamp($2::double precision / 1000) AND session_key = ANY($1::text[]) AND status = 'ok'
+        WHERE historical_active AND ts >= to_timestamp($2::double precision / 1000) AND session_key = ANY($1::text[]) AND status = 'ok'
         GROUP BY session_key, provider`,
       [sessionKeys, sinceMs],
     ))) as Row[];

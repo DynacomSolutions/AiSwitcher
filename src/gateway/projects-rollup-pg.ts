@@ -90,7 +90,7 @@ WITH raw_base AS (
          COALESCE(historical_key, '') AS historical_key,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
   FROM gateway_usage
-  WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
+  WHERE historical_active AND ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text
     AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
 ), missing_keys AS (
   SELECT DISTINCT provider, session_key
@@ -135,7 +135,7 @@ WITH raw_base AS (
   SELECT g.provider, g.session_key, min(g.project) AS project, count(DISTINCT g.project) AS project_count
   FROM gateway_usage g
   JOIN missing_keys k ON k.provider = g.provider AND k.session_key = g.session_key
-  WHERE g.ts >= (($2::date - 7)::timestamp AT TIME ZONE $1::text)
+  WHERE g.historical_active AND g.ts >= (($2::date - 7)::timestamp AT TIME ZONE $1::text)
     AND g.ts < (($3::date + 1)::timestamp AT TIME ZONE $1::text)
     AND (g.status = 'ok' OR g.input_tokens > 0 OR g.output_tokens > 0 OR g.cache_read_tokens > 0 OR g.cache_write_tokens > 0 OR COALESCE(g.est_cost_usd, 0) > 0)
     AND NULLIF(g.project, '') IS NOT NULL
@@ -238,7 +238,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   const bySessionRows = (await tx`
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
-      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+      WHERE historical_active AND ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
         AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
         AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
     )
@@ -256,7 +256,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   const sessionCwdRows = (await tx`
     WITH k AS (
       SELECT DISTINCT provider, session_key FROM gateway_usage
-      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+      WHERE historical_active AND ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
         AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
         AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))
     )
@@ -291,14 +291,14 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       ((ts AT TIME ZONE ${zone}::text)::date)::timestamp AT TIME ZONE ${zone}::text AS day_start,
       (((ts AT TIME ZONE ${zone}::text)::date + 1)::timestamp AT TIME ZONE ${zone}::text) AS day_end
     FROM gateway_usage
-    WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+    WHERE historical_active AND ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
       AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)
       AND COALESCE(project, '') = '' AND COALESCE(historical_key, '') NOT LIKE 'hh:%' AND provider IN (SELECT jsonb_array_elements_text(${toolsJson}::text::jsonb))`) as BucketRow[];
   if (bucketRows.length === 0) return { bySession, byHour: [] };
 
   const ownIdRows = (await tx`
     SELECT DISTINCT provider, identity FROM gateway_usage
-    WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+    WHERE historical_active AND ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
       AND (status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)`) as Array<{ provider: string; identity: string }>;
   const ownIds = new Map<string, Set<string>>();
   for (const r of ownIdRows) {

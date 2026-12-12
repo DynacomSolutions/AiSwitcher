@@ -34,7 +34,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
                 (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) AS tokens
          FROM gateway_usage u
          LEFT JOIN gateway_apps a ON a.name = u.app
-         WHERE (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
+         WHERE u.historical_active AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
                 OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
            AND COALESCE(NULLIF(trim(u.project), ''), NULLIF(trim(a.default_project), ''), '') = ''
        ), buckets AS (
@@ -103,7 +103,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
         SELECT provider, COALESCE(NULLIF(trim(model), ''), '') AS model, count(*) AS requests,
                COALESCE(sum(input_tokens + output_tokens), 0) AS tokens
         FROM gateway_usage
-        WHERE est_cost_usd IS NULL AND (input_tokens + output_tokens) > 0
+        WHERE historical_active AND est_cost_usd IS NULL AND (input_tokens + output_tokens) > 0
         GROUP BY 1, 2 ORDER BY tokens DESC, requests DESC, provider, model LIMIT ${UNPRICED_MAX_MODELS}`) as Array<Record<string, unknown>>;
     });
   } catch {

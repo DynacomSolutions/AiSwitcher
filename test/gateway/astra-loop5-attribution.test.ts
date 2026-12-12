@@ -141,11 +141,11 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
       }
       if (text.includes("INSERT INTO gateway_usage ")) {
         expect(text).toContain("DO UPDATE SET");
-        // The upsert may only ever change the project, and only a blank one.
-        expect(text).toContain("project = EXCLUDED.project");
+        // A replay may reactivate a row and fill a blank project.
+        expect(text).toContain("THEN EXCLUDED.project ELSE gateway_usage.project END");
         expect(text).not.toMatch(/input_tokens\s*=\s*EXCLUDED/);
         expect(text).not.toMatch(/est_cost_usd\s*=\s*EXCLUDED/);
-        expect(text).toContain("COALESCE(NULLIF(trim(gateway_usage.project), ''), '') = ''");
+        expect(text).toContain("COALESCE(trim(gateway_usage.project), '') = ''");
         expect(text).toContain("NULLIF(trim(EXCLUDED.project), '') IS NOT NULL");
         const out: Array<{ ts: Date; inserted: boolean }> = [];
         for (const r of values[0] as Array<{ historical_key: string; project: string | null; ts: string; input_tokens: number }>) {
@@ -372,6 +372,12 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
   test("the reconcile pass reads unpriced Codex days for the selected Bedrock names", async () => {
     const { sql, texts } = mockSql((text) => {
       if (text.includes("max(h.generation) AS generation")) return [{ source: "host-snapshot-daily", generation: new Date("2026-11-10T00:00:00Z") }];
+      if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+      if (text.includes("SELECT h.source, h.generation, h.provider")) return [{
+        source: "host-snapshot-daily", generation: "2026-11-10T00:00:00Z", provider: "bedrock", identity: "acme-bedrock",
+        day: "2026-10-09", model: null, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        messages: 0, est_cost_usd: 0, first_day: "2026-10-09", last_day: "2026-10-09", zone: "UTC", imported_at: "2026-11-10T00:00:00Z",
+      }];
       return [];
     });
     await ingestHistoricalUsageBatch(sql, {});

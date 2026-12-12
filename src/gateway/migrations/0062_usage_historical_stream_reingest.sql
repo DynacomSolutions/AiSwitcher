@@ -9,9 +9,7 @@ DELETE FROM gateway_usage_historical_file_state
 WHERE status IN ('file_too_large', 'too_many_parts')
    OR error IN ('file_too_large', 'too_many_parts');
 
--- 2. Reset unattributed claude/codex historical transcript files so full-transcript tool_use
---    project tracking can attribute org-root sessions, and clear their unattributed tr: rows
---    so ON CONFLICT DO NOTHING does not block the newly attributed inserts.
+-- 2. Reset the scan state for unattributed files. The importer can fill blank projects on existing rows.
 WITH unattributed_files AS (
   SELECT s.file_id, f.tool, f.identity, f.session_id
   FROM gateway_usage_historical_file_state s
@@ -21,16 +19,6 @@ WITH unattributed_files AS (
     AND s.error IS NULL
     AND COALESCE(s.project, '') = ''
     AND s.events_ingested > 0
-),
-deleted_rows AS (
-  DELETE FROM gateway_usage g
-  USING unattributed_files u
-  WHERE g.app = 'historical-ingest'
-    AND g.provider = u.tool
-    AND g.identity = u.identity
-    AND g.session_key = u.session_id
-    AND starts_with(g.historical_key, 'tr:' || u.tool || ':' || u.identity || ':' || u.session_id || ':')
-    AND COALESCE(g.project, '') = ''
 )
 DELETE FROM gateway_usage_historical_file_state s
 USING unattributed_files u

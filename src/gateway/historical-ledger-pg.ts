@@ -1,0 +1,250 @@
+import type { SQL } from "bun";
+import { HISTORICAL_INGEST_APP, canonicalGatewayProvider, type HistoricalUsageEvent } from "./historical-ingest.ts";
+import type { UsageHistoryStored } from "./types.ts";
+
+export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
+
+export async function rewindProjectsState(tx: SQL, minTs: string): Promise<void> {
+  // Touch the cursor even when the date stays the same. A rollup may already be reading that day.
+  await tx`
+    UPDATE gateway_usage_projects_state s
+    SET rolled_through = LEAST(s.rolled_through, (${minTs}::timestamptz AT TIME ZONE s.zone)::date),
+        complete = s.complete AND s.rolled_through <= (${minTs}::timestamptz AT TIME ZONE s.zone)::date`;
+}
+
+async function rewindHistoricalRepair(tx: SQL, minTs: string): Promise<void> {
+  await rewindProjectsState(tx, minTs);
+  // These are derived statistics. Re-evaluate the affected days without losing attribution decisions.
+  await tx`
+    UPDATE gateway_usage_project_recovery_state
+    SET done_through = (${minTs}::timestamptz AT TIME ZONE 'UTC')::date,
+        resume_provider = NULL, resume_identity = NULL, resume_session = NULL
+    WHERE id = 1 AND done_through >= (${minTs}::timestamptz AT TIME ZONE 'UTC')::date`;
+}
+
+type Projection = {
+  ts: Date;
+  stamp: string;
+  historical_key: string;
+  provider: string;
+  identity: string;
+  model: string | null;
+  client: string | null;
+  session_key: string | null;
+  project: string | null;
+  input_tokens: string;
+  output_tokens: string;
+  cache_read_tokens: string;
+  cache_write_tokens: string;
+  est_cost_usd: number | null;
+  historical_active: boolean;
+  edited: boolean;
+};
+
+const accountKey = (provider: string, identity: string) => JSON.stringify([provider, identity]);
+const eventKey = (ts: Date | string, key: string) => JSON.stringify([new Date(ts).toISOString(), key]);
+
+function hasUsage(row: UsageHistoryStored): boolean {
+  return row.inputTokens > 0 || row.outputTokens > 0 || row.cacheReadTokens > 0 || row.cacheWriteTokens > 0 || row.estCostUsd > 0;
+}
+
+type Coverage = {
+  daily: Map<string, Set<string | null>>;
+  modelSpans: Map<string | null, Array<{ first: string; last: string }>>;
+};
+
+function covers(source: Coverage, row: Projection): boolean {
+  // The key carries the snapshot's local day, which can differ from the ledger's UTC day.
+  const prefix = row.historical_key.startsWith("hh:daily:") ? "hh:daily:" :
+    row.historical_key.startsWith("hh:models:") ? "hh:models:" : "hh:";
+  const account = `${prefix}${row.provider}:${row.identity}:`;
+  if (!row.historical_key.startsWith(account)) return false;
+  const day = row.historical_key.slice(account.length).split(":", 1)[0]!;
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(day)) return false;
+  const daily = source.daily.get(day);
+  if (prefix !== "hh:models:" && daily && (daily.has(null) || daily.has(row.model))) return true;
+  return source.modelSpans.get(row.model)?.some(({ first, last }) => day >= first && day <= last) ?? false;
+}
+
+async function compressedRanges(tx: SQL): Promise<Array<{ start: number; end: number }>> {
+  const [catalogue] = await tx`SELECT to_regclass('timescaledb_information.chunks') IS NOT NULL AS present`;
+  if (catalogue?.present !== true) return [];
+  const rows = await tx`
+    SELECT c.range_start, c.range_end FROM timescaledb_information.chunks c
+    WHERE c.is_compressed AND format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = to_regclass('gateway_usage')`;
+  return rows.map((r: { range_start: Date; range_end: Date }) => ({
+    start: new Date(r.range_start).getTime(), end: new Date(r.range_end).getTime(),
+  }));
+}
+
+function editedAttribution(row: Projection): boolean {
+  const suffix = row.historical_key.match(/:p:([^:]+)$/u)?.[1] ?? null;
+  return row.edited || row.session_key !== null || (row.project || null) !== suffix;
+}
+
+function equalProjection(row: Projection, event: HistoricalUsageEvent): boolean {
+  return row.historical_active && row.model === event.model && row.client === event.client &&
+    row.project === event.project && row.session_key === event.sessionKey &&
+    row.input_tokens === String(event.inputTokens) && row.output_tokens === String(event.outputTokens) &&
+    row.cache_read_tokens === String(event.cacheReadTokens) && row.cache_write_tokens === String(event.cacheWriteTokens) &&
+    row.est_cost_usd === event.estCostUsd;
+}
+
+interface RepairInput {
+  source: string;
+  generation: Date | string;
+  watermark: string;
+  bedrockRegistryFingerprint: string;
+  zone: string;
+}
+
+export async function publishHistoricalRepair(
+  tx: SQL,
+  inputs: readonly RepairInput[],
+  source: readonly UsageHistoryStored[],
+  events: readonly HistoricalUsageEvent[],
+  version: number,
+): Promise<{ inserted: number; minTs: string | null; blockedAccounts: number }> {
+  const accounts = new Map<string, Coverage>();
+  for (const row of source) {
+    const provider = canonicalGatewayProvider(row.provider);
+    if (!provider) continue;
+    const key = accountKey(provider, row.identity);
+    const group = accounts.get(key) ?? { daily: new Map(), modelSpans: new Map() };
+    accounts.set(key, group);
+    if (!hasUsage(row)) continue;
+    if (row.source === "host-snapshot-daily" && row.day) {
+      const models = group.daily.get(row.day) ?? new Set<string | null>();
+      models.add(row.model);
+      group.daily.set(row.day, models);
+    } else if (row.source === "host-snapshot-models" && row.firstDay && row.lastDay) {
+      const spans = group.modelSpans.get(row.model) ?? [];
+      spans.push({ first: row.firstDay, last: row.lastDay });
+      group.modelSpans.set(row.model, spans);
+    }
+  }
+  if (accounts.size === 0) return { inserted: 0, minTs: null, blockedAccounts: 0 };
+  const ranges = await compressedRanges(tx);
+  const inCompressedRange = (ts: Date | string) => {
+    const ms = new Date(ts).getTime();
+    return ranges.some(({ start, end }) => ms >= start && ms < end);
+  };
+  const existing = (await tx`
+    SELECT g.ts, g.ts::text AS stamp, g.historical_key, g.provider, g.identity, g.model, g.client, g.session_key, g.project,
+      g.input_tokens::text, g.output_tokens::text, g.cache_read_tokens::text, g.cache_write_tokens::text, g.est_cost_usd,
+      g.historical_active, EXISTS (
+        SELECT 1 FROM gateway_usage_historical_audit a
+        WHERE a.table_name = 'gateway_usage' AND a.repair_id IS NULL AND a.ts = g.ts AND a.historical_key = g.historical_key
+      ) AS edited
+    FROM gateway_usage g
+    WHERE g.app = ${HISTORICAL_INGEST_APP} AND g.historical_key LIKE 'hh:%'`) as Projection[];
+  const byEvent = new Map<string, Projection>();
+  const blocked = new Set<string>();
+  for (const row of existing) {
+    const key = accountKey(row.provider, row.identity);
+    const data = accounts.get(key);
+    if (!data) {
+      if (row.historical_active) blocked.add(key);
+      continue;
+    }
+    if (editedAttribution(row) || inCompressedRange(row.ts) || (row.historical_active && !covers(data, row))) blocked.add(key);
+    byEvent.set(eventKey(row.ts, row.historical_key), row);
+  }
+
+  for (const e of events) {
+    if (inCompressedRange(e.ts)) blocked.add(accountKey(e.provider, e.identity));
+  }
+  const next = new Map<string, HistoricalUsageEvent>();
+  for (const e of events) {
+    const key = accountKey(e.provider, e.identity);
+    if (blocked.has(key)) continue;
+    const id = eventKey(e.ts, e.historicalKey);
+    if (next.has(id)) throw new Error("duplicate host-history projection key");
+    next.set(id, e);
+  }
+  const retire = existing.filter((row) => {
+    const key = accountKey(row.provider, row.identity);
+    return row.historical_active && accounts.has(key) && !blocked.has(key) &&
+      !next.has(eventKey(row.ts, row.historical_key));
+  });
+  const changed: HistoricalUsageEvent[] = [];
+  for (const [id, event] of next) {
+    const row = byEvent.get(id);
+    if (!row || !equalProjection(row, event)) changed.push(event);
+  }
+  if (changed.length === 0 && retire.length === 0) return { inserted: 0, minTs: null, blockedAccounts: blocked.size };
+
+  const [revision] = await tx`
+    INSERT INTO gateway_usage_history_repairs (reconcile_version, inputs)
+    VALUES (${version}, ${JSON.stringify(inputs)}::text::jsonb) RETURNING id::text`;
+  await tx`SELECT set_config('ais.history_repair_id', ${revision!.id}, true)`;
+
+  for (let i = 0; i < retire.length; i += 500) {
+    const keys = retire.slice(i, i + 500).map((r) => ({ ts: r.stamp, historical_key: r.historical_key }));
+    await tx`
+      UPDATE gateway_usage g SET historical_active = false
+      FROM jsonb_to_recordset(${JSON.stringify(keys)}::text::jsonb) AS k(ts timestamptz, historical_key text)
+      WHERE g.ts = k.ts AND g.historical_key = k.historical_key`;
+  }
+
+  for (let i = 0; i < changed.length; i += 500) {
+    const rows = changed.slice(i, i + 500).map((e) => ({
+      ts: e.ts, app: HISTORICAL_INGEST_APP, provider: e.provider, identity: e.identity, model: e.model,
+      input_tokens: e.inputTokens, output_tokens: e.outputTokens, cache_read_tokens: e.cacheReadTokens,
+      cache_write_tokens: e.cacheWriteTokens, est_cost_usd: e.estCostUsd, status: "ok", http_status: 200,
+      latency_ms: 0, streamed: false, session_key: e.sessionKey, client: e.client, project: e.project,
+      route_kind: "model", historical_key: e.historicalKey, historical_active: true,
+    }));
+    const applied = await tx`
+      INSERT INTO gateway_usage ${tx(rows)}
+      ON CONFLICT (ts, historical_key) WHERE historical_key IS NOT NULL DO UPDATE SET
+        model = EXCLUDED.model, client = EXCLUDED.client, project = EXCLUDED.project, session_key = EXCLUDED.session_key,
+        input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens, cache_read_tokens = EXCLUDED.cache_read_tokens,
+        cache_write_tokens = EXCLUDED.cache_write_tokens, est_cost_usd = EXCLUDED.est_cost_usd, historical_active = true
+      WHERE gateway_usage.app = EXCLUDED.app AND gateway_usage.provider = EXCLUDED.provider AND gateway_usage.identity = EXCLUDED.identity
+      RETURNING ts`;
+    if (applied.length !== rows.length) throw new Error("host-history projection key belongs to a different ledger row");
+  }
+
+  const minTs = [...retire.map((r) => r.ts.toISOString()), ...changed.map((e) => e.ts)].sort()[0]!;
+  await rewindHistoricalRepair(tx, minTs);
+  return { inserted: changed.length, minTs, blockedAccounts: blocked.size };
+}
+
+/** Undo the latest applied repair and pause automatic publication. A later edit aborts the whole rollback. */
+export async function rollbackHistoricalRepair(sql: SQL): Promise<{ revision: string; minTs: string } | null> {
+  return sql.begin(async (tx) => {
+    await tx`SET LOCAL TIME ZONE 'UTC'`;
+    await tx`SET LOCAL statement_timeout = '20s'`;
+    await tx`SET LOCAL lock_timeout = '5s'`;
+    await tx`SELECT pg_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY})`;
+    const [repair] = await tx`SELECT id::text FROM gateway_usage_history_repairs WHERE reverted_at IS NULL ORDER BY id DESC LIMIT 1`;
+    if (!repair) return null;
+    const id = repair.id as string;
+    await tx`SELECT set_config('ais.history_repair_id', ${id}, true)`;
+    const [result] = await tx`
+      WITH changes AS MATERIALIZED (
+        SELECT ts, historical_key, old_row, new_row FROM gateway_usage_historical_audit WHERE repair_id = ${id}::bigint
+      ), restored AS (
+        UPDATE gateway_usage g SET historical_active = COALESCE(p.historical_active, false),
+          model = CASE WHEN c.old_row IS NULL THEN g.model ELSE p.model END,
+          client = CASE WHEN c.old_row IS NULL THEN g.client ELSE p.client END,
+          project = CASE WHEN c.old_row IS NULL THEN g.project ELSE p.project END,
+          session_key = CASE WHEN c.old_row IS NULL THEN g.session_key ELSE p.session_key END,
+          input_tokens = COALESCE(p.input_tokens, g.input_tokens), output_tokens = COALESCE(p.output_tokens, g.output_tokens),
+          cache_read_tokens = COALESCE(p.cache_read_tokens, g.cache_read_tokens), cache_write_tokens = COALESCE(p.cache_write_tokens, g.cache_write_tokens),
+          est_cost_usd = CASE WHEN c.old_row IS NULL THEN g.est_cost_usd ELSE p.est_cost_usd END
+        FROM changes c CROSS JOIN LATERAL jsonb_populate_record(NULL::gateway_usage, c.old_row) p
+        WHERE g.ts = c.ts AND g.historical_key = c.historical_key AND to_jsonb(g) = c.new_row
+        RETURNING g.ts
+      )
+      SELECT (SELECT count(*) FROM changes)::int AS expected, count(*)::int AS restored, min(ts) AS min_ts FROM restored`;
+    if (!result?.min_ts || result.expected !== result.restored) throw new Error("historical repair rollback conflicts with a later ledger edit");
+    const minTs = new Date(result.min_ts).toISOString();
+    await tx`UPDATE gateway_usage_history_repairs SET reverted_at = now() WHERE id = ${id}::bigint`;
+    await tx`UPDATE gateway_usage_history_repair_control SET paused = true WHERE id = 1`;
+    await tx`DELETE FROM gateway_usage_historical_history_state`;
+    await rewindHistoricalRepair(tx, minTs);
+    return { revision: id, minTs };
+  });
+}

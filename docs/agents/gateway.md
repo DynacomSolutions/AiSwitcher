@@ -57,9 +57,9 @@ sources. Never add them together:
 
 Every row carries a `generation` (the snapshot's `aggregateGeneratedAt`), the
 first and last day of its host result, and the `zone` that buckets the days. A
-reader uses the days to trim the overlap with the ledger. Importing the same
-generation again replaces exactly its own rows. A newer snapshot adds a new
-generation. Nothing is ever deleted. `GET /usage/history` needs `source`, reads
+reader uses the days to trim the overlap with the ledger. Reimporting a generation
+updates only supplied keys. The audit table keeps each changed row's previous values.
+An identical reimport adds no audit row. A newer snapshot adds a generation. `GET /usage/history` needs `source`, reads
 the `latest` generation by default (`generation=<ISO instant>` for another), and
 treats `since` and `until` as inclusive days (YYYY-MM-DD). The command reads back
 only the sources and the generation it imported. It prints host cost against
@@ -3035,7 +3035,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
 - *Astra loop 6, part 2: historical project recovery (12 Dec 2026).* `src/gateway/project-recovery-pg.ts` labels BLANK historical `tr:` rows from evidence that is already stored (decisions in `project-recovery.ts`, pure and tested without a database). Account and tool isolation: the unit is one session of one UTC day, named by the row's OWN key. The key must be `tr:<provider>:<identity>:<session>:...` with the row's own provider and identity (`claude`, `codex`, `kimi`, `gemini`, `subq`; Pi and every other shape are skipped and shown as `unsupported_key`), and a row with no `session_key` gets it from that key only when the archive holds the session for the same provider and identity (a keyless row without that proof is `no_session_key`). Evidence is loaded for that provider and identity only: session records (identity derived from their place, as the column is NULL in production), their paths, the transcript archive (`tool`, `identity`, `session_id`) and LIVE ledger rows near the day. The recovered and the historical ledger are never evidence. A label is applied only when ALL of the session's own evidence names ONE repository (two labels: `ambiguous_evidence`). The parent session (`parent_ref`, same identity) can only contradict: a parent that names another repository makes the session ambiguous, and a parent alone gives nothing (`parent_uncorroborated`). A folder resolves through the repository layout or an exact `<org>/<repo>` pair of a known label; the learned-folder lookup and the former "one owner has a repository of this name" tier are removed, so a folder name alone never gives a label. Writes: only the `project` of blank, billable, `app = 'historical-ingest'` rows (and a missing `session_key` that the row's own key proves). Every written row is in `gateway_usage_project_recovery_rows` (key, label, version, whether it filled the session key). Later passes re-evaluate only rows whose project still equals that label: new evidence moves them, ambiguity gives them back, and a label that someone changed since is never touched (its provenance row is dropped). `rollbackRecoveredProjects` gives back only those rows, in bounded batches. Bounds: a pass reads at most `PROJECT_RECOVERY_MAX_SESSIONS` session-days, a dense day continues from a keyset (`resume_*` in `gateway_usage_project_recovery_state`), there is a transaction time budget, and a statement timeout rolls the pass back, halves `work_budget` and retries (default 3 attempts, down to one session; a session that still times out is marked `timed_out` and skipped for an hour). All reads use ts bounds (chunk exclusion) and all writes are batch statements. A day in a compressed TimescaleDB chunk (`timescaledb_information.chunks`) is counted (`compressed_chunk`) and never changed, because an update would decompress it; the repository sets no compression policy, so a deployment that adds one gets those days recovered only after they are decompressed (the sweep then finds them). After the cursor catches up the pass reads the last 2 days again and sweeps old days in windows (every 5 minutes) for late evidence. A change rewinds the roll-up from the earliest changed row. Statistics (`gateway_usage_project_recovery_stats`) are recomputed from the ledger for a whole day each time (never accumulated): every blank or recovered `tr:`/`hh:` row of the day is in exactly one category, with `rows`, `unpriced_rows`, `tokens` and priced cost, and `nonbillable` and `host_history_only` (`hh:` rows have no session and no project, so they stay unassigned) are rows of their own. Diagnostics return `projectRecovery` with `byMonthProviderCategory` (sessionDays, rows, unpricedRows, nonbillableRows, tokens, estCostUsd), `compression` and `reconciliation` (statistics against a live recount, by month). Migration `0074`. Limits: no live data was changed or checked in this change; the TimescaleDB test runs only where the extension and compression exist (CI image), and the compression branch was proven against a fake catalogue locally. Tests: `test/gateway/project-recovery.test.ts`, `test/gateway/project-recovery-pg.test.ts` (PostgreSQL).
 - *Historical ingest repair (task 23.548).* Bedrock project attribution requires an exact identity or an unambiguous alias from the Bedrock registry.
   Evidence for an identity and day can match one host-history identity. The 5% token tolerance still applies.
-  Reconcile version 11 replaces the historical snapshot rows in one transaction and queues their days for the existing project rollup.
+  Reconcile version 13 records changes to the host projection in one transaction. See "Historical ledger revisions".
   Both archive importers count raw UTF-8 bytes per JSONL record. Migration `0072` records oversized lines as `partial` with their count and attempted limit.
   A partial read adds no ledger rows because a skipped record can change later event keys and context.
   Rows that finished before `0072` hold `line_limit_bytes=0`. Each such row (not `post_cutoff`) whose file is larger than the limit gets one bounded recheck in both importers. The recheck stores the limit, so it never repeats. Earlier rows stay and re-inserts use the same keys.
@@ -3241,6 +3241,31 @@ cwd, project, model, times, message count, parent). It is off by default.
 Agent pods write transcripts under the identities root on their node. The transcript shipper copies each transcript to the HoardDB object store.
 The console reads the archive from the object store and the `ais_transcript_*` index tables (migrations `0025_transcripts`, `0026_transcript_encryption`).
 The session store uses `ais_session_*` tables. Both stores use age encryption for their parts. HoardDB keeps all transcript data and ledger rows.
+
+### Historical ledger revisions
+
+Migration `0076` keeps historical usage rows and their original values.
+Reconcile version 13 records before and after images in `gateway_usage_historical_audit`.
+The ledger keeps superseded `hh:` rows with `historical_active = false`.
+Current project rollups and diagnostics count only active rows.
+Live usage rollups already exclude the historical ingest app.
+
+- A repair needs source coverage of every active row for the provider and identity.
+  A daily snapshot must cover the old local day. A model snapshot must cover the model and date span.
+- Accounts with missing coverage, detected operator edits or compressed ledger chunks keep their current rows.
+  Check `blocked_accounts` in `gateway_usage_historical_history_state`.
+- An empty input keeps the current projection. Mixed snapshot zones or a registry read failure stop publication.
+  A failed transaction keeps the previous projection and input watermark.
+- After validating a repair, inspect `gateway_usage_history_repairs` and the audit rows for its `repair_id`.
+  From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
+  It fails atomically if a ledger row changed later. It pauses further publication until `gateway_usage_history_repair_control.paused` is cleared.
+- The audit also keeps corrected snapshot values, project recovery provenance, and changes to archive attribution.
+  The source objects and index generations stay in their archives. Scan watermarks and aggregate statistics can be rebuilt.
+- Migration `0076` pauses publication on databases with existing host history.
+  Clear `paused` after old readers have drained. Those readers lack the active-row filter.
+  The delete guard prevents the previous reconciler from deleting a historical projection.
+- A snapshot provides no completion manifest. Coverage checks can detect missing keys and spans, but cannot identify incomplete values under a present key.
+  The audit starts at this migration and cannot recover pre-existing deletions or overwritten values.
 
 ### Kimi usage restore, 2 to 6 December 2026
 
