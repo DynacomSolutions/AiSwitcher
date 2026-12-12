@@ -300,7 +300,33 @@ describe("item 4: attribution diagnostics", () => {
     expect((await readProjectsDiagnostics(sql)).historyPublication).toEqual({
       paused: true, requiredVersion: HISTORICAL_HISTORY_RECONCILE_VERSION,
       snapshotSources: 3, staleSources: 3, missingSources: 1, blockedAccounts: 2,
+      coverage: { activeRows: 0, uncoveredRows: 0, uncoveredAccounts: 0, snapshotZones: 0, bedrockEvidence: null },
     });
+  });
+
+  test("paused coverage checks the latest account, local day and model without changing the ledger", async () => {
+    const generation = "2026-09-10T00:00:00Z";
+    const { sql, texts } = mockSql(text => {
+      if (text.includes("SELECT paused")) return [{ paused: true }];
+      if (text.includes("SELECT h.source, h.generation")) return [{
+        source: "host-snapshot-daily", provider: "aws-bedrock", identity: "fixture-a", generation, imported_at: generation,
+        input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, est_cost_usd: 5,
+        day: "2026-09-09", zone: "UTC", model: "model-a",
+      }];
+      if (text.includes("SELECT identity, to_char(ts AT TIME ZONE")) return [
+        { identity: "fixture-a", day: "2026-09-09", project: "fixture-org/widget", tokens: 100 },
+      ];
+      if (text.includes("SELECT historical_key, provider")) return [
+        ["fixture-a", "2026-09-09", "model-a"], ["fixture-b", "2026-09-09", "model-a"],
+        ["fixture-a", "2026-09-10", "model-a"], ["fixture-a", "2026-09-09", "model-b"],
+      ].map(([identity, day, model]) => ({ identity, model, provider: "bedrock", project: null, historical_key: `hh:bedrock:${identity}:${day}` }));
+      return [];
+    });
+    const publication = (await readProjectsDiagnostics(sql)).historyPublication;
+    expect(publication?.coverage).toEqual({ activeRows: 4, uncoveredRows: 3, uncoveredAccounts: 2, snapshotZones: 1,
+      bedrockEvidence: { pricedAccountDays: 1, matchedAccountDays: 1 } });
+    expect(JSON.stringify(publication)).not.toContain("fixture-");
+    expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
   });
 
   test("a failed publication check leaves the rest of the report available", async () => {

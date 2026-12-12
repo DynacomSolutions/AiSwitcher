@@ -312,7 +312,9 @@ if (!url && process.env.CI && !optOut) {
       expect(await rollbackHistoricalRepair(db)).toMatchObject({ revision: "2" });
       expect(await state()).toEqual(publishedState);
       expect<unknown>(await db`SELECT paused FROM gateway_usage_history_repair_control`).toEqual([{ paused: true }]);
-      expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({ paused: true, staleSources: 1 });
+      expect((await readProjectsDiagnostics(db)).historyPublication).toMatchObject({
+        paused: true, staleSources: 1, coverage: { activeRows: 1, uncoveredRows: 0, uncoveredAccounts: 0, snapshotZones: 1 },
+      });
       expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_active`).toEqual([{ est_cost_usd: 1.125 }]);
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
       expect(await rollbackHistoricalRepair(db)).toMatchObject({ revision: "1" });

@@ -37,7 +37,7 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 import {
   ArchiveRepairDeferred, authoriseHistoricalWriter, fenceHistoricalPublication,
   HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
-  publishHistoricalRepair, rewindProjectsState, startHistoricalRepair, type ArchiveRepair,
+  inspectSnapshotCoverage, publishHistoricalRepair, rewindProjectsState, startHistoricalRepair, type ArchiveRepair,
 } from "./historical-ledger-pg.ts";
 export { readHistoricalBedrockIdentities } from "./historical-bedrock-identities.ts";
 export { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
@@ -624,6 +624,56 @@ const stale = (inputs: Awaited<ReturnType<typeof readInputs>>, done: Awaited<Ret
       Number(row.reconcile_version) < HISTORICAL_HISTORY_RECONCILE_VERSION || row.input_watermark !== input.watermark || row.blocked_accounts > 0;
   });
 
+async function readLatestHistory(tx: SQL): Promise<UsageHistoryStored[]> {
+  const historyRows = (await tx`
+    SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
+      h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
+      to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
+    FROM gateway_usage_history h
+    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+      AND h.generation = (SELECT max(m.generation) FROM gateway_usage_history m WHERE m.source = h.source)`) as Record<string, unknown>[];
+
+  return historyRows.map((r) => ({
+    source: String(r.source),
+    generation: toIso(r.generation as Date | string),
+    provider: String(r.provider),
+    identity: String(r.identity),
+    day: r.day === null || r.day === undefined ? null : String(r.day),
+    model: r.model === null || r.model === undefined ? null : String(r.model),
+    inputTokens: Number(r.input_tokens),
+    outputTokens: Number(r.output_tokens),
+    cacheReadTokens: Number(r.cache_read_tokens),
+    cacheWriteTokens: Number(r.cache_write_tokens),
+    messages: Number(r.messages),
+    estCostUsd: Number(r.est_cost_usd),
+    firstDay: r.first_day === null || r.first_day === undefined ? null : String(r.first_day),
+    lastDay: r.last_day === null || r.last_day === undefined ? null : String(r.last_day),
+    zone: String(r.zone),
+    importedAt: toIso(r.imported_at as Date | string),
+  }));
+}
+
+/** Count exact account/day evidence without assuming registry aliases or publishing a candidate. */
+async function pausedCoverage(tx: SQL) {
+  const source = await readLatestHistory(tx);
+  const coverage = await inspectSnapshotCoverage(tx, source);
+  if (coverage.snapshotZones !== 1) return { ...coverage, bedrockEvidence: null };
+  const daily = source.filter(row => row.source === "host-snapshot-daily" && canonicalGatewayProvider(row.provider) === "bedrock");
+  const names = [...new Set(daily.map(row => row.identity))];
+  const unpricedProjectDays = await loadUnpricedProjectDays(tx, source[0]!.zone || "UTC", names);
+  // Compare raw daily balances only. The publisher separately applies cutoffs, aliases and transcript debits.
+  const projected = extractHistoricalHistoryEvents(daily, new Map(), { unpricedProjectDays });
+  const accountDays = new Set<string>();
+  const withEvidence = new Set<string>();
+  for (const event of projected) {
+    if (!(Number(event.estCostUsd) > 0)) continue;
+    const key = JSON.stringify([event.identity, event.ts.slice(0, 10)]);
+    accountDays.add(key);
+    if (event.project) withEvidence.add(key);
+  }
+  return { ...coverage, bedrockEvidence: { pricedAccountDays: accountDays.size, matchedAccountDays: withEvidence.size } };
+}
+
 /** Check the same stored inputs as the publisher. Never read registries or expose their fingerprints. */
 export async function readHistoryPublication(tx: SQL) {
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
@@ -635,6 +685,7 @@ export async function readHistoryPublication(tx: SQL) {
     snapshotSources: inputs.length,
     staleSources: inputs.filter(input => stale([input], state)).length,
     missingSources: state.filter(row => !inputs.some(input => input.source === row.source)).length,
+    ...(control?.paused === true ? { coverage: await pausedCoverage(tx) } : {}),
     // Each source records the same batch count.
     blockedAccounts: Math.max(0, ...state.map(row => Number(row.blocked_accounts))),
   };
@@ -683,33 +734,7 @@ async function reconcileHistoryInTx(
   };
   const registryChanged = inputs.some((r) => fingerprintFor(r.source) !== (previousFingerprints.get(r.source) ?? ""));
   if (!archive && !stale(inputs, current) && !registryChanged) return EMPTY_RECONCILE;
-  const historyRows = (await tx`
-    SELECT h.source, h.generation, h.provider, h.identity, to_char(h.day, 'YYYY-MM-DD') AS day, h.model,
-      h.input_tokens, h.output_tokens, h.cache_read_tokens, h.cache_write_tokens, h.messages, h.est_cost_usd,
-      to_char(h.first_day, 'YYYY-MM-DD') AS first_day, to_char(h.last_day, 'YYYY-MM-DD') AS last_day, h.zone, h.imported_at
-    FROM gateway_usage_history h
-    WHERE h.source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-      AND h.generation = (SELECT max(m.generation) FROM gateway_usage_history m WHERE m.source = h.source)`) as Record<string, unknown>[];
-
-  const mapped: UsageHistoryStored[] = historyRows.map((r) => ({
-    source: String(r.source),
-    generation: toIso(r.generation as Date | string),
-    provider: String(r.provider),
-    identity: String(r.identity),
-    day: r.day === null || r.day === undefined ? null : String(r.day),
-    model: r.model === null || r.model === undefined ? null : String(r.model),
-    inputTokens: Number(r.input_tokens),
-    outputTokens: Number(r.output_tokens),
-    cacheReadTokens: Number(r.cache_read_tokens),
-    cacheWriteTokens: Number(r.cache_write_tokens),
-    messages: Number(r.messages),
-    estCostUsd: Number(r.est_cost_usd),
-    firstDay: r.first_day === null || r.first_day === undefined ? null : String(r.first_day),
-    lastDay: r.last_day === null || r.last_day === undefined ? null : String(r.last_day),
-    zone: String(r.zone),
-    importedAt: toIso(r.imported_at as Date | string),
-  }));
-
+  const mapped = await readLatestHistory(tx);
   const zones = new Set(mapped.map((r) => r.zone || "UTC"));
   if (zones.size !== 1) throw new Error("host-history reconciliation needs one snapshot time zone");
   const historyZone = mapped[0]!.zone || "UTC";

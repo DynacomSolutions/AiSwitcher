@@ -75,7 +75,9 @@ function snapshotKey(key: string, provider: string, identity: string) {
   return parts ? { prefix, day: parts[1]!, suffix: parts[2] ?? "" } : null;
 }
 
-function covers(source: Coverage, row: Projection): boolean {
+type CoverageRow = Pick<Projection, "historical_key" | "provider" | "identity" | "model" | "project">;
+
+function covers(source: Coverage, row: CoverageRow): boolean {
   const key = snapshotKey(row.historical_key, row.provider, row.identity);
   if (!key) return false;
   const { prefix, day, suffix } = key;
@@ -181,14 +183,7 @@ export class ArchiveRepairDeferred extends Error {
   }
 }
 
-export async function publishHistoricalRepair(
-  tx: SQL,
-  inputs: readonly RepairInput[],
-  source: readonly UsageHistoryStored[],
-  events: readonly HistoricalUsageEvent[],
-  version: number,
-  archive?: ArchiveRepair & { projectBeforeActivation: () => Promise<HistoricalUsageEvent[]> },
-): Promise<{ inserted: number; minTs: string | null; blockedAccounts: number }> {
+function snapshotCoverage(source: readonly UsageHistoryStored[]): Map<string, Coverage> {
   const accounts = new Map<string, Coverage>();
   for (const row of source) {
     const provider = canonicalGatewayProvider(row.provider);
@@ -207,6 +202,40 @@ export async function publishHistoricalRepair(
       group.modelSpans.set(row.model, spans);
     }
   }
+  return accounts;
+}
+
+/** Read only the active projection. A matching key proves source coverage, not balance or registry continuity. */
+export async function inspectSnapshotCoverage(tx: SQL, source: readonly UsageHistoryStored[]) {
+  const accounts = snapshotCoverage(source);
+  const rows = (await tx`
+    SELECT historical_key, provider, identity, model, project
+    FROM gateway_usage
+    WHERE historical_active AND app = ${HISTORICAL_INGEST_APP} AND historical_key LIKE 'hh:%'`) as CoverageRow[];
+  const missing = new Set<string>();
+  let uncoveredRows = 0;
+  for (const row of rows) {
+    const key = accountKey(row.provider, row.identity);
+    const account = accounts.get(key);
+    if (account && covers(account, row)) continue;
+    missing.add(key);
+    uncoveredRows++;
+  }
+  return {
+    activeRows: rows.length, uncoveredRows, uncoveredAccounts: missing.size,
+    snapshotZones: new Set(source.map(row => row.zone || "UTC")).size,
+  };
+}
+
+export async function publishHistoricalRepair(
+  tx: SQL,
+  inputs: readonly RepairInput[],
+  source: readonly UsageHistoryStored[],
+  events: readonly HistoricalUsageEvent[],
+  version: number,
+  archive?: ArchiveRepair & { projectBeforeActivation: () => Promise<HistoricalUsageEvent[]> },
+): Promise<{ inserted: number; minTs: string | null; blockedAccounts: number }> {
+  const accounts = snapshotCoverage(source);
   if (accounts.size === 0 && !archive) return { inserted: 0, minTs: null, blockedAccounts: 0 };
   const ranges = await compressedRanges(tx);
   const inCompressedRange = (ts: Date | string) => {

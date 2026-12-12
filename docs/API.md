@@ -1557,6 +1557,9 @@ object is missing or damaged, or a part failed its length or SHA-256 check (the 
   `historyPublication` reports `paused`, `requiredVersion`, `snapshotSources`, `staleSources`, `missingSources` and `blockedAccounts`.
   Stale inputs have no matching published generation, version or watermark, or have blocked accounts.
   Missing sources have published state but no stored input. The batch count includes each blocked account once.
+  During a pause, `coverage` reports active historical snapshot rows, uncovered rows and accounts, and the number of snapshot time zones.
+  With one zone, `coverage.bedrockEvidence` counts priced Bedrock account days and those with a matching direct Codex project split.
+  This comparison uses raw daily snapshots before registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
 - `PATCH /apps/:name/default-project` (gateway admin) and `PATCH /api/gateway/apps/:name/default-project` (console, needs `X-AIS-Console: 1`):
   body `{ "defaultProject": "org/repo" | null }`. It changes only `default_project`, also on a revoked app (the state stays `revoked`),
