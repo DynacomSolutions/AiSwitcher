@@ -97,3 +97,57 @@ describe("Google AI Ultra quota", () => {
     expect(row!.ledger).toBeUndefined();
   });
 });
+
+describe("Gemini ledger cost bounds", () => {
+  const appWith = (freshBudgetMs?: number) => createAdminApp({
+    store,
+    adminToken: ADMIN,
+    now: () => NOW,
+    ...(freshBudgetMs !== undefined ? { freshBudgetMs } : {}),
+    usageFor: async () => ultraReading(),
+    poolMembers: async () => ["ultra-1", "ultra-idle"],
+  });
+  const get = (app: ReturnType<typeof appWith>, path: string) => app.request(`http://admin.test${path}`, { headers: { authorization: `Bearer ${ADMIN}` } });
+
+  test("a burst of refreshes shares one ledger scan", async () => {
+    let scans = 0;
+    const original = inner.usageByIdentity.bind(inner);
+    inner.usageByIdentity = async (...a) => (scans++, original(...a));
+    const app = appWith();
+    await Promise.all([get(app, "/limits?provider=gemini"), get(app, "/limits?provider=gemini"), get(app, "/limits?provider=gemini")]);
+    await get(app, "/limits?provider=gemini");
+    expect(scans).toBe(1);
+  });
+
+  test("a failed scan is not cached: the next answer reads again", async () => {
+    let scans = 0;
+    const original = inner.usageByIdentity.bind(inner);
+    inner.usageByIdentity = async (...a) => { scans++; if (scans === 1) throw new Error("db down"); return original(...a); };
+    const app = appWith();
+    await get(app, "/limits?provider=gemini");
+    await new Promise((r) => setTimeout(r, 5));
+    const rows = ((await (await get(app, "/limits?provider=gemini")).json()) as { limits: AdminLimitRow[] }).limits;
+    expect(scans).toBe(2);
+    expect(rows.find((r) => r.identity === "ultra-1")!.ledger?.status).toBe("ok");
+  });
+
+  test("a slow scan is bounded: the row says so and carries no count", async () => {
+    const original = inner.usageByIdentity.bind(inner);
+    inner.usageByIdentity = async (...a) => { await new Promise((r) => setTimeout(r, 1500)); return original(...a); };
+    const started = Date.now();
+    const rows = ((await (await get(appWith(50), "/limits?provider=gemini")).json()) as { limits: AdminLimitRow[] }).limits;
+    expect(Date.now() - started).toBeLessThan(1200);
+    const ledger = rows.find((r) => r.identity === "ultra-1")!.ledger!;
+    expect(ledger.status).toBe("error");
+    expect(ledger.error).toContain("took too long");
+    expect(ledger.requests).toBeUndefined();
+  });
+
+  test("the T3 quota answer never scans the ledger", async () => {
+    let scans = 0;
+    inner.usageByIdentity = async () => { scans++; return []; };
+    const res = await get(appWith(), "/t3/quota?provider=gemini");
+    expect(res.status).toBe(200);
+    expect(scans).toBe(0);
+  });
+});

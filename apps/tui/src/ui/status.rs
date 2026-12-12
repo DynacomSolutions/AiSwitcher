@@ -152,7 +152,12 @@ fn provider_row(
         Cell::from(Span::from(widgets::ellipsize(&group.identity, 16)).bold())
     };
 
-    let mut provider_spans = vec![provider_glyph(provider.limit_status.as_deref(), frame)];
+    let glyph_status = if provider.quota_unknown {
+        Some("cached")
+    } else {
+        provider.limit_status.as_deref()
+    };
+    let mut provider_spans = vec![provider_glyph(glyph_status, frame)];
     provider_spans.push(Span::from(provider_label(&provider.provider)));
     let provider_cell = Cell::from(Line::from(provider_spans));
 
@@ -212,6 +217,9 @@ fn limits_cell(provider: &ProviderSummary) -> Cell<'static> {
     if !provider.has_limit_data() {
         return right_dim("-");
     }
+    if provider.quota_unknown && provider.worst_percent.is_none() {
+        return right_dim("unknown");
+    }
     match provider.worst_percent {
         Some(pct) => {
             let color = widgets::pct_color(pct);
@@ -230,7 +238,10 @@ fn resets_cell(provider: &ProviderSummary) -> Cell<'static> {
     let mut spans: Vec<Span> = Vec::new();
     match provider.next_reset.as_deref() {
         Some(reset) => spans.push(Span::from(widgets::ellipsize(reset, 22)).dark_gray()),
-        None => spans.push(Span::from("-").dark_gray()),
+        None => match provider.gateway_usage.as_deref() {
+            Some(usage) => spans.push(Span::from(widgets::ellipsize(usage, 34)).dark_gray()),
+            None => spans.push(Span::from("-").dark_gray()),
+        },
     }
     if let Some(note) = provider.note.as_deref() {
         spans.push(Span::from(format!(" · {note}")).yellow());

@@ -254,9 +254,11 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
   const overage = visibleOverage(result.overage) ?? null;
   const holds = result.holds?.length ? result.holds : null;
   const ledger = result.ledger ?? null;
-  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds && !ledger) return null;
+  const quotaUnknown = result.quotaUnknown === true && result.windows.length === 0;
+  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds && !ledger && !quotaUnknown) return null;
   return (
     <>
+      {quotaUnknown ? <QuotaUnknownRow reason={result.error} /> : null}
       {cachedError ? <p className="text-xs text-muted-foreground">{cachedError}</p> : null}
       {note ? <p data-slot="limits-note" className="text-xs text-amber-600 dark:text-amber-400">{note}</p> : null}
       {overage ? <OverageBlock overage={overage} /> : null}
@@ -282,7 +284,7 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
 function CompactLimits({ account, state, place }: { account: Account; state: SectionState; place: CardPlace }) {
   const key = `limits:${place}:${account.key}`;
   // Remember any normal ready state (including zero-window accounts such as Bedrock without a budget), never error or transient unavailable/pending rows.
-  const settled = state === "ready" && account.limits.every((r) => r.status !== "unavailable" && r.status !== "pending");
+  const settled = state === "ready" && account.limits.every((r) => (r.status !== "unavailable" && r.status !== "pending") || r.quotaUnknown === true);
   const remember = useRememberHeight(key, settled);
   if (state === "loading") return <CompactSkeleton name={key} />;
   const lines = visibleResetLines(account);
@@ -305,7 +307,8 @@ function CompactLimits({ account, state, place }: { account: Account; state: Sec
       ) : account.limits.length === 0 ? (
         <p className="text-meta text-muted-foreground">{state === "error" ? "Limits could not be loaded." : "No limit data."}</p>
       ) : (
-        unavailable?.quotaUnknown ? <QuotaUnknownRow reason={unavailable.error} /> : <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
+        // A quota-unknown row draws its own line in CompactRowExtras, so it shows beside bars of other rows too.
+        unavailable?.quotaUnknown ? null : <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
       )}
       {account.limits.map((row, index) => <CompactRowExtras key={`${row.provider}/${index}`} result={row} />)}
       {lines.credits.length > 0 ? (
@@ -432,12 +435,12 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             <>
               {sections.login === "loading" ? <Skeleton className="h-5 w-20" /> : <AuthStateBadge state={account.state} />}
               {/* A live reading is the normal state and needs no badge. A cached or missing one tells the reader why a bar may be old. */}
-              {result && result.status !== "live" ? <StatusBadge status={result.status} /> : null}
+              {result && result.status !== "live" ? <StatusBadge status={result.status} quotaUnknown={result.quotaUnknown === true} /> : null}
             </>
           ) : (
             <>
               {result?.plan ? <Badge variant="secondary" title="Account plan">{result.plan}</Badge> : null}
-              {result ? <StatusBadge status={result.status} /> : null}
+              {result ? <StatusBadge status={result.status} quotaUnknown={result.quotaUnknown === true} /> : null}
             </>
           )}
           {account.exclusion ? <Badge variant="muted" title={account.exclusion.title}>{account.exclusion.label}</Badge> : null}

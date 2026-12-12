@@ -174,6 +174,43 @@ pub struct LimitResult {
     pub overage: Option<OverageInfo>,
     #[serde(default, rename = "manualReset", alias = "manual_reset")]
     pub manual_reset: Option<ManualResetInfo>,
+    /// Google AI Ultra: AIS cannot read the quota. Not a failure and not zero.
+    #[serde(default, rename = "quotaUnknown", alias = "quota_unknown")]
+    pub quota_unknown: Option<bool>,
+    /// Gemini: this login's own gateway traffic (usage, never a quota).
+    #[serde(default)]
+    pub ledger: Option<LedgerInfo>,
+    /// Gemini: holds that stand now. Only the count is shown.
+    #[serde(default)]
+    pub holds: Vec<serde_json::Value>,
+}
+
+/// Mirrors LimitLedger from src/cli/limits/types.ts.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LedgerInfo {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub days: Option<u64>,
+    #[serde(default)]
+    pub requests: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl LedgerInfo {
+    /// One honest line: counts only when the ledger was read.
+    pub fn text(&self) -> String {
+        let span = format!("{}d", self.days.unwrap_or(7));
+        match self.status.as_deref() {
+            Some("ok") => {
+                let n = self.requests.unwrap_or(0);
+                format!("{n} gateway request{}, {span}", if n == 1 { "" } else { "s" })
+            }
+            Some("no-activity") => format!("no gateway use, {span}"),
+            _ => "gateway usage not read".to_string(),
+        }
+    }
 }
 
 /// Mirrors ManualResetInfo from src/cli/limits/types.ts: a reset credit the

@@ -24,7 +24,7 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  */
 
 /** The fixed reason of a Google AI Ultra row: no per-user quota read is known, so no limit figure is given. */
-export const GEMINI_ULTRA_QUOTA_UNKNOWN = "Google gives no per-user quota read for the Google AI Ultra plan, so the limit and its reset time are unknown. Gateway usage and holds show below.";
+export const GEMINI_ULTRA_QUOTA_UNKNOWN = "AIS cannot read the quota of this Google AI Ultra login, so the limit and its reset time are unknown. Gateway usage and holds, when present, show below.";
 
 const READ_TIMEOUT_MS = 10_000;
 /** The most bytes of a refusal body that are read: the rest is cancelled, never buffered. */
@@ -182,7 +182,7 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   if (cred.geminiRoute === "google-ai-plan") {
-    // No verified per-user quota read exists for this route: `createPerUserQuota` answers requests and the gateway knows no
+    // AIS cannot read a per-user quota for this route: `createPerUserQuota` answers requests and the gateway knows no
     // quota call for it (the `retrieveUserQuotaSummary` call belongs to the Antigravity route). The limit is UNKNOWN, not zero.
     // The gateway's own ledger and the 429 holds are the only account-specific facts, and the admin row adds them.
     return { status: "unavailable", windows: [], quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN, capturedAt };

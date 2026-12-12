@@ -51,14 +51,14 @@ describe("Gemini limits card (Antigravity account windows)", () => {
 
 describe("Google AI Ultra card (unknown quota and gateway usage)", () => {
   const ultra = (ledger: unknown): ToolLimitResult =>
-    mapGatewayLimits({ limits: [{ provider: "gemini", identity: "sample-ultra", status: "unavailable", quotaUnknown: true, error: "Google gives no per-user quota read", ledger, holds: [{ kind: "quota", until: "2026-12-12T12:00:00.000Z", reason: "RESOURCE_EXHAUSTED", family: "Gemini" }] }] })[0] as unknown as ToolLimitResult;
+    mapGatewayLimits({ limits: [{ provider: "gemini", identity: "sample-ultra", status: "unavailable", quotaUnknown: true, error: "AIS cannot read the quota of this Google AI Ultra login", ledger, holds: [{ kind: "quota", until: "2026-12-12T12:00:00.000Z", reason: "RESOURCE_EXHAUSTED", family: "Gemini" }] }] })[0] as unknown as ToolLimitResult;
   const window = { since: "2026-12-05T10:00:00.000Z", until: "2026-12-12T10:00:00.000Z", days: 7 };
   const view = (row: ToolLimitResult) => renderToStaticMarkup(createElement("div", null, createElement(QuotaUnknownRow, { reason: row.error }), createElement(LedgerBlock, { ledger: row.ledger! })));
 
   test("an unknown quota shows no percentage and no zero, and the ledger shows real counts", () => {
     const html = view(ultra({ ...window, status: "ok", requests: 12, inputTokens: 3400, outputTokens: 560 }));
     expect(html).toContain("Unknown");
-    expect(html).toContain("Google gives no per-user quota read");
+    expect(html).toContain("AIS cannot read the quota");
     expect(html).toContain("Gateway usage, last 7 days");
     expect(html).toContain("12 requests");
     expect(html).not.toContain("%");

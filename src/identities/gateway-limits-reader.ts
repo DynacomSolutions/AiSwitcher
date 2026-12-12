@@ -31,7 +31,7 @@ export interface GatewayLimitRow {
   poolMember?: boolean;
   /** Gemini: the holds that stand now (a member held for a rate limit or a quota, a model with no capacity). */
   holds?: Array<{ kind: string; until: string; reason: string; model?: string; family?: string; replica?: string }>;
-  /** Gemini `google-ai-plan`: Google gives no per-user quota read, so the quota is unknown. `error` holds the reason. */
+  /** Gemini `google-ai-plan`: AIS cannot read the quota, so it is unknown. `error` holds the reason. */
   quotaUnknown?: boolean;
   /** Gemini: this login's own gateway traffic over a window (usage, never a quota). */
   ledger?: unknown;

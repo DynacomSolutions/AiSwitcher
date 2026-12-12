@@ -11,7 +11,9 @@ import { formatResetTimes } from "@/lib/reset-time";
 import { cn } from "@/lib/utils";
 import type { LimitFetchStatus, LimitHold, LimitLedger, LimitWindow, OverageInfo } from "@/types/api";
 
-export function StatusBadge({ status }: { status: LimitFetchStatus }) {
+/** A reading with no figure because AIS cannot read the quota is "Quota unknown", never "Unavailable": nothing failed and nothing is missing that a retry would fix. */
+export function StatusBadge({ status, quotaUnknown = false }: { status: LimitFetchStatus; quotaUnknown?: boolean }) {
+  if (quotaUnknown && status === "unavailable") return <Badge variant="muted" title="AIS cannot read the quota of this login">Quota unknown</Badge>;
   switch (status) {
     case "live":
       return <Badge variant="success">Live</Badge>;
@@ -136,7 +138,7 @@ export function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
   );
 }
 
-/** The limit of a Google AI Ultra login: Google gives no per-user quota read, so the sentence says it is unknown. It shows no bar and no percentage. */
+/** The limit of a Google AI Ultra login: AIS cannot read the quota, so the sentence says it is unknown. It shows no bar and no percentage. */
 export function QuotaUnknownRow({ reason }: { reason?: string }) {
   return (
     <div data-slot="quota-unknown" className="space-y-1">

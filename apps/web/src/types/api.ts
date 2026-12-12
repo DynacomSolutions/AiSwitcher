@@ -432,7 +432,7 @@ export interface ToolLimitResult {
   manualReset?: ManualResetInfo;
   /** Holds that stand now (Google One AI). */
   holds?: LimitHold[];
-  /** Google AI Ultra: Google gives no per-user quota read, so the quota is unknown. `error` holds the reason. Not a failure, not zero. */
+  /** Google AI Ultra: AIS cannot read the quota, so it is unknown. `error` holds the reason. Not a failure, not zero. */
   quotaUnknown?: true;
   /** Google One AI: this login's own gateway traffic over a window. */
   ledger?: LimitLedger;

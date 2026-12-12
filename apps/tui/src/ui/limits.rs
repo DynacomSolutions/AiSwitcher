@@ -78,6 +78,11 @@ fn push_result(lines: &mut Vec<Line<'static>>, result: &LimitResult, now_ms: i64
             Span::from(format!("{tool} · {identity}")).bold(),
             Span::from(format!("  cached{captured}")).cyan(),
         ]),
+        "unavailable" if result.quota_unknown == Some(true) => Line::from(vec![
+            Span::from("? ".to_string()).cyan(),
+            Span::from(format!("{tool} · {identity}")).bold(),
+            Span::from("  quota unknown").cyan(),
+        ]),
         "unavailable" => Line::from(vec![
             Span::from("✗ ".to_string()).red(),
             Span::from(format!("{tool} · {identity}")).bold(),
@@ -92,7 +97,20 @@ fn push_result(lines: &mut Vec<Line<'static>>, result: &LimitResult, now_ms: i64
     lines.push(head);
 
     if let Some(error) = &result.error {
-        lines.push(Line::from(Span::from(format!("   {error}")).red()));
+        // An unknown quota is no failure: grey text, not red.
+        let span = Span::from(format!("   {error}"));
+        lines.push(Line::from(if result.quota_unknown == Some(true) {
+            span.dark_gray()
+        } else {
+            span.red()
+        }));
+    }
+    if let Some(ledger) = &result.ledger {
+        let mut text = ledger.text();
+        if !result.holds.is_empty() {
+            text.push_str(&format!(", {} held", result.holds.len()));
+        }
+        lines.push(Line::from(Span::from(format!("   {text}")).dark_gray()));
     }
     for window in &result.windows {
         lines.push(window_line(window));
