@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { attachProjectContext, buildProjectContext } from "../../src/shared/project-context.ts";
 import { resolveSessionProject, sessionFromHistoricalKey, type SessionEvidence } from "../../src/gateway/project-recovery.ts";
+import { verifiedSessionFolder } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 
 const labels = ["acme-org/acme-app", "acme-org/acme-tools", "other-org/shared-lib", "second-org/shared-lib"];
@@ -9,6 +10,27 @@ const known = attachProjectContext([...labels], context);
 
 const evidence = (over: Partial<SessionEvidence>): SessionEvidence => ({ kind: "claude", records: [], parents: [], transcripts: [], ledgerLabels: [], ...over });
 const record = (cwd: string | null, project: string | null = null) => ({ kind: "claude", project, cwd, paths: [] });
+
+test("preview joins nested Claude subagents only for a verified archive account and native session", () => {
+  const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
+  for (const prefix of ["acct-a.projects", "acct-a/projects"]) {
+    const root = `claude/${prefix}/${key}`;
+    const relPath = "parent-fixture/subagents/deep/more/agent-a1.jsonl";
+    const place = { kind: "claude", root, relPath };
+    const ref = classifyTranscript(root + "/" + relPath)!;
+    expect(verifiedSessionFolder(place, ref.identity, ref.sessionId)).toBe("_");
+    expect(verifiedSessionFolder(place, ref.identity, ref.sessionId, true)).toBe(ref.projectKey);
+    expect(verifiedSessionFolder(place, "acct-b", ref.sessionId, true)).toBe("_");
+    expect(verifiedSessionFolder(place, ref.identity, "parent-fixture/a2", true)).toBe("_");
+    for (const bad of ["..", ".hidden", "", "a//b"]) {
+      expect(verifiedSessionFolder({ ...place, relPath: relPath.replace("deep", bad) }, ref.identity, ref.sessionId, true)).toBe("_");
+    }
+    const records = [{ ...record(null), paths: [place] }];
+    expect(resolveSessionProject(evidence({ records }), known).label).toBeUndefined();
+    expect(resolveSessionProject(evidence({ records }), known, true).label).toBe("acme-org/acme-app");
+    expect(resolveSessionProject(evidence({ records, ledgerLabels: ["acme-org/acme-tools"] }), known, true).category).toBe("ambiguous_evidence");
+  }
+});
 
 describe("resolveSessionProject", () => {
   test("a canonical folder and a subfolder of it are recovered", () => {

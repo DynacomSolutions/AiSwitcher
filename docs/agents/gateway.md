@@ -3001,6 +3001,10 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
 
 ### Usage authority and recovery
 
+The read-only Claude preview joins a project-folder root to a nested subagent path with the transcript classifier.
+It checks both the account and the native session. It compares both rules against the same snapshot and excludes inactive and manually assigned rows.
+Only diagnostics enable the proposed rule. The importer, rollup and recovery worker keep their current rules until the comparison is verified.
+
 All nodes use the same gateway. Only the gateway owns account logins and published usage.
 A legacy source name describes the origin of an import. It never directs a reader to a node.
 

@@ -4,7 +4,7 @@ import { extractHistoricalTranscriptEvents } from "../../src/gateway/historical-
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
 import {
-  PROJECT_RECOVERY_VERSION, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
+  PROJECT_RECOVERY_VERSION, previewNestedClaude, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
 } from "../../src/gateway/project-recovery-pg.ts";
 import ownershipMigration from "../../src/gateway/migrations/0076_project_recovery_ownership.sql" with { type: "text" };
 import protocolMigration from "../../src/gateway/migrations/0078_project_recovery_protocol.sql" with { type: "text" };
@@ -125,6 +125,31 @@ if (!url && process.env.CI && !optOut) {
   };
 
   describe("historical project recovery (database)", () => {
+    test("the nested Claude preview conserves both accounts and leaves original decisions unchanged", async () => {
+      const d = await open();
+      await reset(d);
+      const session = "parent-fixture/a1";
+      const ts = "2026-06-02T10:00:00Z";
+      await addSession(d, { ref: session });
+      const root = `claude/${ACCT}.projects/${encodeURIComponent(repo())}`;
+      await d`UPDATE ais_session_file SET root = ${root}, rel_path = 'parent-fixture/subagents/deep/agent-a1.jsonl'`;
+      await addRow(d, { ts, session, cost: 12, tokens: 40 });
+      await addRow(d, { ts, session, identity: "acct-beta", cost: 25, tokens: 70 });
+      await addRow(d, { ts, session, project: LABEL, cost: 4, tokens: 5 });
+      await catchUp(d);
+      const before = await totals(d);
+      const decisions = [...await d`SELECT * FROM gateway_usage_project_recovery_days ORDER BY identity`];
+      for (let pass = 0; pass < 2; pass++) {
+        expect(await d.begin("READ ONLY", tx => previewNestedClaude(tx))).toEqual({
+          scannedSessionDays: 1, truncated: false, newlyResolvedSessionDays: 1, conflicts: 0, rows: 1, tokens: 83, estCostUsd: 12,
+        });
+        expect(await totals(d)).toEqual(before);
+        expect([...await d`SELECT * FROM gateway_usage_project_recovery_days ORDER BY identity`]).toEqual(decisions);
+        expect(await projectOf(d, session)).toContain(null);
+        expect(await projectOf(d, session, "acct-beta")).toEqual([null]);
+      }
+    });
+
     test("recovers a Claude subagent from its primary archive path with an alternate path present", async () => {
       const d = await open();
       await reset(d);

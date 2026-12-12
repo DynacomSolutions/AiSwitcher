@@ -170,7 +170,7 @@ interface LoadedEvidence extends SessionEvidence { archived: boolean }
  * by kind and by the identity derived from their place (the column is NULL in production), transcripts by tool and identity, parents by
  * the same two, and live ledger rows by provider and identity. The recovered and historical ledger is never read.
  */
-async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string): Promise<Map<string, LoadedEvidence>> {
+async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false): Promise<Map<string, LoadedEvidence>> {
   const out = new Map<string, LoadedEvidence>(sessions.map((k) => [k, { ...emptyEvidence(provider), archived: false }]));
   const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean =>
     sessionFileMatchesIdentity({ kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool }, identity);
@@ -207,7 +207,7 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
     if (ev === undefined) continue;
     const primary = { root: f.root, relPath: f.rel_path, identity: f.identity, pool: f.pool };
     const paths = [primary, ...(pathsByFile.get(f.id) ?? [])].filter(path =>
-      verifiedSessionFolder({ kind: provider, ...path }, identity, f.session_ref) !== "_");
+      verifiedSessionFolder({ kind: provider, ...path }, identity, f.session_ref, previewNested) !== "_");
     const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths };
     (ev.records as SessionRecordEvidence[]).push(record);
     const ref = f.parent_ref?.trim();
@@ -231,6 +231,49 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   for (const l of labels) (out.get(l.session_key)?.ledgerLabels as string[] | undefined)?.push(l.project);
   for (const ev of out.values()) ev.archived = ev.records.length > 0 || ev.transcripts.length > 0;
   return out;
+}
+
+/** Compare only unresolved Claude subagents. The recovery worker never enables this candidate rule. */
+export async function previewNestedClaude(tx: SQL) {
+  const limit = 12;
+  const candidates = await tx.unsafe(`
+    SELECT to_char(d.day, 'YYYY-MM-DD') AS day, d.identity, d.session_key
+    FROM gateway_usage_project_recovery_days d
+    WHERE d.provider = 'claude' AND d.session_key LIKE '%/%'
+      AND d.category IN ('folder_not_attributable', 'no_folder_evidence', 'parent_uncorroborated')
+      AND EXISTS (
+        SELECT 1 FROM ais_session_file f
+        LEFT JOIN ais_session_path p ON p.file_id = f.id
+        WHERE f.kind = d.provider AND f.session_ref = d.session_key
+          AND ((replace(f.rel_path, chr(92), '/') ~ '^[^/]+/subagents/.+/agent-[^/]+[.]jsonl$'
+                AND replace(f.root, chr(92), '/') ~ '(^|/)claude/[^/]+([.]projects|/projects)/[^/]+/*$')
+            OR (replace(p.rel_path, chr(92), '/') ~ '^[^/]+/subagents/.+/agent-[^/]+[.]jsonl$'
+                AND replace(p.root, chr(92), '/') ~ '(^|/)claude/[^/]+([.]projects|/projects)/[^/]+/*$')))
+    ORDER BY d.day, d.identity, d.session_key LIMIT ${limit + 1}`) as Array<{ day: string; identity: string; session_key: string }>;
+  const result = { scannedSessionDays: 0, truncated: candidates.length > limit, newlyResolvedSessionDays: 0, conflicts: 0, rows: 0, tokens: 0, estCostUsd: 0 };
+  if (!candidates.length) return result;
+  const { known } = await loadProjectKnowledge(tx);
+  for (const { day, identity, session_key: sid } of candidates.slice(0, limit)) {
+    result.scannedSessionDays++;
+    const evidence = (await loadEvidence(tx, "claude", identity, [sid], day, true)).get(sid)!;
+    const current = resolveSessionProject(evidence, known);
+    const proposed = resolveSessionProject(evidence, known, true);
+    if (proposed.category === "ambiguous_evidence" && current.category !== proposed.category) result.conflicts++;
+    if (current.label || current.category === "ambiguous_evidence" || !proposed.label) continue;
+    const [balance] = await tx.unsafe(`
+      SELECT count(*) AS rows, sum(${tokensOf("g")}) AS tokens, sum(g.est_cost_usd) AS cost
+      FROM gateway_usage g CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k
+      LEFT JOIN ${PROV} p ON p.historical_key = g.historical_key AND p.ts = g.ts
+      WHERE ${WINDOW} AND g.provider = 'claude' AND g.identity = $3 AND g.app = 'historical-ingest'
+        AND ${provenSession("g")} = $4 AND ${blank("g")} AND ${billable("g")} AND ${eligibleProvenance("g", "p")}`,
+      [day + "T00:00:00Z", addDays(day, 1) + "T00:00:00Z", identity, sid]);
+    if (!num(balance.rows)) continue;
+    result.newlyResolvedSessionDays++;
+    result.rows += num(balance.rows);
+    result.tokens += num(balance.tokens);
+    result.estCostUsd += num(balance.cost);
+  }
+  return result;
 }
 
 interface Ctx {

@@ -74,7 +74,7 @@ function labelsOfRecord(row: { project: string | null; cwd: string | null }, kno
 }
 
 /** Decides one session. `known` is the list from `loadProjectKnowledge` (the explicit evidence is attached to it). */
-export function resolveSessionProject(ev: SessionEvidence, known: string[]): SessionResolution {
+export function resolveSessionProject(ev: SessionEvidence, known: string[], previewNested = false): SessionResolution {
   const context = contextOfKnown(known);
   const own = new Map<string, Set<EvidenceSource>>();
   const add = (label: string | null | undefined, source: EvidenceSource): void => {
@@ -91,7 +91,7 @@ export function resolveSessionProject(ev: SessionEvidence, known: string[]): Ses
     for (const path of rec.paths) {
       // A storage path counts only through its Claude project folder key (the encoded working folder). The storage root and the file name are
       // places of the archive, not of the work, so they never name a project.
-      const key = deriveSessionProjectKey(rec.kind, path.relPath, path.root);
+      const key = deriveSessionProjectKey(rec.kind, path.relPath, path.root, previewNested);
       if (key !== "_") {
         add(decodeProjectKey(key, known, { learned: false }), "path");
         hasFolderEvidence = true;
