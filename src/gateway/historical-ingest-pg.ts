@@ -113,14 +113,19 @@ export interface HistoricalIngestResult {
   skipped: boolean;
 }
 
-interface CandidateFileRow {
+interface ArchiveCandidateVersion {
   id: string;
+  generation: number;
+  file_version: string;
+  checkpoint_version: string | null;
+}
+
+interface CandidateFileRow extends ArchiveCandidateVersion {
   rel_path: string;
   tool: string;
   identity: string;
   project_key: string;
   session_id: string;
-  generation: number;
   shipped_bytes: number | string;
   detected_project: string | null;
   first_event_at?: Date | string | null;
@@ -454,13 +459,16 @@ async function streamTranscriptEvents(
   objectTimeoutMs: number,
   maxLineBytes: number,
   extractor: HistoricalTranscriptExtractor,
-): Promise<{ events: HistoricalUsageEvent[]; skippedRecords: number } | { miss: string }> {
+  tool: string,
+): Promise<{ events: HistoricalUsageEvent[]; skippedRecords: number; codexHeader?: string | null } | { miss: string }> {
+  let codexHeader: string | null | undefined;
   const res = await streamTranscriptLines(parts, shippedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+    if (tool === "codex" && codexHeader === undefined) codexHeader = parseMetaLine(line)?.id ?? null;
     extractor.pushLine(line);
   });
   if ("miss" in res) return res;
   // A missing record can change subsequent event keys, model context or project evidence.
-  return { events: res.skippedRecords === 0 ? extractor.finish() : [], skippedRecords: res.skippedRecords };
+  return { events: res.skippedRecords === 0 ? extractor.finish() : [], skippedRecords: res.skippedRecords, codexHeader };
 }
 
 function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<GatewayProvider, number> {
@@ -752,20 +760,149 @@ async function reconcileHistoryPass(
   });
 }
 
+type ArchiveKind = "session" | "transcript";
+
+function readSessionParts(sql: SQL, ids: string[], lock = false): Promise<SessionPartDbRow[]> {
+  return sql`
+      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, plain_sha256, object_key
+      FROM ais_session_part
+      WHERE file_id = ANY(${ids}::bigint[])
+      ORDER BY file_id, start_offset
+      ${lock ? sql`FOR SHARE` : sql``}` as Promise<SessionPartDbRow[]>;
+}
+
+function readTranscriptParts(sql: SQL, ids: string[], lock = false): Promise<PartRow[]> {
+  return sql`
+      SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
+      FROM ais_transcript_part
+      WHERE file_id = ANY(${ids}::bigint[])
+      ORDER BY file_id, start_offset
+      ${lock ? sql`FOR SHARE` : sql``}` as Promise<PartRow[]>;
+}
+
+// Lock the source rows and compare the exact part descriptors read before publication.
+async function archiveReadIsCurrent(
+  tx: SQL, prepared: readonly PreparedArchive[], kind: ArchiveKind,
+): Promise<boolean> {
+  const ids = prepared.map(({ file }) => file.id);
+  const versions = (kind === "session" ? await tx`
+    SELECT f.id::text, f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
+    FROM ais_session_file f LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
+    WHERE f.id = ANY(${ids}::bigint[])
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_session_file g
+        WHERE g.kind = f.kind AND g.identity IS NOT DISTINCT FROM f.identity AND g.session_ref = f.session_ref
+          AND (g.generation, g.committed_bytes, g.id) > (f.generation, f.committed_bytes, f.id)
+      )
+    FOR SHARE OF f` : await tx`
+    SELECT f.id::text, f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
+    FROM ais_transcript_file f LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
+    WHERE f.id = ANY(${ids}::bigint[]) AND f.diverged_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_transcript_file g
+        WHERE (g.node, g.tool, g.identity, g.project_key, g.session_id) = (f.node, f.tool, f.identity, f.project_key, f.session_id)
+          AND g.generation > f.generation AND g.shipped_bytes > 0 AND g.diverged_at IS NULL
+      )
+    FOR SHARE OF f`) as Omit<ArchiveCandidateVersion, "generation">[];
+  const byId = new Map(versions.map((row) => [row.id, row]));
+  if (!prepared.every(({ file }) => {
+    const current = byId.get(file.id);
+    return current !== undefined && current.file_version === file.file_version && current.checkpoint_version === file.checkpoint_version;
+  })) return false;
+
+  const readIds = prepared.flatMap(({ file, parts }) => parts ? [file.id] : []);
+  if (readIds.length === 0) return true;
+  const parts = kind === "session" ? await readSessionParts(tx, readIds, true) : await readTranscriptParts(tx, readIds, true);
+  const byFile = new Map<string, Array<PartRow | SessionPartDbRow>>();
+  for (const part of parts) {
+    const fileParts = byFile.get(part.file_id);
+    if (fileParts) fileParts.push(part);
+    else byFile.set(part.file_id, [part]);
+  }
+  return prepared.every(({ file, parts: original }) =>
+    original === undefined || JSON.stringify(original) === JSON.stringify(byFile.get(file.id) ?? []));
+}
+
 type PreparedArchive = {
-  file: { id: string; rel_path: string | null };
+  file: ArchiveCandidateVersion & { rel_path: string | null };
+  parts?: readonly (PartRow | SessionPartDbRow)[];
   events: HistoricalUsageEvent[];
-  verifiedCodexHeader?: boolean;
+  codexHeader?: string | null;
 };
 
+// Scope exact plaintext manifests to the same Codex account and source file.
+async function reuseCopiedCodexKeys(tx: SQL, item: PreparedArchive, kind: ArchiveKind): Promise<void> {
+  const { file, events, codexHeader } = item;
+  const sample = events[0];
+  if (!codexHeader || !sample?.sessionKey || sample.provider !== "codex" || sample.client !== "codex") return;
+  if (kind === "session" && sample.sessionKey === codexHeader) return;
+
+  const sourceFile = kind === "session" ? tx`s.id = ${file.id}::bigint` : tx`t.id = ${file.id}::bigint`;
+  const copies = await tx`
+    SELECT s.kind, s.identity, s.root, s.rel_path, s.pool, s.session_ref
+    FROM ais_transcript_file t JOIN ais_session_file s ON s.node = t.node AND s.rel_path = t.rel_path
+    WHERE t.tool = 'codex' AND s.kind = 'codex' AND t.identity = ${sample.identity}
+      AND t.shipped_bytes = s.committed_bytes
+      AND ${sourceFile}
+      AND ARRAY(SELECT jsonb_build_array(p.start_offset, p.end_offset, p.sha256)
+        FROM ais_transcript_part p WHERE p.file_id = t.id ORDER BY p.start_offset)
+        = ARRAY(SELECT jsonb_build_array(p.start_offset, p.end_offset, p.plain_sha256)
+        FROM ais_session_part p WHERE p.file_id = s.id ORDER BY p.start_offset)` as Array<Pick<SessionCandidateRow, "kind" | "identity" | "root" | "rel_path" | "pool" | "session_ref">>;
+  const refs = new Set(copies.filter((copy) =>
+    deriveSessionIdentity({ kind: copy.kind, identity: copy.identity, root: copy.root, relPath: copy.rel_path, pool: copy.pool }) === sample.identity
+  ).map((copy) => copy.session_ref));
+  if (refs.size === 0) return;
+  if (refs.size > 1) throw new ArchiveRepairDeferred("the Codex archive copy has ambiguous native references", false);
+  const alternate = kind === "session" ? codexHeader : refs.values().next().value;
+  if (!alternate || alternate === sample.sessionKey) return;
+
+  const filenameRef = kind === "session" && file.rel_path ? codexRefFromPath(file.rel_path) : null;
+  const alternateRefs = [...new Set([alternate, filenameRef])].filter(
+    (ref): ref is string => Boolean(ref && ref !== sample.sessionKey),
+  );
+  const prefix = `tr:codex:${sample.identity}:${sample.sessionKey}:`;
+  const aliases = events.flatMap((event) => alternateRefs.map((ref) => ({
+    ts: event.ts, key: event.historicalKey, ref,
+    alternate: `tr:codex:${sample.identity}:${ref}:${event.historicalKey.slice(prefix.length)}`,
+    input: event.inputTokens, output: event.outputTokens, cache_read: event.cacheReadTokens, cache_write: event.cacheWriteTokens,
+  })));
+  const rows = await tx`
+    SELECT a.key, g.historical_key, g.session_key, g.historical_active,
+      g.identity = ${sample.identity} AND g.provider = 'codex'
+      AND g.app = ${HISTORICAL_INGEST_APP} AND g.session_key IS NOT DISTINCT FROM a.ref
+      AND (g.input_tokens, g.output_tokens, g.cache_read_tokens, g.cache_write_tokens) =
+        (a.input, a.output, a.cache_read, a.cache_write) AS matches
+    FROM jsonb_to_recordset(${JSON.stringify(aliases)}::text::jsonb)
+      AS a(ts timestamptz, key text, ref text, alternate text, input bigint, output bigint, cache_read bigint, cache_write bigint)
+    JOIN gateway_usage g ON g.ts = a.ts AND g.historical_key = a.alternate
+    WHERE NOT EXISTS (
+      SELECT 1 FROM gateway_usage c WHERE c.ts = a.ts AND c.historical_key = a.key AND c.historical_active
+    )` as Array<{ key: string; historical_key: string; session_key: string; historical_active: boolean; matches: boolean }>;
+  const copied = new Map(rows.map((row) => [row.key, row]));
+  if (rows.some((row) => !row.matches) || copied.size !== rows.length) {
+    throw new ArchiveRepairDeferred("the Codex archive copy has conflicting ledger data", false);
+  }
+
+  // Keep the first version and its project. A rolled-back event can return under its original key.
+  item.events = events.flatMap((event) => {
+    const row = copied.get(event.historicalKey);
+    if (!row) return [event];
+    if (row.historical_active) return [];
+    return [{ ...event, historicalKey: row.historical_key, sessionKey: row.session_key, project: null }];
+  });
+}
+
 async function prepareArchivePublication(
-  tx: SQL, prepared: readonly PreparedArchive[], kind: "session" | "transcript",
+  tx: SQL, prepared: readonly PreparedArchive[], kind: ArchiveKind,
 ): Promise<ArchiveRepair | undefined> {
+  // This lock also fences commits that land as the repeatable-read snapshot takes the advisory lock.
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
+  if (!await archiveReadIsCurrent(tx, prepared, kind)) throw new ArchiveRepairDeferred("the archive read is stale", false);
   await authoriseHistoricalWriter(tx);
   // A verified, filename-keyed pre-upgrade row already represents this event. Preserve its identity and payload.
-  for (const { file, events, verifiedCodexHeader } of prepared) {
-    if (kind === "session" && !verifiedCodexHeader) continue;
+  for (const item of prepared) {
+    const { file, events, codexHeader } = item;
+    if (kind === "session" && codexHeader !== events[0]?.sessionKey) continue;
     const filenameRef = file.rel_path ? codexRefFromPath(file.rel_path) : null;
     if (!filenameRef) continue;
     const canonicalIds = [...new Set(events.flatMap((e) =>
@@ -818,6 +955,7 @@ async function prepareArchivePublication(
     }
     events.length = retained;
   }
+  for (const item of prepared) await reuseCopiedCodexKeys(tx, item, kind);
   const candidates = prepared.flatMap(({ events }) => events.map((e) => ({
     ts: e.ts, key: e.historicalKey, identity: e.identity, provider: e.provider, shared: isSharedTranscriptIdentity(e.identity),
   })));
@@ -1033,8 +1171,7 @@ export async function backfillTranscriptDetectedProjects(
   };
 }
 
-interface SessionCandidateRow {
-  id: string;
+interface SessionCandidateRow extends ArchiveCandidateVersion {
   kind: string;
   identity: string | null;
   root: string | null;
@@ -1042,7 +1179,6 @@ interface SessionCandidateRow {
   pool: string | null;
   session_ref: string;
   parent_ref?: string | null;
-  generation: number;
   committed_bytes: number | string;
   cwd: string | null;
   project: string | null;
@@ -1235,14 +1371,12 @@ async function streamSessionLines(
 /**
  * Marks session files that started at or after their live cutoff as `post_cutoff` in one statement, so a tick
  * never spends its file budget (or any object read) on sessions the gateway already measured itself.
- * Best effort: when the ingest lock is busy, the per-file check in the pass does the same work.
+ * Runs in the publication transaction after the prepared batch has been validated.
  */
 async function markPostCutoffSessions(
-  sql: SQL,
+  tx: SQL,
   tools: readonly string[],
   cutoffs: LiveCutoffs,
-  statementMs: number,
-  lockMs: number,
 ): Promise<number> {
   // The `identity` column is NULL in production, so the identity is derived in code and the cutoff test runs here.
   const providerCutoffs = providerLiveCutoffsFrom(cutoffs.identities);
@@ -1251,62 +1385,55 @@ async function markPostCutoffSessions(
   const allMs = [...cutoffs.identities.values(), ...cutoffs.pools.values(), ...providerCutoffs.values()];
   if (eligible.length === 0 || allMs.length === 0) return 0;
   const earliestIso = new Date(Math.min(...allMs)).toISOString();
-  const rows = await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
-    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return 0;
-    const candidates = (await tx`
-      /* post_cutoff_candidates */
-      SELECT f.id::text AS id, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
-      FROM ais_session_file f
-      LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
-      WHERE f.kind = ANY(${eligible}::text[])
-        AND f.committed_bytes > 0
-        AND f.started_at IS NOT NULL
-        AND f.started_at >= ${earliestIso}::timestamptz
-        AND (
-          s.file_id IS NULL
-          OR s.generation <> f.generation
-          OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
-        )
-      LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT}`) as SessionCandidateRow[];
-    const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
-    for (const f of candidates) {
-      const provider = canonicalGatewayProvider(f.kind);
-      const identity = deriveSessionIdentity({ kind: f.kind, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool });
-      if (!provider || !identity) continue;
-      const cutoff = effectiveIdentityCutoff(provider, identity);
-      const startedMs = toMs(f.started_at);
-      if (cutoff === undefined || !Number.isFinite(startedMs) || startedMs < cutoff) continue;
-      out.ids.push(f.id);
-      out.kinds.push(f.kind);
-      out.identities.push(identity);
-      out.refs.push(f.session_ref);
-      out.generations.push(Number(f.generation));
-      out.bytes.push(Number(f.committed_bytes));
-      out.projects.push(validProjectLabel(f.project) ?? null);
-    }
-    if (out.ids.length === 0) return 0;
-    const res = (await tx`
-      INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
-      SELECT t.id::bigint, t.kind, t.identity, t.ref, t.generation, t.bytes, 0, NULLIF(lower(trim(t.project)), ''), 'done', 'post_cutoff', now()
-      FROM unnest(${out.ids}::text[], ${out.kinds}::text[], ${out.identities}::text[], ${out.refs}::text[], ${out.generations}::int[], ${out.bytes}::bigint[], ${out.projects}::text[])
-        AS t(id, kind, identity, ref, generation, bytes, project)
-      ON CONFLICT (file_id) DO UPDATE SET
-        generation = EXCLUDED.generation,
-        committed_bytes = EXCLUDED.committed_bytes,
-        identity = EXCLUDED.identity,
-        project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
-        status = EXCLUDED.status,
-        error = EXCLUDED.error,
-        skipped_records = 0,
-        line_limit_bytes = 0,
-        updated_at = now()
-      RETURNING 1`) as unknown[];
-    return res.length;
-  });
-  return rows;
+  const candidates = (await tx`
+    /* post_cutoff_candidates */
+    SELECT f.id::text AS id, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.generation, f.committed_bytes, f.project, f.started_at
+    FROM ais_session_file f
+    LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
+    WHERE f.kind = ANY(${eligible}::text[])
+      AND f.committed_bytes > 0
+      AND f.started_at IS NOT NULL
+      AND f.started_at >= ${earliestIso}::timestamptz
+      AND (
+        s.file_id IS NULL
+        OR s.generation <> f.generation
+        OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
+      )
+    LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT} FOR SHARE OF f`) as SessionCandidateRow[];
+  const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
+  for (const f of candidates) {
+    const provider = canonicalGatewayProvider(f.kind);
+    const identity = deriveSessionIdentity({ kind: f.kind, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool });
+    if (!provider || !identity) continue;
+    const cutoff = effectiveIdentityCutoff(provider, identity);
+    const startedMs = toMs(f.started_at);
+    if (cutoff === undefined || !Number.isFinite(startedMs) || startedMs < cutoff) continue;
+    out.ids.push(f.id);
+    out.kinds.push(f.kind);
+    out.identities.push(identity);
+    out.refs.push(f.session_ref);
+    out.generations.push(Number(f.generation));
+    out.bytes.push(Number(f.committed_bytes));
+    out.projects.push(validProjectLabel(f.project) ?? null);
+  }
+  if (out.ids.length === 0) return 0;
+  const res = (await tx`
+    INSERT INTO gateway_usage_historical_session_state (file_id, tool, identity, session_key, generation, committed_bytes, events_ingested, project, status, error, updated_at)
+    SELECT t.id::bigint, t.kind, t.identity, t.ref, t.generation, t.bytes, 0, NULLIF(lower(trim(t.project)), ''), 'done', 'post_cutoff', now()
+    FROM unnest(${out.ids}::text[], ${out.kinds}::text[], ${out.identities}::text[], ${out.refs}::text[], ${out.generations}::int[], ${out.bytes}::bigint[], ${out.projects}::text[])
+      AS t(id, kind, identity, ref, generation, bytes, project)
+    ON CONFLICT (file_id) DO UPDATE SET
+      generation = EXCLUDED.generation,
+      committed_bytes = EXCLUDED.committed_bytes,
+      identity = EXCLUDED.identity,
+      project = COALESCE(EXCLUDED.project, gateway_usage_historical_session_state.project),
+      status = EXCLUDED.status,
+      error = EXCLUDED.error,
+      skipped_records = 0,
+      line_limit_bytes = 0,
+      updated_at = now()
+    RETURNING 1`) as unknown[];
+  return res.length;
 }
 
 /**
@@ -1333,7 +1460,8 @@ export async function ingestSessionArchiveBatch(
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   // The newest copy of a (kind, identity, session) only: older generations and smaller copies are superseded.
   const candidates = (await sql`
-    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at
+    SELECT f.id::text, f.kind, f.identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at,
+      f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
     FROM ais_session_file f
     LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
     WHERE f.kind = ANY(${tools}::text[])
@@ -1371,10 +1499,8 @@ export async function ingestSessionArchiveBatch(
 
   const cutoffs = await getCutoffs();
   const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(cutoffs.identities, cutoffs.pools);
-  const bulkMarked = await markPostCutoffSessions(sql, tools, cutoffs, statementMs, lockMs);
 
-  interface PreparedSession {
-    verifiedCodexHeader?: boolean;
+  interface PreparedSession extends PreparedArchive {
     file: SessionCandidateRow;
     committedBytes: number;
     /** Derived from the row (the `identity` column is NULL in production), spelled as `ais_transcript_file` spells it. */
@@ -1383,7 +1509,6 @@ export async function ingestSessionArchiveBatch(
     skippedRecords?: number;
     error: string | null;
     project: string | null;
-    events: HistoricalUsageEvent[];
   }
   const prepared: PreparedSession[] = [];
   const identityByFile = new Map<string, string>();
@@ -1425,11 +1550,7 @@ export async function ingestSessionArchiveBatch(
     const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
       loadKnownProjects(sql),
       loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_ref).filter(Boolean))]),
-      sql`
-        SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, plain_sha256, object_key
-        FROM ais_session_part
-        WHERE file_id = ANY(${readFileIds}::bigint[])
-        ORDER BY file_id, start_offset` as Promise<SessionPartDbRow[]>,
+      readSessionParts(sql, readFileIds),
     ]);
     const partsByFile = new Map<string, SessionPartDbRow[]>();
     for (const p of allParts) {
@@ -1468,11 +1589,12 @@ export async function ingestSessionArchiveBatch(
           knownProjects,
           cutoffForProvider,
         });
+        const parts = partsByFile.get(file.id) ?? [];
         let read: LineReadResult;
-        let verifiedCodexHeader: boolean | undefined;
+        let codexHeader: string | null | undefined;
         try {
-          read = await streamSessionLines(partsByFile.get(file.id) ?? [], committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
-            if (file.kind === "codex") verifiedCodexHeader ??= parseMetaLine(line)?.id === file.session_ref;
+          read = await streamSessionLines(parts, committedBytes, archive, objectTimeoutMs, maxLineBytes, (line) => {
+            if (file.kind === "codex" && codexHeader === undefined) codexHeader = parseMetaLine(line)?.id ?? null;
             extractor.pushLine(line);
           }, decodeStats);
         } catch (err) {
@@ -1483,12 +1605,12 @@ export async function ingestSessionArchiveBatch(
           continue;
         }
         if ("miss" in read) {
-          prepared.push({ file, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
+          prepared.push({ file, parts, committedBytes, identity, status: "skipped", error: read.miss, project: fallbackProject, events: [] });
           continue;
         }
         if (read.skippedRecords > 0) {
           // A missing record can change later event keys and project evidence, so nothing of this read is written.
-          prepared.push({ file, committedBytes, identity, status: "partial", error: "oversized_record", project: fallbackProject, events: [], skippedRecords: read.skippedRecords });
+          prepared.push({ file, parts, committedBytes, identity, status: "partial", error: "oversized_record", project: fallbackProject, events: [], skippedRecords: read.skippedRecords });
           continue;
         }
         let events = extractor.finish();
@@ -1501,7 +1623,7 @@ export async function ingestSessionArchiveBatch(
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
           }
         }
-        prepared.push({ file, committedBytes, identity, status: "done", error: null, project, events, verifiedCodexHeader });
+        prepared.push({ file, parts, committedBytes, identity, status: "done", error: null, project, events, codexHeader });
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, toRead.length) }, () => worker()));
@@ -1510,7 +1632,7 @@ export async function ingestSessionArchiveBatch(
   // Every part of the batch failed to decrypt and none decoded: the age key is wrong. Commit nothing and retry.
   if (decodeStats.decryptFailed > 0 && decodeStats.decoded === 0) throw new PartReadError("decrypt", "no part of the batch could be decrypted");
   if (prepared.length === 0 && transientErrors > 0) throw lastTransientError;
-  if (prepared.length === 0) return { ...EMPTY_SESSION_PASS, filesProcessed: bulkMarked, behind };
+  if (prepared.length === 0) return { ...EMPTY_SESSION_PASS, behind };
 
   const commit = await sql.begin(async (tx) => {
     await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
@@ -1561,16 +1683,18 @@ export async function ingestSessionArchiveBatch(
     } else if (changed > 0) {
       await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
-    if (changed > 0) await fenceHistoricalPublication(tx);
+    await fenceHistoricalPublication(tx);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
     if (history.minTs !== null && (minTs === null || history.minTs < minTs)) minTs = history.minTs;
-    return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted };
+    const bulkMarked = await markPostCutoffSessions(tx, tools, cutoffs);
+    return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted, bulkMarked };
   }).catch((err: unknown) => {
-    if (!(err instanceof ArchiveRepairDeferred)) throw err;
-    return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
+    if (err instanceof ArchiveRepairDeferred) return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
+    if ((err as { errno?: string } | null)?.errno === "40001") return { skipped: true as const, deferredOverlap: false };
+    throw err;
   });
   if (commit.skipped) return { ...EMPTY_SESSION_PASS, deferredOverlap: commit.deferredOverlap, behind: true, skipped: true };
-  return { filesProcessed: prepared.length + bulkMarked, ...partialReadStats(prepared), eventsInserted: commit.inserted, historyEventsInserted: commit.historyEventsInserted, minTs: commit.minTs, behind, skipped: false };
+  return { filesProcessed: prepared.length + commit.bulkMarked, ...partialReadStats(prepared), eventsInserted: commit.inserted, historyEventsInserted: commit.historyEventsInserted, minTs: commit.minTs, behind, skipped: false };
 }
 
 /**
@@ -1668,10 +1792,16 @@ async function ingestHistoricalUsageBatchInner(
 
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
   const candidates = (await sql`
-    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.rel_path, f.generation, f.shipped_bytes, f.detected_project, f.first_event_at
+    SELECT f.id::text, f.tool, f.identity, f.project_key, f.session_id, f.rel_path, f.generation, f.shipped_bytes, f.detected_project, f.first_event_at,
+      f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
     FROM ais_transcript_file f
     LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
     WHERE f.diverged_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM ais_transcript_file g
+        WHERE (g.node, g.tool, g.identity, g.project_key, g.session_id) = (f.node, f.tool, f.identity, f.project_key, f.session_id)
+          AND g.generation > f.generation AND g.shipped_bytes > 0 AND g.diverged_at IS NULL
+      )
       AND f.shipped_bytes > 0
       AND f.tool = ANY(${tools}::text[])
       AND (
@@ -1723,14 +1853,13 @@ async function ingestHistoricalUsageBatchInner(
     };
   }
 
-  interface PreparedFile {
+  interface PreparedFile extends PreparedArchive {
     file: CandidateFileRow;
     shippedBytes: number;
     status: "done" | "partial" | "skipped";
     skippedRecords?: number;
     error: string | null;
     project: string | null;
-    events: HistoricalUsageEvent[];
   }
 
   const { identities: liveCutoffs, pools: poolLiveCutoffs } = await loadCutoffs();
@@ -1769,11 +1898,7 @@ async function ingestHistoricalUsageBatchInner(
     const [knownProjects, sessionCutoffs, allParts] = await Promise.all([
       loadKnownProjects(sql),
       loadLiveSessionCutoffs(sql, [...new Set(toRead.map((f) => f.session_id).filter(Boolean))]),
-      sql`
-        SELECT file_id::text, start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
-        FROM ais_transcript_part
-        WHERE file_id = ANY(${readFileIds}::bigint[])
-        ORDER BY file_id, start_offset` as Promise<PartRow[]>,
+      readTranscriptParts(sql, readFileIds),
     ]);
 
     const partsByFile = new Map<string, PartRow[]>();
@@ -1809,15 +1934,17 @@ async function ingestHistoricalUsageBatchInner(
           cutoffForProvider,
         });
 
-        let read: { events: HistoricalUsageEvent[]; skippedRecords: number } | { miss: string };
+        const parts = partsByFile.get(file.id) ?? [];
+        let read: Awaited<ReturnType<typeof streamTranscriptEvents>>;
         try {
           read = await streamTranscriptEvents(
-            partsByFile.get(file.id) ?? [],
+            parts,
             shippedBytes,
             archive,
             objectTimeoutMs,
             maxLineBytes,
             extractor,
+            file.tool,
           );
         } catch (err) {
           if (err instanceof SealError && err.kind === "decrypt") throw err;
@@ -1827,13 +1954,13 @@ async function ingestHistoricalUsageBatchInner(
           continue;
         }
         if ("miss" in read) {
-          prepared.push({ file, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
+          prepared.push({ file, parts, shippedBytes, status: "skipped", error: read.miss, project: file.detected_project, events: [] });
           continue;
         }
         const events = read.events;
         const project = events.find((e) => e.project !== null)?.project ?? file.detected_project ?? null;
         prepared.push({
-          file, shippedBytes, project, events,
+          file, parts, shippedBytes, project, events, codexHeader: read.codexHeader,
           status: read.skippedRecords > 0 ? "partial" : "done",
           error: read.skippedRecords > 0 ? "oversized_record" : null,
           skippedRecords: read.skippedRecords,
@@ -1892,7 +2019,7 @@ async function ingestHistoricalUsageBatchInner(
     } else if (changed > 0) {
       await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
-    if (changed > 0) await fenceHistoricalPublication(tx);
+    await fenceHistoricalPublication(tx);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
     if (history.minTs !== null && (minTs === null || history.minTs < minTs)) minTs = history.minTs;
     let bulkMarked = 0;
@@ -1955,7 +2082,7 @@ async function ingestHistoricalUsageBatchInner(
                 OR s.generation <> f.generation
                 OR (s.shipped_bytes <> f.shipped_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
               )
-            LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT}
+            LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT} FOR SHARE OF f
           ),
           upserted AS (
             INSERT INTO gateway_usage_historical_file_state (file_id, generation, shipped_bytes, events_ingested, project, status, error, updated_at)
@@ -1978,8 +2105,9 @@ async function ingestHistoricalUsageBatchInner(
     }
     return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted, bulkMarked };
   }).catch((err: unknown) => {
-    if (!(err instanceof ArchiveRepairDeferred)) throw err;
-    return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
+    if (err instanceof ArchiveRepairDeferred) return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
+    if ((err as { errno?: string } | null)?.errno === "40001") return { skipped: true as const, deferredOverlap: false };
+    throw err;
   });
 
   if (commit.skipped) return commit.deferredOverlap ? reconcileHeldBatch() : SKIPPED;

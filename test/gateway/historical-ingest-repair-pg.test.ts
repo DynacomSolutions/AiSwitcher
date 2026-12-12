@@ -387,7 +387,7 @@ if (!url && process.env.CI && !optOut) {
       FROM ais_transcript_file t JOIN ais_transcript_part p ON p.file_id = t.id
       JOIN ais_session_file s ON s.rel_path = t.rel_path JOIN ais_session_part q ON q.file_id = s.id`;
     return {
-      identity, originals, objects, stored, key,
+      identity, originals, objects, stored, key, plain, recipient,
       transcript: { archive: { ageIdentity, objects: { get: (k: string) => objects.read(k) } } },
       session: { sessionsArchive: { ageIdentity, parts: objects } },
     };
@@ -442,6 +442,148 @@ if (!url && process.env.CI && !optOut) {
       expect(files.objects.objects.get(files.key)).toEqual(files.stored);
     });
   });
+
+  for (const first of ["session", "transcript"] as const) {
+    test(`identical Codex archive bytes count once despite a mismatched header (${first} first)`, async () => {
+      await withIngestTables(async (db) => {
+        const nativeRef = "synthetic-native-id";
+        const files = await setupCodexArchives(db, 30, { nativeRef });
+        const originals = await files.originals();
+        const second = first === "session" ? "transcript" : "session";
+        expect((await ingestHistoricalUsageBatch(db, files[first])).eventsInserted).toBe(1);
+        await db`UPDATE gateway_usage SET project = 'fixture-org/kept'`;
+        const prior = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g`;
+        expect((await ingestHistoricalUsageBatch(db, files[second])).eventsInserted).toBe(0);
+        await db`UPDATE gateway_usage_historical_file_state SET shipped_bytes = 0`;
+        await db`UPDATE gateway_usage_historical_session_state SET committed_bytes = 0`;
+        expect(await ingestHistoricalUsageBatch(db, { ...files.transcript, ...files.session })).toMatchObject({
+          filesProcessed: 2, eventsInserted: 0, skipped: false,
+        });
+        expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g`).toEqual(prior);
+        expect<unknown>(await db`SELECT sum(input_tokens)::int AS tokens FROM gateway_usage WHERE historical_active`).toEqual([{ tokens: 30 }]);
+        expect(await files.originals()).toEqual(originals);
+        expect(files.objects.objects.get(files.key)).toEqual(files.stored);
+      }, true);
+    }, 30_000);
+  }
+
+  test("separate Codex sessions with equal usage and a mismatched header retain both events", async () => {
+    await withIngestTables(async (db) => {
+      const files = await setupCodexArchives(db, 30, { nativeRef: "synthetic-native-id" });
+      const separate = Buffer.from(files.plain.toString().replace("23:00:00+07:00", "16:00:00+00:00"));
+      expect(separate.length).toBe(files.plain.length);
+      expect(sha(separate)).not.toBe(sha(files.plain));
+      const { stored } = await sealPart(separate, files.recipient);
+      const key = "synthetic-separate-part";
+      files.objects.objects.set(key, stored);
+      await db`UPDATE ais_session_file SET committed_bytes = ${separate.length}, head_sha256 = ${sha(separate)}`;
+      await db`UPDATE ais_session_part SET end_offset = ${separate.length}, plain_bytes = ${separate.length},
+        plain_sha256 = ${sha(separate)}, object_bytes = ${stored.length}, object_key = ${key}`;
+      expect((await ingestHistoricalUsageBatch(db, files.session)).eventsInserted).toBe(1);
+      expect((await ingestHistoricalUsageBatch(db, files.transcript)).eventsInserted).toBe(1);
+      expect<unknown>(await db`SELECT session_key, input_tokens::int FROM gateway_usage WHERE historical_active ORDER BY session_key`).toEqual([
+        { session_key: codexId, input_tokens: 30 }, { session_key: "synthetic-native-id", input_tokens: 30 },
+      ]);
+    }, true);
+  }, 30_000);
+
+  test("identical Codex bytes in different accounts retain both events", async () => {
+    await withIngestTables(async (db) => {
+      const files = await setupCodexArchives(db, 30, { nativeRef: "synthetic-native-id" });
+      await db`UPDATE ais_session_file SET identity = 'other-fixture'`;
+      expect((await ingestHistoricalUsageBatch(db, files.session)).eventsInserted).toBe(1);
+      expect((await ingestHistoricalUsageBatch(db, files.transcript)).eventsInserted).toBe(1);
+      expect<unknown>(await db`SELECT identity, input_tokens::int FROM gateway_usage WHERE historical_active ORDER BY identity`).toEqual([
+        { identity: "other-fixture", input_tokens: 30 }, { identity: files.identity, input_tokens: 30 },
+      ]);
+    }, true);
+  }, 30_000);
+
+  for (const kind of ["transcript", "session"] as const) {
+    test(`a stale ${kind} generation cannot publish after a newer worker commits`, async () => {
+      await withIngestTables(async (db, other) => {
+        const files = await setupCodexArchives(db, 30);
+        const store = new PgGatewayStore(url!, { sql: db });
+        await store.upsertUsageHistory([snapshot({
+          provider: "codex", identity: files.identity, inputTokens: 100, outputTokens: 0,
+          cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.000175,
+        })]);
+        expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(1);
+        const newer = Buffer.from(files.plain.toString().replace("23:00:00", "23:01:00"));
+        const { stored, storedSha256 } = await sealPart(newer, files.recipient);
+        const digest = sha(newer);
+        const key = "synthetic-newer-part";
+        files.objects.objects.set(key, stored);
+
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const originalRead = files.objects.read.bind(files.objects);
+        files.objects.read = async (partKey) => {
+          if (partKey === files.key) {
+            entered.resolve();
+            await resume.promise;
+          }
+          return originalRead(partKey);
+        };
+        const old = ingestHistoricalUsageBatch(db, files[kind]);
+        try {
+          await Promise.race([entered.promise, old.then(() => { throw new Error("the old worker did not read its archive"); })]);
+          if (kind === "transcript") {
+            await other.begin(async (tx) => {
+              await tx`UPDATE ais_transcript_file SET diverged_at = now() WHERE generation = 0`;
+              const [file] = await tx`INSERT INTO ais_transcript_file
+                (node, tool, identity, project_key, session_id, generation, rel_path, shipped_bytes)
+                SELECT node, tool, identity, project_key, session_id, 1, rel_path, ${newer.length}
+                FROM ais_transcript_file WHERE generation = 0 RETURNING id`;
+              await tx`INSERT INTO ais_transcript_part
+                (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len,
+                 object_key, encrypted, stored_sha256)
+                VALUES (${file!.id}, 0, ${newer.length}, ${newer.length}, ${stored.length}, 3, ${digest}, ${digest}, ${newer.length},
+                 ${key}, true, ${storedSha256})`;
+            });
+          } else {
+            await other.begin(async (tx) => {
+              const [file] = await tx`INSERT INTO ais_session_file
+                (node, root, rel_path, kind, origin, session_ref, generation, committed_bytes, head_sha256)
+                SELECT node, root, rel_path, kind, origin, session_ref, 1, ${newer.length}, ${digest}
+                FROM ais_session_file WHERE generation = 0 RETURNING id`;
+              await tx`INSERT INTO ais_session_part
+                (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
+                VALUES (${file!.id}, 0, ${newer.length}, ${newer.length}, ${stored.length}, 3, ${digest}, ${key})`;
+            });
+          }
+          expect(await ingestHistoricalUsageBatch(other, files[kind])).toMatchObject({ eventsInserted: 1, skipped: false });
+          const checkpoint = kind === "session" ? "gateway_usage_historical_session_state" : "gateway_usage_historical_file_state";
+          const readCheckpoint = () => other`SELECT to_jsonb(s)::text AS row FROM ${other(checkpoint)} s`;
+          const current = await readCheckpoint();
+          const readLedger = () => other`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY historical_key, ts`;
+          const readRepairs = () => other`SELECT to_jsonb(r)::text AS row FROM gateway_usage_history_repairs r ORDER BY id`;
+          const readAudit = () => other`SELECT to_jsonb(a)::text AS row FROM gateway_usage_historical_audit a ORDER BY id`;
+          const ledger = await readLedger();
+          const repairs = await readRepairs();
+          const audit = await readAudit();
+          expect(current).toHaveLength(1);
+          expect<unknown>(await other`SELECT ts, input_tokens::int FROM gateway_usage WHERE historical_key LIKE 'tr:%'`).toEqual([
+            { ts: new Date("2026-10-09T16:01:00Z"), input_tokens: 30 },
+          ]);
+          expect<unknown>(await other`SELECT sum(input_tokens)::int AS tokens FROM gateway_usage WHERE historical_active`).toEqual([{ tokens: 100 }]);
+          resume.resolve();
+          expect(await old).toMatchObject({ eventsInserted: 0, historyEventsInserted: 0, skipped: true });
+          expect(await readCheckpoint()).toEqual(current);
+          expect(await readLedger()).toEqual(ledger);
+          expect(await readRepairs()).toEqual(repairs);
+          expect(await readAudit()).toEqual(audit);
+          await other`UPDATE ${other(checkpoint)} SET generation = -1`;
+          expect(await ingestHistoricalUsageBatch(db, files[kind])).toMatchObject({ filesProcessed: 1, eventsInserted: 0, skipped: false });
+          expect<unknown>(await other`SELECT generation FROM ${other(checkpoint)}`).toEqual([{ generation: 1 }]);
+          expect(await readLedger()).toEqual(ledger);
+        } finally {
+          resume.resolve();
+          await old;
+        }
+      }, true);
+    }, 30_000);
+  }
 
   for (const kind of ["transcript", "session"] as const) {
     test(`Codex ${kind} archive ignores live cutoffs from other accounts and providers`, async () => {

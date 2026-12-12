@@ -1778,6 +1778,10 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
           return [{ count }];
         }
         if (text.includes("FROM ais_transcript_file f")) {
+          if (text.includes("FOR SHARE OF f")) {
+            const ids = values[0] as string[];
+            return transcriptFiles.filter((file) => ids.includes(file.id));
+          }
           if (text.includes("COALESCE(s.error, '') <> 'post_cutoff'")) candidateQueryVerified = true;
           const limit = Number(values[values.length - 1] ?? 41);
           const selected = transcriptFiles.filter(isPending).slice(0, limit);
