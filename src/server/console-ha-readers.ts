@@ -306,8 +306,8 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
       });
       return { results, cached: false, fetchedAt: new Date().toISOString() };
     },
-    usage: async (filters: { tool?: string; identity?: string }, byApp: boolean) => {
-      const [report, snapshot] = await Promise.all([loadGatewayProjectsDaily(options()), readRegistry()]);
+    usage: async (filters: { tool?: string; identity?: string }, byApp: boolean, projects = () => loadGatewayProjectsDaily(options())) => {
+      const [report, snapshot] = await Promise.all([projects(), readRegistry()]);
       const { view } = requireView(report, "gateway usage");
       if (!view || view.truncated) throw sharedReadUnavailable("complete gateway usage");
       const gateway = ledgerModelUsage(view, byApp);

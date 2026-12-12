@@ -10,6 +10,8 @@ const CHECK_MS = 1_000;
 export type ConsoleTopic = "limits" | "usage" | "usage-series" | "pools-usage" | "gateway-usage" | "usage-projects" | "usage-breakdown" | "auto-reset";
 
 interface ReadSource {
+  /** Related projections expire together even when the first reads were staggered. */
+  epoch?: () => number;
   load: () => unknown | Promise<unknown>;
   intervalMs: number;
   pendingIntervalMs?: number;
@@ -19,6 +21,7 @@ type ReadResult = { ok: true; value: unknown } | { ok: false; error: unknown };
 const FAILED = Symbol("failed");
 
 interface ObservedRead {
+  epoch?: number;
   source: ReadSource;
   cache: PollCache;
   intervalMs: number;
@@ -66,9 +69,15 @@ export class ConsoleEvents {
   async read(topic: ConsoleTopic, maxAgeMs?: number): Promise<unknown> {
     const entry = this.reads.get(topic)!;
     for (;;) {
+      const epoch = entry.source.epoch?.();
+      if (entry.epoch !== epoch) {
+        entry.epoch = epoch;
+        entry.generation++;
+        entry.cache.clear();
+      }
       const generation = entry.generation;
       const { value: result, cached } = await entry.cache.get(topic, () => this.load(topic, entry, generation), maxAgeMs ?? entry.intervalMs);
-      if (generation !== entry.generation) continue;
+      if (generation !== entry.generation || epoch !== entry.source.epoch?.()) continue;
       if (!result.ok) throw result.error;
       return topic === "limits" && cached ? { ...(result.value as object), cached: true } : result.value;
     }

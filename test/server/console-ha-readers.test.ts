@@ -219,6 +219,7 @@ test("HA usage carries gateway costs, uses one zone and resolves series selector
   expect(await getJson(server, "/api/usage/projects")).toMatchObject({ source: "gateway-ledger",
     rows: [{ cost: 1.25, messages: 2, input: 40, output: 10, model: row.model, app: row.app }] });
   expect(fake.calls.some(({ url }) => /usage\/(history|models)/.test(url.pathname))).toBe(false);
+  expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/projects/daily"))).toHaveLength(1);
   expect(fake.calls.filter(({ url }) => url.pathname.endsWith("/usage/projects/daily"))
     .every(({ url }) => url.searchParams.get("by") === "detail")).toBe(true);
 });

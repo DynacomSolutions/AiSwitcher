@@ -754,13 +754,41 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     return view;
   };
   const gatewayUsage = portable?.gatewayUsage ?? deps.gatewayUsage ?? loadGatewayUsage;
+  // A single gateway read supplies all three projections for this console. Start the
+  // expiry clock after the response so a slow read cannot expire its own generation.
+  const readDaily = portable?.projects ?? deps.gatewayProjectsDaily ?? loadGatewayProjectsDaily;
+  let daily: Promise<GatewayProjectsView> | undefined;
+  let expires = Infinity;
+  let epoch = 0;
+  const reportEpoch = () => {
+    if (Date.now() >= expires) {
+      daily = undefined;
+      expires = Infinity;
+      epoch++;
+    }
+    return epoch;
+  };
+  const projects = () => {
+    reportEpoch();
+    return daily ??= readDaily().then(report => {
+      expires = Date.now() + (report.notRun || report.view?.backfilled === false ? 5_000 : 60_000);
+      return report;
+    }, error => {
+      expires = Date.now() + 5_000;
+      throw error;
+    });
+  };
+  const usageDeps = { ...deps, gatewayProjectsDaily: projects };
+  if (portable) haReaders.set(usageDeps, {
+    ...portable, projects, usage: (filters, byApp) => portable.usage(filters, byApp, projects),
+  });
   const events = new ConsoleEvents({
     limits: { load: () => loadLimitsPayload(deps, {}, 45), intervalMs: 45_000 },
-    usage: { load: () => loadUsagePayload(deps, {}), intervalMs: 60_000, pendingIntervalMs: 3_000 },
-    "usage-series": { load: () => loadUsageSeriesCube(deps), intervalMs: 60_000 },
+    usage: { epoch: reportEpoch, load: () => loadUsagePayload(usageDeps, {}), intervalMs: 60_000, pendingIntervalMs: 3_000 },
+    "usage-series": { epoch: reportEpoch, load: () => loadUsageSeriesCube(usageDeps), intervalMs: 60_000 },
     "pools-usage": { load: portable?.poolsUsage ?? deps.poolsUsage ?? poolsUsage, intervalMs: 60_000 },
     "gateway-usage": { load: () => gatewayUsage(7), intervalMs: 60_000 },
-    "usage-projects": { load: () => loadUsageProjects(deps), intervalMs: 120_000, pendingIntervalMs: 5_000 },
+    "usage-projects": { epoch: reportEpoch, load: () => loadUsageProjects(usageDeps), intervalMs: 60_000, pendingIntervalMs: 5_000 },
     // Revision of the daily breakdown rollups (file stats only): a change tells the page to revalidate /api/usage/breakdown/series.
     // With a gateway admin the topic carries the ledger rollup itself (the breakdown series is built from it); a failed read is an error of the topic.
     "usage-breakdown": { load: () => loadBreakdownSource(deps), intervalMs: 60_000 },
@@ -795,7 +823,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
       ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
     };
-    return c.json(filters.tool || filters.identity ? await loadUsagePayload(deps, filters) : await events.read("usage"));
+    return c.json(filters.tool || filters.identity ? await loadUsagePayload(usageDeps, filters) : await events.read("usage"));
   });
   // The day cube for exact client-side filters. Same cache and refresh path as /api/usage (topic usage-series), never a scan per request.
   // Query: from, to (YYYY-MM-DD, inclusive, both optional). Strong ETag, 304 on If-None-Match, gzip when accepted.
