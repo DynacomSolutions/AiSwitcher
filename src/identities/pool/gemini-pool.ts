@@ -42,7 +42,8 @@ function memberBlocked(r: ToolLimitResult, nowMs: number): boolean {
  */
 export function geminiPoolActive(memberRows: readonly ToolLimitResult[], nowMs: number = Date.now(), reservePercent?: number): string | undefined {
   const rows = memberRows.filter((r) => !memberBlocked(r, nowMs)).map((row) => {
-    const usage: PoolUsage | undefined = row.status === "live" && row.windows.length > 0 ? {
+    // The monthly allowance is for the account display only.
+    const usage: PoolUsage | undefined = row.status === "live" && !row.geminiUltra && row.windows.length > 0 ? {
       status: "live",
       capturedAt: row.capturedAt ?? "",
       maxUtilization: Math.max(...row.windows.map((w) => w.usedPercent)),

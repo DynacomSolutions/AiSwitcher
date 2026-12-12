@@ -15,6 +15,8 @@ import type { GatewayProvider } from "./types.ts";
 import type { FetchUsage } from "./usage-source.ts";
 import { geminiCreditTypes } from "./gemini-settings.ts";
 import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
+import { unknownUltraUsage } from "./opencode-ultra-usage.ts";
+export { GEMINI_ULTRA_QUOTA_UNKNOWN } from "./opencode-ultra-usage.ts";
 
 /**
  * Read quota for one Google One AI login in one `retrieveUserQuotaSummary` request to the daily host.
@@ -22,9 +24,6 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  * A failed read returns an unavailable reading with the reason. The usage source keeps the last successful reading as stale.
  * If Google omits a window or its share, the reading describes the gap in `note`.
  */
-
-/** The fixed reason of a Google AI Ultra row: no per-user quota read is known, so no limit figure is given. */
-export const GEMINI_ULTRA_QUOTA_UNKNOWN = "AIS cannot read the quota of this Google AI Ultra login, so the limit and its reset time are unknown. Gateway usage and holds, when present, show below.";
 
 const READ_TIMEOUT_MS = 10_000;
 /** The most bytes of a refusal body that are read: the rest is cancelled, never buffered. */
@@ -182,10 +181,7 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   if (cred.geminiRoute === "google-ai-plan") {
-    // AIS cannot read a per-user quota for this route: `createPerUserQuota` answers requests and the gateway knows no
-    // quota call for it (the `retrieveUserQuotaSummary` call belongs to the Antigravity route). The limit is UNKNOWN, not zero.
-    // The gateway's own ledger and the 429 holds are the only account-specific facts, and the admin row adds them.
-    return { status: "unavailable", windows: [], quotaUnknown: true, error: GEMINI_ULTRA_QUOTA_UNKNOWN, capturedAt };
+    return unknownUltraUsage(now());
   }
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
@@ -237,6 +233,7 @@ export function withGeminiUsage(
   doFetch: typeof fetch = fetch,
   now: () => number = Date.now,
   log: (line: string) => void = (line) => console.log(line),
+  readUltra?: (identity: string) => Promise<PoolUsage | undefined>,
 ): FetchUsage {
   // The shape of an unreadable summary and the refusal of the summary call are logged once for each distinct line and each usage fetcher
   // (one for each gateway instance, not once per process): the poll repeats them every few minutes.
@@ -261,6 +258,8 @@ export function withGeminiUsage(
     if (provider !== "gemini") return base(provider, identity, opts);
     let cred: ProviderCredential;
     try {
+      const ultra = await readUltra?.(identity);
+      if (ultra) return ultra;
       cred = await creds.get("gemini", identity);
     } catch (err) {
       // A blocked or dead login is read as it is: the row says why, with a fixed text (no token, no provider text).

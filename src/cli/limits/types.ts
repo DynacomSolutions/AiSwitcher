@@ -1,4 +1,5 @@
 import type { AutoResetLastClaim, AutoResetStatus } from "../../gateway/auto-reset-view.ts";
+import type { GeminiUltraUsage } from "../../gateway/gemini-ultra-report.ts";
 import type { Identity, ToolConfig } from "../../identities/types.ts";
 
 /** Generic bucket derived from a window's actual duration/semantics, not
@@ -214,6 +215,8 @@ export interface ToolLimitResult {
   holds?: LimitHold[];
   /** Google AI Ultra: the quota is unknown because AIS cannot read it. `error` holds the reason. This is no failure and no zero. */
   quotaUnknown?: true;
+  /** Monthly allowance reported by Google for this account. */
+  geminiUltra?: GeminiUltraUsage;
   /** Gemini: this account's own gateway traffic over a window (ledger), never a quota figure. */
   ledger?: LimitLedger;
   /** Gemini: a live reading with a part missing, and why (for example Google gave no weekly limit). Shown next to the windows, never a failure. */

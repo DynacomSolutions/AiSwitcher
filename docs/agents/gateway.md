@@ -680,18 +680,35 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
-**Google AI Ultra (`google-ai-plan`) quota (board row 24.549, 12 Dec 2026).** AIS cannot read the quota of this route. We do not claim that
-Google offers no quota read: we found none that AIS can use. `createPerUserQuota` serves requests only, and `retrieveUserQuotaSummary` belongs
-to the Antigravity route. So `fetchGeminiUsage` returns `status: unavailable`, `quotaUnknown: true` and a fixed reason, with no window, no
-percentage and no zero. The console shows "Quota: Unknown". `ais limits` and `ais tui` show the same text and never a red failure.
+**Google AI Ultra monthly allowance.** The gateway uses [OpenCode PR 70283](https://github.com/anomalyco/opencode/pull/70283) at commit
+`e6622724c0d94c13f4928ba7d2ae4c76ede4aa1e`. Install that build at `/opt/ais/usage-opencode/bin/opencode` outside PATH.
+Standard agent OpenCode and the OpenCode Go reader use their existing paths.
+
+Normal account polling and manual refresh use the existing gateway `/limits` path. Each Ultra read starts an authenticated loopback OpenCode
+server with a private, empty profile and an in-memory credential database. On Linux, the gateway refuses to run it if `/etc/opencode`
+exists. OpenCode has project config discovery disabled and receives a new home and XDG directories. The gateway removes the profile after
+the read. The service process has a deadline and the gateway limits concurrent processes.
+
+The AIS account store remains the source of the OAuth grant. The gateway reads the stored Google subject and access expiry. It passes the
+access token and subject through OpenCode's documented `POST /api/credential` API. The OAuth schema requires a refresh string, which AIS
+sets to an empty string. AIS supplies no DPoP key. The Google integration needs that key to refresh, so AIS keeps sole ownership of renewal.
+Each read requires more than OpenCode's five-minute renewal margin plus the request deadline.
+
+An AIS login without a stored subject needs a new AIS sign-in before the gateway can bind its usage to an account.
+The pinned service has no API to recover the user identity of an imported access token.
+
+The gateway checks that the same credential is the only active entry before and after `GET /api/experimental/usage/limits` and verifies
+the response location. It checks the AIS login binding again before use. The response contains Google usage data and no account identifier.
+Full and compact account cards show the remaining monthly allowance, reset time and model shares. Missing or mismatched data, older grants
+without a Google subject and expired readings give an unknown allowance. These figures supply no routing windows or reset credits.
+
 Every Gemini row of the console `GET /limits` also carries `ledger`: the gateway's own requests and tokens for that one login over the last
 7 days (`GEMINI_LEDGER_DAYS`), from `usageByIdentity`, filtered to provider `gemini` and that identity. `status` is `ok`, `no-activity` (the
 gateway served no request) or `error` (the ledger could not be read or took too long, no count). The ledger is usage, never a quota. Holds
 (429) show beside it with their end time. No estimate is made and no login is mixed with another.
 The store scan has no provider filter, so the cost is bounded three ways: one shared read stands for `GEMINI_LEDGER_TTL_MS` (60 s) and a read
 in flight is joined; a caller waits only for its remaining answer budget (the existing `freshBudgetMs`), and a slower read goes on in the
-background and fills the cache; and the T3 quota answer (`/t3/quota`) never reads the ledger. A failed read is not cached. If AIS gains a
-quota read, add it in `gemini-quota.ts` and remove `quotaUnknown` for the logins it covers.
+background and fills the cache; and the T3 quota answer (`/t3/quota`) never reads the ledger. A failed ledger read is not cached.
 
 **Risk note.** Google's terms do not allow this use of a subscription login. The owner chose to build it and to accept
 a suspension of the account (29 Nov 2026). The gateway never hides the risk: Google's suspension answer reaches the client as

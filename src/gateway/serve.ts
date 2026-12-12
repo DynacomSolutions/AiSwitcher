@@ -50,6 +50,8 @@ import { hoardKvFromEnv, type HoardKvClient } from "./kv-cache.ts";
 import { affinityConfigFromEnv, PoolAffinity } from "./affinity.ts";
 import { readGeminiRevoked } from "../identities/gemini-grant.ts";
 import { withGeminiUsage } from "./gemini-quota.ts";
+import { createOpenCodeUltraReader, storedUltraGrantReader } from "./opencode-ultra-usage.ts";
+import type { HomeStoreClient } from "./home-store.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
@@ -210,6 +212,8 @@ export interface GatewayHooks {
   geminiKeepAliveMs?: number;
   /** Tests: the Google One AI keep-alive pass (default geminiKeepAliveOnce). */
   geminiKeepAlive?: typeof geminiKeepAliveOnce;
+  /** Tests: run the Usage API with a local fixture binary and temporary profiles. */
+  ultraUsage?: { binary: string; root: string; store: Pick<HomeStoreClient, "get"> };
   /** Tests: the wait before kimi is renewed again after the guard was busy (default one minute). */
   kimiRetryMs?: number;
   keepAliveAccounts?(tool: string): Promise<Identity[]>;
@@ -1145,8 +1149,13 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   });
   const kvCache = hooks.kvCache ?? hoardKvFromEnv(process.env, { fetch: hooks.fetch ?? fetch, now: () => now().getTime() });
   const geminiState = new GeminiState(process.env.HOSTNAME?.trim() || hostname(), kvCache);
+  const ultraStore = hooks.ultraUsage?.store ?? homeStore;
+  const readUltraGrant = ultraStore ? storedUltraGrantReader(ultraStore, () => now().getTime()) : undefined;
+  const ultraUsage = readUltraGrant ? createOpenCodeUltraReader(readUltraGrant, () => now().getTime(), hooks.ultraUsage) : undefined;
   const usage = createUsageSource({
-    fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, fetchPoolUsage), hooks.fetch ?? fetch, () => now().getTime()),
+    now: () => now().getTime(),
+    fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, fetchPoolUsage), hooks.fetch ?? fetch, () => now().getTime(), undefined, ultraUsage?.read),
+    ultraBinding: readUltraGrant && (async (identity) => (await readUltraGrant(identity))?.binding),
     shared: sharedReadings,
     onReading: (provider, identity, reading) => resetLogger.onReading(provider, identity, reading),
     onRead: (provider, source) => metrics.usageRead(provider, source),
@@ -2426,6 +2435,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       console.info(JSON.stringify({ event: "refresh_shutdown", phase: "sigterm", replica: process.env.HOSTNAME ?? "gateway", podStartedAt: PROCESS_STARTED_AT, inFlightRefreshes: inflightRefreshes.size, newRefreshesStart: false }));
       drainStats.begin();
       drainCtrl.abort();
+      const ultraDrain = ultraUsage?.stop();
       // The chat drain starts at once: new prompts are refused and asks end as cancelled. Turns in flight finish. It is awaited below, after the servers stop.
       const chatDrain = chat?.broker.drain().catch(() => undefined);
       usageGate.drain();
@@ -2496,6 +2506,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       if (mirror) setLocalWriteHook(undefined);
       // Last pushes (a heartbeat written during the pass) need the store open until here.
       await homeStore?.close().catch(() => undefined);
+      await ultraDrain;
       if (readingsSql) await bounded(usage.idle(), 2_000, "usage reads").catch(() => undefined);
       await inner.close?.();
       await refreshBackend.close?.();

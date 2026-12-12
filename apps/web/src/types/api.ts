@@ -432,8 +432,15 @@ export interface ToolLimitResult {
   manualReset?: ManualResetInfo;
   /** Holds that stand now (Google One AI). */
   holds?: LimitHold[];
-  /** Google AI Ultra: AIS cannot read the quota, so it is unknown. `error` holds the reason. Not a failure, not zero. */
+  /** Google AI Ultra: the gateway could not verify the current allowance. */
   quotaUnknown?: true;
+  /** Monthly allowance reported by Google for this Google AI Ultra account. */
+  geminiUltra?: {
+    capturedAt: number;
+    remainingPercent: number;
+    resetAt?: number;
+    modelShares?: { model: string; percent: number }[];
+  };
   /** Google One AI: this login's own gateway traffic over a window. */
   ledger?: LimitLedger;
   /** Google One AI: a live reading with a part missing, and why (for example Google gave no weekly limit). */

@@ -35,6 +35,30 @@ describe("ais limits for a Google AI Ultra login", () => {
     expect(out).not.toMatch(/\d+%/);
   });
 
+  test("both reports show the source capture time independently of the reset and render time", () => {
+    const capturedAt = "2026-12-12T09:30:12.345Z";
+    const resetAt = Date.parse("2026-12-12T12:00:00.000Z");
+    const result = row({
+      status: "cached",
+      quotaUnknown: undefined,
+      capturedAt: NOW.toISOString(),
+      windows: [{ label: "month", category: "month", usedPercent: 26.5, resetsAtMs: resetAt }],
+      geminiUltra: {
+        capturedAt: Date.parse(capturedAt),
+        remainingPercent: 73.5,
+        resetAt,
+        modelShares: [{ model: "gemini-4-neon", percent: 90.9 }],
+      },
+    });
+    for (const compact of [false, true]) {
+      const out = strip(formatLimitsReport([result], NOW, undefined, { width: 120, columns: false, compact }));
+      expect(out).toContain(`Captured at ${capturedAt}`);
+      expect(out).toContain("73.5% remaining");
+      expect(out).toContain("resets in 2h");
+      expect(out).toContain("gemini-4-neon 90.9%");
+    }
+  });
+
   test("an unread ledger shows no count in either form", () => {
     const bad = row({ ledger: { ...ledger, status: "error", requests: undefined, inputTokens: undefined, outputTokens: undefined, error: "the gateway ledger could not be read" } });
     const full = strip(formatLimitsReport([bad], NOW, "⠋", { width: 120, columns: false, compact: false }));

@@ -1665,6 +1665,81 @@ for (const width of [390, 1440]) {
   }, 40_000);
 }
 
+for (const width of [360, 1280]) {
+  test(`Ultra allowance stays on the account card at ${width}px`, async () => {
+    await setViewport(width, width === 360 ? 740 : 900);
+    const name = "synthetic-gemini";
+    const capturedAt = Date.now();
+    const account: LimitsResponse["results"][number] = {
+      toolName: "gemini", provider: "gemini", identity: { name, ...SYNTHETIC_IDENTITY },
+      status: "live", gatewayManaged: true, windows: [{ label: "month", category: "month", usedPercent: 100 }],
+      capturedAt: new Date(capturedAt).toISOString(),
+      geminiUltra: { capturedAt, remainingPercent: 0, resetAt: RESET_AT, modelShares: [{ model: "gemini-example", percent: 100 }] },
+    };
+    const unknown: LimitsResponse["results"][number] = {
+      ...account, identity: { name: "synthetic-other", ...SYNTHETIC_IDENTITY },
+      status: "unavailable", windows: [], quotaUnknown: true, geminiUltra: undefined,
+    };
+    const openCode: LimitsResponse["results"][number] = {
+      toolName: "opencode", provider: "opencode-go", identity: { name: "synthetic-go", ...SYNTHETIC_IDENTITY },
+      status: "live", windows: [{ label: "Week", category: "week", usedPercent: 22 }], plan: "Go",
+    };
+    const answers = {
+      ...LIMITS_ANSWERS,
+      "/api/status": { ok: true, version: "fixture", home: "/synthetic", aisHome: "/synthetic/ais", tools: [] },
+      "/api/pools/usage": { ...SYNTHETIC_POOLS, pools: [] },
+      "/api/identities": { registries: [] },
+      "/api/auth": { entries: [{ toolName: "gemini", identity: name, kind: "oauth", state: "ok", route: "google-ai-plan", fixable: [] }] },
+      "/api/auth/refresh": { results: [], rows: [], gateway: { state: "ok" } },
+      "/api/limits": { ...SYNTHETIC_LIMITS, results: [account, unknown, openCode] },
+    };
+    const refreshed = {
+      ...SYNTHETIC_LIMITS,
+      results: [{ ...unknown, identity: account.identity, error: "OpenCode could not verify the allowance." }],
+    };
+    const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(${limitsStub.toString()})(${JSON.stringify(answers)});
+        const read = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input, location.href);
+          if (url.pathname === '/api/limits' && url.searchParams.get('refresh') === '1' &&
+              url.searchParams.get('tool') === 'gemini' && url.searchParams.get('identity') === ${JSON.stringify(name)}) {
+            return Promise.resolve(Response.json(${JSON.stringify(refreshed)}));
+          }
+          return read(input, init);
+        };`,
+    });
+    try {
+      for (const variant of ["compact", "full"]) {
+        await open(variant === "compact" ? "/identities?provider=gemini" : `/identities/gemini/${name}`);
+        const card = `document.querySelector('[data-key="gemini/${name}"][data-variant=${variant}]')`;
+        const allowance = `${card}?.querySelector('[data-slot=gemini-ultra-allowance]')`;
+        await waitFor(`${variant} Ultra allowance`, 10_000, () => page.eval<boolean>(`!!(${allowance})`));
+        const text = await page.eval<string>(`(${allowance}).innerText`);
+        for (const label of ["Monthly allowance", "0% remaining", "Resets", "Checked", "gemini-example", "100%"]) {
+          expect(text).toContain(label);
+        }
+        if (variant === "compact") {
+          expect(await page.eval(`!!document.querySelector('[data-key="gemini/synthetic-other"] [data-slot=quota-unknown]')`)).toBe(true);
+        }
+        const measured = await page.eval<{ scrollWidth: number; clientWidth: number }>(MEASURE);
+        expect(measured.scrollWidth).toBeLessThanOrEqual(measured.clientWidth);
+        if (evidence) {
+          await mkdir(evidence, { recursive: true });
+          await page.eval(`(${allowance}).scrollIntoView({ block: 'center' })`);
+          await writeFile(join(evidence, `gemini-ultra-${variant}-${width}.png`), await page.screenshot());
+        }
+        await page.eval(`${card}.querySelector('button[aria-label="Refresh ${name}"]').click()`);
+        await waitFor("refused account refresh clears allowance", 5_000, () => page.eval<boolean>(`
+          !(${allowance}) && !!${card}?.querySelector('[data-slot=quota-unknown]')
+        `));
+      }
+    } finally {
+      await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    }
+  }, 40_000);
+}
+
 const VOICE_VIEWPORTS = [
   { width: 390, height: 844, mobile: true },
   { width: 375, height: 667, mobile: true },

@@ -193,6 +193,7 @@ pub struct IdentityOverview {
     pub breach: bool,
     /// A login whose quota AIS cannot read (Google AI Ultra): one honest line in place of "no window data", with the gateway usage.
     pub quota_note: Option<String>,
+    pub ultra_details: Vec<String>,
 }
 
 impl IdentityOverview {
@@ -256,6 +257,17 @@ pub fn build_rows(
             IdentityOverview {
                 breach: breached.contains(&name),
                 quota_note: quota_note(&results),
+                ultra_details: results
+                    .iter()
+                    .find_map(|r| {
+                        let usage = r.gemini_ultra.as_ref()?;
+                        let reset = r
+                            .windows
+                            .first()
+                            .and_then(|window| window.resets_at.as_deref());
+                        Some(usage.lines(reset))
+                    })
+                    .unwrap_or_default(),
                 est_cost: costs.get(name.as_str()).copied(),
                 name,
                 session,
@@ -368,11 +380,29 @@ fn trim_tenth(formatted: String) -> String {
 /// The lines for one identity at the given width. Always fits within
 /// `width` cells; the split into 1 or 2 lines follows the mode.
 pub fn identity_lines(row: &IdentityOverview, mode: Mode, width: usize) -> Vec<Line<'static>> {
-    match mode {
+    let mut lines = match mode {
         Mode::Full => full_lines(row, width),
         Mode::Compact => compact_lines(row, width),
         Mode::Bars => vec![bars_line(row, width)],
+    };
+    if mode != Mode::Bars {
+        let available = width.saturating_sub(2).max(1);
+        for detail in &row.ultra_details {
+            let mut line = String::new();
+            for word in detail.split_whitespace() {
+                if !line.is_empty() && line.len() + word.len() + 1 > available {
+                    lines.push(Line::from(format!("  {line}")).dark_gray());
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(&widgets::ellipsize(word, available));
+            }
+            lines.push(Line::from(format!("  {line}")).dark_gray());
+        }
     }
+    lines
 }
 
 fn name_style(row: &IdentityOverview) -> Style {
@@ -860,6 +890,7 @@ mod tests {
             overage: None,
             manual_reset: None,
             quota_unknown: None,
+            gemini_ultra: None,
             ledger: None,
             holds: Vec::new(),
         }
@@ -981,6 +1012,7 @@ mod tests {
             reset: Some("Sep 14, 3:00 PM".to_string()),
             breach: false,
             quota_note: None,
+            ultra_details: vec![],
         };
         for width in [30, 34, 38, 42, 44, 60] {
             let lines = identity_lines(&row, Mode::Full, width);
@@ -1041,6 +1073,7 @@ mod tests {
             reset: None,
             breach: true,
             quota_note: None,
+            ultra_details: vec![],
         };
         let lines = identity_lines(&row, Mode::Full, 38);
         let head: String = lines[0]
@@ -1076,6 +1109,7 @@ mod tests {
             reset: Some("Sep 14".to_string()),
             breach: false,
             quota_note: None,
+            ultra_details: vec![],
         };
         for width in [22, 26, 29] {
             let lines = identity_lines(&row, Mode::Compact, width);
@@ -1119,6 +1153,7 @@ mod tests {
             reset: None,
             breach: false,
             quota_note: None,
+            ultra_details: vec![],
         };
         for width in [12, 18, 21] {
             let lines = identity_lines(&row, Mode::Bars, width);
@@ -1143,6 +1178,28 @@ mod tests {
                 .map(|s| s.content.chars().count())
                 .sum();
             assert!(used <= width, "bars line overflows {width}: {used}");
+        }
+    }
+
+    #[test]
+    fn ultra_report_shows_allowance_reset_and_shares_in_panel_modes() {
+        let ultra = serde_json::from_str(
+            r#"{"provider":"google","identity":{"name":"sample-ultra"},"status":"cached","windows":[{"label":"month","usedPercent":26.5,"resetsAt":"30 Dec 07:00 ICT"}],"geminiUltra":{"remainingPercent":73.5,"modelShares":[{"model":"gemini-4-neon","percent":90.9}]}}"#,
+        ).expect("valid report");
+        let limits = models::LimitsResponse { results: vec![ultra] };
+        let usage = models::UsageResponse { results: vec![], pending: false };
+        let rows = build_rows(&limits, &usage, &BTreeSet::new());
+        for (mode, width) in [(Mode::Full, 42), (Mode::Compact, 24)] {
+            let text = identity_lines(&rows[0], mode, width)
+                .into_iter()
+                .flat_map(|line| line.spans)
+                .map(|span| span.content.into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains("73.5% monthly remaining"), "{text}");
+            assert!(text.contains("Resets 30 Dec 07:00 ICT"), "{text}");
+            assert!(text.contains("gemini-4-neon 90.9%"), "{text}");
         }
     }
 
@@ -1200,6 +1257,7 @@ mod tests {
         let row = IdentityOverview {
             name: "sample-ultra".to_string(),
             quota_note: Some(note),
+            ultra_details: vec![],
             ..Default::default()
         };
         for (mode, width, line) in [(Mode::Full, 44, 1), (Mode::Compact, 30, 1)] {
@@ -1226,6 +1284,7 @@ mod tests {
             reset: None,
             breach: false,
             quota_note: None,
+            ultra_details: vec![],
         };
         let full = identity_lines(&row, Mode::Full, 38);
         let full_text: String = full[1]

@@ -70,6 +70,18 @@ describe("the Gemini agent-pool row", () => {
     expect(geminiPoolRow(only)!.identity.swapPool).toEqual({ accounts: [MEMBER], active: MEMBER });
   });
 
+  test("the live monthly Ultra display does not change pool ranking", () => {
+    const mapped = [
+      row("sample-ultra", undefined, {
+        status: "live",
+        geminiUltra: { capturedAt: Date.parse("2026-11-29T08:00:00.000Z"), remainingPercent: 100 },
+      }),
+      row("sample-antigravity", 40),
+    ].map((r) => mapGatewayLimitRow(r)!);
+    expect(mapped[0]?.windows[0]?.usedPercent).toBe(0);
+    expect(geminiPoolActive(mapped)).toBe("sample-antigravity");
+  });
+
   test("adds the row once and never for another provider", () => {
     const claude = [{ toolName: "claude", provider: "anthropic", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable" }] as unknown as ToolLimitResult[];
     expect(withGeminiPoolRow(claude)).toBe(claude);

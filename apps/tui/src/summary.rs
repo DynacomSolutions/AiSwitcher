@@ -228,6 +228,7 @@ mod tests {
             overage: None,
             manual_reset: None,
             quota_unknown: None,
+            gemini_ultra: None,
             ledger: None,
             holds: Vec::new(),
         }

@@ -177,12 +177,51 @@ pub struct LimitResult {
     /// Google AI Ultra: AIS cannot read the quota. Not a failure and not zero.
     #[serde(default, rename = "quotaUnknown", alias = "quota_unknown")]
     pub quota_unknown: Option<bool>,
+    /// Monthly allowance reported by Google for this account.
+    #[serde(default, rename = "geminiUltra")]
+    pub gemini_ultra: Option<GeminiUltraUsage>,
     /// Gemini: this login's own gateway traffic (usage, never a quota).
     #[serde(default)]
     pub ledger: Option<LedgerInfo>,
     /// Gemini: holds that stand now. Only the count is shown.
     #[serde(default)]
     pub holds: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiUltraUsage {
+    pub remaining_percent: f64,
+    pub model_shares: Option<Vec<GeminiUltraModelShare>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GeminiUltraModelShare {
+    pub model: String,
+    pub percent: f64,
+}
+
+impl GeminiUltraUsage {
+    pub fn lines(&self, reset: Option<&str>) -> Vec<String> {
+        let mut lines = vec![
+            format!("{}% monthly remaining", self.remaining_percent),
+            reset.map_or_else(
+                || "Reset time unknown".to_string(),
+                |time| format!("Resets {time}"),
+            ),
+        ];
+        if let Some(shares) = &self.model_shares {
+            lines.push("Share of usage by model".to_string());
+            lines.extend(
+                shares
+                    .iter()
+                    .map(|share| format!("{} {}%", share.model, share.percent)),
+            );
+        } else {
+            lines.push("Model usage shares unavailable".to_string());
+        }
+        lines
+    }
 }
 
 /// Mirrors LimitLedger from src/cli/limits/types.ts.

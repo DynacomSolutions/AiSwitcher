@@ -2,6 +2,7 @@ import type { Identity, ToolConfig } from "../types.ts";
 import type { LockOptions } from "../claude-swap-lock.ts";
 import type { ExtraUsageInfo, ManualResetInfo } from "../../cli/limits/types.ts";
 import type { PoolIdentity } from "./swap-pool.ts";
+import type { GeminiUltraUsage } from "../../gateway/gemini-ultra-report.ts";
 
 /**
  * Provider-neutral swap pool contract. The core (ledger, chooseBest,
@@ -73,6 +74,10 @@ export interface PoolUsage {
   note?: string;
   /** Gemini `google-ai-plan`: AIS cannot read the quota of this route, so the limit is unknown (never zero, never estimated). Holds and the ledger still show. */
   quotaUnknown?: true;
+  /** Ultra monthly display data, separate from routing and reset windows. */
+  geminiUltra?: GeminiUltraUsage;
+  /** Internal binding to the AIS login generation. Never include it in an API response. */
+  geminiUltraBinding?: string;
   retryAfterSeconds?: number;
   capturedAt: string;
   /** Gateway only: the last good figure, kept because the latest refresh failed or had no figure. Shown, never used to refuse. */

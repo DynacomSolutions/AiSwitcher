@@ -1,3 +1,4 @@
+import { parseGeminiUltraUsage } from "../gateway/gemini-ultra-report.ts";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { categorizeByLabel, categorizeByMinutes } from "../cli/limits/bucket.ts";
 import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitLedger, LimitWindow, LimitsToolName, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
@@ -234,6 +235,16 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
   const holds = parseHolds(r.holds);
   const ledger = r.provider === "gemini" ? parseLedger(r.ledger) : undefined;
   const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(ledger ? { ledger } : {}), ...(r.provider === "gemini" && r.quotaUnknown === true ? { quotaUnknown: true as const } : {}), ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
+  const geminiUltra = r.provider === "gemini" && r.status === "live" && r.stale !== true ? parseGeminiUltraUsage(r.geminiUltra) : undefined;
+  if (geminiUltra) {
+    const window: LimitWindow = {
+      label: "month",
+      category: "month",
+      usedPercent: 100 - geminiUltra.remainingPercent,
+      ...humanReset(geminiUltra.resetAt === undefined ? undefined : new Date(geminiUltra.resetAt).toISOString()),
+    };
+    return { ...base, quotaUnknown: undefined, geminiUltra, windows: [window], status: "live", capturedAt: new Date(geminiUltra.capturedAt).toISOString() };
+  }
   const windows: LimitWindow[] = [];
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;
