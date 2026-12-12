@@ -27,7 +27,7 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 4;
+export const PROJECT_RECOVERY_VERSION = 5;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;
@@ -107,12 +107,15 @@ const codexEvidence = (a: string): string => `(${a}.provider = 'codex' AND COALE
 const WINDOW = "g.ts >= $1::timestamptz AND g.ts < $2::timestamptz";
 const PROV = "gateway_usage_project_recovery_rows";
 const unknownPriorKey = (p: string): string => `(${p}.key_recovered AND NOT ${p}.previous_key_known)`;
-// Retry a retracted legacy label only with its recovered key intact. The write also requires archive proof.
+const matchesRetraction = (g: string, p: string): string =>
+  `(${g}.project IS NOT DISTINCT FROM ${p}.previous_project AND
+     (NOT ${p}.expected_key_known OR ${g}.session_key IS NOT DISTINCT FROM ${p}.expected_session_key))`;
 const eligibleProvenance = (g: string, p: string): string =>
-  `(${p}.historical_key IS NULL OR (${p}.disposition = 'retracted'
-    AND (NOT ${unknownPriorKey(p)} OR ${g}.session_key = ${p}.session_key)))`;
+  `(${p}.historical_key IS NULL OR (${p}.disposition = 'retracted' AND ${p}.expected_key_known AND ${matchesRetraction(g, p)}))`;
 const keyChanged = (g: string, p: string): string =>
-  `CASE WHEN ${p}.key_recovered THEN ${g}.session_key ELSE btrim(${g}.session_key) END IS DISTINCT FROM ${p}.session_key`;
+  `CASE WHEN ${p}.expected_key_known THEN ${g}.session_key IS DISTINCT FROM ${p}.expected_session_key
+        WHEN ${p}.key_recovered THEN ${g}.session_key IS DISTINCT FROM ${p}.session_key
+        ELSE btrim(${g}.session_key) IS DISTINCT FROM ${p}.session_key END`;
 
 interface RecoveryState { version: number; cursor: string | null; resume: [string, string, string] | null; budget: number | null; sweepDay: string | null; sweepAt: Date | null }
 
@@ -172,15 +175,15 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
     const place = { kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool };
     if (provider !== "claude") return deriveSessionIdentity(place) === identity;
     // Generic archive roots carry no account evidence. Check each explicit source independently.
+    const defaultRoot = /(?:^|[\\/])\.claude(?:[\\/](?:projects|sessions|archived_sessions))*[\\/]*$/;
     const identities = [
       f.identity?.trim(),
+      f.pool?.trim(),
+      defaultRoot.test(f.root ?? "") ? "default" : null,
       deriveSessionPathIdentity({ kind: provider, root: null, relPath: f.rel_path }),
       deriveSessionPathIdentity({ kind: provider, root: f.root, relPath: null }),
     ].filter(Boolean);
-    if (identities.length > 0) return identities.every((account) => account === identity);
-    // An actual default config root is distinct from a neutral archive directory named "claude".
-    const defaultRoot = /(?:^|[\\/])\.claude(?:[\\/](?:projects|sessions|archived_sessions))*[\\/]*$/;
-    return f.pool?.trim() === identity || (identity === "default" && defaultRoot.test(f.root ?? ""));
+    return identities.length > 0 && identities.every((account) => account === identity);
   };
 
   const allFiles = (await tx`
@@ -260,14 +263,23 @@ const noteTs = (t: Totals, ts: unknown): void => {
 
 const dayBounds = (day: string): [string, string] => [`${day}T00:00:00Z`, `${addDays(day, 1)}T00:00:00Z`];
 
-/** Release rows whose project ownership changed. Keep their provenance so a blank manual project stays blank. */
-async function retireStaleProvenance(tx: SQL, lo: string, hi: string): Promise<void> {
-  await tx.unsafe(
-    `UPDATE ${PROV} p SET disposition = 'manual_override'
-     WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND p.disposition = 'active' AND NOT EXISTS (
-       SELECT 1 FROM gateway_usage g WHERE g.historical_key = p.historical_key AND g.ts = p.ts AND ${WINDOW}
-         AND g.app = 'historical-ingest' AND g.project = p.label)`,
-    [lo, hi]);
+/** Release ownership after an independent edit. An unpriced Codex edit also changes Bedrock evidence. */
+async function retireStaleProvenance(tx: SQL, lo: string, hi: string): Promise<string | null> {
+  const rows = (await tx.unsafe(
+    `WITH stale AS (
+       SELECT p.historical_key, p.ts, ${codexEvidence("g")} AS codex_evidence
+       FROM ${PROV} p LEFT JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts AND ${WINDOW}
+         AND g.app = 'historical-ingest'
+       WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND (
+         (p.disposition = 'active' AND g.project IS DISTINCT FROM p.label) OR
+         (p.disposition = 'retracted' AND (g.historical_key IS NULL OR NOT ${matchesRetraction("g", "p")})))),
+     r AS (
+       UPDATE ${PROV} p SET disposition = 'manual_override'
+       FROM stale s WHERE p.historical_key = s.historical_key AND p.ts = s.ts
+       RETURNING p.ts, s.codex_evidence)
+     SELECT min(ts) FILTER (WHERE codex_evidence) AS min_ts FROM r`,
+    [lo, hi])) as Array<{ min_ts: unknown }>;
+  return isoOf(rows[0]?.min_ts);
 }
 
 /** The session-days of one day that the pass reads: sessions with blank billable rows and sessions that hold rows the pass wrote. */
@@ -316,15 +328,16 @@ async function applyRecovered(
        UPDATE gateway_usage g SET project = t.label, session_key = CASE WHEN t.fill_key THEN t.sid ELSE g.session_key END FROM t
        WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest'
          AND g.project IS NOT DISTINCT FROM t.old_project AND g.session_key IS NOT DISTINCT FROM t.old_key
-       RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
+       RETURNING g.historical_key, g.ts, g.session_key, ${codexEvidence("g")} AS codex_evidence),
      i AS (
-       INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, previous_session_key, previous_key_known, disposition, version, written_at)
+       INSERT INTO ${PROV} (historical_key, ts, provider, identity, session_key, label, previous_project, key_recovered, previous_session_key, previous_key_known, disposition, version, written_at, expected_session_key, expected_key_known)
        SELECT t.historical_key, t.ts, t.provider, t.identity, t.sid, t.label, t.old_project, t.fill_key OR t.unknown_key,
-              CASE WHEN t.fill_key THEN t.old_key END, NOT t.unknown_key, 'active', $8::int, now()
+              CASE WHEN t.fill_key THEN t.old_key END, NOT t.unknown_key, 'active', $8::int, now(), u.session_key, true
        FROM t JOIN u ON u.historical_key = t.historical_key AND u.ts = t.ts
        ON CONFLICT (historical_key, ts) DO UPDATE SET provider = EXCLUDED.provider, identity = EXCLUDED.identity, session_key = EXCLUDED.session_key,
          label = EXCLUDED.label, previous_project = EXCLUDED.previous_project, key_recovered = EXCLUDED.key_recovered, previous_session_key = EXCLUDED.previous_session_key,
-         previous_key_known = EXCLUDED.previous_key_known, disposition = EXCLUDED.disposition, version = EXCLUDED.version, written_at = EXCLUDED.written_at
+         previous_key_known = EXCLUDED.previous_key_known, disposition = EXCLUDED.disposition, version = EXCLUDED.version, written_at = EXCLUDED.written_at,
+         expected_session_key = EXCLUDED.expected_session_key, expected_key_known = EXCLUDED.expected_key_known
        RETURNING ts)
      SELECT (SELECT count(*) FROM i)::int AS changed, min(ts) AS min_ts, bool_or(codex_evidence) AS codex_changed FROM u`,
     [lo, hi, list.map((l) => l.provider), list.map((l) => l.identity), list.map((l) => l.session), list.map((l) => l.label), list.map((l) => l.archived), PROJECT_RECOVERY_VERSION],
@@ -352,9 +365,10 @@ async function reviseOwn(
                                  THEN t.previous_session_key ELSE g.session_key END
        FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW} AND g.app = 'historical-ingest' AND g.project = t.old_label
          AND g.session_key IS NOT DISTINCT FROM t.current_key AND t.old_label IS DISTINCT FROM t.new_label
-       RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
+       RETURNING g.historical_key, g.ts, g.session_key, ${codexEvidence("g")} AS codex_evidence),
      r AS (
        UPDATE ${PROV} p SET label = COALESCE(t.new_label, p.label), version = $7::int, written_at = now(),
+         expected_session_key = u.session_key, expected_key_known = true,
          disposition = CASE WHEN t.manual_key THEN 'manual_override' WHEN t.new_label IS NULL THEN 'retracted' ELSE 'active' END
        FROM t, u WHERE p.historical_key = t.historical_key AND p.ts = t.ts AND u.historical_key = t.historical_key AND u.ts = t.ts
        RETURNING 1)
@@ -425,7 +439,11 @@ async function evaluateDay(ctx: Ctx, day: string, resume: [string, string, strin
     await recomputeDayStats(tx, day, true);
     return { done: true, last: null };
   }
-  await retireStaleProvenance(tx, lo, hi);
+  const manualCodexTs = await retireStaleProvenance(tx, lo, hi);
+  if (manualCodexTs !== null) {
+    noteTs(totals, manualCodexTs);
+    totals.codexChanged = true;
+  }
   const candidates = await readCandidates(tx, lo, hi, resume ?? ["", "", ""], ctx.budget + 1);
   const batch = candidates.slice(0, ctx.budget);
   let last: [string, string, string] | null = resume;
@@ -536,6 +554,7 @@ async function reduceWork(sql: SQL, opts: ProjectRecoveryOptions, current: Ctx["
   await sql.begin(async (tx) => {
     await tx.unsafe("SET LOCAL statement_timeout = 30000");
     await tx.unsafe("SET LOCAL lock_timeout = 5000");
+    await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
     const state = await readState(tx);
     const max = Math.max(1, Math.trunc(opts.maxSessions ?? PROJECT_RECOVERY_MAX_SESSIONS));
     const budget = Math.min(max, state.budget ?? max);
@@ -565,6 +584,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return skipped;
 
+    await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
     const state = await readState(tx);
     let budget = Math.min(maxSessions, state.budget ?? maxSessions);
     const days = Math.max(1, Math.min(configuredDays, budget));
@@ -645,27 +665,36 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs ?? 120_000)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { reverted: 0, skippedChanged: 0, more: true, minTs: null };
+    await tx`SET LOCAL ais.project_recovery_protocol = '2'`;
     const out = (await tx.unsafe(
       `WITH t AS MATERIALIZED (
          SELECT p.historical_key, p.ts, p.label, p.previous_project, p.key_recovered, p.previous_session_key, p.previous_key_known,
-                g.session_key AS current_key, ${keyChanged("g", "p")} AS manual_key
+                p.disposition, g.session_key AS current_key, ${keyChanged("g", "p")} AS manual_key,
+                ${codexEvidence("g")} AS codex_evidence
          FROM ${PROV} p LEFT JOIN gateway_usage g ON g.historical_key = p.historical_key AND g.ts = p.ts AND ${WINDOW}
-         WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND p.disposition = 'active'
+           AND g.app = 'historical-ingest'
+         WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND (
+           p.disposition = 'active' OR
+           (p.disposition = 'retracted' AND (g.historical_key IS NULL OR NOT ${matchesRetraction("g", "p")})))
          ORDER BY p.ts, p.historical_key LIMIT $3::int),
        u AS (
          UPDATE gateway_usage g SET project = t.previous_project,
                 session_key = CASE WHEN t.key_recovered AND t.previous_key_known AND NOT t.manual_key
                                    THEN t.previous_session_key ELSE g.session_key END
          FROM t WHERE g.historical_key = t.historical_key AND g.ts = t.ts AND ${WINDOW}
-           AND g.app = 'historical-ingest' AND g.project = t.label AND g.session_key IS NOT DISTINCT FROM t.current_key
-         RETURNING g.historical_key, g.ts, ${codexEvidence("g")} AS codex_evidence),
+           AND t.disposition = 'active' AND g.app = 'historical-ingest' AND g.project = t.label AND g.session_key IS NOT DISTINCT FROM t.current_key
+         RETURNING g.historical_key, g.ts, g.session_key, ${codexEvidence("g")} AS codex_evidence),
        r AS (
-         UPDATE ${PROV} p SET disposition = CASE WHEN t.manual_key OR u.historical_key IS NULL THEN 'manual_override' ELSE 'retracted' END
+         UPDATE ${PROV} p SET disposition = CASE WHEN t.manual_key OR u.historical_key IS NULL THEN 'manual_override' ELSE 'retracted' END,
+           expected_session_key = CASE WHEN u.historical_key IS NOT NULL THEN u.session_key ELSE p.expected_session_key END,
+           expected_key_known = u.historical_key IS NOT NULL OR p.expected_key_known
          FROM t LEFT JOIN u ON u.historical_key = t.historical_key AND u.ts = t.ts
          WHERE p.historical_key = t.historical_key AND p.ts = t.ts
-         RETURNING to_char(p.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day)
-       SELECT (SELECT count(*) FROM t)::int AS taken, (SELECT count(*) FROM u)::int AS changed, (SELECT min(ts) FROM u) AS min_ts,
-              (SELECT bool_or(codex_evidence) FROM u) AS codex_changed,
+         RETURNING p.ts, to_char(p.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+                   COALESCE(t.codex_evidence, false) OR COALESCE(u.codex_evidence, false) AS codex_evidence)
+       SELECT (SELECT count(*) FROM t)::int AS taken, (SELECT count(*) FROM u)::int AS changed,
+              LEAST((SELECT min(ts) FROM u), (SELECT min(ts) FROM r WHERE codex_evidence)) AS min_ts,
+              (SELECT bool_or(codex_evidence) FROM r) AS codex_changed,
               (SELECT array_agg(DISTINCT day ORDER BY day) FROM r) AS days`,
       [lo, hi, limit])) as Array<{ taken: number; changed: number; min_ts: unknown; codex_changed: boolean | null; days: string[] | null }>;
     const r = out[0]!;

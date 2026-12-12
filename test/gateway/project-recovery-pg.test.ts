@@ -6,6 +6,9 @@ import { migrate } from "../../src/gateway/pg-store.ts";
 import {
   PROJECT_RECOVERY_VERSION, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
 } from "../../src/gateway/project-recovery-pg.ts";
+import ownershipMigration from "../../src/gateway/migrations/0077_project_recovery_ownership.sql" with { type: "text" };
+import protocolMigration from "../../src/gateway/migrations/0078_project_recovery_protocol.sql" with { type: "text" };
+import { legacyApply, legacyCleanup, legacyRevise, legacyRollback } from "./fixtures/project-recovery-v2.ts";
 
 /** All data is synthetic. The tables are shadowed by temp tables, so the shared test database is never touched. */
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -206,6 +209,50 @@ if (!url && process.env.CI && !optOut) {
         expect(await projectOf(d, ref, foreign)).toEqual([null]);
       }
       expect(await totals(d)).toEqual(before);
+    });
+
+    test("treats a Claude default root as explicit account evidence in files, alternate paths and parents", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      const root = "/srv/.claude/projects";
+      const path = (session: string) => `claude/${ACCT}/projects/-srv-repositories-${ORG}-${REPO}/${session}.jsonl`;
+      const cases = [
+        { ref: "default-only", stored: null, pool: null, relative: false, recovered: "default" },
+        { ref: "default-stored-conflict", stored: ACCT, pool: null, relative: false, recovered: null },
+        { ref: "default-relative-conflict", stored: null, pool: null, relative: true, recovered: null },
+        { ref: "default-pool-conflict", stored: null, pool: ACCT, relative: false, recovered: null },
+      ];
+      for (const { ref, stored, pool, relative } of cases) {
+        await addSession(d, { ref, cwd: repo() });
+        await d`UPDATE ais_session_file SET identity = ${stored}, pool = ${pool}, root = ${root},
+                  rel_path = ${relative ? path(ref) : `fixture/${ref}.jsonl`} WHERE session_ref = ${ref}`;
+        for (const identity of ["default", ACCT]) await addRow(d, { ts, session: ref, identity, keyless: true });
+      }
+      const alternate = "default-alternate-conflict";
+      await addSession(d, { ref: alternate });
+      await d`INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+              SELECT id, 'node-fixture', ${root}, ${path(alternate)}, 'fixture' FROM ais_session_file WHERE session_ref = ${alternate}`;
+      await addRow(d, { ts, session: alternate, keyless: true });
+
+      for (const conflict of [true, false]) {
+        const parent = `default-parent-${conflict}`;
+        const child = `default-child-${conflict}`;
+        await addSession(d, { ref: parent, cwd: repo(OTHER) });
+        await d`UPDATE ais_session_file SET root = ${conflict ? root : "/srv/claude"} WHERE session_ref = ${parent}`;
+        await addSession(d, { ref: child, parent, cwd: repo() });
+        await addRow(d, { ts, session: child, keyless: true });
+      }
+
+      expect((await catchUp(d)).rowsRecovered).toBe(2);
+      for (const { ref, recovered } of cases) {
+        for (const identity of ["default", ACCT]) {
+          expect(await projectOf(d, ref, identity)).toEqual([recovered === identity ? LABEL : null]);
+        }
+      }
+      expect(await projectOf(d, alternate)).toEqual([null]);
+      expect(await projectOf(d, "default-child-true")).toEqual([LABEL]);
+      expect(await projectOf(d, "default-child-false")).toEqual([null]);
     });
 
     test("recovers an extractor key for a1 and rejects malformed or foreign references", async () => {
@@ -648,6 +695,189 @@ if (!url && process.env.CI && !optOut) {
         { project: " ", session_key: legacy },
       ]);
       expect(await totals(d)).toEqual(before);
+    });
+
+    test("retains independent edits to the exact project and key left by retraction across sweeps", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      const cases = [
+        { session: "retracted-key-empty", before: " ", after: "" },
+        { session: "retracted-key-null", before: "", after: null },
+        { session: "retracted-key-whitespace", before: null, after: " \t " },
+        { session: "retracted-project-edited", before: null, after: null },
+        { session: "retracted-unchanged", before: " ", after: " " },
+      ];
+      for (const { session, before } of cases) {
+        await addSession(d, { ref: session, cwd: repo() });
+        await addRow(d, { ts, session });
+        await d`UPDATE gateway_usage SET session_key = ${before} WHERE session_key = ${session}`;
+      }
+      expect((await catchUp(d)).rowsRecovered).toBe(cases.length);
+      expect(await rollbackRecoveredProjects(d)).toMatchObject({ reverted: cases.length });
+      const expected = await d`SELECT session_key AS session, expected_session_key AS key, expected_key_known AS known
+                              FROM gateway_usage_project_recovery_rows ORDER BY session_key`;
+      expect([...expected]).toEqual(cases.map(({ session, before }) => ({ session, key: before, known: true })));
+      for (const { session, after } of cases) {
+        await d`UPDATE gateway_usage SET session_key = ${after}, project = ${session.endsWith("edited") ? `${ORG}/manual` : null}
+                WHERE historical_key LIKE ${`tr:claude:${ACCT}:${session}:%`}`;
+      }
+
+      expect(await recoverHistoricalProjects(d, { now: NOW })).toMatchObject({ rowsRecovered: 1, rowsRevised: 0 });
+      await d`UPDATE gateway_usage SET project = '' WHERE historical_key LIKE 'tr:%:retracted-project-edited:%'`;
+      const next = new Date(NOW.getTime() + 10 * 60_000);
+      expect(await recoverHistoricalProjects(d, { now: next })).toMatchObject({ rowsRecovered: 0, rowsRevised: 0 });
+      await rereadAll(d);
+      expect(await catchUp(d)).toMatchObject({ rowsRecovered: 0, rowsRevised: 0 });
+      for (const { session, after } of cases) {
+        const unchanged = session.endsWith("unchanged");
+        expect(await d`SELECT project, session_key FROM gateway_usage
+                       WHERE historical_key LIKE ${`tr:claude:${ACCT}:${session}:%`}` as ProjectFields[]).toEqual([
+          { project: unchanged ? LABEL : session.endsWith("edited") ? "" : null, session_key: unchanged ? session : after },
+        ]);
+      }
+      expect(await d`SELECT historical_key FROM gateway_usage_project_recovery_rows WHERE disposition = 'manual_override'`).toHaveLength(4);
+    });
+
+    for (const operation of ["recovery", "rollback"] as const) {
+      test(`an independent Codex project edit alone invalidates spend evidence during ${operation} once`, async () => {
+        const d = await open();
+        await reset(d);
+        const firstTs = "2026-06-02T11:00:00Z";
+        for (const [session, ts] of [["codex-edited-first", firstTs], ["codex-edited-second", "2026-06-03T10:00:00Z"]] as const) {
+          await addSession(d, { ref: session, kind: "codex", cwd: repo() });
+          await addRow(d, { ts, session, provider: "codex", cost: null });
+        }
+        expect((await catchUp(d)).rowsRecovered).toBe(2);
+        await d`UPDATE gateway_usage SET project = CASE WHEN session_key = 'codex-edited-first' THEN NULL ELSE 'acme-org/manual' END`;
+        const setFreshState = async () => {
+          await d`UPDATE gateway_usage_projects_state SET rolled_through = '2026-06-30', complete = true`;
+          await d`INSERT INTO gateway_usage_historical_history_state (source, generation) VALUES ('fixture', now())`;
+        };
+        const rollupState = () => d`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS day, complete FROM gateway_usage_projects_state`;
+        const run = async () => {
+          if (operation === "rollback") return await rollbackRecoveredProjects(d);
+          await rereadAll(d);
+          return await recoverHistoricalProjects(d, { now: NOW });
+        };
+        await setFreshState();
+        await d`CREATE OR REPLACE FUNCTION pg_temp.reject_history_invalidation() RETURNS trigger
+                LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt history invalidation'; END; $$`;
+        await d`CREATE TRIGGER reject_history_invalidation BEFORE DELETE ON gateway_usage_historical_history_state
+                FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.reject_history_invalidation()`;
+        try {
+          await expect(run()).rejects.toThrow("interrupt history invalidation");
+          expect([...await rollupState()]).toEqual([{ day: "2026-06-30", complete: true }]);
+          expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(1);
+          expect(await d`SELECT historical_key FROM gateway_usage_project_recovery_rows WHERE disposition = 'manual_override'`).toHaveLength(0);
+        } finally {
+          await d`DROP TRIGGER reject_history_invalidation ON gateway_usage_historical_history_state`;
+        }
+        expect(await run()).toMatchObject({ minTs: new Date(firstTs).toISOString(),
+          ...(operation === "rollback" ? { reverted: 0, skippedChanged: 2 } : { rowsRecovered: 0, rowsRevised: 0 }) });
+        expect([...await rollupState()]).toEqual([{ day: "2026-06-02", complete: false }]);
+        expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(0);
+        await setFreshState();
+        expect(await run()).toMatchObject({ minTs: null });
+        expect([...await rollupState()]).toEqual([{ day: "2026-06-30", complete: true }]);
+        expect(await d`SELECT source FROM gateway_usage_historical_history_state`).toHaveLength(1);
+        expect(await projectOf(d, "codex-edited-first", ACCT, "codex")).toEqual([null]);
+        expect(await projectOf(d, "codex-edited-second", ACCT, "codex")).toEqual([`${ORG}/manual`]);
+      });
+    }
+
+    test("replays ownership and protocol migrations over existing columns, triggers and history", async () => {
+      const d = await open();
+      await d.begin(async (tx) => {
+        await tx`CREATE SCHEMA project_recovery_migration_fixture`;
+        await tx`SET LOCAL search_path = project_recovery_migration_fixture, public`;
+        // Start with the ownership columns from a previously migrated database.
+        await tx`CREATE TABLE project_recovery_migration_fixture.gateway_usage_project_recovery_rows
+                 (LIKE public.gateway_usage_project_recovery_rows INCLUDING ALL)`;
+        await tx`CREATE TABLE project_recovery_migration_fixture.gateway_usage_project_recovery_state
+                 (LIKE public.gateway_usage_project_recovery_state INCLUDING ALL)`;
+        await tx`ALTER TABLE project_recovery_migration_fixture.gateway_usage_project_recovery_rows
+                 DROP COLUMN expected_key_known, DROP COLUMN expected_session_key`;
+        // The connection's other tests use temp tables. Resolve the recovery tables in this schema first.
+        await tx`SET LOCAL search_path = project_recovery_migration_fixture, pg_temp, public`;
+        await tx.unsafe(ownershipMigration);
+        await tx`INSERT INTO gateway_usage_project_recovery_rows
+                 (historical_key, ts, provider, identity, session_key, label, key_recovered, disposition, version)
+                 VALUES ('tr:claude:acct-alpha:legacy-fixture:1', '2026-06-02T10:00:00Z', 'claude', 'acct-alpha',
+                         'legacy-fixture', 'acme-org/acme-app', true, 'retracted', 4)`;
+        await tx.unsafe(protocolMigration);
+        const snapshot = async () => ({
+          provenance: [...await tx`SELECT expected_session_key, expected_key_known, previous_key_known
+                                    FROM gateway_usage_project_recovery_rows`],
+          history: [...await tx`SELECT provenance FROM gateway_usage_project_recovery_row_history`],
+        });
+        const first = await snapshot();
+        expect(first.provenance).toEqual([{ expected_session_key: "legacy-fixture", expected_key_known: true, previous_key_known: false }]);
+        expect(first.history).toHaveLength(1);
+        await tx.unsafe(ownershipMigration);
+        await tx.unsafe(protocolMigration);
+        expect(await snapshot()).toEqual(first);
+        await tx`DROP SCHEMA project_recovery_migration_fixture CASCADE`;
+      });
+    });
+
+    test("fences base-version cleanup, reassignment, revision and rollback between new passes", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      const session = "mixed-worker";
+      const bounds = ["2026-06-02T00:00:00Z", "2026-06-03T00:00:00Z"];
+      const applyParams = [...bounds, ["claude"], [ACCT], [session], [LABEL], [true], 2];
+      await addSession(d, { ref: session, cwd: repo() });
+      await addRow(d, { ts, session, keyless: true });
+      const seeded = await d.unsafe(legacyApply, applyParams) as Array<{ changed: number }>;
+      expect(seeded[0]?.changed).toBe(1);
+      const tasks = ["gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows"];
+      for (const table of tasks) {
+        const triggers = await d`SELECT pg_get_triggerdef(oid) AS definition FROM pg_trigger
+                                 WHERE tgname = 'require_project_recovery_protocol' AND tgrelid = ${`public.${table}`}::regclass` as Array<{ definition: string }>;
+        expect(triggers).toHaveLength(1);
+        await d.unsafe(triggers[0]!.definition.replace(`ON public.${table} `, `ON pg_temp.${table} `));
+      }
+      try {
+        expect((await catchUp(d)).rowsRecovered).toBe(0);
+        const snapshot = async () => ({
+          ledger: [...await d`SELECT * FROM gateway_usage ORDER BY ts, historical_key`],
+          provenance: [...await d`SELECT * FROM gateway_usage_project_recovery_rows ORDER BY ts, historical_key`],
+          history: [...await d`SELECT * FROM gateway_usage_project_recovery_row_history ORDER BY archived_at`],
+          cursor: [...await d`SELECT * FROM gateway_usage_project_recovery_state`],
+        });
+        const attemptLegacyWrites = async () => {
+          const error = "historical project recovery requires write protocol 2";
+          const before = await snapshot();
+          await expect(d`INSERT INTO gateway_usage_project_recovery_state (id, version, done_through)
+                         VALUES (1, 2, NULL) ON CONFLICT (id) DO NOTHING`).rejects.toThrow(error);
+          await expect(d.unsafe(legacyCleanup, bounds)).rejects.toThrow(error);
+          await expect(d.unsafe(legacyApply, applyParams)).rejects.toThrow(error);
+          await expect(d.unsafe(legacyRevise, [...bounds, ["claude"], [ACCT], [session], [""], 2])).rejects.toThrow(error);
+          await expect(d.unsafe(legacyRollback, [...bounds, 10])).rejects.toThrow(error);
+          expect(await snapshot()).toEqual(before);
+        };
+
+        await attemptLegacyWrites();
+        await d`UPDATE gateway_usage SET project = '', session_key = '' WHERE app = 'historical-ingest'`;
+        await attemptLegacyWrites();
+        // An older worker can still ingest a new row without a recovery protocol marker.
+        await addRow(d, { ts, session: "mixed-new-ingest", project: LABEL });
+        expect(await recoverHistoricalProjects(d, { now: NOW })).toMatchObject({ rowsRecovered: 0, rowsRevised: 0 });
+        const after = await snapshot();
+        expect(after.provenance).toHaveLength(1);
+        expect(after.provenance[0]).toMatchObject({ disposition: "manual_override", version: 2 });
+        expect(after.history).toHaveLength(1);
+        expect(after.history[0]).toMatchObject({ provenance: { disposition: "active", version: 2, previous_key_known: false } });
+        await attemptLegacyWrites();
+        expect(await rollbackRecoveredProjects(d)).toMatchObject({ reverted: 0, skippedChanged: 0 });
+        expect(await d`SELECT project, session_key FROM gateway_usage WHERE historical_key LIKE 'tr:%:mixed-worker:%'` as ProjectFields[]).toEqual([
+          { project: "", session_key: "" },
+        ]);
+      } finally {
+        for (const table of tasks) await d.unsafe(`DROP TRIGGER require_project_recovery_protocol ON ${table}`);
+      }
     });
 
     test("late evidence for blank rows of an old day is found by the sweep", async () => {
