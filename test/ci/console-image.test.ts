@@ -81,6 +81,8 @@ describe("console image audit: paths", () => {
       "home/ais/.local/bin/", "home/ais/.local/bin/ais", "web/", "web/state/", "web/dist/index.html", "web/dist/assets/app.js",
       "usr/local/bin/ais", "usr/local/bin/bun", "usr/local/bin/bunx", "usr/local/bin/kubectl", "usr/local/share/ca-certificates/",
       "root/.bashrc", "tmp/", "etc/ssl/certs/ca-certificates.crt", "etc/ssl/certs/ACCVRAIZ1.pem", "usr/share/ca-certificates/mozilla/x.crt",
+      "opt/ais/", "opt/ais/usage-opencode/", "opt/ais/usage-opencode/LICENSE",
+      "opt/ais/usage-opencode/bin/", "opt/ais/usage-opencode/bin/opencode",
     ]) expect(pathViolation(path)).toBeNull();
   });
   test("credentials, private config and surprise files fail", () => {
@@ -89,6 +91,7 @@ describe("console image audit: paths", () => {
       "home/ais/.claude/.credentials.json", "home/ais/.npmrc", "web/state/server.json", "web/.env", "web/dist/.env.local",
       "web/server.key", "usr/local/bin/extra-tool", "usr/local/bin/.env", "opt/app/config.yaml", "root/.ssh/authorized_keys",
       "app/.git/config", "home/ais/notes.txt", "tmp/leftover",
+      "usr/local/bin/opencode", "opt/ais/usage-opencode/bin/extra-tool", "opt/ais/usage-opencode/auth.json",
     ]) expect(pathViolation(path)).not.toBeNull();
   });
 });

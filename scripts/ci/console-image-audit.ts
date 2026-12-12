@@ -18,6 +18,10 @@ export const ALLOWED_ENV = ["PATH", "HOME", "AIS_WEB_HOST", "AIS_WEB_PORT", "AIS
 
 /** Executables of the final stage (usr/local/bin). Nothing else may sit there. */
 const LOCAL_BIN = new Set(["ais", "bun", "bunx", "kubectl"]);
+const USAGE_OPENCODE_PATHS = new Set([
+  "opt/ais", "opt/ais/usage-opencode", "opt/ais/usage-opencode/LICENSE",
+  "opt/ais/usage-opencode/bin", "opt/ais/usage-opencode/bin/opencode",
+]);
 
 // Paths that the image builder controls. The Debian base owns the rest (etc, usr, var, lib).
 const USER_ROOTS = ["home", "web", "usr/local", "root", "opt", "srv", "tmp", "app", "mnt"];
@@ -66,7 +70,8 @@ export function pathViolation(raw: string): string | null {
   if (root === "root") {
     return /^root$|^root\/\.(bashrc|profile)$/.test(path) ? null : `unexpected file in the root home: ${path}`;
   }
-  // opt, srv, tmp, app, mnt: the image adds nothing there.
+  if (root === "opt" && USAGE_OPENCODE_PATHS.has(path)) return null;
+  // The other roots contain only their empty top-level directories.
   return parts.length > 1 ? `unexpected file under /${root}: ${path}` : null;
 }
 
