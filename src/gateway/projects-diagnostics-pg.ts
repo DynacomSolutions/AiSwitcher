@@ -1,5 +1,6 @@
 import type { SQL } from "bun";
 import { loadLiveCutoffs } from "./historical-ingest-pg.ts";
+import { readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
 import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
 
@@ -88,7 +89,8 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
       SELECT to_char(COALESCE(started_at, updated_at, last_ingest_at) AT TIME ZONE 'UTC', 'YYYY-MM') AS month, kind AS tool,
              COALESCE(project, '') <> '' AS has_project, count(*) AS files
       FROM ais_session_file GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`) as Array<Record<string, unknown>>;
-    return { buckets, totals, files, states, sessionStates, rolled, rolledTotals, trArchive, sessArchive };
+    const projectRecovery = await readProjectRecoveryDiagnostics(tx);
+    return { projectRecovery, buckets, totals, files, states, sessionStates, rolled, rolledTotals, trArchive, sessArchive };
   });
 
   // The unpriced list is a diagnostic extra: a timeout on it must never fail the endpoint. It runs in its own transaction (a timeout aborts the one above).
@@ -146,6 +148,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     postRollupUnattributedTotals: parts.rolledTotals.map((r) => ({
       month: String(r.month), estCostUsd: num(r.cost), requests: num(r.requests), tokens: num(r.tokens),
     })),
+    projectRecovery: parts.projectRecovery,
     unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
       transcriptFiles: parts.trArchive.map((r) => ({ month: String(r.month), tool: String(r.tool), hasProject: r.has_project === true, files: num(r.files) })),

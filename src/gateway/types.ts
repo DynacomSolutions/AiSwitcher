@@ -405,6 +405,17 @@ export interface UnattributedBucket {
   tokens: number;
 }
 
+/** Aggregate counts of the historical project recovery pass. Never holds a session id, a folder or a label. */
+export interface ProjectRecoveryDiagnostics {
+  /** The pass version of this build. */
+  version: number;
+  /** The version the stored cursor belongs to (null before the first pass). */
+  stateVersion: number | null;
+  /** The pass has read every UTC day before this one. */
+  doneThrough: string | null;
+  byMonthProviderCategory: Array<{ month: string; provider: string; category: string; sessions: number; rows: number; tokens: number; estCostUsd: number }>;
+}
+
 /** Read-only counts that show where unattributed usage comes from. Never holds a secret or a project name. */
 export interface ProjectsDiagnostics {
   generatedAt: string;
@@ -419,6 +430,8 @@ export interface ProjectsDiagnostics {
   /** Rows left in the rolled-up table with no project, by month, provider and identity (largest cost first). */
   postRollupUnattributed: Array<{ month: string; provider: string; identity: string; estCostUsd: number; requests: number; tokens: number }>;
   postRollupUnattributedTotals: Array<{ month: string; estCostUsd: number; requests: number; tokens: number }>;
+  /** What the historical project recovery pass found: recovered rows and the categories that stay unresolved. */
+  projectRecovery: ProjectRecoveryDiagnostics;
   /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */
   unpricedByProviderModel: Array<{ provider: string; model: string; requests: number; tokens: number }>;
   /** Archive file counts by month, tool and whether a project is known. `kind` names the tool for session files. */
