@@ -90,3 +90,130 @@ describe("cleanup", () => {
     expect(t.api.tabList.has(ta)).toBe(false);
   });
 });
+
+describe("title formats", () => {
+  test("mcp:launch ids, bare Claude in, hashes without folder and cut labels", () => {
+    const id = "mcp:launch:0042121ba8824a8d71fc0cd10aae7bfae3c2cb0d2dd7336fd87429353e8ea295";
+    expect(isFallbackLabel(id)).toBe(true);
+    expect(groupTitle(id)).toBe("Agent tabs");
+    expect(groupTitle("Claude in")).toBe("Agent tabs");
+    expect(groupTitle("Claude in (a1b2c3)")).toBe("Agent tabs");
+    expect(groupTitle("Claude (a1b2c3)")).toBe("Agent tabs");
+    expect(groupTitle("Claude in my-app (a1b")).toBe("my-app");
+    expect(groupTitle("Claude in my app (a1b2c3)")).toBe("my app");
+    expect(groupTitle("delegated-task:abc-def")).toBe("Agent tabs");
+    expect(groupTitle("Fix the Claude in login")).toBe("Fix the Claude in login");
+  });
+});
+
+describe("no adoption by a fallback name", () => {
+  test("a user group named Agent tabs or the folder is never adopted by a fallback session", async () => {
+    const t = setup();
+    const user = await t.api.tabs.create("https://user.example.com/");
+    const ug = await t.api.tabs.group([user.id]);
+    await t.api.tabGroups.update(ug, { title: "repo", color: "blue" });
+    const user2 = await t.api.tabs.create("https://user2.example.com/");
+    const ug2 = await t.api.tabs.group([user2.id]);
+    await t.api.tabGroups.update(ug2, { title: "Agent tabs", color: "red" });
+    const a = await t.create(mk("b", "t3h:k1", ROOT, "Claude in repo (111111)"));
+    const c = await t.create(mk("x", "mcp:launch:abc123", "mcp:launch:abc123", "mcp:launch:abc123"));
+    expect(t.api.tabList.get(a)!.groupId).not.toBe(ug);
+    expect(t.api.tabList.get(c)!.groupId).not.toBe(ug2);
+    expect(t.api.tabList.get(user.id)!.groupId).toBe(ug);
+    expect(t.api.tabList.get(user2.id)!.groupId).toBe(ug2);
+  });
+
+  test("a sibling joins only its own root, never an unrelated root with the same fallback title", async () => {
+    const t = setup();
+    const a = await t.create(mk("a", "t3h:1", "thread:r1", "Claude in repo (111111)"));
+    const b = await t.create(mk("b", "t3h:2", "thread:r2", "Claude in repo (222222)"));
+    expect(t.api.tabList.get(a)!.groupId).not.toBe(t.api.tabList.get(b)!.groupId);
+  });
+});
+
+describe("cleanup picks the same-group sibling", () => {
+  test("a live sibling in another group never receives the tabs", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const b = mk("b", "t3h:k1", ROOT, TITLE);
+    const ta = await t.create(a);
+    const tb = await t.create(b);
+    // b leaves the shared group (the user moved its tab elsewhere): its record points to another group
+    const solo = await t.api.tabs.group([tb]);
+    t.tabs.sessions.get("b")!.groupId = solo;
+    await t.call("tabs_context", {}, b);
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(false);
+    expect(t.tabs.sessions.get("b")!.tabIds.has(ta)).toBe(false);
+  });
+
+  test("a sibling of another identity never receives the tabs", async () => {
+    const t = setup();
+    const ta = await t.create(mk("a", ROOT, ROOT, TITLE));
+    await t.create(mk("y", "t3h:y", ROOT, TITLE, "bob"));
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(false);
+  });
+});
+
+describe("tabs that wait for the user", () => {
+  test("a held tab survives the end of its session and a worker restart", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const ta = await t.create(a);
+    const tb = await t.create(a);
+    t.tabs.holdForUser("a", ta, "dialog");
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.has(ta)).toBe(true);
+    expect(t.api.tabList.has(tb)).toBe(false);
+    const restarted = new TabManager(t.api, () => clock);
+    await restarted.load();
+    expect(restarted.isHeldForUser(ta)).toBe(true);
+    clock += 5 * 3_600_000; // no timer releases it
+    restarted.expireIdle();
+    expect(restarted.isHeldForUser(ta)).toBe(true);
+    restarted.releaseUserHold(ta);
+    expect(restarted.isHeldForUser(ta)).toBe(false);
+  });
+
+  test("a hold ends with the tab", async () => {
+    const t = setup();
+    const ta = await t.create(mk("a", ROOT, ROOT, TITLE));
+    t.tabs.holdForUser("a", ta, "dialog");
+    t.tabs.forget(ta);
+    expect(t.tabs.isHeldForUser(ta)).toBe(false);
+  });
+
+  test("a held adopted tab stays grouped when its session ends", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const ta = await t.create(a);
+    await t.tabs.addToSession(a, ta, true);
+    const gid = t.api.tabList.get(ta)!.groupId;
+    t.tabs.holdForUser("a", ta, "dialog");
+    await t.tabs.closeSession("a", "alice");
+    expect(t.api.tabList.get(ta)!.groupId).toBe(gid);
+  });
+});
+
+describe("idle expiry", () => {
+  test("expiry never closes a tab", async () => {
+    const t = setup();
+    const ta = await t.create(mk("a", ROOT, ROOT, TITLE));
+    t.tabs.expireIdle();
+    clock += 31 * 60_000;
+    t.tabs.expireIdle();
+    expect(t.api.tabList.has(ta)).toBe(true);
+    expect(t.tabs.sessions.get("a")!.tabIds.has(ta)).toBe(true);
+  });
+});
+
+describe("explicit new tabs", () => {
+  test("every tabs_create makes a new tab and all share one group", async () => {
+    const t = setup();
+    const a = mk("a", ROOT, ROOT, TITLE);
+    const ids = [await t.create(a), await t.create(a), await t.create(mk("b", "t3h:k1", ROOT, TITLE))];
+    expect(new Set(ids).size).toBe(3);
+    expect(new Set(ids.map(id => t.api.tabList.get(id)!.groupId)).size).toBe(1);
+  });
+});
