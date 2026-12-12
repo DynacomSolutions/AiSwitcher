@@ -1,6 +1,6 @@
 import { cp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { stampManifest } from "./stamp.ts";
+import { resolveBuildVersion, stampManifest } from "./stamp.ts";
 
 const root = import.meta.dir;
 // Optional output directory (the e2e builds into its own per-run directory).
@@ -22,7 +22,9 @@ for (const [entry, name, format] of entries) {
     process.exit(1);
   }
 }
-const aisVersion = (await Bun.file(join(root, "../../package.json")).json() as { version: string }).version;
+// A release build stamps the planned release tag (AIS_EXTENSION_VERSION, "v0.5.272" or "0.5.272"), never the root
+// package.json, which can lag behind the tag. A local build has no tag and keeps the package.json version.
+const aisVersion = resolveBuildVersion(process.env.AIS_EXTENSION_VERSION, (await Bun.file(join(root, "../../package.json")).json() as { version: string }).version);
 const manifest = stampManifest(await Bun.file(join(root, "manifest.json")).json() as Record<string, unknown>, aisVersion);
 await Bun.write(join(dist, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 await cp(join(root, "src/sidepanel/sidepanel.html"), join(dist, "sidepanel.html"));

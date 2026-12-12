@@ -78,6 +78,23 @@ describe("AIS Browser native helper", () => {
     }
   });
 
+  test("update that leaves a different version on disk is an error, never a success", async () => {
+    const ext = mkdtempSync(join(tmpdir(), "ais-ext-"));
+    try {
+      writeFileSync(join(ext, "manifest.json"), JSON.stringify({ version: "0.5.45" }));
+      const asked: string[] = [];
+      const update = async (v: string) => { asked.push(v); writeFileSync(join(ext, "manifest.json"), JSON.stringify({ version: "0.5.30" })); };
+      const r = await handleHostRequest({ type: "update" }, { extensionDir: ext, fetch: redirectTo("v0.5.46"), update });
+      expect(asked).toEqual(["0.5.46"]);
+      expect(r).toMatchObject({ ok: false });
+      expect((r as { error: string }).error).toContain("did not take");
+      const refused = await handleHostRequest({ type: "update" }, { extensionDir: ext, fetch: redirectTo("v0.5.46"), update: async () => { throw new Error("manifest mismatch"); } });
+      expect(refused).toEqual({ ok: false, error: "manifest mismatch" });
+    } finally {
+      rmSync(ext, { recursive: true, force: true });
+    }
+  });
+
   test("errors come back as a reply, and the host writes exactly one frame", async () => {
     const outs: Uint8Array[] = [];
     async function* input() { yield encodeFrame({ type: "check" }); }
