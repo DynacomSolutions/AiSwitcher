@@ -370,6 +370,8 @@ describe("review fixes", () => {
     expect(t.api.tabList.get(made)!.groupId).not.toBe(t.api.tabList.get(ids[0]!)!.groupId);
     // The chat's own session joins its recorded group by title after its session entry is gone.
     t.tabs.sessions.delete("sess-a");
+    clock += HOLDER_LIVE_MS + 1000; // the earlier holder is gone
+    expect(await t.tabs.reclaim(B)).toBe(true); // the join comes from the chat record, never from the title
     await t.create(B, "https://new.example.com/");
     await t.tabs.refreshAgents();
     const rec = (t.api.store.agentGroups as Array<{ identity: string; tabs: Array<{ owned: boolean }> }>).find(r => r.identity === "alice")!;

@@ -25,13 +25,20 @@ describe("one tab group per agent session", () => {
     expect(groupIds(api).size).toBe(1);
   });
 
-  test("a restart that lost its session map re-adopts the live group with the same title", async () => {
+  test("a restart that lost its session map regains the group through the chat record, never by its title", async () => {
     const api = new FakeChrome();
-    const first = await new TabManager(api).create(ref(), "https://a.example.com/");
+    const first = new TabManager(api);
+    const a = await first.create(ref(), "https://a.example.com/");
+    await first.refreshAgents(); // the record of the chat (identity, label, tabs it owns) is written
     api.session = {};
-    const second = await new TabManager(api).create(ref(), "https://b.example.com/");
-    expect(api.tabList.get(second.id)!.groupId).toBe(api.tabList.get(first.id)!.groupId);
-    expect(groupIds(api).size).toBe(1);
+    const lost = new TabManager(api);
+    await lost.load();
+    // Without the record call (reclaim) a new tab never joins a group because of its title.
+    const stranger = await new TabManager(api).create(ref("s9", "refactor login"), "https://z.example.com/");
+    expect(api.tabList.get(stranger.id)!.groupId).not.toBe(api.tabList.get(a.id)!.groupId);
+    expect(await lost.reclaim(ref())).toBe(true); // the chat's own record regains the group
+    const second = await lost.create(ref(), "https://b.example.com/");
+    expect(api.tabList.get(second.id)!.groupId).toBe(api.tabList.get(a.id)!.groupId);
   });
 
   test("a shim reconnect with the same session id keeps the group; a different session never steals it", async () => {

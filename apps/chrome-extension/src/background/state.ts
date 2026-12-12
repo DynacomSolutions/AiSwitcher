@@ -102,6 +102,12 @@ export class State {
     }
   }
 
+  /** True while a tracked call targets the tab. */
+  busyTab(tabId: number): boolean {
+    for (const t of this.tabOf.values()) if (t === tabId) return true;
+    return false;
+  }
+
   /** Gateway asked to abort one call. */
   abort(id: string): void { this.inflight.get(id)?.abort("aborted"); }
 
