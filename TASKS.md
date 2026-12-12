@@ -604,6 +604,7 @@ ETA: 2026-12-12 18:00 ICT
 | 463 | Agents count: refusals with no model are not counted | done | claude | | 23.451 | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1271 (shipped in v0.5.192). |
 | 548 | Correct Bedrock matching, partial imports, rollup rewinds, scan completion and spend notices | done | ais-coordinator | | |  | Merged [PR 1491](https://github.com/DynacomSolutions/AiSwitcher/pull/1491) at 064864d after 16 checks, including both legacy PostgreSQL replay tests. M1 merged [PR 1489](https://github.com/DynacomSolutions/AiSwitcher/pull/1489). M2/M3 merged [PR 1488](https://github.com/DynacomSolutions/AiSwitcher/pull/1488). |
 | 552 | Recover remaining unattributed spend from verified project evidence | in_progress | ais-coordinator | | | 2026-12-12 18:10 ICT | Review combined [PR 1499](https://github.com/DynacomSolutions/AiSwitcher/pull/1499). Scope live cutoffs to the account. [PR 1500](https://github.com/DynacomSolutions/AiSwitcher/pull/1500) must repair completed imports and reject conflicting project evidence. Test both archive orders without deleting history. ETA is a checkpoint. |
+| 553 | Show imported project spend by session and account in the AIS panel | in_progress | ais-coordinator | | | 2026-12-12 18:35 ICT | Extend 23.409 to imported project usage. Show each account share and retain separate sessions on shared accounts. Reconcile costs and tokens, including rows without session IDs. Coordinate with 23.552. ETA is a checkpoint. |
 
 ## 24. Google One Ultra (Antigravity) in AIS
 ETA: 2026-12-01 02:00 ICT
