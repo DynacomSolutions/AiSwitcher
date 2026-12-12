@@ -17,9 +17,12 @@ import type { HomeFileMeta, HomeStoreClient } from "../gateway/home-store.ts";
 import { hostStoreConfig } from "../gateway/host-sync.ts";
 import { InvalidIdentitiesFileError } from "../identities/errors.ts";
 import { isMemberStoreTool, memberDir } from "../identities/gateway-members.ts";
+import { GEMINI_BLOCKED_FILE, GEMINI_GRANT_FILE, GEMINI_REVOKED_FILE, isGeminiIdentityName, parseGeminiBlocked, parseGeminiGrant, parseGeminiRevoked } from "../identities/gemini-grant.ts";
+import { GEMINI_POOL_NAME, geminiPoolIdentity } from "../identities/pool/gemini-pool.ts";
 import { expandPath, translateHostPath } from "../identities/match.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, parseIdentitiesFile } from "../identities/store.ts";
+import { parseTombstones, tombstoneCovers } from "../identities/tombstones.ts";
 import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
 import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from "../gateway/home-mirror.ts";
 import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
@@ -60,8 +63,7 @@ export type GatewayRegistryTool = (typeof GATEWAY_REGISTRY_TOOLS)[number];
 /**
  * Every tool whose registry row the console may edit: the wrapped tools, and the gateway-only providers (Gemini, SubQ and Bedrock). Gemini has no wrapped tool, so it keeps its own
  * small account registry (`aisGeminiRegistryPath`, src/identities/gemini-registry.ts) as a `derived` store row: the console writes it
- * with compare-and-swap and a host mirror never does. Its Identities page entry stays a read-only registry listing
- * (src/server/registries.ts `GATEWAY_ONLY_READERS`), so `listGatewayRegistries` does not read it through this module.
+ * with compare-and-swap and a host mirror never does. Its read-only listing also includes the derived pool.
  * SubQ and Bedrock (API-key providers with no CLI) are the same: their account registries are `derived` rows at `aisSubqRegistryPath` and
  * `aisBedrockRegistryPath`, and their keys are login rows under `<member store>/<provider>/<identity>/api-key.json`. The Bedrock row also
  * holds the AWS region of the key (src/identities/bedrock-key.ts).
@@ -156,6 +158,13 @@ const registryRowPattern = (tool: GatewayEditableTool): RegExp => new RegExp(`(^
 /** The row kind of a tool's registry: Gemini's is `derived` (a host mirror never writes it), every other is `registry`. */
 const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" || tool === "subq" || tool === "bedrock" || tool === "grokbuild" ? "derived" : "registry");
 
+function findRegistryRow(files: readonly HomeFileMeta[], tool: GatewayEditableTool): HomeFileMeta | undefined {
+  const pattern = registryRowPattern(tool);
+  const matches = files.filter((row) => row.kind === registryKind(tool) && pattern.test(row.path));
+  if (matches.length > 1) throw new HttpError(409, `ambiguous ${tool} registry`);
+  return matches[0];
+}
+
 /** The default folder of an identity that has no sample to copy: where the tool keeps its identities on a host. */
 export function defaultIdentityFolder(tool: GatewayEditableTool, name: string): string {
   // A folder name only: Gemini keeps its grant in the member store, and the console reads that folder, never this value.
@@ -183,15 +192,13 @@ interface RegistryRead {
 
 /** Reads the tool's registry row. A missing row is an empty registry when `create` is set, else 404. */
 async function readRegistry(store: Store, tool: GatewayEditableTool, create: boolean): Promise<RegistryRead> {
-  const pattern = registryRowPattern(tool);
   let storeFiles: HomeFileMeta[];
   let row: Awaited<ReturnType<Store["get"]>>[number] | undefined;
   try {
     storeFiles = await store.list(0);
-    const metas = storeFiles.filter((m) => m.kind === registryKind(tool) && pattern.test(m.path));
-    if (metas.length > 1) throw new HttpError(409, `ambiguous ${tool} registry`);
-    if (metas[0]) {
-      row = (await store.get([metas[0].path]))[0];
+    const meta = findRegistryRow(storeFiles, tool);
+    if (meta) {
+      row = (await store.get([meta.path]))[0];
       if (!row) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
     }
   } catch (e) {
@@ -284,7 +291,9 @@ export async function gatewayRegistryIdentity(toolRaw: string, identityName: str
   return withGatewayStore(deps, async (store) => {
     const { file } = await readRegistry(store, tool, false);
     const identity = findIdentityByNameOrAlias(file.identities, identityName);
-    if (!identity) throw new HttpError(404, `identity "${identityName}" not found in ${tool}'s registry`);
+    if (!identity || (tool === "gemini" && parseTombstones(file.deleted).some((row) => row.name === identity.name && tombstoneCovers(row, identity)))) {
+      throw new HttpError(404, `identity "${identityName}" not found in ${tool}'s registry`);
+    }
     if (isRetired(identity)) throw new HttpError(409, `identity "${identityName}" is retired; unretire it first`);
     if (identity.swapPool) throw new HttpError(409, `"${identity.name}" is a gateway pool and has no account login; log in to a member account instead`);
     return { tool, identity };
@@ -534,12 +543,7 @@ export async function gatewayMutateAlias(toolRaw: string, name: string, alias: s
 export async function readGatewayRegistries(deps: GatewayRegistryDeps) {
   return withGatewayStore(deps, async (store) => {
     const files = await store.list(0);
-    const wanted = GATEWAY_EDITABLE_TOOLS.map((tool) => {
-      const pattern = registryRowPattern(tool);
-      const matches = files.filter((row) => row.kind === registryKind(tool) && pattern.test(row.path));
-      if (matches.length > 1) throw new Error("ambiguous registry");
-      return { tool, path: matches[0]?.path };
-    });
+    const wanted = GATEWAY_EDITABLE_TOOLS.map((tool) => ({ tool, path: findRegistryRow(files, tool)?.path }));
     const rows = new Map((await store.get(wanted.flatMap(({ path }) => path ? [path] : []))).map((row) => [row.path, row]));
     const registries = wanted.map(({ tool, path }) => {
       const row = path ? rows.get(path) : undefined;
@@ -551,45 +555,86 @@ export async function readGatewayRegistries(deps: GatewayRegistryDeps) {
   });
 }
 
+/** Reads the registered accounts and their saved sign-in state without waiting for the local mirror. */
+export async function readGatewayGeminiAccounts(deps: GatewayRegistryDeps, snapshot?: { file: IdentitiesFile; files: readonly HomeFileMeta[] }) {
+  return withGatewayStore(deps, async (store) => {
+    try {
+      const { file, storeFiles } = snapshot
+        ? { file: snapshot.file, storeFiles: snapshot.files }
+        : await readRegistry(store, "gemini", true);
+      const deleted = parseTombstones(file.deleted);
+      const identities = file.identities.filter((identity) => !deleted.some((row) => row.name === identity.name && tombstoneCovers(row, identity)));
+      const metasByName = new Map<string, Map<string, HomeFileMeta>>();
+      for (const meta of storeFiles) {
+        if (!meta.account?.startsWith("gemini/")) continue;
+        const name = meta.account.slice("gemini/".length);
+        const base = basename(meta.path);
+        const suffix = `gemini/${name}/${base}`;
+        if (!isGeminiIdentityName(name) || (meta.path !== suffix && !meta.path.endsWith(`/${suffix}`))) continue;
+        const accepted = base === GEMINI_GRANT_FILE ? meta.kind === "login"
+          : (base === GEMINI_BLOCKED_FILE || base === GEMINI_REVOKED_FILE) && meta.kind === "marker";
+        if (!accepted) continue;
+        const byFile = metasByName.get(name) ?? new Map<string, HomeFileMeta>();
+        if ((byFile.get(base)?.version ?? -1) < meta.version) byFile.set(base, meta);
+        metasByName.set(name, byFile);
+      }
+      const paths = [...metasByName.values()].flatMap((rows) => [...rows.values()].map((row) => row.path));
+      const stored = new Map((paths.length ? await store.get(paths) : []).map((row) => [row.path, row]));
+      const logins = new Map([...metasByName].sort(([a], [b]) => a.localeCompare(b)).map(([name, metas]) => {
+        const content = (base: string) => {
+          const meta = metas.get(base);
+          if (!meta) return undefined;
+          const row = stored.get(meta.path);
+          if (!row) throw new HttpError(502, "the gateway store could not read a Gemini sign-in row");
+          return row.kind === meta.kind && row.account === meta.account ? row.content.toString("utf8") : undefined;
+        };
+        const grant = parseGeminiGrant(content(GEMINI_GRANT_FILE) ?? "");
+        return [name, { grant, blocked: parseGeminiBlocked(content(GEMINI_BLOCKED_FILE), grant), revoked: parseGeminiRevoked(content(GEMINI_REVOKED_FILE), grant) }] as const;
+      }));
+      const live = new Set(identities.filter((identity) => !isRetired(identity) && !identity.swapPool).map((identity) => identity.name));
+      const members = [...logins].filter(([name, login]) => live.has(name) && login.grant && !login.blocked && !login.revoked).map(([name]) => name);
+      return { identities, logins, members };
+    } catch (e) {
+      throw storeFailure(e);
+    }
+  });
+}
 
 /**
  * Gateway-only providers whose account registries are `derived` rows in the PostgreSQL store (never on a pod's local disk).
  * `listGatewayRegistries` reads these directly from the store alongside the wrapped tools instead of the disk `GATEWAY_ONLY_READERS`.
  */
-const GATEWAY_STORE_ONLY_TOOLS = ["subq", "bedrock", "grokbuild"] as const;
+const GATEWAY_STORE_ONLY_TOOLS = ["gemini", "subq", "bedrock", "grokbuild"] as const;
 const isGatewayStoreOnlyTool = (tool: string): boolean => (GATEWAY_STORE_ONLY_TOOLS as readonly string[]).includes(tool);
 
 /**
- * GET /api/identities in gateway mode: the wrapped tool registries and the store-backed gateway-only registries (`subq`, `bedrock`, `grokbuild`)
- * come from the store rows, not from this pod's files, so a registry the console just wrote is what the next read shows. A tool
- * without a row is an empty registry. Gemini keeps its read-only member-store view (the sign-ins), as outside gateway mode.
+ * GET /api/identities in gateway mode. The wrapped and editable gateway-only registries come from the store.
  */
 export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Promise<RegistriesDto> {
-  const storeTools: readonly GatewayEditableTool[] = [...GATEWAY_REGISTRY_TOOLS, ...GATEWAY_STORE_ONLY_TOOLS];
-  const registries = await withGatewayStore(deps, async (store) => {
-    try {
-      const metas = (await store.list(0)).filter((m) => m.kind === "registry" || m.kind === "derived");
-      const wanted = storeTools.map((tool) => ({
-        tool,
-        meta: metas.find((m) => m.kind === registryKind(tool) && registryRowPattern(tool).test(m.path)),
-      }));
-      const rows = await store.get(wanted.flatMap((w) => (w.meta ? [w.meta.path] : [])));
-      return wanted.map(({ tool, meta }): RegistryDto => {
-        const row = meta ? rows.find((r) => r.path === meta.path) : undefined;
-        if (meta && !row) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
-        const file = row ? parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))) : { version: 1 as const, identities: [] };
-        const dto = registryDtoOf(tool, row?.path ?? registryStorePath(tool), file);
-        if (isGatewayStoreOnlyTool(tool)) dto.readOnly = true;
-        // A folder on another machine: this console cannot check it.
-        for (const identity of dto.identities) identity.configDirExists = true;
-        return dto;
-      });
-    } catch (e) {
-      throw storeFailure(e);
+  const snapshot = await readGatewayRegistries(deps).catch((e) => { throw storeFailure(e); });
+  const gemini = snapshot.registries.find(({ tool }) => tool === "gemini")!;
+  const { identities, logins, members } = await readGatewayGeminiAccounts(deps, { file: gemini.file, files: snapshot.files });
+  const names = new Set(identities.map((identity) => identity.name));
+  const orphaned = [...logins].flatMap(([name, { grant, blocked }]) => !names.has(name) && (grant || blocked)
+    ? [{ name, label: name, configDir: defaultIdentityFolder("gemini", name) }]
+    : []);
+  const registries = snapshot.registries.map(({ tool, path, file }) => {
+    const dto = registryDtoOf(tool, path ?? registryStorePath(tool), tool === "gemini" ? { ...file, identities: [...identities, ...orphaned] } : file);
+    if (isGatewayStoreOnlyTool(tool)) dto.readOnly = true;
+    if (tool !== "gemini") return dto;
+    for (const [index, entry] of dto.identities.entries()) {
+      if (entry.retired) entry.excluded = "retired";
+      else if (index >= identities.length) entry.excluded = "unknown";
+      else if (identities[index]?.swapPool) entry.excluded = "pool";
     }
+    if (members.length) {
+      const pool = geminiPoolIdentity(members);
+      dto.identities.push({ ...registryDtoOf(tool, "", { version: 1, identities: [pool] }).identities[0]!, configDirExists: false, swapPool: pool.swapPool });
+    }
+    return dto;
   });
   const emptyReader = async () => ({ path: "", file: { version: 1 as const, identities: [] } });
-  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, subq: emptyReader, bedrock: emptyReader, grokbuild: emptyReader } })).registries.filter(
+  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, gemini: emptyReader, subq: emptyReader, bedrock: emptyReader, grokbuild: emptyReader } })).registries.filter(
     (r) => !isGatewayStoreOnlyTool(r.toolName),
   );
   const wrapped = registries.filter((r) => !isGatewayStoreOnlyTool(r.toolName));
@@ -603,7 +648,7 @@ export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Pro
  */
 export async function loadGatewayPoolRefs(
   deps: GatewayRegistryDeps = {},
-  gatewayOnlyPools: () => Promise<PoolRef[]> = loadGatewayOnlyPoolRefs,
+  gatewayOnlyPools: () => Promise<PoolRef[]> = () => loadGatewayOnlyPoolRefs(async () => (await readGatewayGeminiAccounts(deps)).members),
 ): Promise<PoolRef[]> {
   const storePools = await withGatewayStore(deps, async (store) => {
     try {

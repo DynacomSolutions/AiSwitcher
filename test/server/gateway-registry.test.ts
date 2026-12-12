@@ -8,10 +8,13 @@ import { TOOL_CONFIGS } from "../../src/cli/identities/resolve-tool.ts";
 import { importHome } from "../../src/gateway/home-import.ts";
 import type { HomeFileKind, HomeFileMeta, HomeFileRow, PgHomeStore, PutResult } from "../../src/gateway/home-store.ts";
 import { gatewayAdoptLogin } from "../../src/server/gateway-login.ts";
+import { defaultCandidates } from "../../src/server/gateway-ensure.ts";
 import { GEMINI_PROVIDER, geminiGrantPath } from "../../src/identities/gemini-grant.ts";
-import { GATEWAY_REGISTRY_TOOLS, gatewayModeActive, registryStorePath, type GatewayRegistryDeps } from "../../src/server/gateway-registry.ts";
+import { GEMINI_ULTRA_REQUIRED_SCOPE } from "../../src/identities/gemini-oauth.ts";
+import { GATEWAY_REGISTRY_TOOLS, gatewayModeActive, loadGatewayPoolRefs, registryStorePath, type GatewayRegistryDeps } from "../../src/server/gateway-registry.ts";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { GeminiLoginManager } from "../../src/server/gemini-login.ts";
+import type { AuthEntryDto, LoginFlowDto, RegistriesDto } from "../../src/server/types.ts";
 import { LoginFlowManager } from "../../src/server/login-flows.ts";
 import { createIdentityInRegistry, listRegistries } from "../../src/server/registries.ts";
 import type { ToolConfig } from "../../src/identities/types.ts";
@@ -670,6 +673,109 @@ describe("gemini sign-in in gateway mode", () => {
     throw new Error("unexpected url");
   };
   const CLIENT = { clientId: "client-SYNTHETIC_FIXTURE", clientSecret: "secret-SYNTHETIC_FIXTURE" };
+
+  test("a store-only Gemini account appears immediately and joins the pool after its first Ultra sign-in", async () => {
+    const m = memStore();
+    const mgr = new GeminiLoginManager({
+      now: () => NOW,
+      root: join(homedir(), ".ais", "gateway-members"),
+      loadUltraClient: async () => CLIENT,
+      nonce: () => "nonce-SYNTHETIC_FIXTURE",
+      fetchImpl: async (_url, init) => {
+        const params = new URLSearchParams(init?.body as URLSearchParams);
+        if (params.get("grant_type") === "refresh_token") {
+          return json(200, { access_token: "fresh-SYNTHETIC_FIXTURE", expires_in: 3600 });
+        }
+        const claims = Buffer.from(JSON.stringify({
+          iss: "https://accounts.google.com", aud: CLIENT.clientId, nonce: "nonce-SYNTHETIC_FIXTURE",
+          exp: NOW / 1000 + 3600, email: "ultra@example.com",
+        })).toString("base64url");
+        return json(200, {
+          access_token: "access-SYNTHETIC_FIXTURE", refresh_token: "refresh-SYNTHETIC_FIXTURE", expires_in: 3600,
+          scope: `openid email profile ${GEMINI_ULTRA_REQUIRED_SCOPE}`, id_token: `e30.${claims}.SYNTHETIC_FIXTURE`,
+        });
+      },
+    });
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store }, geminiLogins: mgr });
+    const identities = async () => {
+      const res = await call(app, "GET", "/api/identities");
+      expect(res.status).toBe(200);
+      return ((await res.json()) as RegistriesDto).registries.find((r) => r.toolName === "gemini")!.identities;
+    };
+    const login = (identity: string) => call(app, "POST", "/api/auth/login", { tool: "gemini", identity, route: "google-ai-plan" });
+    const auth = async () => {
+      const res = await call(app, "GET", "/api/auth");
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { entries: AuthEntryDto[] }).entries.filter((entry) => entry.toolName === "gemini");
+    };
+    try {
+      expect((await call(app, "POST", "/api/gateway/identities/gemini", { name: "ultra-new", label: "Ultra New" })).status).toBe(201);
+      expect((await call(app, "POST", "/api/identities/gemini/ultra-new/aliases", { alias: "ultra-alias" })).status).toBe(200);
+      expect(await identities()).toEqual([expect.objectContaining({ name: "ultra-new", label: "Ultra New" })]);
+      expect(await auth()).toEqual([expect.objectContaining({ identity: "ultra-new", state: "missing" })]);
+      expect((await login("unknown")).status).toBe(404);
+      expect((await login("agent-pool")).status).toBe(400);
+
+      const started = await login("ultra-alias");
+      expect(started.status).toBe(200);
+      const { flow } = (await started.json()) as { flow: LoginFlowDto };
+      expect(flow.identity).toBe("ultra-new");
+      const done = await call(app, "POST", `/api/auth/flows/${flow.flowId}/submit`, { code: "code-SYNTHETIC_FIXTURE" });
+      expect(done.status).toBe(200);
+      expect(((await done.json()) as LoginFlowDto).gateway?.outcome).toBe("adopted");
+      expect(await identities()).toContainEqual(expect.objectContaining({ name: "agent-pool", swapPool: { accounts: ["ultra-new"] } }));
+      expect(await loadGatewayPoolRefs({ store: m.store })).toContainEqual({ tool: "gemini", name: "agent-pool", members: [{ name: "ultra-new", allowed: true }] });
+      expect(await defaultCandidates("gemini", { gatewayRegistry: { store: m.store } })).toMatchObject({ pins: ["ultra-new"], pool: true });
+      expect(await auth()).toEqual([expect.objectContaining({ identity: "ultra-new", state: "ok", route: "google-ai-plan" })]);
+      expect(existsSync(geminiGrantPath("ultra-new", join(homedir(), ".ais", "gateway-members")))).toBe(false);
+      const waiting = await login("ultra-new");
+      expect(waiting.status).toBe(200);
+      const { flow: pending } = (await waiting.json()) as { flow: LoginFlowDto };
+      expect((await call(app, "POST", "/api/identities/gemini/ultra-new/retire")).status).toBe(200);
+      const afterRetire = await call(app, "POST", `/api/auth/flows/${pending.flowId}/submit`, { code: "code-SYNTHETIC_FIXTURE" });
+      expect((await afterRetire.json())).toMatchObject({ status: "failed", errorCode: "store_failed" });
+      expect(await identities()).toEqual([expect.objectContaining({ name: "ultra-new", retired: true, excluded: "retired" })]);
+      expect(await auth()).toEqual([]);
+      expect((await login("ultra-alias")).status).toBe(409);
+    } finally {
+      mgr.stop();
+    }
+  });
+
+  test("stored Gemini grants respect exclusions and a newer sign-in clears an older block", async () => {
+    const grant = {
+      accessToken: "access-SYNTHETIC_FIXTURE", refreshToken: "refresh-SYNTHETIC_FIXTURE",
+      projectId: "project-SYNTHETIC_FIXTURE", expiresAt: NOW + 3600_000, mintedAt: NOW,
+    };
+    const account = (name: string) => ({ name, label: name, configDir: `~/.ais/gateway-members/gemini/${name}` });
+    const loginRow = (name: string) => ({ kind: "login" as const, account: `gemini/${name}`, content: grant });
+    const blockedRow = (name: string, at: number) => ({
+      kind: "marker" as const, account: `gemini/${name}`, content: { at: new Date(at).toISOString(), code: "precondition_failed" },
+    });
+    const m = memStore({
+      ".ais/gemini/identities.json": {
+        kind: "derived",
+        content: registry([account("current"), account("blocked"), { ...account("retired"), retired: true }]),
+      },
+      ".ais/gateway-members/gemini/current/antigravity.json": loginRow("current"),
+      ".ais/gateway-members/gemini/current/login-blocked.json": blockedRow("current", NOW - 1000),
+      ".ais/gateway-members/gemini/blocked/antigravity.json": loginRow("blocked"),
+      ".ais/gateway-members/gemini/blocked/login-blocked.json": blockedRow("blocked", NOW + 1000),
+      ".ais/gateway-members/gemini/retired/antigravity.json": loginRow("retired"),
+      ".ais/gateway-members/gemini/orphan/antigravity.json": loginRow("orphan"),
+    });
+    const res = await call(createApp({ ...base, gatewayRegistry: { store: m.store } }), "GET", "/api/identities");
+    expect(res.status).toBe(200);
+    const gemini = ((await res.json()) as RegistriesDto).registries.find((r) => r.toolName === "gemini")!;
+    expect(gemini.identities).toEqual([
+      expect.objectContaining({ name: "current" }),
+      expect.objectContaining({ name: "blocked" }),
+      expect.objectContaining({ name: "retired", retired: true, excluded: "retired" }),
+      expect.objectContaining({ name: "orphan", excluded: "unknown" }),
+      expect.objectContaining({ name: "agent-pool", swapPool: { accounts: ["current"] } }),
+    ]);
+    expect(m.puts).toEqual([]);
+  });
   afterEach(async () => {
     await rm(join(homedir(), ".ais", "gateway-members"), { recursive: true, force: true });
   });

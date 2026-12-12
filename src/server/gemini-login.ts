@@ -9,7 +9,8 @@ import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import { listGeminiRegistered, type GeminiRegisteredAccount } from "../identities/gemini-registry.ts";
-import { clearGeminiRevoked, geminiBlockedMarker, geminiBlockedPath, geminiFingerprint, geminiGrantPath, geminiLoginStatus, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, parseGeminiGrant, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant } from "../identities/gemini-grant.ts";
+import { clearGeminiRevoked, geminiBlockedMarker, geminiBlockedPath, geminiFingerprint, geminiGrantPath, geminiLoginStatus, geminiStatusFromGrant, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, parseGeminiGrant, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant, type GeminiLoginStatus } from "../identities/gemini-grant.ts";
+import { isRetired } from "../identities/retired.ts";
 import {
   ANTIGRAVITY_REDIRECT_URI,
   buildAuthorizeUrl,
@@ -37,7 +38,7 @@ import {
   type GeminiRoute,
   type Pkce,
 } from "../identities/gemini-oauth.ts";
-import { gatewayModeActive, putGatewayCredential, readGatewayRow, type GatewayRegistryDeps } from "./gateway-registry.ts";
+import { gatewayModeActive, gatewayRegistryIdentity, putGatewayCredential, readGatewayGeminiAccounts, readGatewayRow, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { HttpError, type AuthEntryDto, type LoginFlowDto, type LoginFlowStatus, type OAuthCallbackParams } from "./types.ts";
 
 /**
@@ -82,7 +83,7 @@ export interface GeminiLoginDeps {
   root?: string;
   /** The accounts of the Gemini account registry (the Console's "Add account"). Default: the registry file. They are listed before their first sign-in. */
   registered?: () => Promise<GeminiRegisteredAccount[]>;
-  /** Names of the identities a login may be stored for, canonicalised. Default: every non-retired, non-pool identity of every registry. */
+  /** Test override for Gemini identity resolution. */
   resolveIdentity?: (name: string) => Promise<string>;
   /** True when a stored login must not be listed (its identity is retired or a pool). Default: the registries (isGeminiIdentityExcluded). */
   excluded?: (identity: string) => Promise<boolean>;
@@ -110,6 +111,7 @@ interface FlowRecord {
   redirectUri: string;
   dpopKey?: DpopJwk;
   nonce?: string;
+  gatewayStore?: GatewayRegistryDeps;
   /** Set by the first valid paste or callback, before anything is awaited: a second attempt is refused. */
   claimed: boolean;
   deadline: number;
@@ -120,9 +122,14 @@ interface FlowRecord {
  * Default identity resolution: the name or alias in the Gemini account registry (the accounts that the Console added, a store row).
  * A name that the registry holds live is usable. A retired one is refused, and so is a name the registry does not hold (gemini-eligibility.ts).
  */
-export async function resolveGeminiIdentity(name: string): Promise<string> {
+export async function resolveGeminiIdentity(name: string, gatewayStore?: GatewayRegistryDeps): Promise<string> {
   if (name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; a login cannot use it`);
   if (!isGeminiIdentityName(name)) throw new HttpError(400, "the identity name is not valid");
+  if (gatewayStore) {
+    const { identity } = await gatewayRegistryIdentity(GEMINI_PROVIDER, name, gatewayStore);
+    if (!isGeminiIdentityName(identity.name)) throw new HttpError(400, "the identity name is not valid");
+    return identity.name;
+  }
   const v = await classifyGeminiIdentity(name);
   if (v.verdict === "retired") throw new HttpError(409, `identity "${name}" is retired; unretire it first`);
   if (v.verdict === "pool") throw new HttpError(409, `"${name}" is a swap pool; pools hold no account login`);
@@ -134,6 +141,31 @@ export async function resolveGeminiIdentity(name: string): Promise<string> {
 function blockedDetail(b: GeminiBlocked): string {
   const why = b.suspended ? "suspended" : b.code === "precondition_failed" ? "account refused, HTTP 412" : "terms violation, HTTP 403";
   return `blocked by Google (${why}) at ${b.at}: the gateway makes no more calls for this account; a later successful sign-in clears it`;
+}
+
+function authEntry(identity: string, status: GeminiLoginStatus | undefined, blocked: GeminiBlocked | undefined, fromStore: boolean): AuthEntryDto {
+  const base: Pick<AuthEntryDto, "toolName" | "identity" | "kind" | "fixable"> = { toolName: "gemini", identity, kind: "oauth", fixable: ["login"] };
+  if (!status) {
+    return blocked
+      ? { ...base, state: "expired", detail: blockedDetail(blocked) }
+      : { ...base, state: "missing", detail: "no Google One AI login yet: sign in to add it to the agent-pool" };
+  }
+  const routeLabel = status.route === "google-ai-plan" ? "Google AI Ultra" : "Antigravity";
+  const plan = status.tier?.name ?? status.tier?.id;
+  const account = [status.email, plan && plan !== routeLabel ? plan : undefined, routeLabel].filter(Boolean).join(", ");
+  let detail: string;
+  if (status.state === "blocked") detail = blockedDetail(status.blocked!);
+  else if (status.state === "needs_signin") detail = `Google rejected the saved ${routeLabel} login (${status.revoked?.code ?? "invalid_grant"}, ${status.fingerprint}): sign in again`;
+  else if (status.state === "expired") {
+    const envHint = status.route === "google-ai-plan"
+      ? `${GEMINI_ULTRA_CLIENT_ID_ENV}/${GEMINI_ULTRA_CLIENT_SECRET_ENV} (or ~/.ais/config/gemini-ultra-oauth.json)`
+      : `${GEMINI_CLIENT_ID_ENV}/${GEMINI_CLIENT_SECRET_ENV} (or ~/.ais/config/gemini-oauth.json)`;
+    const source = fromStore ? "" : ". This view reads the console host's copy of the member store, which is current only with store sync";
+    detail = `access token expired at ${status.expiresAt}: the gateway keep-alive is not renewing; check ${envHint} on the gateway pods${source}`;
+  } else {
+    detail = `${account ? `${account}; ` : ""}login ${status.fingerprint}; the gateway renews the access token itself`;
+  }
+  return { ...base, state: status.state === "ok" ? "ok" : "expired", detail, expiresAt: status.expiresAt, route: status.route };
 }
 
 export class GeminiLoginManager {
@@ -161,8 +193,13 @@ export class GeminiLoginManager {
     return this.view(this.record(flowId));
   }
 
-  async start(identityName: string, opts?: { redirectUri?: string; route?: GeminiRoute }): Promise<LoginFlowDto> {
-    const identity = await (this.deps.resolveIdentity ?? resolveGeminiIdentity)(identityName);
+  private async activeStore(gw = this.deps.gatewayStore ?? {}): Promise<GatewayRegistryDeps | undefined> {
+    return !this.deps.persist && await gatewayModeActive(gw) ? gw : undefined;
+  }
+
+  async start(identityName: string, opts?: { redirectUri?: string; route?: GeminiRoute }, gatewayStore?: GatewayRegistryDeps): Promise<LoginFlowDto> {
+    const store = await this.activeStore(gatewayStore);
+    const identity = await (this.deps.resolveIdentity ?? resolveGeminiIdentity)(identityName, store);
     const route: GeminiRoute = opts?.route ?? "antigravity";
     for (const r of this.flows.values()) {
       if (r.dto.endedAt === undefined && r.dto.identity === identity) throw new HttpError(409, `a Google One AI sign-in for "${identity}" is already running`, undefined, { flowId: r.dto.flowId });
@@ -208,6 +245,7 @@ export class GeminiLoginManager {
       verifier: pkce.verifier,
       state: pkce.state,
       redirectUri,
+      ...(store ? { gatewayStore: store } : {}),
       ...(dpopKey ? { dpopKey } : {}),
       ...(nonce ? { nonce } : {}),
       claimed: false,
@@ -290,11 +328,20 @@ export class GeminiLoginManager {
   /**
    * Auth page rows: one per stored Google One AI login (and per identity Google blocked, even with no login stored), then one
    * "missing" row for each account of the Gemini account registry that has neither, so its card offers the sign-in. Retired
-   * identities and pools are not listed. The status comes from THIS process's member-store copy, which the gateway writes after each
-   * renewal: it is as current as the store sync that brings the copy here (docs/agents/console-web.md). A dead, blocked or
+   * identities and pools are excluded. Gateway mode uses the store directly. A dead, blocked or
    * past-expiry login reads "expired" with the reason and offers the sign-in again.
    */
-  async authEntries(): Promise<AuthEntryDto[]> {
+  async authEntries(gatewayStore?: GatewayRegistryDeps): Promise<AuthEntryDto[]> {
+    const store = await this.activeStore(gatewayStore);
+    if (store) {
+      const { identities, logins } = await readGatewayGeminiAccounts(store);
+      return identities.filter((identity) => !isRetired(identity) && !identity.swapPool && isGeminiIdentityName(identity.name))
+        .map(({ name }) => {
+          const login = logins.get(name);
+          const status = login?.grant ? geminiStatusFromGrant(name, login.grant, login.revoked, login.blocked, this.now()) : undefined;
+          return authEntry(name, status, login?.blocked, true);
+        }).sort((a, b) => a.identity.localeCompare(b.identity));
+    }
     const root = this.deps.root ?? memberStoreRoot();
     const excluded = this.deps.excluded ?? ((identity: string) => isGeminiIdentityExcluded(identity));
     const names = [...new Set([...(await listGeminiIdentities(root)), ...(await listGeminiBlockedIdentities(root))])].sort();
@@ -302,48 +349,28 @@ export class GeminiLoginManager {
     for (const identity of names) {
       if (await excluded(identity).catch(() => false)) continue;
       const status = await geminiLoginStatus(identity, root, this.now());
-      if (!status) {
-        const blocked = await readGeminiBlocked(identity, root);
-        if (blocked) entries.push({ toolName: "gemini", identity, kind: "oauth", state: "expired", detail: blockedDetail(blocked), fixable: ["login"] });
-        continue;
-      }
-      const routeLabel = status.route === "google-ai-plan" ? "Google AI Ultra" : "Antigravity";
-      const plan = status.tier?.name ?? status.tier?.id;
-      const account = [status.email, plan && plan !== routeLabel ? plan : undefined, routeLabel].filter(Boolean).join(", ");
-      let state: AuthEntryDto["state"] = "expired";
-      let detail: string;
-      if (status.state === "blocked") detail = blockedDetail(status.blocked!);
-      else if (status.state === "needs_signin") detail = `Google rejected the saved ${routeLabel} login (${status.revoked?.code ?? "invalid_grant"}, ${status.fingerprint}): sign in again`;
-      else if (status.state === "expired") {
-        const envHint = status.route === "google-ai-plan"
-          ? `${GEMINI_ULTRA_CLIENT_ID_ENV}/${GEMINI_ULTRA_CLIENT_SECRET_ENV} (or ~/.ais/config/gemini-ultra-oauth.json)`
-          : `${GEMINI_CLIENT_ID_ENV}/${GEMINI_CLIENT_SECRET_ENV} (or ~/.ais/config/gemini-oauth.json)`;
-        detail = `access token expired at ${status.expiresAt}: the gateway keep-alive is not renewing; check ${envHint} on the gateway pods. This view reads the console host's copy of the member store, which is current only with store sync`;
-      } else {
-        state = "ok";
-        detail = `${account ? `${account}; ` : ""}login ${status.fingerprint}; the gateway renews the access token itself`;
-      }
-      entries.push({ toolName: "gemini", identity, kind: "oauth", state, detail, fixable: ["login"], expiresAt: status.expiresAt, route: status.route });
+      const blocked = status ? status.blocked : await readGeminiBlocked(identity, root);
+      if (status || blocked) entries.push(authEntry(identity, status, blocked, false));
     }
     const shown = new Set(entries.map((e) => e.identity));
     const seen = new Set(names);
     for (const account of await (this.deps.registered ?? (() => listGeminiRegistered()))().catch(() => [])) {
       if (shown.has(account.name) || seen.has(account.name) || !isGeminiIdentityName(account.name)) continue;
       if (await excluded(account.name).catch(() => false)) continue;
-      entries.push({ toolName: "gemini", identity: account.name, kind: "oauth", state: "missing", detail: "no Google One AI login yet: sign in to add it to the agent-pool", fixable: ["login"] });
+      entries.push(authEntry(account.name, undefined, undefined, false));
     }
     return entries.sort((a, b) => a.identity.localeCompare(b.identity));
   }
 
   private async complete(record: FlowRecord, code: string): Promise<void> {
+    const root = this.deps.root ?? memberStoreRoot();
+    if (record.gatewayStore) return this.completeInStore(record, code, root, record.gatewayStore);
     const isUltra = record.route === "google-ai-plan";
     const client = await (isUltra
       ? (this.deps.loadUltraClient ?? (() => loadGeminiUltraClient()))()
       : (this.deps.loadClient ?? (() => loadGeminiClient()))());
     const identity = record.dto.identity;
     const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now, redirectUri: record.redirectUri };
-    const root = this.deps.root ?? memberStoreRoot();
-    if (!this.deps.persist && (await gatewayModeActive(this.deps.gatewayStore ?? {}))) return this.completeInStore(record, code, root);
     const persist = this.deps.persist ?? ((id, p, kind) => pushLoginFile(`${GEMINI_PROVIDER}/${id}`, p, { root, ...(this.deps.persistOptions ?? {}), home: this.deps.persistOptions?.home ?? homedir() }, kind));
     const push = (path: string, kind: "login" | "marker") => persist(identity, path, kind).catch(() => ({ ok: false, note: "the store push failed" }));
     let grant: GeminiGrant;
@@ -425,13 +452,20 @@ export class GeminiLoginManager {
    * Gateway mode: the same sign-in as `complete`, with the rows written straight to the store. Row paths are the ones the gateway's
    * member store uses (HOME-relative), so every replica reads the login the way it reads any other.
    */
-  private async completeInStore(record: FlowRecord, code: string, root: string): Promise<void> {
-    const gw = this.deps.gatewayStore ?? {};
+  private async completeInStore(record: FlowRecord, code: string, root: string, gw: GatewayRegistryDeps): Promise<void> {
+    const identity = record.dto.identity;
+    const checkIdentity = async () => {
+      try {
+        await (this.deps.resolveIdentity ?? resolveGeminiIdentity)(identity, gw);
+      } catch (err) {
+        throw new GeminiLoginError("store_failed", err instanceof HttpError ? err.message : "the Gemini registry could not be read");
+      }
+    };
+    await checkIdentity();
     const isUltra = record.route === "google-ai-plan";
     const client = await (isUltra
       ? (this.deps.loadUltraClient ?? (() => loadGeminiUltraClient()))()
       : (this.deps.loadClient ?? (() => loadGeminiClient()))());
-    const identity = record.dto.identity;
     const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now, redirectUri: record.redirectUri };
     const rowOf = (abs: string): string => {
       const rel = relative(this.deps.persistOptions?.home ?? homedir(), abs);
@@ -465,6 +499,7 @@ export class GeminiLoginManager {
       } catch (err) {
         // Google blocked the account: the marker goes to the store (beside any older login) so the keep-alive stops calling Google.
         if (isGoogleBlock(err)) {
+          await checkIdentity();
           const marker = `${JSON.stringify(geminiBlockedMarker(err, () => new Date(this.now())))}\n`;
           await putGatewayCredential(GEMINI_PROVIDER, identity, rowOf(geminiBlockedPath(identity, root)), gw, () => marker, "marker").catch(() => undefined);
         }
@@ -483,6 +518,7 @@ export class GeminiLoginManager {
       };
     }
     const grantRow = rowOf(geminiGrantPath(identity, root));
+    await checkIdentity();
     let previousText: string | undefined;
     try {
       previousText = await readGatewayRow(grantRow, gw);
