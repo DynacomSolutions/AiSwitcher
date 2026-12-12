@@ -290,7 +290,7 @@ export function startConsoleHistoricalIngestFromEnv(
       maxLineBytes: historicalIngestLineLimit(env),
       loadBedrockIdentities: async () => {
         const deps = { strictReads: true };
-        return (await gatewayModeActive(deps)) ? withGatewayStore(deps, readHistoricalBedrockIdentities) : [];
+        return (await gatewayModeActive(deps)) ? withGatewayStore(deps, readHistoricalBedrockIdentities) : undefined;
       },
     }),
     runProjectsRollup: () => rollupIncompleteProjectZone(sql),

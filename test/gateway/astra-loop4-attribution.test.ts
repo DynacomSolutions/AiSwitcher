@@ -6,8 +6,10 @@ import {
   extractHistoricalHistoryEvents,
   extractHistoricalTranscriptEvents,
 } from "../../src/gateway/historical-ingest.ts";
+import { decodeProjectKey } from "../../src/gateway/transcript-project.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import {
+  bedrockRegistryFingerprint,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
   ingestHistoricalUsageBatch,
   loadLiveCutoffs,
@@ -184,6 +186,7 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     keys: Map<string, { project: string | null }>;
     state: Map<string, { status: string; error: string | null; events: number }>;
     rewound: string | null;
+    historyState: { version: number; fingerprint: string };
     historyStateDeleted: number;
     cutoffScans: number;
     objectReads: number;
@@ -212,7 +215,13 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     const objects = new FakeObjects();
     const rows = await storeParts(objects, keys.recipient, "f1", over.lines ?? LINES, 2);
     const committed = rows[rows.length - 1]!.endOffset;
-    const ledger: Ledger = { keys: new Map(), state: new Map(), rewound: null, historyStateDeleted: 0, cutoffScans: 0, objectReads: 0 };
+    const historyState = {
+      version: HISTORICAL_HISTORY_RECONCILE_VERSION,
+      fingerprint: bedrockRegistryFingerprint([], ["Bedrock", "Codex"]),
+    };
+    const ledger: Ledger = {
+      keys: new Map(), state: new Map(), rewound: null, historyState, historyStateDeleted: 0, cutoffScans: 0, objectReads: 0,
+    };
     for (const k of over.preseedKeys ?? []) ledger.keys.set(k, { project: null });
     const { sql } = mockSql((text, values) => {
       if (text.includes("post_cutoff_candidates")) return [];
@@ -266,6 +275,10 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
         ledger.rewound = String(values[0]);
         return [];
       }
+      if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+        ledger.historyState.version = 0;
+        return [];
+      }
       if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
         ledger.historyStateDeleted += 1;
         return [];
@@ -298,7 +311,8 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(h.ledger.keys.size).toBe(2);
     for (const v of h.ledger.keys.values()) expect(v.project).toBe("acme-org/ergon-repo");
     expect(h.ledger.rewound).toBe("2026-05-02T08:01:00.000Z");
-    expect(h.ledger.historyStateDeleted).toBeGreaterThan(0);
+    expect(h.ledger.historyState).toEqual({ version: 0, fingerprint: bedrockRegistryFingerprint([], ["Bedrock", "Codex"]) });
+    expect(h.ledger.historyStateDeleted).toBe(0);
     expect(h.ledger.state.get("7")).toEqual({ status: "done", error: null, events: 2 });
   });
 
@@ -408,6 +422,21 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(deriveSessionProjectKey("claude", rel)).toBe(viaClassify.projectKey);
     expect(deriveSessionProjectKey("claude", "claude/acct-a.projects/key/s.jsonl")).toBe("key");
     expect(deriveSessionProjectKey("codex", "sessions/2026/05/02/rollout-x.jsonl")).toBe("_");
+  });
+
+  test("Claude archive layouts keep their original keys and reject unrecognised session paths", () => {
+    const key = encodeURIComponent("C:\\work\\repositories\\Fixture-Org\\Fixture-Repo");
+    const tail = `${key}/session/subagents/nested/agent-helper.jsonl`;
+    for (const prefix of ["projects/", "claude/acct-a/projects/", "claude/acct-a.projects/", ""]) {
+      expect(deriveSessionProjectKey("claude", `${prefix}${tail}`)).toBe(key);
+    }
+    expect(classifyTranscript(`claude/acct-a/projects/${tail}`)).toMatchObject({ projectKey: key, sessionId: "session/helper" });
+    expect(decodeProjectKey(key)).toBe("fixture-org/fixture-repo");
+    expect(decodeProjectKey(encodeURIComponent("/srv/repositories/Fixture-Org/Fixture-Repo/.."))).toBeUndefined();
+    expect(decodeProjectKey(encodeURIComponent(key))).toBeUndefined();
+    expect(deriveSessionProjectKey("claude", `backup/projects/${tail}`)).toBe("_");
+    expect(deriveSessionProjectKey("claude", `projects/${key}/../session.jsonl`)).toBe("_");
+    expect(deriveSessionProjectKey("claude", `projects/${key}/notes/session.jsonl`)).toBe("_");
   });
 
   test("an underivable identity stays no_identity and is retried later, never dropped", async () => {

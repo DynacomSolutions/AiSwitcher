@@ -105,8 +105,9 @@ export interface GatewayStore {
   /** Read-only counts that show where unattributed usage comes from. Undefined when the store has no database (the memory store). */
   usageProjectsDiagnostics(): Promise<ProjectsDiagnostics | undefined>;
   /**
-   * Imports history rows. A row with the same key (source, generation, provider, identity, day, model) is replaced
-   * exactly, so importing one generation again is idempotent. A new generation adds rows. Nothing is ever deleted.
+   * Imports history rows by source, generation, provider, identity, day and model.
+   * Host snapshots keep the accepted row when a reimport reduces usage or narrows coverage.
+   * A new generation adds rows.
    */
   upsertUsageHistory(rows: UsageHistoryRow[]): Promise<void>;
   /** History rows, by default the latest generation of each source, optionally for one source, provider, identity or generation, sorted by provider, identity, day, model. */
@@ -827,6 +828,16 @@ export class MemoryGatewayStore implements GatewayStore {
     for (const r of rows) {
       const generation = new Date(r.generation).toISOString();
       const key = [r.source, generation, r.provider, r.identity, r.day ?? "", r.model ?? ""].join("\u0000");
+      const previous = this.history.get(key);
+      const hostSnapshot = r.source === "host-snapshot-daily" || r.source === "host-snapshot-daily-tokens" || r.source === "host-snapshot-models";
+      if (previous && hostSnapshot && (
+        r.inputTokens < previous.inputTokens || r.outputTokens < previous.outputTokens ||
+        r.cacheReadTokens < previous.cacheReadTokens || r.cacheWriteTokens < previous.cacheWriteTokens ||
+        r.messages < previous.messages || r.estCostUsd < previous.estCostUsd ||
+        (previous.firstDay !== null && (r.firstDay === null || r.firstDay > previous.firstDay)) ||
+        (previous.lastDay !== null && (r.lastDay === null || r.lastDay < previous.lastDay)) ||
+        r.zone !== previous.zone || r.day !== previous.day || r.model !== previous.model
+      )) continue;
       this.history.set(key, { ...r, generation, importedAt: at });
     }
   }

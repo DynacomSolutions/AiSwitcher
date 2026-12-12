@@ -110,8 +110,8 @@ describe("loop 6 fix D: a worktree folder names a repository only in the reposit
   });
 
   test("the versions force a clean re-resolve, and migration 0070 clears only the project column", async () => {
-    expect(TRANSCRIPT_METADATA_VERSION).toBe(4);
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(3);
+    expect(TRANSCRIPT_METADATA_VERSION).toBe(5);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(4);
     expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBeGreaterThanOrEqual(10);
     const migration = await readFile(join(import.meta.dir, "../../src/gateway/migrations/0070_loop6_clean_bogus_projects.sql"), "utf8");
     const store = await readFile(join(import.meta.dir, "../../src/gateway/pg-store.ts"), "utf8");

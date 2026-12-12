@@ -1127,7 +1127,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json(view);
   });
 
-  // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.
+  // Imports a batch of host usage history. A new generation adds rows. The store validates reimports.
   hono.post("/usage/history", async (c) => {
     let raw: unknown;
     try {

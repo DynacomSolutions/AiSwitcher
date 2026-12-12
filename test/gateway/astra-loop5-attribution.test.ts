@@ -68,24 +68,53 @@ describe("loop 5 part 1: Codex git remote and Claude project key", () => {
   const extract = (text: string) => extractHistoricalTranscriptEvents({ tool: "codex", identity: "acct-codex", sessionId: "codex-git-1", projectKey: "_", text });
 
   test("a short checkout path falls back to git.repository_url", () => {
-    const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
+    const events = extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", git: { repository_url: "https://example.com/acme-org/acme-app.git" } }));
     expect(events).toHaveLength(1);
     expect(events[0]!.project).toBe("acme-org/acme-app");
   });
 
   test("git.url and payload.repository_url are read as well", () => {
-    expect(extract(codexText({ cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
-    expect(extract(codexText({ cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
+    expect(extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", git: { url: "https://example.com/acme-org/acme-two.git" } }))[0]!.project).toBe("acme-org/acme-two");
+    expect(extract(codexText({ id: "codex-git-1", cwd: "/Users/user/code/app", repository_url: "https://example.com/acme-org/acme-three" }))[0]!.project).toBe("acme-org/acme-three");
   });
 
-  test("a folder that names the repository wins over the remote", () => {
-    const events = extract(codexText({ cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
-    expect(events[0]!.project).toBe("acme-org/acme-app");
+  test("a folder and remote that name different repositories leave the project blank", () => {
+    const events = extract(codexText({ id: "codex-git-1", cwd: "/srv/repositories/acme-org/acme-app", git: { repository_url: "https://example.com/acme-org/other-app.git" } }));
+    expect(events[0]!.project).toBeNull();
   });
 
   test("a remote that is a filesystem path gives no project", () => {
     const events = extract(codexText({ cwd: "/Users/user/code/app", git: { repository_url: "file:///Users/user/code/app" } }));
     expect(events[0]!.project).toBeNull();
+  });
+
+  test("remote evidence fills only a blank project for the same native session", () => {
+    const repository_url = "https://example.com/Fixture-Org/Fixture-Repo.git";
+    const text = codexText({ id: "codex-native-1", cwd: "/srv/short-checkout", git: { repository_url } });
+    const input = {
+      tool: "codex", identity: "fixture-account", sessionId: "codex-native-1", projectKey: "_",
+      requireMatchingSessionMeta: true, text,
+    };
+    const supported = extractHistoricalTranscriptEvents(input);
+    const mismatch = extractHistoricalTranscriptEvents({ ...input, text: text.replace("codex-native-1", "codex-other") });
+    const independent = extractHistoricalTranscriptEvents({ ...input, detectedProject: "fixture-org/independent" });
+    expect(supported).toHaveLength(1);
+    expect(supported[0]).toMatchObject({ project: "fixture-org/fixture-repo", identity: input.identity, sessionKey: input.sessionId });
+    expect(mismatch).toEqual(supported.map((event) => ({ ...event, project: null })));
+    expect(independent).toEqual(supported.map((event) => ({ ...event, project: "fixture-org/independent" })));
+    expect(JSON.stringify(supported)).not.toContain(repository_url);
+    const conflicting = codexText({
+      id: input.sessionId, cwd: "/srv/short-checkout", git: { repository_url, url: "https://example.com/fixture-org/other" },
+    });
+    expect(extractHistoricalTranscriptEvents({ ...input, text: conflicting })).toEqual(mismatch);
+    const payloadProject = (project: string, id = input.sessionId) => codexText({
+      id, cwd: "/srv/short-checkout", project, git: { repository_url },
+    });
+    expect(extractHistoricalTranscriptEvents({ ...input, text: payloadProject("Fixture-Org/Fixture-Repo") })).toEqual(supported);
+    for (const text of [payloadProject("fixture-org/other"), payloadProject("fixture-org/fixture-repo", "other-native")]) {
+      expect(extractHistoricalTranscriptEvents({ ...input, text })).toEqual(mismatch);
+      expect(extractHistoricalTranscriptEvents({ ...input, text, detectedProject: "fixture-org/independent" })).toEqual(independent);
+    }
   });
 
   test("deriveSessionProjectKey reads an encoded project folder at the start of the path", () => {
@@ -108,6 +137,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   ];
 
   interface Options {
+    relPath?: string;
     parentRef?: string | null;
     paths?: Array<{ root: string | null; rel_path: string | null }>;
     parents?: Array<{ project: string | null; cwd: string | null; generation: number }>;
@@ -120,11 +150,12 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     const committed = rows[rows.length - 1]!.endOffset;
     const existing = new Map<string, { project: string | null; tokens: number }>();
     const written: { stateAttribution: number | null; rewound: string | null; historyReset: number } = { stateAttribution: null, rewound: null, historyReset: 0 };
+    const historyState = { version: HISTORICAL_HISTORY_RECONCILE_VERSION, fingerprint: "synthetic-registry-fingerprint" };
     const { sql, texts } = mockSql((text, values) => {
       if (text.includes("post_cutoff_candidates")) return [];
       if (text.includes("FROM ais_session_file f")) {
         return [{
-          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: null, pool: null, session_ref: SESSION,
+          id: "9", kind: "claude", identity: "acct-a", root: null, rel_path: over.relPath ?? null, pool: null, session_ref: SESSION,
           parent_ref: over.parentRef ?? null, generation: 0, committed_bytes: committed, cwd: null, project: null, started_at: new Date("2026-05-02T08:00:00Z"),
         }];
       }
@@ -141,11 +172,11 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
       }
       if (text.includes("INSERT INTO gateway_usage ")) {
         expect(text).toContain("DO UPDATE SET");
-        // The upsert may only ever change the project, and only a blank one.
-        expect(text).toContain("project = EXCLUDED.project");
+        // A replay may reactivate a row and fill a blank project.
+        expect(text).toContain("THEN EXCLUDED.project ELSE gateway_usage.project END");
         expect(text).not.toMatch(/input_tokens\s*=\s*EXCLUDED/);
         expect(text).not.toMatch(/est_cost_usd\s*=\s*EXCLUDED/);
-        expect(text).toContain("COALESCE(NULLIF(trim(gateway_usage.project), ''), '') = ''");
+        expect(text).toContain("COALESCE(trim(gateway_usage.project), '') = ''");
         expect(text).toContain("NULLIF(trim(EXCLUDED.project), '') IS NOT NULL");
         const out: Array<{ ts: Date; inserted: boolean }> = [];
         for (const r of values[0] as Array<{ historical_key: string; project: string | null; ts: string; input_tokens: number }>) {
@@ -164,13 +195,15 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
         written.rewound = String(values[0]);
         return [];
       }
-      if (text.includes("DELETE FROM gateway_usage_historical_history_state")) {
-        written.historyReset += 1;
+      if (text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0")) {
+        expect(text).toContain("WHERE reconcile_version <> 0");
+        if (historyState.version !== 0) written.historyReset += 1;
+        historyState.version = 0;
         return [];
       }
       return [];
     });
-    return { sql, texts, existing, written, archive: { parts: objects, ageIdentity: keys.identity } };
+    return { sql, texts, existing, written, historyState, archive: { parts: objects, ageIdentity: keys.identity } };
   }
 
   test("the candidate query re-reads finished, project-less sessions below the attribution version", async () => {
@@ -182,8 +215,18 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
     expect(q).toContain("s.project IS NULL");
     expect(q).toContain("s.attribution_version <");
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(3);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(4);
     expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
+  });
+
+  test("the importer repairs blank historical usage from a project-relative lossless Claude path", async () => {
+    const key = encodeURIComponent("/srv/repositories/.worktrees/Fixture-Org/task/Fixture-Repo");
+    const relPath = `${key}/${SESSION}.jsonl`;
+    const h = await harness({ relPath });
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
+    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+    expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
   });
 
   test("an alternate path recovers the project from the repository folder layout", async () => {
@@ -236,11 +279,13 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     h.existing.set(keys[0]!, { project: null, tokens: 10_000 });
     h.written.rewound = null;
     h.written.historyReset = 0;
+    h.historyState.version = HISTORICAL_HISTORY_RECONCILE_VERSION;
     const second = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
     expect(second.eventsInserted).toBe(0);
     expect(h.existing.get(keys[0]!)).toEqual({ project: "acme-org/acme-app", tokens: 10_000 });
     expect(h.written.rewound as string | null).toBe("2026-05-02T08:01:00.000Z");
     expect(h.written.historyReset).toBe(1);
+    expect(h.historyState).toEqual({ version: 0, fingerprint: "synthetic-registry-fingerprint" });
     // A third pass changes nothing: the row is labelled now.
     h.written.rewound = null;
     await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
@@ -249,6 +294,8 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     h.existing.set(keys[0]!, { project: "other-org/other-app", tokens: 10_000 });
     await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
     expect(h.existing.get(keys[0]!)!.project).toBe("other-org/other-app");
+    expect(h.texts.filter((text) => text.includes("UPDATE gateway_usage_historical_history_state SET reconcile_version = 0"))).toHaveLength(2);
+    expect(h.texts.join("\n")).not.toContain("DELETE FROM gateway_usage_historical_history_state");
   });
 
   test("migration 0069 adds the attribution version, rewinds the roll-up and is registered", async () => {
@@ -372,6 +419,12 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
   test("the reconcile pass reads unpriced Codex days for the selected Bedrock names", async () => {
     const { sql, texts } = mockSql((text) => {
       if (text.includes("max(h.generation) AS generation")) return [{ source: "host-snapshot-daily", generation: new Date("2026-11-10T00:00:00Z") }];
+      if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
+      if (text.includes("SELECT h.source, h.generation, h.provider")) return [{
+        source: "host-snapshot-daily", generation: "2026-11-10T00:00:00Z", provider: "bedrock", identity: "acme-bedrock",
+        day: "2026-10-09", model: null, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+        messages: 0, est_cost_usd: 0, first_day: "2026-10-09", last_day: "2026-10-09", zone: "UTC", imported_at: "2026-11-10T00:00:00Z",
+      }];
       return [];
     });
     await ingestHistoricalUsageBatch(sql, {});
@@ -379,7 +432,12 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(all).toContain("provider = 'codex'");
     expect(all).toContain("COALESCE(est_cost_usd, 0) = 0");
     expect(all).toContain("identity = ANY(");
-    expect(all).toContain("NULLIF(trim(project), '') IS NOT NULL");
+    expect(all).toContain("COALESCE(lower(trim(project)), '') AS project");
+    expect(all).toContain("historical_active");
+    const lock = texts.findIndex((text) => text.includes("pg_try_advisory_xact_lock"));
+    expect(lock).toBeGreaterThanOrEqual(0);
+    expect(texts.findIndex((text) => text.includes("AS priced_input_tokens"))).toBeGreaterThan(lock);
+    expect(texts.findIndex((text) => text.includes("identity = ANY("))).toBeGreaterThan(lock);
   });
 });
 

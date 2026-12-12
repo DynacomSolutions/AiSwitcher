@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { attachProjectContext, buildProjectContext } from "../../src/shared/project-context.ts";
 import { resolveSessionProject, sessionFromHistoricalKey, type SessionEvidence } from "../../src/gateway/project-recovery.ts";
+import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 
 const labels = ["acme-org/acme-app", "acme-org/acme-tools", "other-org/shared-lib", "second-org/shared-lib"];
 const context = buildProjectContext({ explicitLabels: labels });
@@ -18,6 +19,22 @@ describe("resolveSessionProject", () => {
   test("two different repositories are ambiguous", () => {
     const r = resolveSessionProject(evidence({ records: [record("/srv/repositories/acme-org/acme-app"), record("/srv/repositories/acme-org/acme-tools")] }), known);
     expect(r).toEqual({ category: "ambiguous_evidence" });
+  });
+  test("a stored project and a working folder on the same record can disagree", () => {
+    const r = resolveSessionProject(evidence({
+      records: [record("/srv/repositories/acme-org/acme-app", "acme-org/acme-tools")],
+    }), known);
+    expect(r.category).toBe("ambiguous_evidence");
+  });
+  test("a raw archive key cannot use a learned folder from another account", () => {
+    const cwd = "/srv/fixture-checkouts/application";
+    const withLearned = attachProjectContext([...labels], buildProjectContext({
+      explicitLabels: labels, cwdEntries: [{ cwd, label: labels[0]! }],
+    }));
+    const r = resolveSessionProject(evidence({
+      transcripts: [{ detectedProject: null, projectKey: encodeURIComponent(cwd) }],
+    }), withLearned);
+    expect(r.category).toBe("folder_not_attributable");
   });
   test("a live ledger label and a folder that disagree are ambiguous", () => {
     const r = resolveSessionProject(evidence({ records: [record("/srv/repositories/acme-org/acme-app")], ledgerLabels: ["acme-org/acme-tools"] }), known);
@@ -54,6 +71,32 @@ describe("resolveSessionProject", () => {
 });
 
 describe("sessionFromHistoricalKey", () => {
+  test("reads the exact Claude subagent reference emitted by the archive", () => {
+    const path = "claude/acct-a/projects/-srv-repositories-acme-org-acme-app/parent-fixture/subagents/nested/agent-agent-fixture.jsonl";
+    const sessionId = classifyTranscript(path)?.sessionId;
+    expect(sessionId).toBe("parent-fixture/agent-fixture");
+    const key = `tr:claude:acct-a:${sessionId}:i:0`;
+    expect(sessionFromHistoricalKey("claude", "acct-a", key)).toBe(sessionId!);
+    expect(sessionFromHistoricalKey("claude", "acct-b", key)).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", `tr:claude:acct-a:${sessionId}`)).toBeNull();
+    expect(sessionFromHistoricalKey("claude", "acct-a", `tr:claude:acct-a:${sessionId}/nested:1`)).toBeNull();
+    expect(sessionFromHistoricalKey("codex", "acct-a", `tr:codex:acct-a:${sessionId}:1`)).toBeNull();
+  });
+  test("accepts short agent IDs only in valid Claude subagent references", () => {
+    const uuid = "11111111-1111-4111-8111-111111111111";
+    const prefix = "claude/acct-a/projects/-srv-fixture/" + uuid + "/subagents/deep/";
+    const ref = classifyTranscript(prefix + "agent-a1.jsonl")!;
+    expect(ref.sessionId).toBe(uuid + "/a1");
+    expect(sessionFromHistoricalKey(ref.tool, ref.identity, "tr:claude:acct-a:" + ref.sessionId + ":i:0")).toBe(ref.sessionId);
+    for (const name of ["agent-.jsonl", "agent-..jsonl", "agent-_a1.jsonl", "agent-a 1.jsonl"]) {
+      const malformed = classifyTranscript(prefix + name)!;
+      expect(sessionFromHistoricalKey(ref.tool, ref.identity, "tr:claude:acct-a:" + malformed.sessionId + ":i:0")).toBeNull();
+    }
+    for (const provider of ["codex", "kimi", "gemini", "subq"]) {
+      expect(sessionFromHistoricalKey(provider, ref.identity, "tr:" + provider + ":acct-a:" + ref.sessionId + ":i:0")).toBeNull();
+    }
+    expect(sessionFromHistoricalKey("claude", ref.identity, "tr:claude:acct-a:a1:i:0")).toBeNull();
+  });
   test("reads the session only from the row's own provider and identity", () => {
     expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:sess-0001:msg:1")).toBe("sess-0001");
     expect(sessionFromHistoricalKey("codex", "acct-a", "tr:codex:acct-a:sess-0001:7")).toBe("sess-0001");

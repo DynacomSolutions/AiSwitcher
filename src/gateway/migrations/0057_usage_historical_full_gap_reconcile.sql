@@ -1,17 +1,19 @@
 -- Reconcile full pre-gateway history across all canonical providers (claude, codex, kimi, etc.),
--- remove double-counted post-cutoff pool transcript rows (swap, pool, *-pool),
+-- retire double-counted post-cutoff pool transcript rows (swap, pool, *-pool),
 -- and rewind the project rollup so non-ok token-bearing rows and full all-time history are rolled up.
 
--- 1. Remove pool-identity historical transcript rows on or after each provider's live gateway start
+-- 1. Retain but retire pool-identity historical transcript rows on or after each provider's live gateway start
 --    and reset their file state so they are re-ingested with the provider-wide live cutoff.
+ALTER TABLE gateway_usage ADD COLUMN IF NOT EXISTS historical_active boolean NOT NULL DEFAULT true;
+
 WITH provider_live AS (
   SELECT provider, min(ts) AS first_ts
   FROM gateway_usage
   WHERE app <> 'historical-ingest'
   GROUP BY provider
 )
-DELETE FROM gateway_usage g
-USING provider_live p
+UPDATE gateway_usage g SET historical_active = false
+FROM provider_live p
 WHERE g.app = 'historical-ingest'
   AND g.historical_key LIKE 'tr:%'
   AND g.provider = p.provider

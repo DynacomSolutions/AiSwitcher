@@ -19,6 +19,11 @@ export interface CodexIndexState {
   lines: number;
   metaId?: string;
   cwd?: string;
+  remoteProject?: string; // Read existing index state written before headerProject.
+  headerProject?: string | null;
+  // Version 1 readers infer a project from cwd and remoteProject. Keep conflicting evidence out of these fields.
+  headerCwd?: string;
+  headerRemoteProject?: string;
   parentThreadId?: string;
   threadSource?: string;
   agentNickname?: string;
@@ -56,6 +61,7 @@ export function advanceCodexIndex(prev: CodexIndexState | null, chunk: IndexChun
       if (meta) {
         if (meta.id !== undefined) s.metaId = meta.id;
         if (meta.cwd !== undefined) s.cwd = meta.cwd;
+        if (meta.headerProject !== undefined) s.headerProject = meta.headerProject;
         if (meta.parentThreadId !== undefined) s.parentThreadId = meta.parentThreadId;
         if (meta.threadSource !== undefined) s.threadSource = meta.threadSource;
         if (meta.agentNickname !== undefined) s.agentNickname = meta.agentNickname;
@@ -81,6 +87,12 @@ export function advanceCodexIndex(prev: CodexIndexState | null, chunk: IndexChun
       if (text?.trim() && !(payload.role === "user" && isCodexInjectedUserText(text))) s.messageCount += 1;
     }
   }
+  if (s.headerProject === null) {
+    if (s.cwd !== undefined) s.headerCwd = s.cwd;
+    if (s.remoteProject !== undefined) s.headerRemoteProject = s.remoteProject;
+    delete s.cwd;
+    delete s.remoteProject;
+  }
   s.bytes = chunk.endOffset;
   return s;
 }
@@ -92,13 +104,14 @@ export function codexIndexFields(s: CodexIndexState): SessionIndexFields {
   if (title === undefined) title = s.firstUser;
   if (title === undefined && isChild) title = s.threadSource;
   const titleLabel = title === undefined ? "" : label(title);
+  const project = s.headerProject === undefined ? projectFromCwd(s.cwd) ?? s.remoteProject ?? null : s.headerProject;
   return {
     sessionRef: s.metaId ?? codexRefFromPath(s.relPath),
     parentRef: s.parentThreadId ?? null,
     agentName: isChild ? (s.agentNickname ?? null) : null,
     title: titleLabel === "" ? null : titleLabel,
-    cwd: s.cwd ?? null,
-    project: projectFromCwd(s.cwd),
+    cwd: s.headerProject === null || s.metaId === undefined ? null : s.cwd ?? null,
+    project: s.metaId === undefined ? null : project,
     model: s.model ?? null,
     startedAt: s.metaStartedAt ?? s.firstTs ?? null,
     updatedAt: s.lastTs ?? null,

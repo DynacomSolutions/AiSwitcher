@@ -1,4 +1,4 @@
-import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { absoluteProjectPath, projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { attachProjectContext, contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 
@@ -44,12 +44,14 @@ export function buildKnownProjectIndex(known: Iterable<string> | undefined): Kno
  * Junk shapes (`isPlausibleLabel`) never pass. Returns undefined when nothing matches, or more than one label does.
  */
 export function labelFromCwd(cwd: string, known?: Iterable<string>, opts: { learned?: boolean } = {}): string | undefined {
+  const path = absoluteProjectPath(cwd);
+  if (!path) return undefined;
   const context = contextOfKnown(known);
-  const direct = validProjectLabel(projectFromCwd(cwd, context), context);
+  const direct = validProjectLabel(projectFromCwd(path, context), context);
   if (direct) return direct;
-  const legacy = known ? matchProjectFromLegacyCwd(cwd, known) : undefined;
+  const legacy = known ? matchProjectFromLegacyCwd(path, known) : undefined;
   if (legacy) return legacy;
-  const learned = opts.learned === false ? undefined : context?.cwdIndex?.lookup(cwd.trim());
+  const learned = opts.learned === false ? undefined : context?.cwdIndex?.lookup(path);
   return learned === undefined ? undefined : validProjectLabel(learned, context);
 }
 
@@ -61,11 +63,9 @@ export function labelFromCwd(cwd: string, known?: Iterable<string>, opts: { lear
 export function matchProjectFromLegacyCwd(cwd: string, known: Iterable<string>): string | undefined {
   const labels = buildKnownProjectIndex(known);
   if (labels.size === 0) return undefined;
-  const segments = cwd
-    .trim()
-    .toLowerCase()
-    .split(/[\\/]+/u)
-    .filter((seg) => seg !== "");
+  const path = absoluteProjectPath(cwd);
+  if (!path) return undefined;
+  const segments = path.toLowerCase().split("/").filter((seg) => seg !== "");
   const hits = new Set<string>();
   for (let i = 0; i + 1 < segments.length; i++) {
     const pair = `${segments[i]}/${segments[i + 1]}`;
@@ -81,6 +81,20 @@ const BASE_WORKTREE = /^([a-z0-9][a-z0-9._-]*)--base-(-?[a-z0-9_]+)$/u;
 const T3_WORKTREE = /^([a-z0-9][a-z0-9._-]*)-t3-(?:[a-z0-9]-)?[0-9a-f]{8,}-(-?[a-z0-9_]+)$/u;
 const restoreDotPrefix = (repo: string): string => (repo.startsWith("-") ? `.${repo.slice(1)}` : repo);
 
+/** Read an absolute path key, with at most one round of percent decoding. */
+export function absolutePathFromProjectKey(key: string): string | undefined {
+  // Only an encoded separator can turn a single project-folder name into a path.
+  const raw = absoluteProjectPath(key);
+  if (raw || !key.includes("%")) return raw;
+  if (!/%(?:2f|5c)/i.test(key)) return undefined;
+  try {
+    const decoded = decodeURIComponent(key);
+    return decoded.includes("%") ? undefined : absoluteProjectPath(decoded);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Decodes an archive `project_key` to a lower-case `org/repo` label, or undefined.
  *
@@ -95,28 +109,20 @@ const restoreDotPrefix = (repo: string): string => (repo.startsWith("-") ? `.${r
  *       repo name (`.base` worktrees `<org>--base-<repo>` and T3 worktrees `<org>-t3-<c>-<hex>-<repo>`), so
  *       subdirectories are never absorbed into the repo name. Ambiguous keys stay undefined.
  */
-export function decodeProjectKey(projectKey: string, known: Iterable<string> = []): string | undefined {
+export function decodeProjectKey(projectKey: string, known: Iterable<string> = [], opts: { learned?: boolean } = {}): string | undefined {
   const trimmed = projectKey.trim();
   if (trimmed === "" || trimmed === "_") return undefined;
 
   // 1. Direct `org/repo` label (no leading `/` or `-`, not percent-encoded).
   if (!trimmed.startsWith("/") && !trimmed.startsWith("-") && !trimmed.includes("%")) {
-    const direct = validProjectLabel(trimmed);
+    const direct = validProjectLabel(trimmed, contextOfKnown(known));
     if (direct) return direct;
   }
 
   // 2. Raw or percent-encoded filesystem path (e.g. Grok `%2Fsrv%2Frepositories%2F...`).
-  if (trimmed.includes("/") || /%2f/iu.test(trimmed)) {
-    let decoded = trimmed;
-    if (trimmed.includes("%")) {
-      try {
-        decoded = decodeURIComponent(trimmed);
-      } catch {
-        decoded = trimmed;
-      }
-    }
-    if (decoded.includes("/")) return labelFromCwd(decoded, known);
-  }
+  const path = absolutePathFromProjectKey(trimmed);
+  if (path) return labelFromCwd(path, known, opts);
+  if (!/^-[a-z0-9._-]+$/iu.test(trimmed)) return undefined;
 
   // 3. Lossy `-`-encoded path (Claude `-srv-...`, Pi `--srv-...--`).
   let key = trimmed.toLowerCase();
@@ -201,25 +207,12 @@ export function isRepoScopedProjectKey(projectKey: string, known: Iterable<strin
   if (trimmed === "" || trimmed === "_") return false;
 
   // 1. Direct `org/repo` label.
-  if (!trimmed.startsWith("/") && !trimmed.startsWith("-") && !trimmed.includes("%")) {
-    return validProjectLabel(trimmed) !== undefined;
-  }
+  if (!trimmed.startsWith("-") && validProjectLabel(trimmed)) return true;
 
   // 2. Raw or percent-encoded filesystem path.
-  if (trimmed.includes("/") || /%2f/iu.test(trimmed)) {
-    let decoded = trimmed;
-    if (trimmed.includes("%")) {
-      try {
-        decoded = decodeURIComponent(trimmed);
-      } catch {
-        decoded = trimmed;
-      }
-    }
-    if (decoded.includes("/")) {
-      const fromPath = projectFromCwd(decoded, contextOfKnown(known));
-      return fromPath ? validProjectLabel(fromPath) !== undefined : false;
-    }
-  }
+  const path = absolutePathFromProjectKey(trimmed);
+  if (path) return validProjectLabel(projectFromCwd(path, contextOfKnown(known))) !== undefined;
+  if (!/^-[a-z0-9._-]+$/iu.test(trimmed)) return false;
 
   // 3. Lossy `-`-encoded path (Claude `-srv-...`, Pi `--srv-...--`).
   let key = trimmed.toLowerCase();

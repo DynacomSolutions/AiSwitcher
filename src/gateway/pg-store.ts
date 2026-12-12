@@ -75,7 +75,16 @@ import astraLoop5Attribution0069 from "./migrations/0069_astra_loop5_attribution
 import astraLoop6CleanBogusProjects0070 from "./migrations/0070_loop6_clean_bogus_projects.sql" with { type: "text" };
 import historicalPartialFiles0072 from "./migrations/0072_historical_partial_files.sql" with { type: "text" };
 import historicalBedrockRegistryFingerprint0073 from "./migrations/0073_historical_bedrock_registry_fingerprint.sql" with { type: "text" };
+import historicalLedgerRevisions0076 from "./migrations/0076_historical_ledger_revisions.sql" with { type: "text" };
 import projectRecovery0074 from "./migrations/0074_project_recovery.sql" with { type: "text" };
+import projectRecoveryPreviousKey0075 from "./migrations/0075_project_recovery_previous_key.sql" with { type: "text" };
+import projectRecoveryOwnership0076 from "./migrations/0076_project_recovery_ownership.sql" with { type: "text" };
+import projectRecoveryOwnership0077 from "./migrations/0077_project_recovery_ownership.sql" with { type: "text" };
+import projectRecoveryProtocol0078 from "./migrations/0078_project_recovery_protocol.sql" with { type: "text" };
+import projectRecoverySpendRewind0079 from "./migrations/0079_project_recovery_spend_rewind.sql" with { type: "text" };
+
+import codexIndexConflict0080 from "./migrations/0080_codex_index_conflict.sql" with { type: "text" };
+import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
@@ -166,6 +175,16 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0072_historical_partial_files", sql: historicalPartialFiles0072 },
   { version: "0073_historical_bedrock_registry_fingerprint", sql: historicalBedrockRegistryFingerprint0073 },
   { version: "0074_project_recovery", sql: projectRecovery0074 },
+  { version: "0076_historical_ledger_revisions", sql: historicalLedgerRevisions0076 },
+  { version: "0075_project_recovery_previous_key", sql: projectRecoveryPreviousKey0075 },
+  { version: "0076_project_recovery_ownership", sql: projectRecoveryOwnership0076 },
+  // Both published versions install the same schema. Execute the idempotent SQL for either missing version.
+  { version: "0077_project_recovery_ownership", sql: projectRecoveryOwnership0077 },
+  { version: "0078_project_recovery_protocol", sql: projectRecoveryProtocol0078 },
+  { version: "0079_project_recovery_spend_rewind", sql: projectRecoverySpendRewind0079 },
+
+  { version: "0080_codex_index_conflict", sql: codexIndexConflict0080 },
+  { version: "0081_archived_project_retries", sql: archivedProjectRetries0081 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -1006,7 +1025,12 @@ export class PgGatewayStore implements GatewayStore {
             first_day = EXCLUDED.first_day,
             last_day = EXCLUDED.last_day,
             zone = EXCLUDED.zone,
-            imported_at = now()`;
+            imported_at = clock_timestamp()
+          WHERE (gateway_usage_history.input_tokens, gateway_usage_history.output_tokens, gateway_usage_history.cache_read_tokens,
+            gateway_usage_history.cache_write_tokens, gateway_usage_history.messages, gateway_usage_history.est_cost_usd,
+            gateway_usage_history.first_day, gateway_usage_history.last_day, gateway_usage_history.zone)
+          IS DISTINCT FROM (EXCLUDED.input_tokens, EXCLUDED.output_tokens, EXCLUDED.cache_read_tokens, EXCLUDED.cache_write_tokens,
+            EXCLUDED.messages, EXCLUDED.est_cost_usd, EXCLUDED.first_day, EXCLUDED.last_day, EXCLUDED.zone)`;
       }
     });
   }

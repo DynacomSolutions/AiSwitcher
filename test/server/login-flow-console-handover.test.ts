@@ -72,8 +72,7 @@ async function portalLogin(t: Tool) {
     resolveIdentity: async () => ({ cfg: cfg(t), configDir: folderOf(t), identityName: "work" }),
     fingerprint: async () => undefined,
     spawn: () => {
-      void writeSignIn(t);
-      return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: Promise.resolve(0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
+      return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: writeSignIn(t).then(() => 0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
     },
     adoptLogin: (tool, name, dir, key) => adoptLoginIntoGateway(tool, name, dir, routeOpts, key),
   });

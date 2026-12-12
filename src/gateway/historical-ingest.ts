@@ -1,7 +1,9 @@
+import { parseMetaLine } from "../cli/sessions/codex.ts";
 import type { Identity } from "../identities/types.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
-import { labelFromRemoteUrl, validProjectLabel } from "../shared/project-label.ts";
-import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
+import { absolutePathFromProjectKey, buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
+import { claudeProjectFolder, classifyTranscript } from "./transcripts/classify.ts";
 import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
 import {
   stripTrailingRepoPunctuation,
@@ -10,6 +12,7 @@ import {
 } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 import { estimateCost, type UsageCounts } from "./usage.ts";
+import { codexSessionMetaId, codexSessionMetaProject } from "../cli/sessions/codex.ts";
 
 /**
  * Synthetic gateway app name for pre-gateway historical usage ingested into `gateway_usage`.
@@ -44,7 +47,7 @@ export function isPoolIdentity(identity: string): boolean {
   return lower === "swap" || lower === "pool" || lower.endsWith("-pool");
 }
 
-function isSharedTranscriptIdentity(identity: string): boolean {
+export function isSharedTranscriptIdentity(identity: string): boolean {
   const lower = identity.trim().toLowerCase();
   return isPoolIdentity(lower) || lower === "shared" || lower === "default";
 }
@@ -98,9 +101,13 @@ export interface TranscriptStreamExtractInput {
   tool: string;
   identity: string;
   sessionId: string;
+  /** Session archive indexes supply the native reference. */
+  nativeSessionRef?: boolean;
   projectKey: string;
   detectedProject?: string | null;
   knownProjects?: Iterable<string>;
+  /** The session archive already has the native reference. Remote evidence must match it. */
+  requireMatchingSessionMeta?: boolean;
   /** Exclusive upper bound (ms since epoch): events with `ts >= cutoffMs` are skipped. */
   cutoffMs?: number;
   /**
@@ -116,6 +123,7 @@ export interface TranscriptExtractInput extends TranscriptStreamExtractInput {
 }
 
 export interface HistoricalTranscriptExtractor {
+  readonly hasProjectConflict?: boolean;
   pushLine(line: string): void;
   finish(): HistoricalUsageEvent[];
 }
@@ -156,19 +164,7 @@ function knownIndex(input: { knownProjects?: Iterable<string> }): KnownProjectIn
 /** `learned: false` skips the learned folder lookup, for a caller that has stronger evidence to try first (a git remote). */
 function projectFromCwdSafe(cwd: unknown, known?: Iterable<string>, opts: { learned?: boolean } = {}): string | null {
   if (typeof cwd !== "string" || cwd.trim() === "") return null;
-  return labelFromCwd(stripTrailingRepoPunctuation(cwd), known, opts) ?? null;
-}
-
-/** The `org/repo` of a Codex `session_meta` payload's git remote (`git.repository_url`, `git.url`, `repository_url`), else null. */
-export function projectFromSessionMetaRemote(payload: Record<string, unknown>): string | null {
-  const git = payload.git;
-  const gitRecord = git && typeof git === "object" && !Array.isArray(git) ? (git as Record<string, unknown>) : undefined;
-  for (const candidate of [gitRecord?.repository_url, gitRecord?.url, payload.repository_url]) {
-    if (typeof candidate !== "string" || candidate.trim() === "") continue;
-    const label = labelFromRemoteUrl(candidate);
-    if (label) return label;
-  }
-  return null;
+  return labelFromCwd(cwd, known, opts) ?? null;
 }
 
 function resolveExplicitProject(input: TranscriptStreamExtractInput): string | null {
@@ -380,6 +376,7 @@ function createCodexExtractor(
   const cutoff = effectiveCutoffMs(input, "codex");
   const out: HistoricalUsageEvent[] = [];
   const tracker = new TranscriptProjectTracker(knownIndex(input));
+  let firstRecord = true;
   let model: string | null = null;
   /** The first model name of the file. A turn that came before any model line takes it (an unpriced row cannot be repriced later). */
   let firstModel: string | null = null;
@@ -390,13 +387,21 @@ function createCodexExtractor(
     firstModel ??= model;
   };
   let cwdProject: string | null = null;
+  let conflictingHeader = false;
   let lastSeenProject: string | null = null;
   let lastTotalSig: string | undefined;
   let idx = 0;
+  let sessionId = input.sessionId;
 
   return {
+    get hasProjectConflict() { return conflictingHeader; },
     pushLine(line: string): void {
+      if (firstRecord && !input.nativeSessionRef && !input.requireMatchingSessionMeta) {
+        sessionId = parseMetaLine(line)?.id || sessionId;
+      }
       const relevant = line.includes("token_count") || line.includes("turn_context") || line.includes("session_meta");
+      const isHeader = firstRecord;
+      firstRecord = false;
       if (!relevant) {
         if (explicitProject === null && lineMayContainProject(line)) {
           const lineProj = pickLineProject(tracker.observeLine(line));
@@ -412,21 +417,29 @@ function createCodexExtractor(
       } catch {
         return;
       }
-      if (explicitProject === null) {
-        const lineProj = pickLineProject(tracker.observeEntry(parsed));
+      const payload = parsed.payload as Record<string, unknown> | undefined;
+      const metaRef = payload && codexSessionMetaId(payload);
+      if (parsed.type === "session_meta" && input.nativeSessionRef && typeof metaRef === "string" && metaRef !== input.sessionId) return;
+      const projects = explicitProject === null && parsed.type !== "session_meta" ? tracker.observeEntry(parsed) : undefined;
+      if (projects) {
+        const lineProj = pickLineProject(projects);
         if (lineProj) lastSeenProject = lineProj;
       }
-      const payload = parsed.payload as Record<string, unknown> | undefined;
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
-        // The folder wins; a short checkout path (no `repositories/` or `.worktrees/` segment) falls back to the git remote.
-        // The learned folder lookup is the weakest evidence: the git remote of the session itself comes first.
-        const p =
-          projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false }) ??
-          projectFromSessionMetaRemote(payload) ??
-          projectFromCwdSafe(payload.cwd, knownIndex(input));
-        if (p) cwdProject = p;
+        if (isHeader && explicitProject === null) {
+          const id = codexSessionMetaId(payload);
+          const cwd = projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false });
+          if (id !== undefined && id === sessionId) {
+            const project = codexSessionMetaProject(payload, cwd);
+            conflictingHeader = project === null;
+            cwdProject = project === undefined ? projectFromCwdSafe(payload.cwd, knownIndex(input)) : project;
+          } else if (!input.requireMatchingSessionMeta && payload.id == null && payload.session_id == null) {
+            // Older transcripts without a native id can still provide their working folder.
+            cwdProject = cwd;
+          }
+        }
         if (model === null) noteModel(payload.model);
         return;
       }
@@ -471,10 +484,10 @@ function createCodexExtractor(
           outputTokens: output,
           cacheReadTokens: cached,
           cacheWriteTokens: cacheWrite,
-          sessionKey: input.sessionId || null,
+          sessionKey: sessionId || null,
           client: "codex",
-          project: cwdProject ?? explicitProject ?? lastSeenProject,
-          historicalKey: `tr:codex:${input.identity}:${input.sessionId}:${eventIdx}`,
+          project: explicitProject ?? (conflictingHeader ? null : cwdProject ?? lastSeenProject),
+          historicalKey: `tr:codex:${input.identity}:${sessionId}:${eventIdx}`,
         };
         const ev = makeEvent(params);
         if (ev) {
@@ -492,7 +505,7 @@ function createCodexExtractor(
         }
       }
       const fallbackProject =
-        cwdProject ?? explicitProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject ?? null;
+        explicitProject ?? (conflictingHeader ? null : cwdProject ?? tracker.resolve({ allowPlurality: true }) ?? lastSeenProject);
       if (fallbackProject !== null) {
         for (const ev of out) {
           if (ev.project === null) ev.project = fallbackProject;
@@ -802,7 +815,7 @@ export interface HistoricalTranscriptTotal {
 }
 
 /**
- * One day of an unpriced, project-labelled Codex transcript identity (`tr:` rows with a zero cost and a project), summed over
+ * One day of an unpriced Codex transcript identity (`tr:` rows with a zero or missing cost), summed over
  * `input + output` tokens per project. It is the evidence that attributes a Bedrock host-history day (`hh:bedrock:...`) to projects.
  */
 export interface UnpricedProjectDayTotal {
@@ -815,7 +828,7 @@ export interface UnpricedProjectDayTotal {
 }
 
 export interface ExtractHistoricalHistoryOptions {
-  /** Unpriced Codex transcript days that carry a project; used to split unattributed Bedrock host history (`splitBedrockHistoryByProject`). */
+  /** Unpriced Codex transcript days, including the blank share, for splitting Bedrock history. */
   unpricedProjectDays?: readonly UnpricedProjectDayTotal[];
   bedrockIdentities?: readonly BedrockIdentityNames[];
   /** Already-ingested transcript (`tr:...`) totals to deduct so transcripts keep project attribution without double-counting. */
@@ -1497,9 +1510,9 @@ export function splitBedrockHistoryByProject(
   // day -> identity -> project -> tokens
   const byDay = new Map<string, Map<string, Map<string, number>>>();
   for (const row of evidence) {
-    const project = validProjectLabel(row.project);
+    const project = validProjectLabel(row.project) ?? "";
     const tokens = nonNegInt(row.tokens);
-    if (!project || tokens <= 0) continue;
+    if (tokens <= 0) continue;
     const days = byDay.get(row.day) ?? new Map<string, Map<string, number>>();
     const projects = days.get(row.identity) ?? new Map<string, number>();
     projects.set(project, (projects.get(project) ?? 0) + tokens);
@@ -1541,7 +1554,7 @@ export function splitBedrockHistoryByProject(
       const aliases = [...evidenceForDay].filter(([candidate]) => owners.get(candidate) === owner);
       if (aliases.length === 1) projects = aliases[0]![1];
     }
-    if (!projects) continue;
+    if (!projects || (projects.size === 1 && projects.has(""))) continue;
     let candidateTokens = 0;
     for (const tokens of projects.values()) candidateTokens += tokens;
     if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) > BEDROCK_SPLIT_TOKEN_TOLERANCE) continue;
@@ -1560,13 +1573,13 @@ export function splitBedrockHistoryByProject(
       shares.forEach(([project], i) => {
         const slice: HistoricalUsageEvent = {
           ...e,
-          project,
+          project: project || null,
           inputTokens: parts.input[i]!,
           outputTokens: parts.output[i]!,
           cacheReadTokens: parts.cacheRead[i]!,
           cacheWriteTokens: parts.cacheWrite[i]!,
           estCostUsd: parts.cost === null ? null : parts.cost[i]!,
-          historicalKey: `${e.historicalKey}:p:${project}`,
+          historicalKey: project ? `${e.historicalKey}:p:${project}` : e.historicalKey,
         };
         const empty = slice.inputTokens + slice.outputTokens + slice.cacheReadTokens + slice.cacheWriteTokens <= 0 && (slice.estCostUsd ?? 0) <= 0;
         if (!empty) slices.push(slice);
@@ -1598,24 +1611,18 @@ const cleanIdentitySegment = (raw: string | undefined): string | null => {
   return id === "" || id.startsWith(".") ? null : id;
 };
 
-/**
- * The identity an archived session belongs to, spelled exactly as `classifyTranscript` spells it for `ais_transcript_file`,
- * so the `tr:<tool>:<identity>:<session>:...` ledger keys of both archives are the same and a session counts once.
- * Order: the stored column; the `<tool>/<identity>/` layout of the relative path; the `<tool>/<identity>` layout or
- * `.<tool>-<identity>` folder name at the end of the root; the swap pool folder; `default` for a bare `.<tool>` root;
- * any other plain folder name. Returns null only when nothing names an identity (the file is then retried, never dropped).
- */
-export function deriveSessionIdentity(place: SessionFilePlace): string | null {
-  const direct = place.identity?.trim();
-  if (direct) return direct;
-  const kind = place.kind;
-  const rel = splitPath(place.relPath);
+function sessionRootParts(rootPath: SessionFilePlace["root"]): string[] {
+  const root = splitPath(rootPath);
+  while (root.length > 0 && SESSION_ROOT_SUBFOLDERS.has(root[root.length - 1]!)) root.pop();
+  return root;
+}
+
+function structuredSessionIdentity(kind: string, relPath: SessionFilePlace["relPath"], root: string[]): string | null {
+  const rel = splitPath(relPath);
   if (rel.length >= 3 && rel[0] === kind) {
     const id = cleanIdentitySegment(rel[1]);
     if (id) return id;
   }
-  const root = splitPath(place.root);
-  while (root.length > 0 && SESSION_ROOT_SUBFOLDERS.has(root[root.length - 1]!)) root.pop();
   const at = root.lastIndexOf(kind);
   if (at >= 0 && at < root.length - 1) {
     const id = cleanIdentitySegment(root[at + 1]);
@@ -1625,6 +1632,28 @@ export function deriveSessionIdentity(place: SessionFilePlace): string | null {
   for (const prefix of [`.${kind}-`, `${kind}-`]) {
     if (base?.startsWith(prefix) && base.length > prefix.length) return base.slice(prefix.length);
   }
+  return null;
+}
+
+/** Identity from the tool's explicit path layouts. A generic storage root gives no proof. */
+export function deriveSessionPathIdentity(place: Pick<SessionFilePlace, "kind" | "root" | "relPath">): string | null {
+  return structuredSessionIdentity(place.kind, place.relPath, sessionRootParts(place.root));
+}
+
+/**
+ * The identity an archived session belongs to, spelled exactly as `classifyTranscript` spells it for `ais_transcript_file`,
+ * so the `tr:<tool>:<identity>:<session>:...` ledger keys of both archives are the same and a session counts once.
+ * Order: the stored column; the explicit path layouts; the swap pool folder; `default` for a bare `.<tool>` root;
+ * any other plain folder name. Returns null only when nothing names an identity (the file is then retried, never dropped).
+ */
+export function deriveSessionIdentity(place: SessionFilePlace): string | null {
+  const direct = place.identity?.trim();
+  if (direct) return direct;
+  const kind = place.kind;
+  const root = sessionRootParts(place.root);
+  const structured = structuredSessionIdentity(kind, place.relPath, root);
+  if (structured !== null) return structured;
+  const base = root[root.length - 1];
   const pool = place.pool?.trim();
   if (pool) return pool;
   if (base === `.${kind}` || base === kind) return "default";
@@ -1634,12 +1663,12 @@ export function deriveSessionIdentity(place: SessionFilePlace): string | null {
 
 /** The Claude project folder key of a session path (`projects/<key>/...`), else `_` like `NO_PROJECT`. */
 export function deriveSessionProjectKey(kind: string, relPath: string | null | undefined): string {
-  if (kind !== "claude") return "_";
-  const rel = splitPath(relPath);
-  if (rel[0] === "claude" && rel[1]?.endsWith(".projects") && rel.length >= 4) return rel[2]!;
-  const at = rel.indexOf("projects");
-  if (at >= 0 && rel.length - at >= 3) return rel[at + 1]!;
-  // The relative path may start directly at the encoded project folder (`-Users-.../<session>.jsonl`).
-  if (rel.length >= 2 && rel[0]!.startsWith("-")) return rel[0]!;
+  if (kind !== "claude" || !relPath || /[\x00-\x1f\x7f]/.test(relPath)) return "_";
+  const rel = relPath.replace(/\\/g, "/").split("/");
+  const first = rel[0]!;
+  if (first === "claude") return classifyTranscript(rel.join("/"))?.projectKey ?? "_";
+  if (first === "projects") return claudeProjectFolder(rel.slice(1)) ?? "_";
+  // A path relative to the projects directory starts at the encoded project folder.
+  if (/^-[a-z0-9._-]+$/iu.test(first) || absolutePathFromProjectKey(first)) return claudeProjectFolder(rel) ?? "_";
   return "_";
 }
