@@ -1,8 +1,7 @@
 import { projectReportDates } from "./project-report-dates.ts";
 import type { SQL } from "bun";
-import { claudeRefsFromPath } from "../cli/sessions/claude-indexer.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
-import { deriveSessionProjectKey, sessionFileMatchesIdentity } from "./historical-ingest.ts";
+import { deriveSessionPathIdentity, verifiedSessionFolder, sessionFileMatchesIdentity } from "./historical-ingest.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -29,8 +28,6 @@ export const PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS = 60_000;
 export const PROJECTS_ROLLUP_LOCK_TIMEOUT_MS = 5_000;
 /** Time limit of one admin read of the rollup rows. */
 export const PROJECTS_READ_TIMEOUT_MS = 20_000;
-/** At most this many distinct projects per provider, account and day are kept. The rest of that day count under the empty project (a runaway client cannot grow the table). */
-export const PROJECTS_PER_IDENTITY_DAY_MAX = 200;
 /** Own advisory lock key, so a project pass never waits for a tool pass. */
 export const PROJECTS_ROLLUP_LOCK_KEY = 7_410_132;
 
@@ -46,8 +43,6 @@ export interface RollupProjectsOptions {
   lockTimeoutMs?: number;
   /** Recompute from this day (inclusive), whatever the stored position is. */
   from?: string;
-  /** Distinct projects kept per provider, account and day (default PROJECTS_PER_IDENTITY_DAY_MAX). */
-  maxProjects?: number;
 }
 
 export type RollupProjectsArgs = Omit<RollupProjectsOptions, "zone">;
@@ -86,7 +81,7 @@ const storedProject = (col: string) => `CASE WHEN ${col} ~* '/(\\.base|\\.worktr
 
 const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
   SELECT (ts AT TIME ZONE $1::text)::date AS day, (ts AT TIME ZONE 'UTC')::date AS evidence_day,
-         provider, identity, COALESCE(app, '') AS app, COALESCE(client, '') AS client,
+         provider, identity, COALESCE(app, '') AS app, COALESCE(model, '') AS model, COALESCE(client, '') AS client,
          ${storedProject("project")} AS project,
          NULLIF(session_key, '') AS session_key, COALESCE(historical_key, '') AS historical_key,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
@@ -97,7 +92,7 @@ const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
   SELECT DISTINCT provider, identity, session_key, evidence_day
   FROM raw_base WHERE project IS NULL AND session_key IS NOT NULL AND identity NOT IN ('', '-')
 ), archive_projects AS (
-  SELECT x.* FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, identity text, session_key text, project text, ambiguous boolean)
+  SELECT x.* FROM jsonb_to_recordset($4::text::jsonb) AS x(provider text, identity text, session_key text, project text, ambiguous boolean)
 ), ledger_session_stats AS (
   SELECT k.provider, k.identity, k.session_key, k.evidence_day,
          min(g.project) AS project, count(DISTINCT g.project) AS project_count
@@ -112,9 +107,9 @@ const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
 ), window_projects AS (
   SELECT DISTINCT ON (x.provider, x.identity, x.bucket, x.keyed)
     x.provider, x.identity, x.bucket, x.keyed, x.project
-  FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, keyed boolean, project text)
+  FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, identity text, bucket timestamptz, keyed boolean, project text)
 ), resolved_primary AS (
-  SELECT r.day, r.evidence_day, r.provider, r.identity, r.app, r.client, r.session_key, r.historical_key, r.project AS stored_project,
+  SELECT r.day, r.evidence_day, r.provider, r.identity, r.app, r.model, r.client, r.session_key, r.historical_key, r.project AS stored_project,
          (ap.session_key IS NOT NULL OR COALESCE(ls.project_count > 1, false)) AS is_known_session,
          COALESCE(r.project, ap.project, CASE WHEN NOT COALESCE(ap.ambiguous, false) AND ls.project_count = 1 THEN ls.project END) AS exact_project,
          COALESCE(
@@ -132,43 +127,24 @@ const PROJECT_ATTRIBUTION_SQL = `WITH raw_base AS (
   LEFT JOIN gateway_apps ga ON r.project IS NULL AND ga.name = r.app AND NULLIF(trim(ga.default_project), '') IS NOT NULL
   LEFT JOIN window_projects wp ON r.project IS NULL AND wp.provider = r.provider AND wp.identity = r.identity
     AND wp.bucket = date_trunc('hour', r.ts, 'UTC') AND wp.keyed = (r.session_key IS NOT NULL)
-), app_identity_day_ranked AS (
-  SELECT day, provider, identity, app, exact_project AS project, count(*) AS cnt,
-         row_number() OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS rn,
-         lead(count(*)) OVER (PARTITION BY day, provider, identity, app ORDER BY count(*) DESC, exact_project) AS next_cnt
-  FROM resolved_primary
-  WHERE exact_project IS NOT NULL AND app <> '' AND app <> 'historical-ingest'
-  GROUP BY day, provider, identity, app, exact_project
 ), app_identity_day_projects AS (
-  SELECT day, provider, identity, app, project
-  FROM app_identity_day_ranked
-  WHERE rn = 1 AND (next_cnt IS NULL OR cnt > next_cnt)
-), app_day_projects AS (
-  SELECT day, provider, app, min(exact_project) AS project
+  SELECT day, provider, identity, app, min(exact_project) AS project
   FROM resolved_primary
-  WHERE exact_project IS NOT NULL AND app <> '' AND app <> 'historical-ingest'
-  GROUP BY day, provider, app
+  WHERE exact_project IS NOT NULL AND app <> '' AND app <> 'historical-ingest' AND identity NOT IN ('', '-')
+  GROUP BY day, provider, identity, app
   HAVING count(DISTINCT exact_project) = 1
 ), base AS (
-  SELECT rp.day, rp.evidence_day, rp.provider, rp.identity, rp.client, rp.app, rp.session_key, rp.historical_key, rp.stored_project,
+  SELECT rp.day, rp.evidence_day, rp.provider, rp.identity, rp.client, rp.app, rp.model, rp.session_key, rp.historical_key, rp.stored_project,
          COALESCE(
            rp.project,
-           CASE WHEN rp.session_key IS NULL OR NOT rp.is_known_session THEN aidp.project END,
-           CASE WHEN rp.session_key IS NULL THEN adp.project END,
+           CASE WHEN rp.session_key IS NULL THEN aidp.project END,
            ''
          ) AS project,
          rp.input_tokens, rp.output_tokens, rp.cache_read_tokens, rp.cache_write_tokens, rp.est_cost_usd, rp.ts
   FROM resolved_primary rp
-  LEFT JOIN app_identity_day_projects aidp ON rp.project IS NULL AND (rp.session_key IS NULL OR NOT rp.is_known_session) AND aidp.day = rp.day AND aidp.provider = rp.provider AND aidp.identity = rp.identity AND aidp.app = rp.app
-  LEFT JOIN app_day_projects adp ON rp.project IS NULL AND rp.session_key IS NULL AND adp.day = rp.day AND adp.provider = rp.provider AND adp.app = rp.app
-), top AS (
-  SELECT day, provider, identity, project FROM (
-    SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
-    FROM base WHERE project <> '' GROUP BY day, provider, identity, project
-  ) ranked WHERE rn <= $4::int
+  LEFT JOIN app_identity_day_projects aidp ON rp.project IS NULL AND (rp.session_key IS NULL) AND aidp.day = rp.day AND aidp.provider = rp.provider AND aidp.identity = rp.identity AND aidp.app = rp.app
 ), classified AS (
-  SELECT b.*, COALESCE(t.project, '') AS report_project
-  FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
+  SELECT b.*, b.project AS report_project FROM base b
 )`;
 
 const PROJECT_AMOUNTS_SQL = `COUNT(*) AS requests,
@@ -178,11 +154,11 @@ const PROJECT_AMOUNTS_SQL = `COUNT(*) AS requests,
   COUNT(*) FILTER (WHERE est_cost_usd IS NULL AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0) AS unpriced_requests`;
 
 export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_daily
-  (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
+  (zone, day, provider, identity, client, project, model, app, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
 ${PROJECT_ATTRIBUTION_SQL}
-SELECT $1::text, day, provider, identity, client, report_project, ${PROJECT_AMOUNTS_SQL}, MAX(ts)
+SELECT $1::text, day, provider, identity, client, report_project, model, app, ${PROJECT_AMOUNTS_SQL}, MAX(ts)
 FROM classified
-GROUP BY day, provider, identity, client, report_project`;
+GROUP BY day, provider, identity, client, report_project, model, app`;
 
 interface SessionKey { provider: string; identity: string; session_key: string }
 interface ArchiveRow extends SessionKey { project_key: string; detected_project: string | null }
@@ -194,7 +170,7 @@ interface SessionRecordRow extends SessionKey {
   project: string | null; cwd: string | null; file_identity: string | null; root: string; rel_path: string; pool: string | null;
 }
 interface BucketRow { provider: string; identity: string; bucket: Date | string; day: string; keyed: boolean }
-interface ActivityRow { provider: string; identity: string | null; pool?: string | null; project_key: string | null; start_ts: Date | string | null; end_ts: Date | string | null; weight: number | string | null }
+interface ActivityRow { root?: string; rel_path?: string; provider: string; identity: string | null; pool?: string | null; project_key: string | null; start_ts: Date | string | null; end_ts: Date | string | null; weight: number | string | null }
 
 const toMs = (v: Date | string | null | undefined): number =>
   v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : Number.NaN;
@@ -223,6 +199,16 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
       AND (NULLIF(trim(f.identity), '') IS NULL OR trim(f.identity) = k.identity)
     WHERE NULLIF(trim(f.project), '') IS NOT NULL OR NULLIF(trim(f.cwd), '') IS NOT NULL
        OR (f.kind = 'claude' AND NULLIF(f.rel_path, '') IS NOT NULL)`, args) as SessionRecordRow[];
+  // One physical file can have several gateway archive paths. A copy proves only
+  // its own folder and account. Never carry the original file’s project or cwd across accounts.
+  const copies = await tx.unsafe(`
+    SELECT DISTINCT k.*, f.identity AS file_identity, f.root, f.rel_path, f.pool,
+           p.root AS copy_root, p.rel_path AS copy_path, p.pool AS copy_pool
+    FROM (${missingSessions}) k
+    JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
+    JOIN ais_session_path p ON p.file_id = f.id
+    WHERE k.provider = 'claude' AND (p.root, p.rel_path) IS DISTINCT FROM (f.root, f.rel_path)`, args) as
+    Array<Omit<SessionRecordRow, "project" | "cwd"> & { copy_root: string; copy_path: string; copy_pool: string | null }>;
   const bySessionRows = await tx.unsafe(`
     SELECT DISTINCT k.*, f.detected_project, f.project_key
     FROM (${missingSessions}) k
@@ -250,9 +236,12 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const key = { provider, identity, session_key };
     observe(key, rollupSessionLabel(project, null, known));
     observe(key, rollupSessionLabel(null, cwd, known));
-    if (provider === "claude" && rel_path && claudeRefsFromPath(rel_path.replace(/\\/g, "/")).sessionRef === session_key) {
-      observeFolder(key, deriveSessionProjectKey(provider, rel_path));
-    }
+    observeFolder(key, verifiedSessionFolder({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity, session_key));
+  }
+  for (const { provider, identity, session_key, root, rel_path, pool, file_identity, copy_root, copy_path, copy_pool } of copies) {
+    if (!sessionFileMatchesIdentity({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity)) continue;
+    const folder = verifiedSessionFolder({ kind: provider, root: copy_root, relPath: copy_path, pool: copy_pool }, identity, session_key);
+    observeFolder({ provider, identity, session_key }, folder);
   }
   for (const { provider, identity, session_key, detected_project, project_key } of bySessionRows) {
     const key = { provider, identity, session_key };
@@ -289,7 +278,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   }
 
   const sessionWindowRows = (await tx`
-    SELECT f.kind AS provider, f.identity, f.pool,
+    SELECT f.kind AS provider, f.identity, f.pool, f.root, f.rel_path,
            COALESCE(NULLIF(trim(f.project), ''), NULLIF(trim(f.cwd), '')) AS project_key,
            COALESCE(f.started_at, f.updated_at, f.last_ingest_at) AS start_ts,
            COALESCE(f.updated_at, f.started_at, f.last_ingest_at) AS end_ts,
@@ -318,9 +307,15 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const startMs = toMs(r.start_ts);
     const endMs = toMs(r.end_ts);
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    let identity = r.identity ?? null;
+    if (r.provider === "claude") {
+      const place = { kind: r.provider, root: r.root, relPath: r.rel_path, identity, pool: r.pool };
+      identity = identity?.trim() || deriveSessionPathIdentity(place);
+      if (!identity || !sessionFileMatchesIdentity(place, identity)) continue;
+    }
     activities.push({
       provider: r.provider,
-      identity: r.identity ?? null,
+      identity,
       pool: r.pool ?? null,
       projectKey: r.project_key,
       startMs,
@@ -373,7 +368,7 @@ async function seedCursor(sql: SQL, zone: string, statementMs: number, lockMs: n
 const staleCursor = new Error("projects rollup cursor changed");
 
 /** Writes the chunk and advances the same cursor version that planned it. */
-async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, revision: string, statementMs: number, lockMs: number, maxProjects: number): Promise<string | undefined> {
+async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, revision: string, statementMs: number, lockMs: number): Promise<string | undefined> {
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
@@ -382,7 +377,7 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
     if ((await readCursor(tx, zone))?.revision !== revision) throw staleCursor;
     const archive = await archiveProjects(tx, zone, fromDay, toDay, sql);
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
-    await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, maxProjects, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour)]);
+    await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour)]);
     // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.
     const first = (await tx`SELECT to_char(min(day), 'YYYY-MM-DD') AS day FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date AND project <> ''`)[0] as { day: string | null } | undefined;
     const projectDay = first?.day ?? null;
@@ -422,7 +417,6 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   const { zone } = opts;
   const now = opts.now ?? new Date();
   let chunkDays = Math.max(1, opts.chunkDays ?? PROJECTS_ROLLUP_CHUNK_DAYS);
-  const maxProjects = Math.max(1, Math.trunc(opts.maxProjects ?? PROJECTS_PER_IDENTITY_DAY_MAX));
   const maxChunks = Math.max(1, opts.maxChunks ?? PROJECTS_ROLLUP_MAX_CHUNKS);
   const trail = Math.max(0, opts.trailDays ?? PROJECTS_ROLLUP_TRAIL_DAYS);
   const statementMs = opts.statementTimeoutMs ?? PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS;
@@ -468,7 +462,7 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
     if (chunks >= maxChunks) return { chunks, rolledThrough: cursor, behind: true, skipped: false };
     const next = addDays(cursor, chunkDays) < end ? addDays(cursor, chunkDays) : end;
     try {
-      const written = await writeChunk(sql, zone, cursor, next, revision, statementMs, lockMs, maxProjects);
+      const written = await writeChunk(sql, zone, cursor, next, revision, statementMs, lockMs);
       if (written === undefined) return { chunks, rolledThrough: cursor, behind: false, skipped: true };
       revision = written;
     } catch (err) {
@@ -517,19 +511,20 @@ export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, z
   if (!st) return undefined;
   const dates = filter.recentAt ? projectReportDates(st.zone, filter.recentAt) : filter;
   const clientCol = filter.byClient === true ? "client" : "''::text";
+  const detail = filter.detail ? ", model, app" : "";
   const groupClient = filter.byClient === true ? ", client" : "";
   // The read has its own time limit: a slow read ends with an error and never holds a connection for ever.
   const found = (await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${PROJECTS_READ_TIMEOUT_MS}`);
     return await tx.unsafe(
-    `SELECT to_char(day, 'YYYY-MM-DD') AS day, provider, identity, ${clientCol} AS client, project, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens,
+    `SELECT to_char(day, 'YYYY-MM-DD') AS day, provider, identity, ${clientCol} AS client, project${detail}, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens,
        SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
        SUM(est_cost_usd) AS est_cost_usd, SUM(unpriced_requests) AS unpriced_requests, MAX(last_ts) AS last_ts
      FROM gateway_usage_projects_daily
      WHERE zone = $1::text AND ($2::date IS NULL OR day >= $2::date) AND ($3::date IS NULL OR day <= $3::date)
        AND ($4::text IS NULL OR provider = $4::text) AND ($5::text IS NULL OR identity = $5::text)
-     GROUP BY day, provider, identity${groupClient}, project
-     ORDER BY day DESC, provider, identity, client, project
+     GROUP BY day, provider, identity${groupClient}, project${detail}
+     ORDER BY day DESC, provider, identity, client, project${detail}
      LIMIT ${maxRows + 1}`,
     [st.zone, dates.from ?? null, dates.to ?? null, filter.provider ?? null, filter.identity ?? null],
     );
@@ -541,6 +536,7 @@ export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, z
     truncatedBefore: capped.truncatedBefore,
     rows: capped.rows.reverse().map((r): ProjectsDailyRow => ({
       day: String(r.day), provider: String(r.provider), identity: String(r.identity), client: String(r.client), project: String(r.project),
+      ...(filter.detail ? { model: String(r.model), app: String(r.app) } : {}),
       requests: num(r.requests), inputTokens: num(r.input_tokens), outputTokens: num(r.output_tokens), cacheReadTokens: num(r.cache_read_tokens),
       cacheWriteTokens: num(r.cache_write_tokens), estCostUsd: num(r.est_cost_usd), unpricedRequests: num(r.unpriced_requests),
       lastTs: r.last_ts instanceof Date ? r.last_ts.toISOString() : r.last_ts === null || r.last_ts === undefined ? null : new Date(String(r.last_ts)).toISOString(),
@@ -559,10 +555,10 @@ const PROJECT_SESSIONS_SQL = `${PROJECT_ATTRIBUTION_SQL},
 anchor_keys AS (
   SELECT DISTINCT provider, identity, session_key, client, evidence_day
   FROM classified
-  WHERE report_project = $7 AND stored_project = $7 AND $7 <> ''
+  WHERE report_project = $6 AND stored_project = $6 AND $6 <> ''
     AND (historical_key <> '' OR app = 'historical-ingest') AND historical_key NOT LIKE 'hh:%'
     AND identity NOT IN ('', '-') AND session_key IS NOT NULL
-    AND ($8::text IS NULL OR provider = $8) AND ($9::text IS NULL OR identity = $9)
+    AND ($7::text IS NULL OR provider = $7) AND ($8::text IS NULL OR identity = $8)
 ), live_anchors AS (
   SELECT k.provider, k.identity, k.session_key, k.client, k.evidence_day, min(COALESCE(g.app, '')) AS app
   FROM anchor_keys k JOIN gateway_usage g ON g.provider = k.provider AND g.identity = k.identity
@@ -574,7 +570,7 @@ anchor_keys AS (
   GROUP BY k.provider, k.identity, k.session_key, k.client, k.evidence_day
   HAVING COUNT(DISTINCT COALESCE(g.app, '')) = 1 AND min(COALESCE(g.app, '')) <> ''
     AND COUNT(DISTINCT NULLIF(trim(g.project), '')) = 1
-    AND bool_or(g.status = 'ok' AND ${storedProject("g.project")} = $7)
+    AND bool_or(g.status = 'ok' AND ${storedProject("g.project")} = $6)
 ), selected AS (
   SELECT b.*, CASE
     WHEN b.historical_key = '' AND b.app <> 'historical-ingest' THEN 'other'
@@ -583,7 +579,7 @@ anchor_keys AS (
     ELSE 'sessions'
   END AS category
   FROM classified b
-  WHERE b.report_project = $7 AND ($8::text IS NULL OR b.provider = $8) AND ($9::text IS NULL OR b.identity = $9)
+  WHERE b.report_project = $6 AND ($7::text IS NULL OR b.provider = $7) AND ($8::text IS NULL OR b.identity = $8)
 ), slices AS (
   SELECT b.provider, b.client, b.session_key, b.identity, a.app AS session_app,
     CASE WHEN a.app IS NULL THEN b.identity ELSE '' END AS account_scope,
@@ -591,7 +587,7 @@ anchor_keys AS (
     ${PROJECT_AMOUNTS_SQL}
   FROM selected b
   LEFT JOIN live_anchors a ON a.provider = b.provider AND a.identity = b.identity
-    AND a.session_key = b.session_key AND a.client = b.client AND a.evidence_day = b.evidence_day AND b.stored_project = $7
+    AND a.session_key = b.session_key AND a.client = b.client AND a.evidence_day = b.evidence_day AND b.stored_project = $6
   WHERE b.category IN ('sessions', 'unverified_project')
   GROUP BY b.provider, b.client, b.session_key, b.identity, a.app, b.category
 ), page AS (
@@ -606,7 +602,7 @@ anchor_keys AS (
   FROM slices
   WINDOW session_group AS (PARTITION BY provider, client, session_key, session_app, account_scope, project_verified)
   ORDER BY provider, client, session_key, session_app NULLS LAST, account_scope, project_verified DESC, identity
-  LIMIT ${PROJECT_SESSION_PAGE_SIZE + 1} OFFSET $10
+  LIMIT ${PROJECT_SESSION_PAGE_SIZE + 1} OFFSET $9
 ), totals AS (
   SELECT category, ${PROJECT_AMOUNTS_SQL} FROM selected GROUP BY category
 )
@@ -637,7 +633,7 @@ export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilte
     if (state.zone !== filter.zone) return undefined;
     const archive = await archiveProjects(tx, state.zone, from, to, sql);
     const [found] = await tx.unsafe(PROJECT_SESSIONS_SQL, [
-      state.zone, from, to, PROJECTS_PER_IDENTITY_DAY_MAX, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour),
+      state.zone, from, to, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour),
       filter.project, filter.provider ?? null, filter.identity ?? null, filter.offset,
     ]) as Array<{ slices: Array<Record<string, unknown>> | null; totals: Record<string, Record<string, unknown>> | null }>;
     const slices = found?.slices ?? [];

@@ -875,6 +875,14 @@ only one registry, and only demands the flag when it exists in more than one
 `list`/`show`/`chrome-overrides list` default to showing all registries when
 `--tool` is omitted.
 
+## Gateway usage data
+
+The gateway owns usage and logins for every connected node. The active request ledger is the source for usage reports.
+Import legacy records once. Preserve each original, version and source reference in gateway storage.
+Never reopen the original files to calculate a report or repair an import.
+Use the [gateway recovery rules](docs/agents/gateway.md#usage-authority-and-recovery) to verify the result.
+The local CLI instructions below describe standalone collection only.
+
 ## Usage reporting (`ais usage`)
 
 `ais usage` shows token usage and cost broken down by identity and actual

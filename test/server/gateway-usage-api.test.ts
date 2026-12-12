@@ -140,9 +140,9 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
     expect(host.source).toBe("file");
   });
 
-  test("the mapper drops malformed rows and the loader reads the admin route", async () => {
+  test("the mapper rejects partial results and the loader reads the admin route", async () => {
     const { mapGatewayProjectsDaily, loadGatewayProjectsDaily } = await import("../../src/server/gateway-projects.ts");
-    expect(mapGatewayProjectsDaily({ ...view, rows: [null, { day: 3 }, view.rows[0]] })!.rows).toHaveLength(1);
+    expect(mapGatewayProjectsDaily({ ...view, rows: [null, { day: 3 }, view.rows[0]] })).toBeUndefined();
     expect(mapGatewayProjectsDaily(null)).toBeUndefined();
     const seen: string[] = [];
     const secrets = `${process.env.AIS_TEST_SCRATCH ?? "/dev/shm"}/projects-secrets-${process.pid}`;
@@ -150,8 +150,8 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
     try {
       const ok = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async (u: string | URL | Request) => (seen.push(String(u)), new Response(JSON.stringify(view)))) as unknown as typeof fetch });
       expect(ok.view?.rows).toHaveLength(2);
-      // The read starts at the history window, never at the beginning of the ledger.
-      expect(seen).toEqual(["http://gateway.invalid/usage/projects/daily?recent=1"]);
+      // All time includes every stored day.
+      expect(seen).toEqual(["http://gateway.invalid/usage/projects/daily?by=detail"]);
       const old = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("", { status: 404 })) as unknown as typeof fetch });
       expect(old.outdated).toBe(true);
       expect(old.error).toContain("project rollup");

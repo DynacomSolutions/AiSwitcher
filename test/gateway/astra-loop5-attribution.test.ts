@@ -139,8 +139,8 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
   interface Options {
     relPath?: string;
     parentRef?: string | null;
-    paths?: Array<{ root: string | null; rel_path: string | null }>;
-    parents?: Array<{ project: string | null; cwd: string | null; generation: number }>;
+    paths?: Array<{ pool?: string; root: string | null; rel_path: string | null }>;
+    parents?: Array<{ identity?: string; project: string | null; cwd: string | null; generation: number }>;
   }
 
   async function harness(over: Options) {
@@ -215,7 +215,7 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect(q).toContain("COALESCE(s.error, '') <> 'post_cutoff'");
     expect(q).toContain("s.project IS NULL");
     expect(q).toContain("s.attribution_version <");
-    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(4);
+    expect(HISTORICAL_SESSION_ATTRIBUTION_VERSION).toBe(5);
     expect(h.written.stateAttribution).toBe(HISTORICAL_SESSION_ATTRIBUTION_VERSION);
   });
 
@@ -229,49 +229,41 @@ describe("loop 5 part 1: session archive recovery and the versioned repair pass"
     expect([...h.existing.values()]).toEqual([{ project: "fixture-org/fixture-repo", tokens: 10_000 }]);
   });
 
-  test("an alternate path recovers the project from the repository folder layout", async () => {
-    const h = await harness({ paths: [{ root: "/srv/repositories/acme-org/acme-app/.claude", rel_path: "projects/-unknown/s.jsonl" }] });
-    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
-    expect([...h.existing.values()].map((v) => v.project)).toEqual(["acme-org/acme-app"]);
+  const copy = (repo = "acme-app", account = "acct-a", session = SESSION) => ({
+    root: "/srv/archive",
+    rel_path: `claude/${account}.projects/${encodeURIComponent("/srv/repositories/acme-org/" + repo)}/${session}.jsonl`,
   });
 
-  test("two alternate paths that name different repositories are ambiguous: nothing is guessed", async () => {
-    const h = await harness({
-      paths: [
-        { root: "/srv/repositories/acme-org/acme-app", rel_path: "s.jsonl" },
-        { root: "/srv/repositories/acme-org/acme-lib", rel_path: "s.jsonl" },
-      ],
-    });
+  test("a verified alternate folder supplies its own project, even with different path separators", async () => {
+    const h = await harness({ paths: [{ ...copy(), rel_path: copy().rel_path.replaceAll("/", "\\") }] });
     await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
-    expect([...h.existing.values()].map((v) => v.project)).toEqual([null]);
+    expect([...h.existing.values()]).toEqual([{ project: "acme-org/acme-app", tokens: 10_000 }]);
   });
 
-  test("the parent session labels a child that has no project of its own", async () => {
-    const h = await harness({
-      parentRef: "parent-1",
-      parents: [
-        { project: null, cwd: "/srv/repositories/acme-org/acme-app/packages/web", generation: 3 },
-        { project: "acme-org/acme-app", cwd: null, generation: 2 },
-      ],
-    });
+  test("rejects conflicting folders, storage roots, foreign accounts, unrelated sessions and parent-only evidence", async () => {
+    const parent = { identity: "acct-a", project: "acme-org/acme-lib", cwd: null, generation: 2 };
+    for (const options of [
+      { paths: [copy(), copy("acme-lib")] },
+      { relPath: copy().rel_path, paths: [copy("acme-lib")] },
+      { paths: [{ root: "/srv/repositories/acme-org/acme-app", rel_path: SESSION + ".jsonl" }] },
+      { paths: [copy("acme-app", "acct-b")] },
+      { paths: [{ ...copy(), pool: "acct-b" }] },
+      { paths: [copy("acme-app", "acct-a", "other-session")] },
+      { relPath: copy("acme-app", "acct-b").rel_path },
+      { parentRef: "parent-1", parents: [parent] },
+      { paths: [copy()], parentRef: "parent-1", parents: [parent] },
+    ]) {
+      const h = await harness(options);
+      await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
+      expect([...h.existing.values()]).toEqual([{ project: null, tokens: 10_000 }]);
+    }
+    const h = await harness({ paths: [copy()], parentRef: "parent-1", parents: [{ ...parent, identity: "acct-b" }] });
     await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
-    expect([...h.existing.values()].map((v) => v.project)).toEqual(["acme-org/acme-app"]);
-  });
-
-  test("a parent whose copies name two repositories gives no project", async () => {
-    const h = await harness({
-      parentRef: "parent-1",
-      parents: [
-        { project: "acme-org/acme-app", cwd: null, generation: 3 },
-        { project: "acme-org/acme-lib", cwd: null, generation: 2 },
-      ],
-    });
-    await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
-    expect([...h.existing.values()].map((v) => v.project)).toEqual([null]);
+    expect([...h.existing.values()]).toEqual([{ project: "acme-org/acme-app", tokens: 10_000 }]);
   });
 
   test("repair only fills a blank project: tokens and an existing project never change, and the roll-up is rewound", async () => {
-    const h = await harness({ paths: [{ root: "/srv/repositories/acme-org/acme-app", rel_path: "s.jsonl" }] });
+    const h = await harness({ paths: [copy()] });
     const first = await ingestHistoricalUsageBatch(h.sql, { sessionsArchive: h.archive });
     const keys = [...h.existing.keys()];
     expect(first.eventsInserted).toBe(1);
@@ -356,6 +348,33 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(costMicros(split)).toBe(Math.round(base[0]!.estCostUsd! * 1e6));
     const app = split.find((e) => e.project === "acme-org/acme-app")!;
     expect(app.inputTokens).toBeGreaterThan(split.find((e) => e.project === "acme-org/acme-lib")!.inputTokens);
+  });
+
+  test("September six-day balance stays visible across alias recovery and withdrawal", () => {
+    const days = Array.from({ length: 6 }, (_, index) => "2026-09-" + String(9 + index).padStart(2, "0"));
+    const rows = days.map((day, index) => bedrockRow({
+      day, firstDay: day, lastDay: day, inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0,
+      estCostUsd: index === 5 ? 856.8928 : 860,
+    }));
+    const aliases = [{ name: "acme-bedrock", aliases: ["fixture-alias"] }];
+    const project = "acme-org/acme-app";
+    const read = (items: UnpricedProjectDayTotal[]) => extractHistoricalHistoryEvents(rows, new Map(), {
+      unpricedProjectDays: items, bedrockIdentities: aliases,
+    });
+    const good = days.map(day => evidence("fixture-alias", project, 100, day));
+    const wrong = days.map(day => evidence("other", project, 100, day));
+    const before = read(wrong);
+    const recovered = read(good);
+    const rollback = read([]);
+    for (const events of [before, recovered, rollback]) {
+      expect(costMicros(events)).toBe(5_156_892_800);
+      expect(sum(events, e => e.inputTokens)).toBe(480);
+      expect(sum(events, e => e.outputTokens)).toBe(120);
+      expect(events.every(e => e.identity === "acme-bedrock")).toBe(true);
+    }
+    expect(recovered.every(e => e.project === project)).toBe(true);
+    expect([...before, ...rollback].every(e => e.project === null)).toBe(true);
+    expect(costMicros(read(good.slice(0, 5)).filter(e => e.project === null))).toBe(856_892_800);
   });
 
   test("registered aliases require an unambiguous owner and the 5 percent tolerance", () => {

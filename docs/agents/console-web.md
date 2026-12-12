@@ -438,3 +438,11 @@ Files: `apps/web/src/features/voice/voice-engine.ts`, `voice-debug.ts`, `VoiceDe
 - Tests: `test/web/voice-bargein-thinking.test.ts`, `test/web/voice-debug.test.ts`, `test/gateway/gemini-live-bridge.test.ts`, and the voice case of `apps/web/test/mobile-layout.e2e.ts` (zero overflow with the drawer open at 360, 390, 1280 and 1440 px).
 
 - Saved page filters (10 Dec 2026): `lib/filter-preferences.ts` keeps one store of saved filters and chart controls per page (`GET`/`PATCH /api/preferences/filters`, `docs/API.md` "Page preferences"; gateway key `ui-prefs:v1:filters`, durable, no TTL; local file `~/.ais/config/ui-preferences.json` without a gateway). `usePageFilters(page, schema, { canonical, exclude })` wraps `useUrlState`: it replaces each field default with the saved value (`withSavedDefaults`), so the order is URL key, saved value, page default, and a URL is never rewritten on mount. A change writes the URL (history replace) and saves the keys it touched, to `localStorage` at once and to the server after 600 ms. `main.tsx` loads the server copy once; `localStorage` gives the first render. Pages that read their own query string (`logs`, `pricing`) use `useSavedSearchParams(page, keys)`. Wired: usage, breakdown, sessions, models, identities, gateway, browsers, logs, pricing. Left out on purpose: search text (`q`), chart ranges (`from`, `to`), open rows (`flip`), legacy keys and the Models `app` detail filter. Dashboard (path tabs only), Permissions, Files (navigation state) and Voice (own panel prefs) have no filters. Usage defaults are monthly and cost (`USAGE_SCHEMA`). `exclude` arrays must be module constants. A link built with `writeUrlState` and the plain schema omits default keys, so a saved value can apply on the page it opens.
+
+### Gateway usage totals
+
+Overview reads the same gateway project report as Projects and Repos. The chart and totals include blank project labels and all four token counters.
+Apply provider, account, pool, model, app and date filters to these rows.
+The console reads `/usage/projects/daily?by=detail` for the usage report and series. Use the zone of the served report.
+Keep imported snapshots in gateway storage for audit. Never read them as a second total or scan nodes on a failed read.
+Keep the ledger coverage warning, unpriced request count and unattributed amount visible during rebuilds.

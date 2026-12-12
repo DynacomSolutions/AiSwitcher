@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { sessionFileMatchesIdentity } from "./historical-ingest.ts";
+import { sessionFileMatchesIdentity, verifiedSessionFolder } from "./historical-ingest.ts";
 import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
@@ -27,7 +27,7 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 5;
+export const PROJECT_RECOVERY_VERSION = 6;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;
@@ -183,11 +183,11 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   const files = allFiles.filter(ownIdentity);
   const ids = files.map((f) => f.id);
   const paths = ids.length === 0 ? [] : ((await tx`
-    SELECT file_id::text AS id, root, rel_path FROM ais_session_path WHERE file_id = ANY(${ids}::bigint[])`) as Array<{ id: string; root: string | null; rel_path: string | null }>);
-  const pathsByFile = new Map<string, Array<{ root: string | null; relPath: string | null }>>();
+    SELECT file_id::text AS id, root, rel_path, pool FROM ais_session_path WHERE file_id = ANY(${ids}::bigint[])`) as Array<{ id: string; root: string | null; rel_path: string | null; pool: string | null }>);
+  const pathsByFile = new Map<string, Array<{ root: string | null; relPath: string | null; pool: string | null }>>();
   for (const p of paths) {
     const list = pathsByFile.get(p.id) ?? [];
-    list.push({ root: p.root, relPath: p.rel_path });
+    list.push({ root: p.root, relPath: p.rel_path, pool: p.pool });
     pathsByFile.set(p.id, list);
   }
   const parentRefs = [...new Set(files.map((f) => f.parent_ref?.trim()).filter((v): v is string => typeof v === "string" && v !== ""))];
@@ -205,9 +205,10 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   for (const f of files) {
     const ev = out.get(f.session_ref);
     if (ev === undefined) continue;
-    const own = (pathsByFile.get(f.id) ?? []).filter((path) =>
-      ownIdentity({ identity: null, root: path.root, rel_path: path.relPath, pool: null }));
-    const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths: [{ root: f.root, relPath: f.rel_path }, ...own] };
+    const primary = { root: f.root, relPath: f.rel_path, identity: f.identity, pool: f.pool };
+    const paths = [primary, ...(pathsByFile.get(f.id) ?? [])].filter(path =>
+      verifiedSessionFolder({ kind: provider, ...path }, identity, f.session_ref) !== "_");
+    const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths };
     (ev.records as SessionRecordEvidence[]).push(record);
     const ref = f.parent_ref?.trim();
     if (ref) (ev.parents as Array<{ project: string | null; cwd: string | null }>).push(...(parentsByRef.get(ref) ?? []));
