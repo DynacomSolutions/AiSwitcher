@@ -442,22 +442,23 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
-  test("renamed Codex transcripts ignore live cutoffs from other accounts and providers", async () => {
-    await withIngestTables(async (db) => {
-      const files = await setupCodexArchives(db, 30);
-      for (const [provider, identity] of [["codex", "other-fixture"], ["claude", files.identity]]) {
+  for (const kind of ["transcript", "session"] as const) {
+    test(`Codex ${kind} archive ignores live cutoffs from other accounts and providers`, async () => {
+      await withIngestTables(async (db) => {
+        const files = await setupCodexArchives(db, 30);
         await db`
           INSERT INTO gateway_usage (ts, app, provider, identity, session_key, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, status, http_status, latency_ms, streamed)
-          VALUES ('2026-10-09T15:00:00Z', 'fixture-live', ${provider}, ${identity}, ${codexId}, 1, 0, 0, 0, 'ok', 200, 0, false)`;
-      }
-      expect((await ingestHistoricalUsageBatch(db, files.transcript)).eventsInserted).toBe(1);
-      expect<unknown>(await db`SELECT historical_key, input_tokens::int FROM gateway_usage WHERE app = 'historical-ingest'`).toEqual([{
-        historical_key: `tr:codex:${files.identity}:${codexId}:0`, input_tokens: 30,
-      }]);
-      expect((await ingestHistoricalUsageBatch(db, files.session)).eventsInserted).toBe(0);
+          SELECT '2026-10-09T15:00:00Z', 'fixture-live', account.provider, account.identity, sid, 1, 0, 0, 0, 'ok', 200, 0, false
+          FROM (VALUES ('codex', 'other-fixture'), ('claude', ${files.identity}::text)) AS account(provider, identity)
+          CROSS JOIN unnest(ARRAY[${codexId}::text, 'rollout-renamed']) AS sid`;
+        expect((await ingestHistoricalUsageBatch(db, files[kind])).eventsInserted).toBe(1);
+        expect<unknown>(await db`SELECT historical_key, input_tokens::int FROM gateway_usage WHERE app = 'historical-ingest'`).toEqual([{
+          historical_key: `tr:codex:${files.identity}:${codexId}:0`, input_tokens: 30,
+        }]);
+      });
     });
-  });
+  }
 
   test("a partial import retains every field under the same snapshot key and journals the candidate", async () => {
     await withIngestTables(async (db) => {
