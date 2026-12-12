@@ -1,5 +1,6 @@
 // Tab ownership: Map<sessionId, {groupId, tabIds}>, one Chrome tab group per agent session.
 import { CHAT_PALETTE } from "../shared/chat-palette.ts";
+import { GENERIC_GROUP_TITLE, groupTitle, isFallbackLabel } from "../shared/group-title.ts";
 import { UnsupportedApiError } from "./chrome-api.ts";
 import type { ChromeApi, GroupColor, TabInfo } from "./chrome-api.ts";
 
@@ -1093,12 +1094,26 @@ export class TabManager {
           }
           if (release.length > 0) await this.api.tabs.ungroup(release).catch(() => {});
         }
-        for (const tabId of created) if (!s.approved?.has(tabId)) await this.api.tabs.remove(tabId).catch(() => {}); // an approved tab is never closed; a tab the user already closed is fine
+        // A live sibling of the same root may still use the shared group: it takes over the created tabs and the group record instead of losing them.
+        const heir = identity === undefined || identity === s.identity ? this.siblingIds(id).find(o => this.holderLive(o) && !this.sessions.get(o)!.chat) : undefined;
+        const heirS = heir === undefined ? undefined : this.sessions.get(heir);
+        for (const tabId of created) {
+          if (s.approved?.has(tabId)) continue; // an approved tab is never closed
+          if (heirS && s.groupId !== -1 && heirS.groupId === s.groupId) { heirS.tabIds.add(tabId); continue; }
+          await this.api.tabs.remove(tabId).catch(() => {}); // a tab the user already closed is fine
+        }
+        if (heirS && heir !== undefined) {
+          for (const r of this.agents.values()) if (r.holder === id && r.groupId === s.groupId) r.holder = heir;
+          this.persist();
+          await this.persistAgents();
+        }
       }
       this.sessions.delete(id);
       this.endSession(id);
       let dropped = false;
       for (const [k, r] of [...this.agents]) if (r.holder === id && (identity === undefined || r.identity === identity)) { this.agents.delete(k); dropped = true; }
+      // A record of a group with no live tab is an orphan: Chrome removes the empty group itself.
+      for (const [k, r] of [...this.agents]) if (s && (identity === undefined || identity === s.identity) && r.identity === s.identity && r.groupId === s.groupId && s.groupId !== -1 && !(await this.api.tabGroups.get(r.groupId))) { this.agents.delete(k); dropped = true; }
       if (dropped) await this.persistAgents();
     });
   }
@@ -1135,9 +1150,9 @@ export class TabManager {
       const s = this.sessions.get(ref.id);
       if (!s || s.groupId === -1 || this.grants.has(s.groupId)) return;
       // A child of a root thread never renames the shared group: only the root thread names it.
-      if (s.rootChatId !== undefined && s.chatId !== s.rootChatId && this.siblingIds(ref.id).some(id => this.sessions.get(id)!.groupId === s.groupId)) return;
+      if (s.rootChatId !== undefined && s.chatId !== s.rootChatId && this.siblingIds(ref.id).some(id => this.sessions.get(id)!.groupId === s.groupId)) { await this.refreshTitle(ref, s.groupId, this.groupColour(ref, s)); return; }
       if (!(await this.api.tabGroups.get(s.groupId))) return;
-      await this.api.tabGroups.update(s.groupId, { title: ref.label, color: this.groupColour(ref, this.sessions.get(ref.id)) });
+      await this.api.tabGroups.update(s.groupId, { title: groupTitle(ref.label), color: this.groupColour(ref, this.sessions.get(ref.id)) });
     });
   }
 
@@ -1448,7 +1463,27 @@ export class TabManager {
 
   private async newGroup(ref: SessionRef, s: SessionTabs, tabId: number): Promise<void> {
     s.groupId = await this.api.tabs.group([tabId]);
-    await this.api.tabGroups.update(s.groupId, { title: ref.label || s.label, color: this.groupColour(ref, s) });
+    await this.api.tabGroups.update(s.groupId, { title: groupTitle(ref.label || s.label), color: this.groupColour(ref, s) });
+  }
+
+  /** One queue per root thread and identity (else per session): siblings that start together place their tabs one after the other, so they find one group. */
+  private placementKey(ref: SessionRef): string {
+    const root = ref.rootChatId ?? this.sessions.get(ref.id)?.rootChatId;
+    return root !== undefined && ref.chat !== true ? `root:${ref.identity}:${root}` : ref.id;
+  }
+
+  /**
+   * The group title may improve: a verified title replaces a fallback or technical one. The root thread always names the group;
+   * a child only replaces a title that is a fallback, so two stale child titles never fight.
+   */
+  private async refreshTitle(ref: SessionRef, groupId: number, color: GroupColor): Promise<void> {
+    if (ref.label === "" || isFallbackLabel(ref.label) || this.grants.has(groupId)) return;
+    const info = await this.api.tabGroups.get(groupId);
+    if (!info) return;
+    const want = groupTitle(ref.label);
+    const isRoot = ref.chatId !== undefined && ref.chatId === ref.rootChatId;
+    if (info.title === want || (!isRoot && info.title !== "" && !isFallbackLabel(info.title) && info.title !== GENERIC_GROUP_TITLE)) return;
+    await this.api.tabGroups.update(groupId, { title: want, color }).catch(() => {});
   }
 
   /** One queue per session id: group creation for a session is strictly serial, so concurrent first calls cannot make two groups. */
@@ -1486,7 +1521,7 @@ export class TabManager {
   /** Reuses the session's live group, else re-adopts a live unclaimed group with the same title, else creates one. */
   private async placeInGroup(ref: SessionRef, s: SessionTabs, tabId: number): Promise<void> {
     if (s.groupId !== -1 && await this.api.tabGroups.get(s.groupId)) {
-      try { await this.api.tabs.group([tabId], s.groupId); return; } catch { /* group vanished between the check and the call */ }
+      try { await this.api.tabs.group([tabId], s.groupId); await this.refreshTitle(ref, s.groupId, this.groupColour(ref, s)); return; } catch { /* group vanished between the check and the call */ }
     }
     s.groupId = -1;
     // One group per root T3 thread: join the live group of a session of the same root before any title lookup or new group.
@@ -1497,13 +1532,13 @@ export class TabManager {
         await this.api.tabs.group([tabId], sib.groupId);
         s.groupId = sib.groupId;
         // The root thread names the group. A child that made it first may only have a fallback label.
-        if (ref.chatId !== undefined && ref.chatId === ref.rootChatId && ref.label !== "") await this.api.tabGroups.update(sib.groupId, { title: ref.label, color: this.groupColour(ref, s) }).catch(() => {});
+        await this.refreshTitle(ref, sib.groupId, this.groupColour(ref, s));
         return;
       } catch { /* group vanished: try the next sibling */ }
     }
     const taken = this.claimed(ref.id, { identity: ref.identity, label: ref.label });
     // While a record or saved group with this title is not linked (tabs still loading), a live group with the title may be theirs: no join.
-    const adopt = (await this.unlinkedTitles()).has(ref.label) ? undefined : (await this.api.tabGroups.queryByTitle(ref.label)).find(g => !taken.has(g.id));
+    const adopt = (await this.unlinkedTitles()).has(groupTitle(ref.label)) ? undefined : (await this.api.tabGroups.queryByTitle(groupTitle(ref.label))).find(g => !taken.has(g.id));
     if (adopt) {
       try {
         await this.api.tabs.group([tabId], adopt.id);
@@ -1516,7 +1551,7 @@ export class TabManager {
 
   /** Put a tab into the session's group, creating the group on first use (or after the user dissolved it). */
   addToSession(ref: SessionRef, tabId: number, adopted = true): Promise<void> {
-    return this.serial(ref.id, async () => {
+    const place = async (): Promise<void> => {
       const s = this.session(ref);
       s.tabIds.add(tabId); // owned even if grouping fails
       if (adopted) s.adopted.add(tabId); else s.adopted.delete(tabId);
@@ -1526,7 +1561,10 @@ export class TabManager {
         this.persist();
         this.scheduleSavedRefresh();
       }
-    });
+    };
+    const key = this.placementKey(ref);
+    // A sibling group queue runs outside the session queue, so a lone session never waits on itself.
+    return key === ref.id ? this.serial(ref.id, place) : this.serial(key, () => this.serial(ref.id, place));
   }
 
   /**
@@ -1557,7 +1595,7 @@ export class TabManager {
       });
       return owner;
     }
-    await this.addToSession({ id: owner, identity: s.identity, label: s.label, ...(s.chat ? { chat: true as const } : {}), ...(s.color !== undefined ? { color: s.color } : {}) }, tab.id, false);
+    await this.addToSession({ id: owner, identity: s.identity, label: s.label, ...(s.chatId !== undefined ? { chatId: s.chatId } : {}), ...(s.rootChatId !== undefined ? { rootChatId: s.rootChatId } : {}), ...(s.chat ? { chat: true as const } : {}), ...(s.color !== undefined ? { color: s.color } : {}) }, tab.id, false);
     if (s.chat) {
       // A page of a chat opened this tab: the chat may use it, so the gateway must hear of it.
       this.setChatLinks(owner, [...new Set([...this.chatLinks(owner), tab.id])]);
