@@ -1,7 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import { manifestMismatch, resolveBuildVersion, stampManifest } from "../stamp.ts";
 
+// The release job exports AIS_EXTENSION_VERSION to `bun test`; a dev-build fixture must not inherit it.
+const devBuildEnv = (): Record<string, string | undefined> => {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.AIS_EXTENSION_VERSION;
+  return env;
+};
+
 describe("release tag stamping", () => {
+  test("the dev-build fixture env never carries an inherited release tag", () => {
+    const saved = process.env.AIS_EXTENSION_VERSION;
+    process.env.AIS_EXTENSION_VERSION = "v0.5.273";
+    try {
+      expect("AIS_EXTENSION_VERSION" in devBuildEnv()).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.AIS_EXTENSION_VERSION;
+      else process.env.AIS_EXTENSION_VERSION = saved;
+    }
+  });
   test("a planned tag wins over a stale package.json; no tag keeps the local version", () => {
     expect(resolveBuildVersion("v0.5.272", "0.5.218")).toBe("0.5.272");
     expect(resolveBuildVersion("0.5.272", "0.5.218")).toBe("0.5.272");
@@ -72,7 +89,7 @@ describe("stampManifest", () => {
   });
   test("a build stamps the root package.json version", async () => {
     const dir = `${import.meta.dir}/../dist/stamp-test`;
-    const proc = Bun.spawn(["bun", "run", "build.ts", dir], { cwd: `${import.meta.dir}/..`, stdout: "ignore", stderr: "inherit" });
+    const proc = Bun.spawn(["bun", "run", "build.ts", dir], { cwd: `${import.meta.dir}/..`, env: devBuildEnv(), stdout: "ignore", stderr: "inherit" });
     expect(await proc.exited).toBe(0);
     const pkg = (await Bun.file(`${import.meta.dir}/../../../package.json`).json()) as { version: string };
     expect((await Bun.file(`${dir}/manifest.json`).json()).version).toBe(pkg.version.split("-")[0]!);
