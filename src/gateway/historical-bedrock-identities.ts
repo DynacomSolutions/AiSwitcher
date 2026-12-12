@@ -11,6 +11,13 @@ const REGISTRIES = [
   { tool: "Codex", kind: "registry", path: `${basename(dirname(CODEX_CONFIG.identitiesJsonPath))}/identities.json` },
 ] as const satisfies readonly { tool: string; kind: HomeFileKind; path: string }[];
 
+type RegistryTool = (typeof REGISTRIES)[number]["tool"];
+
+export interface HistoricalBedrockRegistrySnapshot {
+  identities: readonly BedrockIdentityNames[];
+  registries: readonly RegistryTool[];
+}
+
 const namesOf = ({ name, aliases }: BedrockIdentityNames): string[] => [name, ...(aliases ?? [])];
 const ownersOf = (identities: readonly Identity[]): Map<string, string> =>
   new Map(identities.flatMap((identity) => namesOf(identity).map((name) => [name, identity.name])));
@@ -25,7 +32,7 @@ function parseRegistry(row: HomeFileRow | undefined, tool: string, kind: HomeFil
 }
 
 /** Read account names for historical reconciliation. These names do not affect live account selection. */
-export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<readonly BedrockIdentityNames[]> {
+export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClient, "list" | "get">): Promise<HistoricalBedrockRegistrySnapshot> {
   const files = await store.list();
   const paths = REGISTRIES.map(({ tool, kind, path }) => {
     const matches = files.filter((row) => row.kind === kind && (row.path === path || row.path.endsWith(`/${path}`)));
@@ -51,5 +58,8 @@ export async function readHistoricalBedrockIdentities(store: Pick<HomeStoreClien
     identity.retired && !identity.swapPool && identity.aliases?.length &&
     namesOf(identity).every((name) => !bedrockOwners.has(name)));
 
-  return [...registered, ...legacy].map(({ name, aliases }) => ({ name, aliases }));
+  return {
+    identities: [...registered, ...legacy].map(({ name, aliases }) => ({ name, aliases })),
+    registries: REGISTRIES.filter((_, index) => paths[index] !== undefined).map(({ tool }) => tool),
+  };
 }

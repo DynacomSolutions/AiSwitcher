@@ -18,8 +18,9 @@ function registry(path: string, kind: HomeFileRow["kind"], identities: Identity[
   return { path, kind, account: null, sha256: "", version: 1, content: Buffer.from(JSON.stringify({ version: 1, identities })) };
 }
 
-function fixtureStore(bedrock: Identity[] | undefined, codex: Identity[], extra: HomeFileRow[] = []) {
-  const rows = [registry(CODEX_PATH, "registry", codex), ...extra];
+function fixtureStore(bedrock: Identity[] | undefined, codex: Identity[] | undefined, extra: HomeFileRow[] = []) {
+  const rows = [...extra];
+  if (codex !== undefined) rows.push(registry(CODEX_PATH, "registry", codex));
   if (bedrock !== undefined) rows.push(registry(BEDROCK_PATH, "derived", bedrock));
   const reads: string[][] = [];
   const store: Pick<HomeStoreClient, "list" | "get"> = {
@@ -49,7 +50,7 @@ describe("historical Bedrock registry evidence", () => {
       registry("fixture-root/.codex/identities/fixture-profile/auth.json", "login", []),
       registry("other-root/.codex/identities.json", "backup", []),
     ]);
-    const aliases = await readHistoricalBedrockIdentities(store);
+    const { identities: aliases } = await readHistoricalBedrockIdentities(store);
     expect(reads).toEqual([[BEDROCK_PATH, CODEX_PATH]]);
     expect(aliases).toEqual([{ name: legacy.name, aliases: legacy.aliases }]);
 
@@ -75,7 +76,7 @@ describe("historical Bedrock registry evidence", () => {
       fixtureIdentity("other-bedrock-fixture", ["archive-fixture"]),
       fixtureIdentity("independent-bedrock-fixture", ["independent-alias-fixture"]),
     ], [legacy]);
-    const aliases = await readHistoricalBedrockIdentities(store);
+    const { identities: aliases } = await readHistoricalBedrockIdentities(store);
     expect(aliases).toEqual([{ name: "independent-bedrock-fixture", aliases: ["independent-alias-fixture"] }]);
     const rows = [history(), history("other-bedrock-fixture")];
     expect(splitBedrockHistoryByProject(rows, [evidence("archive-fixture", "fixture-org/first", 100)], aliases)).toBe(rows);
@@ -86,12 +87,12 @@ describe("historical Bedrock registry evidence", () => {
 
   test("Bedrock registry evidence takes precedence without adding Codex aliases", async () => {
     const bedrock = fixtureIdentity(legacy.name, ["current-fixture"]);
-    const aliases = await readHistoricalBedrockIdentities(fixtureStore([bedrock], [legacy]).store);
+    const { identities: aliases } = await readHistoricalBedrockIdentities(fixtureStore([bedrock], [legacy]).store);
     expect(aliases).toEqual([{ name: bedrock.name, aliases: bedrock.aliases }]);
   });
 
   test("alias evidence still requires the same day, token tolerance and one account spelling", async () => {
-    const aliases = await readHistoricalBedrockIdentities(fixtureStore([], [legacy]).store);
+    const { identities: aliases } = await readHistoricalBedrockIdentities(fixtureStore([], [legacy]).store);
     const rows = [history()];
     for (const item of [
       evidence("unrelated-fixture", "fixture-org/first", 100),
@@ -107,15 +108,31 @@ describe("historical Bedrock registry evidence", () => {
   });
 
   test("changes to eligible aliases and retirement change the stored evidence fingerprint", async () => {
-    const fingerprint = async (codex: Identity[]) =>
-      bedrockRegistryFingerprint(await readHistoricalBedrockIdentities(fixtureStore(undefined, codex).store));
+    const fingerprint = async (codex: Identity[]) => {
+      const { identities, registries } = await readHistoricalBedrockIdentities(fixtureStore(undefined, codex).store);
+      return bedrockRegistryFingerprint(identities, registries);
+    };
     const retired = await fingerprint([legacy]);
-    expect(retired).toBe(bedrockRegistryFingerprint(await readHistoricalBedrockIdentities(fixtureStore([], [legacy]).store)));
     expect(await fingerprint([{ ...legacy, label: "Renamed fixture label" }])).toBe(retired);
     expect(await fingerprint([{ ...legacy, aliases: ["changed-fixture"] }])).not.toBe(retired);
     expect(await fingerprint([{ ...legacy, retired: false }])).toBe(await fingerprint([]));
     expect(retired).not.toBe(await fingerprint([]));
     expect(await fingerprint([{ ...legacy, swapPool: { accounts: ["member-fixture"] } }])).toBe(await fingerprint([]));
+  });
+
+  test("records the presence of each empty registry independently", async () => {
+    const absent = await readHistoricalBedrockIdentities(fixtureStore(undefined, undefined).store);
+    const bedrockOnly = await readHistoricalBedrockIdentities(fixtureStore([], undefined).store);
+    const codexOnly = await readHistoricalBedrockIdentities(fixtureStore(undefined, []).store);
+    const both = await readHistoricalBedrockIdentities(fixtureStore([], []).store);
+    expect([absent, bedrockOnly, codexOnly, both]).toEqual([
+      { identities: [], registries: [] },
+      { identities: [], registries: ["Bedrock"] },
+      { identities: [], registries: ["Codex"] },
+      { identities: [], registries: ["Bedrock", "Codex"] },
+    ]);
+    expect(new Set([absent, bedrockOnly, codexOnly, both].map(({ identities, registries }) =>
+      bedrockRegistryFingerprint(identities, registries))).size).toBe(4);
   });
 
   test("an ambiguous registry path fails before any file can supply evidence", async () => {

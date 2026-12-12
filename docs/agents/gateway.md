@@ -3041,7 +3041,11 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Both archive importers count raw UTF-8 bytes per JSONL record. Migration `0072` records oversized lines as `partial` with their count and attempted limit.
   A partial read adds no ledger rows because a skipped record can change later event keys and context.
   Rows that finished before `0072` hold `line_limit_bytes=0`. Each such row (not `post_cutoff`) whose file is larger than the limit gets one bounded recheck in both importers. The recheck stores the limit, so it never repeats. Earlier rows stay and re-inserts use the same keys.
-  Migration `0073` stores a fingerprint of the Bedrock identity registry with each host-history reconcile. A changed or newly available registry triggers one more reconcile. An unchanged or empty registry does not.
+  Migration `0073` stores the registry fingerprint with each host-history reconcile. The fingerprint includes the presence of each registry, even if it supplies no aliases.
+  A registry that has never been present is optional. A failed read or the disappearance of a previously present registry stops reconciliation and preserves the published history.
+  A valid empty registry is authoritative. Changes to registry presence or eligible aliases trigger a reconcile.
+  Archive imports request reconciliation by invalidating the history version and keep the last published fingerprint.
+  Older fingerprints prove prior Bedrock registry presence only when they contain identity evidence.
   The importer retries after the file changes or `AIS_HISTORICAL_INGEST_MAX_LINE_BYTES` increases above the attempted limit. The default is 16 MiB.
   Diagnostics report `skippedRecords` for affected archive state groups. Existing state rows have no skip count from earlier imports.
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is

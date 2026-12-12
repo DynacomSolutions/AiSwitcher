@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { SQL } from "bun";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
+import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
   canonicalGatewayProvider,
   createHistoricalTranscriptExtractor,
@@ -82,7 +83,7 @@ export interface HistoricalIngestOptions {
    * mode and tests without a sessions object store degrade cleanly.
    */
   sessionsArchive?: HistoricalSessionArchive;
-  loadBedrockIdentities?: () => Promise<readonly BedrockIdentityNames[]>;
+  loadBedrockIdentities?: () => Promise<HistoricalBedrockRegistrySnapshot | undefined>;
   /** Run the project recovery pass (`project-recovery-pg.ts`) once the archives are caught up. Off by default. */
   recoverProjects?: boolean;
   maxFiles?: number;
@@ -516,11 +517,33 @@ async function loadTranscriptCoverage(
 }
 
 /** Stable fingerprint of effective alias evidence. An empty set has its own value. */
-export function bedrockRegistryFingerprint(registry: readonly BedrockIdentityNames[]): string {
+export function bedrockRegistryFingerprint(
+  registry: readonly BedrockIdentityNames[],
+  registries?: HistoricalBedrockRegistrySnapshot["registries"],
+): string {
   const rows = registry
     .map(({ name, aliases }) => JSON.stringify([name, [...new Set(aliases ?? [])].sort()]))
     .sort();
-  return `v1:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
+  const prefix = registries === undefined ? "v1" : `v2:${[...registries].sort().join(",")}`;
+  return `${prefix}:${createHash("sha256").update(rows.join("\n")).digest("hex")}`;
+}
+
+function requireKnownBedrockRegistries(
+  fingerprints: Iterable<string>,
+  available: HistoricalBedrockRegistrySnapshot["registries"],
+): void {
+  const emptyLegacyFingerprint = bedrockRegistryFingerprint([]);
+  for (const fingerprint of fingerprints) {
+    // Before v2, only a nonempty Bedrock-only fingerprint proves a registry was present.
+    const known = fingerprint.startsWith("v2:")
+      ? fingerprint.split(":")[1]!.split(",").filter(Boolean)
+      : /^v1:[0-9a-f]{64}$/.test(fingerprint) && fingerprint !== emptyLegacyFingerprint ? ["Bedrock"] : [];
+    for (const tool of known) {
+      if (!available.some((present) => present === tool)) {
+        throw new Error(`could not read the previously seen ${tool} identity registry`);
+      }
+    }
+  }
 }
 
 /**
@@ -597,19 +620,14 @@ async function reconcileHistoryPass(
     SELECT EXISTS (
       SELECT 1 FROM gateway_usage_history
       WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-        AND lower(provider) = 'bedrock'
+        AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
     ) AS present`)[0]?.present === true;
-  let registry: readonly BedrockIdentityNames[] | undefined;
-  let registryError: unknown;
-  if (hasBedrock && loadBedrockIdentities) {
-    try {
-      registry = await loadBedrockIdentities();
-    } catch (err) {
-      registryError = err;
-    }
+  const snapshot = hasBedrock ? await loadBedrockIdentities?.() : undefined;
+  const available = snapshot?.registries ?? [];
+  if (hasBedrock) {
+    requireKnownBedrockRegistries(done.map((r) => r.bedrock_registry_fingerprint ?? ""), available);
   }
-  if (registryError !== undefined && staleByState) throw registryError;
-  const fingerprint = hasBedrock && registry !== undefined ? bedrockRegistryFingerprint(registry) : "";
+  const fingerprint = snapshot ? bedrockRegistryFingerprint(snapshot.identities, available) : "";
   const staleByRegistry = fingerprint !== "" && latest.some((r) => (doneBySource.get(r.source)?.fingerprint ?? "") !== fingerprint);
   if (!staleByState && !staleByRegistry) return { inserted: 0, minTs: null, skipped: false };
 
@@ -646,7 +664,7 @@ async function reconcileHistoryPass(
   const historyZone = mapped[0]?.zone || "UTC";
   const transcriptTotals = await loadTranscriptCoverage(sql, statementMs, historyZone);
   const bedrockHistory = mapped.filter((r) => canonicalGatewayProvider(r.provider) === "bedrock");
-  const bedrockIdentities = bedrockHistory.length > 0 ? registry ?? [] : [];
+  const bedrockIdentities = snapshot?.identities ?? [];
   const bedrockNames = new Set([
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
@@ -670,6 +688,13 @@ async function reconcileHistoryPass(
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { inserted: 0, minTs: null, skipped: true };
+    if (hasBedrock) {
+      // Another worker may have recorded a registry while this pass prepared its rows.
+      const published = (await tx`SELECT bedrock_registry_fingerprint FROM gateway_usage_historical_history_state`) as Array<{
+        bedrock_registry_fingerprint: string;
+      }>;
+      requireKnownBedrockRegistries(published.map((r) => r.bedrock_registry_fingerprint ?? ""), available);
+    }
     const prev = (await tx`
       SELECT min(ts) AS min_ts
       FROM gateway_usage
@@ -694,7 +719,8 @@ async function reconcileHistoryPass(
         ON CONFLICT (source) DO UPDATE SET
           generation = EXCLUDED.generation,
           reconcile_version = EXCLUDED.reconcile_version,
-          bedrock_registry_fingerprint = EXCLUDED.bedrock_registry_fingerprint,
+          bedrock_registry_fingerprint = COALESCE(NULLIF(EXCLUDED.bedrock_registry_fingerprint, ''),
+            gateway_usage_historical_history_state.bedrock_registry_fingerprint),
           events_ingested = EXCLUDED.events_ingested,
           updated_at = now()`;
     }
@@ -1408,7 +1434,7 @@ export async function ingestSessionArchiveBatch(
     if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
       // Recovered session usage lowers the host-history residuals: reconcile `hh:` again.
-      await tx`DELETE FROM gateway_usage_historical_history_state`;
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
     return { skipped: false as const, inserted, minTs };
   });
@@ -1724,7 +1750,7 @@ async function ingestHistoricalUsageBatchInner(
     }
     if (changed > 0) {
       if (minTs !== null) await rewindProjectsState(tx, minTs);
-      await tx`DELETE FROM gateway_usage_historical_history_state`;
+      await tx`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0 WHERE reconcile_version <> 0`;
     }
     let bulkMarked = 0;
     if (behind && postCutoffSkipped > 0) {
@@ -1822,7 +1848,7 @@ async function ingestHistoricalUsageBatchInner(
   }
 
   // Defer host-history residual reconciliation while catching up on a transcript or session backlog.
-  // Clearing `gateway_usage_historical_history_state` inside the commit transaction ensures
+  // Invalidating the history version in the commit transaction preserves registry evidence and ensures
   // the final (`!behind`) batch, or a retry after lock contention, reconciles `hh:` against
   // the complete `tr:` set.
   const sessionPass = behind ? undefined : await runSessionPass();
