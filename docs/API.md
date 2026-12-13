@@ -1589,6 +1589,9 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   Each blank app and model combination must balance separately. One failed check rejects the whole group.
   The preview applies the daily rollup rules to stored project labels on both requests and session evidence.
   The preview reports `extra_live_requests` or `fewer_live_requests` relative to the daily blank count.
+  The excess raw blank movement of an extra group can equal the named daily growth over stored labels on the same day, provider, account, client, app and model.
+  All seven counters must balance exactly on active billable rows: requests, unpriced, four tokens and cost. Then `extra_live_requests_offset` replaces `extra_live_requests`.
+  Any other result stays `extra_live_requests`. Neither value makes a group eligible, names a project or states a cause.
   Opposing differences across apps or models give `mixed_request_counts`. Equal counts with different unpriced counts give `unpriced_counts`.
   Other failures include `no_live_candidates`, `token_counts` and `cost`. Unrelated apps and models cannot offset a difference.
   Sum all rows for each provider and reason. Counts and costs describe the retained movement, including when live counters differ.

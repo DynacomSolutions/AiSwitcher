@@ -314,6 +314,54 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("retained preview separates excess blank requests offset by named daily growth from unexplained ones", async () => {
+    await withIngestTables(async db => {
+      // p: balanced. q: raw excess exceeds the named growth. r: balanced after subtracting a stored label.
+      // s: the first model balances. A cost difference on the equal-count model rejects the group.
+      await db.unsafe(`
+        INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, app, requests, input_tokens, est_cost_usd)
+        VALUES ('UTC','2026-09-10','claude','p','cli','fixture/one','fixture',3,30,9),
+               ('UTC','2026-09-10','claude','q','cli','fixture/one','fixture',3,33,9),
+               ('UTC','2026-09-10','claude','r','cli','fixture/one','fixture',4,48,12),
+               ('UTC','2026-09-10','claude','s','cli','fixture/one','fixture',3,39,9)`);
+      await db`INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, app, model, requests, input_tokens, est_cost_usd)
+        VALUES ('UTC','2026-09-10','claude','s','cli','fixture/one','fixture','other',1,13,3)`;
+      await db.begin(async tx => {
+        await tx`UPDATE gateway_usage_projects_daily SET project = '',
+          requests = 1, input_tokens = CASE identity WHEN 'p' THEN 10 WHEN 'q' THEN 11 WHEN 'r' THEN 12 ELSE 13 END, est_cost_usd = 3`;
+        await tx`INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, app, requests, input_tokens, est_cost_usd)
+          VALUES ('UTC','2026-09-10','claude','p','cli','fixture/one','fixture',2,20,6),
+                 ('UTC','2026-09-10','claude','q','cli','fixture/one','fixture',2,22,6),
+                 ('UTC','2026-09-10','claude','r','cli','fixture/one','fixture',3,36,9),
+                 ('UTC','2026-09-10','claude','s','cli','fixture/one','fixture',2,26,6)`;
+      });
+      await db.unsafe(`
+        INSERT INTO gateway_usage (ts, provider, identity, client, app, project, input_tokens, output_tokens,
+          cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
+        SELECT ts::timestamptz, 'claude', account, 'cli', 'fixture', project,
+          CASE account WHEN 'p' THEN 10 WHEN 'q' THEN 11 WHEN 'r' THEN 12 ELSE 13 END, 0, 0, 0, cost, 'ok', 200, 1, false
+        FROM (VALUES
+          ('2026-09-10T01:00Z','p',NULL,3),('2026-09-10T02:00Z','p',NULL,3),('2026-09-10T03:00Z','p',NULL,3),
+          ('2026-09-10T01:00Z','q',NULL,3),('2026-09-10T02:00Z','q',NULL,3),('2026-09-10T03:00Z','q',NULL,3),
+          ('2026-09-10T04:00Z','q',NULL,3),
+          ('2026-09-10T01:00Z','r',NULL,3),('2026-09-10T02:00Z','r',NULL,3),('2026-09-10T03:00Z','r',NULL,3),
+          ('2026-09-10T04:00Z','r','fixture/one',3),
+          ('2026-09-10T01:00Z','s',NULL,3),('2026-09-10T02:00Z','s',NULL,3),('2026-09-10T03:00Z','s',NULL,3)
+        ) AS events(ts,account,project,cost)`);
+      await db`INSERT INTO gateway_usage (ts, provider, identity, client, app, model, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
+        VALUES ('2026-09-10T04:00Z','claude','s','cli','fixture','other',13,0,0,0,4,'ok',200,1,false)`;
+      await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC','2026-09-11',true)`;
+      for (let pass = 0; pass < 2; pass++) {
+        const preview = await readRetainedSessionPreview(db);
+        expect(preview?.rows).toEqual([
+          { provider: "claude", reason: "unmatched_balance", mismatch: "extra_live_requests", requests: 3, tokens: 37, estCostUsd: 9 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "extra_live_requests_offset", requests: 2, tokens: 22, estCostUsd: 6 },
+        ]);
+      }
+    });
+  });
+
   const bedrockDay = "2026-10-09";
   const historyIdentity = "legacy-fixture";
   const archiveAlias = "archive-fixture";
