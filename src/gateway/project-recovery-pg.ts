@@ -27,7 +27,7 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 7;
+export const PROJECT_RECOVERY_VERSION = 8;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;
@@ -170,7 +170,7 @@ interface LoadedEvidence extends SessionEvidence { archived: boolean }
  * by kind and by the identity derived from their place (the column is NULL in production), transcripts by tool and identity, parents by
  * the same two, and live ledger rows by provider and identity. The recovered and historical ledger is never read.
  */
-async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false): Promise<Map<string, LoadedEvidence>> {
+export async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false): Promise<Map<string, LoadedEvidence>> {
   const out = new Map<string, LoadedEvidence>(sessions.map((k) => [k, { ...emptyEvidence(provider), archived: false }]));
   const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean =>
     sessionFileMatchesIdentity({ kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool }, identity);
@@ -221,11 +221,12 @@ async function loadEvidence(tx: SQL, provider: string, identity: string, session
   for (const t of transcripts) {
     (out.get(t.session_id)?.transcripts as Array<{ detectedProject: string | null; projectKey: string | null }> | undefined)?.push({ detectedProject: t.detected_project, projectKey: t.project_key });
   }
-  // Live rows only (`app <> 'historical-ingest'`), of this provider and identity, near the evaluated day.
+  // Live rows only, of this provider and identity, near the evaluated day. A live row is active and carries no historical key: an
+  // inactive or historical-key row is a stored revision or import, even under a live app, and neither supplies nor contradicts evidence.
   const labels = (await tx`
     SELECT btrim(session_key) AS session_key, lower(btrim(project)) AS project FROM gateway_usage
     WHERE ts >= (${addDays(day, -LIVE_EVIDENCE_DAYS)}::date)::timestamp AT TIME ZONE 'UTC' AND ts < (${addDays(day, LIVE_EVIDENCE_DAYS + 1)}::date)::timestamp AT TIME ZONE 'UTC'
-      AND provider = ${provider} AND identity = ${identity} AND app <> 'historical-ingest' AND btrim(session_key) = ANY(${sessions}::text[])
+      AND provider = ${provider} AND identity = ${identity} AND app <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND btrim(session_key) = ANY(${sessions}::text[])
       AND COALESCE(NULLIF(btrim(project), ''), '') <> ''
     GROUP BY 1, 2`) as Array<{ session_key: string; project: string }>;
   for (const l of labels) (out.get(l.session_key)?.ledgerLabels as string[] | undefined)?.push(l.project);

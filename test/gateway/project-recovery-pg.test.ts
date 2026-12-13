@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import { extractHistoricalTranscriptEvents } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
+import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
 import {
   PROJECT_RECOVERY_VERSION, previewNestedClaude, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
@@ -511,6 +512,48 @@ if (!url && process.env.CI && !optOut) {
       expect(await projectOf(d, "s-circular")).toEqual([null, `${ORG}/${OTHER}`].sort());
       const { cats } = await categories(d);
       expect(cats.get("recovered")).toBeUndefined();
+    });
+
+    test("an inactive or historical-key row under a live app is no evidence, and no row or provenance is lost", async () => {
+      const d = await open();
+      await reset(d);
+      // The archive names OTHER. Inactive and historical-key rows of a live app name LABEL: they would contradict the archive if they counted.
+      await addSession(d, { ref: "s-stored-live", cwd: repo(OTHER) });
+      await addRow(d, { ts: "2026-06-03T09:00:00Z", session: "s-stored-live", project: LABEL, app: "live-fixture" });
+      await d`UPDATE gateway_usage SET historical_active = false WHERE session_key = 's-stored-live'`;
+      await addRow(d, { ts: "2026-06-03T09:10:00Z", session: "s-stored-live", project: LABEL, app: "live-fixture", key: "tr:claude:acct-alpha:s-stored-live:x" });
+      // Control: an active live row of the own account still counts, and a live row of a foreign account never does.
+      await addRow(d, { ts: "2026-06-03T09:00:00Z", session: "s-active-live", project: LABEL, app: "live-fixture" });
+      await addRow(d, { ts: "2026-06-03T09:05:00Z", session: "s-active-live", project: `${ORG}/${OTHER}`, app: "live-fixture", identity: "acct-beta" });
+      for (const s of ["s-stored-live", "s-active-live"]) await addRow(d, { ts: "2026-06-03T10:00:00Z", session: s });
+      const before = JSON.stringify(await d`SELECT historical_key, ts, project, session_key, historical_active, app FROM gateway_usage WHERE app = 'live-fixture' ORDER BY ts, session_key, identity`);
+      const rows = await totals(d);
+      // Version 7 finished this day. Suppress the idle sweep so only a rule change can revisit it.
+      await d`INSERT INTO gateway_usage_project_recovery_state (id, version, done_through, sweep_at)
+              VALUES (1, 7, '2026-06-21', ${NOW})`;
+      expect((await catchUp(d)).rowsRecovered).toBe(2);
+      expect((await d`SELECT version FROM gateway_usage_project_recovery_state WHERE id = 1`)[0].version).toBe(PROJECT_RECOVERY_VERSION);
+      const recovered = await d`SELECT project FROM gateway_usage WHERE app = 'historical-ingest' AND session_key = 's-stored-live'`;
+      expect([...recovered]).toEqual([{ project: `${ORG}/${OTHER}` }]);
+      expect(await projectOf(d, "s-active-live")).toEqual([LABEL]);
+      // Every original row is still present and unchanged: the live rows and the historical rows keep their totals.
+      expect(JSON.stringify(await d`SELECT historical_key, ts, project, session_key, historical_active, app FROM gateway_usage WHERE app = 'live-fixture' ORDER BY ts, session_key, identity`)).toBe(before);
+      expect(await totals(d)).toEqual(rows);
+      expect((await d`SELECT count(*)::int AS n FROM gateway_usage_project_recovery_rows`)[0].n).toBe(2);
+    });
+
+    test("only active live headers can establish a known project from usage", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = new Date().toISOString();
+      await addRow(d, { ts, session: "header-active", app: "live-fixture", project: LABEL });
+      await addRow(d, { ts, session: "header-inactive", app: "live-fixture", project: "fixture-org/inactive" });
+      await addRow(d, { ts, session: "header-import", app: "live-fixture", project: "fixture-org/imported", key: "tr:claude:acct-alpha:header-import:1" });
+      await d`UPDATE gateway_usage SET historical_active = false WHERE session_key = 'header-inactive'`;
+      const { known } = await loadProjectKnowledge(d, { cacheKey: {} });
+      expect(known).toContain(LABEL);
+      expect(known).not.toContain("fixture-org/inactive");
+      expect(known).not.toContain("fixture-org/imported");
     });
 
     test("late evidence: moves or gives back only the pass's own rows and never touches a label that changed independently", async () => {

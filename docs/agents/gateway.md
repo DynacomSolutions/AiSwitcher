@@ -3016,6 +3016,10 @@ A legacy source name describes the origin of an import. It never directs a reade
 6. Compare requests, all four token counters, missing prices and known cost by day, provider and account. Include blank projects.
 7. Verify the recovery cursor and monthly reconciliation in `/api/usage/projects/diagnostics`. Rollup completion alone proves neither coverage nor attribution.
 
+Live project evidence requires active usage with no historical key and excludes the historical importer.
+This rule applies to the known project list and account-scoped session recovery. Stored archive evidence remains separate.
+Recovery version 8 checks completed days again in bounded passes. It leaves the import version unchanged to avoid a full archive reimport.
+
 Migration `0082` adds model and app to the daily projection. Its deferred trigger saves each replaced or removed row in `gateway_usage_projects_history`.
 An unchanged rebuild creates no extra version. The history table never contributes to report totals.
 For balanced groups, `increasesUsd` and `decreasesUsd` measure gross changes in unattributed cost separately.

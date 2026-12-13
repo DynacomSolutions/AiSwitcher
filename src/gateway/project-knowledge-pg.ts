@@ -35,7 +35,7 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number)
     const rows = (await sql`
       SELECT lower(trim(project)) AS project FROM gateway_usage
        WHERE ts >= now() - ${LIVE_LABEL_WINDOW_DAYS}::int * interval '1 day'
-         AND COALESCE(app, '') <> 'historical-ingest' AND COALESCE(project, '') <> ''
+         AND COALESCE(app, '') <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND COALESCE(project, '') <> ''
        GROUP BY 1
       UNION
       SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY 1`) as Array<Record<string, unknown>>;
