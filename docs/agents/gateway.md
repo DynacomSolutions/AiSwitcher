@@ -3031,7 +3031,10 @@ The preview checks single-project losses against active live requests. It exclud
 Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
 Each unmatched row gives the first failed check in `mismatch`. The preview excludes `prior_blank`, `historical_import` and `mixed_sources` groups.
 Each blank app and model combination must balance separately. One failed check rejects the whole group.
-Failures include `no_live_candidates`, `request_counts`, `token_counts` and `cost`. Unrelated apps and models cannot offset a difference.
+The preview applies the daily rollup rules to stored project labels on both requests and session evidence.
+The preview reports `extra_live_requests` or `fewer_live_requests` relative to the daily blank count.
+Opposing differences across apps or models give `mixed_request_counts`. Equal counts with different unpriced counts give `unpriced_counts`.
+Other failures include `no_live_candidates`, `token_counts` and `cost`. Unrelated apps and models cannot offset a difference.
 Sum all rows for each provider and reason. Counts and costs describe the retained movement, including when live counters differ.
 For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
 The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.
