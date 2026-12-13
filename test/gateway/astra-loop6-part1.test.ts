@@ -9,6 +9,7 @@ import {
 } from "../../src/gateway/historical-ingest.ts";
 import { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_SESSION_ATTRIBUTION_VERSION, storedProjectLabel } from "../../src/gateway/historical-ingest-pg.ts";
 import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
+import { loadEvidence } from "../../src/gateway/project-recovery-pg.ts";
 import { readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { PROJECTS_ROLLUP_INSERT_SQL, rollupSessionLabel } from "../../src/gateway/projects-rollup-pg.ts";
 import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd } from "../../src/gateway/transcript-project.ts";
@@ -109,6 +110,18 @@ describe("loop 6 fix D: a worktree folder names a repository only in the reposit
     expect(known).not.toContain("dockurr-demo/macos");
     expect(known).not.toContain("mdx-demo/apps");
     expect(texts.every((text) => !text.includes("gateway_usage_projects_daily"))).toBe(true);
+  });
+
+  test("the live header scan reads only active rows without a historical key, and the evidence query does the same", async () => {
+    const { sql, texts } = mockSql(() => []);
+    await loadProjectKnowledge(sql, { cacheKey: {} });
+    const scan = texts.find((text) => text.includes("COALESCE(app, '') <> 'historical-ingest'"))!;
+    expect(scan).toContain("historical_active AND historical_key IS NULL");
+    const evidence = mockSql(() => []);
+    await loadEvidence(evidence.sql, "claude", "acct-alpha", ["s-1"], "2026-06-03");
+    const labels = evidence.texts.find((text) => text.includes("app <> 'historical-ingest'"))!;
+    expect(labels).toContain("app <> 'historical-ingest' AND historical_active AND historical_key IS NULL");
+    expect(labels).toContain("provider = ? AND identity = ?");
   });
 
   test("the versions force a clean re-resolve, and migration 0070 clears only the project column", async () => {
