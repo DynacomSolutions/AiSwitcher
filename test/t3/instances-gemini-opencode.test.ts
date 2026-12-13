@@ -1,0 +1,144 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { auditT3Instances } from "../../src/t3/instances/audit.ts";
+import { geminiOpencodeModels, geminiOpencodeText } from "../../src/t3/instances/gemini-opencode.ts";
+import { GEMINI_ULTRA_MODELS } from "../../src/gateway/gemini-interactions.ts";
+import { instanceIdsForApp, isManagedInstanceId, isNativeGeminiId, isPoolInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
+import { syncT3Instances } from "../../src/t3/instances/sync.ts";
+
+// Owner decision 13 Dec 2026: the Gemini pool holds Antigravity logins and Google AI Ultra (OpenCode) logins. Each login runs on the
+// client of its route, so there is one pool per route and each pin takes the driver of its own login.
+const app = (name: string, target: GatewayApp["target"], route?: string): GatewayApp => ({ name, provider: "gemini", target, state: "active", style: "gemini", ...(route ? { route } : {}) });
+const pool = { kind: "pool" } as const;
+const pin = (identity: string) => ({ kind: "pin", identity }) as const;
+const AGY_POOL = app("agents-gemini", pool, "antigravity");
+const ULTRA_POOL = app("agents-gemini-opencode", pool, "google-ai-plan");
+const AGY_PIN = app("t3-gemini-agyone", pin("agyone"), "antigravity");
+const ULTRA_PIN = app("t3-gemini-ultraone", pin("ultraone"), "google-ai-plan");
+const ROOT = "https://gw.example.test/gateway";
+const TOKEN = ["aisg", "geminiopencode1"].join("_");
+
+describe("plan: Gemini by login route", () => {
+  test("each route gets its own pool and each pin takes the form of its own login", () => {
+    const plan = planT3Instances([AGY_POOL, ULTRA_POOL, AGY_PIN, ULTRA_PIN], { geminiNative: true });
+    expect(plan.map((p) => [p.id, p.kind, p.app, p.who])).toEqual([
+      ["t3-gemini-agyone", "antigravity", "t3-gemini-agyone", "agyone"],
+      ["t3-gemini-pool", "antigravity", "agents-gemini", "pool"],
+      ["t3-gemini-pool-opencode", "opencode-gemini", "agents-gemini-opencode", "pool"],
+      ["t3-gemini-ultraone-opencode", "opencode-gemini", "t3-gemini-ultraone", "ultraone"],
+    ]);
+    // Without the native switch the Antigravity form stays ACP; the Ultra form is OpenCode either way.
+    expect(planT3Instances([AGY_POOL, ULTRA_POOL]).map((p) => [p.id, p.kind])).toEqual([
+      ["t3-gemini-pool-acp", "acp-gemini"],
+      ["t3-gemini-pool-opencode", "opencode-gemini"],
+    ]);
+  });
+
+  test("ids parse to the pool or the identity and are managed", () => {
+    expect(instanceIdsForApp(ULTRA_POOL)).toEqual(["t3-gemini-pool-opencode"]);
+    expect(parseInstanceId("t3-gemini-pool-opencode")).toEqual({ provider: "gemini", who: "pool" });
+    expect(parseInstanceId("t3-gemini-ultraone-opencode")).toEqual({ provider: "gemini", who: "ultraone" });
+    expect(isPoolInstanceId("t3-gemini-pool-opencode")).toBe(true);
+    expect(isManagedInstanceId("t3-gemini-ultraone-opencode")).toBe(true);
+    expect(isNativeGeminiId("t3-gemini-ultraone-opencode")).toBe(false);
+  });
+
+  test("the Ultra pool name without the Ultra route, and a pin named *-opencode, give no instance", () => {
+    expect(planT3Instances([app("agents-gemini-opencode", pool), app("t3-gemini-x-opencode", pin("x-opencode"), "google-ai-plan")])).toEqual([]);
+  });
+});
+
+describe("opencode.json of a Gemini OpenCode instance", () => {
+  test("the built-in google provider on <app>/v1beta, a file token reference, the Ultra models", () => {
+    const cfg = JSON.parse(geminiOpencodeText(undefined, `${ROOT}/agents-gemini-opencode/`, geminiOpencodeModels(undefined)));
+    expect(cfg.enabled_providers).toEqual(["google"]);
+    expect(cfg.provider.google.options).toEqual({ baseURL: `${ROOT}/agents-gemini-opencode/v1beta`, apiKey: "{file:token}" });
+    expect(Object.keys(cfg.provider.google.models)).toEqual([...GEMINI_ULTRA_MODELS]);
+    expect(cfg.model).toBe(`google/${GEMINI_ULTRA_MODELS[0]}`);
+  });
+
+  test("keeps the user's keys and model choice, and refuses a file that is not a JSON object", () => {
+    const own = JSON.stringify({ theme: "dark", model: "google/gemini-4-neon", provider: { other: { name: "Other" } } });
+    const cfg = JSON.parse(geminiOpencodeText(own, ROOT, ["gemini-4-neon"]));
+    expect(cfg.theme).toBe("dark");
+    expect(cfg.model).toBe("google/gemini-4-neon");
+    expect(cfg.provider.other).toEqual({ name: "Other" });
+    expect(() => geminiOpencodeText("[]", ROOT, ["gemini-4-neon"])).toThrow(/not a JSON object/);
+  });
+
+  test("an app model list wins over the fixed list", () => {
+    expect(geminiOpencodeModels(["models/gemini-4-neon", " gemini-4-neon ", ""])).toEqual(["gemini-4-neon"]);
+  });
+});
+
+describe("sync and audit: Gemini OpenCode", () => {
+  let home: string;
+  let tokenFile: string;
+  const settingsPath = () => join(home, ".t3", "userdata", "settings.json");
+  const settings = async () => JSON.parse(await readFile(settingsPath(), "utf8"));
+  const APPS = [ULTRA_POOL, ULTRA_PIN];
+  const run = (apps: GatewayApp[] = APPS) => syncT3Instances({ apps, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, now: () => 1_700_000_000_000 });
+  const folder = (id: string) => join(home, ".t3", "gateway", id);
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "t3-gemini-opencode-"));
+    tokenFile = join(home, "app-tokens");
+    await writeFile(tokenFile, `AIS_GATEWAY_APP_AGENTS_GEMINI_OPENCODE_TOKEN=${TOKEN}\nAIS_GATEWAY_APP_T3_GEMINI_ULTRAONE_TOKEN=${TOKEN}\n`);
+    await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+    await writeFile(settingsPath(), `${JSON.stringify({ providerInstances: { "my-own": { driver: "codex", enabled: true } } })}\n`, { mode: 0o600 });
+  });
+  afterEach(() => rm(home, { recursive: true, force: true }));
+
+  test("creates local OpenCode ACP entries with their own names, folder config and token", async () => {
+    const items = await run();
+    expect(items.filter((i) => i.status === "failed" || i.status === "skipped")).toEqual([]);
+    const s = await settings();
+    expect(s.providerInstances["my-own"]).toBeDefined();
+    expect(s.providerInstances["t3-gemini-pool-opencode"]).toMatchObject({
+      driver: "acpRegistry",
+      displayName: "★ Pool (Gemini OpenCode)",
+      enabled: true,
+      config: { source: "local", commandPath: join(home, ".local", "bin", "opencode"), commandArgs: ["acp"] },
+      environment: [
+        { name: "OPENCODE_CONFIG_DIR", value: folder("t3-gemini-pool-opencode"), sensitive: false },
+        { name: "XDG_DATA_HOME", value: join(folder("t3-gemini-pool-opencode"), "data"), sensitive: false },
+      ],
+    });
+    expect(s.providerInstances["t3-gemini-ultraone-opencode"].displayName).toBe("Ultraone (Gemini OpenCode)");
+    expect(JSON.stringify(s)).not.toContain(TOKEN);
+    const cfg = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
+    expect(cfg.provider.google.options.baseURL).toBe(`${ROOT}/agents-gemini-opencode/v1beta`);
+    expect((await readFile(join(folder("t3-gemini-pool-opencode"), "token"), "utf8")).trim()).toBe(TOKEN);
+    expect((await stat(join(folder("t3-gemini-pool-opencode"), "token"))).mode & 0o777).toBe(0o600);
+    // A second run changes nothing.
+    expect((await run()).filter((i) => i.id.endsWith("-opencode")).map((i) => i.status)).toEqual(["current", "current"]);
+  });
+
+  test("an Ultra login that had the Antigravity entry moves to the OpenCode entry, and the old entry goes", async () => {
+    const old = { driver: "antigravity", displayName: "Ultraone (Gemini)", enabled: true, config: { binaryPath: "/x/agy" }, environment: [{ name: "AIS_GATEWAY_AGY_APP", value: "t3-gemini-ultraone" }] };
+    await writeFile(settingsPath(), `${JSON.stringify({ providerInstances: { "t3-gemini-ultraone": old } })}\n`, { mode: 0o600 });
+    const items = await run([ULTRA_PIN]);
+    expect(items.find((i) => i.id === "t3-gemini-ultraone")?.status).toBe("removed");
+    const s = await settings();
+    expect(s.providerInstances["t3-gemini-ultraone"]).toBeUndefined();
+    expect(s.providerInstances["t3-gemini-ultraone-opencode"]).toMatchObject({ driver: "acpRegistry", config: { commandArgs: ["acp"] } });
+    expect(JSON.stringify(s.providerInstances["t3-gemini-ultraone-opencode"])).not.toContain("AIS_GATEWAY_AGY_APP");
+  });
+
+  test("audit passes the synced instances and fails one whose baseURL bypasses the gateway", async () => {
+    await run();
+    const ok = await auditT3Instances({ apps: APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT });
+    expect(ok.map((r) => [r.id, r.verdict])).toEqual([
+      ["t3-gemini-pool-opencode", "pass"],
+      ["t3-gemini-ultraone-opencode", "pass"],
+    ]);
+    const path = join(folder("t3-gemini-pool-opencode"), "opencode.json");
+    const cfg = JSON.parse(await readFile(path, "utf8"));
+    cfg.provider.google.options.baseURL = "https://generativelanguage.googleapis.com/v1beta";
+    await writeFile(path, JSON.stringify(cfg));
+    const bad = await auditT3Instances({ apps: APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT });
+    expect(bad.find((r) => r.id === "t3-gemini-pool-opencode")?.verdict).toBe("fail");
+  });
+});

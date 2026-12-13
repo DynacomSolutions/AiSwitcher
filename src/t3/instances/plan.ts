@@ -6,7 +6,9 @@
 //   grok:          `t3-grok-<x>` as the `acpRegistry` agent `grok-build` (T3 0.1.14 retired the native `grok` driver; the earlier twin `t3-grok-<x>-acp` is removed by the sync)
 //   kimi:          ACP only, `t3-kimi-<x>-acp`
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
-//   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
+//   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix).
+//                  An app of a Google AI Ultra login or the Ultra pool (gateway `route` `google-ai-plan`) is the OpenCode ACP agent
+//                  `t3-gemini-<x>-opencode` instead (owner decision 13 Dec 2026: each login runs on the client of its route)
 //   subq:          `t3-subq-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./subq.ts`); display name `<Identity> (SubQ)`
 //   localllm:      `t3-localllm-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./localllm.ts`); display name `<Identity> (Llama)`
 //   basalt:        `t3-basalt-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./basalt.ts`); display name `<Identity> (Basalt)`
@@ -30,9 +32,11 @@ export interface GatewayApp {
   state: string;
   /** Optional model allowlist configured on the gateway app. */
   models?: readonly string[];
+  /** Gemini only: the login route the app serves (a pool's own route, or a pin's login route). `google-ai-plan` selects OpenCode. */
+  route?: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity" | "opencode-subq" | "opencode-localllm" | "opencode-basalt";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity" | "opencode-gemini" | "opencode-subq" | "opencode-localllm" | "opencode-basalt";
 
 /** T3 Code provider driver written into settings.json. */
 export type T3DriverName = "claudeAgent" | "codex" | "antigravity" | "grok" | "opencode" | "acpRegistry";
@@ -79,6 +83,8 @@ export interface T3ProviderSpec {
   readonly kinds: readonly InstanceKindSpec[];
   /** Optional selector when a feature switch swaps the active kind (e.g. `geminiNative`). */
   readonly selectKinds?: (opts: PlanOptions) => readonly InstanceKindSpec[];
+  /** Optional per-app selector that wins over `selectKinds` (e.g. the OpenCode form of a Google AI Ultra gemini app). Undefined: no override. */
+  readonly kindsForApp?: (app: GatewayApp) => readonly InstanceKindSpec[] | undefined;
   /**
    * All kinds accepted by ID lookup and parsing (defaults to `kinds`).
    * Gemini holds two id forms (`-acp` and native), so both must resolve during rollout.
@@ -101,7 +107,7 @@ const STRICT_WHO = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const RETIRED_CLAUDE_HOME = /^t3-claude-(?:kimi|zai)(?:-|$)/;
 
 /** True for a Gemini id without `-acp` (the native form). A hand-made `t3-gemini-*` entry has such an id too, see `isNativeGeminiEntry`. */
-export const isNativeGeminiId = (id: string): boolean => /^t3-gemini-.+/.test(id) && !id.endsWith("-acp") && !id.endsWith("-usage");
+export const isNativeGeminiId = (id: string): boolean => /^t3-gemini-.+/.test(id) && !id.endsWith("-acp") && !id.endsWith("-usage") && !id.endsWith("-opencode");
 
 /** True for an entry that this sync made in the native form: driver `antigravity` and an environment item named `AIS_GATEWAY_AGY_APP`. */
 export function isNativeGeminiEntry(entry: unknown): boolean {
@@ -119,6 +125,11 @@ export function isGrokTwinEntry(entry: unknown): boolean {
 
 const GEMINI_ACP_KINDS: readonly InstanceKindSpec[] = [{ kind: "acp-gemini", suffix: "-acp", driver: "acpRegistry" }];
 const GEMINI_NATIVE_KINDS: readonly InstanceKindSpec[] = [{ kind: "antigravity", suffix: "", driver: "antigravity" }];
+/** The Google AI Ultra form: the OpenCode ACP agent (`./gemini-opencode.ts`), the client that route is allowed for. */
+export const GEMINI_OPENCODE_SUFFIX = "-opencode";
+const GEMINI_OPENCODE_KINDS: readonly InstanceKindSpec[] = [{ kind: "opencode-gemini", suffix: GEMINI_OPENCODE_SUFFIX, driver: "acpRegistry" }];
+/** The gateway login route of Google AI Ultra (`GeminiPoolRoute`). */
+const GEMINI_ULTRA_ROUTE = "google-ai-plan";
 
 /**
  * Single declarative provider-registry table typed over `GatewayProvider`.
@@ -160,7 +171,8 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
     label: "Gemini",
     kinds: GEMINI_ACP_KINDS,
     selectKinds: (opts) => (opts.geminiNative ? GEMINI_NATIVE_KINDS : GEMINI_ACP_KINDS),
-    lookupKinds: [...GEMINI_ACP_KINDS, ...GEMINI_NATIVE_KINDS],
+    kindsForApp: (app) => (app.route === GEMINI_ULTRA_ROUTE ? GEMINI_OPENCODE_KINDS : undefined),
+    lookupKinds: [...GEMINI_ACP_KINDS, ...GEMINI_OPENCODE_KINDS, ...GEMINI_NATIVE_KINDS],
     ownsUnsuffixedId: (_id, opts) => opts.planned === true || isNativeGeminiEntry(opts.entry),
   },
   subq: {
@@ -189,7 +201,8 @@ export function providerSpecOf(provider: string, registry: Readonly<Record<strin
   return registry[provider] ?? undefined;
 }
 
-const activeKindsOf = (spec: T3ProviderSpec, opts: PlanOptions): readonly InstanceKindSpec[] => spec.selectKinds?.(opts) ?? spec.kinds;
+const activeKindsOf = (spec: T3ProviderSpec, opts: PlanOptions, app?: GatewayApp): readonly InstanceKindSpec[] =>
+  (app ? spec.kindsForApp?.(app) : undefined) ?? spec.selectKinds?.(opts) ?? spec.kinds;
 const lookupKindsOf = (spec: T3ProviderSpec): readonly InstanceKindSpec[] => spec.lookupKinds ?? spec.kinds;
 const baseId = (provider: string, spec: T3ProviderSpec, who: string): string => (who === "pool" && spec.barePool ? `${provider}-pool` : `t3-${provider}-${who}`);
 
@@ -221,8 +234,12 @@ function appWho(app: GatewayApp, opts: PlanOptions = {}): string | undefined {
   const who = app.target.kind === "pool" ? "pool" : app.target.identity;
   if (!who || !STRICT_WHO.test(who)) return undefined;
   // These pin names would take the id of another instance (the pool, an ACP twin, a usage twin): no instance is made for them.
-  if (app.target.kind === "pin" && (who === "pool" || /-(?:acp|usage)$/.test(who))) return undefined;
-  if (app.target.kind === "pool") return app.name === `agents-${app.provider}` || app.name === `t3-${app.provider}-pool` ? who : undefined;
+  if (app.target.kind === "pin" && (who === "pool" || /-(?:acp|usage|opencode)$/.test(who))) return undefined;
+  if (app.target.kind === "pool") {
+    // The gemini Ultra pool app (`agents-gemini-opencode`, gateway-ensure.ts `poolAppName`) is a second pool of the same provider.
+    const names = [`agents-${app.provider}`, `t3-${app.provider}-pool`, ...(app.provider === "gemini" && app.route === GEMINI_ULTRA_ROUTE ? [`agents-${app.provider}-opencode`] : [])];
+    return names.includes(app.name) ? who : undefined;
+  }
   return app.name.startsWith(`t3-${app.provider}-`) ? who : undefined;
 }
 
@@ -231,7 +248,7 @@ export function instanceIdsForApp(app: GatewayApp, opts: PlanOptions = {}): stri
   const who = appWho(app, opts);
   const spec = providerSpecOf(app.provider, opts.registry);
   if (!who || !spec) return [];
-  return activeKindsOf(spec, opts).map((k) => `${baseId(app.provider, spec, who)}${k.suffix}`);
+  return activeKindsOf(spec, opts, app).map((k) => `${baseId(app.provider, spec, who)}${k.suffix}`);
 }
 
 /**
@@ -250,9 +267,9 @@ export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions =
     const who = appWho(app, opts);
     const spec = providerSpecOf(app.provider, opts.registry);
     if (!who || !spec) continue;
-    const named = (a: string): boolean => a === baseId(app.provider, spec, who) || (who === "pool" && a === `agents-${app.provider}`);
+    const named = (a: string): boolean => a === baseId(app.provider, spec, who) || (who === "pool" && (a === `agents-${app.provider}` || a === `agents-${app.provider}-opencode`));
     const models = normalizeModels(app.models);
-    for (const k of activeKindsOf(spec, opts)) {
+    for (const k of activeKindsOf(spec, opts, app)) {
       const id = `${baseId(app.provider, spec, who)}${k.suffix}`;
       const next: PlannedInstance = { id, kind: k.kind, provider: app.provider, app: app.name, who, style: app.style, ...(models ? { models } : {}) };
       const have = byId.get(id);
@@ -351,7 +368,7 @@ export function alternateFormTarget(id: string, plannedIds: ReadonlySet<string>,
  */
 export function instanceIdsFor(provider: string, who: string, registry: Readonly<Record<string, T3ProviderSpec | null>> = T3_PROVIDER_REGISTRY): string[] {
   const spec = providerSpecOf(provider, registry);
-  return spec ? lookupKindsOf(spec).map((k) => `${baseId(provider, spec, who)}${k.suffix}`) : [];
+  return spec ? [...new Set(lookupKindsOf(spec).map((k) => `${baseId(provider, spec, who)}${k.suffix}`))] : [];
 }
 
 /**

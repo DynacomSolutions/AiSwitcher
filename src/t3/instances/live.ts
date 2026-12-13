@@ -39,6 +39,7 @@ export async function fetchGatewayApps(admin: Admin): Promise<GatewayApp[]> {
       state: str(a.state),
       target: { kind: t.kind === "pin" ? "pin" : "pool", ...(typeof t.identity === "string" ? { identity: t.identity } : {}), ...(typeof t.provider === "string" ? { provider: t.provider } : {}) },
       ...(models?.length ? { models } : {}),
+      ...(typeof a.route === "string" && a.route !== "" ? { route: a.route } : {}),
     } as GatewayApp;
   });
 }
@@ -127,7 +128,8 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
     };
   }
   if ((opts.check && opts.tokenDir) || (opts.flavour === "pod" && !opts.tokenDir)) {
-    const geminiApps = new Set(apps.filter((app) => app.provider === "gemini").map((app) => app.name));
+    // Only agy (Antigravity) apps need the mounted token. A Google AI Ultra app runs OpenCode, which takes its token like Basalt.
+    const geminiApps = new Set(apps.filter((app) => app.provider === "gemini" && app.route !== "google-ai-plan").map((app) => app.name));
     if (geminiApps.size) {
       // The pod adapter reads the mounted token. A fetched token alone cannot make a Gemini replacement launchable.
       const lookup = out.tokenFor ?? ((name: string) => readSecretsKey(appTokenKey(name), secretsPath));

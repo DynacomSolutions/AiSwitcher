@@ -178,6 +178,9 @@ Console, reporting and credentials:
   the AIS launcher reads `$GROK_HOME/token` and exports `XAI_API_KEY`. No token
   is in the instance JSON. T3 limits display for an `acpRegistry` Grok entry is
   unproven until the eu4 canary. The owner's order approves this exception.
+  Gemini Google AI Ultra logins are a second approved exception (13 Dec 2026): they run the OpenCode ACP agent
+  (`t3-gemini-<x>-opencode`), because Google allows that route for OpenCode only. Antigravity logins keep the
+  `antigravity` driver, and each route has its own pool (`docs/agents/gateway.md`, "Gemini by login route").
   Separately, the `grokbuild` gateway provider (`cursor` style) serves T3's
   `cursor` ("Grok Build") driver natively with a Cursor User API key
   (`T3_PROVIDER_REGISTRY.grokbuild = null` until T3 instance sync is wired).

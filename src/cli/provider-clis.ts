@@ -109,6 +109,7 @@ export const T3_KIND_BINARIES: Record<InstanceKind, readonly string[]> = {
   "opencode-subq": ["opencode"],
   "opencode-localllm": ["opencode"],
   "opencode-basalt": ["opencode"],
+  "opencode-gemini": ["opencode"],
 };
 
 /** The shape of `cli-pins.json` (and of `ais upgrade --pins`, which adds `installed` for the `latest` pins). */

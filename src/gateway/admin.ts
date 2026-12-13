@@ -24,7 +24,7 @@ import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./sessio
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
-import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
+import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, GEMINI_POOL_ROUTES, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type GeminiPoolRoute, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -74,6 +74,8 @@ export interface AdminDeps {
   /** Most sessions `GET /usage/sessions` lists (default 1000). Tests lower it. */
   maxSessionRows?: number;
   overlapMs?: number;
+  /** The login route of a gemini identity (read-only, never refreshes). Lists `route` on gemini pin apps; absent: no route is listed. */
+  geminiRouteOf?(identity: string): Promise<GeminiPoolRoute | undefined>;
   /** Looks an identity up in the AIS registry. When absent, identities are not checked. */
   identityState?(provider: GatewayProvider, identity: string): Promise<IdentityState>;
   browserPoolMembers?(pool: string, provider?: string): Promise<string[] | undefined>;
@@ -210,12 +212,16 @@ function bearer(req: Request): string {
 /** Token metadata for listings: prefix and dates only, never the hash. */
 const tokenView = (t: TokenRecord) => ({ prefix: t.prefix, createdAt: t.createdAt, ...(t.expiresAt !== undefined ? { expiresAt: t.expiresAt } : {}) });
 
+/** The listed form of a target: a pool shows only its kind and its route (an old stored member list is never shown). */
+const poolTargetView = (target: GatewayApp["target"]): GatewayApp["target"] =>
+  target.kind === "pool" ? { kind: "pool", ...(target.route !== undefined ? { route: target.route } : {}) } : target;
+
 /** Said when a request names pool members. A pool app uses every live pool member of its provider. */
 export const POOL_LIST_REFUSED = "pool apps follow the live pool; member lists are not accepted";
 
 async function appView(store: GatewayStore, app: GatewayApp) {
   // An old stored row may still hold a member list: it is ignored, so it is not shown either.
-  const target = app.target.kind === "pool" ? { kind: "pool" as const } : app.target;
+  const target = poolTargetView(app.target);
   return { ...app, consumer: appConsumer(app), defaultConsumer: consumerOf(app.name), target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
 }
 
@@ -245,7 +251,13 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
     t = { kind: "pin", identity: target.identity };
   } else if (target.kind === "pool") {
     if (target.identities !== undefined) return POOL_LIST_REFUSED;
-    t = { kind: "pool" };
+    if (target.route !== undefined) {
+      if (provider !== "gemini") return "target.route is only for a gemini pool app";
+      if (!GEMINI_POOL_ROUTES.includes(target.route as GeminiPoolRoute)) return `target.route must be one of ${GEMINI_POOL_ROUTES.join(", ")}`;
+      t = { kind: "pool", route: target.route as GeminiPoolRoute };
+    } else {
+      t = { kind: "pool" };
+    }
   } else {
     return "target.kind must be pin or pool";
   }
@@ -426,6 +438,16 @@ export function createAdminApp(deps: AdminDeps): Hono {
   const { store } = deps;
   const read = deps.readStore ?? store;
   const hono = new Hono();
+  /**
+   * The login route a gemini app serves, for the T3 instance plan (`route`): a pool app's own route, or the route of a pin's login.
+   * Other providers, a route-less pool and a login the gateway cannot read give nothing. Read-only: never refreshes a login.
+   */
+  const geminiRouteField = async (a: GatewayApp): Promise<{ route?: GeminiPoolRoute }> => {
+    if (a.provider !== "gemini") return {};
+    if (a.target.kind === "pool") return a.target.route !== undefined ? { route: a.target.route } : {};
+    const route = await deps.geminiRouteOf?.(a.target.identity).catch(() => undefined);
+    return route !== undefined ? { route } : {};
+  };
   const err = (status: 400 | 401 | 404 | 409 | 410 | 422 | 429 | 500 | 503 | 504, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "5" } } : {}) });
 
   // The favourites token (derived from the admin token) opens GET and POST /favourites and nothing else.
@@ -789,9 +811,10 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // The t3-instances scope sees names, provider, mode, target and namespace only: no owner, models, limits or token data.
     if (c.get("scope" as never) === ("instances" as never)) {
       const allowed = new Set(deps.instances?.namespaces ?? []);
-      return c.json({ apps: apps.filter((a) => a.state === "active" && allowed.has(a.namespace)).map((a) => ({ name: a.name, namespace: a.namespace, provider: a.provider, style: a.style, state: a.state, target: a.target.kind === "pool" ? { kind: "pool" as const } : a.target })) });
+      const listed = apps.filter((a) => a.state === "active" && allowed.has(a.namespace)).map(async (a) => ({ name: a.name, namespace: a.namespace, provider: a.provider, style: a.style, state: a.state, target: poolTargetView(a.target), ...(await geminiRouteField(a)) }));
+      return c.json({ apps: await Promise.all(listed) });
     }
-    return c.json({ apps: await Promise.all(apps.map((a) => appView(read, a))) });
+    return c.json({ apps: await Promise.all(apps.map(async (a) => ({ ...(await appView(read, a)), ...(await geminiRouteField(a)) }))) });
   });
 
   // Hands a T3 instance the token it uses for one app. The gateway keeps only hashes, so it cannot return an existing token:

@@ -1,0 +1,77 @@
+// The T3 Code instance of a Google AI Ultra Gemini login or of the Ultra pool (`t3-gemini-<x>-opencode`). Google allows the
+// Ultra OAuth route for OpenCode, not for agy, so these logins run the OpenCode ACP agent (owner decision 13 Dec 2026). The
+// entry is a local OpenCode ACP entry (`source: "local"`, `commandArgs: ["acp"]`, no `agentId`) with a folder `opencode.json`
+// whose built-in `google` provider points at the gemini-style AIS Gateway app (`<app>/v1beta`). The gateway translates the
+// public Gemini calls to the Interactions API (src/gateway/gemini-interactions.ts). The same entry runs on a host and in a pod.
+// It holds only the gateway app token (a `{file:token}` reference), never a Google token or a direct upstream URL.
+
+import { GEMINI_ULTRA_MODELS } from "../../gateway/gemini-interactions.ts";
+
+type Json = Record<string, unknown>;
+const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
+
+/** The OpenCode provider of the instance: the built-in `google` provider, so the bundled Gemini SDK serves it. */
+export const GEMINI_OPENCODE_PROVIDER_ID = "google";
+
+/** The token file of the instance folder, read by `{file:token}` (relative to the folder of `opencode.json`). */
+export const GEMINI_OPENCODE_TOKEN_FILE = "token";
+
+/** Context and output limits OpenCode shows and plans with. Google states 1M input tokens and 64K output for the Gemini models. */
+export const GEMINI_OPENCODE_LIMITS = { context: 1_048_576, output: 65_536 } as const;
+
+/** The models of the instance: the app's own list when it has one, else the fixed Google AI Ultra list. */
+export function geminiOpencodeModels(appModels: readonly string[] | undefined): string[] {
+  const own = (appModels ?? []).map((m) => m.trim().replace(/^models\//, "")).filter((m) => m !== "");
+  return own.length > 0 ? [...new Set(own)] : [...GEMINI_ULTRA_MODELS];
+}
+
+/**
+ * The text of the folder `opencode.json`. `existing` is the text now on disk (undefined: none). Only the keys of this instance are
+ * set; any other key and any other provider of the file stay. `enabled_providers` is `["google"]`, so OpenCode's own `opencode/*`
+ * models never appear. Throws when `existing` is not a JSON object (the file is the user's: it is never overwritten).
+ */
+export function geminiOpencodeText(existing: string | undefined, gatewayUrl: string, models: readonly string[]): string {
+  let own: Json = { $schema: "https://opencode.ai/config.json", permission: { "*": "allow", external_directory: "allow" } };
+  if (existing !== undefined && existing.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(existing);
+    } catch {
+      throw new Error("opencode.json is not valid JSON; it is left unchanged");
+    }
+    const o = obj(parsed);
+    if (!o) throw new Error("opencode.json is not a JSON object; it is left unchanged");
+    own = o;
+  }
+  const providers = obj(own.provider) ?? {};
+  const mine = obj(providers[GEMINI_OPENCODE_PROVIDER_ID]) ?? {};
+  const options: Json = { ...obj(mine.options), baseURL: `${gatewayUrl.replace(/\/+$/, "")}/v1beta`, apiKey: `{file:${GEMINI_OPENCODE_TOKEN_FILE}}` };
+  const existingModels = obj(mine.models);
+  const entries = Object.fromEntries(
+    models.map((id) => {
+      const prev = obj(existingModels?.[id]);
+      return [
+        id,
+        {
+          ...prev,
+          name: id,
+          tool_call: true,
+          reasoning: true,
+          attachment: true,
+          modalities: { input: ["text", "image", "pdf"], output: ["text"] },
+          limit: { ...obj(prev?.limit), context: GEMINI_OPENCODE_LIMITS.context, output: GEMINI_OPENCODE_LIMITS.output },
+        },
+      ];
+    }),
+  );
+  own.provider = {
+    ...providers,
+    [GEMINI_OPENCODE_PROVIDER_ID]: { ...mine, name: "Gemini (AIS Gateway)", options, models: { ...existingModels, ...entries } },
+  };
+  own.enabled_providers = [GEMINI_OPENCODE_PROVIDER_ID];
+  const prefix = `${GEMINI_OPENCODE_PROVIDER_ID}/`;
+  const current = typeof own.model === "string" ? own.model : "";
+  const stale = current.startsWith(prefix) && !models.includes(current.slice(prefix.length));
+  if ((current === "" || stale) && models[0]) own.model = `${prefix}${models[0]}`;
+  return `${JSON.stringify(own, null, 2)}\n`;
+}

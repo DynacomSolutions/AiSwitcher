@@ -144,9 +144,9 @@ describe("gemini: the -acp id and the native id (no suffix) map the same way", (
   test("the pool instance of both forms is the fixed pool identity", () => {
     for (const id of ["t3-gemini-pool-acp", "t3-gemini-pool"]) expect(instanceToAis(id)).toEqual({ provider: "gemini", identity: POOL_IDENTITY });
   });
-  test("an identity or the pool has both candidate ids, the -acp id first", () => {
-    expect(instanceCandidates("gemini", "work")).toEqual(["t3-gemini-work-acp", "t3-gemini-work"]);
-    expect(instanceCandidates("gemini", POOL_IDENTITY)).toEqual(["t3-gemini-pool-acp", "t3-gemini-pool"]);
+  test("an identity or the pool has every candidate id, the -acp id first, then the OpenCode (Ultra) id", () => {
+    expect(instanceCandidates("gemini", "work")).toEqual(["t3-gemini-work-acp", "t3-gemini-work-opencode", "t3-gemini-work"]);
+    expect(instanceCandidates("gemini", POOL_IDENTITY)).toEqual(["t3-gemini-pool-acp", "t3-gemini-pool-opencode", "t3-gemini-pool"]);
   });
   test("a key goes to the form that exists on this host", () => {
     expect(keyToFav(gemini("work"), ctx(["t3-gemini-work"]))).toEqual({ provider: "t3-gemini-work", model: "m" });

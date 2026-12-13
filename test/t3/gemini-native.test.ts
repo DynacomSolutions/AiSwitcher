@@ -73,7 +73,7 @@ describe("native gemini plan", () => {
     expect(isManagedInstanceId("t3-gemini-mine", { entry: { driver: "antigravity" } })).toBe(false);
     expect(isManagedInstanceId(OLD_POOL)).toBe(true);
     expect(isManagedInstanceId("t3-gemini-pool-usage", { planned: true })).toBe(false);
-    expect(instanceIdsFor("gemini", "pool")).toEqual([OLD_POOL, POOL_ID]);
+    expect(instanceIdsFor("gemini", "pool")).toEqual([OLD_POOL, "t3-gemini-pool-opencode", POOL_ID]);
   });
 });
 

@@ -91,8 +91,8 @@ describe("gemini plan", () => {
       [PIN_ID, "acp-gemini"],
       [POOL_ID, "acp-gemini"],
     ]);
-    // The lookup also lists the native id (no suffix): a node holds one of the two forms.
-    expect(instanceIdsFor("gemini", "pool")).toEqual([POOL_ID, "t3-gemini-pool"]);
+    // The lookup also lists the OpenCode id (Google AI Ultra) and the native id (no suffix).
+    expect(instanceIdsFor("gemini", "pool")).toEqual([POOL_ID, "t3-gemini-pool-opencode", "t3-gemini-pool"]);
     expect(instanceIdsForApp(PIN)).toEqual([PIN_ID]);
     expect(parseInstanceId(PIN_ID)).toEqual({ provider: "gemini", who: "org" });
   });
