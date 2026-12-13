@@ -3165,7 +3165,10 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   `gateway_usage_archive_proof_seed` lists the accounts whose pending pairs one scan has stored. `gateway_usage_archive_proof_publication` holds the account names (aliases included) and the proof digest of the last complete publication.
   Triggers keep the rows current. A pending ledger row adds its pair. A ledger row that stops being pending, or is deleted, sets `ledger_dirty`.
   A Codex session file or transcript that is inserted, deleted or changed in `kind`, session, account or place marks only the pairs of its session (the pairs of its account, when it names one). A path row never marks anything.
-  A reader rechecks only marked pairs, and only for the published account names. It drops a `ledger_dirty` pair that is no longer pending, and it stores a result or drops a pair only when the `version` is the one it saw before it read, so a change during the read stays marked and a delayed refresh never changes a replacement pair.
+  Readers recheck only marked pairs for published accounts.
+  The refresh removes a `ledger_dirty` pair from the cache when the ledger no longer needs it.
+  The refresh can store or remove a result only if its version still matches the version read.
+  Concurrent changes stay marked. A delayed refresh cannot change a replacement pair.
   Publication becomes stale when the current proof digest differs from the published digest.
   The first scan marks new dependencies for a ledger check because a session can resolve during the scan.
   After that check, an idle refresh of a seeded account reads neither the archive nor the ledger.
