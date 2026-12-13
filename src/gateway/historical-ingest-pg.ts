@@ -22,6 +22,7 @@ import {
   type UnpricedProjectDayTotal,
   type ClaudeConfigDirRegistry,
   registryClaudeIdentity,
+  nativeClaudeRoot,
   deriveSessionIdentity,
   sessionFileMatchesIdentity,
   verifiedSessionFolder,
@@ -1332,18 +1333,16 @@ interface SessionCandidateRow extends ArchiveCandidateVersion {
   started_at: Date | string | null;
 }
 
-/** A native Claude config root: the registry, never the folder name, names its account. */
-const NATIVE_CLAUDE_ROOT = /(?:^|[\\/])\.claude[\\/]identities[\\/][^\\/]+(?:[\\/](?:projects|sessions|archived_sessions))*[\\/]*$/u;
-
 // A later path decoder must never give existing events new ledger keys on replay.
-function sessionImportIdentity(file: SessionCandidateRow): string | null {
+function sessionImportIdentity(file: SessionCandidateRow, registry?: ClaudeConfigDirRegistry): string | null {
   const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
   // A native root names no account by its folder: keep the key of an earlier import, never re-key it.
   if (isNativeClaude(file) && file.checkpoint_identity?.trim()) return file.checkpoint_identity.trim();
+  if (file.kind === "claude" && registry && nativeClaudeRoot(file.root)?.key) return registryClaudeIdentity(file.root, registry);
   return deriveSessionIdentity(place, file.checkpoint_identity);
 }
 
-const isNativeClaude = (file: Pick<SessionCandidateRow, "kind" | "root">): boolean => file.kind === "claude" && NATIVE_CLAUDE_ROOT.test(file.root ?? "");
+const isNativeClaude = (file: Pick<SessionCandidateRow, "kind" | "root">): boolean => file.kind === "claude" && nativeClaudeRoot(file.root) !== undefined;
 
 /**
  * Whether a session file may be keyed and cut off under its import identity. Decided BEFORE any cutoff, fast path or extraction.
@@ -1357,9 +1356,10 @@ export function nativeSessionVerdict(
 ): NativeVerdict {
   if (!isNativeClaude(file) || state.kind === "none") return "ok";
   if (state.kind === "unavailable") return "defer";
-  const identity = sessionImportIdentity(file);
+  const identity = sessionImportIdentity(file, state.registry);
   if (!identity || registryClaudeIdentity(file.root, state.registry) !== identity || conflicted.has(file.session_ref)) return "block";
   const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
+  if (nativeClaudeRoot(file.root)?.key && verifiedSessionFolder(place, identity, file.session_ref, false, state.registry) === "_") return "block";
   return sessionFileMatchesIdentity(place, identity, state.registry) ? "ok" : "block";
 }
 
@@ -1556,7 +1556,7 @@ async function markPostCutoffSessions(
   const verdictOf = await nativeGuard(tx, candidates, registryState);
   for (const f of candidates) {
     const provider = canonicalGatewayProvider(f.kind);
-    const identity = sessionImportIdentity(f);
+    const identity = sessionImportIdentity(f, stateRegistry(registryState));
     if (!provider || !identity) continue;
     // Unproven native claims are never bulk-marked: the checkpoint would fix a key the registry does not support.
     if (verdictOf(f) !== "ok") continue;
@@ -1686,7 +1686,7 @@ export async function ingestSessionArchiveBatch(
       prepared.push({ file, committedBytes, identity: file.checkpoint_identity ?? null, status: "skipped", error: "native_unproven", project: null, events: [] });
       continue;
     }
-    const identity = sessionImportIdentity(file) ?? "";
+    const identity = sessionImportIdentity(file, stateRegistry(registryState)) ?? "";
     if (identity === "") {
       // Recorded honestly: the ledger key needs an identity. `no_identity` is retried after a day, never final.
       prepared.push({ file, committedBytes, identity: null, status: "skipped", error: "no_identity", project: validProjectLabel(file.project) ?? null, events: [] });

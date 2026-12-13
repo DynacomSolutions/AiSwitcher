@@ -3105,6 +3105,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   claims tie to more than one account gets no registry proof, because present ownership cannot settle past conflict.
   Import validation, bounded recovery, the daily rollup and the session drilldown (primary file and copy paths) all read the same fresh
   registry (never cached). Hour-window evidence takes no registry proof, so no heuristic widens.
+  A native archive root can end at `projects/<encoded-folder>`. Both import paths use the registered account for this layout.
+  Only an exact session file or direct subagent file can supply the folder. A conflicting checkpoint blocks import.
   The folder must also match the exact native session reference. If ownership cannot be proven the folder is not used (fail closed).
   Session import checks every native claim BEFORE the cutoff test, the post-cutoff fast path and extraction (`nativeSessionVerdict`). A native
   file is keyed only when the registry account equals its key identity and no stored conflict exists. An earlier checkpoint keeps its key

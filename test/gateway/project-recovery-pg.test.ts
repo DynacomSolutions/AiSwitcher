@@ -221,6 +221,10 @@ if (!url && process.env.CI && !optOut) {
           WHERE session_ref = ${ref}`;
         await addRow(d, { session: ref, ts: "2026-06-02T10:00:00Z" });
       }
+      await addSession(d, { ref: "native-split" });
+      await d`UPDATE ais_session_file SET identity = NULL, root = ${root + "/projects/" + encodeURIComponent(repo())},
+        rel_path = 'native-split.jsonl' WHERE session_ref = 'native-split'`;
+      await addRow(d, { session: "native-split", ts: "2026-06-02T10:00:00Z" });
       await addSession(d, { ref: "native-conflict", generation: 1, identity: "acct-beta", cwd: repo() });
       await d`INSERT INTO gateway_usage_historical_session_state
         (file_id, tool, identity, session_key, generation, committed_bytes)
@@ -232,7 +236,8 @@ if (!url && process.env.CI && !optOut) {
       const archive = async () => [...await d`SELECT to_jsonb(f)::text AS image FROM ais_session_file f ORDER BY id`];
       const before = await archive();
       const amounts = await totals(d);
-      expect((await catchUp(d, { claudeRegistry })).rowsRecovered).toBe(1);
+      expect((await catchUp(d, { claudeRegistry })).rowsRecovered).toBe(2);
+      expect(await projectOf(d, "native-split")).toEqual([LABEL]);
       expect(await projectOf(d, "native-own")).toEqual([LABEL]);
       expect(await projectOf(d, "native-conflict")).toEqual([null]);
       expect(await projectOf(d, "native-checkpoint")).toEqual([null]);

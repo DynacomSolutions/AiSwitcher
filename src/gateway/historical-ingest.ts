@@ -1834,13 +1834,22 @@ function splitClaudeRef(root?: string | null, relative?: string | null) {
  */
 export type ClaudeConfigDirRegistry = ReadonlyMap<string, string>;
 
-/** The account that the registry assigns to the exact native config directory in `root`, else null. Never a basename guess. */
+/** Keep the native directory boundary even when the archive starts inside a project. */
+export function nativeClaudeRoot(root: string | null | undefined) {
+  const path = root?.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!path || !/(?:^|\/)\.claude\/identities\//u.test(path)) return undefined;
+  const match = path.match(/^(\/(?:[^/]+\/)*\.claude\/identities\/[^/]+)(?:\/(?:sessions|archived_sessions|projects(?:\/([^/]+))?))?$/u);
+  const key = match?.[2];
+  if (!match || /[\x00-\x1f\x7f]/.test(path) || path.split("/").some(part => part === "." || part === "..")
+    || (key && !/^-[a-z0-9._-]+$/iu.test(key) && !absolutePathFromProjectKey(key))) return { dir: null, key: null };
+  return { dir: match[1]!, key };
+}
+
+/** The registry proves ownership only for an exact native config directory. */
 export function registryClaudeIdentity(root: string | null | undefined, registry: ClaudeConfigDirRegistry | undefined): string | null {
-  if (!registry || !root) return null;
-  const parts = splitPath(root);
-  while (parts.length > 0 && SESSION_ROOT_SUBFOLDERS.has(parts[parts.length - 1]!)) parts.pop();
-  const dir = (/^[\\/]/.test(root) ? "/" : "") + parts.join("/");
-  return dir === "" ? null : registry.get(dir) ?? null;
+  if (!registry) return null;
+  const dir = nativeClaudeRoot(root)?.dir;
+  return dir ? registry.get(dir) ?? null : null;
 }
 
 /** Independent account claims for Claude archive files and copies. Storage basenames cannot prove ownership. */
@@ -1871,6 +1880,12 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
   // shipper layout and a session tail, never a repository name from the root.
   const archive = root?.replaceAll("\\", "/").replace(/\/+$/, "");
   const tail = relPath.replaceAll("\\", "/");
+  const native = nativeClaudeRoot(root);
+  if (native && !native.dir) return "_";
+  if (native?.key) {
+    if (!/^(?:[^/]+|[^/]+\/subagents\/agent-[^/]+)\.jsonl$/u.test(tail)) return "_";
+    return claudeProjectFolder([native.key, ...tail.split("/")]) ?? "_";
+  }
   const layout = archive?.match(/(?:^|\/)(claude\/(?:[^/]+\.projects|[^/]+\/projects)\/[^/]+)$/u)?.[1];
   if (layout && (previewNested || /^(?:[^/]+|[^/]+\/subagents\/agent-[^/]+)\.jsonl$/u.test(tail))) {
     const ref = classifyTranscript(layout + "/" + tail);
@@ -1890,6 +1905,7 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
 /** Only the project folder of the exact archived Claude session can supply path evidence. */
 export function verifiedSessionFolder(place: SessionFilePlace, identity: string, session: string, previewNested = false, registry?: ClaudeConfigDirRegistry): string {
   if (place.kind !== "claude" || !place.relPath || !sessionFileMatchesIdentity(place, identity, registry)) return "_";
+  if (nativeClaudeRoot(place.root)?.key && registryClaudeIdentity(place.root, registry) !== identity) return "_";
   const path = place.relPath.replaceAll("\\", "/");
   if (claudeRefsFromPath(path).sessionRef !== session) return "_";
   return deriveSessionProjectKey(place.kind, path, place.root, previewNested);

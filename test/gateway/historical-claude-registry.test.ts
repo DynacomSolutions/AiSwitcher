@@ -147,6 +147,23 @@ describe("native session import guard", () => {
   test("folder name that differs from the registry account is blocked even with an explicit cwd", () => {
     expect(nativeSessionVerdict(file(), available, new Set())).toBe("block");
   });
+  test("a native project root still requires the registry and the exact session", () => {
+    const key = "-srv-repositories-acme-widget";
+    const projectRoot = root("d1") + "/projects/" + key;
+    const split = { root: projectRoot, rel_path: "abcd1234.jsonl" };
+    expect(nativeSessionVerdict(file(split), { kind: "unavailable" }, new Set())).toBe("defer");
+    expect(nativeSessionVerdict(file(split), available, new Set())).toBe("ok");
+    for (const change of [{ checkpoint_identity: "other" }, { identity: "other" }, { session_ref: "wrong" },
+      { rel_path: "nested/abcd1234.jsonl" }, { root: projectRoot + "/extra" }, { root: root("d1") + "/projects/unknown" }]) {
+      expect(nativeSessionVerdict(file({ ...split, ...change }), available, new Set())).toBe("block");
+    }
+    const place = { kind: "claude", root: projectRoot, relPath: split.rel_path };
+    expect(verifiedSessionFolder(place, "alpha", "abcd1234", false, reg)).toBe(key);
+    expect(verifiedSessionFolder({ ...place, identity: "alpha" }, "alpha", "abcd1234")).toBe("_");
+    expect(verifiedSessionFolder(place, "alpha", "wrong", false, reg)).toBe("_");
+    expect(verifiedSessionFolder({ ...place, relPath: "abcd1234/subagents/agent-x.jsonl" }, "alpha", "abcd1234/x", false, reg)).toBe(key);
+    expect(verifiedSessionFolder({ ...place, relPath: "abcd1234/subagents/nested/agent-x.jsonl" }, "alpha", "abcd1234/x", false, reg)).toBe("_");
+  });
   test("a matching registry account passes", () => {
     expect(nativeSessionVerdict(file({ root: root("d2") }), available, new Set())).toBe("ok");
   });

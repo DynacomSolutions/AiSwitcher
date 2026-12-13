@@ -208,6 +208,7 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     /** Flips one byte inside the second stored object (same length: only age can notice). */
     flipSecondObject?: boolean;
     wrongKey?: boolean;
+    bulkIdentities?: string[];
   }
 
   async function harness(over: HarnessOptions) {
@@ -224,17 +225,19 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     };
     for (const k of over.preseedKeys ?? []) ledger.keys.set(k, { project: null });
     const { sql } = mockSql((text, values) => {
-      if (text.includes("post_cutoff_candidates")) return [];
+      if (text.includes("post_cutoff_candidates") && !over.bulkIdentities) return [];
+      if (text.includes("SELECT f.session_ref AS session")) return [];
       if (text.includes("FROM ais_session_file f")) {
-        if (ledger.state.has("7")) return [];
+        const bulk = text.includes("post_cutoff_candidates");
+        if (ledger.state.has(bulk ? "8" : "7")) return [];
         return [{
-          id: "7",
+          id: bulk ? "8" : "7",
           kind: "claude",
           identity: over.identity === undefined ? IDENTITY : over.identity,
           root: over.root === undefined ? null : over.root,
-          rel_path: over.relPath === undefined ? null : over.relPath,
+          rel_path: bulk ? "second-session.jsonl" : over.relPath ?? null,
           pool: over.pool === undefined ? null : over.pool,
-          session_ref: SESSION,
+          session_ref: bulk ? "second-session" : SESSION,
           generation: 0,
           committed_bytes: committed,
           cwd: over.cwd === undefined ? null : over.cwd,
@@ -259,6 +262,11 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
       }
       if (text.includes("pg_try_advisory_xact_lock")) return [{ got: true }];
       if (text.includes("INSERT INTO gateway_usage_historical_session_state")) {
+        if (over.bulkIdentities && text.includes("FROM unnest")) {
+          over.bulkIdentities.push(...values[2] as string[]);
+          ledger.state.set("8", { status: "done", error: "post_cutoff", events: 0 });
+          return [{ ok: 1 }];
+        }
         ledger.state.set(String(values[0]), { status: String(values[8]), error: (values[9] as string | null) ?? null, events: Number(values[6]) });
         return [];
       }
@@ -358,6 +366,22 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(res.eventsInserted).toBe(0);
     expect(h.ledger.objectReads).toBe(0);
     expect(h.ledger.state.get("7")).toEqual({ status: "done", error: "post_cutoff", events: 0 });
+  });
+
+  test("normal and bulk imports use the registered account when the native root includes the project", async () => {
+    const dir = "/srv/fixture/.claude/identities/custom-dir";
+    const loadClaudeRegistry = async () => ({ registry: new Map([[dir, IDENTITY]]), fingerprint: "fixture", excluded: 0 });
+    const file = { project: null, identity: null, root: dir + "/projects/-srv-repositories-acme-widget", relPath: SESSION + ".jsonl" };
+    const early = await harness({ ...file, startedAt: "2026-05-02T08:00:00Z" });
+    await ingestHistoricalUsageBatch(early.sql, { sessionsArchive: early.archive, loadClaudeRegistry });
+    expect(early.ledger.keys.size).toBe(2);
+    for (const key of early.ledger.keys.keys()) expect(key.startsWith(`tr:claude:${IDENTITY}:${SESSION}:`)).toBe(true);
+    const bulkIdentities: string[] = [];
+    const late = await harness({ ...file, startedAt: "2026-11-20T00:00:00Z", bulkIdentities });
+    await ingestHistoricalUsageBatch(late.sql, { sessionsArchive: late.archive, loadClaudeRegistry });
+    expect(bulkIdentities).toEqual([IDENTITY]);
+    expect(late.ledger.objectReads).toBe(0);
+    expect(late.ledger.keys.size).toBe(0);
   });
 
   test("events at or after the live cutoff are never inserted even from an old session", async () => {
