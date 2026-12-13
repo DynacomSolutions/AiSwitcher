@@ -7,6 +7,14 @@ import { REMOVED_PROVIDERS } from "../shared/removed-providers.ts";
 export const GATEWAY_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq", "bedrock", "grokbuild", "localllm", "basalt"] as const;
 export type GatewayProvider = (typeof GATEWAY_PROVIDERS)[number];
 
+/**
+ * The login route of a Gemini pool app: it takes only the members whose login uses this route. `antigravity`: the Antigravity
+ * (Code Assist) logins, which T3 runs with agy. `google-ai-plan`: the Google AI Ultra logins, which T3 runs with OpenCode.
+ * Absent: every member (the form before 13 Dec 2026). Only a gemini pool app holds a route.
+ */
+export const GEMINI_POOL_ROUTES = ["antigravity", "google-ai-plan"] as const;
+export type GeminiPoolRoute = (typeof GEMINI_POOL_ROUTES)[number];
+
 /** Kimi, Z.AI and Bedrock choose one style; the other providers have a fixed style. */
 export type ApiStyle = "anthropic" | "openai" | "gemini" | "cursor";
 
@@ -16,7 +24,7 @@ export interface GatewayApp {
   namespace: string;
   provider: GatewayProvider;
   style: ApiStyle;
-  target: { kind: "pin"; identity: string } | { kind: "pool" };
+  target: { kind: "pin"; identity: string } | { kind: "pool"; route?: GeminiPoolRoute };
   models?: string[];
   dailyTokens?: number;
   reservePercent?: number;

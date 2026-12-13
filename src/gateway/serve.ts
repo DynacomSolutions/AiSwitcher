@@ -1557,6 +1557,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const admin = createAdminApp({
     store,
     toolsZone,
+    ...(creds.geminiRouteOf ? { geminiRouteOf: creds.geminiRouteOf.bind(creds) } : {}),
     ...(kvCache ? { uiPreferencesKv: kvCache } : {}),
     autoReset: autoResetConfig,
     ...(hooks.openStore || hooks.ping ? {} : { consoleJobs: new PgConsoleJobStore(sharedSql) }),

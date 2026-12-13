@@ -799,6 +799,22 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
   Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
 - **T3 native drivers (owner rule, 3 Dec 2026).** Never swap a T3 provider off its native driver onto a custom or generic ACP driver without explicit owner approval. Keep every provider on its native T3 driver wherever one exists for feature support and parity. Exception (7 Dec 2026): Grok, whose native driver T3 0.1.14 retired (see "Grok on T3 0.1.14").
+- **Gemini by login route (owner decision 13 Dec 2026).** The Gemini logins use two routes: Antigravity (Code Assist) and
+  Google AI Ultra (`google-ai-plan`). Google allows the Ultra route for OpenCode, not for agy. So each login runs on the client
+  of its own route, and one T3 entry never mixes the two.
+  - A gemini pool app has an optional `target.route` (`GeminiPoolRoute` in `src/gateway/types.ts`). The gateway then picks only
+    members of that route (`src/gateway/app.ts`). Only a gemini pool app takes a route. A pool app without a route takes every member.
+  - The ensurer makes one pool app per route that has a live login: `agents-gemini` (Antigravity) and `agents-gemini-opencode`
+    (Ultra). It writes the route on an older `agents-gemini` without one (`src/server/gateway-ensure.ts`).
+  - `GET /apps` lists `route` on gemini apps: the route of a pool app, or the route of a pin's login. A pin whose route the
+    gateway cannot read is listed as `unknown`. The plan then makes nothing for it and keeps its entry as it is (`heldInstanceIds`).
+  - A route pool keeps its members for every request. On the Ultra pool, a request that route cannot serve gets the member's 501.
+  - With no live Antigravity login, the ensurer still sets the route on an existing route-less `agents-gemini`, but creates no app.
+  - The plan gives an Ultra app the kind `opencode-gemini`, id `t3-gemini-<x>-opencode`, display name `<X> (Gemini OpenCode)`.
+    It is a local OpenCode ACP entry. Its folder `opencode.json` points the built-in `google` provider at `<app>/v1beta`
+    (`src/t3/instances/gemini-opencode.ts`). An Antigravity app keeps its form (`antigravity` or `-acp`).
+  - The sync removes the earlier entry of a login that moved to the Ultra form. This change of driver for the Ultra logins has
+    the owner's approval (AGENTS.md, "T3 native drivers").
 - **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit

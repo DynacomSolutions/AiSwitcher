@@ -168,7 +168,9 @@ src/
                           kinds, claude, codex, opencode, grok, kimi, zai, gemini, subq; a zai ACP
                           instance takes the anthropic-style app of its pool or identity), subq.ts (the SubQ
                           entry `t3-subq-<x>`: the OpenCode ACP agent and the folder `opencode.json` text; see
-                          gateway.md, "SubQ (API key)"), zcode.ts (the Z.ai
+                          gateway.md, "SubQ (API key)"), gemini-opencode.ts (the Google AI Ultra Gemini entry
+                          `t3-gemini-<x>-opencode`: the OpenCode ACP agent and the folder `opencode.json` text; see
+                          gateway.md, "Gemini by login route"), zcode.ts (the Z.ai
                           entry: the ZCode CLI behind its ACP server; the provider file text, the
                           environment and the host launcher; see gateway.md, "Z.ai in T3 Code"), sync.ts (writes
                           settings.json and instance folders; removes the old grok ACP twin

@@ -10,7 +10,8 @@ import { refreshRegisteredCodexHomes } from "../identities/codex-gateway-home.ts
 import { hasMemberCopy, memberStoreRoot } from "../identities/gateway-members.ts";
 import { readLoginRevoked } from "../identities/gateway-revoked.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
-import { geminiLoginStatus, listGeminiBlockedIdentities, listGeminiIdentities } from "../identities/gemini-grant.ts";
+import { geminiLoginStatus, listGeminiBlockedIdentities, listGeminiIdentities, readGeminiGrant } from "../identities/gemini-grant.ts";
+import { GEMINI_POOL_ROUTES, type GeminiPoolRoute } from "../gateway/types.ts";
 import { appPoolMemberNames, isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
@@ -56,6 +57,8 @@ import { HttpError } from "./types.ts";
 export interface EnsureTarget {
   kind: "pin" | "pool";
   identity?: string;
+  /** A gemini pool only: the login route its members use (types.ts, `GeminiPoolRoute`). */
+  route?: GeminiPoolRoute;
 }
 
 export interface EnsureEntry {
@@ -104,6 +107,11 @@ export interface ProviderCandidates {
   pool: boolean;
   /** Alias to identity name (default: the text itself). Pins are matched by identity name only. */
   canonical?: (identity: string) => Promise<string>;
+  /**
+   * Gemini only: the login route of each pin. Given, the provider gets one pool app per route that has a pin (`agents-gemini` for
+   * Antigravity, `agents-gemini-opencode` for Google AI Ultra), and `pool` is ignored.
+   */
+  routes?: Record<string, GeminiPoolRoute>;
 }
 
 /** Marker text of the one failure that has no provider: the console cannot see any login store. */
@@ -128,6 +136,7 @@ export async function geminiCandidates(root: string = memberStoreRoot(), registr
   const names = [...new Set(await listGeminiIdentities(root))].sort();
   const blocked = new Set(await listGeminiBlockedIdentities(root).catch(() => []));
   const pins: string[] = [];
+  const routes: Record<string, GeminiPoolRoute> = {};
   for (const name of names) {
     if (blocked.has(name)) continue;
     if (await isGeminiIdentityExcluded(name, registryPaths).catch(() => true)) continue;
@@ -135,13 +144,14 @@ export async function geminiCandidates(root: string = memberStoreRoot(), registr
     // A dead (needs_signin) or blocked login serves nothing: no app until the person signs in again.
     if (!status || status.state === "blocked" || status.state === "needs_signin") continue;
     pins.push(name);
+    routes[name] = (await readGeminiGrant(name, root).catch(() => undefined))?.route ?? "antigravity";
   }
   const canonical = async (identity: string): Promise<string> => {
     const v = await classifyGeminiIdentity(identity, registryPaths).catch(() => undefined);
     return v?.verdict === "live" ? v.name : identity;
   };
-  // Gemini has no swap pools: the pool app serves every eligible login.
-  return { pins, pool: pins.length > 0, canonical };
+  // Gemini has no swap pools: one pool app per login route serves every eligible login of that route.
+  return { pins, pool: pins.length > 0, canonical, routes };
 }
 
 /**
@@ -198,9 +208,10 @@ export async function defaultCandidates(provider: string, over: { root?: string;
   if (provider === LOCALLLM_PROVIDER) return localllmCandidates(over.env);
   if (provider === BASALT_PROVIDER) return basaltCandidates(over.env);
   if (provider === "gemini" && over.root === undefined && over.registryPath === undefined && (await gatewayModeActive(over.gatewayRegistry))) {
-    const { identities, members } = await readGatewayGeminiAccounts(over.gatewayRegistry ?? {});
+    const { identities, logins, members } = await readGatewayGeminiAccounts(over.gatewayRegistry ?? {});
     const canonical = async (name: string): Promise<string> => findIdentityByNameOrAlias(identities, name)?.name ?? name;
-    return { pins: members, pool: members.length > 0, canonical };
+    const routes = Object.fromEntries(members.map((name) => [name, logins.get(name)?.grant?.route ?? "antigravity"] as const));
+    return { pins: members, pool: members.length > 0, canonical, routes };
   }
   const root = over.root ?? memberStoreRoot();
   if (provider === "gemini") return geminiCandidates(root, over.registryPath ? [over.registryPath] : undefined);
@@ -254,7 +265,8 @@ function parseApps(json: Record<string, unknown>): StoredApp[] {
   return list.flatMap((a) => {
     const t = a.target as Record<string, unknown> | undefined;
     if (typeof a.name !== "string" || typeof a.provider !== "string" || !t) return [];
-    const target: EnsureTarget | undefined = t.kind === "pool" ? { kind: "pool" } : t.kind === "pin" && typeof t.identity === "string" ? { kind: "pin", identity: t.identity } : undefined;
+    const route = GEMINI_POOL_ROUTES.find((r) => r === t.route);
+    const target: EnsureTarget | undefined = t.kind === "pool" ? { kind: "pool", ...(route ? { route } : {}) } : t.kind === "pin" && typeof t.identity === "string" ? { kind: "pin", identity: t.identity } : undefined;
     if (!target) return [];
     return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", ...(typeof a.style === "string" ? { style: a.style } : {}), ...(Array.isArray(a.models) && a.models.every((m) => typeof m === "string") ? { models: a.models as string[] } : {}), ...(typeof a.dailyTokens === "number" ? { dailyTokens: a.dailyTokens } : {}), ...(typeof a.reservePercent === "number" ? { reservePercent: a.reservePercent } : {}), ...(typeof a.defaultProject === "string" ? { defaultProject: a.defaultProject } : {}), target, ...(typeof a.createdAt === "string" ? { createdAt: a.createdAt } : {}), ...parseTokens(a.tokens) }];
   });
@@ -279,7 +291,15 @@ const isInstanceToken = (t: StoredToken): boolean => isInstancePrefix(t.prefix) 
  */
 const deliverableTokens = (tokens: StoredToken[], at: number): StoredToken[] => tokens.filter((t) => !isInstanceToken(t) && (t.expiresAt === undefined || !(Date.parse(t.expiresAt) <= at)));
 
-const sameTarget = (a: EnsureTarget, b: EnsureTarget): boolean => a.kind === b.kind && (a.kind === "pool" || a.identity?.toLowerCase() === b.identity?.toLowerCase());
+/**
+ * True when the stored target `a` serves the wanted target `b`. A route-less gemini pool app (made before routes) stands for the
+ * Antigravity pool: `ensureOne` then writes the route on it.
+ */
+const sameTarget = (a: EnsureTarget, b: EnsureTarget): boolean => {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "pin") return a.identity?.toLowerCase() === b.identity?.toLowerCase();
+  return (a.route ?? "antigravity") === (b.route ?? "antigravity");
+};
 
 /** One token that is minted (or about to be) but not delivered yet. The token lives in memory only, never in a result or a log. */
 interface PendingDelivery {
@@ -314,10 +334,11 @@ export const RETRY_MIN_MS = 60_000;
 export const RETRY_MAX_MS = 3_600_000;
 const backoffMs = (attempts: number): number => Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.max(0, attempts - 1));
 
-const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity! : "pool");
+const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity! : t.route ? `pool (${t.route})` : "pool");
 
 /** The pool app name and the pin app name patterns of src/t3/instances/plan.ts. */
-export const poolAppName = (provider: string): string => `agents-${provider}`;
+/** The standard pool app name. The Google AI Ultra pool of gemini is `agents-gemini-opencode`; the Antigravity pool keeps `agents-gemini`. */
+export const poolAppName = (provider: string, route?: GeminiPoolRoute): string => (route === "google-ai-plan" ? `agents-${provider}-opencode` : `agents-${provider}`);
 
 export const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
 export const pinAppName = (provider: string, identity: string): string => `t3-${provider}-${identity}`;
@@ -504,9 +525,18 @@ export class GatewayAppsEnsurer {
       // A sign-in reports the name the person typed: resolve an alias to the identity name before matching pins.
       const scoped = scope.identity === undefined ? undefined : (await canon(scope.identity).catch(() => scope.identity!)).toLowerCase();
       const wanted: EnsureTarget[] = [];
-      if (cand.pool) wanted.push({ kind: "pool" });
+      // Route pools with no live login are only checked: an existing pool app of that route gets its route set (an old route-less
+      // `agents-gemini` would otherwise keep taking every member), but no app is created for it.
+      const checkOnly = new Set<EnsureTarget>();
+      if (cand.routes) {
+        for (const route of GEMINI_POOL_ROUTES) {
+          const target: EnsureTarget = { kind: "pool", route };
+          if (!cand.pins.some((pin) => cand.routes![pin] === route)) checkOnly.add(target);
+          wanted.push(target);
+        }
+      } else if (cand.pool) wanted.push({ kind: "pool" });
       for (const identity of cand.pins) if (scoped === undefined || scoped === identity.toLowerCase()) wanted.push({ kind: "pin", identity });
-      for (const target of wanted) await this.ensureOne(admin, cli, canon, provider, target, result);
+      for (const target of wanted) await this.ensureOne(admin, cli, canon, provider, target, result, checkOnly.has(target));
     }
     return result;
   }
@@ -649,7 +679,8 @@ export class GatewayAppsEnsurer {
     return Number.isNaN(created) || this.now() - created >= EMPTY_APP_GRACE_MS;
   }
 
-  private async ensureOne(admin: Admin, cli: GatewayCliDeps, canon: (identity: string) => Promise<string>, provider: string, target: EnsureTarget, result: EnsureResult): Promise<void> {
+  /** `checkOnly`: update an existing app of the target (namespace, route), but never create one and never report it. */
+  private async ensureOne(admin: Admin, cli: GatewayCliDeps, canon: (identity: string) => Promise<string>, provider: string, target: EnsureTarget, result: EnsureResult, checkOnly = false): Promise<void> {
     const fail = (reason: string): void => {
       result.failed.push({ provider, target, reason });
     };
@@ -667,13 +698,16 @@ export class GatewayAppsEnsurer {
       // Product pool apps (`<product>-<provider>`, made by POST /api/gateway/apps/product) are not part of this design: they never
       // stand in for `agents-<provider>`, whatever their name sorts like, and never set the owner or namespace of a new app.
       const apps = parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER);
-      const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
+      const name = target.kind === "pool" ? poolAppName(provider, target.route) : pinAppName(provider, target.identity!.toLowerCase());
       // The standard name first: an active app of that exact name serving the target is the one this pass checks.
       const found = (await find(apps.filter((a) => a.name === name))) ?? (await find(apps));
+      if (checkOnly && (!found || found.name !== name)) return;
       if (found) {
-        result.existing.push({ name: found.name, provider, target });
+        if (!checkOnly) result.existing.push({ name: found.name, provider, target });
         // An automatic pool app (standard name, pool target) belongs in the pool namespace. Move the record only: tokens stay as they are.
-        if (target.kind === "pool" && found.name === name && found.namespace !== poolAppsNamespace()) {
+        // A gemini pool app without its route (made before routes) gets the route in the same write.
+        const routeMissing = target.kind === "pool" && target.route !== undefined && found.target.route !== target.route;
+        if (target.kind === "pool" && found.name === name && (found.namespace !== poolAppsNamespace() || routeMissing)) {
           const ns = poolAppsNamespace();
           const style = found.style ?? ENSURE_PROVIDERS[provider]!.style;
           // The admin call throws on a failed answer, and the pass reports that as a failure of this app.
@@ -688,8 +722,10 @@ export class GatewayAppsEnsurer {
             ...(found.reservePercent !== undefined ? { reservePercent: found.reservePercent } : {}),
             ...(found.defaultProject !== undefined ? { defaultProject: found.defaultProject } : {}),
           });
-          this.log(`[ais] gateway apps ensure: moved ${name} from namespace ${found.namespace || "(none)"} to ${ns}`);
+          if (found.namespace !== ns) this.log(`[ais] gateway apps ensure: moved ${name} from namespace ${found.namespace || "(none)"} to ${ns}`);
+          if (routeMissing) this.log(`[ais] gateway apps ensure: set route ${target.route} on ${name}`);
         }
+        if (checkOnly) return;
         // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart. Never mint here: a mint
         // is a rotation (it expires the tokens other holders use), and two replicas could both do it. A person rotates by hand.
         if (found.name === name && !this.pending.has(name) && this.emptyAndOld(found)) {
@@ -727,7 +763,7 @@ export class GatewayAppsEnsurer {
         return;
       }
       result.created.push({ name, provider, target });
-      this.log(`[ais] gateway apps ensure: created ${name} (${provider}, ${target.kind === "pin" ? `pin ${target.identity}` : "pool"})`);
+      this.log(`[ais] gateway apps ensure: created ${name} (${provider}, ${target.kind === "pin" ? `pin ${target.identity}` : targetLabel(target)})`);
       const failure = await this.startDelivery(admin, cli, name, provider, target, namespace, url);
       if (failure) fail(`app ${name} created, ${failure}`);
     } catch (e) {

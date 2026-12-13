@@ -12,7 +12,7 @@ import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type In
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { alternateFormTarget, isManagedInstanceId, isPodUsageCompanionId, legacyTwinTarget, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
+import { alternateFormTarget, isManagedInstanceId, isPodUsageCompanionId, legacyTwinTarget, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance, heldInstanceIds } from "./plan.ts";
 import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
@@ -23,6 +23,7 @@ import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { LOCALLLM_TOKEN_FILE, localllmOpencodeText } from "./localllm.ts";
 import { localLlmContextLimit, localLlmModels, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
 import { BASALT_TOKEN_FILE, basaltOpencodeText } from "./basalt.ts";
+import { GEMINI_OPENCODE_TOKEN_FILE, geminiOpencodeModels, geminiOpencodeText } from "./gemini-opencode.ts";
 import { basaltContextLimit, basaltModels, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
@@ -76,7 +77,9 @@ const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpp
 /** The star puts every pool first: T3 Code sorts each driver's list by display name (docs/agents/gateway.md, "Order in T3 Code"). */
 const POOL_MARK = "★ ";
 const labelName = (p: PlannedInstance, label: string): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${label})`;
-const baseName = (p: PlannedInstance): string => labelName(p, providerSpecOf(p.provider)?.label ?? p.provider);
+/** The OpenCode form of Gemini (Google AI Ultra logins) is named apart from the Antigravity form, so the two pools are told apart. */
+const kindLabel = (p: PlannedInstance, label: string): string => (p.kind === "opencode-gemini" ? `${label} OpenCode` : label);
+const baseName = (p: PlannedInstance): string => labelName(p, kindLabel(p, providerSpecOf(p.provider)?.label ?? p.provider));
 /** The name a new instance gets. A pool carries the star, a pin does not. */
 const displayName = (p: PlannedInstance): string => `${p.who === "pool" ? POOL_MARK : ""}${baseName(p)}`;
 /** The name this tool generated before the star. An existing pool entry with exactly this name is renamed. Pins never were renamed. */
@@ -283,6 +286,9 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
   "opencode-basalt": {
     isLegacyEntry: (entry) => isLegacySubqEntry(entry),
     apply: applyOpencodeBasalt,
+  },
+  "opencode-gemini": {
+    apply: applyOpencodeGemini,
   },
 };
 
@@ -674,6 +680,37 @@ async function applyOpencodeBasalt(c: Ctx, p: PlannedInstance, url: string, toke
 }
 
 /**
+ * Gemini on a Google AI Ultra login or the Ultra pool (host and pod alike): a local OpenCode ACP entry (`source: "local"`,
+ * `commandArgs: ["acp"]`, no `agentId`) with a folder holding `opencode.json` (the `google` provider on `<app>/v1beta`) and the app
+ * token file (`./gemini-opencode.ts`). The entry is built new each time: no key of an Antigravity entry stays on it.
+ */
+async function applyOpencodeGemini(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
+  const folder = folderOf(c, p.id);
+  const env = (name: string, value: string) => ({ name, value, sensitive: false });
+  let existed = false;
+  let changed = await putEntry(c, p.id, (existing) => {
+    existed = existing !== undefined;
+    const keep = typeof existing?.accentColor === "string" ? { accentColor: existing.accentColor } : {};
+    return {
+      ...keep,
+      driver: "acpRegistry",
+      ...lead(existing, p),
+      config: { source: "local", commandPath: c.bin("opencode"), commandArgs: ["acp"] },
+      environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))],
+    };
+  });
+  const cfgPath = join(folder, "opencode.json");
+  const text = geminiOpencodeText(await fileText(cfgPath), url, geminiOpencodeModels(p.models));
+  if (!c.check) {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await chmod(folder, 0o700);
+  }
+  if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
+  if (await putFile(join(folder, GEMINI_OPENCODE_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", detail: "gemini form: OpenCode (Google AI Ultra login)" };
+}
+
+/**
  * The native Gemini entry: T3's own `antigravity` driver (`<binaryPath> --uid=`). The adapter at `binaryPath` starts agy in an agent
  * pod, which holds the gateway URL and the placeholder login. So the entry carries the app name only: no login file, no token, no
  * proxy variable, and nothing is written in the instance folder (an old folder stays; the audit reads the T3 profile folder for login files).
@@ -769,7 +806,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     }
   }
   // Remove what the app list no longer asks for. An app that is planned but skipped or failed keeps its instance.
-  const keep = new Set(plan.map((p) => p.id));
+  const keep = new Set([...plan.map((p) => p.id), ...heldInstanceIds(o.apps)]);
   if (flavour === "pod") for (const p of plan) if (PROTOCOL_DRIVERS[p.kind].podUsageCompanion) keep.add(`${p.id}-usage`);
   const managed = (id: string): boolean => isManagedInstanceId(id, { planned: keep.has(id), entry: instancesOf(c)[id] }) || (flavour === "pod" && isPodUsageCompanionId(id));
   // Two forms of one instance never stay together. A legacy ACP twin (e.g. Grok `grok-build`) goes once its native instance is ready.
@@ -897,7 +934,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       const tokens = await o.stageTokens?.(readyApps);
       if (tokens) c.files.push(tokens);
       const geminiIds = plan.filter((p) => p.provider === "gemini").flatMap((p) =>
-        [p.id, p.kind === "antigravity" ? `${p.id}-acp` : p.id.slice(0, -"-acp".length)]);
+        p.kind === "opencode-gemini" ? [p.id] : [p.id, p.kind === "antigravity" ? `${p.id}-acp` : p.id.slice(0, -"-acp".length)]);
       await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(),
         geminiIds.length > 0 ? geminiIds : undefined);
     } catch (error) {

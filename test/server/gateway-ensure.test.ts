@@ -19,7 +19,7 @@ interface StoredApp {
   namespace: string;
   provider: string;
   style: string;
-  target: { kind: "pin"; identity: string } | { kind: "pool" };
+  target: { kind: "pin"; identity: string } | { kind: "pool"; route?: string };
   state: "active" | "revoked";
   consumer?: string;
   models?: string[];
@@ -124,6 +124,44 @@ describe("ensureGatewayApps", () => {
     const file = readFileSync(secretsPath, "utf8");
     expect(file).toContain("gw_agents-gemini_SYNTHETIC_FIXTURE");
     expect(file).toContain("gw_t3-gemini-alice_SYNTHETIC_FIXTURE");
+  });
+
+  test("gemini gets one pool app per login route, and the route-less pool app becomes the Antigravity pool (owner decision 13 Dec 2026)", async () => {
+    apps = [existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, tokens: [{ prefix: "gwlive01", createdAt: new Date(clock).toISOString() }] })];
+    const routes = { alice: "antigravity", ultra: "google-ai-plan" } as const;
+    const r = await ensurer({ gemini: { pins: ["alice", "ultra"], pool: true, routes } }).run();
+    expect(r.failed).toEqual([]);
+    expect(r.created).toEqual([
+      { name: "agents-gemini-opencode", provider: "gemini", target: { kind: "pool", route: "google-ai-plan" } },
+      { name: "t3-gemini-alice", provider: "gemini", target: { kind: "pin", identity: "alice" } },
+      { name: "t3-gemini-ultra", provider: "gemini", target: { kind: "pin", identity: "ultra" } },
+    ]);
+    expect(r.existing).toEqual([{ name: "agents-gemini", provider: "gemini", target: { kind: "pool", route: "antigravity" } }]);
+    // The old pool app keeps its name and tokens and gets the route in one update (no create-only header).
+    const old = apps.find((a) => a.name === "agents-gemini")!;
+    expect(old.target).toEqual({ kind: "pool", route: "antigravity" });
+    expect(old.tokens).toHaveLength(1);
+    expect(putHeaders[puts.indexOf("agents-gemini")]).toBe("");
+    expect(apps.find((a) => a.name === "agents-gemini-opencode")!.target).toEqual({ kind: "pool", route: "google-ai-plan" });
+    // A second pass changes nothing.
+    puts.length = 0;
+    const again = await ensurer({ gemini: { pins: ["alice", "ultra"], pool: true, routes } }).run();
+    expect(again.created).toEqual([]);
+    expect(puts).toEqual([]);
+  });
+
+  test("with no live Antigravity login, the old route-less agents-gemini still gets its route, and no app is created for it", async () => {
+    apps = [existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, tokens: [] })];
+    const r = await ensurer({ gemini: { pins: ["ultra"], pool: true, routes: { ultra: "google-ai-plan" } } }).run();
+    expect(r.failed).toEqual([]);
+    expect(apps.find((a) => a.name === "agents-gemini")!.target).toEqual({ kind: "pool", route: "antigravity" });
+    expect(r.existing).toEqual([]);
+    expect(r.created.map((c) => c.name)).toEqual(["agents-gemini-opencode", "t3-gemini-ultra"]);
+  });
+
+  test("gemini with only Ultra logins gets only the OpenCode pool app", async () => {
+    const r = await ensurer({ gemini: { pins: ["ultra"], pool: true, routes: { ultra: "google-ai-plan" } } }).run();
+    expect(r.created.map((c) => c.name)).toEqual(["agents-gemini-opencode", "t3-gemini-ultra"]);
   });
 
   describe("pool app namespace", () => {

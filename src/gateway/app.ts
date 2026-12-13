@@ -1286,15 +1286,22 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     || model === undefined
     || resolveUltraModel(model) === undefined
   );
-  if (geminiRequiresAntigravity && app.target.kind === "pool" && deps.creds.geminiRouteOf) {
+  // A gemini pool app with a route (types.ts, `GeminiPoolRoute`) takes only the members of that route: its T3 client (agy or OpenCode)
+  // matches that login type. A request only the Antigravity route can serve also drops the Ultra members of a route-less pool.
+  const poolRoute = app.provider === "gemini" && app.target.kind === "pool" ? app.target.route : undefined;
+  if ((geminiRequiresAntigravity || poolRoute !== undefined) && app.target.kind === "pool" && deps.creds.geminiRouteOf) {
     const basePoolMembers = deps.poolMembers.bind(deps);
     const routeOf = deps.creds.geminiRouteOf.bind(deps.creds);
+    // A route pool keeps its own members for every request: on the Ultra pool, a request that route cannot serve (a large streamed
+    // body, countTokens, another model) gets the provider's clear 501 from its member (providers/gemini.ts), never an empty pool.
+    const keep = (route: string | undefined): boolean =>
+      poolRoute !== undefined ? route === poolRoute : !(geminiRequiresAntigravity && route === "google-ai-plan");
     deps = {
       ...deps,
       poolMembers: async (provider: GatewayProvider): Promise<string[]> => {
         const all = await basePoolMembers(provider);
         if (provider !== "gemini") return all;
-        const checked = await Promise.all(all.map(async (name) => ((await routeOf(name).catch(() => undefined)) === "google-ai-plan" ? undefined : name)));
+        const checked = await Promise.all(all.map(async (name) => (keep(await routeOf(name).catch(() => undefined)) ? name : undefined)));
         return checked.filter((name): name is string => name !== undefined);
       },
     };

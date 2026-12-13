@@ -49,6 +49,33 @@ describe("t3-instances scope", () => {
     expect(JSON.stringify(list)).not.toMatch(/aisg_|hash|prefix/);
   });
 
+  test("gemini apps carry their login route: a pool its own, a pin its login's (owner decision 13 Dec 2026)", async () => {
+    const routes: Record<string, "antigravity" | "google-ai-plan"> = { ultraone: "google-ai-plan", agyone: "antigravity" };
+    app = createAdminApp({ store, adminToken: ADMIN, now: () => now, instances: { namespaces: ["dev"], log: (l) => logs.push(l) }, geminiRouteOf: async (id) => routes[id] });
+    const gem = { provider: "gemini", style: "gemini" };
+    expect((await put("agents-gemini", { ...gem, target: { kind: "pool", route: "antigravity" } })).status).toBeLessThan(300);
+    expect((await put("agents-gemini-opencode", { ...gem, target: { kind: "pool", route: "google-ai-plan" } })).status).toBeLessThan(300);
+    expect((await put("t3-gemini-ultraone", { ...gem, target: { kind: "pin", identity: "ultraone" } })).status).toBeLessThan(300);
+    expect((await put("t3-gemini-unknown", { ...gem, target: { kind: "pin", identity: "unknown" } })).status).toBeLessThan(300);
+    // A route on another provider, or an unknown route, is refused.
+    expect((await put("agents-codex", { provider: "codex", style: "openai", target: { kind: "pool", route: "antigravity" } })).status).toBe(400);
+    expect((await put("agents-gemini-x", { ...gem, target: { kind: "pool", route: "vertex" } })).status).toBe(400);
+    for (const token of [scope(), ADMIN]) {
+      const list = ((await (await call("/apps", token)).json()) as { apps: Array<{ name: string; route?: string; target: { route?: string } }> }).apps;
+      const by = Object.fromEntries(list.map((a) => [a.name, a]));
+      expect(by["agents-gemini"]!.route).toBe("antigravity");
+      expect(by["agents-gemini"]!.target.route).toBe("antigravity");
+      expect(by["agents-gemini-opencode"]!.route).toBe("google-ai-plan");
+      expect(by["t3-gemini-ultraone"]!.route).toBe("google-ai-plan");
+      expect(by["t3-gemini-unknown"]!.route).toBe("unknown");
+      expect(by["agents-claude"]!.route).toBeUndefined();
+    }
+    // The stored Ultra pool app (route only in target.route) is a T3 app: pods get its instance token (review finding 1).
+    const res = await mint("agents-gemini-opencode");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { app: string }).app).toBe("agents-gemini-opencode");
+  });
+
   test("refuses the favourites token, an app token, a wrong token and no token", async () => {
     const appToken = ((await (await call("/apps/agents-claude/tokens", ADMIN, { method: "POST" })).json()) as any).token as string;
     for (const t of [favouritesToken(ADMIN), appToken, "wrong", null]) {

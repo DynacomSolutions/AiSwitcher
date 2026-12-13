@@ -337,6 +337,55 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     return { hono: createGatewayApp(deps), token: issued.token };
   }
 
+  test("a pool app with a route takes only the members of that route (owner decision 13 Dec 2026)", async () => {
+    const seen: Array<{ url: string; auth: string }> = [];
+    const reply = (async (url: string | URL | Request, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      seen.push({ url: String(url), auth: h.get("authorization") ?? "" });
+      return String(url).includes("interactions")
+        ? sseResponse([
+          { event_type: "step.start", index: 0, step: { type: "model_output" } },
+          { event_type: "step.delta", index: 0, delta: { type: "text", text: "ok" } },
+          { event_type: "step.stop", index: 0 },
+          { event_type: "interaction.completed", interaction: { status: "completed", usage: { total_input_tokens: 1, total_output_tokens: 1 } } },
+        ])
+        : sseResponse([{ response: { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] } }] } }]);
+    }) as unknown as typeof fetch;
+    const routes = { "ultra-1": "google-ai-plan", "ag-1": "antigravity" } as const;
+    // An Ultra model on the Antigravity pool goes to the Antigravity member, never to the Ultra one.
+    const agy = await makeTestGateway(routes, { kind: "pool", route: "antigravity" }, reply);
+    const r1 = await agy.hono.request("/gemini-app/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: { authorization: `Bearer ${agy.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ project: "old", model: "gemini-4-neon", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } }),
+    });
+    expect(r1.status).toBe(200);
+    await r1.text();
+    expect(seen.map((s) => s.auth)).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
+    // The public call OpenCode makes (key in x-goog-api-key) on the Ultra pool goes to the Ultra member through the Interactions API.
+    seen.length = 0;
+    const ultra = await makeTestGateway(routes, { kind: "pool", route: "google-ai-plan" }, reply);
+    const r2 = await ultra.hono.request("/gemini-app/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    expect(r2.status).toBe(200);
+    await r2.text();
+    expect(seen.map((s) => s.auth)).toEqual(["Bearer tok-ultra-1-SYNTHETIC_FIXTURE"]);
+    expect(seen[0]!.url).toContain("interactions");
+    // A request the Ultra route cannot serve gets the member's clear 501, not an empty-pool error, and nothing is sent upstream.
+    seen.length = 0;
+    const r3 = await ultra.hono.request("/gemini-app/v1beta/models/gemini-4-neon:countTokens", {
+      method: "POST",
+      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    expect(r3.status).toBe(501);
+    expect(await r3.text()).toContain("Google AI Ultra");
+    expect(seen).toEqual([]);
+  });
+
   test("non-generation RPCs, countTokens, and non-Ultra models route only to antigravity members", async () => {
     const seenAuth: string[] = [];
     const { hono, token } = await makeTestGateway(
