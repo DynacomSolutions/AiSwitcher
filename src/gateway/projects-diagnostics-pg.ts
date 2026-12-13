@@ -125,7 +125,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       FROM compared WHERE single_loss
     ) g`, [zone]);
   if (batch.payload === null) return [];
-  const rows = await tx.unsafe(`WITH retained AS MATERIALIZED (
+  const dated: Record<string, unknown>[] = await tx.unsafe(`WITH retained AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset($2::text::jsonb) AS g(day date, provider text, identity text, client text,
       had_blank boolean, lost_project text, blank_requests numeric, blank_tokens numeric, change_usd numeric)
   ), losses AS MATERIALIZED (
@@ -184,35 +184,57 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     FROM retained c LEFT JOIN checks g USING (day, provider, identity, client)
   ), eligible AS MATERIALIZED (
     SELECT c.* FROM candidates c JOIN checked g USING (day, provider, identity, client) WHERE g.mismatch IS NULL
+  ), sessions AS (
+    SELECT provider, identity, client, app, session_key, project, sum(req) AS req,
+           sum(inp + outp + reads + writes) AS tokens, sum(cost) AS cost
+    FROM eligible WHERE nullif(trim(session_key), '') IS NOT NULL
+    GROUP BY provider, identity, client, app, session_key, project
+  )
+  SELECT provider, 'unmatched_balance' AS reason, mismatch, sum(blank_requests) AS requests,
+         sum(blank_tokens) AS tokens, sum(change_usd)::float8 AS cost, NULL::text AS payload
+  FROM checked WHERE mismatch IS NOT NULL GROUP BY provider, mismatch
+  UNION ALL
+  SELECT provider, 'no_session', NULL, sum(req), sum(inp + outp + reads + writes), sum(cost)::float8, NULL
+  FROM eligible WHERE nullif(trim(session_key), '') IS NULL GROUP BY provider
+  UNION ALL
+  SELECT NULL, NULL, NULL, NULL, NULL, NULL, jsonb_agg(s)::text FROM sessions s HAVING count(*) > 0`,
+  [zone, batch.payload]);
+
+  // Only balanced, identified sessions need an all-date search. Do not return partial totals
+  // if that search fails. The transaction holds the same snapshot across all three reads.
+  const pending = dated.find(r => r.payload !== null);
+  const rows = dated.filter(r => r.payload === null);
+  if (pending) {
+    const confirmed = await tx.unsafe(`WITH eligible AS MATERIALIZED (
+    SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS s(provider text, identity text, client text,
+      app text, session_key text, project text, req numeric, tokens numeric, cost numeric)
   ), anchors AS (
     SELECT k.provider, k.identity, k.session_key, min(u.app) AS app, min(coalesce(u.client, '')) AS client,
            min(nullif(u.project, '')) AS project, count(DISTINCT nullif(u.project, '')) AS labels,
            count(DISTINCT u.app) AS apps, count(DISTINCT coalesce(u.client, '')) AS clients,
            bool_or(u.status = 'ok' AND nullif(u.project, '') IS NOT NULL AND
              (u.route_kind IS NULL OR u.route_kind = 'model')) AS successful
-    FROM (SELECT DISTINCT provider, identity, session_key FROM eligible WHERE nullif(trim(session_key), '') IS NOT NULL) k
+    FROM (SELECT DISTINCT provider, identity, session_key FROM eligible) k
     JOIN gateway_usage u USING (provider, identity, session_key)
-    WHERE u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
+    WHERE u.session_key IS NOT NULL AND u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
     GROUP BY k.provider, k.identity, k.session_key
   ), evidence AS (
-    SELECT e.*, CASE WHEN nullif(trim(e.session_key), '') IS NULL THEN 'no_session'
+    SELECT e.*, CASE
       WHEN a.apps > 1 OR a.clients > 1 OR a.labels > 1 OR a.project <> e.project THEN 'conflict'
       WHEN a.successful AND a.project = e.project AND a.app = e.app AND a.client = e.client
         AND trim(e.app) <> '' AND trim(e.client) <> '' THEN 'same_session'
       ELSE 'unconfirmed' END AS reason
     FROM eligible e LEFT JOIN anchors a USING (provider, identity, session_key)
-  ), movements AS (
-    SELECT provider, reason, NULL::text AS mismatch, req, inp + outp + reads + writes AS tokens, cost FROM evidence
-    UNION ALL
-    SELECT c.provider, 'unmatched_balance', c.mismatch, c.blank_requests, c.blank_tokens, c.change_usd
-    FROM checked c WHERE c.mismatch IS NOT NULL
   )
-  SELECT provider, reason, mismatch, sum(req) AS requests, sum(tokens) AS tokens,
-         sum(cost)::float8 AS cost FROM movements GROUP BY provider, reason, mismatch ORDER BY provider, reason, mismatch`, [zone, batch.payload]);
-  return rows.map((r: Record<string, unknown>) => ({
+  SELECT provider, reason, sum(req) AS requests, sum(tokens) AS tokens,
+         sum(cost)::float8 AS cost FROM evidence GROUP BY provider, reason`, [pending.payload]);
+    rows.push(...confirmed);
+  }
+  return rows.map(r => ({
     provider: String(r.provider), reason: String(r.reason), ...(r.mismatch ? { mismatch: String(r.mismatch) } : {}),
     requests: num(r.requests), tokens: num(r.tokens), estCostUsd: num(r.cost),
-  }));
+  })).sort((a, b) => a.provider.localeCompare(b.provider) || a.reason.localeCompare(b.reason)
+    || (a.mismatch ?? "").localeCompare(b.mismatch ?? ""));
 }
 
 /** Bounded, read-only counts for finding unattributed usage. Runs in one read-only transaction with a statement timeout. */

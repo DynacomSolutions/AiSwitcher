@@ -287,6 +287,14 @@ if (!url && process.env.CI && !optOut) {
           { provider: "claude", reason: "unmatched_balance", mismatch: "token_counts", requests: 3, tokens: 40, estCostUsd: 29 },
         ]);
       }
+      // Without any usable session keys the dated scan alone must account for every movement.
+      const before = (await readRetainedSessionPreview(db))!.rows;
+      await db`UPDATE gateway_usage SET session_key = ' ' WHERE project IS NULL`;
+      const after = (await readRetainedSessionPreview(db))!.rows;
+      expect(after).toEqual([
+        { provider: "claude", reason: "no_session", requests: 4, tokens: 40, estCostUsd: 10 },
+        ...before.filter(row => row.reason === "unmatched_balance"),
+      ]);
     });
   });
 

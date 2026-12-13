@@ -3024,6 +3024,9 @@ The blank project must gain requests, priced requests, tokens and cost. No token
 These aggregate differences guide investigation. They do not identify requests or authorise changes to project assignments.
 
 Read `/api/usage/projects/retained-sessions` separately from diagnostics. An error indicates unavailable evidence.
+The preview reads balances, dated requests and session history in one read-only repeatable snapshot.
+Each query has 15 seconds. The console allows 50 seconds for the preview.
+The preview skips the final query if no balanced requests have usable session keys. A failed query returns no partial totals.
 The preview checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.
 Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
 Each unmatched row gives the first failed check in `mismatch`. The preview excludes `prior_blank`, `historical_import` and `mixed_sources` groups.
