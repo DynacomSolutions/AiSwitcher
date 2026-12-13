@@ -229,6 +229,9 @@ if (!url && process.env.CI && !optOut) {
                ('Asia/Bangkok','2026-09-10','claude','c','cli','fixture/one',1,10,6),
                ('Asia/Bangkok','2026-09-10','claude','d','cli','fixture/one',1,10,7),
                ('Asia/Bangkok','2026-09-10','claude','e','cli','fixture/one',2,10,8),
+               ('Asia/Bangkok','2026-09-10','claude','k','cli','fixture/one',1,10,15),
+               ('Asia/Bangkok','2026-09-10','claude','l','cli','fixture/one',1,10,16),
+               ('Asia/Bangkok','2026-09-10','claude','m','cli','fixture/one',2,10,17),
                ('Asia/Bangkok','2026-09-10','claude','f','cli','fixture/one',1,10,9),
                ('Asia/Bangkok','2026-09-10','claude','f','cli','',1,10,2),
                ('Asia/Bangkok','2026-09-10','claude','j','cli','fixture/one',1,10,0.000001),
@@ -239,7 +242,8 @@ if (!url && process.env.CI && !optOut) {
       await db.unsafe(`
         INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, requests, input_tokens, est_cost_usd, model)
         VALUES ('Asia/Bangkok','2026-09-10','claude','g','cli','fixture/one',1,20,13,'other'),
-               ('Asia/Bangkok','2026-09-10','claude','i','cli','fixture/one',1,20,15,'other')`);
+               ('Asia/Bangkok','2026-09-10','claude','i','cli','fixture/one',1,20,15,'other'),
+               ('Asia/Bangkok','2026-09-10','claude','m','cli','fixture/one',1,20,18,'other')`);
       await db.unsafe(`
         INSERT INTO gateway_usage (ts, provider, identity, client, app, session_key, project, input_tokens, output_tokens,
           cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
@@ -251,7 +255,7 @@ if (!url && process.env.CI && !optOut) {
           ('2026-09-10T17:00Z','a','fixture','after',NULL,10,50),
           ('2026-09-10T00:00Z','a','fixture','foreign',NULL,10,2),
           ('2026-09-10T01:00Z','a','fixture','mixed',NULL,10,3),
-          ('2026-09-10T02:00Z','a','fixture',NULL,NULL,10,4),
+          ('2026-09-10T02:00Z','a','fixture',NULL,'fixture/.git',10,4),
           ('2026-09-10T02:00Z','a','unrelated','different',NULL,10,1),
           ('2026-09-10T02:00Z','g','fixture','first',NULL,20,11),
           ('2026-09-10T02:00Z','g','fixture','second',NULL,10,13),
@@ -261,7 +265,13 @@ if (!url && process.env.CI && !optOut) {
           ('2026-09-10T02:00Z','b','fixture','foreign',NULL,9,5),
           ('2026-09-10T02:00Z','c','fixture','foreign',NULL,10,5),
           ('2026-09-10T02:00Z','e','fixture','foreign',NULL,10,8),
-          ('2026-09-01T00:00Z','a','fixture','direct','fixture/one',1,1),
+          ('2026-09-10T02:00Z','k','fixture','extra',NULL,5,7),
+          ('2026-09-10T03:00Z','k','fixture','extra',NULL,5,8),
+          ('2026-09-10T02:00Z','l','fixture','unpriced',NULL,10,NULL),
+          ('2026-09-10T02:00Z','m','fixture','first',NULL,10,17),
+          ('2026-09-10T02:00Z','m','fixture','second',NULL,10,9),
+          ('2026-09-10T03:00Z','m','fixture','second',NULL,10,9),
+          ('2026-09-01T00:00Z','a','fixture','direct','fixture/one.git',1,1),
           ('2026-09-01T00:00Z','b','fixture','foreign','fixture/one',1,1),
           ('2026-09-01T00:00Z','a','fixture','mixed','fixture/one',1,1),
           ('2026-09-02T00:00Z','a','other','mixed',NULL,1,1)
@@ -281,13 +291,16 @@ if (!url && process.env.CI && !optOut) {
           { provider: "claude", reason: "same_session", requests: 2, tokens: 10, estCostUsd: 1 },
           { provider: "claude", reason: "unconfirmed", requests: 1, tokens: 10, estCostUsd: 2 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 1, tokens: 10, estCostUsd: 6 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "extra_live_requests", requests: 1, tokens: 10, estCostUsd: 15 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "fewer_live_requests", requests: 2, tokens: 10, estCostUsd: 8 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "historical_import", requests: 1, tokens: 10, estCostUsd: 12 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "mixed_request_counts", requests: 3, tokens: 30, estCostUsd: 35 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "mixed_sources", requests: 2, tokens: 30, estCostUsd: 29 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "no_live_candidates", requests: 1, tokens: 10, estCostUsd: 7 },
           // A zero-cost previous blank is still a prior row. Keep the fractional movement.
           { provider: "claude", reason: "unmatched_balance", mismatch: "prior_blank", requests: 2, tokens: 20, estCostUsd: 9.000001 },
-          { provider: "claude", reason: "unmatched_balance", mismatch: "request_counts", requests: 2, tokens: 10, estCostUsd: 8 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "token_counts", requests: 3, tokens: 40, estCostUsd: 29 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "unpriced_counts", requests: 1, tokens: 10, estCostUsd: 16 },
         ]);
       }
       // Without any usable session keys the dated scan alone must account for every movement.

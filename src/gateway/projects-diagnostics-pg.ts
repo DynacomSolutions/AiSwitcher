@@ -1,6 +1,7 @@
 import type { SQL } from "bun";
 import { ARCHIVED_PROJECT_METADATA_VERSION, loadLiveCutoffs, readHistoryPublication } from "./historical-ingest-pg.ts";
 import { previewNestedClaude, readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
+import { storedProject } from "./projects-rollup-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
 import type { GatewayProvider, ProjectsDiagnostics, UnattributedBucket } from "./types.ts";
 
@@ -160,7 +161,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
         -- before it materialises unrelated requests from the same busy app.
         AND ((w.day, u.app, u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')) IN
           (SELECT day, app, provider, identity, client, model FROM live_losses)) IS TRUE
-        AND u.historical_active AND u.historical_key IS NULL AND nullif(u.project, '') IS NULL
+        AND u.historical_active AND u.historical_key IS NULL AND (${storedProject("u.project")}) IS NULL
         AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
           OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
       GROUP BY u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, ''), u.session_key
@@ -177,7 +178,10 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       WHEN bool_and(l.app = 'historical-ingest') THEN 'historical_import'
       WHEN bool_or(l.app = 'historical-ingest') THEN 'mixed_sources'
       WHEN bool_or(m.day IS NULL) THEN 'no_live_candidates'
-      WHEN bool_or(m.req IS DISTINCT FROM l.requests OR m.unpriced IS DISTINCT FROM l.unpriced_requests) THEN 'request_counts'
+      WHEN bool_or(m.req < l.requests) AND bool_or(m.req > l.requests) THEN 'mixed_request_counts'
+      WHEN bool_or(m.req < l.requests) THEN 'fewer_live_requests'
+      WHEN bool_or(m.req > l.requests) THEN 'extra_live_requests'
+      WHEN bool_or(m.unpriced IS DISTINCT FROM l.unpriced_requests) THEN 'unpriced_counts'
       WHEN bool_or((m.inp, m.outp, m.reads, m.writes) IS DISTINCT FROM
         (l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_write_tokens)) THEN 'token_counts'
       WHEN bool_or(m.cost IS DISTINCT FROM l.cost) THEN 'cost'
@@ -213,16 +217,19 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     const confirmed = await tx.unsafe(`WITH eligible AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS s(provider text, identity text, client text,
       app text, session_key text, project text, req numeric, tokens numeric, cost numeric)
-  ), anchors AS (
-    SELECT k.provider, k.identity, k.session_key, min(u.app) AS app, min(coalesce(u.client, '')) AS client,
-           min(nullif(u.project, '')) AS project, count(DISTINCT nullif(u.project, '')) AS labels,
-           count(DISTINCT u.app) AS apps, count(DISTINCT coalesce(u.client, '')) AS clients,
-           bool_or(u.status = 'ok' AND nullif(u.project, '') IS NOT NULL AND
-             (u.route_kind IS NULL OR u.route_kind = 'model')) AS successful
+  ), session_rows AS MATERIALIZED (
+    SELECT k.provider, k.identity, k.session_key, u.app, coalesce(u.client, '') AS client,
+           ${storedProject("u.project")} AS project, u.status, u.route_kind
     FROM (SELECT DISTINCT provider, identity, session_key FROM eligible) k
     JOIN gateway_usage u USING (provider, identity, session_key)
     WHERE u.session_key IS NOT NULL AND u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
-    GROUP BY k.provider, k.identity, k.session_key
+  ), anchors AS (
+    SELECT provider, identity, session_key, min(app) AS app, min(client) AS client,
+           min(project) AS project, count(DISTINCT project) AS labels,
+           count(DISTINCT app) AS apps, count(DISTINCT client) AS clients,
+           bool_or(status = 'ok' AND project IS NOT NULL AND
+             (route_kind IS NULL OR route_kind = 'model')) AS successful
+    FROM session_rows GROUP BY provider, identity, session_key
   ), evidence AS (
     SELECT e.*, CASE
       WHEN a.apps > 1 OR a.clients > 1 OR a.labels > 1 OR a.project <> e.project THEN 'conflict'
