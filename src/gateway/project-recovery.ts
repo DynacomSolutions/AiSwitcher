@@ -68,7 +68,7 @@ const clean = (v: string | null | undefined): string => (typeof v === "string" ?
  * Both stored metadata and the working folder can name a project. Keep both for the conflict check.
  * Disable the shared learned-folder index so another account's folder cannot decide this session.
  */
-function labelsOfRecord(row: { project: string | null; cwd: string | null }, known: string[]): Array<string | undefined> {
+export function labelsOfRecord(row: { project: string | null; cwd: string | null }, known: string[]): Array<string | undefined> {
   const cwd = clean(row.cwd);
   return [storedProjectLabel(row.project, known), cwd === "" ? undefined : labelFromCwd(cwd, known, { learned: false })];
 }

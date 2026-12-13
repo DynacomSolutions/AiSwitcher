@@ -3,6 +3,7 @@ import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { deriveSessionPathIdentity, verifiedSessionFolder, sessionFileMatchesIdentity, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
 import { loadConflictedClaudeSessions, resolveClaudeRegistry, stateRegistry, type ClaudeRegistryLoader } from "./historical-claude-registry.ts";
+import { labelsOfRecord } from "./project-recovery.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -204,28 +205,28 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   // Materialise only the distinct missing keys. Keep each source separate so conflicting copies remain visible.
   const archiveRows = await tx.unsafe(`
     WITH missing AS MATERIALIZED (${missingSessions})
-    SELECT 'file' AS source, k.*, f.project, f.cwd, f.identity AS file_identity, f.root, f.rel_path, f.pool,
+    SELECT 'file' AS source, k.*, f.parent_ref, f.project, f.cwd, f.identity AS file_identity, f.root, f.rel_path, f.pool,
            NULL::text AS copy_root, NULL::text AS copy_path, NULL::text AS copy_pool,
            NULL::text AS detected_project, NULL::text AS project_key
     FROM missing k
     JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
       AND (NULLIF(trim(f.identity), '') IS NULL OR trim(f.identity) = k.identity)
     WHERE NULLIF(trim(f.project), '') IS NOT NULL OR NULLIF(trim(f.cwd), '') IS NOT NULL
-       OR (f.kind = 'claude' AND NULLIF(f.rel_path, '') IS NOT NULL)
+       OR (f.kind = 'claude' AND (NULLIF(f.rel_path, '') IS NOT NULL OR NULLIF(f.parent_ref, '') IS NOT NULL))
     UNION ALL
-    SELECT DISTINCT 'copy', k.*, NULL, NULL, f.identity, f.root, f.rel_path, f.pool,
+    SELECT DISTINCT 'copy', k.*, NULL, NULL, NULL, f.identity, f.root, f.rel_path, f.pool,
            p.root, p.rel_path, p.pool, NULL, NULL
     FROM missing k
     JOIN ais_session_file f ON f.kind = k.provider AND f.session_ref = k.session_key
     JOIN ais_session_path p ON p.file_id = f.id
     WHERE k.provider = 'claude' AND (p.root, p.rel_path) IS DISTINCT FROM (f.root, f.rel_path)
     UNION ALL
-    SELECT DISTINCT 'transcript', k.*, NULL, NULL, NULL, NULL, NULL, NULL,
+    SELECT DISTINCT 'transcript', k.*, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
            NULL, NULL, NULL, f.detected_project, f.project_key
     FROM missing k
     JOIN ais_transcript_file f ON f.tool = k.provider AND f.identity = k.identity AND f.session_id = k.session_key
     WHERE COALESCE(f.detected_project, '') <> '' OR f.project_key <> '_'`, args) as Array<
-      | (SessionRecordRow & { source: "file" })
+      | (SessionRecordRow & { source: "file"; parent_ref: string | null })
       | (Omit<SessionRecordRow, "project" | "cwd"> & { source: "copy"; copy_root: string; copy_path: string; copy_pool: string | null })
       | (ArchiveRow & { source: "transcript" })
     >;
@@ -237,9 +238,10 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   const regFor = (session: string): ClaudeConfigDirRegistry | undefined => (conflicted.has(session) ? undefined : registry);
   // A second copy can supply missing evidence or contradict a label. Never multiply a usage row by joining multiple copies.
   const evidence = new Map<string, { key: SessionKey; labels: Set<string> }>();
+  const sessionId = (key: SessionKey) => JSON.stringify([key.provider, key.identity, key.session_key]);
   function observe(key: SessionKey, label: string | undefined, scoped = false) {
     if (!label && !scoped) return;
-    const id = JSON.stringify([key.provider, key.identity, key.session_key]);
+    const id = sessionId(key);
     let entry = evidence.get(id);
     if (!entry) {
       entry = { key, labels: new Set() };
@@ -252,9 +254,16 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const label = decodeProjectKey(folder, known, { learned: false });
     observe(key, label, !label && isRepoScopedProjectKey(folder, known));
   }
-  for (const { provider, identity, session_key, file_identity, root, rel_path, pool, project, cwd } of sessionRows) {
+  const children = new Map<string, SessionKey[]>();
+  for (const { provider, identity, session_key, file_identity, root, rel_path, pool, project, cwd, parent_ref } of sessionRows) {
     if (!sessionFileMatchesIdentity({ kind: provider, identity: file_identity, root, relPath: rel_path, pool }, identity, regFor(session_key))) continue;
     const key = { provider, identity, session_key };
+    const parent = parent_ref?.trim();
+    if (provider === "claude" && parent) {
+      const keys = children.get(parent) ?? [];
+      keys.push(key);
+      children.set(parent, keys);
+    }
     observe(key, rollupSessionLabel(project, null, known));
     observe(key, rollupSessionLabel(null, cwd, known));
     observeFolder(key, verifiedSessionFolder({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity, session_key, false, regFor(session_key)));
@@ -268,6 +277,25 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     const key = { provider, identity, session_key };
     observe(key, rollupSessionLabel(detected_project, null, known));
     observeFolder(key, project_key);
+  }
+  // As in recovery, a parent can contradict the child's evidence but never supply its first label.
+  if (children.size) {
+    const refs = [...children.keys()];
+    for (const ref of await loadConflictedClaudeSessions(tx, refs, registry)) conflicted.add(ref);
+    const parents = (await tx`
+      SELECT session_ref, project, cwd, identity, root, rel_path, pool FROM ais_session_file
+      WHERE kind = 'claude' AND session_ref = ANY(${refs}::text[]) AND (project IS NOT NULL OR cwd IS NOT NULL)`) as Array<{
+      session_ref: string; project: string | null; cwd: string | null; identity: string | null; root: string; rel_path: string; pool: string | null;
+    }>;
+    for (const row of parents) {
+      const place = { kind: "claude", identity: row.identity, root: row.root, relPath: row.rel_path, pool: row.pool };
+      for (const key of children.get(row.session_ref) ?? []) {
+        if (!sessionFileMatchesIdentity(place, key.identity, regFor(row.session_ref))) continue;
+        const entry = evidence.get(sessionId(key));
+        if (!entry?.labels.size) continue;
+        for (const label of labelsOfRecord(row, known)) if (label) entry.labels.add(label);
+      }
+    }
   }
   const bySession = Array.from(evidence.values(), ({ key, labels }) => ({
     ...key, project: labels.size === 1 ? [...labels][0] : null, ...(labels.size > 1 ? { ambiguous: true } : {}),

@@ -3140,6 +3140,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Check the primary file account before its copies. Each alternate path must independently match the account and native session, including the subagent suffix.
   Check the stored identity, pool, root and relative path for conflicting account names.
   Decode the project folder only. Never infer a working directory from an archive storage root.
+  The daily report and session drilldown check Claude parent records under the same account as the child.
+  A conflicting parent project or working directory blocks the child's archive label. A parent alone cannot supply a label.
   Conflicting archive labels block weaker ledger and activity guesses. Duplicate copies contribute one session match.
   Nearby ledger labels and live app evidence use the event's UTC day, the preceding seven days and the following day.
   Report filters and rollup chunk boundaries do not change this window.

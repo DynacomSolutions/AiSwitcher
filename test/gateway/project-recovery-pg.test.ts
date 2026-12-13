@@ -3,6 +3,7 @@ import { SQL } from "bun";
 import { extractHistoricalTranscriptEvents } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
+import { readProjectsDaily, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
 import {
   PROJECT_RECOVERY_VERSION, previewNestedClaude, readClaudeFolderDiagnostics, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
@@ -170,6 +171,32 @@ if (!url && process.env.CI && !optOut) {
         scannedSessionDays: 3, noVerifiedKey: 3,
         noKeySources: { cwd: 2, project: 2, parent: 2, transcript: 2, none: 1 },
       });
+    });
+
+    test("Claude daily attribution respects parent conflicts without borrowing a parent label", async () => {
+      const d = await open();
+      await reset(d);
+      const ts = "2026-06-02T10:00:00Z";
+      for (const [parent, owner, child] of [
+        ["parent-conflict", ACCT, true], ["parent-other", "acct-beta", true], ["parent-alone", ACCT, false],
+      ] as const) {
+        const session = parent + "/a1";
+        await addSession(d, { ref: parent, identity: owner, cwd: repo(OTHER) });
+        await addSession(d, { ref: session, parent });
+        if (child) await d`UPDATE ais_session_file SET root = ${"claude/" + ACCT + ".projects/" + encodeURIComponent(repo())},
+          rel_path = ${parent + "/subagents/agent-a1.jsonl"} WHERE session_ref = ${session}`;
+        await addRow(d, { ts, session, cost: child ? 3 : 7, tokens: 40 });
+      }
+      const before = await totals(d);
+      const archive = () => d`SELECT * FROM ais_session_file ORDER BY id`;
+      const original = await archive();
+      await rollupProjectsDaily(d, { zone: "UTC", now: NOW, from: "2026-06-02", maxChunks: 20 });
+      const report = await readProjectsDaily(d, {}, "UTC");
+      expect(report?.rows.find(row => row.project === "")).toMatchObject({ requests: 2, inputTokens: 80, outputTokens: 80, cacheReadTokens: 2, cacheWriteTokens: 4, estCostUsd: 10 });
+      expect(report?.rows.find(row => row.project === LABEL)).toMatchObject({ requests: 1, inputTokens: 40, outputTokens: 40, cacheReadTokens: 1, cacheWriteTokens: 2, estCostUsd: 3 });
+      expect(report?.rows).toHaveLength(2);
+      expect(await totals(d)).toEqual(before);
+      expect(await archive()).toEqual(original);
     });
 
     test("the nested Claude preview conserves both accounts and leaves original decisions unchanged", async () => {
