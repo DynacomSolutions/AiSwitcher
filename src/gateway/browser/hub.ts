@@ -1,4 +1,4 @@
-import { BROWSER_ERROR_CODES, MAX_ERROR_MESSAGE, OPEN_URL_TIMEOUT_MS, SESSION_END_TOOL, sanitiseOpenUrlResult, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type ExtToGateway, type GatewayToExt, type OpenUrlResult, type PeerBrowser } from "../../browser/protocol.ts";
+import { BROWSER_ERROR_CODES, MAX_ERROR_MESSAGE, OPEN_URL_TIMEOUT_MS, SESSION_END_TOOL, sanitiseOpenUrlResult, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type InternalTool, type CallRequest, type CallResult, type ExtToGateway, type GatewayToExt, type OpenUrlResult, type PeerBrowser } from "../../browser/protocol.ts";
 import { parseChatFromExt, type ChatFromExt, type ChatToExt } from "../../browser/chat-protocol.ts";
 import type { BrowserBinding } from "../../browser/types.ts";
 import { noopMetrics, type GatewayMetrics } from "../metrics.ts";
@@ -48,7 +48,7 @@ interface Conn {
 
 interface Pending {
   ws: HubSocket;
-  tool: BrowserTool | typeof SESSION_END_TOOL;
+  tool: BrowserTool | InternalTool;
   started: number;
   timer: ReturnType<typeof setTimeout>;
   resolve(r: CallResult): void;
