@@ -76,6 +76,13 @@ describe("t3-instances scope", () => {
     expect(((await res.json()) as { app: string }).app).toBe("agents-gemini-opencode");
   });
 
+  test("a gemini pin lists route unknown when the gateway has no route reader", async () => {
+    app = createAdminApp({ store, adminToken: ADMIN, now: () => now, instances: { namespaces: ["dev"], log: (l) => logs.push(l) } });
+    expect((await put("t3-gemini-ultraone", { provider: "gemini", style: "gemini", target: { kind: "pin", identity: "ultraone" } })).status).toBeLessThan(300);
+    const list = ((await (await call("/apps", ADMIN)).json()) as { apps: Array<{ name: string; route?: string }> }).apps;
+    expect(list.find((a) => a.name === "t3-gemini-ultraone")!.route).toBe("unknown");
+  });
+
   test("refuses the favourites token, an app token, a wrong token and no token", async () => {
     const appToken = ((await (await call("/apps/agents-claude/tokens", ADMIN, { method: "POST" })).json()) as any).token as string;
     for (const t of [favouritesToken(ADMIN), appToken, "wrong", null]) {

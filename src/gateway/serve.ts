@@ -430,8 +430,12 @@ export function recoverOnSuccess<M extends GatewayMetrics>(inner: M, alerter: Al
 
 /** A credential read that returns a token other than the one a refresh failed for means the login was repaired: clear its alert. */
 export function watchCredentialReads(creds: GatewayDeps["creds"], alerter: Alerter, failed: Map<string, string>, refuse?: (provider: GatewayProvider, identity: string) => Promise<boolean>): GatewayDeps["creds"] {
+  // `creds` is usually a CredentialCache instance. A spread copies only its own fields, never its class methods, so each
+  // optional method is passed on by name. A lost `geminiRouteOf` turns off the Gemini route split (13 Dec 2026).
   return {
     ...creds,
+    ...(creds.geminiRouteOf ? { geminiRouteOf: creds.geminiRouteOf.bind(creds) } : {}),
+    ...(creds.markBlocked ? { markBlocked: creds.markBlocked.bind(creds) } : {}),
     get: async (provider, identity) => {
       // A login the gateway does not manage is never used or renewed here: a request that names it fails with a plain reason.
       if (refuse && (await refuse(provider, identity))) throw new GatewayCredentialError("unmanaged-login", provider, identity);
