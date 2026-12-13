@@ -158,10 +158,13 @@ if (!url && process.env.CI && !optOut) {
         await db`ANALYZE gateway_usage_historical_audit`;
         const plan = await db.begin("READ ONLY", async (tx) => {
           await tx`SET LOCAL enable_seqscan = off`;
-          return (await tx.unsafe(`EXPLAIN ${HOST_PROJECTION_EDITS_SQL}`)).map((r: Record<string, string>) => r["QUERY PLAN"]).join("\n");
+          return (await tx.unsafe(`EXPLAIN ${HOST_PROJECTION_EDITS_SQL}`, ["UPDATE"])).map((r: Record<string, string>) => r["QUERY PLAN"]).join("\n");
         });
         expect(plan).toMatch(/Index.*gateway_usage_historical_audit.*ts_historical_key_idx|ts_historical_key_idx/u);
-        await expect(db.begin("READ ONLY", (tx) => tx.unsafe(`${HOST_PROJECTION_EDITS_SQL}; DELETE FROM gateway_usage_historical_audit`))).rejects.toThrow();
+        await expect(db.begin("READ ONLY", async (tx) => {
+          await tx.unsafe(HOST_PROJECTION_EDITS_SQL, ["UPDATE"]);
+          await tx`UPDATE gateway_usage_historical_audit SET operation = operation WHERE false`;
+        })).rejects.toMatchObject({ errno: "25006" });
         expect((await edits(db))?.rows.costOnly).toBe(1);
       });
     });

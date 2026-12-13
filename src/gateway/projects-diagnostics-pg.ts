@@ -356,7 +356,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
 export const HOST_PROJECTION_EDITS_SQL = `
 WITH edits AS (
   SELECT a.ts, a.historical_key, bool_and(COALESCE(
-    a.operation = 'UPDATE' AND a.old_row->'est_cost_usd' = 'null'::jsonb AND jsonb_typeof(a.new_row->'est_cost_usd') = 'number'
+    a.operation = $1::text AND a.old_row->'est_cost_usd' = 'null'::jsonb AND jsonb_typeof(a.new_row->'est_cost_usd') = 'number'
     AND a.old_row - 'est_cost_usd' = a.new_row - 'est_cost_usd',
     false)) AS cost_only
   FROM gateway_usage_historical_audit a
@@ -492,7 +492,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     unrecordedHostEdits = await sql.begin("READ ONLY", async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
       await tx.unsafe("SET LOCAL lock_timeout = '1s'");
-      const [r] = (await tx.unsafe(HOST_PROJECTION_EDITS_SQL)) as Array<Record<string, unknown>>;
+      const [r] = (await tx.unsafe(HOST_PROJECTION_EDITS_SQL, ["UPDATE"])) as Array<Record<string, unknown>>;
       if (!r) return null;
       return {
         rows: { costOnly: num(r.cost_rows), other: num(r.other_rows), unmatched: num(r.unmatched_rows) },
