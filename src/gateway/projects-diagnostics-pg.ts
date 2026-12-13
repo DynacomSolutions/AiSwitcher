@@ -210,7 +210,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       GROUP BY u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')
     ) b
   ), cost_keys AS MATERIALIZED (
-    -- Diagnostic only: keys whose seven counters match except cost. Other groups never reach the replay scan.
+    -- Replay each key with matching counts and a cost difference. Another key can still reject the group.
     SELECT l.day, l.provider, l.identity, l.client, l.app, l.model
     FROM losses l JOIN matched m USING (day, provider, identity, client, app, model)
     WHERE m.req = l.requests AND m.unpriced = l.unpriced_requests AND m.cost IS DISTINCT FROM l.cost
