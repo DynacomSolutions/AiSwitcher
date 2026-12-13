@@ -583,7 +583,7 @@ const isLegacyBedrockFingerprint = (fingerprint: string): boolean => /^v1:[0-9a-
  * Unpriced Codex transcript days including their blank share, for Bedrock identities. The evidence
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
-export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
+export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[], proof?: ArchiveProof): Promise<UnpricedProjectDayTotal[]> {
   if (names.length === 0) return [];
   // A conflicting archive key cannot name a project. Keep its tokens in the day denominator.
   const rows = (await tx.unsafe(`
@@ -608,7 +608,29 @@ export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: read
     pending.set(identity, sessions);
   }
   const verified = new Map<string, Set<string>>();
-  for (const [identity, sessions] of pending) verified.set(identity, await archivedCodexSessions(tx, identity, sessions));
+  for (const [identity, sessions] of pending) {
+    // A pair the stored proof covers needs no archive read. Any other pair is read now and reported as missing from the stored rows.
+    const unknown = new Set<string>();
+    const archived = new Set<string>();
+    for (const session of sessions) {
+      const known = proof?.pairs.get(identity)?.get(session);
+      if (known === undefined) unknown.add(session);
+      else if (known) archived.add(session);
+    }
+    if (unknown.size > 0) {
+      const live = await archivedCodexSessions(tx, identity, unknown);
+      for (const session of unknown) {
+        if (live.has(session)) archived.add(session);
+        if (proof) {
+          proof.missing.add(identity);
+          const known = proof.pairs.get(identity) ?? new Map<string, boolean>();
+          known.set(session, live.has(session));
+          proof.pairs.set(identity, known);
+        }
+      }
+    }
+    verified.set(identity, archived);
+  }
 
   // Recombine split groups after checking the archive. Every token remains in the account-day denominator.
   const out = new Map<string, UnpricedProjectDayTotal>();
@@ -626,34 +648,164 @@ export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: read
 }
 
 /**
- * Digest of the archive proof that Bedrock shares use for missing Codex session references. A Codex archive row can arrive or leave
- * without a ledger or snapshot change, so the host-history watermark alone cannot see it. The digest covers each pending account-session
- * pair and whether its archive record exists: it needs no registry, it ignores every other archive row, and it costs at most one batched
- * archive read per `EVIDENCE_BATCH` sessions. An empty pending set has no digest, which keeps the watermark of a ledger without that case.
+ * The archive proof of the Bedrock shares: for every pending (account, session) pair of the given accounts, whether the Codex archive
+ * holds a record of that session for that account. `pairs` is the proof; `missing` names the accounts whose stored rows lacked a pair
+ * that the ledger named (the publisher reseeds those accounts, so one read of the ledger repairs the rows).
  */
-export async function archiveProofDigest(tx: SQL): Promise<string> {
-  const rows = (await tx.unsafe(`
+export interface ArchiveProof {
+  pairs: Map<string, Map<string, boolean>>;
+  missing: Set<string>;
+}
+
+const EMPTY_PROOF = (): ArchiveProof => ({ pairs: new Map(), missing: new Set() });
+
+/** Rows to recheck in one refresh. More dirty rows wait for the next tick, and readers check them directly meanwhile. */
+const ARCHIVE_PROOF_REFRESH_LIMIT = 1000;
+
+interface ProofRow { identity: string; session: string; archived: boolean | null; dirty: boolean; ledger_dirty: boolean; version: string | number }
+
+/** Pending (account, session) pairs of the ledger: the rows whose project needs archive proof for a missing session reference. */
+async function pendingLedgerPairs(db: SQL, names: readonly string[]): Promise<Array<{ identity: string; session: string }>> {
+  if (names.length === 0) return [];
+  return (await db.unsafe(`
       SELECT DISTINCT identity, ${historicalSessionProof.session} AS session
       FROM gateway_usage g ${historicalSessionProof.join}
       WHERE historical_active AND app = $1
         AND historical_key LIKE 'tr:%'
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
+        AND identity = ANY($2::text[])
         AND ${historicalSessionProof.missingReference} AND NULLIF(trim(project), '') IS NOT NULL
-        AND ${historicalSessionProof.session} IS NOT NULL`, [HISTORICAL_INGEST_APP])) as Array<{ identity: string; session: string }>;
-  if (rows.length === 0) return "";
-  const pending = new Map<string, Set<string>>();
-  for (const { identity, session } of rows) {
-    const sessions = pending.get(identity) ?? new Set<string>();
-    sessions.add(session);
-    pending.set(identity, sessions);
-  }
+        AND ${historicalSessionProof.session} IS NOT NULL`, [HISTORICAL_INGEST_APP, [...names]])) as Array<{ identity: string; session: string }>;
+}
+
+const groupSessions = (rows: ReadonlyArray<{ identity: string; session: string }>): Map<string, Set<string>> => {
+  const out = new Map<string, Set<string>>();
+  for (const { identity, session } of rows) out.set(identity, (out.get(identity) ?? new Set<string>()).add(session));
+  return out;
+};
+
+/** Digest of one proof. An empty proof has no digest, which keeps the state of a ledger without pending references. */
+export function archiveProofDigest(proof: ArchiveProof): string {
   const lines: string[] = [];
-  for (const [identity, sessions] of pending) {
-    const archived = await archivedCodexSessions(tx, identity, sessions);
-    for (const session of sessions) lines.push(JSON.stringify([identity, session, archived.has(session)]));
+  for (const [identity, sessions] of proof.pairs) for (const [session, archived] of sessions) lines.push(JSON.stringify([identity, session, archived]));
+  return lines.length === 0 ? "" : createHash("sha256").update(lines.sort().join("\n")).digest("hex");
+}
+
+/**
+ * Read the proof for these accounts. It reads the stored dependency rows of seeded accounts, so only rows marked dirty need an archive
+ * read (one batched read per `EVIDENCE_BATCH` sessions), and an idle ledger needs none. Accounts not seeded yet read the ledger for
+ * their pending pairs, as before the rows existed. A pair that stopped being pending is left out of the proof.
+ * It never writes: a reader inside a repeatable-read transaction cannot lose or fork a marker.
+ */
+export async function resolveArchiveProof(db: SQL, names: readonly string[]): Promise<ArchiveProof> {
+  const proof = EMPTY_PROOF();
+  if (names.length === 0) return proof;
+  const seeded = new Set((await db`SELECT identity FROM gateway_usage_archive_proof_seed WHERE identity = ANY(${[...names]}::text[])` as Array<{ identity: string }>)
+    .map((row) => row.identity));
+  const stored = seeded.size === 0 ? [] : (await db`
+    SELECT identity, session, archived, dirty, ledger_dirty, version FROM gateway_usage_archive_proof
+    WHERE identity = ANY(${[...seeded]}::text[])`) as ProofRow[];
+  const unread = new Map<string, Set<string>>();
+  const want = (identity: string, session: string): void => {
+    unread.set(identity, (unread.get(identity) ?? new Set<string>()).add(session));
+  };
+  const setPair = (identity: string, session: string, archived: boolean): void => {
+    const sessions = proof.pairs.get(identity) ?? new Map<string, boolean>();
+    sessions.set(session, archived);
+    proof.pairs.set(identity, sessions);
+  };
+  // Only a row that a ledger change marked can be a pair that is no longer pending. Check just those, per account.
+  const marked = groupSessions(stored.filter((row) => row.ledger_dirty));
+  const stillPending = new Map<string, Set<string>>();
+  for (const [identity, sessions] of marked) {
+    for (const row of await pendingLedgerPairs(db, [identity])) if (sessions.has(row.session)) stillPending.set(identity, (stillPending.get(identity) ?? new Set<string>()).add(row.session));
   }
-  return createHash("sha256").update(lines.sort().join("\n")).digest("hex");
+  for (const row of stored) {
+    if (row.ledger_dirty && !stillPending.get(row.identity)?.has(row.session)) continue;
+    if (row.dirty || row.archived === null) want(row.identity, row.session);
+    else setPair(row.identity, row.session, row.archived);
+  }
+  const unseeded = names.filter((name) => !seeded.has(name));
+  for (const { identity, session } of await pendingLedgerPairs(db, unseeded)) want(identity, session);
+  for (const [identity, sessions] of unread) {
+    const archived = await archivedCodexSessions(db, identity, sessions);
+    for (const session of sessions) setPair(identity, session, archived.has(session));
+  }
+  return proof;
+}
+
+/** The published account names and proof digest. A ledger that never published has none. */
+async function readProofPublication(db: SQL): Promise<{ names: string[]; digest: string }> {
+  const [row] = (await db`SELECT names, digest FROM gateway_usage_archive_proof_publication WHERE id = 1`) as Array<{ names: string[]; digest: string }>;
+  return { names: row?.names ?? [], digest: row?.digest ?? "" };
+}
+
+/**
+ * Whether the archive proof differs from the one the last complete publication used. It checks the accounts of that publication, aliases
+ * included, so it needs no registry. Proof of other accounts, tools and sessions marks nothing, and clean rows read no archive.
+ */
+async function archiveProofStale(db: SQL): Promise<boolean> {
+  const published = await readProofPublication(db);
+  if (published.names.length === 0) return false;
+  return archiveProofDigest(await resolveArchiveProof(db, published.names)) !== published.digest;
+}
+
+/**
+ * Bring the stored dependency rows of the published accounts up to date, outside any publication transaction. It seeds accounts that
+ * have no rows yet, drops rows that stopped being pending, and rereads the archive only for marked rows. A result is stored only if
+ * no marker arrived since it was read (the version still matches), so a change during the read keeps its row marked.
+ * Failure is safe: readers check marked rows themselves.
+ */
+export async function refreshArchiveProof(sql: SQL, { limit = ARCHIVE_PROOF_REFRESH_LIMIT, statementMs }: { limit?: number; statementMs?: number } = {}): Promise<{ seeded: number; rechecked: number; dropped: number }> {
+  const out = { seeded: 0, rechecked: 0, dropped: 0 };
+  const { names } = await readProofPublication(sql);
+  if (names.length === 0) return out;
+  const seeded = new Set((await sql`SELECT identity FROM gateway_usage_archive_proof_seed WHERE identity = ANY(${[...names]}::text[])` as Array<{ identity: string }>)
+    .map((row) => row.identity));
+  for (const identity of names.filter((name) => !seeded.has(name))) {
+    // Seed in one transaction. A trigger already marks changes made after the migration, so no pair is lost between the scan and the commit.
+    await sql.begin(async (tx) => {
+      if (statementMs !== undefined) await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+      const pairs = await pendingLedgerPairs(tx, [identity]);
+      if (pairs.length > 0) {
+        await tx`INSERT INTO gateway_usage_archive_proof (identity, session)
+          SELECT ${identity}, session FROM unnest(${pairs.map((pair) => pair.session)}::text[]) AS pending(session)
+          ON CONFLICT DO NOTHING`;
+      }
+      await tx`INSERT INTO gateway_usage_archive_proof_seed (identity) VALUES (${identity}) ON CONFLICT DO NOTHING`;
+      out.seeded += pairs.length;
+    });
+  }
+  const open = (await sql`
+    SELECT identity, session, archived, dirty, ledger_dirty, version FROM gateway_usage_archive_proof
+    WHERE identity = ANY(${[...names]}::text[]) AND (dirty OR ledger_dirty)
+    ORDER BY identity, session LIMIT ${limit}`) as ProofRow[];
+  if (open.length === 0) return out;
+  const marked = groupSessions(open.filter((row) => row.ledger_dirty));
+  const stillPending = new Map<string, Set<string>>();
+  for (const [identity, sessions] of marked) {
+    for (const row of await pendingLedgerPairs(sql, [identity])) if (sessions.has(row.session)) stillPending.set(identity, (stillPending.get(identity) ?? new Set<string>()).add(row.session));
+  }
+  const drop = open.filter((row) => row.ledger_dirty && !stillPending.get(row.identity)?.has(row.session));
+  for (const row of drop) {
+    out.dropped += (await sql`DELETE FROM gateway_usage_archive_proof WHERE identity = ${row.identity} AND session = ${row.session} AND version = ${row.version}::bigint RETURNING 1`).length;
+  }
+  const dropped = new Set(drop.map((row) => JSON.stringify([row.identity, row.session])));
+  const read = groupSessions(open.filter((row) => !dropped.has(JSON.stringify([row.identity, row.session]))));
+  for (const [identity, sessions] of read) {
+    const versions = new Map(open.filter((row) => row.identity === identity).map((row) => [row.session, String(row.version)]));
+    const archived = await archivedCodexSessions(sql, identity, sessions);
+    const list = [...sessions];
+    out.rechecked += (await sql`
+      UPDATE gateway_usage_archive_proof d
+      SET archived = u.archived, dirty = false, ledger_dirty = false, checked_at = now()
+      FROM unnest(${list}::text[], ${list.map((session) => versions.get(session)!)}::bigint[], ${list.map((session) => archived.has(session))}::boolean[])
+        AS u(session, version, archived)
+      WHERE d.identity = ${identity} AND d.session = u.session AND d.version = u.version
+      RETURNING 1`).length;
+  }
+  return out;
 }
 
 const hasBedrockHistory = async (tx: SQL): Promise<boolean> => (await tx`
@@ -662,13 +814,6 @@ const hasBedrockHistory = async (tx: SQL): Promise<boolean> => (await tx`
     WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
       AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
   ) AS present`)[0]?.present === true;
-
-/** Read the snapshot inputs. Only a ledger with Bedrock history and pending proof gets a proof suffix on its watermark. */
-async function readProvenInputs(tx: SQL, hasBedrock: boolean) {
-  const inputs = await readInputs(tx);
-  const proof = hasBedrock && inputs.length > 0 ? await archiveProofDigest(tx) : "";
-  return proof ? inputs.map((input) => ({ ...input, watermark: `${input.watermark}+proof:${proof}` })) : inputs;
-}
 
 interface HistoryReconcileOptions {
   getCutoffs: () => Promise<LiveCutoffs>;
@@ -736,7 +881,7 @@ async function pausedCoverage(tx: SQL) {
   if (coverage.snapshotZones !== 1) return { ...coverage, bedrockEvidence: null };
   const bedrock = source.filter(row => canonicalGatewayProvider(row.provider) === "bedrock");
   const names = [...new Set(bedrock.map(row => row.identity))];
-  const unpricedProjectDays = await loadUnpricedProjectDays(tx, source[0]!.zone || "UTC", names);
+  const unpricedProjectDays = await loadUnpricedProjectDays(tx, source[0]!.zone || "UTC", names, await resolveArchiveProof(tx, names));
   // Model costs can be distributed across token days. A fallback model date alone is not day evidence.
   const weightedDays = new Set(bedrock.filter(row => row.source === "host-snapshot-daily-tokens" &&
     row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens > 0)
@@ -784,13 +929,15 @@ async function pausedCoverage(tx: SQL) {
 /** Check the same stored inputs as the publisher. Never read registries or expose their fingerprints. */
 export async function readHistoryPublication(tx: SQL) {
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
-  const inputs = await readProvenInputs(tx, await hasBedrockHistory(tx));
+  const inputs = await readInputs(tx);
   const state = await readState(tx);
+  // The proof covers the accounts of the last publication and applies to every source alike.
+  const proofStale = inputs.length > 0 && await hasBedrockHistory(tx) && await archiveProofStale(tx);
   return {
     paused: typeof control?.paused === "boolean" ? control.paused : null,
     requiredVersion: HISTORICAL_HISTORY_RECONCILE_VERSION,
     snapshotSources: inputs.length,
-    staleSources: inputs.filter(input => stale([input], state)).length,
+    staleSources: inputs.filter(input => proofStale || stale([input], state)).length,
     missingSources: state.filter(row => !inputs.some(input => input.source === row.source)).length,
     ...(control?.paused === true ? { coverage: await pausedCoverage(tx) } : {}),
     // Each source records the same batch count.
@@ -802,14 +949,14 @@ async function reconcileHistoryInTx(
   tx: SQL,
   { getCutoffs, loadBedrockIdentities }: HistoryReconcileOptions,
   archive?: ArchiveRepair,
-): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
+): Promise<{ inserted: number; minTs: string | null; skipped: boolean; published?: boolean }> {
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
   if (control?.paused) {
     if (archive) throw new ArchiveRepairDeferred("host-history publication is paused");
     return EMPTY_RECONCILE;
   }
   const hasBedrock = await hasBedrockHistory(tx);
-  const inputs = await readProvenInputs(tx, hasBedrock);
+  const inputs = await readInputs(tx);
   if (inputs.length === 0) {
     if (archive) throw new ArchiveRepairDeferred("host-history snapshots are unavailable");
     return EMPTY_RECONCILE;
@@ -835,7 +982,7 @@ async function reconcileHistoryInTx(
     return legacyOriginUnknown && isLegacyBedrockFingerprint(previous) ? previous : fingerprint || previous;
   };
   const registryChanged = inputs.some((r) => fingerprintFor(r.source) !== (previousFingerprints.get(r.source) ?? ""));
-  if (!archive && !stale(inputs, current) && !registryChanged) return EMPTY_RECONCILE;
+  if (!archive && !stale(inputs, current) && !registryChanged && !(hasBedrock && await archiveProofStale(tx))) return EMPTY_RECONCILE;
   const mapped = await readLatestHistory(tx);
   const zones = new Set(mapped.map((r) => r.zone || "UTC"));
   if (zones.size !== 1) throw new Error("host-history reconciliation needs one snapshot time zone");
@@ -847,7 +994,9 @@ async function reconcileHistoryInTx(
     ...bedrockHistory.map((row) => row.identity),
     ...bedrockIdentities.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
   ]);
-  const unpricedProjectDays = await loadUnpricedProjectDays(tx, historyZone, [...bedrockNames]);
+  const proofNames = [...bedrockNames].sort();
+  const archiveProof = await resolveArchiveProof(tx, proofNames);
+  const unpricedProjectDays = await loadUnpricedProjectDays(tx, historyZone, proofNames, archiveProof);
 
   const { identities: liveCutoffs, pools: poolLiveCutoffs } = await getCutoffs();
   const liveFirstDayByKey = new Map<string, string>();
@@ -890,7 +1039,18 @@ async function reconcileHistoryInTx(
         blocked_accounts = EXCLUDED.blocked_accounts,
         updated_at = now()`;
   }
-  return { inserted, minTs, skipped: false };
+  // Record the proof only for a complete publication, so a blocked one stays stale and retries with the same evidence.
+  if (blockedAccounts === 0) {
+    await tx`
+      INSERT INTO gateway_usage_archive_proof_publication (id, names, digest, published_at)
+      VALUES (1, ${proofNames}::text[], ${archiveProofDigest(archiveProof)}, now())
+      ON CONFLICT (id) DO UPDATE SET names = EXCLUDED.names, digest = EXCLUDED.digest, published_at = EXCLUDED.published_at`;
+  }
+  // The stored rows lacked pairs that the ledger named. Seed those accounts again so the next read finds them.
+  if (archiveProof.missing.size > 0) {
+    await tx`DELETE FROM gateway_usage_archive_proof_seed WHERE identity = ANY(${[...archiveProof.missing]}::text[])`;
+  }
+  return { inserted, minTs, skipped: false, published: true };
 }
 
 async function reconcileHistoryPass(
@@ -900,7 +1060,17 @@ async function reconcileHistoryPass(
   lockMs: number,
   loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"],
 ): Promise<{ inserted: number; minTs: string | null; skipped: boolean }> {
-  return sql.begin(async (tx) => {
+  // The proof rows are filled outside the publication transaction and never block it. Readers check any row left marked.
+  const warmProof = async (): Promise<void> => {
+    try {
+      const [control] = await sql`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
+      if (!control?.paused) await refreshArchiveProof(sql, { statementMs });
+    } catch (error) {
+      console.warn(`historical ingest: archive proof refresh failed: ${error instanceof Error ? error.name : "error"}`);
+    }
+  };
+  await warmProof();
+  const result = await sql.begin(async (tx): Promise<{ inserted: number; minTs: string | null; skipped: boolean; published?: boolean }> => {
     await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
     await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
@@ -909,6 +1079,9 @@ async function reconcileHistoryPass(
     if (!lock?.got) return { ...EMPTY_RECONCILE, skipped: true };
     return reconcileHistoryInTx(tx, { getCutoffs: () => getCutoffs(tx), loadBedrockIdentities });
   });
+  // A publication names new accounts and pairs. Store their proof now so that the next tick starts clean.
+  if (result.published) await warmProof();
+  return result;
 }
 
 type ArchiveKind = "session" | "transcript";

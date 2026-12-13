@@ -9,6 +9,7 @@ import {
   ingestHistoricalUsageBatch,
   insertEventsInTx,
   loadUnpricedProjectDays,
+  refreshArchiveProof,
   readHistoricalBedrockIdentities,
   type HistoricalIngestOptions,
 } from "../../src/gateway/historical-ingest-pg.ts";
@@ -24,6 +25,7 @@ import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
 import { authoriseHistoricalWriter, rollbackHistoricalRepair } from "../../src/gateway/historical-ledger-pg.ts";
 import { type UsageHistoryRow } from "../../src/gateway/types.ts";
 import { PROJECT_RECOVERY_VERSION, recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
+import { SAFE_SESSION_SQL, sessionFromHistoricalKey } from "../../src/gateway/project-recovery.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -114,6 +116,7 @@ if (!url && process.env.CI && !optOut) {
         "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows",
         "gateway_usage_project_recovery_row_history", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
         "ais_transcript_file", "ais_transcript_part", "ais_session_file", "ais_session_part", "ais_session_path",
+        "gateway_usage_archive_proof", "gateway_usage_archive_proof_seed", "gateway_usage_archive_proof_publication",
       ];
       const triggers = (await db`
         SELECT c.relname AS table_name, pg_get_triggerdef(t.oid) AS ddl
@@ -499,62 +502,386 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  // Bedrock archive proof: stored dependency rows, targeted markers and the published digest.
+  const proofSession = "fixture-session";
+  const archiveFile = (db: SQL, kind: string, identity: string | null, ref: string, root = "fixture-root") => db`
+    INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, head_sha256)
+    VALUES ('fixture-node', ${root}, ${ref + ".jsonl"}, ${kind}, 'fixture', ${identity}, ${ref}, 'fixture-head')`;
+  const archiveTranscript = (db: SQL, identity: string, ref: string) => db`
+    INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path)
+    VALUES ('fixture-node', 'codex', ${identity}, '_', ${ref}, ${ref + ".jsonl"})`;
+  const proofRows = (db: SQL) => db`
+    SELECT identity, session, archived, dirty, ledger_dirty FROM gateway_usage_archive_proof ORDER BY identity, session` as Promise<Array<{
+    identity: string; session: string; archived: boolean | null; dirty: boolean; ledger_dirty: boolean }>>;
+  const published = async (db: SQL) => (await db`SELECT names, digest FROM gateway_usage_archive_proof_publication WHERE id = 1`)[0] as
+    { names: string[]; digest: string } | undefined;
+  const staleSources = async (db: SQL) => (await readProjectsDiagnostics(db)).historyPublication?.staleSources;
+  /** The stored watermark of the snapshot inputs, computed the way the legacy reconciler did. It never carries a proof suffix. */
+  const legacyWatermarks = async (db: SQL) => (await db`
+    WITH latest AS (SELECT source, max(generation) AS generation FROM gateway_usage_history
+      WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models') GROUP BY source)
+    SELECT l.source, md5(string_agg(extract(epoch FROM h.imported_at)::text, ',' ORDER BY h.provider, h.identity, h.day, h.model)) AS watermark
+    FROM latest l JOIN gateway_usage_history h USING (source, generation) GROUP BY l.source ORDER BY l.source`) as Array<{ source: string; watermark: string }>;
+  const storedWatermarks = async (db: SQL) => (await db`
+    SELECT source, input_watermark AS watermark FROM gateway_usage_historical_history_state ORDER BY source`) as Array<{ source: string; watermark: string }>;
+  const addPendingSession = async (db: SQL, identity = archiveAlias, ref = proofSession) => db.begin(async tx => {
+    await authoriseHistoricalWriter(tx);
+    return insertEventsInTx(tx, [{ ...codexAliasEvidence(), identity, historicalKey: `tr:codex:${identity}:${ref}:0`, sessionKey: null }]);
+  });
+  const addBedrockHistory = (db: SQL, identity = archiveAlias) => db`
+    INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+    VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${identity}, ${bedrockDay}, 100, 5, 'UTC')`;
+  const blankShare = { historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}:`, project: null, input_tokens: "100", est_cost_usd: 5 };
+  const namedShare = { ...blankShare, historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}::p:${archiveProject}`, project: archiveProject };
+  /** Record every statement. `after` runs once, right after the first statement that contains the given text. */
+  const recorded = (db: SQL, log: string[], after?: { text: string; run: () => Promise<unknown> }): SQL => {
+    let pending = after;
+    const note = (text: string, run: () => Promise<unknown>): Promise<unknown> => {
+      log.push(text);
+      const result = run();
+      if (pending && text.includes(pending.text)) {
+        const hook = pending;
+        pending = undefined;
+        return result.then(async value => { await hook.run(); return value; });
+      }
+      return result;
+    };
+    const wrap = (target: any): any => new Proxy(target, {
+      apply: (fn, self, args) => Array.isArray(args[0]) && "raw" in args[0]
+        ? note((args[0] as string[]).join("?"), () => Reflect.apply(fn, self, args))
+        : Reflect.apply(fn, self, args),
+      get: (fn, prop) => {
+        if (prop === "begin") return (...args: any[]) => fn.begin(...args.slice(0, -1), (tx: any) => args.at(-1)(wrap(tx)));
+        if (prop === "unsafe") return (text: string, ...rest: unknown[]) => note(text, () => fn.unsafe(text, ...rest));
+        const value = fn[prop];
+        return typeof value === "function" ? value.bind(fn) : value;
+      },
+    });
+    return wrap(db) as SQL;
+  };
+  const archiveReads = (log: string[]) => log.filter(text => /session_ref = ANY|session_id = ANY/.test(text));
+  const ledgerScans = (log: string[]) => log.filter(text => /SELECT DISTINCT identity, /.test(text));
+
   test("archive proof arrival and withdrawal make the publication stale and reconcile idempotently", async () => {
     await withIngestTables(async db => {
-      await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
-        VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${archiveAlias}, ${bedrockDay}, 100, 5, 'UTC')`;
-      await db.begin(async tx => {
-        await authoriseHistoricalWriter(tx);
-        return insertEventsInTx(tx, [{ ...codexAliasEvidence(), historicalKey: `tr:codex:${archiveAlias}:fixture-session:0`, sessionKey: null }]);
-      });
-      const stale = async () => (await readProjectsDiagnostics(db)).historyPublication?.staleSources;
+      await addBedrockHistory(db);
+      await addPendingSession(db);
       const ledgerBalance = async () => (await db`
         SELECT sum(input_tokens)::int AS tokens, sum(est_cost_usd)::float8 AS cost
         FROM gateway_usage WHERE historical_active AND provider = 'bedrock'`)[0];
-      const file = (kind: string, identity: string, ref: string) => db`
-        INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, head_sha256)
-        VALUES ('fixture-node', 'fixture-root', ${ref + ".jsonl"}, ${kind}, 'fixture', ${identity}, ${ref}, 'fixture-head')`;
-      const blank = { historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}:`, project: null, input_tokens: "100", est_cost_usd: 5 };
-      const named = { ...blank, historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}::p:${archiveProject}`, project: archiveProject };
+      const ledger = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' AND historical_key LIKE 'tr:%'`;
 
+      // The insert trigger records the pending pair at once. Nothing is checked yet.
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: null, dirty: true, ledger_dirty: false }]);
       // Without proof the pending session keeps the blank share. The first pass records that state as current.
-      expect(await stale()).toBe(1);
+      expect(await staleSources(db)).toBe(1);
       await ingestHistoricalUsageBatch(db);
-      expect(await bedrockRows(db)).toEqual([blank]);
-      expect(await stale()).toBe(0);
-      const settled = await watermark(db);
+      expect(await bedrockRows(db)).toEqual([blankShare]);
+      expect(await staleSources(db)).toBe(0);
+      const settled = await published(db);
+      expect(settled).toMatchObject({ names: [archiveAlias] });
+      // The legacy watermark of every source is exactly the snapshot watermark: no proof suffix, no new byte.
+      expect(await storedWatermarks(db)).toEqual(await legacyWatermarks(db));
+      const settledState = await watermark(db);
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
-      expect(await watermark(db)).toEqual(settled);
+      expect(await watermark(db)).toEqual(settledState);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: false, dirty: false, ledger_dirty: false }]);
 
-      // Archive rows for another account, another tool or another session cannot change the proof.
-      await file("codex", "other-account", "fixture-session");
-      await file("claude", archiveAlias, "fixture-session");
-      await file("codex", archiveAlias, "unrelated-session");
-      expect(await stale()).toBe(0);
+      // Archive rows for another account, another tool or another session mark nothing and cannot change the proof.
+      await archiveFile(db, "codex", "other-account", proofSession);
+      await archiveFile(db, "claude", archiveAlias, proofSession);
+      await archiveFile(db, "codex", archiveAlias, "unrelated-session");
+      await archiveTranscript(db, "other-account", proofSession);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: false, dirty: false, ledger_dirty: false }]);
+      expect(await staleSources(db)).toBe(0);
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
 
       // Proof arrives with no ledger or snapshot change: the archive record of this session now belongs to this account.
-      const ledger = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' AND historical_key LIKE 'tr:%'`;
-      await db`UPDATE ais_session_file SET identity = ${archiveAlias} WHERE kind = 'codex' AND session_ref = 'fixture-session'`;
-      expect(await stale()).toBe(1);
+      await db`UPDATE ais_session_file SET identity = ${archiveAlias} WHERE kind = 'codex' AND session_ref = ${proofSession}`;
+      expect((await proofRows(db))[0]).toMatchObject({ dirty: true });
+      expect(await staleSources(db)).toBe(1);
       await ingestHistoricalUsageBatch(db);
-      expect(await bedrockRows(db)).toEqual([named]);
-      expect(await stale()).toBe(0);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      expect(await staleSources(db)).toBe(0);
       expect(await ledgerBalance()).toEqual({ tokens: 100, cost: 5 });
-      const proven = await watermark(db);
+      const proven = await published(db);
+      expect(proven?.digest).not.toEqual(settled?.digest);
+      expect(await storedWatermarks(db)).toEqual(await legacyWatermarks(db));
       expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
-      expect(await watermark(db)).toEqual(proven);
-      expect(proven).not.toEqual(settled);
+      expect(await published(db)).toEqual(proven);
 
-      // Proof is withdrawn: the share returns to blank and the originals stay intact.
-      await db`DELETE FROM ais_session_file WHERE kind = 'codex' AND identity = ${archiveAlias} AND session_ref = 'fixture-session'`;
-      expect(await stale()).toBe(1);
+      // Proof is withdrawn: the share returns to blank, the digest returns to its first value and the originals stay intact.
+      await db`DELETE FROM ais_session_file WHERE kind = 'codex' AND identity = ${archiveAlias} AND session_ref = ${proofSession}`;
+      expect(await staleSources(db)).toBe(1);
       await ingestHistoricalUsageBatch(db);
-      expect(await bedrockRows(db)).toEqual([blank]);
-      expect(await stale()).toBe(0);
+      expect(await bedrockRows(db)).toEqual([blankShare]);
+      expect(await staleSources(db)).toBe(0);
+      expect(await published(db)).toEqual(settled);
+      expect(await storedWatermarks(db)).toEqual(await legacyWatermarks(db));
       expect(await ledgerBalance()).toEqual({ tokens: 100, cost: 5 });
       expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' AND historical_key LIKE 'tr:%'`).toEqual(ledger);
       expect(await db`SELECT count(*)::int AS n FROM gateway_usage WHERE provider = 'bedrock' AND NOT historical_active`).not.toEqual([{ n: 0 }]);
+    });
+  });
+
+  test("an idle publication tick reads no archive row and scans no ledger row", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await archiveFile(db, "codex", archiveAlias, proofSession);
+      await ingestHistoricalUsageBatch(db);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+
+      const idle: string[] = [];
+      expect((await ingestHistoricalUsageBatch(recorded(db, idle))).historyEventsInserted).toBe(0);
+      expect(idle.length).toBeGreaterThan(0);
+      expect(archiveReads(idle)).toEqual([]);
+      expect(ledgerScans(idle)).toEqual([]);
+      const diagnostics: string[] = [];
+      expect((await readProjectsDiagnostics(recorded(db, diagnostics))).historyPublication?.staleSources).toBe(0);
+      expect(archiveReads(diagnostics)).toEqual([]);
+      expect(ledgerScans(diagnostics)).toEqual([]);
+
+      // Evidence that no dependency names marks nothing, so a tick after it is still idle.
+      await archiveFile(db, "codex", archiveAlias, "unrelated-session");
+      await archiveTranscript(db, "other-account", proofSession);
+      await archiveTranscript(db, archiveAlias, "another-session");
+      const afterUnrelated: string[] = [];
+      expect((await ingestHistoricalUsageBatch(recorded(db, afterUnrelated))).historyEventsInserted).toBe(0);
+      expect(archiveReads(afterUnrelated)).toEqual([]);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: true, dirty: false, ledger_dirty: false }]);
+      expect(await ingestHistoricalUsageBatch(db)).toMatchObject({ historyEventsInserted: 0 });
+
+      // A path row never changes the proof of a session, so it marks nothing either.
+      await db`INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+        SELECT id, 'fixture-node', 'second-root', 'copy.jsonl', 'fixture' FROM ais_session_file WHERE session_ref = ${proofSession} AND identity = ${archiveAlias}`;
+      expect((await proofRows(db))[0]).toMatchObject({ dirty: false });
+    });
+  });
+
+  test("only a marked pair is read again, and unrelated evidence of the same session republishes nothing", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await addPendingSession(db, archiveAlias, "fixture-second-session");
+      await ingestHistoricalUsageBatch(db);
+      const settled = await published(db);
+      const state = await watermark(db);
+
+      // A file with no account of its own could belong to any account, so it marks the pairs of its session only.
+      await archiveFile(db, "codex", null, proofSession, "fixture-root/other-account");
+      expect((await proofRows(db)).map(row => [row.session, row.dirty])).toEqual([["fixture-second-session", false], [proofSession, true]]);
+      const log: string[] = [];
+      expect((await ingestHistoricalUsageBatch(recorded(db, log))).historyEventsInserted).toBe(0);
+      // One batched archive read (session files, then transcripts), for the one marked pair. The file belongs to another account,
+      // so the digest stays and nothing publishes.
+      expect(archiveReads(log)).toHaveLength(2);
+      expect(log.filter(text => /UPDATE gateway_usage_archive_proof /.test(text))).toHaveLength(1);
+      expect(await published(db)).toEqual(settled);
+      expect(await watermark(db)).toEqual(state);
+      expect(await proofRows(db)).toEqual([
+        { identity: archiveAlias, session: "fixture-second-session", archived: false, dirty: false, ledger_dirty: false },
+        { identity: archiveAlias, session: proofSession, archived: false, dirty: false, ledger_dirty: false },
+      ]);
+    });
+  });
+
+  test("an archive record derived from its path, and a transcript, prove the session and can be withdrawn", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([blankShare]);
+      const settled = await published(db);
+
+      // The column is empty in production: the account comes from the place of the file.
+      await archiveFile(db, "codex", null, proofSession, `fixture-root/${archiveAlias}`);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      // Moving the file to another account's place withdraws the proof, with no change to the account column.
+      await db`UPDATE ais_session_file SET root = 'fixture-root/other-account' WHERE session_ref = ${proofSession}`;
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoryAndExpect(db, blankShare, settled);
+
+      await archiveTranscript(db, archiveAlias, proofSession);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      await db`DELETE FROM ais_transcript_file WHERE tool = 'codex' AND session_id = ${proofSession}`;
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoryAndExpect(db, blankShare, settled);
+    });
+  });
+  const ingestHistoryAndExpect = async (db: SQL, share: typeof blankShare, digest: { names: string[]; digest: string } | undefined) => {
+    await ingestHistoricalUsageBatch(db);
+    expect(await bedrockRows(db)).toEqual([share]);
+    expect(await published(db)).toEqual(digest);
+    expect(await staleSources(db)).toBe(0);
+  };
+
+  test("the proof follows the aliases of the publication and ignores accounts that are not Bedrock names", async () => {
+    await withIngestTables(async db => {
+      await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${historyIdentity}, ${bedrockDay}, 100, 5, 'UTC')`;
+      await addPendingSession(db);
+      await addPendingSession(db, "unrelated-account");
+      const opts = { loadBedrockIdentities: () => readTestRegistries([registryFile("Bedrock", historyIdentity, [archiveAlias]), registryFile("Codex")]) };
+      await ingestHistoricalUsageBatch(db, opts);
+      // The alias is a Bedrock name of this publication. The other Codex account is not, and its pair is neither read nor published.
+      expect(await published(db)).toMatchObject({ names: [archiveAlias, historyIdentity].sort() });
+      expect(await proofRows(db)).toEqual([
+        { identity: archiveAlias, session: proofSession, archived: false, dirty: false, ledger_dirty: false },
+        { identity: "unrelated-account", session: proofSession, archived: null, dirty: true, ledger_dirty: false },
+      ]);
+      const settled = await published(db);
+
+      await archiveTranscript(db, "unrelated-account", proofSession);
+      const quiet: string[] = [];
+      expect((await ingestHistoricalUsageBatch(recorded(db, quiet), opts)).historyEventsInserted).toBe(0);
+      expect(archiveReads(quiet)).toEqual([]);
+      expect(await published(db)).toEqual(settled);
+
+      // Proof for the alias changes the publication even though the diagnostics never read a registry.
+      await archiveFile(db, "codex", archiveAlias, proofSession);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db, opts);
+      expect(await staleSources(db)).toBe(0);
+      expect((await ingestHistoricalUsageBatch(db, opts)).historyEventsInserted).toBe(0);
+      expect((await published(db))?.digest).not.toEqual(settled?.digest);
+    });
+  });
+
+  test("a ledger that has no stored rows yet reads its pending pairs once, then keeps them", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      // A ledger from before the migration has no rows and no seed.
+      await db`DELETE FROM gateway_usage_archive_proof`;
+      await db`DELETE FROM gateway_usage_archive_proof_seed`;
+      const settled = await published(db);
+
+      // Without rows the marker has nothing to mark. The unseeded account is read from the ledger, so the change is still found.
+      await archiveFile(db, "codex", archiveAlias, proofSession);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: true, dirty: false, ledger_dirty: false }]);
+      expect<unknown>(await db`SELECT identity FROM gateway_usage_archive_proof_seed`).toEqual([{ identity: archiveAlias }]);
+      expect((await published(db))?.digest).not.toEqual(settled?.digest);
+      const idle: string[] = [];
+      expect((await ingestHistoricalUsageBatch(recorded(db, idle))).historyEventsInserted).toBe(0);
+      expect(archiveReads(idle)).toEqual([]);
+
+      // A pair the rows lack is read from the ledger, published, and the account is seeded again.
+      await db`DELETE FROM gateway_usage_archive_proof`;
+      await archiveFile(db, "codex", archiveAlias, "second-fixture-session");
+      await db.begin(async tx => {
+        await authoriseHistoricalWriter(tx);
+        return insertEventsInTx(tx, [{ ...codexAliasEvidence(), historicalKey: `tr:codex:${archiveAlias}:second-fixture-session:0`, sessionKey: null }]);
+      });
+      await db`DELETE FROM gateway_usage_archive_proof`;
+      await db`UPDATE ais_session_file SET root = 'moved-root' WHERE session_ref = ${proofSession}`;
+      await ingestHistoricalUsageBatch(db);
+      expect(await staleSources(db)).toBe(0);
+      expect<unknown>(await db`SELECT identity FROM gateway_usage_archive_proof_seed`).toEqual([{ identity: archiveAlias }]);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+      expect((await proofRows(db)).map(row => row.session)).toEqual(["fixture-session", "second-fixture-session"]);
+      expect(await staleSources(db)).toBe(0);
+    });
+  });
+
+  test("a pair that is no longer pending leaves the proof once", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      const settled = await published(db);
+      // Another process gives the row its own session reference.
+      await db`UPDATE gateway_usage SET session_key = ${proofSession} WHERE historical_key LIKE 'tr:codex:%'`;
+      expect((await proofRows(db))[0]).toMatchObject({ ledger_dirty: true });
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await proofRows(db)).toEqual([]);
+      expect(await staleSources(db)).toBe(0);
+      expect((await published(db))?.digest).not.toEqual(settled?.digest);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+    });
+  });
+
+  test("a change that arrives while a pair is read keeps the pair marked", async () => {
+    await withIngestTables(async (db, other) => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      await archiveFile(db, "codex", archiveAlias, "unrelated-session");
+      await db`UPDATE gateway_usage_archive_proof SET dirty = true`;
+      // The proof arrives on another connection after the refresh read the archive and before it stored the result.
+      const result = await refreshArchiveProof(recorded(db, [], {
+        text: "FROM ais_session_file f WHERE f.kind", run: () => archiveFile(other, "codex", archiveAlias, proofSession),
+      }));
+      expect(result.rechecked).toBe(0);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: false, dirty: true, ledger_dirty: false }]);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: true, dirty: false, ledger_dirty: false }]);
+    });
+  });
+
+  test("a paused publication changes no state and a blocked one keeps the last complete proof", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      const settled = await published(db);
+      const state = await watermark(db);
+      await db`UPDATE gateway_usage_history_repair_control SET paused = true WHERE id = 1`;
+      await archiveFile(db, "codex", archiveAlias, proofSession);
+      const log: string[] = [];
+      expect((await ingestHistoricalUsageBatch(recorded(db, log))).historyEventsInserted).toBe(0);
+      // A paused publication neither refreshes the stored rows nor publishes.
+      expect(log.filter(text => /gateway_usage_archive_proof/.test(text))).toEqual([]);
+      expect(await watermark(db)).toEqual(state);
+      expect(await published(db)).toEqual(settled);
+      expect((await proofRows(db))[0]).toMatchObject({ dirty: true });
+      expect(await readProjectsDiagnostics(db)).toMatchObject({ historyPublication: { paused: true, staleSources: 1 } });
+      await db`UPDATE gateway_usage_history_repair_control SET paused = false WHERE id = 1`;
+
+      // A hand edit of the published share blocks the account. The publication fails and the stored proof stays on its last digest.
+      await db`UPDATE gateway_usage SET project = 'fixture-org/manual-host' WHERE provider = 'bedrock' AND historical_active`;
+      await ingestHistoricalUsageBatch(db);
+      expect((await db`SELECT blocked_accounts FROM gateway_usage_historical_history_state`)[0]?.blocked_accounts).toBeGreaterThan(0);
+      expect(await published(db)).toEqual(settled);
+      expect(await staleSources(db)).toBe(1);
+      expect((await db`SELECT project FROM gateway_usage WHERE provider = 'bedrock' AND historical_active`)[0]?.project).toBe("fixture-org/manual-host");
+    });
+  });
+
+  test("the SQL pending-session rule equals the TypeScript key proof", async () => {
+    await withIngestTables(async db => {
+      const cases: Array<[string, string, string | null, string | null, boolean]> = [
+        ["codex:acct:session-000001:1", "acct", null, "fixture-org/repo", true],
+        ["codex:acct:session-000001:1", "acct", "  ", "fixture-org/repo", true],
+        ["codex:acct:session-000001:1", "acct", "session-000001", "fixture-org/repo", false],
+        ["codex:acct:session-000001:1", "acct", null, "  ", false],
+        ["codex:acct:session-000001:1", "acct", null, null, false],
+        ["codex:acct:short:1", "acct", null, "fixture-org/repo", false],
+        ["codex:acct:session-000001", "acct", null, "fixture-org/repo", false],
+        ["codex:other:session-000001:1", "acct", null, "fixture-org/repo", false],
+        ["codex:acct:-bad-session:1", "acct", null, "fixture-org/repo", false],
+      ];
+      for (const [key, identity, sessionKey, project, pending] of cases) {
+        const expected = pending ? sessionFromHistoricalKey("codex", identity, `tr:${key}`) : null;
+        const [row] = await db`SELECT gateway_usage_archive_proof_session(true, ${identity}, ${"tr:" + key}, ${sessionKey}, ${project}, 0) AS session`;
+        expect(row?.session ?? null).toBe(expected);
+        if (pending) expect(expected).not.toBeNull();
+      }
+      expect((await db`SELECT gateway_usage_archive_proof_session(false, 'acct', 'tr:codex:acct:session-000001:1', null, 'x/y', 0) AS session`)[0]?.session).toBeNull();
+      expect((await db`SELECT gateway_usage_archive_proof_session(true, 'acct', 'tr:codex:acct:session-000001:1', null, 'x/y', 0.5) AS session`)[0]?.session).toBeNull();
+      expect(await Bun.file(new URL("../../src/gateway/migrations/0083_historical_archive_proof.sql", import.meta.url)).text()).toContain(SAFE_SESSION_SQL);
     });
   });
 

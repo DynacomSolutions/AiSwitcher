@@ -3160,8 +3160,17 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   A conflicting Codex owner blocks the Bedrock alias group.
   A missing Codex session reference requires a matching Codex archive record for the same account and session.
   Without that proof, the tokens stay in the blank Bedrock share. The original ledger label stays intact.
-  Publication state and diagnostics add a digest of that proof (account, session, archive present) to the input watermark when such rows exist.
-  Proof that arrives or leaves marks the host history stale. Other archive rows never do.
+  Proof state is separate from the input watermark. `input_watermark` stays byte identical to the snapshot watermark (no proof suffix), so the reconcile version and the watermark do not change when an older and a newer pod run together.
+  Migration `0083` adds three tables. `gateway_usage_archive_proof` has one dependency row for each (account, session) pair that a pending ledger row names: `archived`, `dirty`, `ledger_dirty` and a `version` counter.
+  `gateway_usage_archive_proof_seed` lists the accounts whose pending pairs one scan has stored. `gateway_usage_archive_proof_publication` holds the account names (aliases included) and the proof digest of the last complete publication.
+  Triggers keep the rows current. A pending ledger row adds its pair. A ledger row that stops being pending, or is deleted, sets `ledger_dirty`.
+  A Codex session file or transcript that is inserted, deleted or changed in `kind`, session, account or place marks only the pairs of its session (the pairs of its account, when it names one). A path row never marks anything.
+  A reader rechecks only marked pairs, and only for the published account names. It drops a `ledger_dirty` pair that is no longer pending, and it stores a result only when the `version` is the one it saw before it read, so a change during the read stays marked.
+  Stale means that the digest of the current proof differs from the published digest. Evidence of another account, tool or session marks nothing and never republishes. An idle tick reads no archive row and no ledger row.
+  A blocked or paused publication keeps the last complete digest, so it retries with the same evidence. A pause also stops the refresh.
+  An account that is not seeded (for example a ledger from before `0083`) reads its pending pairs from the ledger until the refresh seeds it. If the stored rows lack a pair that the ledger names, the publisher seeds that account again.
+  The refresh runs before and after a publication, outside its transaction, and a failure only logs a warning. It checks at most 1000 marked pairs a tick. Readers check the rest themselves.
+  The triggers add a small cost to each insert, update or delete of a pending Codex transcript ledger row and to each change of a Codex session file or transcript that names a dependent session. `TRUNCATE` marks nothing: reseed the account (delete its seed row) after such a bulk change.
   Evidence for an identity and day can match one host-history identity. The 5% token tolerance still applies.
   Reconcile version 14 records changes to the host projection in one transaction. See "Historical ledger revisions".
   Both archive importers count raw UTF-8 bytes per JSONL record. Migration `0072` records oversized lines as `partial` with their count and attempted limit.
