@@ -1292,10 +1292,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if ((geminiRequiresAntigravity || poolRoute !== undefined) && app.target.kind === "pool" && deps.creds.geminiRouteOf) {
     const basePoolMembers = deps.poolMembers.bind(deps);
     const routeOf = deps.creds.geminiRouteOf.bind(deps.creds);
-    const keep = (route: string | undefined): boolean => {
-      if (poolRoute !== undefined && route !== poolRoute) return false;
-      return !(geminiRequiresAntigravity && route === "google-ai-plan");
-    };
+    // A route pool keeps its own members for every request: on the Ultra pool, a request that route cannot serve (a large streamed
+    // body, countTokens, another model) gets the provider's clear 501 from its member (providers/gemini.ts), never an empty pool.
+    const keep = (route: string | undefined): boolean =>
+      poolRoute !== undefined ? route === poolRoute : !(geminiRequiresAntigravity && route === "google-ai-plan");
     deps = {
       ...deps,
       poolMembers: async (provider: GatewayProvider): Promise<string[]> => {

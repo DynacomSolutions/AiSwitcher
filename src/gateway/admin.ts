@@ -439,14 +439,16 @@ export function createAdminApp(deps: AdminDeps): Hono {
   const read = deps.readStore ?? store;
   const hono = new Hono();
   /**
-   * The login route a gemini app serves, for the T3 instance plan (`route`): a pool app's own route, or the route of a pin's login.
-   * Other providers, a route-less pool and a login the gateway cannot read give nothing. Read-only: never refreshes a login.
+   * The login route a gemini app serves, for the T3 instance plan (`route`): a pool app's own route, or the route of a pin's login
+   * (`unknown` when the gateway cannot read it). Other providers and a route-less pool give nothing. Read-only: never refreshes a login.
    */
-  const geminiRouteField = async (a: GatewayApp): Promise<{ route?: GeminiPoolRoute }> => {
+  const geminiRouteField = async (a: GatewayApp): Promise<{ route?: GeminiPoolRoute | "unknown" }> => {
     if (a.provider !== "gemini") return {};
     if (a.target.kind === "pool") return a.target.route !== undefined ? { route: a.target.route } : {};
-    const route = await deps.geminiRouteOf?.(a.target.identity).catch(() => undefined);
-    return route !== undefined ? { route } : {};
+    if (!deps.geminiRouteOf) return {};
+    // An unreadable route is listed as `unknown`: the T3 plan then keeps the pin's entry as it is (plan.ts, `heldInstanceIds`).
+    const route = await deps.geminiRouteOf(a.target.identity).catch(() => undefined);
+    return { route: route ?? "unknown" };
   };
   const err = (status: 400 | 401 | 404 | 409 | 410 | 422 | 429 | 500 | 503 | 504, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "5" } } : {}) });
 

@@ -6,7 +6,7 @@ import { AGY_DISABLED_DETAIL, AGY_DISABLED_REASON, AGY_PASSTHROUGH_GATE, AGY_NAT
 import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileEdit } from "./file-transaction.ts";
 import { instancesToken } from "../../gateway/instances-token.ts";
-import { planT3Instances, type GatewayApp } from "./plan.ts";
+import { appRoute, planT3Instances, type GatewayApp } from "./plan.ts";
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
 import { syncLockedT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
 
@@ -129,7 +129,7 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
   }
   if ((opts.check && opts.tokenDir) || (opts.flavour === "pod" && !opts.tokenDir)) {
     // Only agy (Antigravity) apps need the mounted token. A Google AI Ultra app runs OpenCode, which takes its token like Basalt.
-    const geminiApps = new Set(apps.filter((app) => app.provider === "gemini" && app.route !== "google-ai-plan").map((app) => app.name));
+    const geminiApps = new Set(apps.filter((app) => app.provider === "gemini" && appRoute(app) !== "google-ai-plan").map((app) => app.name));
     if (geminiApps.size) {
       // The pod adapter reads the mounted token. A fetched token alone cannot make a Gemini replacement launchable.
       const lookup = out.tokenFor ?? ((name: string) => readSecretsKey(appTokenKey(name), secretsPath));

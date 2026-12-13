@@ -150,6 +150,15 @@ describe("ensureGatewayApps", () => {
     expect(puts).toEqual([]);
   });
 
+  test("with no live Antigravity login, the old route-less agents-gemini still gets its route, and no app is created for it", async () => {
+    apps = [existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, tokens: [] })];
+    const r = await ensurer({ gemini: { pins: ["ultra"], pool: true, routes: { ultra: "google-ai-plan" } } }).run();
+    expect(r.failed).toEqual([]);
+    expect(apps.find((a) => a.name === "agents-gemini")!.target).toEqual({ kind: "pool", route: "antigravity" });
+    expect(r.existing).toEqual([]);
+    expect(r.created.map((c) => c.name)).toEqual(["agents-gemini-opencode", "t3-gemini-ultra"]);
+  });
+
   test("gemini with only Ultra logins gets only the OpenCode pool app", async () => {
     const r = await ensurer({ gemini: { pins: ["ultra"], pool: true, routes: { ultra: "google-ai-plan" } } }).run();
     expect(r.created.map((c) => c.name)).toEqual(["agents-gemini-opencode", "t3-gemini-ultra"]);

@@ -28,7 +28,7 @@ export interface GatewayApp {
   provider: string;
   /** The API style of the app: `anthropic`, `openai`, or `gemini`. */
   style: string;
-  target: { kind: "pool" | "pin"; identity?: string; provider?: string };
+  target: { kind: "pool" | "pin"; identity?: string; provider?: string; route?: string };
   state: string;
   /** Optional model allowlist configured on the gateway app. */
   models?: readonly string[];
@@ -130,6 +130,14 @@ export const GEMINI_OPENCODE_SUFFIX = "-opencode";
 const GEMINI_OPENCODE_KINDS: readonly InstanceKindSpec[] = [{ kind: "opencode-gemini", suffix: GEMINI_OPENCODE_SUFFIX, driver: "acpRegistry" }];
 /** The gateway login route of Google AI Ultra (`GeminiPoolRoute`). */
 const GEMINI_ULTRA_ROUTE = "google-ai-plan";
+/**
+ * The listed `route` of a gemini pin whose login route the gateway could not read. The plan makes no instance for it and keeps the
+ * entries it has (`heldInstanceIds`), so a read failure never flips an Ultra login to the agy form.
+ */
+export const GEMINI_ROUTE_UNKNOWN = "unknown";
+
+/** The login route of an app: the listed `route`, else the stored pool `target.route` (the admin and ensurer pass the stored app). */
+export const appRoute = (app: GatewayApp): string | undefined => app.route ?? (app.target.kind === "pool" ? app.target.route : undefined);
 
 /**
  * Single declarative provider-registry table typed over `GatewayProvider`.
@@ -171,7 +179,7 @@ export const T3_PROVIDER_REGISTRY: Readonly<Record<GatewayProvider, T3ProviderSp
     label: "Gemini",
     kinds: GEMINI_ACP_KINDS,
     selectKinds: (opts) => (opts.geminiNative ? GEMINI_NATIVE_KINDS : GEMINI_ACP_KINDS),
-    kindsForApp: (app) => (app.route === GEMINI_ULTRA_ROUTE ? GEMINI_OPENCODE_KINDS : undefined),
+    kindsForApp: (app) => (appRoute(app) === GEMINI_ULTRA_ROUTE ? GEMINI_OPENCODE_KINDS : undefined),
     lookupKinds: [...GEMINI_ACP_KINDS, ...GEMINI_OPENCODE_KINDS, ...GEMINI_NATIVE_KINDS],
     ownsUnsuffixedId: (_id, opts) => opts.planned === true || isNativeGeminiEntry(opts.entry),
   },
@@ -233,14 +241,30 @@ function appWho(app: GatewayApp, opts: PlanOptions = {}): string | undefined {
   if (!spec || app.state !== "active") return undefined;
   const who = app.target.kind === "pool" ? "pool" : app.target.identity;
   if (!who || !STRICT_WHO.test(who)) return undefined;
+  if (appRoute(app) === GEMINI_ROUTE_UNKNOWN) return undefined;
   // These pin names would take the id of another instance (the pool, an ACP twin, a usage twin): no instance is made for them.
   if (app.target.kind === "pin" && (who === "pool" || /-(?:acp|usage|opencode)$/.test(who))) return undefined;
   if (app.target.kind === "pool") {
     // The gemini Ultra pool app (`agents-gemini-opencode`, gateway-ensure.ts `poolAppName`) is a second pool of the same provider.
-    const names = [`agents-${app.provider}`, `t3-${app.provider}-pool`, ...(app.provider === "gemini" && app.route === GEMINI_ULTRA_ROUTE ? [`agents-${app.provider}-opencode`] : [])];
+    const names = [`agents-${app.provider}`, `t3-${app.provider}-pool`, ...(app.provider === "gemini" && appRoute(app) === GEMINI_ULTRA_ROUTE ? [`agents-${app.provider}-opencode`] : [])];
     return names.includes(app.name) ? who : undefined;
   }
   return app.name.startsWith(`t3-${app.provider}-`) ? who : undefined;
+}
+
+/**
+ * Ids the sync must keep although no app plans them: every form of a gemini pin whose login route is unknown this run
+ * (`GEMINI_ROUTE_UNKNOWN`). The entry it has stays as it is until a later run reads the route.
+ */
+export function heldInstanceIds(apps: readonly GatewayApp[], opts: PlanOptions = {}): string[] {
+  const out: string[] = [];
+  for (const app of apps) {
+    if (app.provider !== "gemini" || app.state !== "active" || app.target.kind !== "pin" || appRoute(app) !== GEMINI_ROUTE_UNKNOWN) continue;
+    const who = app.target.identity;
+    if (!who || !STRICT_WHO.test(who) || /-(?:acp|usage|opencode)$/.test(who) || !app.name.startsWith("t3-gemini-")) continue;
+    out.push(...instanceIdsFor(app.provider, who, opts.registry));
+  }
+  return out;
 }
 
 /** The instance ids one app owns (empty when it is no T3 app). */

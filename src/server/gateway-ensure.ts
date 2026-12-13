@@ -525,11 +525,18 @@ export class GatewayAppsEnsurer {
       // A sign-in reports the name the person typed: resolve an alias to the identity name before matching pins.
       const scoped = scope.identity === undefined ? undefined : (await canon(scope.identity).catch(() => scope.identity!)).toLowerCase();
       const wanted: EnsureTarget[] = [];
+      // Route pools with no live login are only checked: an existing pool app of that route gets its route set (an old route-less
+      // `agents-gemini` would otherwise keep taking every member), but no app is created for it.
+      const checkOnly = new Set<EnsureTarget>();
       if (cand.routes) {
-        for (const route of GEMINI_POOL_ROUTES) if (cand.pins.some((pin) => cand.routes![pin] === route)) wanted.push({ kind: "pool", route });
+        for (const route of GEMINI_POOL_ROUTES) {
+          const target: EnsureTarget = { kind: "pool", route };
+          if (!cand.pins.some((pin) => cand.routes![pin] === route)) checkOnly.add(target);
+          wanted.push(target);
+        }
       } else if (cand.pool) wanted.push({ kind: "pool" });
       for (const identity of cand.pins) if (scoped === undefined || scoped === identity.toLowerCase()) wanted.push({ kind: "pin", identity });
-      for (const target of wanted) await this.ensureOne(admin, cli, canon, provider, target, result);
+      for (const target of wanted) await this.ensureOne(admin, cli, canon, provider, target, result, checkOnly.has(target));
     }
     return result;
   }
@@ -672,7 +679,8 @@ export class GatewayAppsEnsurer {
     return Number.isNaN(created) || this.now() - created >= EMPTY_APP_GRACE_MS;
   }
 
-  private async ensureOne(admin: Admin, cli: GatewayCliDeps, canon: (identity: string) => Promise<string>, provider: string, target: EnsureTarget, result: EnsureResult): Promise<void> {
+  /** `checkOnly`: update an existing app of the target (namespace, route), but never create one and never report it. */
+  private async ensureOne(admin: Admin, cli: GatewayCliDeps, canon: (identity: string) => Promise<string>, provider: string, target: EnsureTarget, result: EnsureResult, checkOnly = false): Promise<void> {
     const fail = (reason: string): void => {
       result.failed.push({ provider, target, reason });
     };
@@ -693,8 +701,9 @@ export class GatewayAppsEnsurer {
       const name = target.kind === "pool" ? poolAppName(provider, target.route) : pinAppName(provider, target.identity!.toLowerCase());
       // The standard name first: an active app of that exact name serving the target is the one this pass checks.
       const found = (await find(apps.filter((a) => a.name === name))) ?? (await find(apps));
+      if (checkOnly && (!found || found.name !== name)) return;
       if (found) {
-        result.existing.push({ name: found.name, provider, target });
+        if (!checkOnly) result.existing.push({ name: found.name, provider, target });
         // An automatic pool app (standard name, pool target) belongs in the pool namespace. Move the record only: tokens stay as they are.
         // A gemini pool app without its route (made before routes) gets the route in the same write.
         const routeMissing = target.kind === "pool" && target.route !== undefined && found.target.route !== target.route;
@@ -716,6 +725,7 @@ export class GatewayAppsEnsurer {
           if (found.namespace !== ns) this.log(`[ais] gateway apps ensure: moved ${name} from namespace ${found.namespace || "(none)"} to ${ns}`);
           if (routeMissing) this.log(`[ais] gateway apps ensure: set route ${target.route} on ${name}`);
         }
+        if (checkOnly) return;
         // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart. Never mint here: a mint
         // is a rotation (it expires the tokens other holders use), and two replicas could both do it. A person rotates by hand.
         if (found.name === name && !this.pending.has(name) && this.emptyAndOld(found)) {

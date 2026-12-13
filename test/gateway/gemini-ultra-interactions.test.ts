@@ -374,6 +374,16 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     await r2.text();
     expect(seen.map((s) => s.auth)).toEqual(["Bearer tok-ultra-1-SYNTHETIC_FIXTURE"]);
     expect(seen[0]!.url).toContain("interactions");
+    // A request the Ultra route cannot serve gets the member's clear 501, not an empty-pool error, and nothing is sent upstream.
+    seen.length = 0;
+    const r3 = await ultra.hono.request("/gemini-app/v1beta/models/gemini-4-neon:countTokens", {
+      method: "POST",
+      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    expect(r3.status).toBe(501);
+    expect(await r3.text()).toContain("Google AI Ultra");
+    expect(seen).toEqual([]);
   });
 
   test("non-generation RPCs, countTokens, and non-Ultra models route only to antigravity members", async () => {

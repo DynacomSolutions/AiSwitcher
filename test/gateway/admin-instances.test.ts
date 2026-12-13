@@ -67,9 +67,13 @@ describe("t3-instances scope", () => {
       expect(by["agents-gemini"]!.target.route).toBe("antigravity");
       expect(by["agents-gemini-opencode"]!.route).toBe("google-ai-plan");
       expect(by["t3-gemini-ultraone"]!.route).toBe("google-ai-plan");
-      expect(by["t3-gemini-unknown"]!.route).toBeUndefined();
+      expect(by["t3-gemini-unknown"]!.route).toBe("unknown");
       expect(by["agents-claude"]!.route).toBeUndefined();
     }
+    // The stored Ultra pool app (route only in target.route) is a T3 app: pods get its instance token (review finding 1).
+    const res = await mint("agents-gemini-opencode");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { app: string }).app).toBe("agents-gemini-opencode");
   });
 
   test("refuses the favourites token, an app token, a wrong token and no token", async () => {

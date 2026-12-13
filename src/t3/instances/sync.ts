@@ -12,7 +12,7 @@ import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type In
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { alternateFormTarget, isManagedInstanceId, isPodUsageCompanionId, legacyTwinTarget, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
+import { alternateFormTarget, isManagedInstanceId, isPodUsageCompanionId, legacyTwinTarget, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance, heldInstanceIds } from "./plan.ts";
 import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
@@ -806,7 +806,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     }
   }
   // Remove what the app list no longer asks for. An app that is planned but skipped or failed keeps its instance.
-  const keep = new Set(plan.map((p) => p.id));
+  const keep = new Set([...plan.map((p) => p.id), ...heldInstanceIds(o.apps)]);
   if (flavour === "pod") for (const p of plan) if (PROTOCOL_DRIVERS[p.kind].podUsageCompanion) keep.add(`${p.id}-usage`);
   const managed = (id: string): boolean => isManagedInstanceId(id, { planned: keep.has(id), entry: instancesOf(c)[id] }) || (flavour === "pod" && isPodUsageCompanionId(id));
   // Two forms of one instance never stay together. A legacy ACP twin (e.g. Grok `grok-build`) goes once its native instance is ready.

@@ -806,7 +806,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     members of that route (`src/gateway/app.ts`). Only a gemini pool app takes a route. A pool app without a route takes every member.
   - The ensurer makes one pool app per route that has a live login: `agents-gemini` (Antigravity) and `agents-gemini-opencode`
     (Ultra). It writes the route on an older `agents-gemini` without one (`src/server/gateway-ensure.ts`).
-  - `GET /apps` lists `route` on gemini apps: the route of a pool app, or the route of a pin's login.
+  - `GET /apps` lists `route` on gemini apps: the route of a pool app, or the route of a pin's login. A pin whose route the
+    gateway cannot read is listed as `unknown`. The plan then makes nothing for it and keeps its entry as it is (`heldInstanceIds`).
+  - A route pool keeps its members for every request. On the Ultra pool, a request that route cannot serve gets the member's 501.
+  - With no live Antigravity login, the ensurer still sets the route on an existing route-less `agents-gemini`, but creates no app.
   - The plan gives an Ultra app the kind `opencode-gemini`, id `t3-gemini-<x>-opencode`, display name `<X> (Gemini OpenCode)`.
     It is a local OpenCode ACP entry. Its folder `opencode.json` points the built-in `google` provider at `<app>/v1beta`
     (`src/t3/instances/gemini-opencode.ts`). An Antigravity app keeps its form (`antigravity` or `-acp`).

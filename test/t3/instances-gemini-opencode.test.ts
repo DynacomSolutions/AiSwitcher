@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
 import { geminiOpencodeModels, geminiOpencodeText } from "../../src/t3/instances/gemini-opencode.ts";
 import { GEMINI_ULTRA_MODELS } from "../../src/gateway/gemini-interactions.ts";
-import { instanceIdsForApp, isManagedInstanceId, isNativeGeminiId, isPoolInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
+import { heldInstanceIds, instanceIdsForApp, isManagedInstanceId, isNativeGeminiId, isPoolInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
 // Owner decision 13 Dec 2026: the Gemini pool holds Antigravity logins and Google AI Ultra (OpenCode) logins. Each login runs on the
@@ -43,6 +43,18 @@ describe("plan: Gemini by login route", () => {
     expect(isPoolInstanceId("t3-gemini-pool-opencode")).toBe(true);
     expect(isManagedInstanceId("t3-gemini-ultraone-opencode")).toBe(true);
     expect(isNativeGeminiId("t3-gemini-ultraone-opencode")).toBe(false);
+  });
+
+  test("the stored app shape (route only in target.route) plans like the listed shape", () => {
+    const stored: GatewayApp = { name: "agents-gemini-opencode", provider: "gemini", target: { kind: "pool", route: "google-ai-plan" }, state: "active", style: "gemini" };
+    expect(instanceIdsForApp(stored)).toEqual(["t3-gemini-pool-opencode"]);
+  });
+
+  test("a pin whose login route is unknown plans nothing and holds every form of its entry", () => {
+    const unknown = app("t3-gemini-ultraone", pin("ultraone"), "unknown");
+    expect(planT3Instances([unknown], { geminiNative: true })).toEqual([]);
+    expect(heldInstanceIds([unknown])).toEqual(["t3-gemini-ultraone-acp", "t3-gemini-ultraone-opencode", "t3-gemini-ultraone"]);
+    expect(heldInstanceIds([ULTRA_PIN, AGY_POOL])).toEqual([]);
   });
 
   test("the Ultra pool name without the Ultra route, and a pin named *-opencode, give no instance", () => {
@@ -125,6 +137,16 @@ describe("sync and audit: Gemini OpenCode", () => {
     expect(s.providerInstances["t3-gemini-ultraone"]).toBeUndefined();
     expect(s.providerInstances["t3-gemini-ultraone-opencode"]).toMatchObject({ driver: "acpRegistry", config: { commandArgs: ["acp"] } });
     expect(JSON.stringify(s.providerInstances["t3-gemini-ultraone-opencode"])).not.toContain("AIS_GATEWAY_AGY_APP");
+  });
+
+  test("an unreadable route keeps the existing OpenCode entry as it is (no flip to agy)", async () => {
+    await run([ULTRA_PIN]);
+    const before = (await settings()).providerInstances["t3-gemini-ultraone-opencode"];
+    const items = await run([AGY_PIN, app("t3-gemini-ultraone", pin("ultraone"), "unknown")]);
+    expect(items.find((i) => i.id.startsWith("t3-gemini-ultraone"))).toBeUndefined();
+    const s = await settings();
+    expect(s.providerInstances["t3-gemini-ultraone-opencode"]).toEqual(before);
+    expect(s.providerInstances["t3-gemini-ultraone"]).toBeUndefined();
   });
 
   test("audit passes the synced instances and fails one whose baseURL bypasses the gateway", async () => {
