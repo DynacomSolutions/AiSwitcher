@@ -116,21 +116,22 @@ export async function readRetainedSessionPreview(sql: SQL) {
 // live requests matches the movement and there was no earlier blank balance. Never write labels.
 export async function previewRetainedSessions(tx: SQL, zone: string) {
   const rows = await tx.unsafe(`${RETAINED_GROUPS_SQL}, losses AS MATERIALIZED (
-    SELECT c.day, c.provider, c.identity, c.client, n.project, c.change_usd,
-           b.req, b.inp, b.outp, b.reads, b.writes, b.unpriced
+    SELECT c.day, c.provider, c.identity, c.client, n.project, d.app, d.model, d.est_cost_usd::numeric AS cost,
+           d.requests, d.input_tokens, d.output_tokens, d.cache_read_tokens, d.cache_write_tokens, d.unpriced_requests
     FROM compared c
     JOIN changes n USING (day, provider, identity, client)
     JOIN changes b USING (day, provider, identity, client)
-    WHERE c.single_loss AND n.project <> '' AND n.delta < 0 AND b.project = '' AND b.old_cost IS NULL
+    JOIN gateway_usage_projects_daily d USING (day, provider, identity, client)
+    WHERE d.zone = $1 AND d.project = '' AND c.single_loss AND n.project <> '' AND n.delta < 0 AND b.project = '' AND b.old_cost IS NULL
   ), candidates AS MATERIALIZED (
-    SELECT l.day, u.provider, u.identity, l.client, u.app, u.session_key, l.project,
+    SELECT l.day, u.provider, u.identity, l.client, l.app, l.model, u.session_key, l.project,
            count(*) AS req, sum(u.input_tokens) AS inp, sum(u.output_tokens) AS outp,
            sum(u.cache_read_tokens) AS reads, sum(u.cache_write_tokens) AS writes,
            count(*) FILTER (WHERE u.est_cost_usd IS NULL AND
              (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) > 0) AS unpriced,
            coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
     FROM losses l JOIN gateway_usage u ON u.provider = l.provider AND u.identity = l.identity
-      AND coalesce(u.client, '') = l.client
+      AND coalesce(u.client, '') = l.client AND u.app = l.app AND coalesce(u.model, '') = l.model
       AND (u.ts AT TIME ZONE $1::text)::date = l.day
       AND u.ts >= (SELECT min(day) FROM losses)::timestamp AT TIME ZONE $1
       AND u.ts < (SELECT max(day) + 1 FROM losses)::timestamp AT TIME ZONE $1
@@ -138,21 +139,26 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       AND nullif(u.project, '') IS NULL
       AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
         OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
-    GROUP BY l.day, u.provider, u.identity, l.client, u.app, u.session_key, l.project
+    GROUP BY l.day, u.provider, u.identity, l.client, l.app, l.model, u.session_key, l.project
   ), matched AS (
-    SELECT day, provider, identity, client, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
-           sum(reads) AS reads, sum(writes) AS writes, sum(unpriced) AS unpriced, sum(cost) AS change_usd
-    FROM candidates GROUP BY day, provider, identity, client
-  ), checked AS MATERIALIZED (
-    SELECT c.*, CASE
-      WHEN l.day IS NULL THEN 'prior_blank'
-      WHEN m.day IS NULL THEN 'no_live_candidates'
-      WHEN m.req IS DISTINCT FROM l.req OR m.unpriced IS DISTINCT FROM l.unpriced THEN 'request_counts'
-      WHEN (m.inp, m.outp, m.reads, m.writes) IS DISTINCT FROM (l.inp, l.outp, l.reads, l.writes) THEN 'token_counts'
-      WHEN m.change_usd IS DISTINCT FROM l.change_usd THEN 'cost'
+    SELECT day, provider, identity, client, app, model, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
+           sum(reads) AS reads, sum(writes) AS writes, sum(unpriced) AS unpriced, sum(cost) AS cost
+    FROM candidates GROUP BY day, provider, identity, client, app, model
+  ), checks AS (
+    SELECT day, provider, identity, client, CASE
+      WHEN bool_and(l.app = 'historical-ingest') THEN 'historical_import'
+      WHEN bool_or(l.app = 'historical-ingest') THEN 'mixed_sources'
+      WHEN bool_or(m.day IS NULL) THEN 'no_live_candidates'
+      WHEN bool_or(m.req IS DISTINCT FROM l.requests OR m.unpriced IS DISTINCT FROM l.unpriced_requests) THEN 'request_counts'
+      WHEN bool_or((m.inp, m.outp, m.reads, m.writes) IS DISTINCT FROM
+        (l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_write_tokens)) THEN 'token_counts'
+      WHEN bool_or(m.cost IS DISTINCT FROM l.cost) THEN 'cost'
     END AS mismatch
-    FROM compared c LEFT JOIN losses l USING (day, provider, identity, client)
-    LEFT JOIN matched m USING (day, provider, identity, client)
+    FROM losses l LEFT JOIN matched m USING (day, provider, identity, client, app, model)
+    GROUP BY day, provider, identity, client
+  ), checked AS MATERIALIZED (
+    SELECT c.*, CASE WHEN g.day IS NULL THEN 'prior_blank' ELSE g.mismatch END AS mismatch
+    FROM compared c LEFT JOIN checks g USING (day, provider, identity, client)
     WHERE c.single_loss
   ), eligible AS MATERIALIZED (
     SELECT c.* FROM candidates c JOIN checked g USING (day, provider, identity, client) WHERE g.mismatch IS NULL
