@@ -1553,6 +1553,9 @@ object is missing or damaged, or a part failed its length or SHA-256 check (the 
 
 `projectRecovery.claudeFolders` examines up to 200 stored `folder_not_attributable` Claude decisions across up to eight accounts.
 Each account-session-day counts once under `noVerifiedKey`, `undecodable` or `decodable`.
+For `noVerifiedKey` days, `noKeySources` counts nonblank session working directories, stored projects, parent directories or projects, and transcript detections.
+Each source counts once per account-session-day. Several sources can apply. `none` means all four archive sources lack values.
+These counts exclude live ledger labels. They show which fields exist, even when the values cannot identify a project.
 The `formats` and `nativeRoots` counts can overlap when copies use different layouts.
 A decodable key alone does not prove attribution. The read-only check returns no labels, paths or account names.
 `truncated` indicates a partial sample. A missing registry or failed query gives a null result.

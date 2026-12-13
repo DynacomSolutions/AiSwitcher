@@ -301,6 +301,7 @@ export async function readClaudeFolderDiagnostics(tx: SQL, registry: ClaudeConfi
   const result = {
     scannedSessionDays: 0, truncated: candidates.length > EVIDENCE_BATCH,
     noVerifiedKey: 0, undecodable: 0, decodable: 0,
+    noKeySources: { cwd: 0, project: 0, parent: 0, transcript: 0, none: 0 },
     formats: { dash: 0, absolute: 0, other: 0 }, nativeRoots: { config: 0, projects: 0, encoded: 0 },
   };
   if (!candidates.length) return result;
@@ -316,10 +317,23 @@ export async function readClaudeFolderDiagnostics(tx: SQL, registry: ClaudeConfi
   for (const [identity, sessions] of groups) {
     const evidence = await loadArchiveEvidence(tx, "claude", identity, [...new Set(sessions)], false, registry);
     for (const sid of sessions) {
-      const { roots, formats, decodable } = claudeFolderFormats(evidence.get(sid)!, known);
+      const ev = evidence.get(sid)!;
+      const { roots, formats, decodable } = claudeFolderFormats(ev, known);
       result.scannedSessionDays++;
-      if (!formats.size) result.noVerifiedKey++;
-      else if (decodable) result.decodable++;
+      if (!formats.size) {
+        result.noVerifiedKey++;
+        // Count stored fields, even when the value cannot prove a label. Copies do not add votes.
+        const cwd = ev.records.some(r => r.cwd?.trim());
+        const project = ev.records.some(r => r.project?.trim());
+        const parent = ev.parents.some(r => r.cwd?.trim() || r.project?.trim());
+        const transcript = ev.transcripts.some(t => t.detectedProject?.trim());
+        const sources = result.noKeySources;
+        if (cwd) sources.cwd++;
+        if (project) sources.project++;
+        if (parent) sources.parent++;
+        if (transcript) sources.transcript++;
+        if (!cwd && !project && !parent && !transcript) sources.none++;
+      } else if (decodable) result.decodable++;
       else result.undecodable++;
       for (const root of roots) result.nativeRoots[root]++;
       for (const format of formats) result.formats[format]++;

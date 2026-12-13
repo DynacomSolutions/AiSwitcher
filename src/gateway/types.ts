@@ -415,6 +415,7 @@ export interface UnattributedBucket {
 export interface ProjectRecoveryDiagnostics {
   claudeFolders?: {
     scannedSessionDays: number; truncated: boolean; noVerifiedKey: number; undecodable: number; decodable: number;
+    noKeySources?: { cwd: number; project: number; parent: number; transcript: number; none: number };
     formats: { dash: number; absolute: number; other: number };
     nativeRoots: { config: number; projects: number; encoded: number };
   } | null;

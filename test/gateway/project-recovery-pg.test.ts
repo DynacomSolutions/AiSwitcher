@@ -144,9 +144,32 @@ if (!url && process.env.CI && !optOut) {
       const result = await d.begin("READ ONLY", tx => readClaudeFolderDiagnostics(tx, new Map([[dir, ACCT]])));
       expect(result).toEqual({
         scannedSessionDays: 3, truncated: false, noVerifiedKey: 1, undecodable: 2, decodable: 0,
+        noKeySources: { cwd: 0, project: 0, parent: 0, transcript: 0, none: 1 },
         formats: { dash: 2, absolute: 0, other: 0 }, nativeRoots: { config: 2, projects: 0, encoded: 2 },
       });
       expect([...await decisions()]).toEqual(before);
+    });
+
+    test("Claude diagnostics count non-key sources once per day and exclude other accounts", async () => {
+      const d = await open();
+      await reset(d);
+      const ref = "opaque-fixture";
+      await addSession(d, { ref: "parent-fixture", cwd: "/opaque" });
+      for (const generation of [0, 1]) {
+        await addSession(d, { ref, generation, parent: "parent-fixture", cwd: "/opaque", project: "unknown" });
+      }
+      await addSession(d, { ref, generation: 2, identity: "acct-beta", cwd: "  " });
+      await d`INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, detected_project)
+        VALUES ('node-fixture', 'claude', ${ACCT}, '_', ${ref}, 'opaque-fixture.jsonl', 'unknown')`;
+      await d`INSERT INTO gateway_usage_project_recovery_days (day, provider, identity, session_key, category, version)
+        VALUES ('2026-06-01', 'claude', ${ACCT}, ${ref}, 'folder_not_attributable', 8),
+               ('2026-06-02', 'claude', ${ACCT}, ${ref}, 'folder_not_attributable', 8),
+               ('2026-06-02', 'claude', 'acct-beta', ${ref}, 'folder_not_attributable', 8)`;
+      const result = await d.begin("READ ONLY", tx => readClaudeFolderDiagnostics(tx, new Map()));
+      expect(result).toMatchObject({
+        scannedSessionDays: 3, noVerifiedKey: 3,
+        noKeySources: { cwd: 2, project: 2, parent: 2, transcript: 2, none: 1 },
+      });
     });
 
     test("the nested Claude preview conserves both accounts and leaves original decisions unchanged", async () => {
