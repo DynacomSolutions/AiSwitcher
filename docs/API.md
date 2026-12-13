@@ -1562,7 +1562,8 @@ A decodable key alone does not prove attribution. The read-only check returns no
 
 `projectRecovery.nestedClaudePreview` compares the current and proposed folder rules for up to 12 unresolved Claude session-days.
 It reports the number scanned, newly resolved session-days, new conflicts and the affected blank ledger rows, tokens and estimated cost.
-A true `truncated` flag limits these totals to the sample. A null result means the scan failed.
+A true `truncated` flag limits these totals to the sample. A null result means the scan failed or the configured Claude registry was unavailable.
+A parent session from the same account can contradict a proposed label. A parent alone cannot supply one.
 A blank ledger row can already have a project in the daily report. Do not subtract these costs from the report.
 
 - `GET /usage/projects/diagnostics` (gateway admin) and `GET /api/usage/projects/diagnostics` (console): read-only, bounded counts. They hold

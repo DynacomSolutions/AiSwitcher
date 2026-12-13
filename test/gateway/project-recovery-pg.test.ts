@@ -197,6 +197,27 @@ if (!url && process.env.CI && !optOut) {
       }
     });
 
+    test("the nested Claude preview checks the native parent only for its registered account", async () => {
+      const d = await open();
+      await reset(d);
+      const session = "parent-fixture/a1";
+      const root = "/srv/fixture/.claude/identities/parent-dir";
+      await addSession(d, { ref: session, parent: "parent-fixture" });
+      await d`UPDATE ais_session_file SET root = ${"claude/" + ACCT + ".projects/" + encodeURIComponent(repo())},
+        rel_path = 'parent-fixture/subagents/deep/agent-a1.jsonl'`;
+      await addSession(d, { ref: "parent-fixture", cwd: repo("other-repo") });
+      await d`UPDATE ais_session_file SET identity = NULL, root = ${root}, rel_path = 'projects/key/parent-fixture.jsonl'
+        WHERE session_ref = 'parent-fixture'`;
+      await addRow(d, { ts: "2026-06-02T10:00:00Z", session, cost: 12, tokens: 40 });
+      await catchUp(d);
+      const before = await totals(d);
+      const preview = (owner: string) => d.begin("READ ONLY", tx => previewNestedClaude(tx, new Map([[root, owner]])));
+      expect(await preview("acct-beta")).toMatchObject({ newlyResolvedSessionDays: 1, conflicts: 0, rows: 1, tokens: 83, estCostUsd: 12 });
+      expect(await preview(ACCT)).toMatchObject({ newlyResolvedSessionDays: 0, conflicts: 1, rows: 0, tokens: 0, estCostUsd: 0 });
+      expect(await totals(d)).toEqual(before);
+      expect(await projectOf(d, session)).toEqual([null]);
+    });
+
     test("synthetic Claude paths under an account named subagents prove only the matching parent", async () => {
       const d = await open();
       await reset(d);

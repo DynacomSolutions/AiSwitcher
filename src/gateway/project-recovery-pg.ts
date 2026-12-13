@@ -343,7 +343,7 @@ export async function readClaudeFolderDiagnostics(tx: SQL, registry: ClaudeConfi
 }
 
 /** Compare only unresolved Claude subagents. The recovery worker never enables this candidate rule. */
-export async function previewNestedClaude(tx: SQL) {
+export async function previewNestedClaude(tx: SQL, registry?: ClaudeConfigDirRegistry) {
   const limit = 12;
   const candidates = await tx.unsafe(`
     SELECT to_char(d.day, 'YYYY-MM-DD') AS day, d.identity, d.session_key
@@ -364,7 +364,7 @@ export async function previewNestedClaude(tx: SQL) {
   const { known } = await loadProjectKnowledge(tx);
   for (const { day, identity, session_key: sid } of candidates.slice(0, limit)) {
     result.scannedSessionDays++;
-    const evidence = (await loadEvidence(tx, "claude", identity, [sid], day, true)).get(sid)!;
+    const evidence = (await loadEvidence(tx, "claude", identity, [sid], day, true, registry)).get(sid)!;
     const current = resolveSessionProject(evidence, known);
     const proposed = resolveSessionProject(evidence, known, true);
     if (proposed.category === "ambiguous_evidence" && current.category !== proposed.category) result.conflicts++;

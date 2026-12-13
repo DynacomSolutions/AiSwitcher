@@ -1,7 +1,7 @@
 import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import type { SQL } from "bun";
 import { ARCHIVED_PROJECT_METADATA_VERSION, loadLiveCutoffs, readHistoryPublication } from "./historical-ingest-pg.ts";
-import { resolveClaudeRegistry } from "./historical-claude-registry.ts";
+import { resolveClaudeRegistry, stateRegistry } from "./historical-claude-registry.ts";
 import { readClaudeFolderDiagnostics, previewNestedClaude, readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
 import { storedProject } from "./projects-rollup-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
@@ -542,8 +542,8 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
       // An unavailable journal or timeout cannot turn missing evidence into a zero balance.
     }
   }
+  const state = await resolveClaudeRegistry(sql);
   try {
-    const state = await resolveClaudeRegistry(sql);
     parts.projectRecovery.claudeFolders = state.kind !== "available" ? null :
       await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
         await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
@@ -553,9 +553,9 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     parts.projectRecovery.claudeFolders = null;
   }
   try {
-    parts.projectRecovery.nestedClaudePreview = await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
+    parts.projectRecovery.nestedClaudePreview = state.kind === "unavailable" ? null : await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
-      return previewNestedClaude(tx);
+      return previewNestedClaude(tx, stateRegistry(state));
     });
   } catch {
     parts.projectRecovery.nestedClaudePreview = null;

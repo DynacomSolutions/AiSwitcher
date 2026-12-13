@@ -7,6 +7,7 @@ import {
   HISTORICAL_INGEST_MAX_LINE_BYTES,
   loadLiveCutoffs,
 } from "../../src/gateway/historical-ingest-pg.ts";
+import { registerClaudeRegistryLoader } from "../../src/gateway/historical-claude-registry.ts";
 import { PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { DIAGNOSTICS_MAX_BUCKETS, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
@@ -286,6 +287,19 @@ describe("item 3: setAppDefaultProject", () => {
 });
 
 describe("item 4: attribution diagnostics", () => {
+  test("both Claude previews share one registry read and report an outage as unknown", async () => {
+    const { sql } = mockSql(() => []);
+    let reads = 0;
+    registerClaudeRegistryLoader(sql, async () => {
+      reads++;
+      throw new Error("fixture registry unavailable");
+    });
+    const result = await readProjectsDiagnostics(sql);
+    expect(reads).toBe(1);
+    expect(result.projectRecovery).toMatchObject({ claudeFolders: null, nestedClaudePreview: null });
+    expect(result.unattributedTotals).toEqual([]);
+  });
+
   test("reports stale inputs and the paused batch once without disclosing source evidence", async () => {
     const generation = "2026-09-10T00:00:00Z";
     const { sql } = mockSql(text => {
