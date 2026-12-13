@@ -896,6 +896,25 @@ describe("alert recovery", () => {
   });
 });
 
+describe("watchCredentialReads keeps class methods", () => {
+  test("geminiRouteOf and markBlocked of a CredentialCache instance survive the wrapper", async () => {
+    const { watchCredentialReads } = await import("../../src/gateway/serve.ts");
+    const blocked: string[] = [];
+    class Cache {
+      readonly tag = "gemini-route";
+      async get() { return { identity: "g1", accessToken: "SYNTHETIC_FIXTURE" }; }
+      async refreshAfter401() { return { identity: "g1", accessToken: "SYNTHETIC_FIXTURE" }; }
+      async geminiRouteOf(identity: string) { return identity === "u1" && this.tag === "gemini-route" ? ("google-ai-plan" as const) : undefined; }
+      async markBlocked(_p: string, identity: string) { blocked.push(identity); }
+    }
+    const creds = watchCredentialReads(new Cache() as never, { recover: () => undefined } as never, new Map());
+    expect(await creds.geminiRouteOf?.("u1")).toBe("google-ai-plan");
+    expect(await creds.geminiRouteOf?.("x")).toBeUndefined();
+    await creds.markBlocked?.("gemini", "u1", 403);
+    expect(blocked).toEqual(["u1"]);
+  });
+});
+
 describe("canonical identity names", () => {
   test("an alias pin is recorded under the canonical name and its alert clears on a 2xx", async () => {
     await store.putApp({ ...app, target: { kind: "pin", identity: "alias1" } });

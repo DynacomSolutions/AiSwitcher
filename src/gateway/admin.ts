@@ -445,7 +445,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
   const geminiRouteField = async (a: GatewayApp): Promise<{ route?: GeminiPoolRoute | "unknown" }> => {
     if (a.provider !== "gemini") return {};
     if (a.target.kind === "pool") return a.target.route !== undefined ? { route: a.target.route } : {};
-    if (!deps.geminiRouteOf) return {};
+    // No route reader: the route is unknown, never assumed (a pin must not flip to the Antigravity form).
+    if (!deps.geminiRouteOf) return { route: "unknown" };
     // An unreadable route is listed as `unknown`: the T3 plan then keeps the pin's entry as it is (plan.ts, `heldInstanceIds`).
     const route = await deps.geminiRouteOf(a.target.identity).catch(() => undefined);
     return { route: route ?? "unknown" };
