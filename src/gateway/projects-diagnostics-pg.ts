@@ -60,6 +60,8 @@ WITH versions AS (
          THEN 'balanced' ELSE 'different' END AS comparison,
     CASE WHEN sum(old_cost) IS NOT NULL THEN coalesce(sum(old_cost) FILTER (WHERE project = ''), 0) END AS previous_blank,
     CASE WHEN sum(new_cost) IS NOT NULL THEN coalesce(sum(new_cost) FILTER (WHERE project = ''), 0) END AS current_blank,
+    bool_or(project = '' AND old_cost IS NOT NULL) AS had_blank,
+    min(project) FILTER (WHERE project <> '' AND delta < 0) AS lost_project,
     count(*) FILTER (WHERE project <> '' AND (req <> 0 OR unpriced <> 0 OR inp <> 0 OR outp <> 0
       OR reads <> 0 OR writes <> 0 OR delta <> 0)) AS changed_labels,
     bool_or(project = '' AND req > 0 AND unpriced >= 0 AND unpriced < req AND inp >= 0 AND outp >= 0
@@ -115,14 +117,23 @@ export async function readRetainedSessionPreview(sql: SQL) {
 // A retained balance is not a request ID. Only examine groups where the full set of blank
 // live requests matches the movement and there was no earlier blank balance. Never write labels.
 export async function previewRetainedSessions(tx: SQL, zone: string) {
-  const rows = await tx.unsafe(`${RETAINED_GROUPS_SQL}, losses AS MATERIALIZED (
-    SELECT c.day, c.provider, c.identity, c.client, n.project, d.app, d.model, d.est_cost_usd::numeric AS cost,
+  // Keep the journal and ledger reads in the same repeatable snapshot but give each its own
+  // statement budget. Pass PostgreSQL's text directly back so JS never rounds numeric balances.
+  const [batch] = await tx.unsafe(`${RETAINED_GROUPS_SQL}
+    SELECT jsonb_agg(g)::text AS payload FROM (
+      SELECT day, provider, identity, client, had_blank, lost_project, blank_requests, blank_tokens, change_usd
+      FROM compared WHERE single_loss
+    ) g`, [zone]);
+  if (batch.payload === null) return [];
+  const rows = await tx.unsafe(`WITH retained AS MATERIALIZED (
+    SELECT * FROM jsonb_to_recordset($2::text::jsonb) AS g(day date, provider text, identity text, client text,
+      had_blank boolean, lost_project text, blank_requests numeric, blank_tokens numeric, change_usd numeric)
+  ), losses AS MATERIALIZED (
+    SELECT c.day, c.provider, c.identity, c.client, c.lost_project AS project, d.app, d.model, d.est_cost_usd::numeric AS cost,
            d.requests, d.input_tokens, d.output_tokens, d.cache_read_tokens, d.cache_write_tokens, d.unpriced_requests
-    FROM compared c
-    JOIN changes n USING (day, provider, identity, client)
-    JOIN changes b USING (day, provider, identity, client)
+    FROM retained c
     JOIN gateway_usage_projects_daily d USING (day, provider, identity, client)
-    WHERE d.zone = $1 AND d.project = '' AND c.single_loss AND n.project <> '' AND n.delta < 0 AND b.project = '' AND b.old_cost IS NULL
+    WHERE d.zone = $1 AND d.project = '' AND NOT c.had_blank AND c.lost_project IS NOT NULL
   ), live_losses AS MATERIALIZED (
     -- Reject a mixed group as a whole before choosing dates for the ledger scan.
     -- Keep every loss in checks so the preview still accounts for imported spend.
@@ -170,8 +181,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     GROUP BY day, provider, identity, client
   ), checked AS MATERIALIZED (
     SELECT c.*, CASE WHEN g.day IS NULL THEN 'prior_blank' ELSE g.mismatch END AS mismatch
-    FROM compared c LEFT JOIN checks g USING (day, provider, identity, client)
-    WHERE c.single_loss
+    FROM retained c LEFT JOIN checks g USING (day, provider, identity, client)
   ), eligible AS MATERIALIZED (
     SELECT c.* FROM candidates c JOIN checked g USING (day, provider, identity, client) WHERE g.mismatch IS NULL
   ), anchors AS (
@@ -198,7 +208,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     FROM checked c WHERE c.mismatch IS NOT NULL
   )
   SELECT provider, reason, mismatch, sum(req) AS requests, sum(tokens) AS tokens,
-         sum(cost)::float8 AS cost FROM movements GROUP BY provider, reason, mismatch ORDER BY provider, reason, mismatch`, [zone]);
+         sum(cost)::float8 AS cost FROM movements GROUP BY provider, reason, mismatch ORDER BY provider, reason, mismatch`, [zone, batch.payload]);
   return rows.map((r: Record<string, unknown>) => ({
     provider: String(r.provider), reason: String(r.reason), ...(r.mismatch ? { mismatch: String(r.mismatch) } : {}),
     requests: num(r.requests), tokens: num(r.tokens), estCostUsd: num(r.cost),
