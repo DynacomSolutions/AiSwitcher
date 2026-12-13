@@ -173,21 +173,78 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     SELECT day, provider, identity, client, app, model, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
            sum(reads) AS reads, sum(writes) AS writes, sum(unpriced) AS unpriced, sum(cost) AS cost
     FROM candidates GROUP BY day, provider, identity, client, app, model
+  ), extra_keys AS MATERIALIZED (
+    -- Only groups with raw blank requests above the daily blank count need the named-label trace.
+    -- Every key of such a group is traced so one unbalanced app or model rejects the whole group.
+    SELECT l.day, l.provider, l.identity, l.client, l.app, l.model
+    FROM (
+      SELECT x.*, bool_or(m.req > x.requests) OVER (PARTITION BY day, provider, identity, client) AS extra
+      FROM losses x LEFT JOIN matched m USING (day, provider, identity, client, app, model)
+    ) l WHERE l.extra
+  ), named_daily AS MATERIALIZED (
+    SELECT k.day, k.provider, k.identity, k.client, k.app, k.model, sum(d.requests) AS req,
+           sum(d.unpriced_requests) AS unpriced, sum(d.input_tokens) AS inp, sum(d.output_tokens) AS outp,
+           sum(d.cache_read_tokens) AS reads, sum(d.cache_write_tokens) AS writes, sum(d.est_cost_usd::numeric) AS cost
+    FROM extra_keys k JOIN gateway_usage_projects_daily d
+      ON (d.zone, d.day, d.provider, d.identity, d.client, d.app, d.model) = ($1, k.day, k.provider, k.identity, k.client, k.app, k.model)
+    WHERE d.project <> '' GROUP BY k.day, k.provider, k.identity, k.client, k.app, k.model
+  ), named_stored AS MATERIALIZED (
+    -- Same indexed (app, ts) probe per local day and app as live_blanks, for rows that already carry a stored label.
+    SELECT w.day, w.app, b.*
+    FROM (SELECT DISTINCT day, app FROM extra_keys) w
+    CROSS JOIN LATERAL (
+      SELECT u.provider, u.identity, coalesce(u.client, '') AS client, coalesce(u.model, '') AS model,
+             count(*) AS req, sum(u.input_tokens) AS inp, sum(u.output_tokens) AS outp,
+             sum(u.cache_read_tokens) AS reads, sum(u.cache_write_tokens) AS writes,
+             count(*) FILTER (WHERE u.est_cost_usd IS NULL AND
+               (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) > 0) AS unpriced,
+             coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
+      FROM gateway_usage u
+      WHERE u.app = w.app AND u.ts >= w.day::timestamp AT TIME ZONE $1
+        AND u.ts < (w.day + 1)::timestamp AT TIME ZONE $1
+        AND ((w.day, u.app, u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')) IN
+          (SELECT day, app, provider, identity, client, model FROM extra_keys)) IS TRUE
+        AND u.historical_active AND u.historical_key IS NULL AND (${storedProject("u.project")}) IS NOT NULL
+        AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
+          OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+      GROUP BY u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')
+    ) b
+  ), traced AS MATERIALIZED (
+    -- Only live evidence counts on both ledger probes. Imported rows in daily totals or float summation
+    -- differences can leave a group unexplained. Never round a difference into a match.
+    -- Balanced: the excess raw blank movement equals the named daily growth over stored labels, on all
+    -- seven counters. Any other result stays an unexplained extra. This never selects a project.
+    SELECT l.day, l.provider, l.identity, l.client, l.app, l.model,
+      (coalesce(m.req, 0) - l.requests, coalesce(m.unpriced, 0) - l.unpriced_requests,
+       coalesce(m.inp, 0) - l.input_tokens, coalesce(m.outp, 0) - l.output_tokens,
+       coalesce(m.reads, 0) - l.cache_read_tokens, coalesce(m.writes, 0) - l.cache_write_tokens,
+       coalesce(m.cost, 0) - l.cost) IS NOT DISTINCT FROM
+      (coalesce(nd.req, 0) - coalesce(ns.req, 0), coalesce(nd.unpriced, 0) - coalesce(ns.unpriced, 0),
+       coalesce(nd.inp, 0) - coalesce(ns.inp, 0), coalesce(nd.outp, 0) - coalesce(ns.outp, 0),
+       coalesce(nd.reads, 0) - coalesce(ns.reads, 0), coalesce(nd.writes, 0) - coalesce(ns.writes, 0),
+       coalesce(nd.cost, 0) - coalesce(ns.cost, 0)) AS offset_ok
+    FROM losses l
+    JOIN extra_keys k USING (day, provider, identity, client, app, model)
+    LEFT JOIN matched m USING (day, provider, identity, client, app, model)
+    LEFT JOIN named_daily nd USING (day, provider, identity, client, app, model)
+    LEFT JOIN named_stored ns USING (day, provider, identity, client, app, model)
   ), checks AS (
-    SELECT day, provider, identity, client, CASE
+    SELECT l.day, l.provider, l.identity, l.client, CASE
       WHEN bool_and(l.app = 'historical-ingest') THEN 'historical_import'
       WHEN bool_or(l.app = 'historical-ingest') THEN 'mixed_sources'
       WHEN bool_or(m.day IS NULL) THEN 'no_live_candidates'
       WHEN bool_or(m.req < l.requests) AND bool_or(m.req > l.requests) THEN 'mixed_request_counts'
       WHEN bool_or(m.req < l.requests) THEN 'fewer_live_requests'
-      WHEN bool_or(m.req > l.requests) THEN 'extra_live_requests'
+      WHEN bool_or(m.req > l.requests) THEN CASE WHEN bool_and(coalesce(t.offset_ok, false))
+        THEN 'extra_live_requests_offset' ELSE 'extra_live_requests' END
       WHEN bool_or(m.unpriced IS DISTINCT FROM l.unpriced_requests) THEN 'unpriced_counts'
       WHEN bool_or((m.inp, m.outp, m.reads, m.writes) IS DISTINCT FROM
         (l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_write_tokens)) THEN 'token_counts'
       WHEN bool_or(m.cost IS DISTINCT FROM l.cost) THEN 'cost'
     END AS mismatch
     FROM losses l LEFT JOIN matched m USING (day, provider, identity, client, app, model)
-    GROUP BY day, provider, identity, client
+    LEFT JOIN traced t USING (day, provider, identity, client, app, model)
+    GROUP BY l.day, l.provider, l.identity, l.client
   ), checked AS MATERIALIZED (
     SELECT c.*, CASE WHEN g.day IS NULL THEN 'prior_blank' ELSE g.mismatch END AS mismatch
     FROM retained c LEFT JOIN checks g USING (day, provider, identity, client)
