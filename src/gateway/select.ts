@@ -3,6 +3,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
 import type { GatewayApp } from "./types.ts";
 import { GEMINI_SCOPES, geminiScopeApplies } from "./gemini-wire.ts";
+import { codexCreditIdentities } from "./codex-settings.ts";
 import { geminiCreditTypes } from "./gemini-settings.ts";
 
 export { DEFAULT_RESERVE_PERCENT };
@@ -132,13 +133,18 @@ export async function memberUsages(
 }
 
 /**
- * True when a full member can still serve a request: Google draws purchased credits past the plan windows, the owner setting sends
- * `enabledCreditTypes`, and the member has a credit balance. Credits are drawn only for a FULL window (100% or more), never
- * for a member that is merely over the app's reserve. Without the setting a full Gemini member stays refused.
+ * True when a full member can still serve a request because the provider draws purchased credits past the plan windows and the
+ * member has credits available. Credits count only for a FULL window (100% or more), never for a member that is merely over the
+ * app's reserve. Gemini: the owner setting `enabledCreditTypes` must allow a credit type. Codex: the owner setting
+ * `creditIdentities` must name this identity (`identity` is required; without it a Codex member is never covered). Without the
+ * setting a full member stays refused.
  */
-export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undefined, nowMs = Date.now()): boolean {
+export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undefined, nowMs = Date.now(), identity?: string): boolean {
   const util = reserveUtilisationOf(usage, nowMs);
-  return app.provider === "gemini" && util !== undefined && util >= 100 && usage?.extraUsage?.available === true && geminiCreditTypes().length > 0;
+  if (util === undefined || util < 100 || usage?.extraUsage?.available !== true) return false;
+  if (app.provider === "gemini") return geminiCreditTypes().length > 0;
+  if (app.provider === "codex") return identity !== undefined && codexCreditIdentities().includes(identity);
+  return false;
 }
 
 /**
@@ -160,7 +166,7 @@ export async function pickIdentity(
   if (app.target.kind === "pin") {
     const pinned = usageForModel(await usageOf(deps, app, app.target.identity), model);
     const util = reserveUtilisationOf(pinned, nowMs);
-    if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned, nowMs)) return { reject: "reserve" };
+    if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned, nowMs, app.target.identity)) return { reject: "reserve" };
     return { identity: app.target.identity };
   }
   const configured = await allowedMembers(app, deps);
@@ -177,7 +183,7 @@ export async function pickIdentity(
       return { name, usage: util === undefined ? undefined : ({ status: "live", maxUtilization: util, capturedAt: "", ...(usage?.extraUsage ? { extraUsage: usage.extraUsage } : {}) } as PoolUsage) };
     }),
   );
-  const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage) => creditsCoverFullWindow(app, usage, nowMs) };
+  const options = { reservePercent: reserve, allowFull, canUseCredits: (usage: PoolUsage, name: string) => creditsCoverFullWindow(app, usage, nowMs, name) };
   // Session affinity (affinity.ts): the preferred member stays when it passes the same test as any other member (it is in `names`, so it is
   // configured, not logged out and not excluded; its figure is below the reserve, or credits cover a full window, or it has no fresh figure and no other member has room).
   // Headroom elsewhere is never a reason to leave it. A FULL member (100% or more) is the one exception: the normal pick spends credits

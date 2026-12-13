@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseCreditIdentities, resetCodexSettingsCache } from "../../src/gateway/codex-settings.ts";
 import { resetGeminiSettingsCache } from "../../src/gateway/gemini-settings.ts";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
@@ -474,6 +475,44 @@ describe("pickIdentity with a preferred member", () => {
       resetGeminiSettingsCache();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("Codex credits: only a listed identity spends credits when full, and only when no member has plan room", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "affinity-codex-"));
+    const file = join(dir, "gateway-codex.json");
+    writeFileSync(file, JSON.stringify({ creditIdentities: ["bob"] }));
+    const saved = process.env.AIS_GATEWAY_CODEX_SETTINGS;
+    process.env.AIS_GATEWAY_CODEX_SETTINGS = file;
+    resetCodexSettingsCache();
+    try {
+      const withCredits = (u: number): PoolUsage => ({ ...live(u), extraUsage: { available: true } as PoolUsage["extraUsage"] });
+      const codex = pool({ provider: "codex", style: "openai" });
+      // A listed member with credits is not used while another member has plan room.
+      expect(await pickIdentity(codex, depsFor({ alice: live(40), bob: withCredits(100) }))).toEqual({ identity: "alice" });
+      // Every member is full: the listed member with credits serves.
+      expect(await pickIdentity(codex, depsFor({ alice: live(100), bob: withCredits(100) }))).toEqual({ identity: "bob" });
+      // A member that is not listed never spends its credits.
+      expect(await pickIdentity(codex, depsFor({ alice: withCredits(100), carol: withCredits(100) }))).toEqual({ reject: "no-headroom" });
+      // A listed member with no credits available stays refused.
+      expect(await pickIdentity(codex, depsFor({ alice: live(100), bob: live(100) }))).toEqual({ reject: "no-headroom" });
+      // A pin: a full listed identity with credits serves; an unlisted one is refused at the reserve.
+      const pin = (identity: string) => pool({ provider: "codex", style: "openai", target: { kind: "pin", identity } });
+      expect(await pickIdentity(pin("bob"), depsFor({ bob: withCredits(100) }))).toEqual({ identity: "bob" });
+      expect(await pickIdentity(pin("carol"), depsFor({ carol: withCredits(100) }))).toEqual({ reject: "reserve" });
+      // Credits never cover a member that is over the reserve but not full.
+      expect(await pickIdentity(pool({ provider: "codex", style: "openai", reservePercent: 90 }), depsFor({ bob: withCredits(95) }))).toEqual({ reject: "no-headroom" });
+    } finally {
+      if (saved === undefined) delete process.env.AIS_GATEWAY_CODEX_SETTINGS;
+      else process.env.AIS_GATEWAY_CODEX_SETTINGS = saved;
+      resetCodexSettingsCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Codex credit setting: a malformed value allows no identity", () => {
+    expect(parseCreditIdentities({ creditIdentities: [" bob ", "bob", "", 3, "alice"] })).toEqual(["bob", "alice"]);
+    expect(parseCreditIdentities({ creditIdentities: "bob" })).toEqual([]);
+    expect(parseCreditIdentities(null)).toEqual([]);
   });
 
   test("a held (excluded) preferred member moves; the list of the others decides", async () => {

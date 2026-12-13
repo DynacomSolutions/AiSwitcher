@@ -1725,7 +1725,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const recheckNowMs = deps.now().getTime();
     const current = usageForModel(await deps.usageFor(app.provider, picked.identity).catch(() => undefined), model);
     const currentUtil = reserveUtilisationOf(current, recheckNowMs);
-    if (currentUtil !== undefined && currentUtil >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current, recheckNowMs)) picked = { reject: "no-headroom" };
+    if (currentUtil !== undefined && currentUtil >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current, recheckNowMs, picked.identity)) picked = { reject: "no-headroom" };
   }
   if (app.provider === "gemini" && "reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve")) {
     // The reserve is reached on every member by a reading taken now. The refusal is the native Google quota answer with the reset
