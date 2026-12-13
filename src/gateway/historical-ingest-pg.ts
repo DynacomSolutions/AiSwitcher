@@ -34,7 +34,7 @@ import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
-import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
+import { historicalSessionProof, recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
@@ -580,18 +580,20 @@ const isLegacyBedrockFingerprint = (fingerprint: string): boolean => /^v1:[0-9a-
  * Unpriced Codex transcript days including their blank share, for Bedrock identities. The evidence
  * `extractHistoricalHistoryEvents` uses to attribute priced `hh:bedrock:...` days to projects.
  */
-async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
+export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: readonly string[]): Promise<UnpricedProjectDayTotal[]> {
   if (names.length === 0) return [];
-  const rows = (await tx`
-      SELECT identity, to_char(ts AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day, COALESCE(lower(trim(project)), '') AS project,
+  // A conflicting archive key cannot name a project. Keep its tokens in the day denominator.
+  const rows = (await tx.unsafe(`
+      SELECT identity, to_char(ts AT TIME ZONE $1::text, 'YYYY-MM-DD') AS day,
+        CASE WHEN ${historicalSessionProof.session} IS NOT NULL THEN COALESCE(lower(trim(project)), '') ELSE '' END AS project,
         COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
-      FROM gateway_usage
-      WHERE historical_active AND app = ${HISTORICAL_INGEST_APP}
+      FROM gateway_usage g ${historicalSessionProof.join}
+      WHERE historical_active AND app = $2
         AND historical_key LIKE 'tr:%'
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
-        AND identity = ANY(${names}::text[])
-      GROUP BY 1, 2, 3`) as Record<string, unknown>[];
+        AND identity = ANY($3::text[])
+      GROUP BY 1, 2, 3`, [zone, HISTORICAL_INGEST_APP, [...names]])) as Record<string, unknown>[];
   const out: UnpricedProjectDayTotal[] = [];
   for (const r of rows) {
     if (!r.day) continue;

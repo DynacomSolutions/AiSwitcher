@@ -492,7 +492,9 @@ describe("loop 5 part 2: Bedrock host history split over unpriced project-labell
     expect(all).toContain("provider = 'codex'");
     expect(all).toContain("COALESCE(est_cost_usd, 0) = 0");
     expect(all).toContain("identity = ANY(");
-    expect(all).toContain("COALESCE(lower(trim(project)), '') AS project");
+    expect(all).toContain("THEN COALESCE(lower(trim(project)), '') ELSE '' END AS project");
+    expect(all).toContain("starts_with(g.historical_key, 'tr:' || g.provider || ':' || g.identity || ':')");
+    expect(all).toContain("btrim(g.session_key) = split_part(k.rest, ':', 1)");
     expect(all).toContain("historical_active");
     const lock = texts.findIndex((text) => text.includes("pg_try_advisory_xact_lock"));
     expect(lock).toBeGreaterThanOrEqual(0);

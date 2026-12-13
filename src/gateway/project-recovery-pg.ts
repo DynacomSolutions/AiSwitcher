@@ -110,6 +110,11 @@ const provenSession = (a: string): string => {
       AND ${session} ~ CASE WHEN ${a}.provider = 'claude' THEN '${CLAUDE_SESSION_SQL}' ELSE '${SAFE_SESSION_SQL}' END
       AND (${blankSessionKey(a)} OR btrim(${a}.session_key) = ${session}) THEN ${session} END`;
 };
+/** Shared proof for a gateway_usage row aliased as g. Keep the whole row when the proof fails. */
+export const historicalSessionProof = {
+  join: `CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k`,
+  session: provenSession("g"),
+} as const;
 const codexEvidence = (a: string): string => `(${a}.provider = 'codex' AND COALESCE(${a}.est_cost_usd, 0) = 0 AND ${a}.input_tokens + ${a}.output_tokens > 0)`;
 const TIME_WINDOW = "g.ts >= $1::timestamptz AND g.ts < $2::timestamptz";
 const WINDOW = `g.historical_active AND ${TIME_WINDOW}`;

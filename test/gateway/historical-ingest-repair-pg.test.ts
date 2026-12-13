@@ -8,6 +8,7 @@ import {
   HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY,
   ingestHistoricalUsageBatch,
   insertEventsInTx,
+  loadUnpricedProjectDays,
   readHistoricalBedrockIdentities,
   type HistoricalIngestOptions,
 } from "../../src/gateway/historical-ingest-pg.ts";
@@ -469,6 +470,38 @@ if (!url && process.env.CI && !optOut) {
     });
   }
 
+  test("conflicting Codex keys retain their blank Bedrock share and leave the ledger intact", async () => {
+    await withIngestTables(async (db) => {
+      await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${archiveAlias}, ${bedrockDay}, 100, 5, 'UTC')`;
+      const other = "fixture-org/other-repo";
+      await db.begin(async tx => {
+        await authoriseHistoricalWriter(tx);
+        return insertEventsInTx(tx, [
+          codexAliasEvidence(60),
+          { ...codexAliasEvidence(10, other, 1), historicalKey: "tr:codex:foreign-account:fixture-session:1" },
+          { ...codexAliasEvidence(10, other, 2), historicalKey: `tr:claude:${archiveAlias}:fixture-session:2` },
+          { ...codexAliasEvidence(10, other, 3), sessionKey: "other-session" },
+          codexAliasEvidence(10, null, 4),
+        ]);
+      });
+      const evidence = () => db`SELECT * FROM gateway_usage WHERE provider = 'codex' ORDER BY historical_key`;
+      const before = await evidence();
+      expect(before).toHaveLength(5);
+      const shares = await loadUnpricedProjectDays(db, "UTC", [archiveAlias]);
+      expect(shares.sort((a, b) => a.project.localeCompare(b.project))).toEqual([
+        { identity: archiveAlias, day: bedrockDay, project: "", tokens: 40 },
+        { identity: archiveAlias, day: bedrockDay, project: archiveProject, tokens: 60 },
+      ]);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([
+        { historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}:`, project: null, input_tokens: "40", est_cost_usd: 2 },
+        { historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}::p:${archiveProject}`, project: archiveProject, input_tokens: "60", est_cost_usd: 3 },
+      ]);
+      expect(await evidence()).toEqual(before);
+    });
+  });
+
   test("reconcile retires wrongly attributed Bedrock slices and preserves active totals", async () => {
     await withIngestTables(async (db) => {
       const ts = "2026-10-09T12:00:00.000Z";
@@ -489,7 +522,7 @@ if (!url && process.env.CI && !optOut) {
             provider: "bedrock" as const, identity, inputTokens: 100, outputTokens: 0, estCostUsd: 5, sessionKey: null,
           })),
           {
-            ...event(ts, "tr:codex:bedrock-evidence", project),
+            ...event(ts, `tr:codex:${identities[0]}:sess-synthetic-repair:0`, project),
             provider: "codex", identity: identities[0]!, inputTokens: 100, outputTokens: 0, estCostUsd: 0,
           },
           { ...event(ts, "tr:unrelated", null), identity: "unrelated-fixture" },

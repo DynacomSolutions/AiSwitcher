@@ -3183,6 +3183,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Invalidation resets the reconciliation version and retains the Bedrock registry fingerprint.
   Migration 0079 rewinds the rollup once for existing Codex overrides from recovery v4 or earlier and invalidates reconciliation.
   Reconciliation reads both transcript evidence sets under the historical ingest lock and keeps a separate blank share for a matched Bedrock day.
+  Only a Codex key that proves the account and agrees with any stored session can supply a project.
+  Conflicting and malformed keys keep their tokens in the blank share.
   The identity and token tolerance checks still apply to the whole day. The split preserves cost and all token totals.
 - *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is
   the first day with a reported or session-attributed project, and the tabs say "Project data starts on <day>".
