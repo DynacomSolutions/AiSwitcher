@@ -77,7 +77,7 @@ function snapshotKey(key: string, provider: string, identity: string) {
   return parts ? { prefix, day: parts[1]!, suffix: parts[2] ?? "" } : null;
 }
 
-type CoverageRow = Pick<Projection, "historical_key" | "provider" | "identity" | "model" | "project" | "est_cost_usd">;
+type CoverageRow = Pick<Projection, "historical_key" | "provider" | "identity" | "model" | "project">;
 
 function coverageGap(source: Coverage | undefined, row: CoverageRow) {
   if (!source) return "account";
@@ -86,7 +86,8 @@ function coverageGap(source: Coverage | undefined, row: CoverageRow) {
   const { prefix, day, suffix } = key;
   const model = prefix === "hh:" ? "" : `:${row.model ?? ""}`;
   const project = row.project ? `:p:${row.project}` : "";
-  const unpricedShare = row.est_cost_usd === null && prefix === "hh:models:" && suffix === `${model}:unpriced${project}`;
+  // A share keeps its `:unpriced` key after the cost backfill prices it (a recorded revision). The key names the share, not its cost.
+  const unpricedShare = prefix === "hh:models:" && suffix === `${model}:unpriced${project}`;
   if (!unpricedShare && suffix !== `${model}${project}`) return "suffix";
   const daily = source.daily.get(day);
   if (prefix !== "hh:models:" && daily && (daily.has(null) || daily.has(row.model))) return null;
@@ -221,7 +222,7 @@ export function snapshotModelDayCheck(source: readonly UsageHistoryStored[]) {
 export async function inspectSnapshotCoverage(tx: SQL, source: readonly UsageHistoryStored[]) {
   const accounts = snapshotCoverage(source);
   const rows = (await tx`
-    SELECT historical_key, provider, identity, model, project, est_cost_usd
+    SELECT historical_key, provider, identity, model, project
     FROM gateway_usage
     WHERE historical_active AND app = ${HISTORICAL_INGEST_APP} AND historical_key LIKE 'hh:%'`) as CoverageRow[];
   const missing = new Set<string>();

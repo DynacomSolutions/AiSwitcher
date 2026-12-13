@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { HISTORICAL_HISTORY_RECONCILE_VERSION, HISTORICAL_INGEST_LOCK_KEY, fenceHistoricalPublication, startHistoricalRepair } from "./historical-ledger-pg.ts";
 import type { GatewayProvider } from "./types.ts";
 import { estimateCost } from "./usage.ts";
 
@@ -15,6 +16,13 @@ import { estimateCost } from "./usage.ts";
  * pooler refuses startup parameters), and every statement carries the window bounds, so TimescaleDB excludes the other chunks. The caller
  * caps the windows per call and continues on the next tick. After a call changed rows, the tool and project rollups are rewound to the day
  * before the oldest changed row, so the Tools and Projects tabs agree.
+ *
+ * Host-history projections (`app = 'historical-ingest'`, key `hh:%`) are guarded ledger rows. An UPDATE with no revision is journalled
+ * with `repair_id` NULL, and the publisher reads that as an operator edit and blocks the account for good. So a window prices them inside
+ * ONE recorded revision (`gateway_usage_history_repairs`), under the publication lock. The cost is then journalled as a repair, stays
+ * reversible with `rollbackHistoricalRepair` (which refuses once an operator edited the row since) and never blocks a publication.
+ * A window that changes no projection starts no revision (an empty one would make the next rollback refuse). The repricing step never
+ * overwrites a projection that an operator edited. Every other ledger row is priced exactly as before.
  */
 export const BACKFILL_CHUNK_DAYS = 7;
 export const BACKFILL_MAX_CHUNKS = 2;
@@ -88,6 +96,42 @@ interface ChunkOutcome {
   stillUnpriced: Array<{ provider: string; model: string; requests: number }>;
 }
 
+const HOST_ROW = "app = 'historical-ingest' AND COALESCE(historical_key LIKE 'hh:%', false)";
+/** The publisher's own definition of an operator edit: a journalled change that belongs to no revision. */
+const OPERATOR_EDIT = `EXISTS (SELECT 1 FROM gateway_usage_historical_audit a WHERE a.table_name = 'gateway_usage' AND a.repair_id IS NULL
+  AND a.ts = gateway_usage.ts AND a.historical_key = gateway_usage.historical_key)`;
+
+/** The revision of one window transaction, started on the first projection that needs a cost. */
+interface HostRevision {
+  id?: string;
+  changed: number;
+}
+
+/**
+ * Sets the cost of the rows `where` selects (it names `gateway_usage` columns, `$1..` are `params`) and returns their `ts`. Projections
+ * are updated apart, inside the window's revision. Operator edits include a deliberately cleared price.
+ */
+async function updateCosts(tx: SQL, revision: HostRevision, cost: string, where: string, params: unknown[]): Promise<Array<{ ts: unknown }>> {
+  const live = (await tx.unsafe(`UPDATE gateway_usage SET est_cost_usd = ${cost} WHERE ${where} AND NOT (${HOST_ROW}) RETURNING ts`, params)) as Array<{ ts: unknown }>;
+  const hostWhere = `${where} AND ${HOST_ROW} AND NOT ${OPERATOR_EDIT}`;
+  if ((await tx.unsafe(`SELECT 1 FROM gateway_usage WHERE ${hostWhere} LIMIT 1`, params)).length === 0) return live;
+  if (revision.id === undefined) {
+    // Same order as a publisher: the lock first, then the fence for a repeatable-read snapshot that began before our commit.
+    await tx`SELECT pg_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY})`;
+    const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
+    if (control?.paused !== false) return live;
+    await fenceHistoricalPublication(tx);
+    revision.id = await startHistoricalRepair(tx, [], HISTORICAL_HISTORY_RECONCILE_VERSION);
+  } else {
+    await tx`SELECT set_config('ais.history_repair_id', ${revision.id}, true)`;
+  }
+  const host = (await tx.unsafe(`UPDATE gateway_usage SET est_cost_usd = ${cost} WHERE ${hostWhere} RETURNING ts`, params)) as Array<{ ts: unknown }>;
+  // The revision covers the projections only: a later statement of this transaction is journalled as before.
+  await tx`SELECT set_config('ais.history_repair_id', '', true), set_config('ais.history_writer', '', true)`;
+  revision.changed += host.length;
+  return [...live, ...host];
+}
+
 async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<CostBackfillOptions, "statementTimeoutMs" | "lockTimeoutMs">> & { reprice: boolean }): Promise<ChunkOutcome> {
   const out: ChunkOutcome = { updated: 0, repriced: 0, oldest: undefined, stillUnpriced: [] };
   const lo = from.toISOString();
@@ -99,6 +143,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
   await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(opts.lockTimeoutMs)}`);
+    const revision: HostRevision = { changed: 0 };
     const groups = (await tx.unsafe(
       `SELECT provider, model, COUNT(*) AS requests FROM gateway_usage
        WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0
@@ -114,12 +159,11 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
         continue;
       }
       // RETURNING gives the changed rows themselves, so the count never depends on a driver field.
-      const done = (await tx.unsafe(
-        `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)}
-         WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0
-         RETURNING ts`,
+      const done = await updateCosts(
+        tx, revision, costOf(rates),
+        `historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0`,
         [lo, hi, provider, model],
-      )) as Array<{ ts: unknown }>;
+      );
       out.updated += done.length;
       for (const r of done) touch(r.ts);
     }
@@ -131,16 +175,19 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
       for (const step of steps) {
         const rates = ratesFor(step.provider, step.price);
         if (!rates) continue;
-        const done = (await tx.unsafe(
-          `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)}
-           WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND provider = $3 AND status = 'ok' AND ${step.where}
-             AND est_cost_usd > 0 AND ${TOKENS} > 0 AND abs(est_cost_usd - ${costOf(rates)}) > 1e-9
-           RETURNING ts`,
+        const done = await updateCosts(
+          tx, revision, costOf(rates),
+          `historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND provider = $3 AND status = 'ok' AND ${step.where}
+             AND est_cost_usd > 0 AND ${TOKENS} > 0 AND abs(est_cost_usd - ${costOf(rates)}) > 1e-9`,
           [lo, hi, step.provider],
-        )) as Array<{ ts: unknown }>;
+        );
         out.repriced += done.length;
         for (const r of done) touch(r.ts);
       }
+    }
+    // A concurrent change removed every candidate. Abort the window rather than commit an empty revision.
+    if (revision.id !== undefined && revision.changed === 0) {
+      throw new Error("host cost candidates changed during backfill, retry the window");
     }
   });
   return out;

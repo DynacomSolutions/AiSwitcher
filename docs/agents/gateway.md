@@ -3466,6 +3466,8 @@ Current project rollups and diagnostics count active rows.
   The reader hashes verified bytes at the other archive’s part boundaries. Publication checks the hashes again against the current part list.
   The importer reuses a matching ledger event and keeps its project. Time and token counts alone cannot establish a match.
 - Inspect `gateway_usage_history_repairs` and its audit entries by `repair_id`.
+  Cost backfill records one revision per window that changes host projections. It skips paused projections and operator edits.
+  A priced share keeps its original `:unpriced` key until reconciliation. Roll back newer cost revisions before earlier repairs.
   From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
   A later operator edit aborts the transaction, even if the row has the same value again.
   Rollback pauses publication, marks any affected archive checkpoints for replay, and sets the reconcile version to zero.

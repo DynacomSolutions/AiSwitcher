@@ -22,11 +22,13 @@ import { compareRetainedProjects, readRetainedSessionPreview, readProjectsDiagno
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
-import { authoriseHistoricalWriter, rollbackHistoricalRepair } from "../../src/gateway/historical-ledger-pg.ts";
+import { authoriseHistoricalWriter, inspectSnapshotCoverage, rollbackHistoricalRepair } from "../../src/gateway/historical-ledger-pg.ts";
 import { type UsageHistoryRow } from "../../src/gateway/types.ts";
 import { PROJECT_RECOVERY_VERSION, recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
 import { SAFE_SESSION_SQL, sessionFromHistoricalKey } from "../../src/gateway/project-recovery.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
+import { backfillNullCosts } from "../../src/gateway/cost-backfill-pg.ts";
+import { setFetchedChatPriceLookup } from "../../src/identities/model-pricing.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
 const optOut = process.env.AIS_GATEWAY_TEST_NO_DATABASE === "1";
@@ -2125,5 +2127,178 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  describe("cost backfill on host-history projections", () => {
+    const LATE_MODEL = "glm-synthetic-late-price";
+    const lateShare = (provider: string, cost: number): UsageHistoryRow => ({
+      source: "host-snapshot-models", generation: "2026-10-12T00:00:00.000Z", provider, identity: "synthetic-share", day: null, model: LATE_MODEL,
+      inputTokens: 1_000_000, outputTokens: 500_000, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 3, estCostUsd: cost,
+      firstDay: "2026-10-09", lastDay: "2026-10-09", zone: "UTC",
+    });
+    // The price arrives after the share was published as unpriced: 1M input at 2 and 0.5M output at 8 USD per million = 6 USD.
+    const lateLookup = (id: string) => id === LATE_MODEL
+      ? { usdPer1mInput: 2, usdPer1mOutput: 8, usdPer1mCacheRead: 0.2, usdPer1mCacheWrite: 2 } : undefined;
+    const window = { from: new Date("2026-10-01T00:00:00Z"), to: new Date("2026-10-20T00:00:00Z") };
+    const SHARE_KEY = `hh:models:zai:synthetic-share:2026-10-09:${LATE_MODEL}`;
+
+    async function publishMixedDay(db: SQL, store: PgGatewayStore) {
+      await store.upsertUsageHistory([lateShare("zai", 42), lateShare("z-ai", 0)]);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(2);
+      expect<unknown>(await db`SELECT historical_key, est_cost_usd FROM gateway_usage WHERE historical_active ORDER BY historical_key`).toEqual([
+        { historical_key: SHARE_KEY, est_cost_usd: 42 }, { historical_key: `${SHARE_KEY}:unpriced`, est_cost_usd: null },
+      ]);
+    }
+    const manualEdits = (db: SQL) => db`SELECT count(*)::int AS n FROM gateway_usage_historical_audit
+      WHERE table_name = 'gateway_usage' AND repair_id IS NULL`;
+    const activeTotals = (db: SQL) => db`SELECT sum(input_tokens)::text AS input, sum(output_tokens)::text AS output,
+      round(sum(coalesce(est_cost_usd, 0))::numeric, 6)::float8 AS cost FROM gateway_usage WHERE historical_active`;
+
+    test("pricing an unpriced share is audited as a repair, keeps publication open and conserves usage", async () => {
+      await withIngestTables(async (db) => {
+        const store = new PgGatewayStore(url!, { sql: db });
+        await publishMixedDay(db, store);
+        const coverage = async () => inspectSnapshotCoverage(db, await store.usageHistory({ generation: "2026-10-12T00:00:00.000Z" }));
+        expect(await coverage()).toMatchObject({ activeRows: 2, uncoveredRows: 0, gaps: [] });
+        const [before] = await activeTotals(db);
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1, stillUnpriced: [] });
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+        expect<unknown>(await db`SELECT historical_key, est_cost_usd, input_tokens::text AS input, historical_active FROM gateway_usage ORDER BY historical_key`).toEqual([
+          { historical_key: SHARE_KEY, est_cost_usd: 42, input: "1000000", historical_active: true },
+          { historical_key: `${SHARE_KEY}:unpriced`, est_cost_usd: 6, input: "1000000", historical_active: true },
+        ]);
+        // The backfill is a recorded repair, not an operator edit.
+        expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+        expect<unknown>(await db`SELECT count(*)::int AS n FROM gateway_usage_historical_audit a JOIN gateway_usage_history_repairs r ON r.id = a.repair_id
+          WHERE a.table_name = 'gateway_usage' AND a.operation = 'UPDATE' AND a.historical_key = ${`${SHARE_KEY}:unpriced`} AND r.reverted_at IS NULL`).toEqual([{ n: 1 }]);
+        // A priced share keeps its unpriced key: it is still a covered share, not a gap.
+        expect(await coverage()).toMatchObject({ activeRows: 2, uncoveredRows: 0, uncoveredAccounts: 0, gaps: [] });
+        const [after] = await activeTotals(db);
+        expect(after).toEqual({ ...before, cost: 48 });
+
+        // The next publication is not blocked: the priced input replaces both rows with one conserved row and keeps the old one.
+        await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          await ingestHistoricalUsageBatch(db);
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+        expect<unknown>(await db`SELECT blocked_accounts FROM gateway_usage_historical_history_state`).toEqual([{ blocked_accounts: 0 }]);
+        expect<unknown>(await db`SELECT historical_key, historical_active, est_cost_usd FROM gateway_usage ORDER BY historical_key`).toEqual([
+          { historical_key: SHARE_KEY, historical_active: true, est_cost_usd: 48 },
+          { historical_key: `${SHARE_KEY}:unpriced`, historical_active: false, est_cost_usd: 6 },
+        ]);
+        expect(await activeTotals(db)).toEqual([{ ...before, cost: 48 }]);
+      });
+    });
+
+    test("an operator cost edit on another host row still blocks that account only", async () => {
+      await withIngestTables(async (db) => {
+        const store = new PgGatewayStore(url!, { sql: db });
+        await store.upsertUsageHistory([lateShare("zai", 42), lateShare("z-ai", 0), snapshot()]);
+        expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(3);
+        const other = "hh:daily:bedrock:synthetic-ledger:2026-10-09:";
+        await db`UPDATE gateway_usage SET est_cost_usd = 99 WHERE historical_key = ${other}`;
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1 });
+          // The backfill cannot hide or absorb the operator edit.
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 1 }]);
+          await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+          await store.upsertUsageHistory([snapshot({ generation: "2026-10-13T00:00:00.000Z", estCostUsd: 5 })]);
+          await ingestHistoricalUsageBatch(db);
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+        expect<unknown>(await db`SELECT max(blocked_accounts)::int AS blocked FROM gateway_usage_historical_history_state`).toEqual([{ blocked: 1 }]);
+        expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_key = ${other}`).toEqual([{ est_cost_usd: 99 }]);
+        expect<unknown>(await db`SELECT historical_key, historical_active FROM gateway_usage WHERE identity = 'synthetic-share' ORDER BY historical_key`).toEqual([
+          { historical_key: SHARE_KEY, historical_active: true }, { historical_key: `${SHARE_KEY}:unpriced`, historical_active: false },
+        ]);
+      });
+    });
+
+    for (const editedAfter of [false, true]) test(editedAfter ? "rollback refuses a later operator edit" : "rollback restores the original null cost", async () => {
+      await withIngestTables(async (db) => {
+        const store = new PgGatewayStore(url!, { sql: db });
+        await publishMixedDay(db, store);
+        const ledger = () => db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY ts, historical_key`;
+        const initial = await ledger();
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          await backfillNullCosts(db, window);
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+        const priced = await ledger();
+        expect(priced).not.toEqual(initial);
+
+        if (editedAfter) {
+          const key = `${SHARE_KEY}:unpriced`;
+          await db`UPDATE gateway_usage SET est_cost_usd = 77 WHERE historical_key = ${key}`;
+          const edited = await ledger();
+          await expect(rollbackHistoricalRepair(db)).rejects.toThrow("conflicts with a later ledger edit");
+          expect(await ledger()).toEqual(edited);
+          return;
+        }
+        expect(await rollbackHistoricalRepair(db)).toMatchObject({ minTs: "2026-10-09T12:00:00.000Z" });
+        expect(await ledger()).toEqual(initial);
+      });
+    });
+
+    test("a pause and an operator-cleared price each prevent host backfill", async () => {
+      await withIngestTables(async db => {
+        await publishMixedDay(db, new PgGatewayStore(url!, { sql: db }));
+        const key = `${SHARE_KEY}:unpriced`;
+        await db`UPDATE gateway_usage_history_repair_control SET paused = true WHERE id = 1`;
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          expect((await backfillNullCosts(db, window)).updated).toBe(0);
+          await db`UPDATE gateway_usage_history_repair_control SET paused = false WHERE id = 1`;
+          await db`UPDATE gateway_usage SET est_cost_usd = 6 WHERE historical_key = ${key}`;
+          await db`UPDATE gateway_usage SET est_cost_usd = NULL WHERE historical_key = ${key}`;
+          expect((await backfillNullCosts(db, window)).updated).toBe(0);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 2 }]);
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+      });
+    });
+
+    test("repricing skips an operator-edited projection and an empty pass leaves no revision", async () => {
+      await withIngestTables(async (db) => {
+        await db`SET ais.history_writer = '14'`;
+        for (const [id, key] of [["acct-a", "hh:models:kimi:acct-a:2026-10-09:claude-sonnet-4-5"], ["acct-b", "hh:models:kimi:acct-b:2026-10-09:claude-sonnet-4-5"]]) {
+          await db`INSERT INTO gateway_usage (ts, app, provider, identity, model, historical_key, input_tokens, output_tokens, cache_read_tokens,
+              cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, client, route_kind)
+            VALUES ('2026-10-09T12:00:00Z', 'historical-ingest', 'kimi', ${id}, 'claude-sonnet-4-5', ${key}, 1000000, 0, 0, 0, 3, 'ok', 200, 0, false,
+              'host-history', 'model')`;
+        }
+        await db`RESET ais.history_writer`;
+        await db`UPDATE gateway_usage SET est_cost_usd = 9 WHERE identity = 'acct-b'`;
+        const repairs = () => db`SELECT count(*)::int AS n FROM gateway_usage_history_repairs`;
+        const result = await backfillNullCosts(db, { ...window, reprice: true });
+        expect(result.repriced).toBe(1);
+        expect<unknown>(await db`SELECT identity, est_cost_usd FROM gateway_usage ORDER BY identity`).toEqual([
+          { identity: "acct-a", est_cost_usd: 2 }, { identity: "acct-b", est_cost_usd: 9 },
+        ]);
+        expect<unknown>(await repairs()).toEqual([{ n: 1 }]);
+        expect<unknown>(await manualEdits(db)).toEqual([{ n: 1 }]);
+
+        // Nothing is left to price: the next pass starts no revision, so a rollback still reaches the earlier ones.
+        expect(await backfillNullCosts(db, { ...window, reprice: true })).toMatchObject({ updated: 0, repriced: 0 });
+        expect<unknown>(await repairs()).toEqual([{ n: 1 }]);
+
+        // A live row is priced as before, outside any revision.
+        await db`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, status, http_status, latency_ms, streamed)
+          VALUES ('2026-10-10T12:00:00Z', 'synthetic-app', 'claude', 'acct-live', 'claude-sonnet-4-5', 1000, 0, 0, 0, 'ok', 200, 0, false)`;
+        expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1 });
+        expect<unknown>(await repairs()).toEqual([{ n: 1 }]);
+      });
+    });
+  });
 
 }
