@@ -224,7 +224,7 @@ if (!url && process.env.CI && !optOut) {
     await withIngestTables(async db => {
       await db.unsafe(`
         INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, requests, input_tokens, est_cost_usd)
-        VALUES ('Asia/Bangkok','2026-09-10','claude','a','cli','fixture/one',4,40,10),
+        VALUES ('Asia/Bangkok','2026-09-10','claude','a','cli','fixture/one',5,40,10),
                ('Asia/Bangkok','2026-09-10','claude','b','cli','fixture/one',1,10,5),
                ('Asia/Bangkok','2026-09-10','claude','c','cli','fixture/one',1,10,6),
                ('Asia/Bangkok','2026-09-10','claude','d','cli','fixture/one',1,10,7),
@@ -245,7 +245,10 @@ if (!url && process.env.CI && !optOut) {
           cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
         SELECT ts::timestamptz, 'claude', account, 'cli', app, session, project, inp, 0, 0, 0, cost, 'ok', 200, 1, false
         FROM (VALUES
-          ('2026-09-09T17:00Z','a','fixture','direct',NULL,10,1),
+          ('2026-09-09T16:59:59.999Z','a','fixture','before',NULL,10,50),
+          ('2026-09-09T17:00Z','a','fixture','direct',NULL,6,0.25),
+          ('2026-09-10T16:59:59.999Z','a','fixture','direct',NULL,4,0.75),
+          ('2026-09-10T17:00Z','a','fixture','after',NULL,10,50),
           ('2026-09-10T00:00Z','a','fixture','foreign',NULL,10,2),
           ('2026-09-10T01:00Z','a','fixture','mixed',NULL,10,3),
           ('2026-09-10T02:00Z','a','fixture',NULL,NULL,10,4),
@@ -275,7 +278,7 @@ if (!url && process.env.CI && !optOut) {
         expect(preview?.rows).toEqual([
           { provider: "claude", reason: "conflict", requests: 1, tokens: 10, estCostUsd: 3 },
           { provider: "claude", reason: "no_session", requests: 1, tokens: 10, estCostUsd: 4 },
-          { provider: "claude", reason: "same_session", requests: 1, tokens: 10, estCostUsd: 1 },
+          { provider: "claude", reason: "same_session", requests: 2, tokens: 10, estCostUsd: 1 },
           { provider: "claude", reason: "unconfirmed", requests: 1, tokens: 10, estCostUsd: 2 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 1, tokens: 10, estCostUsd: 6 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "historical_import", requests: 1, tokens: 10, estCostUsd: 12 },
@@ -292,7 +295,7 @@ if (!url && process.env.CI && !optOut) {
       await db`UPDATE gateway_usage SET session_key = ' ' WHERE project IS NULL`;
       const after = (await readRetainedSessionPreview(db))!.rows;
       expect(after).toEqual([
-        { provider: "claude", reason: "no_session", requests: 4, tokens: 40, estCostUsd: 10 },
+        { provider: "claude", reason: "no_session", requests: 5, tokens: 40, estCostUsd: 10 },
         ...before.filter(row => row.reason === "unmatched_balance"),
       ]);
     });

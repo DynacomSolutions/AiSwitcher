@@ -142,27 +142,32 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
         AND (h.day, h.provider, h.identity, h.client) = (l.day, l.provider, l.identity, l.client)
     )
   ), live_blanks AS MATERIALIZED (
-    -- Scan the bounded ledger once, independently of the number of app and model combinations.
-    SELECT (u.ts AT TIME ZONE $1::text)::date AS day, u.provider, u.identity, coalesce(u.client, '') AS client,
-           u.app, coalesce(u.model, '') AS model, u.session_key, u.input_tokens, u.output_tokens,
-           u.cache_read_tokens, u.cache_write_tokens, u.est_cost_usd
-    FROM gateway_usage u
-    WHERE u.ts >= (SELECT min(day) FROM live_losses)::timestamp AT TIME ZONE $1
-      AND u.ts < (SELECT max(day) + 1 FROM live_losses)::timestamp AT TIME ZONE $1
-      AND (u.ts AT TIME ZONE $1::text)::date IN (SELECT day FROM live_losses)
-      AND u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
-      AND nullif(u.project, '') IS NULL
-      AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
-        OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+    -- Probe the (app, ts) index once per distinct local day and app. Separate midnights
+    -- preserve short and long days. Aggregate before joining sessions to the lost project.
+    SELECT w.day, w.app, b.*
+    FROM (SELECT DISTINCT day, app FROM live_losses) w
+    CROSS JOIN LATERAL (
+      SELECT u.provider, u.identity, coalesce(u.client, '') AS client, coalesce(u.model, '') AS model,
+             u.session_key, count(*) AS req, sum(u.input_tokens) AS inp, sum(u.output_tokens) AS outp,
+             sum(u.cache_read_tokens) AS reads, sum(u.cache_write_tokens) AS writes,
+             count(*) FILTER (WHERE u.est_cost_usd IS NULL AND
+               (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) > 0) AS unpriced,
+             coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
+      FROM gateway_usage u
+      WHERE u.app = w.app AND u.ts >= w.day::timestamp AT TIME ZONE $1
+        AND u.ts < (w.day + 1)::timestamp AT TIME ZONE $1
+        -- Keep membership as a filter so PostgreSQL can hash the small set of loss keys
+        -- before it materialises unrelated requests from the same busy app.
+        AND ((w.day, u.app, u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')) IN
+          (SELECT day, app, provider, identity, client, model FROM live_losses)) IS TRUE
+        AND u.historical_active AND u.historical_key IS NULL AND nullif(u.project, '') IS NULL
+        AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
+          OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+      GROUP BY u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, ''), u.session_key
+    ) b
   ), candidates AS MATERIALIZED (
-    SELECT l.day, u.provider, u.identity, l.client, l.app, l.model, u.session_key, l.project,
-           count(*) AS req, sum(u.input_tokens) AS inp, sum(u.output_tokens) AS outp,
-           sum(u.cache_read_tokens) AS reads, sum(u.cache_write_tokens) AS writes,
-           count(*) FILTER (WHERE u.est_cost_usd IS NULL AND
-             (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) > 0) AS unpriced,
-           coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
+    SELECT u.*, l.project
     FROM live_losses l JOIN live_blanks u USING (day, provider, identity, client, app, model)
-    GROUP BY l.day, u.provider, u.identity, l.client, l.app, l.model, u.session_key, l.project
   ), matched AS (
     SELECT day, provider, identity, client, app, model, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
            sum(reads) AS reads, sum(writes) AS writes, sum(unpriced) AS unpriced, sum(cost) AS cost
