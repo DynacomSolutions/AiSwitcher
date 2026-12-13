@@ -97,8 +97,9 @@ function manager(written: string, over: { adopt?: boolean; exitAfter?: Promise<u
     resolveIdentity: async () => ({ cfg: codexCfg(), configDir: folder, identityName: "work" }),
     fingerprint: async () => undefined,
     spawn: () => {
-      void writeFile(join(folder, "auth.json"), written);
-      return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: (over.exitAfter ?? Promise.resolve()).then(() => 0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
+      // The fake tool exits only after it wrote the login, as the real tool does. An unawaited write raced the flow's read of the folder.
+      const wrote = writeFile(join(folder, "auth.json"), written);
+      return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: Promise.all([wrote, over.exitAfter ?? Promise.resolve()]).then(() => 0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
     },
     ...(over.adopt === false ? {} : { adoptLogin: (t, n, d) => adoptLoginIntoGateway(t, n, d, routeOpts) }),
   });
