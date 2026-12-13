@@ -2005,6 +2005,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     port: opts.adminPort,
     fetch(req, server) {
       const path = new URL(req.url).pathname;
+      // The console allows 75 seconds for the ledger recount and the separate archive checks.
+      // Bun otherwise resets the socket after 10 seconds, before the first statement deadline.
+      if (req.method === "GET" && path === "/usage/projects/diagnostics") server.timeout(req, 75);
       if (path === POOL_THRESHOLDS_PATH || path.startsWith("/limits/pools/")) server.timeout(req, 30);
       return handleAdmin(req, server);
     },

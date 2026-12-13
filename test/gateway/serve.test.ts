@@ -447,6 +447,26 @@ describe("serve lifecycle", () => {
     expect(text).toContain('ais_gateway_credential_unreadable_total{app="broken",provider="claude",identity="missing"} 1');
   });
 
+  test("project diagnostics survive the default admin idle timeout during a slow recount", async () => {
+    const read = spyOn(store, "usageProjectsDiagnostics").mockImplementation(async () => {
+      await Bun.sleep(12_500);
+      return undefined;
+    });
+    try {
+      const g = await boot();
+      const url = `${base({ port: g.adminPort })}/usage/projects/diagnostics`;
+      expect((await fetch(url)).status).toBe(401);
+      expect(read).not.toHaveBeenCalled();
+      const response = await fetch(url, { headers: { authorization: `Bearer ${ADMIN}` } });
+      // The memory store has no database. Its normal response must reach the caller intact.
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: "not_configured" });
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      read.mockRestore();
+    }
+  }, 25_000);
+
   test("a revoke on one replica stops the old token on the other at once, and the name cannot be reused", async () => {
     const token = await seed();
     const a = await boot();

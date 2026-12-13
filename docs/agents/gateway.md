@@ -3015,6 +3015,8 @@ A legacy source name describes the origin of an import. It never directs a reade
 5. Use active `gateway_usage` events for reporting. Keep original timestamps. Derive calendar days in the served zone.
 6. Compare requests, all four token counters, missing prices and known cost by day, provider and account. Include blank projects.
 7. Verify the recovery cursor and monthly reconciliation in `/api/usage/projects/diagnostics`. Rollup completion alone proves neither coverage nor attribution.
+   The admin server allows 75 seconds for this GET request, matching the console deadline.
+   The database keeps its shorter statement timeouts. A failed request gives no evidence of a zero balance.
 
 Live project evidence requires active usage with no historical key and excludes the historical importer.
 This rule applies to the known project list and account-scoped session recovery. Stored archive evidence remains separate.
