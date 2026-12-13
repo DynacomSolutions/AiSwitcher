@@ -764,13 +764,14 @@ export async function refreshArchiveProof(sql: SQL, { limit = ARCHIVE_PROOF_REFR
   const seeded = new Set((await sql`SELECT identity FROM gateway_usage_archive_proof_seed WHERE identity = ANY(${[...names]}::text[])` as Array<{ identity: string }>)
     .map((row) => row.identity));
   for (const identity of names.filter((name) => !seeded.has(name))) {
-    // Seed in one transaction. A trigger already marks changes made after the migration, so no pair is lost between the scan and the commit.
+    // A session can resolve after the scan but before its dependency exists for the trigger to mark.
+    // Recheck newly seeded pairs against the ledger before accepting archive evidence.
     await sql.begin(async (tx) => {
       if (statementMs !== undefined) await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
       const pairs = await pendingLedgerPairs(tx, [identity]);
       if (pairs.length > 0) {
-        await tx`INSERT INTO gateway_usage_archive_proof (identity, session)
-          SELECT ${identity}, session FROM unnest(${pairs.map((pair) => pair.session)}::text[]) AS pending(session)
+        await tx`INSERT INTO gateway_usage_archive_proof (identity, session, ledger_dirty)
+          SELECT ${identity}, session, true FROM unnest(${pairs.map((pair) => pair.session)}::text[]) AS pending(session)
           ON CONFLICT DO NOTHING`;
       }
       await tx`INSERT INTO gateway_usage_archive_proof_seed (identity) VALUES (${identity}) ON CONFLICT DO NOTHING`;

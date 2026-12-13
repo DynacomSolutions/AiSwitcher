@@ -795,6 +795,28 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("a session resolved during the initial ledger scan leaves no stale dependency", async () => {
+    await withIngestTables(async (db, other) => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      // Simulate a pre-migration ledger with no dependency cache.
+      await db`DELETE FROM gateway_usage_archive_proof`;
+      await db`INSERT INTO gateway_usage_archive_proof_publication (id, names) VALUES (1, ARRAY[${archiveAlias}]::text[])`;
+      const result = await refreshArchiveProof(recorded(db, [], {
+        text: "SELECT DISTINCT identity, ",
+        run: async () => {
+          await other`UPDATE gateway_usage SET session_key = ${proofSession} WHERE historical_key LIKE 'tr:codex:%'`;
+        },
+      }));
+      expect(result.seeded).toBe(1);
+      expect(await proofRows(db)).toEqual([]);
+      const idle: string[] = [];
+      await refreshArchiveProof(recorded(db, idle));
+      expect(ledgerScans(idle)).toEqual([]);
+      expect(archiveReads(idle)).toEqual([]);
+    });
+  });
+
   test("a pair that is no longer pending leaves the proof once", async () => {
     await withIngestTables(async db => {
       await addBedrockHistory(db);

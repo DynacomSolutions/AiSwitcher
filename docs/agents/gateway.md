@@ -3166,7 +3166,9 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Triggers keep the rows current. A pending ledger row adds its pair. A ledger row that stops being pending, or is deleted, sets `ledger_dirty`.
   A Codex session file or transcript that is inserted, deleted or changed in `kind`, session, account or place marks only the pairs of its session (the pairs of its account, when it names one). A path row never marks anything.
   A reader rechecks only marked pairs, and only for the published account names. It drops a `ledger_dirty` pair that is no longer pending, and it stores a result only when the `version` is the one it saw before it read, so a change during the read stays marked.
-  Stale means that the digest of the current proof differs from the published digest. Evidence of another account, tool or session marks nothing and never republishes. An idle tick reads no archive row and no ledger row.
+  Publication becomes stale when the current proof digest differs from the published digest.
+  The first scan marks new dependencies for a ledger check because a session can resolve during the scan.
+  After that check, an idle refresh of a seeded account reads neither the archive nor the ledger.
   A blocked or paused publication keeps the last complete digest, so it retries with the same evidence. A pause also stops the refresh.
   An account that is not seeded (for example a ledger from before `0083`) reads its pending pairs from the ledger until the refresh seeds it. If the stored rows lack a pair that the ledger names, the publisher seeds that account again.
   The refresh runs before and after a publication, outside its transaction, and a failure only logs a warning. It checks at most 1000 marked pairs a tick. Readers check the rest themselves.
