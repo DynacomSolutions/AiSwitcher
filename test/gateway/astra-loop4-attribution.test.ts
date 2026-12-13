@@ -209,6 +209,8 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     flipSecondObject?: boolean;
     wrongKey?: boolean;
     bulkIdentities?: string[];
+    checkpointIdentity?: string;
+    savedAccounts?: unknown[];
   }
 
   async function harness(over: HarnessOptions) {
@@ -233,6 +235,7 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
         return [{
           id: bulk ? "8" : "7",
           kind: "claude",
+          checkpoint_identity: over.checkpointIdentity,
           identity: over.identity === undefined ? IDENTITY : over.identity,
           root: over.root === undefined ? null : over.root,
           rel_path: bulk ? over.relPath?.replace(SESSION, "second-session") : over.relPath ?? null,
@@ -267,6 +270,7 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
           ledger.state.set("8", { status: "done", error: "post_cutoff", events: 0 });
           return [{ ok: 1 }];
         }
+        over.savedAccounts?.push(values[2]);
         ledger.state.set(String(values[0]), { status: String(values[8]), error: (values[9] as string | null) ?? null, events: Number(values[6]) });
         return [];
       }
@@ -366,6 +370,30 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(res.eventsInserted).toBe(0);
     expect(h.ledger.objectReads).toBe(0);
     expect(h.ledger.state.get("7")).toEqual({ status: "done", error: "post_cutoff", events: 0 });
+  });
+
+  test("a stored account or checkpoint cannot validate another Claude session in either import path", async () => {
+    const dir = "/srv/fixture/.claude/identities/custom-dir";
+    const loadClaudeRegistry = async () => ({ registry: new Map([[dir, IDENTITY]]), fingerprint: "fixture", excluded: 0 });
+    const key = "-srv-repositories-acme-org-ergon-repo";
+    for (const prefix of ["", "/projects", "/projects/" + key]) {
+      const relPath = ("/projects/" + key + "/wrong-session.jsonl").slice(prefix.length + 1);
+      for (const checkpointIdentity of [undefined, IDENTITY]) {
+        const bulkIdentities: string[] = [];
+        const savedAccounts: unknown[] = [];
+        const file = { project: null, root: dir + prefix, relPath, identity: checkpointIdentity ? null : IDENTITY, checkpointIdentity, savedAccounts };
+        const early = await harness({ ...file, startedAt: "2026-05-02T08:00:00Z" });
+        await ingestHistoricalUsageBatch(early.sql, { sessionsArchive: early.archive, loadClaudeRegistry });
+        expect(early.ledger.objectReads).toBe(0);
+        expect(early.ledger.keys.size).toBe(0);
+        expect(early.ledger.state.get("7")).toEqual({ status: "skipped", error: "native_unproven", events: 0 });
+        expect(savedAccounts).toEqual([checkpointIdentity ?? null]);
+        const late = await harness({ ...file, startedAt: "2026-11-20T00:00:00Z", bulkIdentities });
+        await ingestHistoricalUsageBatch(late.sql, { sessionsArchive: late.archive, loadClaudeRegistry });
+        expect(bulkIdentities).toEqual([]);
+        expect(late.ledger.state.get("7")?.error).toBe("native_unproven");
+      }
+    }
   });
 
   test("normal and bulk imports keep identical Claude keys across all three native project roots", async () => {

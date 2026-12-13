@@ -3108,6 +3108,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   A native archive root can end at the config directory, `projects` or `projects/<encoded-folder>`.
   Both import paths, recovery and rollups check the complete native project path and registered account.
   A stored identity alone cannot prove a native project folder at any of the three boundaries.
+  Before extraction or cutoff, the importer checks the session reference against the filename even with a matching account or checkpoint.
   A custom directory name need not equal the account name. An existing checkpoint still takes precedence.
   Only an exact session file or direct subagent file can supply the folder. A conflicting checkpoint blocks import.
   The folder must also match the exact native session reference. If ownership cannot be proven the folder is not used (fail closed).

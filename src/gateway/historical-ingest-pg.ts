@@ -1,3 +1,4 @@
+import { claudeRefsFromPath } from "../cli/sessions/claude-indexer.ts";
 import { dayInZone } from "./tools-rollup.ts";
 import { codexRefFromPath } from "../cli/sessions/codex-indexer.ts";
 import { parseMetaLine } from "../cli/sessions/codex.ts";
@@ -1371,7 +1372,16 @@ export function nativeSessionVerdict(
   const identity = sessionImportIdentity(file, state.registry);
   if (!identity || registryClaudeIdentity(file.root, state.registry) !== identity || conflicted.has(file.session_ref)) return "block";
   const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
-  if (nativeClaudeRoot(file.root)?.key && !nativeProjectFile(file, state.registry, identity)) return "block";
+  // An account or checkpoint proves no session. Validate the filename even when the folder cannot name a project.
+  const native = nativeClaudeRoot(file.root);
+  if (!native?.dir || !file.root) return "block";
+  const suffix = file.root.replaceAll("\\", "/").replace(/\/+$/, "").slice(native.dir.length);
+  const path = suffix + "/" + (file.rel_path ?? "").replaceAll("\\", "/");
+  if (path.startsWith("/projects/")) {
+    const tail = path.match(/^\/projects\/[^/]+\/(.+)$/u)?.[1];
+    if (!tail || claudeRefsFromPath(tail).sessionRef !== file.session_ref) return "block";
+    if (native.key && !nativeProjectFile(file, state.registry, identity)) return "block";
+  }
   return sessionFileMatchesIdentity(place, identity, state.registry) ? "ok" : "block";
 }
 
