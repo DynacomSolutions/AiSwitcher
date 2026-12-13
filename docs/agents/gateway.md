@@ -3170,6 +3170,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   `gateway_usage_archive_proof_seed` lists the accounts whose pending pairs one scan has stored. `gateway_usage_archive_proof_publication` holds the account names (aliases included) and the proof digest of the last complete publication.
   Migration `0084` checks both row images when an application or provider changes.
   It preserves existing sequence values. Earlier installations with per-pair counters use negative sequence values to avoid collisions.
+  Migration `0085` matches the Codex session reader when it trims account names. A blank name requires a path check.
+  It marks existing cached answers for one recheck, including withdrawals that the old trigger missed. It changes no ledger or archive rows.
   Triggers keep the rows current. A pending ledger row adds its pair. A ledger row that stops being pending, or is deleted, sets `ledger_dirty`.
   A Codex session file or transcript that is inserted, deleted or changed in `kind`, session, account or place marks only the pairs of its session (the pairs of its account, when it names one). A path row never marks anything.
   Readers recheck only marked pairs for published accounts.

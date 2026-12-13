@@ -708,6 +708,60 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("the account trim upgrade invalidates stale proof and fences an earlier refresh", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      // Simulate a withdrawal that the old trigger missed.
+      const [old] = await db`UPDATE gateway_usage_archive_proof SET archived = true, dirty = false
+        WHERE identity = ${archiveAlias} AND session = ${proofSession} RETURNING version::text`;
+      const ledger = async () => [...await db`SELECT * FROM gateway_usage ORDER BY historical_key`];
+      const before = await ledger();
+      const publication = await published(db);
+      const migration = await Bun.file(new URL("../../src/gateway/migrations/0085_archive_proof_identity.sql", import.meta.url)).text();
+      await db.unsafe(migration).simple();
+      expect(await db`UPDATE gateway_usage_archive_proof SET dirty = false WHERE version = ${old.version}::bigint RETURNING 1`).toHaveLength(0);
+      expect(await proofRows(db)).toEqual([
+        { identity: archiveAlias, session: proofSession, archived: true, dirty: true, ledger_dirty: false },
+      ]);
+      expect(await published(db)).toEqual(publication);
+      expect(await ledger()).toEqual(before);
+      await ingestHistoricalUsageBatch(db);
+      expect(await proofRows(db)).toEqual([
+        { identity: archiveAlias, session: proofSession, archived: false, dirty: false, ledger_dirty: false },
+      ]);
+      expect(await ledger()).toEqual(before);
+    });
+  });
+
+  test("Bedrock proof follows trimmed Codex identities and whitespace-only path fallback", async () => {
+    await withIngestTables(async db => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      const settled = await published(db);
+      const original = () => db`SELECT * FROM gateway_usage WHERE provider = 'codex' ORDER BY historical_key`;
+      const before = [...await original()];
+      await archiveFile(db, "codex", `\t${archiveAlias}\u00a0`, proofSession);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      await db`UPDATE ais_session_file SET identity = 'other-account' WHERE session_ref = ${proofSession}`;
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoryAndExpect(db, blankShare, settled);
+
+      await db`UPDATE ais_session_file SET identity = ${"\t\ufeff"}, root = ${"fixture-root/" + archiveAlias}
+               WHERE session_ref = ${proofSession}`;
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      await db`UPDATE ais_session_file SET root = 'fixture-root/other-account' WHERE session_ref = ${proofSession}`;
+      await ingestHistoryAndExpect(db, blankShare, settled);
+      expect([...await original()]).toEqual(before);
+    });
+  });
+
   test("an archive record derived from its path, and a transcript, prove the session and can be withdrawn", async () => {
     await withIngestTables(async db => {
       await addBedrockHistory(db);
