@@ -269,6 +269,25 @@ if (!url && process.env.CI && !optOut) {
       expect(await archive()).toEqual(before);
     });
 
+    test("a second Claude project path supplies no evidence and preserves archive and ledger totals", async () => {
+      const d = await open();
+      await reset(d);
+      const session = "conflicting-folders";
+      await addSession(d, { ref: "known-fixture", cwd: repo() });
+      await addSession(d, { ref: session });
+      const root = `claude/${ACCT}.projects/${encodeURIComponent(repo("other-app"))}`;
+      const path = `projects/${encodeURIComponent(repo())}/${session}.jsonl`;
+      await d`UPDATE ais_session_file SET root = ${root}, rel_path = ${path} WHERE session_ref = ${session}`;
+      await addRow(d, { ts: "2026-06-02T10:00:00Z", session, cost: 12, tokens: 40 });
+      const archive = async () => [...await d`SELECT * FROM ais_session_file ORDER BY id`];
+      const before = await archive();
+      const amounts = await totals(d);
+      expect((await catchUp(d)).rowsRecovered).toBe(0);
+      expect(await projectOf(d, session)).toEqual([null]);
+      expect(await totals(d)).toEqual(amounts);
+      expect(await archive()).toEqual(before);
+    });
+
     test("alternate Claude folders must match both the native reference and the pool", async () => {
       const d = await open();
       await reset(d);

@@ -30,6 +30,28 @@ test("Claude diagnostics count each verified format once without treating opaque
   expect(mixed.decodable).toBe(true);
 });
 
+test("a relative Claude path cannot replace an archive root's project folder", () => {
+  const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
+  const other = encodeURIComponent("/srv/repositories/acme-org/acme-tools");
+  for (const prefix of ["acct-a.projects", "acct-a/projects"]) {
+    for (const separator of ["/", "\\"]) {
+      const root = `/archive/claude/${prefix}/${key}`.replaceAll("/", separator);
+      const place = { kind: "claude", root, relPath: "fixture.jsonl" };
+      expect(verifiedSessionFolder(place, "acct-a", "fixture")).toBe(key);
+      expect(verifiedSessionFolder(place, "acct-b", "fixture")).toBe("_");
+      expect(verifiedSessionFolder(place, "acct-a", "other")).toBe("_");
+      for (const nested of [other, `projects/${other}`, `claude/acct-a/projects/${other}`]) {
+        const path = { ...place, relPath: `${nested}/fixture.jsonl`.replaceAll("/", separator) };
+        const records = [{ ...record(null), paths: [path] }];
+        for (const preview of [false, true]) {
+          expect(verifiedSessionFolder(path, "acct-a", "fixture", preview)).toBe("_");
+          expect(resolveSessionProject(evidence({ records }), known, preview).label).toBeUndefined();
+        }
+      }
+    }
+  }
+});
+
 test("preview joins nested Claude subagents only for a verified archive account and native session", () => {
   const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
   for (const prefix of ["acct-a.projects", "acct-a/projects"]) {

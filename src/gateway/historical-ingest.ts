@@ -1901,9 +1901,11 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
     return claudeProjectFolder([native.key, ...tail.split("/")]) ?? "_";
   }
   const layout = archive?.match(/(?:^|\/)(claude\/(?:[^/]+\.projects|[^/]+\/projects)\/[^/]+)$/u)?.[1];
-  if (layout && (previewNested || /^(?:[^/]+|[^/]+\/subagents\/agent-[^/]+)\.jsonl$/u.test(tail))) {
+  // Once the root supplies the folder, never reinterpret a rejected tail as a new project.
+  if (layout) {
+    if (!previewNested && !/^(?:[^/]+|[^/]+\/subagents\/agent-[^/]+)\.jsonl$/u.test(tail)) return "_";
     const ref = classifyTranscript(layout + "/" + tail);
-    if (ref && (/^-[a-z0-9._-]+$/iu.test(ref.projectKey) || absolutePathFromProjectKey(ref.projectKey))) return ref.projectKey;
+    return ref && (/^-[a-z0-9._-]+$/iu.test(ref.projectKey) || absolutePathFromProjectKey(ref.projectKey)) ? ref.projectKey : "_";
   }
   const split = splitClaudeRef(root, relPath);
   if (split) return split.projectKey;
