@@ -383,6 +383,31 @@ describe("item 4: attribution diagnostics", () => {
         unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 1, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } });
   });
 
+  test("a complete interval cannot verify an incomplete interval merged into the same Bedrock model day", async () => {
+    const generation = "2026-09-15T00:00:00Z";
+    const day = "2026-09-10";
+    const row = { provider: "bedrock", generation, imported_at: generation, zone: "Asia/Bangkok",
+      input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, est_cost_usd: 5 };
+    const identities = ["fixture-a", "fixture-b"];
+    const { sql, texts } = mockSql(text => {
+      if (text.includes("SELECT paused")) return [{ paused: true }];
+      if (text.includes("SELECT h.source, h.generation")) return identities.flatMap(identity => [
+        { ...row, identity, source: "host-snapshot-models", model: "model-a", first_day: day, last_day: day },
+        { ...row, identity, source: "host-snapshot-models", model: "model-a", first_day: identity === "fixture-a" ? null : day, last_day: day },
+        { ...row, identity, source: "host-snapshot-daily-tokens", day, input_tokens: 200, est_cost_usd: 0 },
+      ]);
+      if (text.includes("SELECT identity, to_char(ts AT TIME ZONE")) return identities.map(identity =>
+        ({ identity, day, project: "fixture-org/widget", tokens: 200 }));
+      return [];
+    });
+    const result = (await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence;
+    expect(result).toMatchObject({
+      pricedAccountDays: 2, matchedAccountDays: 1, unverifiedModelDays: 1,
+      unmatchedAccountDays: { unverifiedModel: 1, noPricedShare: 0 },
+    });
+    expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
+  });
+
   test("a token day outside one model span cannot corroborate the combined Bedrock account day", async () => {
     const generation = "2026-09-15T00:00:00Z";
     const row = { provider: "aws-bedrock", generation, imported_at: generation, identity: "fixture-a", zone: "Asia/Bangkok",

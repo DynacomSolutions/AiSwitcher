@@ -826,6 +826,8 @@ export interface UnpricedProjectDayTotal {
 }
 
 export interface ExtractHistoricalHistoryOptions {
+  /** Report each emitted Bedrock model share with incomplete day evidence before the Bedrock split. */
+  onUnsupportedBedrockDay?: (identity: string, day: string) => void;
   /** Unpriced Codex transcript days, including the blank share, for splitting Bedrock history. */
   unpricedProjectDays?: readonly UnpricedProjectDayTotal[];
   bedrockIdentities?: readonly BedrockIdentityNames[];
@@ -1621,7 +1623,10 @@ export function extractHistoricalHistoryEvents(
     });
     if (ev) {
       out.push(ev);
-      if (item.unsupportedDay) unsupportedAccountDays.add(`${item.provider}\u0000${item.identity}\u0000${item.effectiveDay}`);
+      if (item.unsupportedDay) {
+        unsupportedAccountDays.add(`${item.provider}\u0000${item.identity}\u0000${item.effectiveDay}`);
+        if (item.provider === "bedrock") opts.onUnsupportedBedrockDay?.(item.identity, item.effectiveDay);
+      }
     }
   }
 

@@ -887,14 +887,18 @@ async function pausedCoverage(tx: SQL) {
   const weightedDays = new Set(bedrock.filter(row => row.source === "host-snapshot-daily-tokens" &&
     row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens > 0)
     .map(row => JSON.stringify([row.identity, row.day])));
-  const projected = extractHistoricalHistoryEvents(bedrock, new Map(), { unpricedProjectDays });
+  // A complete span of the same model can mask a merged fallback in the interval index.
+  const unverified = new Set<string>();
+  const projected = extractHistoricalHistoryEvents(bedrock, new Map(), {
+    unpricedProjectDays,
+    onUnsupportedBedrockDay: (identity, day) => unverified.add(JSON.stringify([identity, day])),
+  });
   const coversModelDay = snapshotModelDayCheck(bedrock);
   const direct = indexBedrockProjectDays(unpricedProjectDays);
   const accountDays = new Map<string, { identity: string; day: string }>();
   const totals = new Map<string, number>();
   const blankCost = new Set<string>();
   const withEvidence = new Set<string>();
-  const unverified = new Set<string>();
   for (const event of projected) {
     const day = event.ts.slice(0, 10);
     const key = JSON.stringify([event.identity, day]);

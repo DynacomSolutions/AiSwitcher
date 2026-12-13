@@ -1592,6 +1592,7 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   The preview checks model dates, host tokens, direct Codex tokens, valid project names and the 5% token tolerance.
   `noPricedShare` means these checks passed but no named project received a positive cost.
   `unverifiedModelDays` counts account days with a model outside its stored date range or without a stored token day.
+  A model share with an incomplete interval still counts when another share of that model covers the same day.
   This count can include fallback dates outside the priced day count. A single such model prevents a match for the entire account day.
   The comparison excludes registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.

@@ -134,6 +134,28 @@ describe("Bedrock project split on a fallback model date", () => {
   ];
   const cut = new Map([["bedrock\u0000acme-bedrock", "2026-09-10"]]);
 
+  test("a merged incomplete interval keeps every token and cost regardless of source order", () => {
+    const day = "2026-09-09";
+    const model = modelRow("acme-bedrock", day, day, {
+      inputTokens: 70, outputTokens: 30, cacheReadTokens: 5, cacheWriteTokens: 7, estCostUsd: 2.75,
+    }, "bedrock");
+    const rows = [model, { ...model, firstDay: null }, weightRow("acme-bedrock", day, 200, "bedrock")];
+    const original = extractHistoricalHistoryEvents(rows, cut);
+    expect(original).toHaveLength(1);
+    expect(original[0]).toMatchObject({
+      project: null, inputTokens: 140, outputTokens: 60, cacheReadTokens: 10, cacheWriteTokens: 14, estCostUsd: 5.5,
+    });
+    for (const source of [rows, [...rows].reverse()]) {
+      const rejected: string[][] = [];
+      const preview = extractHistoricalHistoryEvents(source, cut, {
+        unpricedProjectDays: [evidence(day, 200, "acme-org/acme-app")],
+        onUnsupportedBedrockDay: (identity, date) => rejected.push([identity, date]),
+      });
+      expect(preview).toEqual(original);
+      expect(rejected).toEqual([["acme-bedrock", day]]);
+    }
+  });
+
   test("a span wholly after the cutoff emits nothing and guesses no pre-cutoff anchor", () => {
     expect(extractHistoricalHistoryEvents(bedrockRows(), cut)).toEqual([]);
   });
