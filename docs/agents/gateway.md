@@ -3106,7 +3106,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Import validation, bounded recovery, the daily rollup and the session drilldown (primary file and copy paths) all read the same fresh
   registry (never cached). Hour-window evidence takes no registry proof, so no heuristic widens.
   A native archive root can end at the config directory, `projects` or `projects/<encoded-folder>`.
-  Both import paths check the complete project path before using the registered account for a new key.
+  Both import paths, recovery and rollups check the complete native project path and registered account.
+  A stored identity alone cannot prove a native project folder at any of the three boundaries.
   A custom directory name need not equal the account name. An existing checkpoint still takes precedence.
   Only an exact session file or direct subagent file can supply the folder. A conflicting checkpoint blocks import.
   The folder must also match the exact native session reference. If ownership cannot be proven the folder is not used (fail closed).

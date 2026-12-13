@@ -131,6 +131,21 @@ describe("conflicts and exact corroboration", () => {
     expect(sessionFileMatchesIdentity(other, "alpha", reg)).toBe(false);
     expect(verifiedSessionFolder(other, "alpha", "abcd1234", false, reg)).toBe("_");
   });
+  test("native folder evidence needs the same owner and direct session at every root boundary", () => {
+    const key = "-srv-repositories-acme-widget";
+    const dir = root("d1");
+    for (const prefix of ["", "/projects", "/projects/" + key]) {
+      const folder = (tail: string, session: string, registry?: Map<string, string>) =>
+        verifiedSessionFolder({
+          kind: "claude", identity: "alpha", root: dir + prefix,
+          relPath: ("/projects/" + key + "/" + tail).slice(prefix.length + 1),
+        }, "alpha", session, false, registry);
+      expect(folder("abcd1234.jsonl", "abcd1234")).toBe("_");
+      expect(folder("abcd1234.jsonl", "abcd1234", reg)).toBe(key);
+      expect(folder("abcd1234/subagents/agent-x.jsonl", "abcd1234/x", reg)).toBe(key);
+      expect(folder("abcd1234/subagents/nested/agent-x.jsonl", "abcd1234/x", reg)).toBe("_");
+    }
+  });
   test("exact native session and registry account give the folder", () => {
     expect(verifiedSessionFolder({ ...place }, "alpha", "abcd1234", false, reg)).toBe("-srv-repositories-acme-widget");
     expect(verifiedSessionFolder({ ...place }, "alpha", "other-session", false, reg)).toBe("_");

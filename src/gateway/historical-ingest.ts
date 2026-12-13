@@ -1905,8 +1905,16 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
 /** Only the project folder of the exact archived Claude session can supply path evidence. */
 export function verifiedSessionFolder(place: SessionFilePlace, identity: string, session: string, previewNested = false, registry?: ClaudeConfigDirRegistry): string {
   if (place.kind !== "claude" || !place.relPath || !sessionFileMatchesIdentity(place, identity, registry)) return "_";
-  if (nativeClaudeRoot(place.root)?.key && registryClaudeIdentity(place.root, registry) !== identity) return "_";
   const path = place.relPath.replaceAll("\\", "/");
+  const native = nativeClaudeRoot(place.root);
+  if (native) {
+    // Check the same complete path even when the archive stores the folder in the relative path.
+    if (!native.dir || registry?.get(native.dir) !== identity) return "_";
+    const suffix = place.root!.replaceAll("\\", "/").replace(/\/+$/, "").slice(native.dir.length);
+    const parts = (suffix + "/" + path).match(/^\/projects\/([^/]+)\/(.+)$/u);
+    if (!parts || claudeRefsFromPath(parts[2]!).sessionRef !== session) return "_";
+    return deriveSessionProjectKey(place.kind, parts[2], native.dir + "/projects/" + parts[1]);
+  }
   if (claudeRefsFromPath(path).sessionRef !== session) return "_";
   return deriveSessionProjectKey(place.kind, path, place.root, previewNested);
 }

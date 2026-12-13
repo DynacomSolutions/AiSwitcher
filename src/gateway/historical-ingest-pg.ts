@@ -1337,13 +1337,8 @@ interface SessionCandidateRow extends ArchiveCandidateVersion {
 
 /** A project archive can split the same path at the config, projects or encoded folder boundary. */
 function nativeProjectFile(file: SessionCandidateRow, registry: ClaudeConfigDirRegistry, identity: string): boolean {
-  const dir = nativeClaudeRoot(file.root)?.dir;
-  if (!dir || !file.root || !file.rel_path) return false;
-  const root = file.root.replaceAll("\\", "/").replace(/\/+$/, "");
-  const path = root.slice(dir.length) + "/" + file.rel_path.replaceAll("\\", "/");
-  const parts = path.match(/^\/projects\/([^/]+)\/(.+)$/u);
-  if (!parts) return false;
-  const place = { kind: file.kind, identity: file.identity, pool: file.pool, root: dir + "/projects/" + parts[1], relPath: parts[2] };
+  if (!nativeClaudeRoot(file.root)) return false;
+  const place = { kind: file.kind, identity: file.identity, pool: file.pool, root: file.root, relPath: file.rel_path };
   return verifiedSessionFolder(place, identity, file.session_ref, false, registry) !== "_";
 }
 
