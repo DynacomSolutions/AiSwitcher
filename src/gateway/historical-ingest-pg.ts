@@ -625,6 +625,51 @@ export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: read
   return [...out.values()];
 }
 
+/**
+ * Digest of the archive proof that Bedrock shares use for missing Codex session references. A Codex archive row can arrive or leave
+ * without a ledger or snapshot change, so the host-history watermark alone cannot see it. The digest covers each pending account-session
+ * pair and whether its archive record exists: it needs no registry, it ignores every other archive row, and it costs at most one batched
+ * archive read per `EVIDENCE_BATCH` sessions. An empty pending set has no digest, which keeps the watermark of a ledger without that case.
+ */
+export async function archiveProofDigest(tx: SQL): Promise<string> {
+  const rows = (await tx.unsafe(`
+      SELECT DISTINCT identity, ${historicalSessionProof.session} AS session
+      FROM gateway_usage g ${historicalSessionProof.join}
+      WHERE historical_active AND app = $1
+        AND historical_key LIKE 'tr:%'
+        AND provider = 'codex'
+        AND COALESCE(est_cost_usd, 0) = 0
+        AND ${historicalSessionProof.missingReference} AND NULLIF(trim(project), '') IS NOT NULL
+        AND ${historicalSessionProof.session} IS NOT NULL`, [HISTORICAL_INGEST_APP])) as Array<{ identity: string; session: string }>;
+  if (rows.length === 0) return "";
+  const pending = new Map<string, Set<string>>();
+  for (const { identity, session } of rows) {
+    const sessions = pending.get(identity) ?? new Set<string>();
+    sessions.add(session);
+    pending.set(identity, sessions);
+  }
+  const lines: string[] = [];
+  for (const [identity, sessions] of pending) {
+    const archived = await archivedCodexSessions(tx, identity, sessions);
+    for (const session of sessions) lines.push(JSON.stringify([identity, session, archived.has(session)]));
+  }
+  return createHash("sha256").update(lines.sort().join("\n")).digest("hex");
+}
+
+const hasBedrockHistory = async (tx: SQL): Promise<boolean> => (await tx`
+  SELECT EXISTS (
+    SELECT 1 FROM gateway_usage_history
+    WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
+      AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
+  ) AS present`)[0]?.present === true;
+
+/** Read the snapshot inputs. Only a ledger with Bedrock history and pending proof gets a proof suffix on its watermark. */
+async function readProvenInputs(tx: SQL, hasBedrock: boolean) {
+  const inputs = await readInputs(tx);
+  const proof = hasBedrock && inputs.length > 0 ? await archiveProofDigest(tx) : "";
+  return proof ? inputs.map((input) => ({ ...input, watermark: `${input.watermark}+proof:${proof}` })) : inputs;
+}
+
 interface HistoryReconcileOptions {
   getCutoffs: () => Promise<LiveCutoffs>;
   loadBedrockIdentities?: HistoricalIngestOptions["loadBedrockIdentities"];
@@ -739,7 +784,7 @@ async function pausedCoverage(tx: SQL) {
 /** Check the same stored inputs as the publisher. Never read registries or expose their fingerprints. */
 export async function readHistoryPublication(tx: SQL) {
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
-  const inputs = await readInputs(tx);
+  const inputs = await readProvenInputs(tx, await hasBedrockHistory(tx));
   const state = await readState(tx);
   return {
     paused: typeof control?.paused === "boolean" ? control.paused : null,
@@ -763,18 +808,13 @@ async function reconcileHistoryInTx(
     if (archive) throw new ArchiveRepairDeferred("host-history publication is paused");
     return EMPTY_RECONCILE;
   }
-  const inputs = await readInputs(tx);
+  const hasBedrock = await hasBedrockHistory(tx);
+  const inputs = await readProvenInputs(tx, hasBedrock);
   if (inputs.length === 0) {
     if (archive) throw new ArchiveRepairDeferred("host-history snapshots are unavailable");
     return EMPTY_RECONCILE;
   }
   const current = await readState(tx);
-  const hasBedrock = (await tx`
-    SELECT EXISTS (
-      SELECT 1 FROM gateway_usage_history
-      WHERE source IN ('host-snapshot-daily', 'host-snapshot-daily-tokens', 'host-snapshot-models')
-        AND lower(trim(provider)) IN ('bedrock', 'aws-bedrock')
-    ) AS present`)[0]?.present === true;
   const snapshot = hasBedrock ? await loadBedrockIdentities?.() : undefined;
   const available = snapshot?.registries ?? [];
   const bedrockIdentities = snapshot?.identities ?? [];

@@ -499,6 +499,65 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("archive proof arrival and withdrawal make the publication stale and reconcile idempotently", async () => {
+    await withIngestTables(async db => {
+      await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${archiveAlias}, ${bedrockDay}, 100, 5, 'UTC')`;
+      await db.begin(async tx => {
+        await authoriseHistoricalWriter(tx);
+        return insertEventsInTx(tx, [{ ...codexAliasEvidence(), historicalKey: `tr:codex:${archiveAlias}:fixture-session:0`, sessionKey: null }]);
+      });
+      const stale = async () => (await readProjectsDiagnostics(db)).historyPublication?.staleSources;
+      const ledgerBalance = async () => (await db`
+        SELECT sum(input_tokens)::int AS tokens, sum(est_cost_usd)::float8 AS cost
+        FROM gateway_usage WHERE historical_active AND provider = 'bedrock'`)[0];
+      const file = (kind: string, identity: string, ref: string) => db`
+        INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, head_sha256)
+        VALUES ('fixture-node', 'fixture-root', ${ref + ".jsonl"}, ${kind}, 'fixture', ${identity}, ${ref}, 'fixture-head')`;
+      const blank = { historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}:`, project: null, input_tokens: "100", est_cost_usd: 5 };
+      const named = { ...blank, historical_key: `hh:daily:bedrock:${archiveAlias}:${bedrockDay}::p:${archiveProject}`, project: archiveProject };
+
+      // Without proof the pending session keeps the blank share. The first pass records that state as current.
+      expect(await stale()).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([blank]);
+      expect(await stale()).toBe(0);
+      const settled = await watermark(db);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+      expect(await watermark(db)).toEqual(settled);
+
+      // Archive rows for another account, another tool or another session cannot change the proof.
+      await file("codex", "other-account", "fixture-session");
+      await file("claude", archiveAlias, "fixture-session");
+      await file("codex", archiveAlias, "unrelated-session");
+      expect(await stale()).toBe(0);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+
+      // Proof arrives with no ledger or snapshot change: the archive record of this session now belongs to this account.
+      const ledger = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' AND historical_key LIKE 'tr:%'`;
+      await db`UPDATE ais_session_file SET identity = ${archiveAlias} WHERE kind = 'codex' AND session_ref = 'fixture-session'`;
+      expect(await stale()).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([named]);
+      expect(await stale()).toBe(0);
+      expect(await ledgerBalance()).toEqual({ tokens: 100, cost: 5 });
+      const proven = await watermark(db);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(0);
+      expect(await watermark(db)).toEqual(proven);
+      expect(proven).not.toEqual(settled);
+
+      // Proof is withdrawn: the share returns to blank and the originals stay intact.
+      await db`DELETE FROM ais_session_file WHERE kind = 'codex' AND identity = ${archiveAlias} AND session_ref = 'fixture-session'`;
+      expect(await stale()).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([blank]);
+      expect(await stale()).toBe(0);
+      expect(await ledgerBalance()).toEqual({ tokens: 100, cost: 5 });
+      expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' AND historical_key LIKE 'tr:%'`).toEqual(ledger);
+      expect(await db`SELECT count(*)::int AS n FROM gateway_usage WHERE provider = 'bedrock' AND NOT historical_active`).not.toEqual([{ n: 0 }]);
+    });
+  });
+
   test("conflicting Codex keys retain their blank Bedrock share and leave the ledger intact", async () => {
     await withIngestTables(async (db) => {
       await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
