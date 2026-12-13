@@ -144,8 +144,15 @@ describe("native session import guard", () => {
     id: "1", kind: "claude", identity: null, root: root("d1"), rel_path: REL, pool: null, session_ref: "abcd1234",
     generation: 1, committed_bytes: 1, cwd: "/srv/repositories/acme/widget", project: null, started_at: null, checkpoint_identity: null, ...over,
   }) as never;
-  test("folder name that differs from the registry account is blocked even with an explicit cwd", () => {
-    expect(nativeSessionVerdict(file(), available, new Set())).toBe("block");
+  test("a custom directory needs the exact registered project path and session, even with an explicit cwd", () => {
+    expect(nativeSessionVerdict(file(), available, new Set())).toBe("ok");
+    for (const change of [
+      { rel_path: "abcd1234.jsonl" }, { rel_path: "projects/unknown/abcd1234.jsonl" },
+      { rel_path: REL.replace("abcd1234", "wrong") }, { rel_path: REL.replace("abcd1234", "../abcd1234") },
+      { root: root("d1") + "/sessions" }, { pool: "other" }, { identity: "other" },
+      { checkpoint_identity: "d1" },
+    ]) expect(nativeSessionVerdict(file(change), available, new Set())).toBe("block");
+    expect(nativeSessionVerdict(file(), available, new Set(["abcd1234"]))).toBe("block");
   });
   test("a native project root still requires the registry and the exact session", () => {
     const key = "-srv-repositories-acme-widget";

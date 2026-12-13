@@ -1335,12 +1335,27 @@ interface SessionCandidateRow extends ArchiveCandidateVersion {
   started_at: Date | string | null;
 }
 
+/** A project archive can split the same path at the config, projects or encoded folder boundary. */
+function nativeProjectFile(file: SessionCandidateRow, registry: ClaudeConfigDirRegistry, identity: string): boolean {
+  const dir = nativeClaudeRoot(file.root)?.dir;
+  if (!dir || !file.root || !file.rel_path) return false;
+  const root = file.root.replaceAll("\\", "/").replace(/\/+$/, "");
+  const path = root.slice(dir.length) + "/" + file.rel_path.replaceAll("\\", "/");
+  const parts = path.match(/^\/projects\/([^/]+)\/(.+)$/u);
+  if (!parts) return false;
+  const place = { kind: file.kind, identity: file.identity, pool: file.pool, root: dir + "/projects/" + parts[1], relPath: parts[2] };
+  return verifiedSessionFolder(place, identity, file.session_ref, false, registry) !== "_";
+}
+
 // A later path decoder must never give existing events new ledger keys on replay.
 function sessionImportIdentity(file: SessionCandidateRow, registry?: ClaudeConfigDirRegistry): string | null {
   const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
   // A native root names no account by its folder: keep the key of an earlier import, never re-key it.
   if (isNativeClaude(file) && file.checkpoint_identity?.trim()) return file.checkpoint_identity.trim();
-  if (file.kind === "claude" && registry && nativeClaudeRoot(file.root)?.key) return registryClaudeIdentity(file.root, registry);
+  if (file.kind === "claude" && registry) {
+    const owner = registryClaudeIdentity(file.root, registry);
+    if (owner && nativeProjectFile(file, registry, owner)) return owner;
+  }
   return deriveSessionIdentity(place, file.checkpoint_identity);
 }
 
@@ -1361,7 +1376,7 @@ export function nativeSessionVerdict(
   const identity = sessionImportIdentity(file, state.registry);
   if (!identity || registryClaudeIdentity(file.root, state.registry) !== identity || conflicted.has(file.session_ref)) return "block";
   const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
-  if (nativeClaudeRoot(file.root)?.key && verifiedSessionFolder(place, identity, file.session_ref, false, state.registry) === "_") return "block";
+  if (nativeClaudeRoot(file.root)?.key && !nativeProjectFile(file, state.registry, identity)) return "block";
   return sessionFileMatchesIdentity(place, identity, state.registry) ? "ok" : "block";
 }
 

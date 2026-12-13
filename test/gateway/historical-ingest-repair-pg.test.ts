@@ -708,6 +708,61 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("a custom Claude config directory and transcript archive count the same event once", async () => {
+    await withIngestTables(async (db) => {
+      const { identity: ageIdentity, recipient } = await makeKeys();
+      const objects = new FakeObjects();
+      const dir = "/srv/fixture/.claude/identities/custom-dir";
+      const identity = "fixture-account";
+      const session = "fixture-session";
+      const relative = `projects/-srv-repositories-acme-widget/${session}.jsonl`;
+      const path = `claude/${identity}/${relative}`;
+      const plain = Buffer.from(JSON.stringify({
+        type: "assistant", timestamp: "2026-09-09T09:00:00Z", cwd: "/srv/repositories/acme/widget",
+        requestId: "fixture-request", message: { id: "fixture-message", model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 40 } },
+      }) + "\n");
+      const { stored, storedSha256 } = await sealPart(plain, recipient);
+      const checksum = sha(plain);
+      const key = "fixture-claude-part";
+      objects.objects.set(key, stored);
+      const index = new PgTranscriptIndex(db);
+      const transcript = await index.openFile("fixture-node", classifyTranscript(path)!, 0, path);
+      expect(await index.commitPart(transcript.id, {
+        startOffset: 0, endOffset: plain.length, plainBytes: plain.length, objectBytes: stored.length, lines: 1,
+        sha256: checksum, tailSha256: checksum, tailLen: plain.length, objectKey: key, encrypted: true, storedSha256,
+        firstEventAtMs: null, lastEventAtMs: null, metadataVersion: TRANSCRIPT_METADATA_VERSION,
+      }, { sha256: checksum, len: plain.length })).toBe(true);
+      const [file] = await db`INSERT INTO ais_session_file
+        (node, root, rel_path, kind, origin, session_ref, committed_bytes, head_sha256)
+        VALUES ('fixture-node', ${dir}, ${relative}, 'claude', 'fixture', ${session}, ${plain.length}, ${checksum}) RETURNING id`;
+      await db`INSERT INTO ais_session_part
+        (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, plain_sha256, object_key)
+        VALUES (${file!.id}, 0, ${plain.length}, ${plain.length}, ${stored.length}, 1, ${checksum}, ${key})`;
+      const source = () => db`SELECT s.root, s.rel_path, s.session_ref, p.plain_sha256, t.rel_path AS transcript_path, q.sha256
+        FROM ais_session_file s JOIN ais_session_part p ON p.file_id = s.id
+        CROSS JOIN ais_transcript_file t JOIN ais_transcript_part q ON q.file_id = t.id`;
+      const before = await source();
+      expect(before).toHaveLength(1);
+      const loadClaudeRegistry = async () => ({ registry: new Map([[dir, identity]]), fingerprint: "fixture", excluded: 0 });
+      const sessionsArchive = { ageIdentity, parts: objects };
+      const archive = { ageIdentity, objects: { get: (k: string) => objects.read(k) } };
+      expect((await ingestHistoricalUsageBatch(db, { sessionsArchive, loadClaudeRegistry })).eventsInserted).toBe(1);
+      const ledger = () => db`SELECT historical_key, identity, project, input_tokens::int, output_tokens::int,
+        cache_read_tokens::int, cache_write_tokens::int, est_cost_usd FROM gateway_usage`;
+      const first = await ledger();
+      expect(first).toEqual([{
+        historical_key: `tr:claude:${identity}:${session}:fixture-message:fixture-request`, identity, project: "acme/widget",
+        input_tokens: 100, output_tokens: 20, cache_read_tokens: 30, cache_write_tokens: 40, est_cost_usd: expect.any(Number),
+      }]);
+      expect(first[0]!.est_cost_usd).toBeGreaterThan(0);
+      expect((await ingestHistoricalUsageBatch(db, { archive, loadClaudeRegistry })).eventsInserted).toBe(0);
+      expect(await ledger()).toEqual(first);
+      expect(await source()).toEqual(before);
+      expect(objects.objects.get(key)).toEqual(stored);
+    });
+  });
+
   const codexId = "synthetic-meta-id";
 
   async function setupCodexArchives(db: SQL, tokens: number, opts: {

@@ -235,7 +235,7 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
           kind: "claude",
           identity: over.identity === undefined ? IDENTITY : over.identity,
           root: over.root === undefined ? null : over.root,
-          rel_path: bulk ? "second-session.jsonl" : over.relPath ?? null,
+          rel_path: bulk ? over.relPath?.replace(SESSION, "second-session") : over.relPath ?? null,
           pool: over.pool === undefined ? null : over.pool,
           session_ref: bulk ? "second-session" : SESSION,
           generation: 0,
@@ -368,20 +368,32 @@ describe("loop 4 fix 1: session archive historical ingest", () => {
     expect(h.ledger.state.get("7")).toEqual({ status: "done", error: "post_cutoff", events: 0 });
   });
 
-  test("normal and bulk imports use the registered account when the native root includes the project", async () => {
+  test("normal and bulk imports keep identical Claude keys across all three native project roots", async () => {
     const dir = "/srv/fixture/.claude/identities/custom-dir";
     const loadClaudeRegistry = async () => ({ registry: new Map([[dir, IDENTITY]]), fingerprint: "fixture", excluded: 0 });
-    const file = { project: null, identity: null, root: dir + "/projects/-srv-repositories-acme-widget", relPath: SESSION + ".jsonl" };
-    const early = await harness({ ...file, startedAt: "2026-05-02T08:00:00Z" });
-    await ingestHistoricalUsageBatch(early.sql, { sessionsArchive: early.archive, loadClaudeRegistry });
-    expect(early.ledger.keys.size).toBe(2);
-    for (const key of early.ledger.keys.keys()) expect(key.startsWith(`tr:claude:${IDENTITY}:${SESSION}:`)).toBe(true);
-    const bulkIdentities: string[] = [];
-    const late = await harness({ ...file, startedAt: "2026-11-20T00:00:00Z", bulkIdentities });
-    await ingestHistoricalUsageBatch(late.sql, { sessionsArchive: late.archive, loadClaudeRegistry });
-    expect(bulkIdentities).toEqual([IDENTITY]);
-    expect(late.ledger.objectReads).toBe(0);
-    expect(late.ledger.keys.size).toBe(0);
+    const key = "-srv-repositories-acme-org-ergon-repo";
+    const name = SESSION + ".jsonl";
+    let original: string[] | undefined;
+    for (const [root, relPath] of [
+      [dir + "/projects/" + key, name],
+      [dir + "/projects", key + "/" + name],
+      [dir, "projects/" + key + "/" + name],
+    ] as const) {
+      const file = { project: null, identity: null, root, relPath };
+      const early = await harness({ ...file, startedAt: "2026-05-02T08:00:00Z" });
+      await ingestHistoricalUsageBatch(early.sql, { sessionsArchive: early.archive, loadClaudeRegistry });
+      const keys = [...early.ledger.keys.keys()];
+      expect(keys).toHaveLength(2);
+      for (const id of keys) expect(id.startsWith(`tr:claude:${IDENTITY}:${SESSION}:`)).toBe(true);
+      original ??= keys;
+      expect(keys).toEqual(original);
+      const bulkIdentities: string[] = [];
+      const late = await harness({ ...file, startedAt: "2026-11-20T00:00:00Z", bulkIdentities });
+      await ingestHistoricalUsageBatch(late.sql, { sessionsArchive: late.archive, loadClaudeRegistry });
+      expect(bulkIdentities).toEqual([IDENTITY]);
+      expect(late.ledger.objectReads).toBe(0);
+      expect(late.ledger.keys.size).toBe(0);
+    }
   });
 
   test("events at or after the live cutoff are never inserted even from an old session", async () => {
