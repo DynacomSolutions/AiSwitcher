@@ -1843,15 +1843,10 @@ export function registryClaudeIdentity(root: string | null | undefined, registry
   return dir === "" ? null : registry.get(dir) ?? null;
 }
 
-/**
- * Checks the account of session-file evidence. Claude requires all explicit sources to agree.
- * `registry` is optional corroboration for a native `<home>/.claude/identities/<name>` root: with it, the registry account
- * joins the other sources and any disagreement fails. Without a registry hit the result is exactly the path-only rule.
- */
-export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: string, registry?: ClaudeConfigDirRegistry): boolean {
-  if (place.kind !== "claude") return deriveSessionIdentity(place) === identity;
+/** Independent account claims for Claude archive files and copies. Storage basenames cannot prove ownership. */
+export function claudeSessionAccounts(place: SessionFilePlace, registry?: ClaudeConfigDirRegistry): string[] {
   const defaultRoot = /(?:^|[\\\/])\.claude(?:[\\\/](?:projects|sessions|archived_sessions))*[\\\/]*$/;
-  const identities = [
+  return [
     place.identity?.trim(),
     splitClaudeRef(place.root, place.relPath)?.identity,
     place.pool?.trim(),
@@ -1859,7 +1854,13 @@ export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: st
     deriveSessionPathIdentity({ kind: place.kind, root: null, relPath: place.relPath }),
     deriveSessionPathIdentity({ kind: place.kind, root: place.root, relPath: null }),
     registryClaudeIdentity(place.root, registry),
-  ].filter(Boolean);
+  ].filter((account): account is string => Boolean(account));
+}
+
+/** Require every explicit Claude account claim to agree. */
+export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: string, registry?: ClaudeConfigDirRegistry): boolean {
+  if (place.kind !== "claude") return deriveSessionIdentity(place) === identity;
+  const identities = claudeSessionAccounts(place, registry);
   return identities.length > 0 && identities.every((account) => account === identity);
 }
 

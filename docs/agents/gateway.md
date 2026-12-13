@@ -3110,7 +3110,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   file is keyed only when the registry account equals its key identity and no stored conflict exists. An earlier checkpoint keeps its key
   and still needs the registry to agree. Unproven files record `native_unproven` (retried after a day). Unavailable registry: the file
   stays unmarked and is retried. No loader configured (local mode): the earlier path-only behaviour.
-  Conflict voices (stored identity, pool, registry account, layout of a non-native root, every generation and copy) never mask each other.
+  Check each generation and copy against the stored identity, pool, registry, explicit path and previous import account.
+  A checkpoint can disprove ownership. A generic storage folder cannot prove or disprove it.
   Unavailable registry: project recovery and the project rollup write nothing and keep their cursor, so no label is retracted and no day is
   passed. The drilldown (read only) continues without registry proof.
   Each process refreshes the report from the first published Claude day when it starts or the registry changes.

@@ -4,7 +4,7 @@ import type { SQL } from "bun";
 import { parseIdentitiesFile } from "../identities/store.ts";
 import { CLAUDE_CONFIG } from "../identities/tool-configs.ts";
 import type { Identity } from "../identities/types.ts";
-import { deriveSessionIdentity, registryClaudeIdentity, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
+import { claudeSessionAccounts, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
 import type { HomeFileRow, HomeStoreClient } from "./home-store.ts";
 
 /**
@@ -127,6 +127,7 @@ export const stateRegistry = (state: ClaudeRegistryState): ClaudeConfigDirRegist
   state.kind === "available" ? state.registry : undefined;
 
 interface ConflictPlace {
+  checkpoint_identity?: string | null;
   kind: string;
   identity: string | null;
   root: string | null;
@@ -156,13 +157,9 @@ export function conflictedClaudeSessions(
   for (const t of transcripts) note(t.session, t.identity);
   for (const { session, place } of places) {
     const p = { kind: place.kind, identity: place.identity, root: place.root, relPath: place.rel_path, pool: place.pool };
-    // Every independent claim is its own voice: a stored account, a pool, the registry account, and the layout of a non-native root.
-    // None may mask another. On a native root the folder name is no voice: only the registry names the account there.
-    note(session, place.identity);
-    note(session, place.pool);
-    const registryAccount = registryClaudeIdentity(place.root, registry);
-    note(session, registryAccount);
-    if (registryAccount === null) note(session, deriveSessionIdentity({ ...p, identity: null, pool: null }));
+    // A checkpoint can rule out a later claim. It never supplies a project.
+    note(session, place.checkpoint_identity);
+    for (const account of claudeSessionAccounts(p, registry)) note(session, account);
   }
   return new Set([...accounts].filter(([, set]) => set.size > 1).map(([session]) => session));
 }
@@ -175,10 +172,13 @@ export async function loadConflictedClaudeSessions(tx: SQL, sessions: readonly s
     SELECT session_id AS session, identity FROM ais_transcript_file
     WHERE tool = 'claude' AND session_id = ANY(${refs}::text[])`) as Array<{ session: string; identity: string | null }>;
   const files = (await tx`
-    SELECT f.session_ref AS session, f.kind, f.identity, f.root, f.rel_path, f.pool FROM ais_session_file f
+    SELECT f.session_ref AS session, f.kind, f.identity, f.root, f.rel_path, f.pool,
+           s.identity AS checkpoint_identity
+    FROM ais_session_file f
+    LEFT JOIN gateway_usage_historical_session_state s ON s.file_id = f.id
     WHERE f.kind = 'claude' AND f.session_ref = ANY(${refs}::text[])
     UNION ALL
-    SELECT f.session_ref AS session, f.kind, f.identity, p.root, p.rel_path, p.pool FROM ais_session_file f
+    SELECT f.session_ref AS session, f.kind, f.identity, p.root, p.rel_path, p.pool, NULL::text FROM ais_session_file f
     JOIN ais_session_path p ON p.file_id = f.id
     WHERE f.kind = 'claude' AND f.session_ref = ANY(${refs}::text[])`) as Array<{ session: string } & ConflictPlace>;
   return conflictedClaudeSessions(transcripts, files.map(({ session, ...place }) => ({ session, place })), registry);

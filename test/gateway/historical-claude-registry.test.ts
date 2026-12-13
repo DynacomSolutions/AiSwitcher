@@ -146,6 +146,21 @@ describe("conflict voices", () => {
     ], reg);
     expect(hit.has("s")).toBe(true);
   });
+  test("a registry hit cannot mask a conflicting account in a copy path", () => {
+    const place = { kind: "claude", identity: null, root: root("d1"), rel_path: "claude/beta/" + REL, pool: null };
+    expect(conflictedClaudeSessions([], [{ session: "s", place }], reg).has("s")).toBe(true);
+  });
+  test("a generic storage directory does not contradict verified ownership", () => {
+    const place = { kind: "claude", identity: null, root: root("d1"), rel_path: REL, pool: null };
+    expect(conflictedClaudeSessions([], [
+      { session: "s", place },
+      { session: "s", place: { ...place, root: "/srv/fixture/archive" } },
+    ], reg).has("s")).toBe(false);
+  });
+  test("a previous import checkpoint can contradict the current registry", () => {
+    const place = { kind: "claude", identity: null, root: root("d1"), rel_path: REL, pool: null, checkpoint_identity: "beta" };
+    expect(conflictedClaudeSessions([], [{ session: "s", place }], reg).has("s")).toBe(true);
+  });
   test("a previous generation naming another account conflicts", () => {
     const hit = conflictedClaudeSessions([], [
       { session: "s", place: { kind: "claude", identity: null, root: root("d1"), rel_path: REL, pool: null } },

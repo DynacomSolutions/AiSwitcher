@@ -34,7 +34,7 @@ if (!url && process.env.CI && !optOut) {
 
   let db: SQL | undefined;
   const TABLES = [
-    "gateway_apps", "gateway_usage", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file", "ais_session_path",
+    "gateway_apps", "gateway_usage", "gateway_usage_historical_session_state", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file", "ais_session_path",
     "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
     "gateway_usage_historical_history_state", "gateway_usage_project_recovery_row_history", "gateway_usage_history_repair_control",
   ];
@@ -215,19 +215,28 @@ if (!url && process.env.CI && !optOut) {
       await reset(d);
       const root = "/srv/fixture/.claude/identities/custom-dir";
       const claudeRegistry = async () => ({ registry: new Map([[root, ACCT]]), fingerprint: "fixture", excluded: 0 });
-      for (const ref of ["native-own", "native-conflict"]) {
+      for (const ref of ["native-own", "native-conflict", "native-checkpoint"]) {
         await addSession(d, { ref, cwd: repo() });
         await d`UPDATE ais_session_file SET identity = NULL, root = ${root}, rel_path = ${"projects/key/" + ref + ".jsonl"}
           WHERE session_ref = ${ref}`;
         await addRow(d, { session: ref, ts: "2026-06-02T10:00:00Z" });
       }
       await addSession(d, { ref: "native-conflict", generation: 1, identity: "acct-beta", cwd: repo() });
+      await d`INSERT INTO gateway_usage_historical_session_state
+        (file_id, tool, identity, session_key, generation, committed_bytes)
+        SELECT id, kind, 'acct-beta', session_ref, generation, committed_bytes
+        FROM ais_session_file WHERE session_ref = 'native-checkpoint'`;
+      const checkpoints = async () => [...await d`SELECT to_jsonb(s)::text AS image FROM gateway_usage_historical_session_state s ORDER BY file_id`];
+      const original = await checkpoints();
+      expect(original).toHaveLength(1);
       const archive = async () => [...await d`SELECT to_jsonb(f)::text AS image FROM ais_session_file f ORDER BY id`];
       const before = await archive();
       const amounts = await totals(d);
       expect((await catchUp(d, { claudeRegistry })).rowsRecovered).toBe(1);
       expect(await projectOf(d, "native-own")).toEqual([LABEL]);
       expect(await projectOf(d, "native-conflict")).toEqual([null]);
+      expect(await projectOf(d, "native-checkpoint")).toEqual([null]);
+      expect(await checkpoints()).toEqual(original);
       expect(await totals(d)).toEqual(amounts);
       expect(await archive()).toEqual(before);
     });
