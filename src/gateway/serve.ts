@@ -1,3 +1,4 @@
+import { startThreadSweep, sweepConfigFromEnv } from "./browser/thread-sweep.ts";
 import { startUsageProxy, type RunningUsageProxy } from "./usage-proxy.ts";
 import { DrainStats, drainTiming, settle, waitIdle, type DrainTiming } from "./drain.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
@@ -1513,6 +1514,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     : undefined;
   const browser = relay ?? hub;
   metrics.browserGauges = { connected: () => hub.connected().length, sessions: () => hub.activeSessions() };
+  // Second line for Chrome tab groups of finished T3 threads (browser/thread-sweep.ts). Off unless BROWSER_SWEEP_T3_URLS is set.
+  const threadSweepCfg = sweepConfigFromEnv(process.env);
+  if (threadSweepCfg) startThreadSweep(browser, threadSweepCfg, { metrics });
 
   /** Aborts when the gateway stops: requests held for a full pool end at once, so they never block the drain. */
   const drainCtrl = new AbortController();

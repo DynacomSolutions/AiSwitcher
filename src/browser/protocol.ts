@@ -6,6 +6,10 @@ export const BROWSER_TOOLS = ["list_browsers", "tabs_context", "tabs_create", "a
 export type BrowserTool = (typeof BROWSER_TOOLS)[number];
 /** Internal notice that an agent session ended. Not an MCP tool: the shim sends it, the gateway relays it, the extension closes what the session created. */
 export const SESSION_END_TOOL = "session_end";
+/** Internal gateway-to-extension calls of the thread sweep. `sweep_list` lists the T3 root threads that own tab groups. `sweep_end` ends every session of one root thread (`args.root`). */
+export const SWEEP_LIST_TOOL = "sweep_list";
+export const SWEEP_END_TOOL = "sweep_end";
+export type InternalTool = typeof SESSION_END_TOOL | typeof SWEEP_LIST_TOOL | typeof SWEEP_END_TOOL;
 
 export const BROWSER_ERROR_CODES = ["paused_by_user", "stopped_by_user", "no_browser", "ambiguous_browser", "forbidden_tab", "tab_closed", "tab_hidden", "dialog_open", "timeout", "browser_disconnected", "bad_args", "internal"] as const;
 export const MAX_ERROR_MESSAGE = 1000;
@@ -14,7 +18,7 @@ export type BrowserErrorCode = "paused_by_user" | "stopped_by_user" | "no_browse
 export interface CallRequest {
   id: string;
   session: { id: string; identity: string; label: string; /** Stable id of the chat that survives a change of session id (context compaction). Absent from an older shim. */ chatId?: string; /** Chat id of the root T3 thread: sessions of one root share one tab group. */ rootChatId?: string; color?: string; chat?: true };
-  tool: BrowserTool | typeof SESSION_END_TOOL;
+  tool: BrowserTool | InternalTool;
   args: Record<string, unknown>;
 }
 

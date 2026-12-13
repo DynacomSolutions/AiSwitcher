@@ -3,7 +3,7 @@ import { GroupPrompt } from "./group-prompt.ts";
 import type { PromptAnswer } from "./group-prompt.ts";
 import { PROMPT_WAIT_MS } from "../shared/request.ts";
 import type { PendingRequest } from "../shared/request.ts";
-import { DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, SESSION_END_TOOL, WAIT_CALL_TIMEOUT_MS } from "../../../../src/browser/protocol.ts";
+import { DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, SESSION_END_TOOL, SWEEP_END_TOOL, SWEEP_LIST_TOOL, WAIT_CALL_TIMEOUT_MS } from "../../../../src/browser/protocol.ts";
 import type { BrowserErrorCode, CallRequest, CallResult } from "../../../../src/browser/protocol.ts";
 import { TOOL_SCHEMAS, validateToolArgs } from "../../../../src/browser/tool-args.ts";
 import type { ExtensionTool, ToolArgs, UploadFile } from "../../../../src/browser/tool-args.ts";
@@ -220,6 +220,8 @@ export class Executor {
     const { id } = req;
     const fail = (error: BrowserErrorCode, message: string): CallResult => ({ id, ok: false, error, message });
     if (req.tool === SESSION_END_TOOL) return this.endSession(req);
+    if (req.tool === SWEEP_LIST_TOOL) return this.sweepList(req);
+    if (req.tool === SWEEP_END_TOOL) return this.sweepEnd(req);
     if (this.state.paused) return fail("paused_by_user", "The user paused this browser. Do not retry until they resume it.");
     if (this.state.isStopped(req.session.id)) {
       for (const tabId of this.ui.markedTabs?.(req.session.id) ?? []) void Promise.resolve(this.ui.unmarkSession(tabId, req.session.id)).catch(() => {});
@@ -274,6 +276,36 @@ export class Executor {
     if (req.session.chat === true) this.tabs.dropChat(req.session.id);
     await Promise.all(tabIds.map(async tabId => { await this.detach(tabId); await this.unmark(tabId); }));
     return { id: req.id, ok: true, content: [{ type: "text", text: "session ended" }] };
+  }
+
+  /** Thread sweep: the root T3 threads that own sessions here. The key is the root id, else the chat id. Chat sessions never count. */
+  private sweepRoots(): Map<string, string[]> {
+    const m = new Map<string, string[]>();
+    for (const [id, s] of this.tabs.sessions) {
+      if (s.chat === true) continue;
+      const root = s.rootChatId ?? s.chatId;
+      if (root === undefined) continue;
+      m.set(root, [...(m.get(root) ?? []), id]);
+    }
+    return m;
+  }
+
+  private sweepList(req: CallRequest): CallResult {
+    const roots = [...this.sweepRoots()].map(([root, ids]) => ({ root, sessions: ids.length, tabs: ids.reduce((n, id) => n + (this.tabs.sessions.get(id)?.tabIds.size ?? 0), 0) }));
+    return { id: req.id, ok: true, content: [{ type: "text", text: JSON.stringify({ roots }) }] };
+  }
+
+  /** Ends every session of one root thread with the normal session end: only tabs the session created close, and a tab that waits for the user stays. */
+  private async sweepEnd(req: CallRequest): Promise<CallResult> {
+    const root = req.args.root;
+    if (typeof root !== "string" || root === "") return { id: req.id, ok: false, error: "bad_args", message: "root is required" };
+    const ids = this.sweepRoots().get(root) ?? [];
+    for (const sid of ids) {
+      const s = this.tabs.sessions.get(sid);
+      if (!s) continue;
+      await this.endSession({ id: req.id, session: { id: sid, identity: s.identity, label: s.label }, tool: SESSION_END_TOOL, args: {} });
+    }
+    return { id: req.id, ok: true, content: [{ type: "text", text: JSON.stringify({ root, sessionsEnded: ids.length }) }] };
   }
 
   private abortCode(reason: unknown): BrowserErrorCode { return reason === "stopped" ? "stopped_by_user" : "timeout"; }
