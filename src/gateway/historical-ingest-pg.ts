@@ -875,13 +875,38 @@ async function readLatestHistory(tx: SQL): Promise<UsageHistoryStored[]> {
   }));
 }
 
-/** Count exact account/day evidence without assuming registry aliases or publishing a candidate. */
-async function pausedCoverage(tx: SQL) {
+/** Compare the same snapshot costs with and without verified aliases. No account details leave this function. */
+function monthlyBedrockPreview(direct: HistoricalUsageEvent[], registered: HistoricalUsageEvent[], unverified: Set<string>) {
+  const months = new Map<string, { month: string; total: number; direct: number; attributed: number; blank: number }>();
+  for (const [isDirect, events] of [[true, direct], [false, registered]] as const) {
+    for (const event of events) {
+      const cost = event.estCostUsd ?? 0;
+      if (!(cost > 0)) continue;
+      const month = event.ts.slice(0, 7);
+      const row = months.get(month) ?? { month, total: 0, direct: 0, attributed: 0, blank: 0 };
+      const named = event.project && !unverified.has(JSON.stringify([event.identity, event.ts.slice(0, 10)]));
+      if (isDirect) {
+        row.total += cost;
+        if (named) row.direct += cost;
+      } else if (named) row.attributed += cost;
+      else row.blank += cost;
+      months.set(month, row);
+    }
+  }
+  return [...months.values()].sort((a, b) => a.month.localeCompare(b.month));
+}
+
+async function pausedCoverage(tx: SQL, registry?: HistoricalBedrockRegistrySnapshot) {
   const source = await readLatestHistory(tx);
   const coverage = await inspectSnapshotCoverage(tx, source);
   if (coverage.snapshotZones !== 1) return { ...coverage, bedrockEvidence: null };
   const bedrock = source.filter(row => canonicalGatewayProvider(row.provider) === "bedrock");
-  const names = [...new Set(bedrock.map(row => row.identity))];
+  const identities = registry?.registries.includes("Bedrock") && registry.registries.includes("Codex") ? registry.identities : undefined;
+  const hosts = new Set(bedrock.map(row => row.identity));
+  const names = [...new Set([...hosts, ...(identities ?? []).flatMap(({ name, aliases }) => {
+    const group = [name, ...(aliases ?? [])];
+    return group.some(account => hosts.has(account)) ? group : [];
+  })])];
   const unpricedProjectDays = await loadUnpricedProjectDays(tx, source[0]!.zone || "UTC", names, await resolveArchiveProof(tx, names));
   // Model costs can be distributed across token days. A fallback model date alone is not day evidence.
   const weightedDays = new Set(bedrock.filter(row => row.source === "host-snapshot-daily-tokens" &&
@@ -936,14 +961,16 @@ async function pausedCoverage(tx: SQL) {
     unmatchedAccountDays[reason]++;
     previewCostUsd.unmatched[reason] += named + blank;
   }
-  return { ...coverage, bedrockEvidence: {
+  const bedrockAliasPreview = identities ? monthlyBedrockPreview(projected,
+    extractHistoricalHistoryEvents(bedrock, new Map(), { unpricedProjectDays, bedrockIdentities: identities }), unverified) : null;
+  return { ...coverage, ...(registry ? { bedrockAliasPreview } : {}), bedrockEvidence: {
     previewCostUsd, unmatchedAccountDays, partiallyMatchedAccountDays,
     pricedAccountDays: accountDays.size, matchedAccountDays, unverifiedModelDays: unverified.size,
   } };
 }
 
-/** Check the same stored inputs as the publisher. Never read registries or expose their fingerprints. */
-export async function readHistoryPublication(tx: SQL) {
+/** Check the same stored inputs as the publisher. Never expose registry names or fingerprints. */
+export async function readHistoryPublication(tx: SQL, registry?: HistoricalBedrockRegistrySnapshot) {
   const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
   const inputs = await readInputs(tx);
   const state = await readState(tx);
@@ -955,7 +982,7 @@ export async function readHistoryPublication(tx: SQL) {
     snapshotSources: inputs.length,
     staleSources: inputs.filter(input => proofStale || stale([input], state)).length,
     missingSources: state.filter(row => !inputs.some(input => input.source === row.source)).length,
-    ...(control?.paused === true ? { coverage: await pausedCoverage(tx) } : {}),
+    ...(control?.paused === true ? { coverage: await pausedCoverage(tx, registry) } : {}),
     // Each source records the same batch count.
     blockedAccounts: Math.max(0, ...state.map(row => Number(row.blocked_accounts))),
   };

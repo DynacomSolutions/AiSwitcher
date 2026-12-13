@@ -496,6 +496,8 @@ export interface ProjectsDiagnostics {
       uncoveredAccounts: number;
       gaps?: Array<{ provider: string; reason: string; rows: number }>;
       snapshotZones: number;
+      /** Monthly snapshot USD. Attributed includes direct matches. Requires both registries. */
+      bedrockAliasPreview?: Array<{ month: string; total: number; direct: number; attributed: number; blank: number }> | null;
       bedrockEvidence: {
         pricedAccountDays: number; matchedAccountDays: number; unverifiedModelDays: number;
         partiallyMatchedAccountDays: number;

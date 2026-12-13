@@ -18,7 +18,7 @@ import { PgTranscriptIndex } from "../../src/gateway/transcripts/index-store.ts"
 import { advanceSessionIndex } from "../../src/cli/sessions/indexer.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import type { HomeFileRow } from "../../src/gateway/home-store.ts";
-import { compareRetainedProjects, readRetainedSessionPreview, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
+import { registerBedrockPreviewLoader, compareRetainedProjects, readRetainedSessionPreview, readProjectsDiagnostics } from "../../src/gateway/projects-diagnostics-pg.ts";
 import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
@@ -475,6 +475,44 @@ if (!url && process.env.CI && !optOut) {
     });
   }
 
+  test("paused Bedrock alias preview preserves blank shares and rejects conflicting or unavailable registries", async () => {
+    await withIngestTables(async db => {
+      await addBedrockSnapshot(db, "2026-10-12T00:00:00Z");
+      await db.begin(async tx => {
+        await authoriseHistoricalWriter(tx);
+        return insertEventsInTx(tx, [codexAliasEvidence(60), { ...codexAliasEvidence(40, archiveProject, 1), sessionKey: null }]);
+      });
+      const ledger = () => db`SELECT * FROM gateway_usage ORDER BY historical_key`;
+      const snapshots = () => db`SELECT * FROM gateway_usage_history ORDER BY identity`;
+      const before = await ledger();
+      const source = await snapshots();
+      const codex = registryFile("Codex", historyIdentity, [archiveAlias]);
+      let reads = 0;
+      registerBedrockPreviewLoader(db, () => {
+        reads++;
+        return readTestRegistries([registryFile("Bedrock"), codex]);
+      });
+      const coverage = async () => (await readProjectsDiagnostics(db)).historyPublication?.coverage;
+      expect(await coverage()).toBeUndefined();
+      expect(reads).toBe(0);
+      await db`UPDATE gateway_usage_history_repair_control SET paused = true WHERE id = 1`;
+      const preview = await coverage();
+      expect(preview?.bedrockEvidence?.previewCostUsd).toMatchObject({ total: 5, attributed: 0, unmatched: { noCodexTokens: 5 } });
+      expect(preview?.bedrockAliasPreview).toEqual([{ month: "2026-10", total: 5, direct: 0, attributed: 3, blank: 2 }]);
+      registerBedrockPreviewLoader(db, () => readTestRegistries([registryFile("Bedrock", "other-owner", [archiveAlias]), codex]));
+      expect((await coverage())?.bedrockAliasPreview).toEqual([{ month: "2026-10", total: 5, direct: 0, attributed: 0, blank: 5 }]);
+      registerBedrockPreviewLoader(db, () => readTestRegistries([codex]));
+      expect((await coverage())?.bedrockAliasPreview).toBeNull();
+      registerBedrockPreviewLoader(db, () => readTestRegistries([codex], []));
+      const unavailable = await coverage();
+      expect(unavailable?.bedrockAliasPreview).toBeUndefined();
+      expect(unavailable?.bedrockEvidence).toEqual(preview?.bedrockEvidence);
+      expect(await ledger()).toEqual(before);
+      expect(await snapshots()).toEqual(source);
+      expect(await watermark(db)).toHaveLength(0);
+    });
+  });
+
   test("the paused Bedrock cost preview conserves partial and unrelated shares without publishing", async () => {
     await withIngestTables(async db => {
       const generation = "2026-10-12T00:00:00Z";
@@ -490,7 +528,13 @@ if (!url && process.env.CI && !optOut) {
       const snapshots = async () => [...await db`SELECT * FROM gateway_usage_history ORDER BY identity`];
       const before = await ledger();
       const source = await snapshots();
-      const preview = (await readProjectsDiagnostics(db)).historyPublication?.coverage?.bedrockEvidence;
+      // Two host spellings on one day cannot both claim the same transcript.
+      registerBedrockPreviewLoader(db, () => readTestRegistries([
+        registryFile("Bedrock"), registryFile("Codex", historyIdentity, [archiveAlias]),
+      ]));
+      const coverage = (await readProjectsDiagnostics(db)).historyPublication?.coverage;
+      expect(coverage?.bedrockAliasPreview).toEqual([{ month: "2026-10", total: 15, direct: 6, attributed: 6, blank: 9 }]);
+      const preview = coverage?.bedrockEvidence;
       expect(preview).toMatchObject({
         pricedAccountDays: 2, matchedAccountDays: 1, partiallyMatchedAccountDays: 1,
         previewCostUsd: { total: 15, attributed: 6, partialBlank: 4, unmatched: { noCodexTokens: 5 } },

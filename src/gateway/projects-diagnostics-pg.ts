@@ -1,3 +1,4 @@
+import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import type { SQL } from "bun";
 import { ARCHIVED_PROJECT_METADATA_VERSION, loadLiveCutoffs, readHistoryPublication } from "./historical-ingest-pg.ts";
 import { resolveClaudeRegistry } from "./historical-claude-registry.ts";
@@ -11,6 +12,29 @@ export const DIAGNOSTICS_MAX_BUCKETS = 100;
 const MAX_CUTOFFS = 500;
 /** Most (provider, model) pairs of the unpriced list. */
 export const UNPRICED_MAX_MODELS = 20;
+type PreviewLoader = () => Promise<HistoricalBedrockRegistrySnapshot | undefined>;
+const previewLoaders = new WeakMap<SQL, PreviewLoader>();
+
+export function registerBedrockPreviewLoader(sql: SQL, loader: PreviewLoader): void {
+  previewLoaders.set(sql, loader);
+}
+
+// The home store can share this pool. Read it before the repeatable-read transaction.
+async function previewRegistry(sql: SQL) {
+  const load = previewLoaders.get(sql);
+  if (!load) return;
+  try {
+    const [control] = await sql.begin("READ ONLY", async tx => {
+      await tx.unsafe("SET LOCAL lock_timeout = '1s'");
+      return tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1`;
+    });
+    if (control?.paused === true) return await load();
+  } catch {
+    // The direct preview remains available during a registry outage.
+  }
+  return undefined;
+}
+
 const STATEMENT_MS = 15_000;
 const CUTOFF_MS = 12_000;
 
@@ -478,13 +502,17 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     cutoffError = error instanceof Error ? error.message : String(error);
   }
   let historyPublication: ProjectsDiagnostics["historyPublication"] = null;
-  try {
-    historyPublication = await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async (tx) => {
+  const registry = await previewRegistry(sql);
+  const publication = (snapshot?: HistoricalBedrockRegistrySnapshot) =>
+    sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
-      return readHistoryPublication(tx);
+      return readHistoryPublication(tx, snapshot);
     });
+  try {
+    historyPublication = await publication(registry);
   } catch {
-    // A failed watermark scan must not hide the ledger counts. Null means unknown.
+    // A timeout on the wider alias scan must not suppress the direct check.
+    if (registry) historyPublication = await publication().catch(() => null);
   }
   // Its own read-only transaction: a slow or failed audit scan leaves null (unknown, never zero) and keeps every other part.
   let unrecordedHostEdits: ProjectsDiagnostics["unrecordedHostEdits"] = null;

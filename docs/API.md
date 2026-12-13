@@ -1597,7 +1597,11 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   `unverifiedModelDays` counts account days with a model outside its stored date range or without a stored token day.
   A model share with an incomplete interval still counts when another share of that model covers the same day.
   This count can include fallback dates outside the priced day count. A single such model prevents a match for the entire account day.
-  The comparison excludes registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
+  The direct comparison excludes registry aliases.
+  When both registries are available, `coverage.bedrockAliasPreview` compares monthly snapshot costs in USD.
+  Each `month` uses the snapshot day. The `direct` amount is part of `attributed`, which also includes verified aliases.
+  The sum of `attributed` and `blank` equals `total`. Blank shares include unsupported dates and tokens without project evidence.
+  A missing or null preview means the comparison is unavailable. Neither preview applies live cutoffs or transcript debits or authorises publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
   `unrecordedHostEdits` counts `hh:` host projection ledger updates that the audit trigger recorded without a repair id.
   `rows` counts distinct ledger rows (by `ts` and historical key, retained inactive rows included).

@@ -88,6 +88,7 @@ import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
 import { FIRST_PASS, runUsageRestoreTick, SECOND_PASS, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
+import { registerBedrockPreviewLoader } from "./projects-diagnostics-pg.ts";
 import { readClaudeConfigDirRegistry, registerClaudeRegistryLoader } from "./historical-claude-registry.ts";
 import { historicalIngestLineLimit, ingestHistoricalUsageBatch, readHistoricalBedrockIdentities, type HistoricalIngestArchive, type HistoricalIngestResult } from "./historical-ingest-pg.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
@@ -902,6 +903,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const pgCreds = opts.credentialStore;
   const homeStore = pgCreds ? new PgHomeStore(opts.databaseUrl, pgCreds.key, undefined, undefined, { sql: sharedSql, listener: sharedListener }) : undefined;
   // Native Claude session roots prove their account only through the stored registry. Read fresh on every use; rollup, drilldown and recovery share it.
+  if (homeStore) registerBedrockPreviewLoader(sharedSql, () => readHistoricalBedrockIdentities(homeStore));
   if (homeStore) registerClaudeRegistryLoader(sharedSql, () => readClaudeConfigDirRegistry(homeStore));
   const mirror = homeStore ? new HomeMirror(homeStore, { ...(hooks.home ? { home: hooks.home } : {}), scratchHome: isScratchHome(hooks.home ?? homedir()) }) : undefined;
   // The keep-alive pass and the heartbeat follow the leader: a change is part of the refresh story (which replica ran the pass).
