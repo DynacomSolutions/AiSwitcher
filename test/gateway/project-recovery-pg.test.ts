@@ -5,7 +5,7 @@ import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
 import {
-  PROJECT_RECOVERY_VERSION, previewNestedClaude, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
+  PROJECT_RECOVERY_VERSION, previewNestedClaude, readClaudeFolderDiagnostics, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
 } from "../../src/gateway/project-recovery-pg.ts";
 import ownershipMigration from "../../src/gateway/migrations/0076_project_recovery_ownership.sql" with { type: "text" };
 import protocolMigration from "../../src/gateway/migrations/0078_project_recovery_protocol.sql" with { type: "text" };
@@ -126,6 +126,29 @@ if (!url && process.env.CI && !optOut) {
   };
 
   describe("historical project recovery (database)", () => {
+    test("Claude folder diagnostics isolate accounts, collapse copies and preserve every decision", async () => {
+      const d = await open();
+      await reset(d);
+      const dir = "/srv/fixture/.claude/identities/custom";
+      const key = "-srv-unmapped";
+      await addSession(d, { ref: "folder-fixture" });
+      await d`UPDATE ais_session_file SET identity = NULL, root = ${dir}, rel_path = ${"projects/" + key + "/folder-fixture.jsonl"}`;
+      await d`INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+        SELECT id, 'node-fixture', ${dir + "/projects/" + key}, 'folder-fixture.jsonl', 'fixture' FROM ais_session_file`;
+      await d`INSERT INTO gateway_usage_project_recovery_days (day, provider, identity, session_key, category, version)
+        VALUES ('2026-06-01', 'claude', ${ACCT}, 'folder-fixture', 'folder_not_attributable', 8),
+               ('2026-06-02', 'claude', ${ACCT}, 'folder-fixture', 'folder_not_attributable', 8),
+               ('2026-06-02', 'claude', 'acct-beta', 'folder-fixture', 'folder_not_attributable', 8)`;
+      const decisions = () => d`SELECT * FROM gateway_usage_project_recovery_days ORDER BY day, identity`;
+      const before = [...await decisions()];
+      const result = await d.begin("READ ONLY", tx => readClaudeFolderDiagnostics(tx, new Map([[dir, ACCT]])));
+      expect(result).toEqual({
+        scannedSessionDays: 3, truncated: false, noVerifiedKey: 1, undecodable: 2, decodable: 0,
+        formats: { dash: 2, absolute: 0, other: 0 }, nativeRoots: { config: 2, projects: 0, encoded: 2 },
+      });
+      expect([...await decisions()]).toEqual(before);
+    });
+
     test("the nested Claude preview conserves both accounts and leaves original decisions unchanged", async () => {
       const d = await open();
       await reset(d);

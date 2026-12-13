@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { attachProjectContext, buildProjectContext } from "../../src/shared/project-context.ts";
 import { resolveSessionProject, sessionFromHistoricalKey, type SessionEvidence } from "../../src/gateway/project-recovery.ts";
+import { claudeFolderFormats } from "../../src/gateway/project-recovery-pg.ts";
 import { verifiedSessionFolder } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 
@@ -10,6 +11,24 @@ const known = attachProjectContext([...labels], context);
 
 const evidence = (over: Partial<SessionEvidence>): SessionEvidence => ({ kind: "claude", records: [], parents: [], transcripts: [], ledgerLabels: [], ...over });
 const record = (cwd: string | null, project: string | null = null) => ({ kind: "claude", project, cwd, paths: [] });
+
+test("Claude diagnostics count each verified format once without treating opaque folders as labels", () => {
+  const dir = "/srv/fixture/.claude/identities/custom";
+  const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
+  const paths = [
+    { root: dir, relPath: "projects/" + key + "/fixture.jsonl" },
+    { root: dir + "/projects", relPath: key + "/fixture.jsonl" },
+    { root: dir + "/projects/" + key, relPath: "fixture.jsonl" },
+  ];
+  const transcripts = ["_", null, "opaque", "opaque", "-srv-unknown"].map(projectKey => ({ projectKey, detectedProject: null }));
+  const opaque = claudeFolderFormats(evidence({ transcripts }), known);
+  expect(opaque.decodable).toBe(false);
+  expect([...opaque.formats].sort()).toEqual(["dash", "other"]);
+  const mixed = claudeFolderFormats(evidence({ transcripts, records: [{ ...record(null), paths: [...paths, ...paths] }] }), known);
+  expect([...mixed.roots].sort()).toEqual(["config", "encoded", "projects"]);
+  expect([...mixed.formats].sort()).toEqual(["absolute", "dash", "other"]);
+  expect(mixed.decodable).toBe(true);
+});
 
 test("preview joins nested Claude subagents only for a verified archive account and native session", () => {
   const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");

@@ -413,6 +413,11 @@ export interface UnattributedBucket {
 
 /** Aggregate counts of the historical project recovery pass. Never holds a session id, a folder or a label. */
 export interface ProjectRecoveryDiagnostics {
+  claudeFolders?: {
+    scannedSessionDays: number; truncated: boolean; noVerifiedKey: number; undecodable: number; decodable: number;
+    formats: { dash: number; absolute: number; other: number };
+    nativeRoots: { config: number; projects: number; encoded: number };
+  } | null;
   nestedClaudePreview?: {
     scannedSessionDays: number; truncated: boolean; newlyResolvedSessionDays: number; conflicts: number; rows: number; tokens: number; estCostUsd: number;
   } | null;

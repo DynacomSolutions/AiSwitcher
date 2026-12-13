@@ -1,7 +1,8 @@
 import type { SQL } from "bun";
-import { sessionFileMatchesIdentity, verifiedSessionFolder, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
+import { deriveSessionProjectKey, nativeClaudeRoot, sessionFileMatchesIdentity, verifiedSessionFolder, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
 import { loadConflictedClaudeSessions, resolveClaudeRegistry, stateRegistry, type ClaudeRegistryLoader } from "./historical-claude-registry.ts";
 import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
+import { absolutePathFromProjectKey, decodeProjectKey } from "./transcript-project.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
   CLAUDE_SESSION_SQL, isRecovered, KEY_PROOF_TOOLS, resolveSessionProject, SAFE_SESSION_SQL, type RecoveryCategory, type SessionEvidence, type SessionRecordEvidence,
@@ -180,9 +181,9 @@ interface LoadedEvidence extends SessionEvidence { archived: boolean }
 /**
  * The stored evidence of up to `EVIDENCE_BATCH` sessions of ONE provider and ONE identity. Every source is filtered by both: session files
  * by kind and by the identity derived from their place (the column is NULL in production), transcripts by tool and identity, parents by
- * the same two, and live ledger rows by provider and identity. The recovered and historical ledger is never read.
+ * the same two. This step reads no ledger rows.
  */
-export async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false, registry?: ClaudeConfigDirRegistry): Promise<Map<string, LoadedEvidence>> {
+async function loadArchiveEvidence(tx: SQL, provider: string, identity: string, sessions: string[], previewNested = false, registry?: ClaudeConfigDirRegistry): Promise<Map<string, LoadedEvidence>> {
   const out = new Map<string, LoadedEvidence>(sessions.map((k) => [k, { ...emptyEvidence(provider), archived: false }]));
   // A session that stored evidence ties to several accounts gets no registry proof: present ownership cannot settle past conflict.
   const conflicted = provider === "claude" ? await loadConflictedClaudeSessions(tx, sessions, registry) : new Set<string>();
@@ -237,6 +238,12 @@ export async function loadEvidence(tx: SQL, provider: string, identity: string, 
   for (const t of transcripts) {
     (out.get(t.session_id)?.transcripts as Array<{ detectedProject: string | null; projectKey: string | null }> | undefined)?.push({ detectedProject: t.detected_project, projectKey: t.project_key });
   }
+  for (const ev of out.values()) ev.archived = ev.records.length > 0 || ev.transcripts.length > 0;
+  return out;
+}
+
+export async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false, registry?: ClaudeConfigDirRegistry): Promise<Map<string, LoadedEvidence>> {
+  const out = await loadArchiveEvidence(tx, provider, identity, sessions, previewNested, registry);
   // Live rows only, of this provider and identity, near the evaluated day. A live row is active and carries no historical key: an
   // inactive or historical-key row is a stored revision or import, even under a live app, and neither supplies nor contradicts evidence.
   const labels = (await tx`
@@ -246,8 +253,67 @@ export async function loadEvidence(tx: SQL, provider: string, identity: string, 
       AND COALESCE(NULLIF(btrim(project), ''), '') <> ''
     GROUP BY 1, 2`) as Array<{ session_key: string; project: string }>;
   for (const l of labels) (out.get(l.session_key)?.ledgerLabels as string[] | undefined)?.push(l.project);
-  for (const ev of out.values()) ev.archived = ev.records.length > 0 || ev.transcripts.length > 0;
   return out;
+}
+
+/** One vote per format and archive boundary for each account-session-day, regardless of copies or generations. */
+export function claudeFolderFormats(ev: SessionEvidence, known: string[]) {
+  const keys = new Set<string>();
+  const formats = new Set<"dash" | "absolute" | "other">();
+  const roots = new Set<"config" | "projects" | "encoded">();
+  for (const rec of ev.records) for (const path of rec.paths) {
+    const key = deriveSessionProjectKey(rec.kind, path.relPath, path.root);
+    if (key === "_") continue;
+    keys.add(key);
+    const native = nativeClaudeRoot(path.root);
+    if (native?.dir) roots.add(native.key ? "encoded" : path.root!.replaceAll("\\", "/").replace(/\/+$/, "") === native.dir ? "config" : "projects");
+  }
+  for (const t of ev.transcripts) {
+    const key = t.projectKey?.trim();
+    if (key && key !== "_") keys.add(key);
+  }
+  let decodable = false;
+  for (const key of keys) {
+    formats.add(absolutePathFromProjectKey(key) ? "absolute" : /^-[a-z0-9._-]+$/iu.test(key) ? "dash" : "other");
+    if (decodeProjectKey(key, known, { learned: false })) decodable = true;
+  }
+  return { roots, formats, decodable };
+}
+
+/** Stored decisions only. A decodable folder does not prove a recoverable ledger row. */
+export async function readClaudeFolderDiagnostics(tx: SQL, registry: ClaudeConfigDirRegistry, cacheKey: object = tx) {
+  const candidates = await tx`
+    SELECT identity, session_key FROM gateway_usage_project_recovery_days
+    WHERE provider = 'claude' AND category = 'folder_not_attributable'
+    ORDER BY day, identity, session_key LIMIT ${EVIDENCE_BATCH + 1}` as Array<{ identity: string; session_key: string }>;
+  const result = {
+    scannedSessionDays: 0, truncated: candidates.length > EVIDENCE_BATCH,
+    noVerifiedKey: 0, undecodable: 0, decodable: 0,
+    formats: { dash: 0, absolute: 0, other: 0 }, nativeRoots: { config: 0, projects: 0, encoded: 0 },
+  };
+  if (!candidates.length) return result;
+  const { known } = await loadProjectKnowledge(tx, { cacheKey });
+  const groups = new Map<string, string[]>();
+  for (const { identity, session_key } of candidates.slice(0, EVIDENCE_BATCH)) {
+    if (!groups.has(identity)) {
+      if (groups.size >= 8) { result.truncated = true; break; }
+      groups.set(identity, []);
+    }
+    groups.get(identity)!.push(session_key);
+  }
+  for (const [identity, sessions] of groups) {
+    const evidence = await loadArchiveEvidence(tx, "claude", identity, [...new Set(sessions)], false, registry);
+    for (const sid of sessions) {
+      const { roots, formats, decodable } = claudeFolderFormats(evidence.get(sid)!, known);
+      result.scannedSessionDays++;
+      if (!formats.size) result.noVerifiedKey++;
+      else if (decodable) result.decodable++;
+      else result.undecodable++;
+      for (const root of roots) result.nativeRoots[root]++;
+      for (const format of formats) result.formats[format]++;
+    }
+  }
+  return result;
 }
 
 /** Compare only unresolved Claude subagents. The recovery worker never enables this candidate rule. */
