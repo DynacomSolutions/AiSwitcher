@@ -591,6 +591,41 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("completed version 14 inputs recheck once after unpause, pause keeps rows, version 15 never replays", async () => {
+    expect(HISTORICAL_HISTORY_RECONCILE_VERSION).toBe(15);
+    await withIngestTables(async (db) => {
+      const store = new PgGatewayStore(url!, { sql: db });
+      await store.upsertUsageHistory([snapshot()]);
+      expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(1);
+      const ledger = () => db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY ts, historical_key`;
+      const history = () => db`SELECT to_jsonb(h)::text AS row FROM gateway_usage_history h ORDER BY day`;
+      const version = () => db`SELECT reconcile_version::int AS v FROM gateway_usage_historical_history_state`;
+      const stamp = async () => (await db`SELECT updated_at::text AS t FROM gateway_usage_historical_history_state`)[0]!.t as string;
+      const ledgerBefore = await ledger();
+      const historyBefore = await history();
+      expect(await version()).toEqual([{ v: HISTORICAL_HISTORY_RECONCILE_VERSION }]);
+
+      // A completed version 14 input is current for its watermark but predates the span allocation change.
+      await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 14, updated_at = '2026-10-01T00:00:00Z'`;
+      await db`UPDATE gateway_usage_history_repair_control SET paused = true`;
+      await ingestHistoricalUsageBatch(db);
+      expect(await version()).toEqual([{ v: 14 }]);
+      expect(await ledger()).toEqual(ledgerBefore);
+      expect(await history()).toEqual(historyBefore);
+
+      await db`UPDATE gateway_usage_history_repair_control SET paused = false`;
+      await ingestHistoricalUsageBatch(db);
+      expect(await version()).toEqual([{ v: 15 }]);
+      expect(await ledger()).toEqual(ledgerBefore);
+      expect(await history()).toEqual(historyBefore);
+
+      const settled = await stamp();
+      await ingestHistoricalUsageBatch(db);
+      expect(await version()).toEqual([{ v: 15 }]);
+      expect(await stamp()).toBe(settled);
+    });
+  });
+
   test("empty, partial and failed repairs preserve earlier projections and operator edits", async () => {
     await withIngestTables(async (db) => {
       const store = new PgGatewayStore(url!, { sql: db });
@@ -1437,7 +1472,7 @@ if (!url && process.env.CI && !optOut) {
         await tx`
           INSERT INTO gateway_usage_project_recovery_state (id, version, done_through, sweep_day, sweep_at)
           VALUES (1, ${PROJECT_RECOVERY_VERSION}, ${today}::date + 1, ${today}, now())`;
-        await tx`SELECT set_config('ais.history_writer', ${String(HISTORICAL_HISTORY_RECONCILE_VERSION)}, true)`;
+        await authoriseHistoricalWriter(tx);
         await insertEventsInTx(tx, [
           { ...event(ts, key(0), null), identity, sessionKey: session },
           { ...event(ts, key(1), manual, 25, 0.75), identity, sessionKey: session },

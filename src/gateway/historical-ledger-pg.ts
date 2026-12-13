@@ -4,10 +4,12 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
 // Bump when publication semantics change so the latest stored inputs are rechecked.
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 14;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 15;
+// Writer protocol checked by migration 0076 (ais.history_writer = '14'). It is not the projection revision.
+export const HISTORICAL_WRITER_PROTOCOL = "14";
 
 export async function authoriseHistoricalWriter(tx: SQL): Promise<void> {
-  await tx`SELECT set_config('ais.history_writer', ${String(HISTORICAL_HISTORY_RECONCILE_VERSION)}, true)`;
+  await tx`SELECT set_config('ais.history_writer', ${HISTORICAL_WRITER_PROTOCOL}, true)`;
 }
 
 // Fence a repeatable-read snapshot taken just before another publisher released the advisory lock.
@@ -75,7 +77,7 @@ function snapshotKey(key: string, provider: string, identity: string) {
   return parts ? { prefix, day: parts[1]!, suffix: parts[2] ?? "" } : null;
 }
 
-type CoverageRow = Pick<Projection, "historical_key" | "provider" | "identity" | "model" | "project">;
+type CoverageRow = Pick<Projection, "historical_key" | "provider" | "identity" | "model" | "project" | "est_cost_usd">;
 
 function coverageGap(source: Coverage | undefined, row: CoverageRow) {
   if (!source) return "account";
@@ -84,7 +86,8 @@ function coverageGap(source: Coverage | undefined, row: CoverageRow) {
   const { prefix, day, suffix } = key;
   const model = prefix === "hh:" ? "" : `:${row.model ?? ""}`;
   const project = row.project ? `:p:${row.project}` : "";
-  if (suffix !== `${model}${project}`) return "suffix";
+  const unpricedShare = row.est_cost_usd === null && prefix === "hh:models:" && suffix === `${model}:unpriced${project}`;
+  if (!unpricedShare && suffix !== `${model}${project}`) return "suffix";
   const daily = source.daily.get(day);
   if (prefix !== "hh:models:" && daily && (daily.has(null) || daily.has(row.model))) return null;
   if (source.modelSpans.get(row.model)?.some(({ first, last }) => day >= first && day <= last)) return null;
@@ -218,7 +221,7 @@ export function snapshotModelDayCheck(source: readonly UsageHistoryStored[]) {
 export async function inspectSnapshotCoverage(tx: SQL, source: readonly UsageHistoryStored[]) {
   const accounts = snapshotCoverage(source);
   const rows = (await tx`
-    SELECT historical_key, provider, identity, model, project
+    SELECT historical_key, provider, identity, model, project, est_cost_usd
     FROM gateway_usage
     WHERE historical_active AND app = ${HISTORICAL_INGEST_APP} AND historical_key LIKE 'hh:%'`) as CoverageRow[];
   const missing = new Set<string>();

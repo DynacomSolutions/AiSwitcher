@@ -958,6 +958,8 @@ function preCoverageFraction(
 
 /** Proportionally deducts `deduct` from `items` in place, clamping every field at 0. */
 const COST_COVERED_EPSILON = 1e-6;
+/** Float noise left by an equal model deduction (for example 0.1 + 0.2 against 0.3). */
+const MODEL_COVERED_RELATIVE_EPSILON = Number.EPSILON * 2;
 
 /**
  * Deducts `deduct` from `items` proportionally per category and returns the part of `deduct` that the
@@ -965,7 +967,13 @@ const COST_COVERED_EPSILON = 1e-6;
  * fully covered keeps an exact cost 0 (`costCovered`) and its remaining tokens; the emitter passes the explicit 0,
  * so the tokens never reprice as phantom extra USD.
  */
-function deductProportionally(items: UsageTotals[], deduct: DeductTotals | undefined): UsageTotals {
+function deductProportionally(
+  items: UsageTotals[],
+  deduct: DeductTotals | undefined,
+  modelSpans = false,
+  /** Order-independent identity of each item. When set, token counters are conserved on the aggregate (pool deductions). */
+  tieKeys?: readonly string[],
+): UsageTotals {
   const leftover = emptyTotals();
   if (!deduct) return leftover;
   const sum = emptyTotals();
@@ -986,14 +994,34 @@ function deductProportionally(items: UsageTotals[], deduct: DeductTotals | undef
   const rCost = ratio(sum.estCostUsd, deduct.estCostUsd);
   // The tokens of these items are all inside PRICED transcript rows: a cost the transcripts did not absorb is a repeat of their spend, not new spend.
   const coveredByPriced = tokensCoveredByPriced(sum, deduct.pricedTokens);
-  for (const item of items) {
-    const hadCost = item.estCostUsd > COST_COVERED_EPSILON;
-    item.inputTokens = Math.round(item.inputTokens * rIn);
-    item.outputTokens = Math.round(item.outputTokens * rOut);
-    item.cacheReadTokens = Math.round(item.cacheReadTokens * rCr);
-    item.cacheWriteTokens = Math.round(item.cacheWriteTokens * rCw);
+  // Model spans: round each counter ONCE on the aggregate, then apportion it. Per-item rounding would turn
+  // two spans of one token each, halved by a deduction, into two tokens.
+  const conserved = modelSpans || tieKeys
+    ? ([
+        ["inputTokens", rIn],
+        ["outputTokens", rOut],
+        ["cacheReadTokens", rCr],
+        ["cacheWriteTokens", rCw],
+      ] as const).map(([c, r]) => distributeByWeights(Math.round(sum[c] * r), items.map((it) => it[c]), 1, tieKeys))
+    : null;
+  for (const [idx, item] of items.entries()) {
+    // Daily rows keep the micro-dollar epsilon. A model cost is explicit at any size: only a deduction that removes the
+    // whole total (up to float noise) makes it covered; a real partial residual, however small, stays unrepriced.
+    const hadCost = item.estCostUsd > (modelSpans ? 0 : COST_COVERED_EPSILON);
+    if (conserved) {
+      item.inputTokens = conserved[0]![idx]!;
+      item.outputTokens = conserved[1]![idx]!;
+      item.cacheReadTokens = conserved[2]![idx]!;
+      item.cacheWriteTokens = conserved[3]![idx]!;
+    } else {
+      item.inputTokens = Math.round(item.inputTokens * rIn);
+      item.outputTokens = Math.round(item.outputTokens * rOut);
+      item.cacheReadTokens = Math.round(item.cacheReadTokens * rCr);
+      item.cacheWriteTokens = Math.round(item.cacheWriteTokens * rCw);
+    }
     item.estCostUsd = item.estCostUsd * rCost;
-    if (hadCost && (item.estCostUsd <= COST_COVERED_EPSILON || coveredByPriced)) {
+    const fullyDeducted = modelSpans ? rCost <= MODEL_COVERED_RELATIVE_EPSILON : item.estCostUsd <= COST_COVERED_EPSILON;
+    if (hadCost && (fullyDeducted || coveredByPriced)) {
       item.estCostUsd = 0;
       item.costCovered = true;
     }
@@ -1004,8 +1032,9 @@ function deductProportionally(items: UsageTotals[], deduct: DeductTotals | undef
 /**
  * Distributes `total` across `weights` using deterministic largest-remainder rounding at `unitScale`
  * precision (1 for integer tokens, 1e6 for USD micro-dollars) so the sum of parts equals `total`.
+ * Equal remainders go to the smaller `tieKeys` entry first, so the result does not depend on input order; without keys the index decides.
  */
-export function distributeByWeights(total: number, weights: readonly number[], unitScale = 1): number[] {
+export function distributeByWeights(total: number, weights: readonly number[], unitScale = 1, tieKeys?: readonly string[]): number[] {
   if (weights.length === 0) return [];
   if (!Number.isFinite(total) || total <= 0) return weights.map(() => 0);
   const weightSum = weights.reduce((s, w) => s + (Number.isFinite(w) && w > 0 ? w : 0), 0);
@@ -1018,12 +1047,75 @@ export function distributeByWeights(total: number, weights: readonly number[], u
   if (remainder > 0) {
     const order = exact
       .map((v, i) => ({ i, frac: v - floors[i]! }))
-      .sort((a, b) => b.frac - a.frac || a.i - b.i);
+      .sort(
+        (a, b) =>
+          b.frac - a.frac ||
+          (tieKeys ? (tieKeys[a.i]! < tieKeys[b.i]! ? -1 : tieKeys[a.i]! > tieKeys[b.i]! ? 1 : 0) : 0) ||
+          a.i - b.i,
+      );
     for (let k = 0; k < remainder; k++) {
       floors[order[k % order.length]!.i]! += 1;
     }
   }
   return unitScale === 1 ? floors : floors.map((v) => v / unitScale);
+}
+
+/**
+ * Apportions dollars by `weights` exactly: each part is its proportional share and the last positive weight takes the
+ * remainder, so the parts add up to `total` and a cost under one micro-dollar survives. A span keeps its own cost
+ * when the scale is 1; no rounding moves cost between spans or days.
+ */
+function distributeCostByWeights(total: number, weights: readonly number[]): number[] {
+  const clean = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  const weightSum = clean.reduce((s, w) => s + w, 0);
+  const parts = clean.map(() => 0);
+  if (!Number.isFinite(total) || total <= 0 || weightSum <= 0) return parts;
+  const last = clean.reduce((l, w, i) => (w > 0 ? i : l), -1);
+  let rest = total;
+  clean.forEach((w, i) => {
+    if (w <= 0) return;
+    const part = i === last ? Math.max(0, rest) : (total * w) / weightSum;
+    parts[i] = part;
+    rest -= part;
+  });
+  return parts;
+}
+
+/**
+ * Scales every item by its OWN pre-cutoff fraction (a share of that item's own interval), then conserves each model's
+ * aggregate: the integer counters of a model add up to the rounded sum of the exact fractional shares (largest
+ * remainder over those shares), and dollars keep the exact scaled sum. A wholly post-cutoff span has fraction 0 and
+ * receives nothing.
+ */
+function scaleModelSpans<T extends UsageTotals & { model: string | null }>(items: readonly T[], fractions: readonly number[]): T[] {
+  const byModel = new Map<string, number[]>();
+  items.forEach((item, i) => {
+    const key = item.model ?? "";
+    const list = byModel.get(key);
+    if (list) list.push(i);
+    else byModel.set(key, [i]);
+  });
+  const out: T[] = items.map((item) => ({ ...item }));
+  const counters = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+  for (const idxs of byModel.values()) {
+    if (idxs.length === 1) {
+      const i = idxs[0]!;
+      const f = fractions[i]!;
+      const o = out[i]!;
+      for (const c of counters) o[c] = Math.round(items[i]![c] * f);
+      o.estCostUsd = items[i]!.estCostUsd * f;
+      continue;
+    }
+    for (const c of counters) {
+      const exact = idxs.map((i) => items[i]![c] * fractions[i]!);
+      const parts = distributeByWeights(Math.round(exact.reduce((s, v) => s + v, 0)), exact);
+      idxs.forEach((i, k) => {
+        out[i]![c] = parts[k]!;
+      });
+    }
+    for (const i of idxs) out[i]!.estCostUsd = items[i]!.estCostUsd * fractions[i]!;
+  }
+  return out;
 }
 
 /**
@@ -1044,11 +1136,14 @@ function dedupeAliasRows(rows: readonly UsageHistoryStored[], canonicalProvider:
     const sig = [
       r.day ?? "",
       r.model ?? "",
+      // Disjoint spans of one model are distinct evidence even when their totals match: the interval is part of the signature.
+      r.firstDay ?? "",
+      r.lastDay ?? "",
       nonNegInt(r.inputTokens),
       nonNegInt(r.outputTokens),
       nonNegInt(r.cacheReadTokens),
       nonNegInt(r.cacheWriteTokens),
-      Number.isFinite(r.estCostUsd) && r.estCostUsd > 0 ? r.estCostUsd.toFixed(6) : "0",
+      Number.isFinite(r.estCostUsd) && r.estCostUsd > 0 ? String(r.estCostUsd) : "0",
     ].join("\u0000");
     const prevProv = seen.get(sig);
     if (prevProv !== undefined && prevProv !== rawProv) continue;
@@ -1057,8 +1152,6 @@ function dedupeAliasRows(rows: readonly UsageHistoryStored[], canonicalProvider:
   }
   return out;
 }
-
-const COST_UNIT_SCALE = 1_000_000;
 
 /**
  * Converts `gateway_usage_history` rows for ALL canonical gateway providers into idempotent
@@ -1187,6 +1280,8 @@ export function extractHistoricalHistoryEvents(
     /** Kept span of an unspread item; a pool leftover on a day inside it may deduct from the item. */
     firstDay?: string | null;
     lastDay?: string | null;
+    /** True when `effectiveDay` lies outside every stored span of the model: the date is a fallback, not evidence. */
+    unsupportedDay?: boolean;
   }
 
   const dailyByProvDay = new Map<string, PendingDaily[]>();
@@ -1248,21 +1343,24 @@ export function extractHistoricalHistoryEvents(
       firstDay: string | null;
       lastDay: string | null;
     }
-    const byModel = new Map<string, PendingModel>();
+    // Apply the cutoff to each stored interval before combining amounts for the same day.
+    // Even adjacent intervals can have different costs on opposite sides of the cutoff.
+    const modelItems: PendingModel[] = [];
     let groupFirst: string | null = null;
     let groupLast: string | null = null;
-    for (const r of modelRows) {
+    const spanOrder = [...modelRows].sort(
+      (a, b) =>
+        (a.model ?? "").localeCompare(b.model ?? "") ||
+        (a.firstDay ?? "").localeCompare(b.firstDay ?? "") ||
+        (a.lastDay ?? "").localeCompare(b.lastDay ?? ""),
+    );
+    for (const r of spanOrder) {
       if (r.firstDay && (groupFirst === null || r.firstDay < groupFirst)) groupFirst = r.firstDay;
       if (r.lastDay && (groupLast === null || r.lastDay > groupLast)) groupLast = r.lastDay;
-      const mKey = r.model ?? "";
-      let item = byModel.get(mKey);
-      if (!item) {
-        item = { model: r.model, firstDay: r.firstDay, lastDay: r.lastDay, ...emptyTotals() };
-        byModel.set(mKey, item);
-      } else {
-        if (r.firstDay && (item.firstDay === null || r.firstDay < item.firstDay)) item.firstDay = r.firstDay;
-        if (r.lastDay && (item.lastDay === null || r.lastDay > item.lastDay)) item.lastDay = r.lastDay;
-      }
+      const rFirst = r.firstDay || null;
+      const rLast = r.lastDay || null;
+      const item = { model: r.model, firstDay: rFirst, lastDay: rLast, ...emptyTotals() };
+      modelItems.push(item);
       addTotals(item, {
         inputTokens: nonNegInt(r.inputTokens),
         outputTokens: nonNegInt(r.outputTokens),
@@ -1275,8 +1373,6 @@ export function extractHistoricalHistoryEvents(
     // Collect daily token weights from `host-snapshot-daily-tokens` when available.
     const allTokenWeightByDay = new Map<string, number>();
     const preTokenWeightByDay = new Map<string, number>();
-    let allTokenWeightSum = 0;
-    let preTokenWeightSum = 0;
     for (const r of dailyTokenRows) {
       if (!r.day) continue;
       const w =
@@ -1286,46 +1382,49 @@ export function extractHistoricalHistoryEvents(
         nonNegInt(r.cacheWriteTokens);
       if (w <= 0) continue;
       allTokenWeightByDay.set(r.day, (allTokenWeightByDay.get(r.day) ?? 0) + w);
-      allTokenWeightSum += w;
       if (cutoffDay === undefined || r.day < cutoffDay) {
         preTokenWeightByDay.set(r.day, (preTokenWeightByDay.get(r.day) ?? 0) + w);
-        preTokenWeightSum += w;
       }
     }
 
-    const fraction =
-      allTokenWeightSum > 0
-        ? Math.min(1, Math.max(0, preTokenWeightSum / allTokenWeightSum))
-        : preCoverageFraction(groupFirst, groupLast, cutoffDay, bucket.zone);
-    if (fraction <= 0) continue;
+    // The cutoff applies per supported model interval: weights outside an item's own span never count for it. A span
+    // with weighted days inside it keeps the pre-cutoff share of THOSE days (a wholly post-cutoff span keeps nothing, and no
+    // pre-cutoff anchor is guessed for it); a span without any weighted day falls back to its own date share.
+    const inSpan = (item: { firstDay: string | null; lastDay: string | null }, day: string): boolean =>
+      (item.firstDay === null || day >= item.firstDay) && (item.lastDay === null || day <= item.lastDay);
+    const itemFractions = modelItems.map((item) => {
+      let all = 0;
+      let pre = 0;
+      for (const [day, w] of allTokenWeightByDay) if (inSpan(item, day)) all += w;
+      for (const [day, w] of preTokenWeightByDay) if (inSpan(item, day)) pre += w;
+      return all > 0
+        ? Math.min(1, Math.max(0, pre / all))
+        : preCoverageFraction(item.firstDay, item.lastDay, cutoffDay, bucket.zone);
+    });
+    if (itemFractions.every((f) => f <= 0)) continue;
 
-    const scaledItems = [...byModel.values()].map((item) => ({
-      ...item,
-      inputTokens: Math.round(item.inputTokens * fraction),
-      outputTokens: Math.round(item.outputTokens * fraction),
-      cacheReadTokens: Math.round(item.cacheReadTokens * fraction),
-      cacheWriteTokens: Math.round(item.cacheWriteTokens * fraction),
-      estCostUsd: item.estCostUsd * fraction,
-    }));
+    const scaledItems = scaleModelSpans(modelItems, itemFractions);
 
-    deductProportionally(scaledItems, trByIdPreCutoff.get(key));
+    deductProportionally(scaledItems, trByIdPreCutoff.get(key), true);
 
     const sortedPreTokenDays = [...preTokenWeightByDay.entries()].sort((a, b) => a[0].localeCompare(b[0]));
     const provModels = modelsByProv.get(provider) ?? [];
-    for (const item of scaledItems) {
-      if (sortedPreTokenDays.length > 0) {
-        const spanFiltered = sortedPreTokenDays.filter(
-          ([day]) =>
-            (item.firstDay === null || day >= item.firstDay) &&
-            (item.lastDay === null || day <= item.lastDay),
-        );
-        const dayEntries = spanFiltered.length > 0 ? spanFiltered : sortedPreTokenDays;
+    for (const [itemIndex, item] of scaledItems.entries()) {
+      if (itemFractions[itemIndex]! <= 0) continue;
+      // No weighted day inside the span: never borrow a day outside it. The item takes the anchor path below,
+      // which keeps all spend on one model date that the publication guard reports as unverified.
+      const dayEntries = sortedPreTokenDays.filter(
+        ([day]) =>
+          (item.firstDay === null || day >= item.firstDay) &&
+          (item.lastDay === null || day <= item.lastDay),
+      );
+      if (dayEntries.length > 0) {
         const weights = dayEntries.map(([, w]) => w);
         const inParts = distributeByWeights(item.inputTokens, weights, 1);
         const outParts = distributeByWeights(item.outputTokens, weights, 1);
         const crParts = distributeByWeights(item.cacheReadTokens, weights, 1);
         const cwParts = distributeByWeights(item.cacheWriteTokens, weights, 1);
-        const costParts = distributeByWeights(item.estCostUsd, weights, COST_UNIT_SCALE);
+        const costParts = distributeCostByWeights(item.estCostUsd, weights);
         for (let i = 0; i < dayEntries.length; i++) {
           const day = dayEntries[i]![0];
           const inputTokens = inParts[i]!;
@@ -1333,7 +1432,7 @@ export function extractHistoricalHistoryEvents(
           const cacheReadTokens = crParts[i]!;
           const cacheWriteTokens = cwParts[i]!;
           const estCostUsd = costParts[i]!;
-          if (estCostUsd <= 1e-6 && inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens <= 0) {
+          if (estCostUsd <= 0 && inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens <= 0) {
             continue;
           }
           provModels.push({
@@ -1341,6 +1440,7 @@ export function extractHistoricalHistoryEvents(
             identity,
             model: item.model,
             effectiveDay: day,
+            ...(item.firstDay === null || item.lastDay === null ? { unsupportedDay: true } : {}),
             inputTokens,
             outputTokens,
             cacheReadTokens,
@@ -1362,6 +1462,8 @@ export function extractHistoricalHistoryEvents(
         effectiveDay,
         firstDay: item.firstDay,
         lastDay: item.lastDay,
+        // No weighted day lies inside the span, so the anchor date is a guess even when it falls within the span.
+        unsupportedDay: true,
         inputTokens: item.inputTokens,
         outputTokens: item.outputTokens,
         cacheReadTokens: item.cacheReadTokens,
@@ -1376,7 +1478,13 @@ export function extractHistoricalHistoryEvents(
   // Deduct pool-identity transcript totals (`swap`, `pool`, `*-pool`) proportionally per (provider, day).
   const poolLeftoverByProvDay = new Map<string, UsageTotals>();
   for (const [provDayKey, items] of dailyByProvDay) {
-    const leftover = deductProportionally(items, poolTrByProvDay.get(provDayKey));
+    // Pool tokens are conserved on the aggregate. An indivisible token goes by a fixed key (identity, model, day), never by input order.
+    const leftover = deductProportionally(
+      items,
+      poolTrByProvDay.get(provDayKey),
+      false,
+      items.map((it) => `${it.identity}\u0000${it.model ?? ""}\u0000${it.day}`),
+    );
     const leftSum =
       leftover.inputTokens + leftover.outputTokens + leftover.cacheReadTokens + leftover.cacheWriteTokens + leftover.estCostUsd;
     if (leftSum > 0) {
@@ -1435,7 +1543,7 @@ export function extractHistoricalHistoryEvents(
     poolForModelsByProvDay.set(provDayKey, existing);
   }
 
-  for (const [provDayKey, deduct] of poolForModelsByProvDay) {
+  for (const [provDayKey, deduct] of [...poolForModelsByProvDay].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     const sep = provDayKey.indexOf("\u0000");
     const provider = provDayKey.slice(0, sep) as GatewayProvider;
     const day = provDayKey.slice(sep + 1);
@@ -1444,42 +1552,84 @@ export function extractHistoricalHistoryEvents(
         item.effectiveDay === day ||
         (item.firstDay != null && item.lastDay != null && item.firstDay <= day && day <= item.lastDay),
     );
-    if (covering.length > 0) deductProportionally(covering, deduct);
-  }
-
-  for (const [, items] of modelsByProv) {
-    for (const item of items) {
-      if (item.estCostUsd <= 1e-6 && item.inputTokens + item.outputTokens + item.cacheReadTokens + item.cacheWriteTokens <= 0) {
-        continue;
-      }
-      const tsMs = Date.parse(`${item.effectiveDay}T12:00:00Z`);
-      if (!Number.isFinite(tsMs)) continue;
-      const ev = makeEvent({
-        tsMs,
-        provider: item.provider,
-        identity: item.identity,
-        model: item.model,
-        inputTokens: nonNegInt(item.inputTokens),
-        outputTokens: nonNegInt(item.outputTokens),
-        cacheReadTokens: nonNegInt(item.cacheReadTokens),
-        cacheWriteTokens: nonNegInt(item.cacheWriteTokens),
-        sessionKey: null,
-        client: "host-history",
-        project: null,
-        historicalKey: `hh:models:${item.provider}:${item.identity}:${item.effectiveDay}:${item.model ?? ""}`,
-        explicitCost: item.estCostUsd > 1e-6 ? item.estCostUsd : item.costCovered ? 0 : null,
-      });
-      if (ev) out.push(ev);
+    if (covering.length > 0) {
+      deductProportionally(
+        covering,
+        deduct,
+        true,
+        covering.map((it) => [it.identity, it.model ?? "", it.effectiveDay, it.firstDay ?? "", it.lastDay ?? ""].join("\u0000")),
+      );
     }
   }
 
-  return splitBedrockHistoryByProject(out, opts.unpricedProjectDays ?? [], opts.bedrockIdentities);
+  // Price each part before combining days. Keep unknown prices separate so a missing price
+  // cannot erase a stored cost or make unpriced usage appear fully priced.
+  const unsupportedAccountDays = new Set<string>();
+  interface MergedModelEvent extends PendingModelEvent {
+    explicit: number | null;
+  }
+  const itemCost = (item: PendingModelEvent): number | null => {
+    if (item.estCostUsd > 0) return item.estCostUsd;
+    if (item.costCovered) return 0;
+    return estimateCost(item.provider, {
+      ...(item.model ? { model: item.model } : {}),
+      inputTokens: nonNegInt(item.inputTokens),
+      outputTokens: nonNegInt(item.outputTokens),
+      cacheReadTokens: nonNegInt(item.cacheReadTokens),
+      cacheWriteTokens: nonNegInt(item.cacheWriteTokens),
+    }) ?? null;
+  };
+  const priced = new Map<string, MergedModelEvent>();
+  const unpriced = new Map<string, MergedModelEvent>();
+  for (const items of modelsByProv.values()) {
+    for (const item of items) {
+      if (item.estCostUsd <= 0 && item.inputTokens + item.outputTokens + item.cacheReadTokens + item.cacheWriteTokens <= 0) continue;
+      const key = `hh:models:${item.provider}:${item.identity}:${item.effectiveDay}:${item.model ?? ""}`;
+      const explicit = itemCost(item);
+      const group = explicit === null ? unpriced : priced;
+      const prior = group.get(key);
+      if (!prior) group.set(key, { ...item, explicit });
+      else {
+        addTotals(prior, item);
+        if (prior.explicit !== null && explicit !== null) prior.explicit += explicit;
+        prior.unsupportedDay ||= item.unsupportedDay;
+      }
+    }
+  }
+  for (const group of [priced, unpriced]) for (const [key, item] of group) {
+    const mixed = group === unpriced && priced.has(key);
+    const historicalKey = mixed ? `${key}:unpriced` : key;
+    if (mixed && (priced.has(historicalKey) || unpriced.has(historicalKey))) {
+      throw new Error("Ambiguous historical model key for an unpriced share");
+    }
+    const tsMs = Date.parse(`${item.effectiveDay}T12:00:00Z`);
+    if (!Number.isFinite(tsMs)) continue;
+    const ev = makeEvent({
+      tsMs,
+      provider: item.provider,
+      identity: item.identity,
+      model: item.model,
+      inputTokens: nonNegInt(item.inputTokens),
+      outputTokens: nonNegInt(item.outputTokens),
+      cacheReadTokens: nonNegInt(item.cacheReadTokens),
+      cacheWriteTokens: nonNegInt(item.cacheWriteTokens),
+      sessionKey: null,
+      client: "host-history",
+      project: null,
+      historicalKey,
+      explicitCost: item.explicit,
+    });
+    if (ev) {
+      out.push(ev);
+      if (item.unsupportedDay) unsupportedAccountDays.add(`${item.provider}\u0000${item.identity}\u0000${item.effectiveDay}`);
+    }
+  }
+
+  return splitBedrockHistoryByProject(out, opts.unpricedProjectDays ?? [], opts.bedrockIdentities, unsupportedAccountDays);
 }
 
 /** Largest relative gap between the Bedrock day and the Codex evidence day (`input + output` tokens) that still counts as the same traffic. */
 export const BEDROCK_SPLIT_TOKEN_TOLERANCE = 0.05;
-/** Cost precision of a split: finer than a micro-dollar so a split of a priced event loses no cent. */
-const SPLIT_COST_SCALE = 1_000_000_000;
 
 export type BedrockIdentityNames = Pick<Identity, "name" | "aliases">;
 
@@ -1503,6 +1653,8 @@ export function splitBedrockHistoryByProject(
   events: HistoricalUsageEvent[],
   evidence: readonly UnpricedProjectDayTotal[],
   registry: readonly BedrockIdentityNames[] = [],
+  /** `provider\0identity\0day` account days that carry a fallback model date. Project evidence of such a day is never applied. */
+  unsupportedAccountDays: ReadonlySet<string> = new Set(),
 ): HistoricalUsageEvent[] {
   if (evidence.length === 0) return events;
   // day -> identity -> project -> tokens
@@ -1540,6 +1692,7 @@ export function splitBedrockHistoryByProject(
   const replacements = new Map<HistoricalUsageEvent, HistoricalUsageEvent[]>();
   for (const [gk, group] of groups) {
     const [identity = "", day = ""] = gk.split("\u0000");
+    if (unsupportedAccountDays.has(`bedrock\u0000${gk}`)) continue;
     if (group.some((event) => event.project !== null) || !group.some((event) => (event.estCostUsd ?? 0) > 0)) continue;
     const dayTokens = group.reduce((sum, e) => sum + e.inputTokens + e.outputTokens, 0);
     if (dayTokens <= 0) continue;
@@ -1565,7 +1718,7 @@ export function splitBedrockHistoryByProject(
         output: distributeByWeights(e.outputTokens, weights),
         cacheRead: distributeByWeights(e.cacheReadTokens, weights),
         cacheWrite: distributeByWeights(e.cacheWriteTokens, weights),
-        cost: e.estCostUsd === null ? null : distributeByWeights(e.estCostUsd, weights, SPLIT_COST_SCALE),
+        cost: e.estCostUsd === null ? null : distributeCostByWeights(e.estCostUsd, weights),
       };
       const slices: HistoricalUsageEvent[] = [];
       shares.forEach(([project], i) => {
