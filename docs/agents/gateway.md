@@ -1778,6 +1778,20 @@ Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher
 the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
 That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
 
+### Codex credits per identity (`src/gateway/codex-settings.ts`, 13 Dec 2026)
+
+Owner request (13 Dec 2026): named Codex identities may spend their purchased ChatGPT credits when a plan window is full.
+OpenAI draws the credits itself once the plan windows are full. The gateway only stops refusing that member.
+
+- The setting is per identity, never per pool. The file holds `{"creditIdentities":["<identity>", ...]}`. On a host it is
+  `~/.ais/config/gateway-codex.json`. In a cluster pod, mount it from a ConfigMap and set `AIS_GATEWAY_CODEX_SETTINGS` to the
+  mounted path. It is read again every 5 s. No file, a bad file or an empty list allows no identity. The identity names stay in
+  the cluster repository, never in this one.
+- `creditsCoverFullWindow` in `select.ts` covers a Codex member only when all of these are true: its window is full (100% or more), the
+  usage read shows credits available (`extraUsageFromCredits`: `hasCredits` with a positive or unknown balance, or `unlimited`), and
+  the setting names the identity. A member over the reserve but under 100% is never covered.
+- A pool uses a covered member only when no member has plan room (`chooseGatewayPoolMember`). A pin uses its covered identity at once.
+
 ### Codex usage limits on a folder
 
 `ais gateway codex-home <dir>...` sets up Codex folders (CODEX_HOME, for example T3 Code's) that run through the gateway
