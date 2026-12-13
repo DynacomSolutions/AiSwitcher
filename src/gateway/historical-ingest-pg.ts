@@ -37,7 +37,7 @@ import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
-import { historicalSessionProof, recoverHistoricalProjects } from "./project-recovery-pg.ts";
+import { archivedCodexSessions, historicalSessionProof, recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
@@ -589,6 +589,8 @@ export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: read
   const rows = (await tx.unsafe(`
       SELECT identity, to_char(ts AT TIME ZONE $1::text, 'YYYY-MM-DD') AS day,
         CASE WHEN ${historicalSessionProof.session} IS NOT NULL THEN COALESCE(lower(trim(project)), '') ELSE '' END AS project,
+        CASE WHEN ${historicalSessionProof.missingReference} AND NULLIF(trim(project), '') IS NOT NULL
+             THEN ${historicalSessionProof.session} END AS needs_archive,
         COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens
       FROM gateway_usage g ${historicalSessionProof.join}
       WHERE historical_active AND app = $2
@@ -596,13 +598,31 @@ export async function loadUnpricedProjectDays(tx: SQL, zone: string, names: read
         AND provider = 'codex'
         AND COALESCE(est_cost_usd, 0) = 0
         AND identity = ANY($3::text[])
-      GROUP BY 1, 2, 3`, [zone, HISTORICAL_INGEST_APP, [...names]])) as Record<string, unknown>[];
-  const out: UnpricedProjectDayTotal[] = [];
+      GROUP BY 1, 2, 3, 4`, [zone, HISTORICAL_INGEST_APP, [...names]])) as Record<string, unknown>[];
+  const pending = new Map<string, Set<string>>();
+  for (const r of rows) {
+    if (!r.needs_archive) continue;
+    const identity = String(r.identity);
+    const sessions = pending.get(identity) ?? new Set<string>();
+    sessions.add(String(r.needs_archive));
+    pending.set(identity, sessions);
+  }
+  const verified = new Map<string, Set<string>>();
+  for (const [identity, sessions] of pending) verified.set(identity, await archivedCodexSessions(tx, identity, sessions));
+
+  // Recombine split groups after checking the archive. Every token remains in the account-day denominator.
+  const out = new Map<string, UnpricedProjectDayTotal>();
   for (const r of rows) {
     if (!r.day) continue;
-    out.push({ identity: String(r.identity ?? ""), day: String(r.day), project: String(r.project), tokens: Number(r.tokens ?? 0) });
+    const identity = String(r.identity ?? "");
+    const day = String(r.day);
+    const project = r.needs_archive && !verified.get(identity)?.has(String(r.needs_archive)) ? "" : String(r.project);
+    const key = JSON.stringify([identity, day, project]);
+    const total = out.get(key) ?? { identity, day, project, tokens: 0 };
+    total.tokens += Number(r.tokens ?? 0);
+    out.set(key, total);
   }
-  return out;
+  return [...out.values()];
 }
 
 interface HistoryReconcileOptions {

@@ -3155,6 +3155,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
 - *Historical ingest repair (task 23.548).* Bedrock project attribution requires an exact identity or an unambiguous registry alias.
   The Codex registry can supply historical aliases from retired accounts whose names and aliases are absent from the Bedrock registry.
   A conflicting Codex owner blocks the Bedrock alias group.
+  A missing Codex session reference requires a matching Codex archive record for the same account and session.
+  Without that proof, the tokens stay in the blank Bedrock share. The original ledger label stays intact.
   Evidence for an identity and day can match one host-history identity. The 5% token tolerance still applies.
   Reconcile version 14 records changes to the host projection in one transaction. See "Historical ledger revisions".
   Both archive importers count raw UTF-8 bytes per JSONL record. Migration `0072` records oversized lines as `partial` with their count and attempted limit.

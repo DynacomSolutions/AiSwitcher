@@ -115,6 +115,7 @@ const provenSession = (a: string): string => {
 export const historicalSessionProof = {
   join: `CROSS JOIN LATERAL (SELECT ${derivedKey("g")} AS rest) k`,
   session: provenSession("g"),
+  missingReference: blankSessionKey("g"),
 } as const;
 const codexEvidence = (a: string): string => `(${a}.provider = 'codex' AND COALESCE(${a}.est_cost_usd, 0) = 0 AND ${a}.input_tokens + ${a}.output_tokens > 0)`;
 const TIME_WINDOW = "g.ts >= $1::timestamptz AND g.ts < $2::timestamptz";
@@ -240,6 +241,17 @@ async function loadArchiveEvidence(tx: SQL, provider: string, identity: string, 
   }
   for (const ev of out.values()) ev.archived = ev.records.length > 0 || ev.transcripts.length > 0;
   return out;
+}
+
+/** A key can supply a missing session reference only with independent archive evidence for this account. */
+export async function archivedCodexSessions(tx: SQL, identity: string, sessions: ReadonlySet<string>): Promise<Set<string>> {
+  const refs = [...sessions];
+  const archived = new Set<string>();
+  for (let i = 0; i < refs.length; i += EVIDENCE_BATCH) {
+    const evidence = await loadArchiveEvidence(tx, "codex", identity, refs.slice(i, i + EVIDENCE_BATCH));
+    for (const [ref, ev] of evidence) if (ev.archived) archived.add(ref);
+  }
+  return archived;
 }
 
 export async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false, registry?: ClaudeConfigDirRegistry): Promise<Map<string, LoadedEvidence>> {

@@ -470,6 +470,35 @@ if (!url && process.env.CI && !optOut) {
     });
   }
 
+  test("Bedrock shares require archive proof for missing Codex references and conserve the blank balance", async () => {
+    await withIngestTables(async db => {
+      const wrong = "fixture-org/foreign";
+      const events = ["own-session", "foreign-session", "other-tool", "absent-session"].map((ref, i) => ({
+        ...codexAliasEvidence(10, i === 0 ? archiveProject : wrong, i + 1),
+        historicalKey: `tr:codex:${archiveAlias}:${ref}:${i + 1}`, sessionKey: i % 2 ? null : " ",
+      }));
+      await db.begin(async tx => {
+        await authoriseHistoricalWriter(tx);
+        return insertEventsInTx(tx, [codexAliasEvidence(60), ...events]);
+      });
+      for (const [kind, identity, ref] of [
+        ["codex", archiveAlias, "own-session"], ["codex", "other-account", "foreign-session"],
+        ["claude", archiveAlias, "other-tool"],
+      ] as const) {
+        await db`INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, head_sha256)
+          VALUES ('fixture-node', 'fixture-root', ${ref + ".jsonl"}, ${kind}, 'fixture', ${identity}, ${ref}, 'fixture-head')`;
+      }
+      const ledger = () => db`SELECT * FROM gateway_usage ORDER BY historical_key`;
+      const before = [...await ledger()];
+      const shares = await db.begin("READ ONLY", tx => loadUnpricedProjectDays(tx, "UTC", [archiveAlias]));
+      expect(shares.sort((a, b) => a.project.localeCompare(b.project))).toEqual([
+        { identity: archiveAlias, day: bedrockDay, project: "", tokens: 30 },
+        { identity: archiveAlias, day: bedrockDay, project: archiveProject, tokens: 70 },
+      ]);
+      expect([...await ledger()]).toEqual(before);
+    });
+  });
+
   test("conflicting Codex keys retain their blank Bedrock share and leave the ledger intact", async () => {
     await withIngestTables(async (db) => {
       await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
