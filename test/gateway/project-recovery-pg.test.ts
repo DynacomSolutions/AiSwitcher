@@ -210,6 +210,28 @@ if (!url && process.env.CI && !optOut) {
       expect(await projectOf(d, alternate)).toEqual([LABEL]);
     });
 
+    test("native Claude recovery requires unique ownership across generations and keeps the archive intact", async () => {
+      const d = await open();
+      await reset(d);
+      const root = "/srv/fixture/.claude/identities/custom-dir";
+      const claudeRegistry = async () => ({ registry: new Map([[root, ACCT]]), fingerprint: "fixture", excluded: 0 });
+      for (const ref of ["native-own", "native-conflict"]) {
+        await addSession(d, { ref, cwd: repo() });
+        await d`UPDATE ais_session_file SET identity = NULL, root = ${root}, rel_path = ${"projects/key/" + ref + ".jsonl"}
+          WHERE session_ref = ${ref}`;
+        await addRow(d, { session: ref, ts: "2026-06-02T10:00:00Z" });
+      }
+      await addSession(d, { ref: "native-conflict", generation: 1, identity: "acct-beta", cwd: repo() });
+      const archive = async () => [...await d`SELECT to_jsonb(f)::text AS image FROM ais_session_file f ORDER BY id`];
+      const before = await archive();
+      const amounts = await totals(d);
+      expect((await catchUp(d, { claudeRegistry })).rowsRecovered).toBe(1);
+      expect(await projectOf(d, "native-own")).toEqual([LABEL]);
+      expect(await projectOf(d, "native-conflict")).toEqual([null]);
+      expect(await totals(d)).toEqual(amounts);
+      expect(await archive()).toEqual(before);
+    });
+
     test("alternate Claude folders must match both the native reference and the pool", async () => {
       const d = await open();
       await reset(d);

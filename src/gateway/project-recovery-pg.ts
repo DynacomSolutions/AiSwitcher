@@ -1,5 +1,6 @@
 import type { SQL } from "bun";
-import { sessionFileMatchesIdentity, verifiedSessionFolder } from "./historical-ingest.ts";
+import { sessionFileMatchesIdentity, verifiedSessionFolder, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
+import { loadConflictedClaudeSessions, resolveClaudeRegistry, stateRegistry, type ClaudeRegistryLoader } from "./historical-claude-registry.ts";
 import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import {
@@ -27,7 +28,11 @@ import type { ProjectRecoveryDiagnostics } from "./types.ts";
  * Bounds: a pass reads at most `maxSessions` session-days (a dense day continues from a keyset on the next pass), runs under a time
  * budget, and after a statement timeout halves its work and tries again, down to one session.
  */
-export const PROJECT_RECOVERY_VERSION = 8;
+/**
+ * Raised to 9: native Claude session roots (`.claude/identities/<dir>`) now prove their account through the stored registry,
+ * so every day is read again once. The pass reads the registry fresh; with a loader configured and no registry it writes nothing.
+ */
+export const PROJECT_RECOVERY_VERSION = 9;
 export const PROJECT_RECOVERY_WINDOW_DAYS = 14;
 export const PROJECT_RECOVERY_MAX_SESSIONS = 2_000;
 export const PROJECT_RECOVERY_MAX_TX_MS = 45_000;
@@ -47,6 +52,8 @@ export interface ProjectRecoveryOptions {
   lockTimeoutMs?: number;
   /** Attempts in one call after a statement timeout (default 3): each one halves the work size. */
   attempts?: number;
+  /** Source of the authoritative registry for native Claude roots. Omitted: path-only evidence, as before. */
+  claudeRegistry?: ClaudeRegistryLoader;
   /** Test hook: runs inside the transaction before each evidence batch is read, with the session budget of the pass. */
   testHook?: (tx: SQL, info: { budget: number; day: string }) => Promise<void>;
 }
@@ -170,10 +177,13 @@ interface LoadedEvidence extends SessionEvidence { archived: boolean }
  * by kind and by the identity derived from their place (the column is NULL in production), transcripts by tool and identity, parents by
  * the same two, and live ledger rows by provider and identity. The recovered and historical ledger is never read.
  */
-export async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false): Promise<Map<string, LoadedEvidence>> {
+export async function loadEvidence(tx: SQL, provider: string, identity: string, sessions: string[], day: string, previewNested = false, registry?: ClaudeConfigDirRegistry): Promise<Map<string, LoadedEvidence>> {
   const out = new Map<string, LoadedEvidence>(sessions.map((k) => [k, { ...emptyEvidence(provider), archived: false }]));
-  const ownIdentity = (f: { identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean =>
-    sessionFileMatchesIdentity({ kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool }, identity);
+  // A session that stored evidence ties to several accounts gets no registry proof: present ownership cannot settle past conflict.
+  const conflicted = provider === "claude" ? await loadConflictedClaudeSessions(tx, sessions, registry) : new Set<string>();
+  const regFor = (session: string): ClaudeConfigDirRegistry | undefined => (conflicted.has(session) ? undefined : registry);
+  const ownIdentity = (f: { session_ref?: string; identity: string | null; root: string | null; rel_path: string | null; pool: string | null }): boolean =>
+    sessionFileMatchesIdentity({ kind: provider, identity: f.identity, root: f.root, relPath: f.rel_path, pool: f.pool }, identity, regFor(f.session_ref ?? ""));
 
   const allFiles = (await tx`
     SELECT f.id::text AS id, f.session_ref, f.parent_ref, f.project, f.cwd, f.root, f.rel_path, f.pool, f.identity
@@ -191,6 +201,7 @@ export async function loadEvidence(tx: SQL, provider: string, identity: string, 
     pathsByFile.set(p.id, list);
   }
   const parentRefs = [...new Set(files.map((f) => f.parent_ref?.trim()).filter((v): v is string => typeof v === "string" && v !== ""))];
+  if (provider === "claude") for (const ref of await loadConflictedClaudeSessions(tx, parentRefs, registry)) conflicted.add(ref);
   const parentRows = parentRefs.length === 0 ? [] : ((await tx`
     SELECT session_ref, project, cwd, root, rel_path, pool, identity FROM ais_session_file
     WHERE kind = ${provider} AND session_ref = ANY(${parentRefs}::text[])`) as Array<{
@@ -207,7 +218,7 @@ export async function loadEvidence(tx: SQL, provider: string, identity: string, 
     if (ev === undefined) continue;
     const primary = { root: f.root, relPath: f.rel_path, identity: f.identity, pool: f.pool };
     const paths = [primary, ...(pathsByFile.get(f.id) ?? [])].filter(path =>
-      verifiedSessionFolder({ kind: provider, ...path }, identity, f.session_ref, previewNested) !== "_");
+      verifiedSessionFolder({ kind: provider, ...path }, identity, f.session_ref, previewNested, regFor(f.session_ref)) !== "_");
     const record: SessionRecordEvidence = { kind: provider, project: f.project, cwd: f.cwd, paths };
     (ev.records as SessionRecordEvidence[]).push(record);
     const ref = f.parent_ref?.trim();
@@ -283,6 +294,8 @@ interface Ctx {
   worked: boolean;
   hook: ProjectRecoveryOptions["testHook"];
   known: string[];
+  /** Fresh registry of this pass, or undefined when none is configured. Never held across passes. */
+  registry?: ClaudeConfigDirRegistry;
   deadline: number;
   budget: number;
   compressed: Set<string>;
@@ -496,7 +509,7 @@ async function evaluateDay(ctx: Ctx, day: string, resume: [string, string, strin
       const slice = g.sessions.slice(i, i + EVIDENCE_BATCH);
       ctx.progress.current = { day, provider: g.provider, identity: g.identity, sessions: slice };
       if (ctx.hook !== undefined) await ctx.hook(tx, { budget: ctx.budget, day });
-      const evidence = await loadEvidence(tx, g.provider, g.identity, slice, day);
+      const evidence = await loadEvidence(tx, g.provider, g.identity, slice, day, false, ctx.registry);
       const apply: Array<{ provider: string; identity: string; session: string; label: string; archived: boolean }> = [];
       const verdicts: Array<{ provider: string; identity: string; session: string; category: string; label: string | null; archived: boolean }> = [];
       for (const session of slice) {
@@ -569,9 +582,13 @@ export async function recoverHistoricalProjects(sql: SQL, opts: ProjectRecoveryO
   const progress: Ctx["progress"] = { current: null };
   const skipped: ProjectRecoveryResult = { skipped: true, behind: true, from: null, through: null, sessions: 0, rowsRecovered: 0, rowsRevised: 0, minTs: null };
   const attempts = Math.max(1, Math.trunc(opts.attempts ?? 3));
+  // Read fresh on every call. An unavailable registry is not an empty one: a pass without it would retract proven labels.
+  const state = await resolveClaudeRegistry(sql, opts.claudeRegistry);
+  if (state.kind === "unavailable") return skipped;
+  const registry = stateRegistry(state);
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await runPass(sql, opts, progress);
+      return await runPass(sql, opts, progress, registry);
     } catch (err) {
       const code = errCode(err);
       if (code === "55P03") return skipped;
@@ -603,7 +620,7 @@ async function reduceWork(sql: SQL, opts: ProjectRecoveryOptions, current: Ctx["
   });
 }
 
-async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["progress"]): Promise<ProjectRecoveryResult> {
+async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["progress"], registry?: ClaudeConfigDirRegistry): Promise<ProjectRecoveryResult> {
   const now = opts.now ?? new Date();
   const today = dayOf(now);
   const maxSessions = Math.max(1, Math.trunc(opts.maxSessions ?? PROJECT_RECOVERY_MAX_SESSIONS));
@@ -640,7 +657,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     const idle = cursor > today;
     if (idle) { cursor = addDays(today, -TRAIL_DAYS); resume = null; }
 
-    const ctx: Ctx = { tx, worked: false, hook: opts.testHook, known: [], deadline, budget, compressed: new Set(), progress };
+    const ctx: Ctx = { tx, worked: false, hook: opts.testHook, known: [], deadline, budget, compressed: new Set(), progress, ...(registry ? { registry } : {}) };
     const loaded = await loadProjectKnowledge(tx, { cacheKey: sql });
     ctx.known = loaded.known;
 

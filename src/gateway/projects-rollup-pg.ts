@@ -1,7 +1,8 @@
 import { projectReportDates } from "./project-report-dates.ts";
 import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
-import { deriveSessionPathIdentity, verifiedSessionFolder, sessionFileMatchesIdentity } from "./historical-ingest.ts";
+import { deriveSessionPathIdentity, verifiedSessionFolder, sessionFileMatchesIdentity, type ClaudeConfigDirRegistry } from "./historical-ingest.ts";
+import { loadConflictedClaudeSessions, resolveClaudeRegistry, stateRegistry, type ClaudeRegistryLoader } from "./historical-claude-registry.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -30,6 +31,8 @@ export const PROJECTS_ROLLUP_LOCK_TIMEOUT_MS = 5_000;
 export const PROJECTS_READ_TIMEOUT_MS = 20_000;
 /** Own advisory lock key, so a project pass never waits for a tool pass. */
 export const PROJECTS_ROLLUP_LOCK_KEY = 7_410_132;
+// A zone change needs its own refresh even when the registry has not changed.
+const registryRefresh = new WeakMap<object, { zone: string; fingerprint: string; pendingFrom: string | null }>();
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/u;
 
@@ -43,6 +46,8 @@ export interface RollupProjectsOptions {
   lockTimeoutMs?: number;
   /** Recompute from this day (inclusive), whatever the stored position is. */
   from?: string;
+  /** Registry source for native Claude roots. Omitted: the loader bound to `sql`, else path-only evidence. */
+  claudeRegistry?: ClaudeRegistryLoader;
 }
 
 export type RollupProjectsArgs = Omit<RollupProjectsOptions, "zone">;
@@ -183,7 +188,7 @@ const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString()
  * one per (provider, account, session id) and one per (provider, account, UTC hour, session presence).
  * The decoding and window resolution live in TypeScript (`transcript-project.ts`), so they are tested without a database.
  */
-async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string, cacheKey?: object, filter?: ProjectSessionsFilter): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
+async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string, cacheKey?: object, filter?: ProjectSessionsFilter, registry?: ClaudeConfigDirRegistry): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
   const tools = ARCHIVE_PROJECT_TOOLS.filter(tool => filter?.provider == null || tool === filter.provider);
   const toolsJson = JSON.stringify(tools);
   // Labels from EXPLICIT evidence only (`project-knowledge-pg.ts`): live header labels, app default projects, canonical repository folders, and
@@ -227,6 +232,9 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   const sessionRows = archiveRows.filter(row => row.source === "file");
   const copies = archiveRows.filter(row => row.source === "copy");
   const bySessionRows = archiveRows.filter(row => row.source === "transcript");
+  // Stored evidence that ties a session to several accounts cancels the registry proof for that session.
+  const conflicted = await loadConflictedClaudeSessions(tx, [...new Set(archiveRows.filter(row => row.provider === "claude").map(row => row.session_key))], registry);
+  const regFor = (session: string): ClaudeConfigDirRegistry | undefined => (conflicted.has(session) ? undefined : registry);
   // A second copy can supply missing evidence or contradict a label. Never multiply a usage row by joining multiple copies.
   const evidence = new Map<string, { key: SessionKey; labels: Set<string> }>();
   function observe(key: SessionKey, label: string | undefined, scoped = false) {
@@ -245,15 +253,15 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     observe(key, label, !label && isRepoScopedProjectKey(folder, known));
   }
   for (const { provider, identity, session_key, file_identity, root, rel_path, pool, project, cwd } of sessionRows) {
-    if (!sessionFileMatchesIdentity({ kind: provider, identity: file_identity, root, relPath: rel_path, pool }, identity)) continue;
+    if (!sessionFileMatchesIdentity({ kind: provider, identity: file_identity, root, relPath: rel_path, pool }, identity, regFor(session_key))) continue;
     const key = { provider, identity, session_key };
     observe(key, rollupSessionLabel(project, null, known));
     observe(key, rollupSessionLabel(null, cwd, known));
-    observeFolder(key, verifiedSessionFolder({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity, session_key));
+    observeFolder(key, verifiedSessionFolder({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity, session_key, false, regFor(session_key)));
   }
   for (const { provider, identity, session_key, root, rel_path, pool, file_identity, copy_root, copy_path, copy_pool } of copies) {
-    if (!sessionFileMatchesIdentity({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity)) continue;
-    const folder = verifiedSessionFolder({ kind: provider, root: copy_root, relPath: copy_path, pool: copy_pool }, identity, session_key);
+    if (!sessionFileMatchesIdentity({ kind: provider, root, relPath: rel_path, identity: file_identity, pool }, identity, regFor(session_key))) continue;
+    const folder = verifiedSessionFolder({ kind: provider, root: copy_root, relPath: copy_path, pool: copy_pool }, identity, session_key, false, regFor(session_key));
     observeFolder({ provider, identity, session_key }, folder);
   }
   for (const { provider, identity, session_key, detected_project, project_key } of bySessionRows) {
@@ -326,7 +334,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
     if (r.provider === "claude") {
       const place = { kind: r.provider, root: r.root, relPath: r.rel_path, identity, pool: r.pool };
       identity = identity?.trim() || deriveSessionPathIdentity(place);
-      if (!identity || !sessionFileMatchesIdentity(place, identity)) continue;
+      if (!identity || !sessionFileMatchesIdentity(place, identity)) continue; // hour windows never take registry proof: no widening
     }
     activities.push({
       provider: r.provider,
@@ -383,14 +391,14 @@ async function seedCursor(sql: SQL, zone: string, statementMs: number, lockMs: n
 const staleCursor = new Error("projects rollup cursor changed");
 
 /** Writes the chunk and advances the same cursor version that planned it. */
-async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, revision: string, statementMs: number, lockMs: number): Promise<string | undefined> {
+async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, revision: string, statementMs: number, lockMs: number, registry?: ClaudeConfigDirRegistry): Promise<string | undefined> {
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return undefined;
     if ((await readCursor(tx, zone))?.revision !== revision) throw staleCursor;
-    const archive = await archiveProjects(tx, zone, fromDay, toDay, sql);
+    const archive = await archiveProjects(tx, zone, fromDay, toDay, sql, undefined, registry);
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
     await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour)]);
     // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.
@@ -439,6 +447,28 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   if (opts.from !== undefined && !DAY.test(opts.from)) throw new Error("from must be YYYY-MM-DD");
   const today = dayInZone(now, zone);
   const end = addDays(today, 1);
+  // Fresh per pass, never cached. A loader that cannot give the registry is NOT an empty registry: rewriting days without it would drop
+  // published native-root labels and advance the cursor past them. The pass writes nothing and reports `skipped`, so the caller retries.
+  const registryState = await resolveClaudeRegistry(sql, opts.claudeRegistry);
+  if (registryState.kind === "unavailable") return { chunks: 0, rolledThrough: null, behind: true, skipped: true };
+  const registry = stateRegistry(registryState);
+  // Read all published Claude days in bounded chunks. An old named day can also need correction.
+  const memo = registryRefresh.get(sql);
+  let refreshFrom: string | null = null;
+  if (registryState.kind === "available") {
+    if (memo?.zone === zone && memo.fingerprint === registryState.fingerprint) refreshFrom = memo.pendingFrom;
+    else {
+      const [first] = await sql`
+        SELECT to_char(min(day), 'YYYY-MM-DD') AS first_claude_day
+        FROM gateway_usage_projects_daily WHERE zone = ${zone} AND provider = 'claude'`;
+      refreshFrom = first?.first_claude_day ?? null;
+    }
+  }
+  const requestedFrom = refreshFrom !== null && (opts.from === undefined || refreshFrom < opts.from) ? refreshFrom : opts.from;
+  const remember = (pendingFrom: string | null): void => {
+    if (registryState.kind === "available") registryRefresh.set(sql, { zone, fingerprint: registryState.fingerprint, pendingFrom });
+  };
+  if (refreshFrom !== null) remember(refreshFrom);
 
   const existing = await readCursor(sql, zone);
   const state = existing ?? await seedCursor(sql, zone, statementMs, lockMs);
@@ -469,17 +499,21 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
       }
     }
   }
-  if (opts.from !== undefined && opts.from < start) start = opts.from;
+  if (requestedFrom !== undefined && requestedFrom < start) start = requestedFrom;
 
   let chunks = 0;
   let cursor = start;
   while (cursor < end) {
-    if (chunks >= maxChunks) return { chunks, rolledThrough: cursor, behind: true, skipped: false };
+    if (chunks >= maxChunks) {
+      if (refreshFrom !== null) remember(cursor < refreshFrom ? refreshFrom : cursor);
+      return { chunks, rolledThrough: cursor, behind: true, skipped: false };
+    }
     const next = addDays(cursor, chunkDays) < end ? addDays(cursor, chunkDays) : end;
     try {
-      const written = await writeChunk(sql, zone, cursor, next, revision, statementMs, lockMs);
+      const written = await writeChunk(sql, zone, cursor, next, revision, statementMs, lockMs, registry);
       if (written === undefined) return { chunks, rolledThrough: cursor, behind: false, skipped: true };
       revision = written;
+      if (refreshFrom !== null && next > refreshFrom) remember(next);
     } catch (err) {
       if (err === staleCursor) return { chunks, rolledThrough: null, behind: true, skipped: true };
       // A chunk too big for the statement timeout (a first backfill of a busy ledger) is halved and tried again, so the rollup cannot stall for ever.
@@ -493,6 +527,7 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
     cursor = next;
   }
   if (!(await completeZone(sql, zone, revision, statementMs, lockMs))) return { chunks, rolledThrough: null, behind: true, skipped: true };
+  remember(null);
   return { chunks, rolledThrough: end, behind: false, skipped: false };
 }
 
@@ -634,7 +669,9 @@ function readProjectAmounts(row?: Record<string, unknown>, prefix = ""): Project
   };
 }
 
-export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilter, zone: string): Promise<ProjectSessionsView | undefined> {
+export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilter, zone: string, claudeRegistry?: ClaudeRegistryLoader): Promise<ProjectSessionsView | undefined> {
+  // The drilldown reads the same fresh registry as the rollup, so the two never disagree about a native root.
+  const registry = stateRegistry(await resolveClaudeRegistry(sql, claudeRegistry));
   return await sql.begin(async (tx) => {
     await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     await tx.unsafe(`SET LOCAL statement_timeout = ${PROJECTS_READ_TIMEOUT_MS}`);
@@ -646,7 +683,7 @@ export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilte
     const to = addDays(filter.to, 1);
     // Use the zone in the project report. It can be the previous zone during a rebuild.
     if (state.zone !== filter.zone) return undefined;
-    const archive = await archiveProjects(tx, state.zone, from, to, sql, filter);
+    const archive = await archiveProjects(tx, state.zone, from, to, sql, filter, registry);
     const [found] = await tx.unsafe(PROJECT_SESSIONS_SQL, [
       state.zone, from, to, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour),
       filter.project, filter.provider ?? null, filter.identity ?? null, filter.offset,

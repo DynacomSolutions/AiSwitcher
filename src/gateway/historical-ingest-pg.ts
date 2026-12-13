@@ -20,10 +20,13 @@ import {
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
   type UnpricedProjectDayTotal,
+  type ClaudeConfigDirRegistry,
+  registryClaudeIdentity,
   deriveSessionIdentity,
   sessionFileMatchesIdentity,
   verifiedSessionFolder,
 } from "./historical-ingest.ts";
+import { loadConflictedClaudeSessions, resolveClaudeRegistry, stateRegistry, type ClaudeRegistryLoader, type ClaudeRegistryState } from "./historical-claude-registry.ts";
 import { MAX_PART_BYTES as MAX_SESSION_PART_PLAIN_BYTES } from "./sessions/session-store.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
 import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
@@ -86,6 +89,8 @@ export interface HistoricalIngestOptions {
    */
   sessionsArchive?: HistoricalSessionArchive;
   loadBedrockIdentities?: () => Promise<HistoricalBedrockRegistrySnapshot | undefined>;
+  /** Authoritative registry of native Claude config roots. Omitted: the loader bound to `sql` (serve.ts), else path-only evidence. */
+  loadClaudeRegistry?: ClaudeRegistryLoader;
   /** Run the project recovery pass (`project-recovery-pg.ts`) once the archives are caught up. Off by default. */
   recoverProjects?: boolean;
   maxFiles?: number;
@@ -1327,32 +1332,70 @@ interface SessionCandidateRow extends ArchiveCandidateVersion {
   started_at: Date | string | null;
 }
 
+/** A native Claude config root: the registry, never the folder name, names its account. */
+const NATIVE_CLAUDE_ROOT = /(?:^|[\\/])\.claude[\\/]identities[\\/][^\\/]+(?:[\\/](?:projects|sessions|archived_sessions))*[\\/]*$/u;
+
 // A later path decoder must never give existing events new ledger keys on replay.
 function sessionImportIdentity(file: SessionCandidateRow): string | null {
   const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
+  // A native root names no account by its folder: keep the key of an earlier import, never re-key it.
+  if (isNativeClaude(file) && file.checkpoint_identity?.trim()) return file.checkpoint_identity.trim();
   return deriveSessionIdentity(place, file.checkpoint_identity);
 }
 
+const isNativeClaude = (file: Pick<SessionCandidateRow, "kind" | "root">): boolean => file.kind === "claude" && NATIVE_CLAUDE_ROOT.test(file.root ?? "");
+
+/**
+ * Whether a session file may be keyed and cut off under its import identity. Decided BEFORE any cutoff, fast path or extraction.
+ * ok: not native, or no loader is configured (local mode: the earlier path-only behaviour), or the registry proves the key identity.
+ * defer: a loader is configured but gave no registry. The file stays unmarked and is retried.
+ * block: the registry does not prove the key identity (unmapped, other account, conflicting claims, pool): nothing is keyed or cut off.
+ */
+type NativeVerdict = "ok" | "defer" | "block";
+export function nativeSessionVerdict(
+  file: SessionCandidateRow, state: ClaudeRegistryState, conflicted: ReadonlySet<string>,
+): NativeVerdict {
+  if (!isNativeClaude(file) || state.kind === "none") return "ok";
+  if (state.kind === "unavailable") return "defer";
+  const identity = sessionImportIdentity(file);
+  if (!identity || registryClaudeIdentity(file.root, state.registry) !== identity || conflicted.has(file.session_ref)) return "block";
+  const place = { kind: file.kind, identity: file.identity, root: file.root, relPath: file.rel_path, pool: file.pool };
+  return sessionFileMatchesIdentity(place, identity, state.registry) ? "ok" : "block";
+}
+
+/** Use the same registry snapshot for normal and bulk candidates. */
+async function nativeGuard(sql: SQL, files: readonly SessionCandidateRow[], state: ClaudeRegistryState): Promise<(file: SessionCandidateRow) => NativeVerdict> {
+  const native = files.filter(isNativeClaude);
+  if (native.length === 0) return () => "ok";
+  const conflicted = state.kind === "available"
+    ? await loadConflictedClaudeSessions(sql, native.map((f) => f.session_ref), state.registry)
+    : new Set<string>();
+  return (file) => nativeSessionVerdict(file, state, conflicted);
+}
+
 /** Storage roots and parent sessions cannot establish a working folder. */
-async function recoverSessionProject(sql: SQL, file: SessionCandidateRow, identity: string, known: string[]): Promise<string | null> {
+async function recoverSessionProject(sql: SQL, file: SessionCandidateRow, identity: string, known: string[], registry?: ClaudeConfigDirRegistry): Promise<string | null> {
   const kind = file.kind;
+  // A session that stored evidence ties to several accounts gets no registry proof.
+  const conflicted = kind === "claude" ? await loadConflictedClaudeSessions(sql, [file.session_ref, file.parent_ref?.trim() ?? ""], registry) : new Set<string>();
+  const regFor = (session: string): ClaudeConfigDirRegistry | undefined => (conflicted.has(session) ? undefined : registry);
   if (kind !== "claude" || !sessionFileMatchesIdentity({
     kind, root: file.root, relPath: file.rel_path, pool: file.pool, identity: file.identity,
-  }, identity)) return null;
+  }, identity, regFor(file.session_ref))) return null;
   const copies = (await sql`
     SELECT root, rel_path, pool FROM ais_session_path WHERE file_id = ${file.id}::bigint`) as
     Array<Pick<SessionCandidateRow, "root" | "rel_path" | "pool">>;
   const paths = [file, ...copies].flatMap(row => {
     const { root, rel_path: relPath, pool } = row;
     const place = { kind, root, relPath, pool, identity: row === file ? file.identity : null };
-    return verifiedSessionFolder(place, identity, file.session_ref) === "_" ? [] : [{ root, relPath }];
+    return verifiedSessionFolder(place, identity, file.session_ref, false, regFor(file.session_ref)) === "_" ? [] : [{ root, relPath }];
   });
   if (!paths.length) return null;
   const parents = !file.parent_ref?.trim() ? [] : (await sql`
     SELECT project, cwd, identity, root, rel_path, pool FROM ais_session_file
     WHERE kind = ${kind} AND session_ref = ${file.parent_ref.trim()} AND id <> ${file.id}::bigint
       AND (project IS NOT NULL OR cwd IS NOT NULL)` as SessionCandidateRow[]).filter(row =>
-    sessionFileMatchesIdentity({ kind, root: row.root, relPath: row.rel_path, pool: row.pool, identity: row.identity }, identity));
+    sessionFileMatchesIdentity({ kind, root: row.root, relPath: row.rel_path, pool: row.pool, identity: row.identity }, identity, regFor(file.parent_ref?.trim() ?? "")));
   return resolveSessionProject({ kind, records: [{ kind, project: null, cwd: null, paths }],
     parents, transcripts: [], ledgerLabels: [] }, known).label ?? null;
 }
@@ -1485,6 +1528,7 @@ async function markPostCutoffSessions(
   tx: SQL,
   tools: readonly string[],
   cutoffs: LiveCutoffs,
+  registryState: ClaudeRegistryState,
 ): Promise<number> {
   // The `identity` column is NULL in production, so the identity is derived in code and the cutoff test runs here.
   const providerCutoffs = providerLiveCutoffsFrom(cutoffs.identities);
@@ -1509,10 +1553,13 @@ async function markPostCutoffSessions(
       )
     LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT} FOR SHARE OF f`) as SessionCandidateRow[];
   const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
+  const verdictOf = await nativeGuard(tx, candidates, registryState);
   for (const f of candidates) {
     const provider = canonicalGatewayProvider(f.kind);
     const identity = sessionImportIdentity(f);
     if (!provider || !identity) continue;
+    // Unproven native claims are never bulk-marked: the checkpoint would fix a key the registry does not support.
+    if (verdictOf(f) !== "ok") continue;
     const cutoff = effectiveIdentityCutoff(provider, identity);
     const startedMs = toMs(f.started_at);
     if (cutoff === undefined || !Number.isFinite(startedMs) || startedMs < cutoff) continue;
@@ -1555,7 +1602,7 @@ export async function ingestSessionArchiveBatch(
   sql: SQL,
   archive: HistoricalSessionArchive,
   getCutoffs: () => Promise<LiveCutoffs>,
-  opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs" | "loadBedrockIdentities"> = {},
+  opts: Pick<HistoricalIngestOptions, "maxFiles" | "maxLineBytes" | "maxBatchBytes" | "concurrency" | "statementTimeoutMs" | "lockTimeoutMs" | "objectTimeoutMs" | "loadBedrockIdentities" | "loadClaudeRegistry"> = {},
 ): Promise<HistoricalSessionPassResult> {
   const maxFiles = Math.max(1, opts.maxFiles ?? HISTORICAL_INGEST_MAX_FILES);
   const maxLineBytes = Math.max(1024, Math.trunc(opts.maxLineBytes ?? HISTORICAL_INGEST_MAX_LINE_BYTES));
@@ -1581,6 +1628,7 @@ export async function ingestSessionArchiveBatch(
         OR (s.status = 'partial' AND s.line_limit_bytes < ${maxLineBytes})
         OR (s.status = 'done' AND s.line_limit_bytes = 0 AND COALESCE(s.error, '') <> 'post_cutoff' AND f.committed_bytes > ${maxLineBytes})
         OR (s.error = 'no_identity' AND s.updated_at < now() - interval '1 day')
+        OR (s.error = 'native_unproven' AND s.updated_at < now() - interval '1 day')
         OR (
           s.status = 'done'
           AND COALESCE(s.error, '') <> 'post_cutoff'
@@ -1623,8 +1671,21 @@ export async function ingestSessionArchiveBatch(
   const toRead: SessionCandidateRow[] = [];
   let batchBytes = 0;
 
+  // Native claims are checked before any key, cutoff, post-cutoff fast path or extraction.
+  // The transaction handle has no registry binding. Resolve it once before taking the ingest lock.
+  const registryState = await resolveClaudeRegistry(sql, opts.loadClaudeRegistry);
+  const nativeVerdict = await nativeGuard(sql, batch, registryState);
   for (const file of batch) {
     const committedBytes = Number(file.committed_bytes);
+    const verdict = nativeVerdict(file);
+    if (verdict === "defer") {
+      behind = true;
+      continue;
+    }
+    if (verdict === "block") {
+      prepared.push({ file, committedBytes, identity: file.checkpoint_identity ?? null, status: "skipped", error: "native_unproven", project: null, events: [] });
+      continue;
+    }
     const identity = sessionImportIdentity(file) ?? "";
     if (identity === "") {
       // Recorded honestly: the ledger key needs an identity. `no_identity` is retried after a day, never final.
@@ -1728,7 +1789,7 @@ export async function ingestSessionArchiveBatch(
         let project = events.find((e) => e.project !== null)?.project ?? fallbackProject;
         if (project === null && !extractor.hasProjectConflict) {
           // A parent can contradict the verified folders but cannot supply the label.
-          const recovered = (cwd === "" ? undefined : labelFromCwd(cwd, knownProjects)) ?? await recoverSessionProject(sql, file, identity, knownProjects);
+          const recovered = (cwd === "" ? undefined : labelFromCwd(cwd, knownProjects)) ?? await recoverSessionProject(sql, file, identity, knownProjects, stateRegistry(registryState));
           if (recovered) {
             project = recovered;
             events = events.map((e) => (e.project === null ? { ...e, project: recovered } : e));
@@ -1797,7 +1858,7 @@ export async function ingestSessionArchiveBatch(
     await fenceHistoricalPublication(tx);
     if (minTs !== null) await rewindProjectsState(tx, minTs);
     if (history.minTs !== null && (minTs === null || history.minTs < minTs)) minTs = history.minTs;
-    const bulkMarked = await markPostCutoffSessions(tx, tools, cutoffs);
+    const bulkMarked = await markPostCutoffSessions(tx, tools, cutoffs, registryState);
     return { skipped: false as const, inserted, minTs, historyEventsInserted: history.inserted, bulkMarked };
   }).catch((err: unknown) => {
     if (err instanceof ArchiveRepairDeferred) return { skipped: true as const, deferredOverlap: err.allowBaselineReconcile };
@@ -1820,7 +1881,7 @@ export async function ingestHistoricalUsageBatch(
   const result = await ingestHistoricalUsageBatchInner(sql, opts);
   if (opts.recoverProjects !== true || result.skipped || result.behind) return result;
   // Archive files are caught up: recover the project of blank rows from the stored evidence (bounded, idempotent).
-  const recovery = await recoverHistoricalProjects(sql);
+  const recovery = await recoverHistoricalProjects(sql, opts.loadClaudeRegistry ? { claudeRegistry: opts.loadClaudeRegistry } : {});
   if (recovery.skipped) return { ...result, behind: true };
   return {
     ...result,
@@ -1854,7 +1915,7 @@ async function ingestHistoricalUsageBatchInner(
 
   // Session archive pass: runs once transcripts are caught up, and before the host-history reconcile so the
   // residuals already see every recovered session event.
-  const sessionPassOpts = { loadBedrockIdentities: opts.loadBedrockIdentities, maxFiles, maxLineBytes, maxBatchBytes, concurrency, statementTimeoutMs: statementMs, lockTimeoutMs: lockMs, objectTimeoutMs };
+  const sessionPassOpts = { loadBedrockIdentities: opts.loadBedrockIdentities, loadClaudeRegistry: opts.loadClaudeRegistry, maxFiles, maxLineBytes, maxBatchBytes, concurrency, statementTimeoutMs: statementMs, lockTimeoutMs: lockMs, objectTimeoutMs };
   const runSessionPass = async (): Promise<HistoricalSessionPassResult | undefined> =>
     opts.sessionsArchive ? ingestSessionArchiveBatch(sql, opts.sessionsArchive, loadCutoffs, sessionPassOpts) : undefined;
   const sessionFields = (r: HistoricalSessionPassResult | undefined, prepared: readonly { skippedRecords?: number }[] = []) => {

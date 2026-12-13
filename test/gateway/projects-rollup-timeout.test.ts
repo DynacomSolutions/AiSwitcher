@@ -297,4 +297,55 @@ describe("session-based project attribution helpers", () => {
       { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project: null },
     ]);
   });
+
+  test("session rewrites preserve conflicting evidence and isolate accounts", async () => {
+    let captured: Array<{ provider: string; identity: string; session_key: string; project: string | null; ambiguous?: boolean }> = [];
+    const tag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03", revision: "1" }]);
+      if (text.includes("RETURNING xmin::text AS revision")) return Promise.resolve([{ revision: "1" }]);
+      if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app" }]);
+      return Promise.resolve([]);
+    };
+    const file = (session_key: string, generation: number, over: Record<string, unknown>) => ({
+      source: "file", provider: "claude", identity: "fixture-account", session_key, generation, file_identity: "fixture-account",
+      root: "archive", rel_path: "claude/fixture-account/projects/" + session_key + ".jsonl", project: null, cwd: null, pool: null, ...over,
+    });
+    const rows = [
+      // Neither generation identifies which requests belong to which repository.
+      file("rewritten", 1, { cwd: "/srv/repositories/acme/app" }), file("rewritten", 2, { cwd: "/srv/repositories/acme/widget" }),
+      // The newest generation holds no project or cwd: the older row still gives the label.
+      file("retained", 1, { project: "acme/widget" }), file("retained", 2, {}),
+      // A foreign account row with a newer generation never replaces or contradicts this account.
+      file("isolated", 1, { cwd: "/srv/repositories/acme/widget" }),
+      file("isolated", 2, { file_identity: "other", cwd: "/srv/repositories/acme/app", rel_path: "claude/other/projects/isolated.jsonl" }),
+      // A conflicting copy remains evidence even after a rewrite.
+      file("old-copy", 2, { cwd: "/srv/repositories/acme/widget" }),
+      { source: "copy", provider: "claude", identity: "fixture-account", session_key: "old-copy", generation: 1, file_identity: "fixture-account",
+        root: "archive", rel_path: "claude/fixture-account/projects/old-copy.jsonl", pool: null, copy_root: "archive", copy_pool: null,
+        copy_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fapp/old-copy.jsonl" },
+      // Same generation, two different labels: ambiguous.
+      file("same-gen", 3, { cwd: "/srv/repositories/acme/widget" }),
+      { source: "copy", provider: "claude", identity: "fixture-account", session_key: "same-gen", generation: 3, file_identity: "fixture-account",
+        root: "archive", rel_path: "claude/fixture-account/projects/same-gen.jsonl", pool: null, copy_root: "archive", copy_pool: null,
+        copy_path: "claude/fixture-account/projects/%2Fsrv%2Frepositories%2Facme%2Fapp/same-gen.jsonl" },
+    ];
+    const tx = Object.assign(tag, {
+      unsafe: (text: string, vals: unknown[] = []): Promise<unknown[]> => {
+        if (text.includes("JOIN ais_session_path p")) return Promise.resolve(rows);
+        if (text.includes("INSERT INTO gateway_usage_projects_daily")) captured = JSON.parse(String(vals[3])) as typeof captured;
+        return Promise.resolve([]);
+      },
+    });
+    const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+    await rollupProjectsDaily(sql, { zone: "UTC", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
+    const by = new Map(captured.map(r => [r.session_key, r]));
+    expect(by.get("rewritten")).toMatchObject({ project: null, ambiguous: true });
+    expect(by.get("retained")).toMatchObject({ project: "acme/widget" });
+    expect(by.get("isolated")).toMatchObject({ identity: "fixture-account", project: "acme/widget" });
+    expect(by.get("old-copy")).toMatchObject({ project: null, ambiguous: true });
+    expect(by.get("same-gen")).toMatchObject({ project: null, ambiguous: true });
+    expect(captured.every(r => r.identity === "fixture-account")).toBe(true);
+  });
 });

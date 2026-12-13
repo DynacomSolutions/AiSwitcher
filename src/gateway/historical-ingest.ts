@@ -1826,8 +1826,29 @@ function splitClaudeRef(root?: string | null, relative?: string | null) {
   return classifyTranscript("claude/" + path);
 }
 
-/** Checks the account of session-file evidence. Claude requires all explicit sources to agree. */
-export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: string): boolean {
+/**
+ * Authoritative registry mapping of normalised absolute native Claude config directories to account names.
+ * The registry owns `configDir` per entry and a folder name is NOT guaranteed to equal the account name, so a path alone
+ * never proves ownership. The caller builds this from live registry entries, drops retired entries, and omits any
+ * directory claimed by more than one account.
+ */
+export type ClaudeConfigDirRegistry = ReadonlyMap<string, string>;
+
+/** The account that the registry assigns to the exact native config directory in `root`, else null. Never a basename guess. */
+export function registryClaudeIdentity(root: string | null | undefined, registry: ClaudeConfigDirRegistry | undefined): string | null {
+  if (!registry || !root) return null;
+  const parts = splitPath(root);
+  while (parts.length > 0 && SESSION_ROOT_SUBFOLDERS.has(parts[parts.length - 1]!)) parts.pop();
+  const dir = (/^[\\/]/.test(root) ? "/" : "") + parts.join("/");
+  return dir === "" ? null : registry.get(dir) ?? null;
+}
+
+/**
+ * Checks the account of session-file evidence. Claude requires all explicit sources to agree.
+ * `registry` is optional corroboration for a native `<home>/.claude/identities/<name>` root: with it, the registry account
+ * joins the other sources and any disagreement fails. Without a registry hit the result is exactly the path-only rule.
+ */
+export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: string, registry?: ClaudeConfigDirRegistry): boolean {
   if (place.kind !== "claude") return deriveSessionIdentity(place) === identity;
   const defaultRoot = /(?:^|[\\\/])\.claude(?:[\\\/](?:projects|sessions|archived_sessions))*[\\\/]*$/;
   const identities = [
@@ -1837,6 +1858,7 @@ export function sessionFileMatchesIdentity(place: SessionFilePlace, identity: st
     defaultRoot.test(place.root ?? "") ? "default" : null,
     deriveSessionPathIdentity({ kind: place.kind, root: null, relPath: place.relPath }),
     deriveSessionPathIdentity({ kind: place.kind, root: place.root, relPath: null }),
+    registryClaudeIdentity(place.root, registry),
   ].filter(Boolean);
   return identities.length > 0 && identities.every((account) => account === identity);
 }
@@ -1865,8 +1887,8 @@ export function deriveSessionProjectKey(kind: string, relPath: string | null | u
 }
 
 /** Only the project folder of the exact archived Claude session can supply path evidence. */
-export function verifiedSessionFolder(place: SessionFilePlace, identity: string, session: string, previewNested = false): string {
-  if (place.kind !== "claude" || !place.relPath || !sessionFileMatchesIdentity(place, identity)) return "_";
+export function verifiedSessionFolder(place: SessionFilePlace, identity: string, session: string, previewNested = false, registry?: ClaudeConfigDirRegistry): string {
+  if (place.kind !== "claude" || !place.relPath || !sessionFileMatchesIdentity(place, identity, registry)) return "_";
   const path = place.relPath.replaceAll("\\", "/");
   if (claudeRefsFromPath(path).sessionRef !== session) return "_";
   return deriveSessionProjectKey(place.kind, path, place.root, previewNested);

@@ -3097,6 +3097,27 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
 - *Session drilldown evidence.* Exact session evidence matches provider, account and session reference.
   The archive lookup reads missing session keys once per range. It checks files, copy paths and transcripts separately against those keys.
   Session import version 5, recovery version 6 and the daily report share `verifiedSessionFolder` for Claude.
+- *Native Claude roots (recovery version 9).* A root of the form `<home>/.claude/identities/<dir>` names a folder, not an account. Only the
+  stored Claude registry (`.claude/identities.json` in the home store, read by `src/gateway/historical-claude-registry.ts`) proves it.
+  The map holds exact absolute config directories of live entries. It leaves out retired entries, pool entries, relative or `~` paths,
+  directories that two entries claim, and entries that share a name or alias with another entry. It never matches a basename and never guesses a home.
+  The registry account joins the other sources: any disagreement fails. A session that the stored transcripts, session files, copies or pool
+  claims tie to more than one account gets no registry proof, because present ownership cannot settle past conflict.
+  Import validation, bounded recovery, the daily rollup and the session drilldown (primary file and copy paths) all read the same fresh
+  registry (never cached). Hour-window evidence takes no registry proof, so no heuristic widens.
+  The folder must also match the exact native session reference. If ownership cannot be proven the folder is not used (fail closed).
+  Session import checks every native claim BEFORE the cutoff test, the post-cutoff fast path and extraction (`nativeSessionVerdict`). A native
+  file is keyed only when the registry account equals its key identity and no stored conflict exists. An earlier checkpoint keeps its key
+  and still needs the registry to agree. Unproven files record `native_unproven` (retried after a day). Unavailable registry: the file
+  stays unmarked and is retried. No loader configured (local mode): the earlier path-only behaviour.
+  Conflict voices (stored identity, pool, registry account, layout of a non-native root, every generation and copy) never mask each other.
+  Unavailable registry: project recovery and the project rollup write nothing and keep their cursor, so no label is retracted and no day is
+  passed. The drilldown (read only) continues without registry proof.
+  Each process refreshes the report from the first published Claude day when it starts or the registry changes.
+  It reads a limited number of days per pass and records progress in memory after each chunk.
+  Recovery version 9 reads every day again once. Labels it writes rewind the project rollup to the earliest changed day, in bounded
+  passes, so old days refresh without a full rebuild. Existing labels stay unless their own evidence now fails.
+  Limit: when the registry has no live, unique entry for a root (for example the account was retired later), that root stays unlabelled.
   Check the primary file account before its copies. Each alternate path must independently match the account and native session, including the subagent suffix.
   Check the stored identity, pool, root and relative path for conflicting account names.
   Decode the project folder only. Never infer a working directory from an archive storage root.
@@ -3392,6 +3413,9 @@ The session store uses `ais_session_*` tables. Both stores use age encryption fo
 ### Historical ledger revisions
 
 Migration `0076` keeps historical usage rows and their original values.
+Reconcile version 15 keeps writer protocol 14. It applies the live cutoff to each stored model interval before it combines days.
+It keeps unpriced tokens in a separate `:unpriced` share if another interval supplies a cost for the same model and day.
+A fallback date without a daily weight cannot prove a Bedrock project.
 Reconcile version 14 records the logical ledger key and full row images in `gateway_usage_historical_audit`, including for TimescaleDB chunks.
 The ledger keeps superseded `hh:` rows with `historical_active = false`.
 Current project rollups and diagnostics count active rows.
