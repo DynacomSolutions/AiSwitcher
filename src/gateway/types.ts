@@ -500,6 +500,17 @@ export interface ProjectsDiagnostics {
       } | null;
     };
   } | null;
+  /**
+   * Aggregate count of `hh:` host projection ledger updates the audit trigger recorded without a repair id (retained rows included).
+   * A row is `costOnly` when every such update only changed `est_cost_usd` from NULL to a number, else `other`; both count distinct
+   * ledger rows. `unmatched` rows have no ledger match: they keep their `costOnly` or `other` class but join no account. Accounts are distinct
+   * provider+identity pairs: `costOnly` and `other` hold accounts with that kind of row only, `mixed` holds accounts with both.
+   * Missing on older gateways. Null when the bounded read failed: unknown, never zero. Holds no actor, label or identifier.
+   */
+  unrecordedHostEdits?: {
+    rows: { costOnly: number; other: number; unmatched: number };
+    accounts: { costOnly: number; other: number; mixed: number };
+  } | null;
   /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */
   unpricedByProviderModel: Array<{ provider: string; model: string; requests: number; tokens: number }>;
   /** Archive file counts by month, tool and whether a project is known. `kind` names the tool for session files. */

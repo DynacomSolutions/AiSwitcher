@@ -3505,6 +3505,10 @@ Current project rollups and diagnostics count active rows.
   Inspect `retainedComparison` for previous changes. The first retained batch can omit unchanged rows. Never restore labels from aggregate balances.
   During the pause, check `historyPublication.coverage` in project diagnostics. The publisher and diagnostics use the same local day and model coverage rules.
   A zero `blockedAccounts` from the last publication cannot prove current coverage.
+  Check `unrecordedHostEdits` before a rollback or a publication after a pause. It counts `hh:` ledger updates with no repair id, as distinct rows and
+  distinct provider+identity accounts, split into cost-only (NULL to a number), other, and mixed accounts. Unmatched audit rows join no account.
+  The audit join uses `ts` and `historical_key` and includes retained inactive rows. The read uses the partial audit index in its own read-only
+  transaction, so a failure gives null (unknown) and never hides `historyPublication`. It never names an actor or label. A rollback aborts when a later unrecorded edit touches a row that the repair changed.
   Check `coverage.bedrockEvidence.unverifiedModelDays` before using a direct day match. The splitter compares all models on the account day together.
   A fallback date or a gap in any stored model interval invalidates that day as evidence. The preview preserves every original balance.
   Check for one snapshot zone, no missing sources and no uncovered rows. Check registry continuity and account balances separately.

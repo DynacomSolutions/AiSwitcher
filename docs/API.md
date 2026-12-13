@@ -1592,6 +1592,14 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   This count can include fallback dates outside the priced day count. A single such model prevents a match for the entire account day.
   The comparison excludes registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
   A failed check returns null. A missing control row gives a null pause state. Registry availability requires a separate check.
+  `unrecordedHostEdits` counts `hh:` host projection ledger updates that the audit trigger recorded without a repair id.
+  `rows` counts distinct ledger rows (by `ts` and historical key, retained inactive rows included).
+  A row is `costOnly` when every such update only changed `est_cost_usd` from NULL to a number. Any other edit makes it `other`.
+  `unmatched` rows have no ledger match. They keep their class but join no account.
+  `accounts` counts distinct provider and identity pairs, so the same identity name under two providers is two accounts.
+  An account in `costOnly` or `other` has rows of that class only. A `mixed` account has both.
+  The field names no actor, label or identifier and infers none. Recorded revisions and restores carry a repair id and never count.
+  It reads in its own bounded read-only transaction. A failed or slow read returns null (unknown, never zero) and keeps every other part.
 - `GET /usage/projects/retained-sessions` (gateway admin) and `GET /api/usage/projects/retained-sessions` (console) return `zone` and aggregate `rows`.
   This independent read has a separate timeout. A failed scan returns an error. It cannot delay the diagnostics request.
   The preview checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.

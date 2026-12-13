@@ -348,6 +348,35 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     || (a.mismatch ?? "").localeCompare(b.mismatch ?? ""));
 }
 
+// Host projection (`hh:`) ledger updates that the audit trigger recorded without a repair id. A cost-only edit
+// changes `est_cost_usd` from NULL to a number and nothing else. The audit table is joined to the ledger by
+// (ts, historical_key), the ledger's own unique key, so retained rows with `historical_active = false` still count.
+// Provider and identity come from the ledger row only, so an identical account spelling under two providers is two accounts.
+// Nothing here reads an actor, a label or an identifier of the edit.
+export const HOST_PROJECTION_EDITS_SQL = `
+WITH edits AS (
+  SELECT a.ts, a.historical_key, bool_and(COALESCE(
+    a.operation = 'UPDATE' AND a.old_row->'est_cost_usd' = 'null'::jsonb AND jsonb_typeof(a.new_row->'est_cost_usd') = 'number'
+    AND a.old_row - 'est_cost_usd' = a.new_row - 'est_cost_usd',
+    false)) AS cost_only
+  FROM gateway_usage_historical_audit a
+  WHERE a.table_name = 'gateway_usage' AND a.repair_id IS NULL AND a.historical_key LIKE 'hh:%'
+  GROUP BY a.ts, a.historical_key
+), matched AS (
+  SELECT e.cost_only, g.provider, g.identity
+  FROM edits e LEFT JOIN gateway_usage g ON g.ts = e.ts AND g.historical_key = e.historical_key
+), accounts AS (
+  SELECT bool_or(cost_only) AS has_cost, bool_or(NOT cost_only) AS has_other
+  FROM matched WHERE provider IS NOT NULL GROUP BY provider, identity
+)
+SELECT
+  (SELECT count(*) FILTER (WHERE cost_only) FROM matched) AS cost_rows,
+  (SELECT count(*) FILTER (WHERE NOT cost_only) FROM matched) AS other_rows,
+  (SELECT count(*) FILTER (WHERE provider IS NULL) FROM matched) AS unmatched_rows,
+  (SELECT count(*) FILTER (WHERE has_cost AND NOT has_other) FROM accounts) AS cost_accounts,
+  (SELECT count(*) FILTER (WHERE has_other AND NOT has_cost) FROM accounts) AS other_accounts,
+  (SELECT count(*) FILTER (WHERE has_cost AND has_other) FROM accounts) AS mixed_accounts`;
+
 /** Bounded, read-only counts for finding unattributed usage. Runs in one read-only transaction with a statement timeout. */
 export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()): Promise<ProjectsDiagnostics> {
   const parts = await sql.begin("READ ONLY", async (tx) => {
@@ -457,6 +486,22 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   } catch {
     // A failed watermark scan must not hide the ledger counts. Null means unknown.
   }
+  // Its own read-only transaction: a slow or failed audit scan leaves null (unknown, never zero) and keeps every other part.
+  let unrecordedHostEdits: ProjectsDiagnostics["unrecordedHostEdits"] = null;
+  try {
+    unrecordedHostEdits = await sql.begin("READ ONLY", async (tx) => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+      await tx.unsafe("SET LOCAL lock_timeout = '1s'");
+      const [r] = (await tx.unsafe(HOST_PROJECTION_EDITS_SQL)) as Array<Record<string, unknown>>;
+      if (!r) return null;
+      return {
+        rows: { costOnly: num(r.cost_rows), other: num(r.other_rows), unmatched: num(r.unmatched_rows) },
+        accounts: { costOnly: num(r.cost_accounts), other: num(r.other_accounts), mixed: num(r.mixed_accounts) },
+      };
+    });
+  } catch {
+    // Null means unknown.
+  }
   let retainedComparison: ProjectsDiagnostics["retainedComparison"] = null;
   const zone = parts.rollZone;
   if (zone !== null) {
@@ -517,6 +562,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     })),
     projectRecovery: parts.projectRecovery,
     historyPublication,
+    unrecordedHostEdits,
     retainedComparison,
     unpricedByProviderModel: unpriced.map((r) => ({ provider: String(r.provider), model: String(r.model), requests: num(r.requests), tokens: num(r.tokens) })),
     archiveCoverageByMonth: {
