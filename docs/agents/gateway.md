@@ -3163,6 +3163,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   Proof state is separate from the input watermark. `input_watermark` stays byte identical to the snapshot watermark (no proof suffix), so the reconcile version and the watermark do not change when an older and a newer pod run together.
   Migration `0083` adds three tables. `gateway_usage_archive_proof` has one dependency row for each (account, session) pair that a pending ledger row names: `archived`, `dirty`, `ledger_dirty` and a `version`. A new pair and every marker take the next value of one sequence (`gateway_usage_archive_proof_version_seq`), so a version is never reused: a dropped pair and its replacement never share one.
   `gateway_usage_archive_proof_seed` lists the accounts whose pending pairs one scan has stored. `gateway_usage_archive_proof_publication` holds the account names (aliases included) and the proof digest of the last complete publication.
+  Migration `0084` checks both row images when an application or provider changes.
+  It preserves existing sequence values. Earlier installations with per-pair counters use negative sequence values to avoid collisions.
   Triggers keep the rows current. A pending ledger row adds its pair. A ledger row that stops being pending, or is deleted, sets `ledger_dirty`.
   A Codex session file or transcript that is inserted, deleted or changed in `kind`, session, account or place marks only the pairs of its session (the pairs of its account, when it names one). A path row never marks anything.
   Readers recheck only marked pairs for published accounts.
@@ -3481,13 +3483,17 @@ Current project rollups and diagnostics count active rows.
   This covers local days from UTC-12 to UTC+14 when the ledger lacks a time zone.
   For shared identities, these rules apply across all accounts of the same provider.
   Shared names include `swap`, `pool`, `*-pool`, `shared` and `default` after trimming and conversion to lowercase.
-  Backfill protects any historical row with an audit entry that lacks a revision, regardless of who made the edit.
+  A Codex transcript can supply tokens for Bedrock. Backfill holds matching account names and published aliases within 26 hours of a Bedrock projection.
+  The alias list covers the whole publication. This conservative check can hold aliases for another Bedrock account on that day.
+  Backfill protects edits outside a revision. A transcript update limited to the project and session reference leaves pricing inputs intact.
+  A transcript cost rollback preserves later attribution changes. A later price or token edit still blocks rollback.
   The historical transaction takes the publication lock before it updates rows. A busy or paused publisher defers the window.
-  The store queues deferred windows for retry. The gateway reports new deferrals and the number of pending windows.
+  A timeout, deadlock or serialisation failure also defers historical work. Other errors still fail the pass.
+  The store queues deferred windows in process memory. A restart starts a full scan. The gateway reports new deferrals and the number of pending windows.
   Live prices use a separate transaction. Each transaction commits price changes and both daily rollup cursor updates together.
   A priced share keeps its original `:unpriced` key until reconciliation. Roll back newer cost revisions before earlier repairs.
   From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
-  A later operator edit aborts the transaction, even if the row has the same value again.
+  Other later edits outside a revision abort the transaction, even if the row has the same value again.
   Rollback pauses publication, marks any affected archive checkpoints for replay, and sets the reconcile version to zero.
   The registry fingerprint and input watermark stay available.
 - Migration `0076` starts paused when existing host history is present.

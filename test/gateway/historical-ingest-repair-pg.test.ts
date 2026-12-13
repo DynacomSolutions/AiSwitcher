@@ -2456,7 +2456,7 @@ if (!url && process.env.CI && !optOut) {
         await insertRow(db, { app: "synthetic-app", key: null, provider: "claude", identity: "acct-live", model: "claude-sonnet-4-5", input: 1000, cost: null });
         const initial = (await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' ORDER BY ts, historical_key`);
         const published = await repairCount(db);
-        let deferred: Array<{ from: Date; to: Date; reason: string; rows: number }> = [];
+        let deferred: Array<{ from: Date; to: Date; reason: string; rows: number | null }> = [];
         try {
           setFetchedChatPriceLookup(lateLookup);
           await whileHeld(other, publicationLock, async () => {
@@ -2647,6 +2647,61 @@ if (!url && process.env.CI && !optOut) {
     describe("transcript rows", () => {
       const trKey = (n: number, provider = "claude", identity = "acct-a") => `tr:${provider}:${identity}:sess-1:${n}`;
       const trRows = (db: SQL) => db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE historical_key LIKE 'tr:%' ORDER BY historical_key`;
+
+      test("Bedrock holds matching Codex evidence and aliases without holding another account or a distant day", async () => {
+        await withIngestTables(async db => {
+          await insertRow(db, { key: "hh:daily:bedrock:fixture:2026-10-09:", provider: "bedrock", identity: "fixture", model: "fixture", cost: 5 });
+          await db`INSERT INTO gateway_usage_archive_proof_publication (id, names) VALUES (1, ARRAY['fixture', 'alias'])`;
+          for (const [i, identity] of ["fixture", "alias", "other", "alias"].entries()) {
+            await insertRow(db, { key: trKey(i, "codex", identity), provider: "codex", identity, model: "gpt-5", cost: null,
+              ts: i === 3 ? "2026-10-13T12:00:00Z" : undefined });
+          }
+          expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 2, held: 2 });
+          expect<unknown>(await db`SELECT identity FROM gateway_usage WHERE est_cost_usd IS NULL ORDER BY identity`).toEqual([{ identity: "alias" }, { identity: "fixture" }]);
+        });
+      });
+
+      test("a serialisation failure defers historical prices while later live windows advance", async () => {
+        await withIngestTables(async db => {
+          await insertRow(db, { key: trKey(0), provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", cost: null });
+          await insertRow(db, { key: null, app: "fixture", provider: "claude", identity: "acct-b", model: "claude-sonnet-4-5", cost: null, ts: "2026-10-12T12:00:00Z" });
+          await db.unsafe(`CREATE FUNCTION refuse_price() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'fixture retry' USING ERRCODE = '40001'; END; $$;
+            CREATE TRIGGER refuse_price BEFORE UPDATE ON gateway_usage FOR EACH ROW
+            WHEN (OLD.historical_key IS NOT NULL) EXECUTE FUNCTION refuse_price()`);
+          const opts = { from: new Date("2026-10-09T00:00:00Z"), to: new Date("2026-10-15T00:00:00Z"), chunkDays: 3 };
+          const result = await backfillNullCosts(db, opts);
+          expect(result.updated).toBe(1);
+          expect(result.deferred[0]).toMatchObject({ reason: "retryable", rows: 1 });
+          expect(await repairCount(db)).toEqual([{ n: 0 }]);
+          await db.unsafe("DROP TRIGGER refuse_price ON gateway_usage");
+          expect(await backfillNullCosts(db, { ...opts, only: "historical" })).toMatchObject({ updated: 1, deferred: [] });
+        });
+      });
+
+      for (const recoverFirst of [true, false]) test(`transcript cost rollback keeps the project recovered ${recoverFirst ? "before" : "after"} pricing`, async () => {
+        await withIngestTables(async db => {
+          const row = { ...codexAliasEvidence(100, null), model: "gpt-5", estCostUsd: null };
+          await db.begin(async tx => {
+            await authoriseHistoricalWriter(tx);
+            await insertEventsInTx(tx, [row]);
+          });
+          await db`INSERT INTO ais_session_file (node, root, rel_path, kind, origin, identity, session_ref, cwd, head_sha256)
+            VALUES ('node-fixture', '/srv/fixture-root', 'fixture-session.jsonl', 'codex', 'fixture', ${archiveAlias}, ${proofSession},
+              '/srv/repositories/fixture-org/fixture-repo', 'fixture-head')`;
+          const recover = async () => expect((await recoverHistoricalProjects(db, { now: new Date(`${bedrockDay}T12:00:00Z`) })).rowsRecovered).toBe(1);
+          if (recoverFirst) await recover();
+          expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1, held: 0 });
+          if (!recoverFirst) await recover();
+          const read = () => db`SELECT project, session_key, input_tokens::int AS tokens, est_cost_usd FROM gateway_usage`;
+          const [priced] = await read();
+          expect(priced.est_cost_usd).toBeGreaterThan(0);
+          expect(priced).toMatchObject({ project: archiveProject, session_key: proofSession, tokens: 100 });
+          expect(await rollbackHistoricalRepair(db)).not.toBeNull();
+          expect(await read()).toEqual([{ ...priced, est_cost_usd: null }]);
+          expect(await manualEdits(db)).toEqual([{ n: 1 }]);
+        });
+      });
 
       test("an uncovered row is priced in a recorded revision that a rollback reverses", async () => {
         await withIngestTables(async (db) => {

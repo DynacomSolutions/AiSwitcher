@@ -434,6 +434,9 @@ export async function rollbackHistoricalRepair(sql: SQL): Promise<{ revision: st
     const [result] = await tx`
       WITH changes AS MATERIALIZED (
         SELECT ts, historical_key, min(id) AS first_id,
+          historical_key LIKE 'tr:%' AND bool_and(operation = 'UPDATE' AND old_row IS NOT NULL AND new_row IS NOT NULL
+            AND old_row - 'est_cost_usd' = new_row - 'est_cost_usd'
+            AND old_row->'est_cost_usd' IS DISTINCT FROM new_row->'est_cost_usd') AS price_only,
           (array_agg(old_row ORDER BY id))[1] AS old_row, (array_agg(new_row ORDER BY id DESC))[1] AS new_row
         FROM gateway_usage_historical_audit WHERE repair_id = ${id}::bigint AND table_name = 'gateway_usage'
         GROUP BY ts, historical_key
@@ -441,16 +444,19 @@ export async function rollbackHistoricalRepair(sql: SQL): Promise<{ revision: st
         UPDATE gateway_usage g SET historical_active = COALESCE(p.historical_active, false),
           model = CASE WHEN c.old_row IS NULL THEN g.model ELSE p.model END,
           client = CASE WHEN c.old_row IS NULL THEN g.client ELSE p.client END,
-          project = CASE WHEN c.old_row IS NULL THEN g.project ELSE p.project END,
-          session_key = CASE WHEN c.old_row IS NULL THEN g.session_key ELSE p.session_key END,
+          project = CASE WHEN c.price_only OR c.old_row IS NULL THEN g.project ELSE p.project END,
+          session_key = CASE WHEN c.price_only OR c.old_row IS NULL THEN g.session_key ELSE p.session_key END,
           input_tokens = COALESCE(p.input_tokens, g.input_tokens), output_tokens = COALESCE(p.output_tokens, g.output_tokens),
           cache_read_tokens = COALESCE(p.cache_read_tokens, g.cache_read_tokens), cache_write_tokens = COALESCE(p.cache_write_tokens, g.cache_write_tokens),
           est_cost_usd = CASE WHEN c.old_row IS NULL THEN g.est_cost_usd ELSE p.est_cost_usd END
         FROM changes c CROSS JOIN LATERAL jsonb_populate_record(NULL::gateway_usage, c.old_row) p
-        WHERE g.ts = c.ts AND g.historical_key = c.historical_key AND to_jsonb(g) = c.new_row
+        WHERE g.ts = c.ts AND g.historical_key = c.historical_key AND (to_jsonb(g) = c.new_row
+            OR (c.price_only AND to_jsonb(g) - 'project' - 'session_key' = c.new_row - 'project' - 'session_key'))
           AND NOT EXISTS (
             SELECT 1 FROM gateway_usage_historical_audit a WHERE a.table_name = 'gateway_usage'
               AND a.ts = c.ts AND a.historical_key = c.historical_key AND a.repair_id IS NULL AND a.id > c.first_id
+              AND NOT (c.price_only AND a.operation = 'UPDATE' AND a.old_row IS NOT NULL AND a.new_row IS NOT NULL
+                AND a.old_row - 'project' - 'session_key' = a.new_row - 'project' - 'session_key')
           )
         RETURNING g.ts
       )

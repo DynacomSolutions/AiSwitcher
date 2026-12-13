@@ -34,9 +34,9 @@ import { estimateCost } from "./usage.ts";
  *    change, so a covered row would count twice. Those rows stay as they are and the call counts them as `held`. Another account of
  *    the same provider never holds a named account's row.
  *  - An operator edit (a journalled change with no revision, a cleared price included) is never overwritten. Old audit entries are not
- *    interpreted: any entry with no revision counts as an edit.
+ *    changed. Transcript updates limited to project and session fields do not affect prices.
  *  - A busy or paused publication DEFERS the window. The result lists it, the live rows are never held up, and the store retries it on
- *    its next calls until it is priced, so no history is skipped for good.
+ *    subsequent calls. A restart starts a new full pass.
  */
 export const BACKFILL_CHUNK_DAYS = 7;
 export const BACKFILL_MAX_CHUNKS = 2;
@@ -62,15 +62,15 @@ export interface CostBackfillOptions {
 }
 
 /** Why the publication lock or the revision was not available. */
-export type CostDeferralReason = "busy" | "paused";
+export type CostDeferralReason = "busy" | "paused" | "retryable";
 
 /** A window whose historical rows are still unpriced. It is safe to call `backfillNullCosts` again on exactly this range. */
 export interface CostDeferral {
   from: Date;
   to: Date;
   reason: CostDeferralReason;
-  /** Rows the window could price once the publication is free. */
-  rows: number;
+  /** Null when the planning query failed before it could count the rows. */
+  rows: number | null;
 }
 
 export interface CostBackfillResult {
@@ -127,14 +127,6 @@ const TOKENS = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESC
 const costOf = (r: Rates) =>
   `(COALESCE(input_tokens, 0) * ${r[0]}::float8 + COALESCE(output_tokens, 0) * ${r[1]}::float8 + COALESCE(cache_read_tokens, 0) * ${r[2]}::float8 + COALESCE(cache_write_tokens, 0) * ${r[3]}::float8)`;
 
-interface Deferral {
-  from: Date;
-  to: Date;
-  reason: CostDeferralReason;
-  /** Projections and transcript rows the window could not price. */
-  rows: number;
-}
-
 interface ChunkOutcome {
   updated: number;
   repriced: number;
@@ -142,7 +134,7 @@ interface ChunkOutcome {
   held: number;
   oldest: Date | undefined;
   stillUnpriced: Array<{ provider: string; model: string; requests: number }>;
-  deferred: Deferral[];
+  deferred: CostDeferral[];
 }
 
 type Limits = Required<Pick<CostBackfillOptions, "statementTimeoutMs" | "lockTimeoutMs">> & { reprice: boolean; only?: "historical" };
@@ -151,9 +143,12 @@ const HIST = "app = 'historical-ingest'";
 const NOT_HIST = "app IS DISTINCT FROM 'historical-ingest'";
 const HOST_ROW = `${HIST} AND COALESCE(historical_key LIKE 'hh:%', false)`;
 const TRANSCRIPT_ROW = `${HIST} AND COALESCE(historical_key LIKE 'tr:%', false)`;
-/** The publisher's own definition of an operator edit: a journalled change that belongs to no revision. */
+/** A transcript attribution change leaves all pricing inputs intact. Protect every other edit outside a revision. */
 const OPERATOR_EDIT = `EXISTS (SELECT 1 FROM gateway_usage_historical_audit a WHERE a.table_name = 'gateway_usage' AND a.repair_id IS NULL
-  AND a.ts = gateway_usage.ts AND a.historical_key = gateway_usage.historical_key)`;
+  AND a.ts = gateway_usage.ts AND a.historical_key = gateway_usage.historical_key
+  AND NOT (a.historical_key LIKE 'tr:%' AND a.operation = 'UPDATE'
+    AND a.old_row IS NOT NULL AND a.new_row IS NOT NULL
+    AND a.old_row - 'project' - 'session_key' = a.new_row - 'project' - 'session_key'))`;
 /**
  * The publisher's `isSharedTranscriptIdentity`: a pool or shared identity (`swap`, `pool`, `*-pool`, `shared`, `default`), compared
  * after a trim and a lower-case, as the publisher does. A shared identity has no account of its own: its transcript totals come off
@@ -190,6 +185,15 @@ const HOST_COVERED = `EXISTS (SELECT 1 FROM gateway_usage h WHERE h.app = 'histo
   AND (h.identity = gateway_usage.identity OR ${sharedIdentity("gateway_usage.identity")})
   AND (h.historical_key NOT LIKE 'hh:daily:%'
     OR (h.ts >= gateway_usage.ts - interval '${DAILY_COVER_HOURS} hours' AND h.ts <= gateway_usage.ts + interval '${DAILY_COVER_HOURS} hours')))`;
+// A Codex transcript can supply the tokens for a Bedrock share. The publication retains the accepted
+// account names, including aliases. Hold potential matches without assigning any account or project.
+const BEDROCK_EVIDENCE = `(gateway_usage.provider = 'codex' AND gateway_usage.est_cost_usd IS NULL AND EXISTS (
+  SELECT 1 FROM gateway_usage h WHERE h.app = 'historical-ingest' AND h.historical_active
+    AND h.historical_key LIKE 'hh:%' AND h.provider = 'bedrock'
+    AND h.ts BETWEEN gateway_usage.ts - interval '${DAILY_COVER_HOURS} hours' AND gateway_usage.ts + interval '${DAILY_COVER_HOURS} hours'
+    AND (h.identity = gateway_usage.identity OR EXISTS (
+      SELECT 1 FROM gateway_usage_archive_proof_publication p WHERE p.id = 1 AND gateway_usage.identity = ANY(p.names)
+    ))))`;
 const WINDOW = "historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz";
 
 /**
@@ -199,7 +203,7 @@ const WINDOW = "historical_active AND ts >= $1::timestamptz AND ts < $2::timesta
  *    (`itemCost` in historical-ingest.ts), so the next publication would write it back and the two would flip for ever.
  */
 const eligibleRow = (kind: "fill" | "reprice") =>
-  `NOT ${OPERATOR_EDIT} AND ((${TRANSCRIPT_ROW} AND NOT ${HOST_COVERED})${kind === "fill" ? ` OR (${HOST_ROW})` : ""})`;
+  `NOT ${OPERATOR_EDIT} AND ((${TRANSCRIPT_ROW} AND NOT ${HOST_COVERED} AND NOT ${BEDROCK_EVIDENCE})${kind === "fill" ? ` OR (${HOST_ROW})` : ""})`;
 const knownRow = (kind: "fill" | "reprice") => (kind === "fill" ? HIST : `${HIST} AND NOT (${HOST_ROW})`);
 
 const REPRICE_STEPS: Array<{ provider: GatewayProvider; where: string; price: string }> = [
@@ -351,6 +355,11 @@ async function planHistorical(sql: SQL, lo: string, hi: string, limits: Limits):
 /** Rolls a window back without an error: every candidate vanished, so an empty revision must not stay. */
 class NothingToPrice extends Error {}
 
+function retryableHistoryError(err: unknown): boolean {
+  const e = err as { code?: string; errno?: string } | null;
+  return ["57014", "40001", "40P01", "55P03"].some(code => e?.errno === code || e?.code === code);
+}
+
 /** The database refused a row or lock inside `lock_timeout` (SQLSTATE 55P03). */
 const lockNotAvailable = (err: unknown) => {
   const e = err as { code?: unknown; errno?: unknown } | null;
@@ -365,7 +374,7 @@ const lockNotAvailable = (err: unknown) => {
  * Lock order is the publisher's: the publication lock is the FIRST statement of the transaction, before any row is touched, and no
  * live row is ever updated in it (a live update followed by this lock would invert the order and could deadlock a publication). The
  * lock is only tried: a busy publisher defers the window and the live rows are never held up. A paused publication defers it too.
- * The caller keeps every deferred window and retries it, so nothing is skipped for good.
+ * The caller queues deferred windows for retry in this process.
  */
 async function historicalWindow(sql: SQL, from: Date, to: Date, lo: string, hi: string, limits: Limits, out: ChunkOutcome, touch: (ts: unknown) => void): Promise<void> {
   const { plans, held, eligible } = await planHistorical(sql, lo, hi, limits);
@@ -403,8 +412,9 @@ async function historicalWindow(sql: SQL, from: Date, to: Date, lo: string, hi: 
     });
   } catch (err) {
     if (err instanceof NothingToPrice) return;
-    if (!lockNotAvailable(err)) throw err;
-    deferred = "busy";
+    if (lockNotAvailable(err)) deferred = "busy";
+    else if (retryableHistoryError(err)) deferred = "retryable";
+    else throw err;
   }
   if (deferred) {
     out.deferred.push({ from, to, reason: deferred, rows: eligible });
@@ -424,7 +434,13 @@ async function runChunk(sql: SQL, from: Date, to: Date, limits: Limits): Promise
     if (!Number.isNaN(d.getTime()) && (!out.oldest || d < out.oldest)) out.oldest = d;
   };
   if (limits.only !== "historical") await liveWindow(sql, lo, hi, limits, out, touch);
-  await historicalWindow(sql, from, to, lo, hi, limits, out, touch);
+  try {
+    await historicalWindow(sql, from, to, lo, hi, limits, out, touch);
+  } catch (err) {
+    // A timeout can occur during planning, before the number of eligible rows is known.
+    if (!retryableHistoryError(err)) throw err;
+    out.deferred.push({ from, to, reason: "retryable", rows: null });
+  }
   return out;
 }
 

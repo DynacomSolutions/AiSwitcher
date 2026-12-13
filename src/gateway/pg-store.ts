@@ -1141,7 +1141,7 @@ export class PgGatewayStore implements GatewayStore {
         if (d.to > overlap.to) overlap.to = d.to;
       } else {
         this.costRetries.push({ from: d.from, to: d.to });
-        rows += d.rows;
+        rows += d.rows ?? 0;
       }
     }
     // A long outage must not grow the list for ever: one range that spans all of them covers the same rows.
