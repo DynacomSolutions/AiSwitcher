@@ -249,6 +249,8 @@ if (!url && process.env.CI && !optOut) {
           ('2026-09-10T02:00Z','g','fixture','first',NULL,20,11),
           ('2026-09-10T02:00Z','g','fixture','second',NULL,10,13),
           ('2026-09-10T02:00Z','h','fixture','wrong-app',NULL,10,12),
+          ('2026-09-10T02:00Z','i','fixture','partial',NULL,10,14),
+          ('2026-09-08T00:00Z','i','fixture','partial','fixture/one',1,1),
           ('2026-09-10T02:00Z','b','fixture','foreign',NULL,9,5),
           ('2026-09-10T02:00Z','c','fixture','foreign',NULL,10,5),
           ('2026-09-10T02:00Z','e','fixture','foreign',NULL,10,8),
