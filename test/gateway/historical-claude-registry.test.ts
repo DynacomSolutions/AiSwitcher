@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
-import { bindConsoleArchiveRegistry, rollupIncompleteProjectZone } from "../../src/server/historical-ingest.ts";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bindConsoleArchiveRegistry, resolveConsoleArchiveMode, rollupIncompleteProjectZone } from "../../src/server/historical-ingest.ts";
 import {
   buildClaudeConfigDirRegistry,
   conflictedClaudeSessions,
@@ -102,6 +105,54 @@ describe("console archive registry", () => {
     expect(await bindConsoleArchiveRegistry(sql, { storeSettings: () => { throw new Error("offline"); } })).toBe(true);
     expect(await recoverHistoricalProjects(sql)).toMatchObject({ skipped: true, behind: true });
     expect(await rollupIncompleteProjectZone(sql)).toEqual({ zone: "UTC", skipped: true, behind: true, chunks: 0 });
+  });
+
+  describe("first non-HA settings read", () => {
+    const names = ["AIS_GATEWAY_ADMIN_URL", "AIS_GATEWAY_ADMIN_TOKEN", "AIS_GATEWAY_STORE_KEY", "AIS_GATEWAY_STORE_KEY_FILE", "AIS_GATEWAY_STORE_DATABASE_URL", "AIS_GATEWAY_STORE_DIRECT"];
+    const saved = new Map<string, string | undefined>();
+    let dir = "";
+    beforeEach(async () => {
+      for (const n of names) { saved.set(n, process.env[n]); delete process.env[n]; }
+      dir = await mkdtemp(join(tmpdir(), "ais-console-mode-"));
+    });
+    afterEach(async () => {
+      for (const [n, v] of saved) { if (v === undefined) delete process.env[n]; else process.env[n] = v; }
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    test("a transient read error fails closed, then a retry restores standalone mode and the gateway mode", async () => {
+      const sql = (() => { throw new Error("unexpected database operation"); }) as unknown as SQL;
+      // A directory in place of the settings file stands for a read error that is not "missing" (EISDIR, like EACCES or EIO).
+      const unreadable = join(dir, "unreadable");
+      await mkdir(unreadable);
+      expect(await resolveConsoleArchiveMode(sql, { secretsPath: unreadable })).toBe("unknown");
+      expect(await bindConsoleArchiveRegistry(sql, { secretsPath: unreadable })).toBe(false);
+      // Never path-only evidence: the native Claude registry is unavailable until a read succeeds.
+      expect(await resolveClaudeRegistry(sql)).toEqual({ kind: "unavailable" });
+
+      // The retry sees a console with no settings at all: true standalone mode, path-only evidence again.
+      const missing = join(dir, "missing");
+      expect(await resolveConsoleArchiveMode(sql, { secretsPath: missing })).toBe("standalone");
+      expect(await resolveClaudeRegistry(sql)).toEqual({ kind: "none" });
+
+      // The retry sees full settings: gateway mode, registry read from the store (never read in this test).
+      const settings = join(dir, "settings");
+      await writeFile(settings, [
+        "AIS_GATEWAY_ADMIN_URL=https://gateway.example.test",
+        "AIS_GATEWAY_ADMIN_TOKEN=SYNTHETIC_FIXTURE-admin-token",
+        `AIS_GATEWAY_STORE_KEY=${Buffer.alloc(32, 7).toString("base64")}`,
+      ].join("\n"));
+      expect(await resolveConsoleArchiveMode(sql, { secretsPath: settings })).toBe("gateway");
+      expect((await resolveClaudeRegistry(sql)).kind).not.toBe("none");
+    });
+
+    test("a half-written key fails closed and a read error never counts as standalone", async () => {
+      const sql = (() => { throw new Error("unexpected database operation"); }) as unknown as SQL;
+      const broken = join(dir, "broken");
+      await writeFile(broken, ["AIS_GATEWAY_ADMIN_URL=https://gateway.example.test", "AIS_GATEWAY_ADMIN_TOKEN=SYNTHETIC_FIXTURE-admin-token", "AIS_GATEWAY_STORE_KEY=SYNTHETIC_FIXTURE-short"].join("\n"));
+      expect(await resolveConsoleArchiveMode(sql, { secretsPath: broken })).toBe("unknown");
+      expect(await resolveClaudeRegistry(sql)).toEqual({ kind: "unavailable" });
+    });
   });
 });
 

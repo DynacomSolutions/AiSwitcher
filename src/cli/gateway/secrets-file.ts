@@ -14,12 +14,17 @@ function parseLine(line: string): { key: string; value: string } | undefined {
   return { key: m[1]!, value };
 }
 
-/** Reads one key from a shell-style secrets file; undefined when the file or key is absent. */
-export async function readSecretsKey(key: string, path = defaultSecretsPath()): Promise<string | undefined> {
+/**
+ * Reads one key from a shell-style secrets file; undefined when the file or key is absent.
+ * `strict` rethrows every read failure except a missing file, so a caller can tell "no settings" from "could not read them".
+ */
+export async function readSecretsKey(key: string, path = defaultSecretsPath(), strict = false): Promise<string | undefined> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
-  } catch {
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (strict && code !== "ENOENT" && code !== "ENOTDIR") throw err;
     return undefined;
   }
   let found: string | undefined;

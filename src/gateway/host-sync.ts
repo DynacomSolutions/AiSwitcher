@@ -54,8 +54,8 @@ export interface HostStoreConfig {
  * Throws when a key is set but neither the admin address and token nor the opted-in direct database URL is; throws when
  * the key is invalid. Never includes a value in the error.
  */
-export async function hostStoreConfig(env: Record<string, string | undefined> = process.env, secretsPath = defaultSecretsPath()): Promise<HostStoreConfig | undefined> {
-  const pick = async (name: string): Promise<string | undefined> => env[name]?.trim() || (await readSecretsKey(name, secretsPath))?.trim() || undefined;
+export async function hostStoreConfig(env: Record<string, string | undefined> = process.env, secretsPath = defaultSecretsPath(), strict = false): Promise<HostStoreConfig | undefined> {
+  const pick = async (name: string): Promise<string | undefined> => env[name]?.trim() || (await readSecretsKey(name, secretsPath, strict))?.trim() || undefined;
   let raw = await pick(STORE_KEY_ENV);
   const file = raw ? undefined : await pick(STORE_KEY_FILE_KEY);
   if (!raw) {

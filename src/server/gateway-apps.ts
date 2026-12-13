@@ -116,10 +116,10 @@ export interface GatewayAppsDeps {
 // The admin `GET /usage` used to take several seconds with ~60 apps; give reads room.
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-export async function gatewayAdminConfig(deps: Pick<GatewayAppsDeps, "admin" | "secretsPath">): Promise<{ url: string; token: string } | undefined> {
+export async function gatewayAdminConfig(deps: Pick<GatewayAppsDeps, "admin" | "secretsPath">, strict = false): Promise<{ url: string; token: string } | undefined> {
   if (deps.admin) return deps.admin;
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath, strict)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath, strict)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   return url && token ? { url: url.replace(/\/+$/, ""), token } : undefined;
 }
 

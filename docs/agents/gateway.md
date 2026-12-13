@@ -3114,8 +3114,10 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   The folder must also match the exact native session reference. If ownership cannot be proven the folder is not used (fail closed).
   Session import checks every native claim BEFORE the cutoff test, the post-cutoff fast path and extraction (`nativeSessionVerdict`). A native
   file is keyed only when the registry account equals its key identity and no stored conflict exists. An earlier checkpoint keeps its key
-  and still needs the registry to agree. Unproven files record `native_unproven` (retried after a day). Unavailable registry: the file
-  stays unmarked and is retried. No loader configured (local mode): the earlier path-only behaviour.
+  and still needs the registry to agree. Unproven files record `native_unproven` (retried after a day).
+  When the registry is unavailable, native files wait without a checkpoint and consume no import slots.
+  Other files can proceed. Host reconciliation waits for pending native files so it does not count missing events in the residual.
+  If the console cannot read its settings, it retries before it permits path-only import in standalone mode.
   Check each generation and copy against the stored identity, pool, registry, explicit path and previous import account.
   A checkpoint can disprove ownership. A generic storage folder cannot prove or disprove it.
   Unavailable registry: project recovery and the project rollup write nothing and keep their cursor, so no label is retracted and no day is

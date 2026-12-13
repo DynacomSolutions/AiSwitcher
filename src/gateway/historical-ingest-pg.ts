@@ -1434,6 +1434,9 @@ function sessionImportIdentity(file: SessionCandidateRow, registry?: ClaudeConfi
   return deriveSessionIdentity(place, file.checkpoint_identity);
 }
 
+/** SQL form of `nativeClaudeRoot` for a root with backslashes and trailing slashes already removed. */
+const NATIVE_CLAUDE_ROOT_PATTERN = "(^|/)\\.claude/identities/";
+
 const isNativeClaude = (file: Pick<SessionCandidateRow, "kind" | "root">): boolean => file.kind === "claude" && nativeClaudeRoot(file.root) !== undefined;
 
 /**
@@ -1652,6 +1655,11 @@ async function markPostCutoffSessions(
         OR s.generation <> f.generation
         OR (s.committed_bytes <> f.committed_bytes AND COALESCE(s.error, '') <> 'post_cutoff')
       )
+      AND (
+        ${registryState.kind !== "unavailable"}::boolean
+        OR NOT COALESCE(
+          f.kind = 'claude' AND regexp_replace(replace(f.root, chr(92), '/'), '/+$', '') ~ ${NATIVE_CLAUDE_ROOT_PATTERN}::text, false)
+      )
     LIMIT ${HISTORICAL_INGEST_POST_CUTOFF_BULK_LIMIT} FOR SHARE OF f`) as SessionCandidateRow[];
   const out = { ids: [] as string[], kinds: [] as string[], identities: [] as string[], refs: [] as string[], generations: [] as number[], bytes: [] as number[], projects: [] as Array<string | null> };
   const verdictOf = await nativeGuard(tx, candidates, registryState);
@@ -1714,8 +1722,12 @@ export async function ingestSessionArchiveBatch(
   const objectTimeoutMs = opts.objectTimeoutMs ?? HISTORICAL_INGEST_OBJECT_TIMEOUT_MS;
 
   const tools = [...HISTORICAL_TRANSCRIPT_TOOLS];
+  // Resolve the registry before the scan, once, and before the ingest lock (the transaction handle has no registry binding).
+  // An unavailable registry must not let native Claude files use the file budget: they cannot be keyed yet and starve other files.
+  const registryState = await resolveClaudeRegistry(sql, opts.loadClaudeRegistry);
   // The newest copy of a (kind, identity, session) only: older generations and smaller copies are superseded.
-  const candidates = (await sql`
+  // `native`: scan every file, only native Claude roots, or everything except them.
+  const selectCandidates = async (native: "all" | "only" | "exclude", limit: number) => (await sql`
     SELECT f.id::text, f.kind, f.identity, s.identity AS checkpoint_identity, f.root, f.rel_path, f.pool, f.session_ref, f.parent_ref, f.generation, f.committed_bytes, f.cwd, f.project, f.started_at,
       f.xmin::text AS file_version, s.xmin::text AS checkpoint_version
     FROM ais_session_file f
@@ -1746,13 +1758,23 @@ export async function ingestSessionArchiveBatch(
           AND g.id <> f.id
           AND (g.generation, g.committed_bytes, g.id) > (f.generation, f.committed_bytes, f.id)
       )
+      AND (
+        ${native}::text = 'all'
+        OR (${native}::text = 'only') = COALESCE(
+          f.kind = 'claude' AND regexp_replace(replace(f.root, chr(92), '/'), '/+$', '') ~ ${NATIVE_CLAUDE_ROOT_PATTERN}::text, false)
+      )
     ORDER BY COALESCE(f.started_at, f.updated_at, f.last_ingest_at) ASC, f.id ASC
-    LIMIT ${maxFiles + 1}`) as SessionCandidateRow[];
+    LIMIT ${limit}`) as SessionCandidateRow[];
+  const deferNative = registryState.kind === "unavailable";
+  const candidates = await selectCandidates(deferNative ? "exclude" : "all", maxFiles + 1);
 
   let behind = candidates.length > maxFiles;
   const batch = candidates.slice(0, maxFiles);
+  // Native Claude files wait for the registry and stay unmarked, with no path fallback and no checkpoint. They hold back the
+  // host-history reconcile (its residuals would count their missing events), but they never use the file budget of other files.
+  if (deferNative && (await selectCandidates("only", 1)).length > 0) behind = true;
   // An idle tick never scans the ledger for cutoffs.
-  if (batch.length === 0) return EMPTY_SESSION_PASS;
+  if (batch.length === 0) return behind ? { ...EMPTY_SESSION_PASS, behind: true } : EMPTY_SESSION_PASS;
 
   const cutoffs = await getCutoffs();
   const effectiveIdentityCutoff = makeEffectiveIdentityCutoff(cutoffs.identities, cutoffs.pools);
@@ -1773,8 +1795,6 @@ export async function ingestSessionArchiveBatch(
   let batchBytes = 0;
 
   // Native claims are checked before any key, cutoff, post-cutoff fast path or extraction.
-  // The transaction handle has no registry binding. Resolve it once before taking the ingest lock.
-  const registryState = await resolveClaudeRegistry(sql, opts.loadClaudeRegistry);
   const nativeVerdict = await nativeGuard(sql, batch, registryState);
   for (const file of batch) {
     const committedBytes = Number(file.committed_bytes);

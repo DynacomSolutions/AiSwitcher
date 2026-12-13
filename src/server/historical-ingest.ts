@@ -245,11 +245,33 @@ export interface StartConsoleHistoricalIngestDeps {
   warn?: (line: string) => void;
 }
 
+/**
+ * gateway: HA or gateway settings exist, the registry is read from the store.
+ * standalone: the console has no gateway settings at all (a plain `ais web`): path-only evidence, as before.
+ * unknown: the settings could not be read (a transient error). Never standalone: native Claude files wait.
+ */
+export type ConsoleArchiveMode = "gateway" | "standalone" | "unknown";
+
 /** Bind the console pool separately from the gateway pool. A failed read must never restore path-only mode. */
-export async function bindConsoleArchiveRegistry(sql: SQL, deps: GatewayRegistryDeps): Promise<boolean> {
-  if (!deps.storeSettings && !(await gatewayModeActive(deps))) return false;
+export async function resolveConsoleArchiveMode(sql: SQL, deps: GatewayRegistryDeps): Promise<ConsoleArchiveMode> {
+  let active: boolean;
+  try {
+    active = Boolean(deps.storeSettings) || (await gatewayModeActive(deps, true));
+  } catch {
+    // Fail closed until a read succeeds: the loader reports no registry, so native Claude files stay unmarked and no path rule applies.
+    registerClaudeRegistryLoader(sql, async () => { throw new Error("the gateway settings could not be read"); });
+    return "unknown";
+  }
+  if (!active) {
+    registerClaudeRegistryLoader(sql, undefined);
+    return "standalone";
+  }
   registerClaudeRegistryLoader(sql, () => withGatewayStore({ ...deps, strictReads: true }, readClaudeConfigDirRegistry));
-  return true;
+  return "gateway";
+}
+
+export async function bindConsoleArchiveRegistry(sql: SQL, deps: GatewayRegistryDeps): Promise<boolean> {
+  return (await resolveConsoleArchiveMode(sql, deps)) === "gateway";
 }
 
 /**
@@ -295,15 +317,20 @@ export function startConsoleHistoricalIngestFromEnv(
 
   const registry: GatewayRegistryDeps = { strictReads: true };
   if (consoleHaEnabled(env)) registry.storeSettings = () => consoleStoreSettings(env);
-  let bound = false;
+  // Read again every batch until the mode is "gateway": a failed first read must not stay standalone.
+  let mode: ConsoleArchiveMode = "unknown";
   const loop = new ConsoleHistoricalIngestLoop({
     runBatch: async () => {
-      if (!bound) bound = await bindConsoleArchiveRegistry(sql, registry);
+      if (mode !== "gateway") mode = await resolveConsoleArchiveMode(sql, registry);
+      const current = mode;
       return ingestHistoricalUsageBatch(sql, {
         archive, sessionsArchive, maxFiles,
         recoverProjects: true,
         maxLineBytes: historicalIngestLineLimit(env),
-        loadBedrockIdentities: async () => bound ? withGatewayStore(registry, readHistoricalBedrockIdentities) : undefined,
+        loadBedrockIdentities: async () => {
+          if (current === "unknown") throw new Error("the gateway settings could not be read");
+          return current === "gateway" ? withGatewayStore(registry, readHistoricalBedrockIdentities) : undefined;
+        },
       });
     },
     runProjectsRollup: () => rollupIncompleteProjectZone(sql),

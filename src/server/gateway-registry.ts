@@ -92,25 +92,33 @@ interface StoreConfig {
   key: Buffer;
 }
 
-/** The store settings of this console, or undefined when it has none (local mode). Never throws. */
-async function storeConfig(deps: GatewayRegistryDeps): Promise<StoreConfig | undefined> {
+/**
+ * The store settings of this console, or undefined when it has none (local mode). Never throws, unless `strict` is set:
+ * then an unreadable settings file or a broken setting throws, and only a missing setting means local mode.
+ */
+async function storeConfig(deps: GatewayRegistryDeps, strict = false): Promise<StoreConfig | undefined> {
   if (deps.storeSettings) return deps.storeSettings();
-  const admin = await gatewayAdminConfig(deps).catch(() => undefined);
+  const admin = strict ? await gatewayAdminConfig(deps, true) : await gatewayAdminConfig(deps).catch(() => undefined);
   if (!admin) return undefined;
   let key: Buffer | undefined;
   try {
-    key = (await hostStoreConfig(process.env, deps.secretsPath))?.key;
-  } catch {
+    key = (await hostStoreConfig(process.env, deps.secretsPath, strict))?.key;
+  } catch (err) {
+    if (strict) throw err;
     key = undefined;
   }
   return key ? { url: admin.url, token: admin.token, key } : undefined;
 }
 
-/** True when this console is in gateway mode (see the module comment). */
-export async function gatewayModeActive(deps: GatewayRegistryDeps = {}): Promise<boolean> {
+/**
+ * True when this console is in gateway mode (see the module comment).
+ * `strict` makes a read failure throw instead of answering "local mode": a caller that must fail closed (the historical
+ * ingest) then never takes a transient error for a console without a gateway.
+ */
+export async function gatewayModeActive(deps: GatewayRegistryDeps = {}, strict = false): Promise<boolean> {
   if (deps.enabled === false) return false;
   if (deps.store) return true;
-  return (await storeConfig(deps)) !== undefined;
+  return (await storeConfig(deps, strict)) !== undefined;
 }
 
 /** Opens the store of gateway mode. 503 when it is not configured: a caller that checked the mode first never sees that. */
