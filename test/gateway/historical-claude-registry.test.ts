@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
+import { bindConsoleArchiveRegistry, rollupIncompleteProjectZone } from "../../src/server/historical-ingest.ts";
 import {
   buildClaudeConfigDirRegistry,
   conflictedClaudeSessions,
@@ -69,6 +70,38 @@ describe("registry read and state", () => {
     const sql = (() => { throw new Error("database must not be used"); }) as unknown as SQL;
     const out = await recoverHistoricalProjects(sql, { claudeRegistry: async () => { throw new Error("down"); } });
     expect(out).toMatchObject({ skipped: true, behind: true, rowsRecovered: 0, rowsRevised: 0 });
+  });
+});
+
+describe("console archive registry", () => {
+  test("the console pool reads fresh registry evidence and keeps it separate from local mode", async () => {
+    const sql = (() => { throw new Error("unexpected database operation"); }) as unknown as SQL;
+    const local = (() => []) as unknown as SQL;
+    let account = "alpha";
+    const client = {
+      ...store([entry(account, "d1")]),
+      get: async (paths: string[]) => store([entry(account, "d1")]).get(paths),
+      put: async () => { throw new Error("registry must be read only"); },
+      close: async () => {},
+    };
+    expect(await bindConsoleArchiveRegistry(sql, { store: client })).toBe(true);
+    expect(await bindConsoleArchiveRegistry(local, { enabled: false })).toBe(false);
+    for (const owner of ["alpha", "beta"]) {
+      account = owner;
+      const state = await resolveClaudeRegistry(sql);
+      expect(state.kind === "available" && state.registry.get(root("d1"))).toBe(owner);
+    }
+    expect(await resolveClaudeRegistry(local)).toEqual({ kind: "none" });
+  });
+
+  test("an unavailable HA store blocks recovery and the incomplete zone refresh", async () => {
+    const sql = ((query: TemplateStringsArray) => {
+      if (!query.join("").includes("WHERE NOT complete")) throw new Error("unexpected write or cursor advance");
+      return [{ zone: "UTC" }];
+    }) as unknown as SQL;
+    expect(await bindConsoleArchiveRegistry(sql, { storeSettings: () => { throw new Error("offline"); } })).toBe(true);
+    expect(await recoverHistoricalProjects(sql)).toMatchObject({ skipped: true, behind: true });
+    expect(await rollupIncompleteProjectZone(sql)).toEqual({ zone: "UTC", skipped: true, behind: true, chunks: 0 });
   });
 });
 

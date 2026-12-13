@@ -3114,6 +3114,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   A checkpoint can disprove ownership. A generic storage folder cannot prove or disprove it.
   Unavailable registry: project recovery and the project rollup write nothing and keep their cursor, so no label is retracted and no day is
   passed. The drilldown (read only) continues without registry proof.
+  The console binds the same registry reader to its own database pool before archive import, recovery and report refresh.
+  A recovery or retraction schedules a refresh even when it inserts no usage rows.
   Each process refreshes the report from the first published Claude day when it starts or the registry changes.
   It reads a limited number of days per pass and records progress in memory after each chunk.
   Recovery version 9 reads every day again once. Labels it writes rewind the project rollup to the earliest changed day, in bounded

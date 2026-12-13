@@ -15,7 +15,9 @@ import { createRouteGuard, instrumentSql } from "../gateway/pg-instrument.ts";
 import { applicationName, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv, workloadFromEnv } from "../gateway/pg-routes.ts";
 import { readerConfigFromEnv, type ObjectStoreConfig } from "../gateway/transcripts/config.ts";
 import { S3ObjectStore } from "../gateway/transcripts/object-store.ts";
-import { gatewayModeActive, withGatewayStore } from "./gateway-registry.ts";
+import { readClaudeConfigDirRegistry, registerClaudeRegistryLoader } from "../gateway/historical-claude-registry.ts";
+import { consoleHaEnabled, consoleStoreSettings } from "./console-ha.ts";
+import { gatewayModeActive, withGatewayStore, type GatewayRegistryDeps } from "./gateway-registry.ts";
 
 /** Initial delay after console boot so startup and readiness checks stay fast. */
 export const CONSOLE_HISTORICAL_INGEST_FIRST_MS = 10_000;
@@ -182,7 +184,8 @@ export class ConsoleHistoricalIngestLoop {
           `historical-ingest: batch=${this.batches} files=${res.filesProcessed}${sessionFiles > 0 ? ` sessions=${sessionFiles}` : ""} rows=${res.eventsInserted} history=${res.historyEventsInserted}${backfilled > 0 ? ` backfilled=${backfilled}` : ""} minTs=${res.minInsertedTs ?? "none"} behind=${res.behind}`,
         );
       }
-      if (res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0) this.rollupPending = true;
+      // Recovery and retraction can rewind a day without inserting a usage row.
+      if (res.minInsertedTs != null || res.eventsInserted > 0 || res.historyEventsInserted > 0 || backfilled > 0) this.rollupPending = true;
       const rollupDue =
         !res.behind || this.batches === 1 || this.batches % CONSOLE_HISTORICAL_INGEST_ROLLUP_EVERY === 0;
       if (
@@ -242,6 +245,13 @@ export interface StartConsoleHistoricalIngestDeps {
   warn?: (line: string) => void;
 }
 
+/** Bind the console pool separately from the gateway pool. A failed read must never restore path-only mode. */
+export async function bindConsoleArchiveRegistry(sql: SQL, deps: GatewayRegistryDeps): Promise<boolean> {
+  if (!deps.storeSettings && !(await gatewayModeActive(deps))) return false;
+  registerClaudeRegistryLoader(sql, () => withGatewayStore({ ...deps, strictReads: true }, readClaudeConfigDirRegistry));
+  return true;
+}
+
 /**
  * Starts the console historical usage ingest loop when the environment supplies both
  * Postgres and the S3 transcript archive read credentials. Returns undefined otherwise.
@@ -283,16 +293,19 @@ export function startConsoleHistoricalIngestFromEnv(
     `historical-ingest: enabled (console transcript archive${sessionsArchive ? " and session archive" : ""} -> gateway_usage)`,
   );
 
+  const registry: GatewayRegistryDeps = { strictReads: true };
+  if (consoleHaEnabled(env)) registry.storeSettings = () => consoleStoreSettings(env);
+  let bound = false;
   const loop = new ConsoleHistoricalIngestLoop({
-    runBatch: () => ingestHistoricalUsageBatch(sql, {
-      archive, sessionsArchive, maxFiles,
-      recoverProjects: true,
-      maxLineBytes: historicalIngestLineLimit(env),
-      loadBedrockIdentities: async () => {
-        const deps = { strictReads: true };
-        return (await gatewayModeActive(deps)) ? withGatewayStore(deps, readHistoricalBedrockIdentities) : undefined;
-      },
-    }),
+    runBatch: async () => {
+      if (!bound) bound = await bindConsoleArchiveRegistry(sql, registry);
+      return ingestHistoricalUsageBatch(sql, {
+        archive, sessionsArchive, maxFiles,
+        recoverProjects: true,
+        maxLineBytes: historicalIngestLineLimit(env),
+        loadBedrockIdentities: async () => bound ? withGatewayStore(registry, readHistoricalBedrockIdentities) : undefined,
+      });
+    },
     runProjectsRollup: () => rollupIncompleteProjectZone(sql),
     close: () => raw.close(),
     firstDelayMs: deps.firstDelayMs,

@@ -2464,6 +2464,27 @@ describe("pool-identity live cutoffs, non-ok billable usage, and migration 0057"
     }
   });
 
+  test("console refreshes a rewound day after a recovery or retraction with no inserts", async () => {
+    let tick = 0;
+    const refreshed: number[] = [];
+    const loop = new ConsoleHistoricalIngestLoop({
+      runBatch: async () => ({
+        filesProcessed: 0, eventsInserted: 0, historyEventsInserted: 0,
+        projectRowsRecovered: tick === 2 ? 1 : 0,
+        minInsertedTs: tick === 2 || tick === 4 ? "2026-09-10T12:00:00Z" : null,
+        skipped: false, behind: false,
+      }),
+      runProjectsRollup: async () => { refreshed.push(tick); return undefined; },
+      idleMs: 60_000,
+    });
+    try {
+      for (; tick < 6; tick++) await loop.tick();
+      expect(refreshed).toEqual([0, 2, 4]);
+    } finally {
+      await loop.stop();
+    }
+  });
+
   test("ConsoleHistoricalIngestLoop runs projects rollup immediately after history reconcile and stays on catch-up until complete", async () => {
     let rollupCalls = 0;
     const infos: string[] = [];
