@@ -318,10 +318,17 @@ export function startConsoleHistoricalIngestFromEnv(
   const registry: GatewayRegistryDeps = { strictReads: true };
   if (consoleHaEnabled(env)) registry.storeSettings = () => consoleStoreSettings(env);
   // Read again every batch until the mode is "gateway": a failed first read must not stay standalone.
-  let mode: ConsoleArchiveMode = "unknown";
+  let mode: ConsoleArchiveMode | undefined;
+  const warn = deps.warn ?? ((line: string) => console.warn(line));
   const loop = new ConsoleHistoricalIngestLoop({
     runBatch: async () => {
-      if (mode !== "gateway") mode = await resolveConsoleArchiveMode(sql, registry);
+      if (mode !== "gateway") {
+        const next = await resolveConsoleArchiveMode(sql, registry);
+        if (next === "unknown" && mode !== "unknown") {
+          warn("historical-ingest: cannot read gateway settings. Native Claude imports will wait until the settings are available.");
+        }
+        mode = next;
+      }
       const current = mode;
       return ingestHistoricalUsageBatch(sql, {
         archive, sessionsArchive, maxFiles,
@@ -339,7 +346,7 @@ export function startConsoleHistoricalIngestFromEnv(
     catchUpMs: deps.catchUpMs,
     idleMs: deps.idleMs,
     info,
-    warn: deps.warn,
+    warn,
   });
   loop.start();
   return loop;

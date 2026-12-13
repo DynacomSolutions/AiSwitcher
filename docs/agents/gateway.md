@@ -3117,7 +3117,8 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   and still needs the registry to agree. Unproven files record `native_unproven` (retried after a day).
   When the registry is unavailable, native files wait without a checkpoint and consume no import slots.
   Other files can proceed. Host reconciliation waits for pending native files so it does not count missing events in the residual.
-  If the console cannot read its settings, it retries before it permits path-only import in standalone mode.
+  If the console cannot read its settings, it warns once per outage and retries.
+  It permits path-only import only when a read succeeds and finds no gateway settings.
   Check each generation and copy against the stored identity, pool, registry, explicit path and previous import account.
   A checkpoint can disprove ownership. A generic storage folder cannot prove or disprove it.
   Unavailable registry: project recovery and the project rollup write nothing and keep their cursor, so no label is retracted and no day is

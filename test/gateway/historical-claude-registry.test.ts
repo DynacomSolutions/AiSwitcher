@@ -146,6 +146,15 @@ describe("console archive registry", () => {
       expect((await resolveClaudeRegistry(sql)).kind).not.toBe("none");
     });
 
+    test("complete environment settings survive an unreadable file, incomplete settings still defer", async () => {
+      const sql = (() => { throw new Error("unexpected database operation"); }) as unknown as SQL;
+      process.env.AIS_GATEWAY_ADMIN_URL = "https://gateway.example.test";
+      process.env.AIS_GATEWAY_ADMIN_TOKEN = "SYNTHETIC_FIXTURE-admin-token";
+      expect(await resolveConsoleArchiveMode(sql, { secretsPath: dir })).toBe("unknown");
+      process.env.AIS_GATEWAY_STORE_KEY = Buffer.alloc(32, 7).toString("base64");
+      expect(await resolveConsoleArchiveMode(sql, { secretsPath: dir })).toBe("gateway");
+    });
+
     test("a half-written key fails closed and a read error never counts as standalone", async () => {
       const sql = (() => { throw new Error("unexpected database operation"); }) as unknown as SQL;
       const broken = join(dir, "broken");

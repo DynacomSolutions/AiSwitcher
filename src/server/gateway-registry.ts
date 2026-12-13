@@ -118,7 +118,14 @@ async function storeConfig(deps: GatewayRegistryDeps, strict = false): Promise<S
 export async function gatewayModeActive(deps: GatewayRegistryDeps = {}, strict = false): Promise<boolean> {
   if (deps.enabled === false) return false;
   if (deps.store) return true;
-  return (await storeConfig(deps, strict)) !== undefined;
+  try {
+    return (await storeConfig(deps, strict)) !== undefined;
+  } catch (error) {
+    // The normal store reader can still validate a complete environment when the settings file is unreadable.
+    // Only a positive result is safe here. A failed retry cannot establish standalone mode.
+    if (strict && !deps.storeSettings && await storeConfig(deps)) return true;
+    throw error;
+  }
 }
 
 /** Opens the store of gateway mode. 503 when it is not configured: a caller that checked the mode first never sees that. */
