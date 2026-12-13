@@ -30,6 +30,28 @@ test("Claude diagnostics count each verified format once without treating opaque
   expect(mixed.decodable).toBe(true);
 });
 
+test("a Claude account named subagents cannot supply the parent session", () => {
+  const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
+  for (const prefix of ["subagents/projects", "subagents.projects"]) {
+    for (const tail of ["parent/subagents/agent-x.jsonl", "agent-x.jsonl"]) {
+      const path = `claude/${prefix}/${key}/${tail}`;
+      const ref = classifyTranscript(path)!;
+      expect(ref.sessionId).toBe(tail.startsWith("parent/") ? "parent/x" : "agent-x");
+      for (const boundary of [0, 1, 2, path.split("/").indexOf(key), path.split("/").indexOf(key) + 1]) {
+        const parts = path.split("/");
+        const root = ["/archive", ...parts.slice(0, boundary)].join("/");
+        const relPath = parts.slice(boundary).join("/");
+        for (const separator of ["/", "\\"]) {
+          const place = { kind: "claude", root: root.replaceAll("/", separator), relPath: relPath.replaceAll("/", separator) };
+          expect(verifiedSessionFolder(place, ref.identity, "claude/x")).toBe("_");
+          expect(verifiedSessionFolder(place, "acct-b", ref.sessionId)).toBe("_");
+          expect(verifiedSessionFolder(place, ref.identity, ref.sessionId)).toBe(key);
+        }
+      }
+    }
+  }
+});
+
 test("a relative Claude path cannot replace an archive root's project folder", () => {
   const key = encodeURIComponent("/srv/repositories/acme-org/acme-app");
   const other = encodeURIComponent("/srv/repositories/acme-org/acme-tools");

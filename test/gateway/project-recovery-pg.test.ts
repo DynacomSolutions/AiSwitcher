@@ -197,6 +197,29 @@ if (!url && process.env.CI && !optOut) {
       }
     });
 
+    test("synthetic Claude paths under an account named subagents prove only the matching parent", async () => {
+      const d = await open();
+      await reset(d);
+      const identity = "subagents";
+      const ts = "2026-06-02T10:00:00Z";
+      const path = `claude/subagents/projects/${encodeURIComponent(repo())}/parent-fixture/subagents/agent-a1.jsonl`;
+      for (const session of ["parent-fixture/a1", "claude/a1"]) {
+        await addSession(d, { ref: session, identity });
+        await addRow(d, { ts, session, identity, cost: 7, tokens: 31 });
+        await d`INSERT INTO ais_session_path (file_id, node, root, rel_path, origin)
+          SELECT id, 'node-fixture', ${session.startsWith("claude/") ? "/archive/b" : "/archive/a"}, ${path}, 'fixture'
+          FROM ais_session_file WHERE session_ref = ${session}`;
+      }
+      const copies = () => d`SELECT * FROM ais_session_path ORDER BY file_id`;
+      const before = [...await copies()];
+      const amounts = await totals(d);
+      expect((await catchUp(d)).rowsRecovered).toBe(1);
+      expect(await projectOf(d, "parent-fixture/a1", identity)).toEqual([LABEL]);
+      expect(await projectOf(d, "claude/a1", identity)).toEqual([null]);
+      expect(await totals(d)).toEqual(amounts);
+      expect([...await copies()]).toEqual(before);
+    });
+
     test("recovers a Claude subagent from its primary archive path with an alternate path present", async () => {
       const d = await open();
       await reset(d);

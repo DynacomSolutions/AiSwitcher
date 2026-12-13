@@ -1936,6 +1936,8 @@ export function verifiedSessionFolder(place: SessionFilePlace, identity: string,
     if (!parts || claudeRefsFromPath(parts[2]!).sessionRef !== session) return "_";
     return deriveSessionProjectKey(place.kind, parts[2], native.dir + "/projects/" + parts[1]);
   }
-  if (claudeRefsFromPath(path).sessionRef !== session) return "_";
+  // The account itself can be named "subagents". The shipper parses only the tail after the project key.
+  const ref = path.startsWith("claude/") ? classifyTranscript(path) : splitClaudeRef(place.root, path);
+  if ((ref?.sessionId ?? claudeRefsFromPath(path).sessionRef) !== session) return "_";
   return deriveSessionProjectKey(place.kind, path, place.root, previewNested);
 }

@@ -3100,6 +3100,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   The archive lookup reads missing session keys once per range. It checks files, copy paths and transcripts separately against those keys.
   When a Claude shipper root includes the project folder, validate the file relative to that folder.
   A second project path cannot replace it. Keep the usage without folder evidence.
+  For shipper paths, read the session reference after the project key. An account named `subagents` cannot identify a parent session.
   Session import version 5, recovery version 6 and the daily report share `verifiedSessionFolder` for Claude.
 - *Native Claude roots (recovery version 9).* A root of the form `<home>/.claude/identities/<dir>` names a folder, not an account. Only the
   stored Claude registry (`.claude/identities.json` in the home store, read by `src/gateway/historical-claude-registry.ts`) proves it.
