@@ -130,7 +130,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     SELECT * FROM jsonb_to_recordset($2::text::jsonb) AS g(day date, provider text, identity text, client text,
       had_blank boolean, lost_project text, blank_requests numeric, blank_tokens numeric, change_usd numeric)
   ), losses AS MATERIALIZED (
-    SELECT c.day, c.provider, c.identity, c.client, c.lost_project AS project, d.app, d.model, d.est_cost_usd::numeric AS cost,
+    SELECT c.day, c.provider, c.identity, c.client, c.lost_project AS project, d.app, d.model, d.est_cost_usd::numeric AS cost, d.est_cost_usd AS cost_f8,
            d.requests, d.input_tokens, d.output_tokens, d.cache_read_tokens, d.cache_write_tokens, d.unpriced_requests
     FROM retained c
     JOIN gateway_usage_projects_daily d USING (day, provider, identity, client)
@@ -209,6 +209,30 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
           OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
       GROUP BY u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')
     ) b
+  ), cost_keys AS MATERIALIZED (
+    -- Diagnostic only: keys whose seven counters match except cost. Other groups never reach the replay scan.
+    SELECT l.day, l.provider, l.identity, l.client, l.app, l.model
+    FROM losses l JOIN matched m USING (day, provider, identity, client, app, model)
+    WHERE m.req = l.requests AND m.unpriced = l.unpriced_requests AND m.cost IS DISTINCT FROM l.cost
+      AND (m.inp, m.outp, m.reads, m.writes) = (l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_write_tokens)
+  ), cost_replay AS MATERIALIZED (
+    -- One flat float8 SUM over the same active billable raw blank requests, never a sum of session subtotals.
+    -- PostgreSQL may add float8 values in another order than the rollup did, so equality here is a hint, not proof.
+    SELECT w.day, w.app, b.*
+    FROM (SELECT DISTINCT day, app FROM cost_keys) w
+    CROSS JOIN LATERAL (
+      SELECT u.provider, u.identity, coalesce(u.client, '') AS client, coalesce(u.model, '') AS model,
+             coalesce(sum(u.est_cost_usd), 0) AS cost
+      FROM gateway_usage u
+      WHERE u.app = w.app AND u.ts >= w.day::timestamp AT TIME ZONE $1
+        AND u.ts < (w.day + 1)::timestamp AT TIME ZONE $1
+        AND ((w.day, u.app, u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')) IN
+          (SELECT day, app, provider, identity, client, model FROM cost_keys)) IS TRUE
+        AND u.historical_active AND u.historical_key IS NULL AND (${storedProject("u.project")}) IS NULL
+        AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
+          OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+      GROUP BY u.provider, u.identity, coalesce(u.client, ''), coalesce(u.model, '')
+    ) b
   ), traced AS MATERIALIZED (
     -- Only live evidence counts on both ledger probes. Imported rows in daily totals or float summation
     -- differences can leave a group unexplained. Never round a difference into a match.
@@ -240,10 +264,13 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       WHEN bool_or(m.unpriced IS DISTINCT FROM l.unpriced_requests) THEN 'unpriced_counts'
       WHEN bool_or((m.inp, m.outp, m.reads, m.writes) IS DISTINCT FROM
         (l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_write_tokens)) THEN 'token_counts'
-      WHEN bool_or(m.cost IS DISTINCT FROM l.cost) THEN 'cost'
+      WHEN bool_or(m.cost IS DISTINCT FROM l.cost) THEN CASE
+        WHEN bool_and(m.cost IS NOT DISTINCT FROM l.cost OR coalesce(f.cost = l.cost_f8, false))
+        THEN 'cost_float_replay' ELSE 'cost' END
     END AS mismatch
     FROM losses l LEFT JOIN matched m USING (day, provider, identity, client, app, model)
     LEFT JOIN traced t USING (day, provider, identity, client, app, model)
+    LEFT JOIN cost_replay f USING (day, provider, identity, client, app, model)
     GROUP BY l.day, l.provider, l.identity, l.client
   ), checked AS MATERIALIZED (
     SELECT c.*, CASE WHEN g.day IS NULL THEN 'prior_blank' ELSE g.mismatch END AS mismatch

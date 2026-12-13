@@ -1593,7 +1593,11 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   All seven counters must balance exactly on active billable rows: requests, unpriced, four tokens and cost. Then `extra_live_requests_offset` replaces `extra_live_requests`.
   Any other result stays `extra_live_requests`. Neither value makes a group eligible, names a project or states a cause.
   Opposing differences across apps or models give `mixed_request_counts`. Equal counts with different unpriced counts give `unpriced_counts`.
-  Other failures include `no_live_candidates`, `token_counts` and `cost`. Unrelated apps and models cannot offset a difference.
+  Other failures include `no_live_candidates`, `token_counts` and `cost`.
+  For cost differences, the preview sums the original active, billable blank requests directly with PostgreSQL `float8`.
+  It compares each day, provider, account, client, app and model separately, without rounding or tolerance.
+  If every disputed sum equals the daily value, the preview reports `cost_float_replay`. Otherwise it reports `cost`.
+  PostgreSQL can change the addition order. Both results stay unmatched and neither identifies a project.
   Sum all rows for each provider and reason. Counts and costs describe the retained movement, including when live counters differ.
   For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
   The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.

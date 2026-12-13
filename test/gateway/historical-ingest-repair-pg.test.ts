@@ -362,6 +362,43 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  test("retained preview splits cost mismatches that match a flat float8 sum", async () => {
+    await withIngestTables(async db => {
+      // u: two sessions and two models; the daily float8 equals a flat float8 SUM, but the numeric sum of
+      // per-session subtotals differs. v: the daily cost really differs. w: one model replays, one does not.
+      await db.unsafe(`
+        INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, app, model, requests, input_tokens, est_cost_usd)
+        VALUES ('UTC','2026-09-10','claude','u','cli','fixture/one','fixture','',2,20,(1.0::float8 + 1e-16::float8)),
+               ('UTC','2026-09-10','claude','u','cli','fixture/one','fixture','other',1,10,0.3),
+               ('UTC','2026-09-10','claude','v','cli','fixture/one','fixture','',2,20,5),
+               ('UTC','2026-09-10','claude','w','cli','fixture/one','fixture','',2,20,(1.0::float8 + 1e-16::float8)),
+               ('UTC','2026-09-10','claude','w','cli','fixture/one','fixture','other',1,10,7)`);
+      await db`UPDATE gateway_usage_projects_daily SET project = ''`;
+      await db.unsafe(`
+        INSERT INTO gateway_usage (ts, provider, identity, client, app, model, session_key, input_tokens, output_tokens,
+          cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed)
+        SELECT ts::timestamptz, 'claude', account, 'cli', 'fixture', model, session, 10, 0, 0, 0, cost, 'ok', 200, 1, false
+        FROM (VALUES
+          ('2026-09-10T01:00Z','u','','s1',1.0::float8),('2026-09-10T02:00Z','u','','s2',1e-16::float8),
+          ('2026-09-10T03:00Z','u','other','s2',0.3::float8),
+          ('2026-09-10T01:00Z','v','','s1',2.0::float8),('2026-09-10T02:00Z','v','','s2',2.5::float8),
+          ('2026-09-10T01:00Z','w','','s1',1.0::float8),('2026-09-10T03:00Z','w','','s3',1e-16::float8),
+          ('2026-09-10T02:00Z','w','other','s1',6.0::float8)
+        ) AS events(ts,account,model,session,cost)`);
+      await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC','2026-09-11',true)`;
+      const before = await db`SELECT * FROM gateway_usage ORDER BY ts, identity, model`;
+      const rows = (await readRetainedSessionPreview(db))!.rows;
+      expect(rows).toEqual([
+        { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 5, tokens: 50, estCostUsd: 13 },
+        { provider: "claude", reason: "unmatched_balance", mismatch: "cost_float_replay", requests: 3, tokens: 30, estCostUsd: 1.3 },
+      ]);
+      // Conservation: the split rows still add up to the retained movement of the three groups.
+      expect(rows.reduce((n, r) => n + r.requests, 0)).toBe(8);
+      expect(rows.reduce((n, r) => n + r.estCostUsd, 0)).toBeCloseTo(14.3, 9);
+      expect(await db`SELECT * FROM gateway_usage ORDER BY ts, identity, model`).toEqual(before);
+    });
+  });
+
   const bedrockDay = "2026-10-09";
   const historyIdentity = "legacy-fixture";
   const archiveAlias = "archive-fixture";
