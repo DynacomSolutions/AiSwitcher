@@ -325,8 +325,39 @@ describe("item 4: attribution diagnostics", () => {
     const publication = (await readProjectsDiagnostics(sql)).historyPublication;
     expect(publication?.coverage).toEqual({ activeRows: 4, uncoveredRows: 3, uncoveredAccounts: 2, snapshotZones: 1,
       gaps: ["account", "day", "model"].map(reason => ({ provider: "bedrock", reason, rows: 1 })),
-      bedrockEvidence: { pricedAccountDays: 1, matchedAccountDays: 1, unverifiedModelDays: 0 } });
+      bedrockEvidence: { pricedAccountDays: 1, matchedAccountDays: 1, unverifiedModelDays: 0, partiallyMatchedAccountDays: 0,
+        unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } } });
     expect(JSON.stringify(publication)).not.toContain("fixture-");
+    expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
+  });
+
+  test("paused Bedrock diagnostics explain each unmatched account day without lending another day's tokens", async () => {
+    const generation = "2026-09-15T00:00:00Z";
+    const day = "2026-09-09";
+    const project = "fixture-org/widget";
+    const { sql, texts } = mockSql(text => {
+      if (text.includes("SELECT paused")) return [{ paused: true }];
+      if (text.includes("SELECT h.source, h.generation")) return ["missing", "blank", "mismatch", "partial", "boundary", "cost-only"].map(identity => ({
+        source: "host-snapshot-daily", provider: "bedrock", identity, generation, imported_at: generation,
+        input_tokens: identity === "cost-only" ? 0 : 100, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, est_cost_usd: 5,
+        day, zone: "Asia/Bangkok", model: "model-a",
+      }));
+      if (text.includes("SELECT identity, to_char(ts AT TIME ZONE")) return [
+        { identity: "missing", day: "2026-09-10", project, tokens: 100 },
+        { identity: "foreign", day, project, tokens: 100 },
+        { identity: "blank", day, project: "", tokens: 100 },
+        { identity: "mismatch", day, project, tokens: 94 },
+        { identity: "partial", day, project, tokens: 70 },
+        { identity: "partial", day, project: "", tokens: 30 },
+        { identity: "boundary", day, project, tokens: 95 },
+      ];
+      return [];
+    });
+    const result = (await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence;
+    expect(result).toEqual({
+      pricedAccountDays: 6, matchedAccountDays: 2, unverifiedModelDays: 0, partiallyMatchedAccountDays: 1,
+      unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 1, noCodexTokens: 1, noProject: 1, tokenMismatch: 1, noPricedShare: 0 },
+    });
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
   });
 
@@ -348,7 +379,8 @@ describe("item 4: attribution diagnostics", () => {
       return [];
     });
     expect((await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence)
-      .toEqual({ pricedAccountDays: 2, matchedAccountDays: 1, unverifiedModelDays: 1 });
+      .toEqual({ pricedAccountDays: 2, matchedAccountDays: 1, unverifiedModelDays: 1, partiallyMatchedAccountDays: 0,
+        unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 1, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } });
   });
 
   test("a token day outside one model span cannot corroborate the combined Bedrock account day", async () => {
@@ -369,7 +401,8 @@ describe("item 4: attribution diagnostics", () => {
       return [];
     });
     expect((await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence)
-      .toEqual({ pricedAccountDays: 1, matchedAccountDays: 0, unverifiedModelDays: 1 });
+      .toEqual({ pricedAccountDays: 1, matchedAccountDays: 0, unverifiedModelDays: 1, partiallyMatchedAccountDays: 0,
+        unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 1, noPricedShare: 0 } });
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
   });
 

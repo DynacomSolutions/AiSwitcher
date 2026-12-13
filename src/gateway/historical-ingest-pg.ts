@@ -9,6 +9,8 @@ export { storedProjectLabel } from "./project-recovery.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
+  bedrockDayRejection,
+  indexBedrockProjectDays,
   canonicalGatewayProvider,
   createHistoricalTranscriptExtractor,
   extractHistoricalHistoryEvents,
@@ -676,23 +678,40 @@ async function pausedCoverage(tx: SQL) {
     .map(row => JSON.stringify([row.identity, row.day])));
   const projected = extractHistoricalHistoryEvents(bedrock, new Map(), { unpricedProjectDays });
   const coversModelDay = snapshotModelDayCheck(bedrock);
-  const accountDays = new Set<string>();
+  const direct = indexBedrockProjectDays(unpricedProjectDays);
+  const accountDays = new Map<string, { identity: string; day: string }>();
+  const totals = new Map<string, number>();
+  const blankCost = new Set<string>();
   const withEvidence = new Set<string>();
   const unverified = new Set<string>();
   for (const event of projected) {
     const day = event.ts.slice(0, 10);
     const key = JSON.stringify([event.identity, day]);
+    totals.set(key, (totals.get(key) ?? 0) + event.inputTokens + event.outputTokens);
     const modelDay = event.historicalKey.startsWith("hh:models:");
     // The splitter compares the whole account day. Even an unpriced fallback can change its token match.
     if (modelDay && (!weightedDays.has(key) || !coversModelDay(event.provider, event.identity, event.model, day))) {
       unverified.add(key);
     }
     if (!(Number(event.estCostUsd) > 0) || (modelDay && !weightedDays.has(key))) continue;
-    accountDays.add(key);
+    accountDays.set(key, { identity: event.identity, day });
     if (event.project) withEvidence.add(key);
+    else blankCost.add(key);
   }
   for (const key of unverified) withEvidence.delete(key);
+  const unmatchedAccountDays = { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 };
+  let partiallyMatchedAccountDays = 0;
+  for (const [key, { identity, day }] of accountDays) {
+    if (withEvidence.has(key)) {
+      if (blankCost.has(key)) partiallyMatchedAccountDays++;
+      continue;
+    }
+    const reason = unverified.has(key) ? "unverifiedModel" :
+      bedrockDayRejection(totals.get(key) ?? 0, direct.get(day)?.get(identity)) ?? "noPricedShare";
+    unmatchedAccountDays[reason]++;
+  }
   return { ...coverage, bedrockEvidence: {
+    unmatchedAccountDays, partiallyMatchedAccountDays,
     pricedAccountDays: accountDays.size, matchedAccountDays: withEvidence.size, unverifiedModelDays: unverified.size,
   } };
 }

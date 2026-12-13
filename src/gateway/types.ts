@@ -493,7 +493,11 @@ export interface ProjectsDiagnostics {
       uncoveredAccounts: number;
       gaps?: Array<{ provider: string; reason: string; rows: number }>;
       snapshotZones: number;
-      bedrockEvidence: { pricedAccountDays: number; matchedAccountDays: number; unverifiedModelDays: number } | null;
+      bedrockEvidence: {
+        pricedAccountDays: number; matchedAccountDays: number; unverifiedModelDays: number;
+        partiallyMatchedAccountDays: number;
+        unmatchedAccountDays: Record<"unverifiedModel" | "noHostTokens" | "noCodexTokens" | "noProject" | "tokenMismatch" | "noPricedShare", number>;
+      } | null;
     };
   } | null;
   /** Top 20 (provider, model) pairs of ledger rows with tokens and no cost (`est_cost_usd IS NULL`): the models still to price. */

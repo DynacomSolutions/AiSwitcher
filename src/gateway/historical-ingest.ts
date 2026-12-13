@@ -1645,18 +1645,8 @@ function bedrockIdentityOwners(registry: readonly BedrockIdentityNames[]): Map<s
   return owners;
 }
 
-/**
- * Exact identity evidence has priority. A registered alias can match only when one history identity and one
- * evidence identity remain for that account and day. A token match alone cannot prove an identity.
- */
-export function splitBedrockHistoryByProject(
-  events: HistoricalUsageEvent[],
-  evidence: readonly UnpricedProjectDayTotal[],
-  registry: readonly BedrockIdentityNames[] = [],
-  /** `provider\0identity\0day` account days that carry a fallback model date. Project evidence of such a day is never applied. */
-  unsupportedAccountDays: ReadonlySet<string> = new Set(),
-): HistoricalUsageEvent[] {
-  if (evidence.length === 0) return events;
+/** Preserve the blank share when comparing an entire account day. */
+export function indexBedrockProjectDays(evidence: readonly UnpricedProjectDayTotal[]) {
   // day -> identity -> project -> tokens
   const byDay = new Map<string, Map<string, Map<string, number>>>();
   for (const row of evidence) {
@@ -1669,6 +1659,33 @@ export function splitBedrockHistoryByProject(
     days.set(row.identity, projects);
     byDay.set(row.day, days);
   }
+  return byDay;
+}
+
+/** The paused preview and the publisher must apply the same token test. */
+export function bedrockDayRejection(dayTokens: number, projects: ReadonlyMap<string, number> | undefined) {
+  if (dayTokens <= 0) return "noHostTokens";
+  if (!projects || projects.size === 0) return "noCodexTokens";
+  if (projects.size === 1 && projects.has("")) return "noProject";
+  let candidateTokens = 0;
+  for (const tokens of projects.values()) candidateTokens += tokens;
+  if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) > BEDROCK_SPLIT_TOKEN_TOLERANCE) return "tokenMismatch";
+  return null;
+}
+
+/**
+ * Exact identity evidence has priority. A registered alias can match only when one history identity and one
+ * evidence identity remain for that account and day. A token match alone cannot prove an identity.
+ */
+export function splitBedrockHistoryByProject(
+  events: HistoricalUsageEvent[],
+  evidence: readonly UnpricedProjectDayTotal[],
+  registry: readonly BedrockIdentityNames[] = [],
+  /** `provider\0identity\0day` account days that carry a fallback model date. Project evidence of such a day is never applied. */
+  unsupportedAccountDays: ReadonlySet<string> = new Set(),
+): HistoricalUsageEvent[] {
+  if (evidence.length === 0) return events;
+  const byDay = indexBedrockProjectDays(evidence);
   if (byDay.size === 0) return events;
 
   const groups = new Map<string, HistoricalUsageEvent[]>();
@@ -1705,10 +1722,7 @@ export function splitBedrockHistoryByProject(
       const aliases = [...evidenceForDay].filter(([candidate]) => owners.get(candidate) === owner);
       if (aliases.length === 1) projects = aliases[0]![1];
     }
-    if (!projects || (projects.size === 1 && projects.has(""))) continue;
-    let candidateTokens = 0;
-    for (const tokens of projects.values()) candidateTokens += tokens;
-    if (Math.abs(candidateTokens - dayTokens) / Math.max(candidateTokens, dayTokens) > BEDROCK_SPLIT_TOKEN_TOLERANCE) continue;
+    if (!projects || bedrockDayRejection(dayTokens, projects)) continue;
 
     const shares = [...projects].sort((a, b) => a[0].localeCompare(b[0]));
     const weights = shares.map(([, tokens]) => tokens);

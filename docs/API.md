@@ -1583,6 +1583,11 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   During a pause, `coverage` reports active historical snapshot rows, uncovered rows and accounts, and the number of snapshot time zones.
   `coverage.gaps` groups uncovered rows by provider and reason. Reasons include account, key, suffix, day, model and modelSpan.
   With one zone, `coverage.bedrockEvidence` counts priced Bedrock account days and those with a matching direct Codex project split.
+  `partiallyMatchedAccountDays` counts matched days that retain a positive blank cost share.
+  The counts in `unmatchedAccountDays` plus `matchedAccountDays` equal `pricedAccountDays`.
+  Each unmatched day has one reason, in order of precedence.
+  The preview checks model dates, host tokens, direct Codex tokens, valid project names and the 5% token tolerance.
+  `noPricedShare` means these checks passed but no named project received a positive cost.
   `unverifiedModelDays` counts account days with a model outside its stored date range or without a stored token day.
   This count can include fallback dates outside the priced day count. A single such model prevents a match for the entire account day.
   The comparison excludes registry aliases, live cutoffs and transcript debits. It cannot authorise publication.
