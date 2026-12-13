@@ -1598,6 +1598,11 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   It compares each day, provider, account, client, app and model separately, without rounding or tolerance.
   If every disputed sum equals the daily value, the preview reports `cost_float_replay`. Otherwise it reports `cost`.
   PostgreSQL can change the addition order. Both results stay unmatched and neither identifies a project.
+  Only `cost` and `cost_float_replay` rows include `costDifference`. Older gateways omit this field.
+  For each day, provider, account, client, app and model, the preview subtracts the daily cost from the sum of raw request costs.
+  `disputedKeys` counts combinations with a nonzero difference. The three USD amounts are decimal strings that preserve PostgreSQL numeric precision.
+  `signedUsd` sums the differences. `absoluteUsd` sums their magnitudes so opposite differences cannot cancel. `maxAbsoluteUsd` gives the largest magnitude.
+  These differences do not change reported spend or eligibility.
   Sum all rows for each provider and reason. Counts and costs describe the retained movement, including when live counters differ.
   For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
   The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.

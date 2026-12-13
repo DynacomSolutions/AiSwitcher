@@ -440,7 +440,17 @@ export interface ProjectRecoveryDiagnostics {
 /** Read-only counts that show where unattributed usage comes from. Never holds a secret or a project name. */
 export interface RetainedSessionPreview {
   zone: string;
-  rows: Array<{ provider: string; reason: string; requests: number; tokens: number; estCostUsd: number }>;
+  rows: Array<{
+    provider: string; reason: string;
+    /** Set on `unmatched_balance` rows: why the group stays unmatched. */
+    mismatch?: string;
+    requests: number; tokens: number; estCostUsd: number;
+    /**
+     * Only on `cost` and `cost_float_replay` rows. Per disputed key (day, provider, account, client, app, model): matched raw numeric
+     * minus daily numeric, as exact decimal strings. Signed sum, sum of absolute values and the largest absolute value, in USD.
+     */
+    costDifference?: { disputedKeys: number; signedUsd: string; absoluteUsd: string; maxAbsoluteUsd: string };
+  }>;
 }
 
 export interface ProjectsDiagnostics {

@@ -290,7 +290,8 @@ if (!url && process.env.CI && !optOut) {
           { provider: "claude", reason: "no_session", requests: 1, tokens: 10, estCostUsd: 4 },
           { provider: "claude", reason: "same_session", requests: 2, tokens: 10, estCostUsd: 1 },
           { provider: "claude", reason: "unconfirmed", requests: 1, tokens: 10, estCostUsd: 2 },
-          { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 1, tokens: 10, estCostUsd: 6 },
+          { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 1, tokens: 10, estCostUsd: 6,
+            costDifference: { disputedKeys: 1, signedUsd: "-1", absoluteUsd: "1", maxAbsoluteUsd: "1" } },
           { provider: "claude", reason: "unmatched_balance", mismatch: "extra_live_requests", requests: 1, tokens: 10, estCostUsd: 15 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "fewer_live_requests", requests: 2, tokens: 10, estCostUsd: 8 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "historical_import", requests: 1, tokens: 10, estCostUsd: 12 },
@@ -366,13 +367,16 @@ if (!url && process.env.CI && !optOut) {
     await withIngestTables(async db => {
       // u: two sessions and two models; the daily float8 equals a flat float8 SUM, but the numeric sum of
       // per-session subtotals differs. v: the daily cost really differs. w: one model replays, one does not.
+      // x: two models differ by +1 and -1 in opposite directions, so the signed sum cancels and the absolute sum must not.
       await db.unsafe(`
         INSERT INTO gateway_usage_projects_daily (zone, day, provider, identity, client, project, app, model, requests, input_tokens, est_cost_usd)
         VALUES ('UTC','2026-09-10','claude','u','cli','fixture/one','fixture','',2,20,(1.0::float8 + 1e-16::float8)),
                ('UTC','2026-09-10','claude','u','cli','fixture/one','fixture','other',1,10,0.3),
                ('UTC','2026-09-10','claude','v','cli','fixture/one','fixture','',2,20,5),
                ('UTC','2026-09-10','claude','w','cli','fixture/one','fixture','',2,20,(1.0::float8 + 1e-16::float8)),
-               ('UTC','2026-09-10','claude','w','cli','fixture/one','fixture','other',1,10,7)`);
+               ('UTC','2026-09-10','claude','w','cli','fixture/one','fixture','other',1,10,7),
+               ('UTC','2026-09-10','claude','x','cli','fixture/one','fixture','',2,20,2),
+               ('UTC','2026-09-10','claude','x','cli','fixture/one','fixture','other',1,10,2)`);
       await db`UPDATE gateway_usage_projects_daily SET project = ''`;
       await db.unsafe(`
         INSERT INTO gateway_usage (ts, provider, identity, client, app, model, session_key, input_tokens, output_tokens,
@@ -383,18 +387,24 @@ if (!url && process.env.CI && !optOut) {
           ('2026-09-10T03:00Z','u','other','s2',0.3::float8),
           ('2026-09-10T01:00Z','v','','s1',2.0::float8),('2026-09-10T02:00Z','v','','s2',2.5::float8),
           ('2026-09-10T01:00Z','w','','s1',1.0::float8),('2026-09-10T03:00Z','w','','s3',1e-16::float8),
-          ('2026-09-10T02:00Z','w','other','s1',6.0::float8)
+          ('2026-09-10T02:00Z','w','other','s1',6.0::float8),
+          ('2026-09-10T01:00Z','x','','s1',1.5::float8),('2026-09-10T02:00Z','x','','s2',1.5::float8),
+          ('2026-09-10T03:00Z','x','other','s1',1.0::float8)
         ) AS events(ts,account,model,session,cost)`);
       await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC','2026-09-11',true)`;
       const before = await db`SELECT * FROM gateway_usage ORDER BY ts, identity, model`;
       const rows = (await readRetainedSessionPreview(db))!.rows;
       expect(rows).toEqual([
-        { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 5, tokens: 50, estCostUsd: 13 },
-        { provider: "claude", reason: "unmatched_balance", mismatch: "cost_float_replay", requests: 3, tokens: 30, estCostUsd: 1.3 },
+        { provider: "claude", reason: "unmatched_balance", mismatch: "cost", requests: 8, tokens: 80, estCostUsd: 17,
+          // v: -0.5. w: +1e-16 and -1. x: +1 and -1. Matched raw numeric minus daily numeric, per key.
+          costDifference: { disputedKeys: 5, signedUsd: "-1.4999999999999999", absoluteUsd: "3.5000000000000001", maxAbsoluteUsd: "1" } },
+        // u: one tiny genuine numeric difference that an epsilon or a float round trip would hide.
+        { provider: "claude", reason: "unmatched_balance", mismatch: "cost_float_replay", requests: 3, tokens: 30, estCostUsd: 1.3,
+          costDifference: { disputedKeys: 1, signedUsd: "0.0000000000000001", absoluteUsd: "0.0000000000000001", maxAbsoluteUsd: "0.0000000000000001" } },
       ]);
-      // Conservation: the split rows still add up to the retained movement of the three groups.
-      expect(rows.reduce((n, r) => n + r.requests, 0)).toBe(8);
-      expect(rows.reduce((n, r) => n + r.estCostUsd, 0)).toBeCloseTo(14.3, 9);
+      // Conservation: the split rows still add up to the retained movement of all four groups.
+      expect(rows.reduce((n, r) => n + r.requests, 0)).toBe(11);
+      expect(rows.reduce((n, r) => n + r.estCostUsd, 0)).toBeCloseTo(18.3, 9);
       expect(await db`SELECT * FROM gateway_usage ORDER BY ts, identity, model`).toEqual(before);
     });
   });

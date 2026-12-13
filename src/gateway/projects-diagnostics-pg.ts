@@ -267,13 +267,20 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
       WHEN bool_or(m.cost IS DISTINCT FROM l.cost) THEN CASE
         WHEN bool_and(m.cost IS NOT DISTINCT FROM l.cost OR coalesce(f.cost = l.cost_f8, false))
         THEN 'cost_float_replay' ELSE 'cost' END
-    END AS mismatch
+    END AS mismatch,
+    -- Per key (day, provider, account, client, app, model), matched raw numeric minus daily numeric. Keep the keys apart
+    -- until the signed, absolute and maximum figures exist, so opposite differences never cancel. Reuses the joined rows.
+    count(*) FILTER (WHERE m.cost IS DISTINCT FROM l.cost) AS diff_keys,
+    coalesce(sum(m.cost - l.cost) FILTER (WHERE m.cost IS DISTINCT FROM l.cost), 0) AS diff_signed,
+    coalesce(sum(abs(m.cost - l.cost)) FILTER (WHERE m.cost IS DISTINCT FROM l.cost), 0) AS diff_abs,
+    coalesce(max(abs(m.cost - l.cost)) FILTER (WHERE m.cost IS DISTINCT FROM l.cost), 0) AS diff_max
     FROM losses l LEFT JOIN matched m USING (day, provider, identity, client, app, model)
     LEFT JOIN traced t USING (day, provider, identity, client, app, model)
     LEFT JOIN cost_replay f USING (day, provider, identity, client, app, model)
     GROUP BY l.day, l.provider, l.identity, l.client
   ), checked AS MATERIALIZED (
-    SELECT c.*, CASE WHEN g.day IS NULL THEN 'prior_blank' ELSE g.mismatch END AS mismatch
+    SELECT c.*, CASE WHEN g.day IS NULL THEN 'prior_blank' ELSE g.mismatch END AS mismatch,
+           g.diff_keys, g.diff_signed, g.diff_abs, g.diff_max
     FROM retained c LEFT JOIN checks g USING (day, provider, identity, client)
   ), eligible AS MATERIALIZED (
     SELECT c.* FROM candidates c JOIN checked g USING (day, provider, identity, client) WHERE g.mismatch IS NULL
@@ -284,13 +291,17 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     GROUP BY provider, identity, client, app, session_key, project
   )
   SELECT provider, 'unmatched_balance' AS reason, mismatch, sum(blank_requests) AS requests,
-         sum(blank_tokens) AS tokens, sum(change_usd)::float8 AS cost, NULL::text AS payload
+         sum(blank_tokens) AS tokens, sum(change_usd)::float8 AS cost, NULL::text AS payload,
+         CASE WHEN mismatch IN ('cost', 'cost_float_replay') THEN sum(diff_keys) END AS diff_keys,
+         CASE WHEN mismatch IN ('cost', 'cost_float_replay') THEN trim_scale(sum(diff_signed))::text END AS diff_signed,
+         CASE WHEN mismatch IN ('cost', 'cost_float_replay') THEN trim_scale(sum(diff_abs))::text END AS diff_abs,
+         CASE WHEN mismatch IN ('cost', 'cost_float_replay') THEN trim_scale(max(diff_max))::text END AS diff_max
   FROM checked WHERE mismatch IS NOT NULL GROUP BY provider, mismatch
   UNION ALL
-  SELECT provider, 'no_session', NULL, sum(req), sum(inp + outp + reads + writes), sum(cost)::float8, NULL
+  SELECT provider, 'no_session', NULL, sum(req), sum(inp + outp + reads + writes), sum(cost)::float8, NULL, NULL, NULL, NULL, NULL
   FROM eligible WHERE nullif(trim(session_key), '') IS NULL GROUP BY provider
   UNION ALL
-  SELECT NULL, NULL, NULL, NULL, NULL, NULL, jsonb_agg(s)::text FROM sessions s HAVING count(*) > 0`,
+  SELECT NULL, NULL, NULL, NULL, NULL, NULL, jsonb_agg(s)::text, NULL, NULL, NULL, NULL FROM sessions s HAVING count(*) > 0`,
   [zone, batch.payload]);
 
   // Only balanced, identified sessions need an all-date search. Do not return partial totals
@@ -329,6 +340,9 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
   return rows.map(r => ({
     provider: String(r.provider), reason: String(r.reason), ...(r.mismatch ? { mismatch: String(r.mismatch) } : {}),
     requests: num(r.requests), tokens: num(r.tokens), estCostUsd: num(r.cost),
+    ...(r.diff_signed == null ? {} : { costDifference: {
+      disputedKeys: num(r.diff_keys), signedUsd: String(r.diff_signed), absoluteUsd: String(r.diff_abs), maxAbsoluteUsd: String(r.diff_max),
+    } }),
   })).sort((a, b) => a.provider.localeCompare(b.provider) || a.reason.localeCompare(b.reason)
     || (a.mismatch ?? "").localeCompare(b.mismatch ?? ""));
 }
