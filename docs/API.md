@@ -1589,6 +1589,9 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   `partiallyMatchedAccountDays` counts matched days that retain a positive blank cost share.
   The counts in `unmatchedAccountDays` plus `matchedAccountDays` equal `pricedAccountDays`.
   Each unmatched day has one reason, in order of precedence.
+  `previewCostUsd.total` includes all positive projected costs, including fallback dates outside the priced day count.
+  It equals `attributed` plus the blank share of partial matches (`partialBlank`) plus all amounts in `unmatched`, grouped by reason.
+  A fallback without a verified token day contributes cost to `unmatched.unverifiedModel`. The preview does not change the live report.
   The preview checks model dates, host tokens, direct Codex tokens, valid project names and the 5% token tolerance.
   `noPricedShare` means these checks passed but no named project received a positive cost.
   `unverifiedModelDays` counts account days with a model outside its stored date range or without a stored token day.

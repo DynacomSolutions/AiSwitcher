@@ -895,10 +895,11 @@ async function pausedCoverage(tx: SQL) {
   });
   const coversModelDay = snapshotModelDayCheck(bedrock);
   const direct = indexBedrockProjectDays(unpricedProjectDays);
-  const accountDays = new Map<string, { identity: string; day: string }>();
+  const accountDays = new Map<string, { identity: string; day: string; named: number; blank: number }>();
   const totals = new Map<string, number>();
-  const blankCost = new Set<string>();
-  const withEvidence = new Set<string>();
+  const unmatchedAccountDays = { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 };
+  const previewCostUsd = { total: 0, attributed: 0, partialBlank: 0, unmatched: { ...unmatchedAccountDays } };
+  let matchedAccountDays = 0;
   for (const event of projected) {
     const day = event.ts.slice(0, 10);
     const key = JSON.stringify([event.identity, day]);
@@ -908,26 +909,36 @@ async function pausedCoverage(tx: SQL) {
     if (modelDay && (!weightedDays.has(key) || !coversModelDay(event.provider, event.identity, event.model, day))) {
       unverified.add(key);
     }
-    if (!(Number(event.estCostUsd) > 0) || (modelDay && !weightedDays.has(key))) continue;
-    accountDays.set(key, { identity: event.identity, day });
-    if (event.project) withEvidence.add(key);
-    else blankCost.add(key);
+    const cost = event.estCostUsd ?? 0;
+    if (!(cost > 0)) continue;
+    previewCostUsd.total += cost;
+    // A fallback has no verified day to count, but its cost still belongs in the preview.
+    if (modelDay && !weightedDays.has(key)) {
+      previewCostUsd.unmatched.unverifiedModel += cost;
+      continue;
+    }
+    const amounts = accountDays.get(key) ?? { identity: event.identity, day, named: 0, blank: 0 };
+    if (event.project) amounts.named += cost;
+    else amounts.blank += cost;
+    accountDays.set(key, amounts);
   }
-  for (const key of unverified) withEvidence.delete(key);
-  const unmatchedAccountDays = { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 };
   let partiallyMatchedAccountDays = 0;
-  for (const [key, { identity, day }] of accountDays) {
-    if (withEvidence.has(key)) {
-      if (blankCost.has(key)) partiallyMatchedAccountDays++;
+  for (const [key, { identity, day, named, blank }] of accountDays) {
+    if (named > 0 && !unverified.has(key)) {
+      matchedAccountDays++;
+      previewCostUsd.attributed += named;
+      previewCostUsd.partialBlank += blank;
+      if (blank > 0) partiallyMatchedAccountDays++;
       continue;
     }
     const reason = unverified.has(key) ? "unverifiedModel" :
       bedrockDayRejection(totals.get(key) ?? 0, direct.get(day)?.get(identity)) ?? "noPricedShare";
     unmatchedAccountDays[reason]++;
+    previewCostUsd.unmatched[reason] += named + blank;
   }
   return { ...coverage, bedrockEvidence: {
-    unmatchedAccountDays, partiallyMatchedAccountDays,
-    pricedAccountDays: accountDays.size, matchedAccountDays: withEvidence.size, unverifiedModelDays: unverified.size,
+    previewCostUsd, unmatchedAccountDays, partiallyMatchedAccountDays,
+    pricedAccountDays: accountDays.size, matchedAccountDays, unverifiedModelDays: unverified.size,
   } };
 }
 

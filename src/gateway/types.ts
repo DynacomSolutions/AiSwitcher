@@ -459,6 +459,8 @@ export interface RetainedSessionPreview {
   }>;
 }
 
+type BedrockRejectionTotals = Record<"unverifiedModel" | "noHostTokens" | "noCodexTokens" | "noProject" | "tokenMismatch" | "noPricedShare", number>;
+
 export interface ProjectsDiagnostics {
   generatedAt: string;
   unattributedByMonthSource: UnattributedBucket[];
@@ -497,7 +499,8 @@ export interface ProjectsDiagnostics {
       bedrockEvidence: {
         pricedAccountDays: number; matchedAccountDays: number; unverifiedModelDays: number;
         partiallyMatchedAccountDays: number;
-        unmatchedAccountDays: Record<"unverifiedModel" | "noHostTokens" | "noCodexTokens" | "noProject" | "tokenMismatch" | "noPricedShare", number>;
+        unmatchedAccountDays: BedrockRejectionTotals;
+        previewCostUsd?: { total: number; attributed: number; partialBlank: number; unmatched: BedrockRejectionTotals };
       } | null;
     };
   } | null;

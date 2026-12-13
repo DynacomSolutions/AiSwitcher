@@ -475,6 +475,32 @@ if (!url && process.env.CI && !optOut) {
     });
   }
 
+  test("the paused Bedrock cost preview conserves partial and unrelated shares without publishing", async () => {
+    await withIngestTables(async db => {
+      const generation = "2026-10-12T00:00:00Z";
+      await addBedrockSnapshot(db, generation);
+      await db`INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
+        VALUES ('host-snapshot-daily', ${generation}, 'bedrock', ${archiveAlias}, ${bedrockDay}, 100, 10, 'UTC')`;
+      await db.begin(async tx => {
+        await authoriseHistoricalWriter(tx);
+        return insertEventsInTx(tx, [codexAliasEvidence(60), codexAliasEvidence(40, null, 1)]);
+      });
+      await db`UPDATE gateway_usage_history_repair_control SET paused = true WHERE id = 1`;
+      const ledger = async () => [...await db`SELECT * FROM gateway_usage ORDER BY historical_key`];
+      const snapshots = async () => [...await db`SELECT * FROM gateway_usage_history ORDER BY identity`];
+      const before = await ledger();
+      const source = await snapshots();
+      const preview = (await readProjectsDiagnostics(db)).historyPublication?.coverage?.bedrockEvidence;
+      expect(preview).toMatchObject({
+        pricedAccountDays: 2, matchedAccountDays: 1, partiallyMatchedAccountDays: 1,
+        previewCostUsd: { total: 15, attributed: 6, partialBlank: 4, unmatched: { noCodexTokens: 5 } },
+      });
+      expect(await ledger()).toEqual(before);
+      expect(await snapshots()).toEqual(source);
+      expect(await watermark(db)).toHaveLength(0);
+    });
+  });
+
   test("Bedrock shares require archive proof for missing Codex references and conserve the blank balance", async () => {
     await withIngestTables(async db => {
       const wrong = "fixture-org/foreign";

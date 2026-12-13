@@ -326,6 +326,8 @@ describe("item 4: attribution diagnostics", () => {
     expect(publication?.coverage).toEqual({ activeRows: 4, uncoveredRows: 3, uncoveredAccounts: 2, snapshotZones: 1,
       gaps: ["account", "day", "model"].map(reason => ({ provider: "bedrock", reason, rows: 1 })),
       bedrockEvidence: { pricedAccountDays: 1, matchedAccountDays: 1, unverifiedModelDays: 0, partiallyMatchedAccountDays: 0,
+        previewCostUsd: { total: 5, attributed: 5, partialBlank: 0,
+          unmatched: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } },
         unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } } });
     expect(JSON.stringify(publication)).not.toContain("fixture-");
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
@@ -356,6 +358,8 @@ describe("item 4: attribution diagnostics", () => {
     const result = (await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence;
     expect(result).toEqual({
       pricedAccountDays: 6, matchedAccountDays: 2, unverifiedModelDays: 0, partiallyMatchedAccountDays: 1,
+      previewCostUsd: { total: 30, attributed: 8.5, partialBlank: 1.5,
+        unmatched: { unverifiedModel: 0, noHostTokens: 5, noCodexTokens: 5, noProject: 5, tokenMismatch: 5, noPricedShare: 0 } },
       unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 1, noCodexTokens: 1, noProject: 1, tokenMismatch: 1, noPricedShare: 0 },
     });
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
@@ -380,6 +384,8 @@ describe("item 4: attribution diagnostics", () => {
     });
     expect((await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence)
       .toEqual({ pricedAccountDays: 2, matchedAccountDays: 1, unverifiedModelDays: 1, partiallyMatchedAccountDays: 0,
+        previewCostUsd: { total: 17, attributed: 6, partialBlank: 0,
+          unmatched: { unverifiedModel: 5, noHostTokens: 0, noCodexTokens: 6, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } },
         unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 1, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } });
   });
 
@@ -403,6 +409,8 @@ describe("item 4: attribution diagnostics", () => {
     const result = (await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence;
     expect(result).toMatchObject({
       pricedAccountDays: 2, matchedAccountDays: 1, unverifiedModelDays: 1,
+      previewCostUsd: { total: 20, attributed: 10, partialBlank: 0,
+        unmatched: { unverifiedModel: 10, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 0, noPricedShare: 0 } },
       unmatchedAccountDays: { unverifiedModel: 1, noPricedShare: 0 },
     });
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
@@ -427,6 +435,8 @@ describe("item 4: attribution diagnostics", () => {
     });
     expect((await readProjectsDiagnostics(sql)).historyPublication?.coverage?.bedrockEvidence)
       .toEqual({ pricedAccountDays: 1, matchedAccountDays: 0, unverifiedModelDays: 1, partiallyMatchedAccountDays: 0,
+        previewCostUsd: { total: 10, attributed: 0, partialBlank: 0,
+          unmatched: { unverifiedModel: 5, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 5, noPricedShare: 0 } },
         unmatchedAccountDays: { unverifiedModel: 0, noHostTokens: 0, noCodexTokens: 0, noProject: 0, tokenMismatch: 1, noPricedShare: 0 } });
     expect(texts.some(t => /\b(INSERT|UPDATE|DELETE)\b/i.test(t))).toBe(false);
   });
