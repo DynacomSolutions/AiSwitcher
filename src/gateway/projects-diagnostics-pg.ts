@@ -123,6 +123,26 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
     JOIN changes b USING (day, provider, identity, client)
     JOIN gateway_usage_projects_daily d USING (day, provider, identity, client)
     WHERE d.zone = $1 AND d.project = '' AND c.single_loss AND n.project <> '' AND n.delta < 0 AND b.project = '' AND b.old_cost IS NULL
+  ), live_losses AS MATERIALIZED (
+    -- Reject a mixed group as a whole before choosing dates for the ledger scan.
+    -- Keep every loss in checks so the preview still accounts for imported spend.
+    SELECT l.* FROM losses l WHERE NOT EXISTS (
+      SELECT 1 FROM losses h WHERE h.app = 'historical-ingest'
+        AND (h.day, h.provider, h.identity, h.client) = (l.day, l.provider, l.identity, l.client)
+    )
+  ), live_blanks AS MATERIALIZED (
+    -- Scan the bounded ledger once, independently of the number of app and model combinations.
+    SELECT (u.ts AT TIME ZONE $1::text)::date AS day, u.provider, u.identity, coalesce(u.client, '') AS client,
+           u.app, coalesce(u.model, '') AS model, u.session_key, u.input_tokens, u.output_tokens,
+           u.cache_read_tokens, u.cache_write_tokens, u.est_cost_usd
+    FROM gateway_usage u
+    WHERE u.ts >= (SELECT min(day) FROM live_losses)::timestamp AT TIME ZONE $1
+      AND u.ts < (SELECT max(day) + 1 FROM live_losses)::timestamp AT TIME ZONE $1
+      AND (u.ts AT TIME ZONE $1::text)::date IN (SELECT day FROM live_losses)
+      AND u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
+      AND nullif(u.project, '') IS NULL
+      AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
+        OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
   ), candidates AS MATERIALIZED (
     SELECT l.day, u.provider, u.identity, l.client, l.app, l.model, u.session_key, l.project,
            count(*) AS req, sum(u.input_tokens) AS inp, sum(u.output_tokens) AS outp,
@@ -130,15 +150,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
            count(*) FILTER (WHERE u.est_cost_usd IS NULL AND
              (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens) > 0) AS unpriced,
            coalesce(sum(u.est_cost_usd::numeric), 0) AS cost
-    FROM losses l JOIN gateway_usage u ON u.provider = l.provider AND u.identity = l.identity
-      AND coalesce(u.client, '') = l.client AND u.app = l.app AND coalesce(u.model, '') = l.model
-      AND (u.ts AT TIME ZONE $1::text)::date = l.day
-      AND u.ts >= (SELECT min(day) FROM losses)::timestamp AT TIME ZONE $1
-      AND u.ts < (SELECT max(day) + 1 FROM losses)::timestamp AT TIME ZONE $1
-    WHERE u.historical_active AND u.app <> 'historical-ingest' AND u.historical_key IS NULL
-      AND nullif(u.project, '') IS NULL
-      AND (u.status = 'ok' OR u.input_tokens > 0 OR u.output_tokens > 0 OR u.cache_read_tokens > 0
-        OR u.cache_write_tokens > 0 OR u.est_cost_usd > 0)
+    FROM live_losses l JOIN live_blanks u USING (day, provider, identity, client, app, model)
     GROUP BY l.day, u.provider, u.identity, l.client, l.app, l.model, u.session_key, l.project
   ), matched AS (
     SELECT day, provider, identity, client, app, model, sum(req) AS req, sum(inp) AS inp, sum(outp) AS outp,
