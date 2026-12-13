@@ -5,6 +5,7 @@ import {
   GEMINI_ULTRA_MODELS,
   resolveUltraModel,
   translateInteractionsResponse,
+  toJsonSchema,
   translateToInteractionsRequest,
 } from "../../src/gateway/gemini-interactions.ts";
 import { classifyGeminiError } from "../../src/gateway/gemini-wire.ts";
@@ -102,6 +103,37 @@ describe("Google AI Ultra Interactions API translator", () => {
       { type: "function_call", id: "call_1", name: "get_weather", arguments: { city: "Bangkok" } },
       { type: "function_result", call_id: "call_1", name: "get_weather", result: JSON.stringify({ tempC: 32 }), is_error: false },
     ]);
+  });
+
+  test("translateToInteractionsRequest sends Code Assist int64 schema strings as numbers (maxItems \"5\" broke every Antigravity turn)", () => {
+    const steps = { type: "ARRAY", minItems: "1", maxItems: "20", items: { type: "OBJECT", properties: { title: { type: "STRING", maxLength: "80", enum: ["5"] } } } };
+    const body = enc.encode(JSON.stringify({
+      model: "gemini-4-neon",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "Plan" }] }],
+        tools: [{ functionDeclarations: [{ name: "update_plan", parameters: { type: "OBJECT", properties: { steps, maxItems: { type: "string", default: "7" } }, required: ["steps"] } }] }],
+      },
+    }));
+    const res = translateToInteractionsRequest(body, { isCodeAssist: true });
+    expect(res.kind).toBe("ok");
+    if (res.kind !== "ok") return;
+    expect(res.json.tools).toEqual([{
+      type: "function",
+      name: "update_plan",
+      parameters: {
+        type: "object",
+        properties: {
+          steps: { type: "array", minItems: 1, maxItems: 20, items: { type: "object", properties: { title: { type: "string", maxLength: 80, enum: ["5"] } } } },
+          maxItems: { type: "string", default: "7" },
+        },
+        required: ["steps"],
+      },
+    }]);
+  });
+
+  test("toJsonSchema keeps JSON Schema input and non-numeric strings unchanged", () => {
+    const schema = { type: ["string", "NULL"], maxItems: 3, minLength: "abc", anyOf: [{ type: "INTEGER", maxProperties: "2" }] };
+    expect(toJsonSchema(schema)).toEqual({ type: ["string", "null"], maxItems: 3, minLength: "abc", anyOf: [{ type: "integer", maxProperties: 2 }] });
   });
 
   test("translateToInteractionsRequest adds skip_thought_signature_validator when functionCall has no prior thought signature and refuses hosted tools / fileData", () => {
