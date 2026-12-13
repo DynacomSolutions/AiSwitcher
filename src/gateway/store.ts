@@ -604,7 +604,7 @@ export class MemoryGatewayStore implements GatewayStore {
   }
 
   async backfillCosts(): Promise<CostBackfillSummary> {
-    return { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
+    return { updated: 0, repriced: 0, stillUnpriced: [], deferred: 0, pending: 0, held: 0, behind: false, skipped: false, failed: false };
   }
 
   async rollupProjectsDaily(): Promise<RollupProjectsResult> {

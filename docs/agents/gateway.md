@@ -3471,7 +3471,20 @@ Current project rollups and diagnostics count active rows.
   The reader hashes verified bytes at the other archive’s part boundaries. Publication checks the hashes again against the current part list.
   The importer reuses a matching ledger event and keeps its project. Time and token counts alone cannot establish a match.
 - Inspect `gateway_usage_history_repairs` and its audit entries by `repair_id`.
-  Cost backfill records one revision per window that changes host projections. It skips paused projections and operator edits.
+  Cost backfill records one revision per window that changes historical rows (`hh:` projections and `tr:` transcript rows).
+  The publisher owns snapshot costs. Backfill fills missing projection costs and preserves existing ones.
+  To avoid double counting, backfill leaves a transcript cost unchanged if the publisher could deduct it from a projection.
+  The gateway reports these rows as `held`.
+  A model projection (`hh:models:`) holds transcripts for the same account at any date.
+  The ledger omits the original interval, which can span weeks. This conservative rule can also hold transcripts after the live cutoff.
+  Daily projections (`hh:daily:`) hold transcripts for the same account within 26 hours.
+  This covers local days from UTC-12 to UTC+14 when the ledger lacks a time zone.
+  For shared identities, these rules apply across all accounts of the same provider.
+  Shared names include `swap`, `pool`, `*-pool`, `shared` and `default` after trimming and conversion to lowercase.
+  Backfill protects any historical row with an audit entry that lacks a revision, regardless of who made the edit.
+  The historical transaction takes the publication lock before it updates rows. A busy or paused publisher defers the window.
+  The store queues deferred windows for retry. The gateway reports new deferrals and the number of pending windows.
+  Live prices use a separate transaction. Each transaction commits price changes and both daily rollup cursor updates together.
   A priced share keeps its original `:unpriced` key until reconciliation. Roll back newer cost revisions before earlier repairs.
   From the gateway code, `rollbackHistoricalRepair(sql)` reverses the latest applied repair under the ingest lock.
   A later operator edit aborts the transaction, even if the row has the same value again.

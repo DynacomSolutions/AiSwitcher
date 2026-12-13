@@ -683,6 +683,20 @@ describe("idempotent Postgres batch runner and no-double-counting invariants", (
     expect(behind).toBe(true);
   });
 
+  test("reports held historical costs even when the pass changes no rows", async () => {
+    const warnings: string[] = [];
+    const behind = await runToolsRollupPasses({
+      backfillCosts: async () => ({ behind: false, updated: 0, repriced: 0, stillUnpriced: [], held: 2 }),
+      rollupToolsDaily: async () => ({ behind: false }),
+      rollupProjectsDaily: async () => ({ behind: false, skipped: false }),
+      warn: line => warnings.push(line),
+    });
+    expect(behind).toBe(false);
+    expect(warnings.map(line => JSON.parse(line))).toEqual([
+      { event: "cost_backfill", updated: 0, repriced: 0, stillUnpriced: [], deferred: 0, pending: 0, held: 2 },
+    ]);
+  });
+
   test("SQL rollup queries exclude historical-ingest from live usage while projects rollup includes it safely", () => {
     const plan = planRollupRange(new Date("2026-11-01T00:00:00Z"), new Date("2026-12-08T00:00:00Z"))!;
     const src = rollupSource(plan);

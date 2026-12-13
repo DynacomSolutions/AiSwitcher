@@ -23,11 +23,11 @@ import { sealPart } from "../../src/gateway/transcripts/seal.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha } from "./sessions-enrich-kit.ts";
 import { authoriseHistoricalWriter, inspectSnapshotCoverage, rollbackHistoricalRepair } from "../../src/gateway/historical-ledger-pg.ts";
-import { type UsageHistoryRow } from "../../src/gateway/types.ts";
+import { type GatewayProvider, type UsageHistoryRow } from "../../src/gateway/types.ts";
 import { PROJECT_RECOVERY_VERSION, recoverHistoricalProjects, rollbackRecoveredProjects } from "../../src/gateway/project-recovery-pg.ts";
 import { SAFE_SESSION_SQL, sessionFromHistoricalKey } from "../../src/gateway/project-recovery.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
-import { backfillNullCosts } from "../../src/gateway/cost-backfill-pg.ts";
+import { backfillNullCosts, ratesFor, rewindRollups } from "../../src/gateway/cost-backfill-pg.ts";
 import { setFetchedChatPriceLookup } from "../../src/identities/model-pricing.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -112,7 +112,7 @@ if (!url && process.env.CI && !optOut) {
       await db`SET search_path = ${db(schema)}, public`;
       await other`SET search_path = ${other(schema)}, public`;
       const tables = [
-        "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_projects_state", "gateway_usage_projects_daily", "gateway_usage_projects_history",
+        "gateway_apps", "gateway_usage", "gateway_usage_history", "gateway_usage_tools_state", "gateway_usage_projects_state", "gateway_usage_projects_daily", "gateway_usage_projects_history",
         "gateway_usage_historical_history_state", "gateway_usage_historical_file_state", "gateway_usage_historical_session_state",
         "gateway_usage_history_repairs", "gateway_usage_history_repair_control", "gateway_usage_historical_audit",
         "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows",
@@ -2341,35 +2341,440 @@ if (!url && process.env.CI && !optOut) {
       });
     });
 
-    test("repricing skips an operator-edited projection and an empty pass leaves no revision", async () => {
+    // Synthetic ledger rows for the cost tests. A projection or a transcript row needs the publisher's writer mark to be inserted.
+    interface CostRow { app?: string; key: string | null; provider: string; identity: string; model: string; input?: number; cost: number | null; ts?: string }
+    const insertRow = (db: SQL, r: CostRow) => db.begin(async (tx) => {
+      await authoriseHistoricalWriter(tx);
+      await tx`INSERT INTO gateway_usage (ts, app, provider, identity, model, historical_key, input_tokens, output_tokens, cache_read_tokens,
+          cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, client, route_kind)
+        VALUES (${r.ts ?? "2026-10-09T12:00:00Z"}, ${r.app ?? "historical-ingest"}, ${r.provider}, ${r.identity}, ${r.model}, ${r.key},
+          ${r.input ?? 1_000_000}, 0, 0, 0, ${r.cost}, 'ok', 200, 0, false, ${r.key ? "host-history" : "cli"}, 'model')`;
+    });
+    const costs = (db: SQL) => db`SELECT identity, est_cost_usd FROM gateway_usage ORDER BY identity, historical_key`;
+    const repairCount = (db: SQL) => db`SELECT count(*)::int AS n FROM gateway_usage_history_repairs`;
+    const ratePerMillion = (provider: GatewayProvider, model: string) => ratesFor(provider, model)![0] * 1_000_000;
+    // Keeps `hold` running on another connection until `during` ends, like a publisher that holds the lock for a long time.
+    async function whileHeld(other: SQL, hold: (tx: SQL) => Promise<void>, during: () => Promise<void>) {
+      let release!: () => void;
+      let ready!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const started = new Promise<void>((resolve) => { ready = resolve; });
+      const held = other.begin(async (tx) => {
+        await hold(tx);
+        ready();
+        await gate;
+      });
+      await started;
+      try {
+        await during();
+      } finally {
+        release();
+        await held;
+      }
+    }
+    const publicationLock = (tx: SQL) => tx`SELECT pg_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY})`.then(() => undefined);
+
+    test("repricing never rewrites a snapshot projection cost, keeps operator edits and starts no revision", async () => {
       await withIngestTables(async (db) => {
-        await db`SET ais.history_writer = '14'`;
-        for (const [id, key] of [["acct-a", "hh:models:kimi:acct-a:2026-10-09:claude-sonnet-4-5"], ["acct-b", "hh:models:kimi:acct-b:2026-10-09:claude-sonnet-4-5"]]) {
-          await db`INSERT INTO gateway_usage (ts, app, provider, identity, model, historical_key, input_tokens, output_tokens, cache_read_tokens,
-              cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, client, route_kind)
-            VALUES ('2026-10-09T12:00:00Z', 'historical-ingest', 'kimi', ${id}, 'claude-sonnet-4-5', ${key}, 1000000, 0, 0, 0, 3, 'ok', 200, 0, false,
-              'host-history', 'model')`;
+        for (const id of ["acct-a", "acct-b"]) {
+          await insertRow(db, { key: `hh:models:kimi:${id}:2026-10-09:claude-sonnet-4-5`, provider: "kimi", identity: id, model: "claude-sonnet-4-5", cost: 3 });
         }
-        await db`RESET ais.history_writer`;
         await db`UPDATE gateway_usage SET est_cost_usd = 9 WHERE identity = 'acct-b'`;
-        const repairs = () => db`SELECT count(*)::int AS n FROM gateway_usage_history_repairs`;
+        await insertRow(db, { app: "synthetic-app", key: null, provider: "kimi", identity: "acct-live", model: "claude-sonnet-4-5", cost: 3 });
+        const kimi = ratePerMillion("kimi", "kimi-for-coding");
         const result = await backfillNullCosts(db, { ...window, reprice: true });
-        expect(result.repriced).toBe(1);
-        expect<unknown>(await db`SELECT identity, est_cost_usd FROM gateway_usage ORDER BY identity`).toEqual([
-          { identity: "acct-a", est_cost_usd: 2 }, { identity: "acct-b", est_cost_usd: 9 },
+        expect(result).toMatchObject({ repriced: 1, updated: 0, deferred: [], held: 0 });
+        // The projection keeps the cost its snapshot published (3). An operator edit stays too (9). Only the live row moves.
+        expect<unknown>(await costs(db)).toEqual([
+          { identity: "acct-a", est_cost_usd: 3 }, { identity: "acct-b", est_cost_usd: 9 }, { identity: "acct-live", est_cost_usd: kimi },
         ]);
-        expect<unknown>(await repairs()).toEqual([{ n: 1 }]);
+        expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
         expect<unknown>(await manualEdits(db)).toEqual([{ n: 1 }]);
-
-        // Nothing is left to price: the next pass starts no revision, so a rollback still reaches the earlier ones.
+        // A second pass changes nothing.
         expect(await backfillNullCosts(db, { ...window, reprice: true })).toMatchObject({ updated: 0, repriced: 0 });
-        expect<unknown>(await repairs()).toEqual([{ n: 1 }]);
+        expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+      });
+    });
 
-        // A live row is priced as before, outside any revision.
-        await db`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, status, http_status, latency_ms, streamed)
-          VALUES ('2026-10-10T12:00:00Z', 'synthetic-app', 'claude', 'acct-live', 'claude-sonnet-4-5', 1000, 0, 0, 0, 'ok', 200, 0, false)`;
-        expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1 });
-        expect<unknown>(await repairs()).toEqual([{ n: 1 }]);
+    test("repeated backfill and snapshot republication keep Kimi and Z.ai totals and add no revision", async () => {
+      await withIngestTables(async (db) => {
+        const store = new PgGatewayStore(url!, { sql: db });
+        const share = (provider: string, model: string, cost: number): UsageHistoryRow => ({ ...lateShare(provider, cost), model, identity: `synthetic-${provider}` });
+        await store.upsertUsageHistory([share("kimi", "claude-sonnet-4-5", 3), share("zai", "glm-5.3-flash", 5)]);
+        expect((await ingestHistoricalUsageBatch(db)).historyEventsInserted).toBe(2);
+        // The same models in live traffic stay subject to repricing. The two projections must not.
+        await insertRow(db, { app: "synthetic-app", key: null, provider: "kimi", identity: "live-kimi", model: "claude-sonnet-4-5", cost: 3 });
+        await insertRow(db, { app: "synthetic-app", key: null, provider: "zai", identity: "live-zai", model: "glm-5.3-flash", cost: 5 });
+        const projections = () => db`SELECT historical_key, est_cost_usd, historical_active FROM gateway_usage WHERE app = 'historical-ingest' ORDER BY historical_key`;
+        const before = await projections();
+        expect(before).toHaveLength(2);
+        const revisions = (await repairCount(db))[0].n;
+
+        const first = await backfillNullCosts(db, { ...window, reprice: true });
+        expect(first).toMatchObject({ repriced: 2, deferred: [], held: 0 });
+        expect<unknown>(await db`SELECT identity, est_cost_usd FROM gateway_usage WHERE app = 'synthetic-app' ORDER BY identity`).toEqual([
+          { identity: "live-kimi", est_cost_usd: ratePerMillion("kimi", "kimi-for-coding") },
+          { identity: "live-zai", est_cost_usd: ratePerMillion("zai", "glm-5.3-flash") },
+        ]);
+        for (let round = 0; round < 2; round += 1) {
+          expect(await backfillNullCosts(db, { ...window, reprice: true })).toMatchObject({ updated: 0, repriced: 0 });
+          expect(await projections()).toEqual(before);
+          await db`UPDATE gateway_usage_historical_history_state SET reconcile_version = 0`;
+          await ingestHistoricalUsageBatch(db);
+          // The republication keeps the snapshot costs, and the next backfill does not write them again.
+          expect(await projections()).toEqual(before);
+        }
+        expect<unknown>(await repairCount(db)).toEqual([{ n: revisions }]);
+        expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+        expect<unknown>(await db`SELECT blocked_accounts FROM gateway_usage_historical_history_state`).toEqual([{ blocked_accounts: 0 }]);
+      });
+    });
+
+    test("a busy publication defers historical rows without holding up live rows, and the retry prices them", async () => {
+      await withIngestTables(async (db, other) => {
+        const store = new PgGatewayStore(url!, { sql: db });
+        await publishMixedDay(db, store);
+        await insertRow(db, { app: "synthetic-app", key: null, provider: "claude", identity: "acct-live", model: "claude-sonnet-4-5", input: 1000, cost: null });
+        const initial = (await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' ORDER BY ts, historical_key`);
+        const published = await repairCount(db);
+        let deferred: Array<{ from: Date; to: Date; reason: string; rows: number }> = [];
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          await whileHeld(other, publicationLock, async () => {
+            const began = Date.now();
+            const result = await backfillNullCosts(db, window);
+            // The live row is priced at once, and the call never waited for the lock (its own lock timeout is 5 seconds).
+            expect(Date.now() - began).toBeLessThan(3_000);
+            expect(result).toMatchObject({ updated: 1, repriced: 0 });
+            deferred = result.deferred;
+            expect(deferred).toMatchObject([{ reason: "busy", rows: 1 }]);
+          });
+          expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE identity = 'acct-live'`).not.toEqual([{ est_cost_usd: null }]);
+          // Nothing of the history changed: no row, no new revision, no audit entry.
+          expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE app = 'historical-ingest' ORDER BY ts, historical_key`).toEqual(initial);
+          expect(await repairCount(db)).toEqual(published);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+
+          // The retry covers exactly the deferred window and needs no live pass.
+          const retry = await backfillNullCosts(db, { from: deferred[0]!.from, to: deferred[0]!.to, only: "historical" });
+          expect(retry).toMatchObject({ updated: 1, deferred: [] });
+          expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_key = ${`${SHARE_KEY}:unpriced`}`).toEqual([{ est_cost_usd: 6 }]);
+          expect<unknown>(await repairCount(db)).toEqual([{ n: published[0].n + 1 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          expect(await backfillNullCosts(db, { from: deferred[0]!.from, to: deferred[0]!.to, only: "historical" })).toMatchObject({ updated: 0, deferred: [] });
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+      });
+    });
+
+    describe("the rollup rewind is atomic with the price change", () => {
+      // Both isolated cursor tables are fully rolled up to 15 October.
+      async function seedCursors(db: SQL) {
+        await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', '2026-10-15', true)`;
+        await db`INSERT INTO gateway_usage_tools_state (zone, rolled_through, complete) VALUES ('UTC', '2026-10-15', true)`;
+      }
+      const cursors = (db: SQL) => db`SELECT 'projects' AS state, rolled_through::text, complete FROM gateway_usage_projects_state
+        UNION ALL SELECT 'tools', rolled_through::text, complete FROM gateway_usage_tools_state ORDER BY state`;
+      const rewound = (day: string) => [
+        { state: "projects", rolled_through: day, complete: false }, { state: "tools", rolled_through: day, complete: false },
+      ];
+      const untouched = rewound("2026-10-15").map((r) => ({ ...r, complete: true }));
+      // A synthetic abort of a cursor update, like a rollup trigger that refuses.
+      async function abortCursorUpdates(db: SQL, table: string, when = "") {
+        await db.unsafe(`CREATE FUNCTION synthetic_rollup_abort() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic rollup abort'; END $$`);
+        await db.unsafe(`CREATE TRIGGER synthetic_rollup_abort BEFORE UPDATE ON ${table} FOR EACH ROW ${when} EXECUTE FUNCTION synthetic_rollup_abort()`);
+      }
+      const liveBlank = (db: SQL) => db`SELECT est_cost_usd IS NULL AS blank FROM gateway_usage WHERE identity = 'acct-live'`;
+      const transcriptBlank = (db: SQL) => db`SELECT est_cost_usd IS NULL AS blank FROM gateway_usage WHERE identity = 'acct-a'`;
+      const live = (db: SQL, ts: string) =>
+        insertRow(db, { app: "synthetic-app", key: null, provider: "claude", identity: "acct-live", model: "claude-sonnet-4-5", input: 1000, cost: null, ts });
+      const transcript = (db: SQL) =>
+        insertRow(db, { key: "tr:claude:acct-a:sess-1:0", provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+
+      test("a failed rewind rolls the live prices back, so the retry still prices the rows and rewinds the cursors", async () => {
+        await withIngestTables(async (db) => {
+          await seedCursors(db);
+          await live(db, "2026-10-02T12:00:00Z");
+          // The project cursor is rewound first and the tools cursor aborts: both cursors and the price roll back together.
+          await abortCursorUpdates(db, "gateway_usage_tools_state");
+          await expect(backfillNullCosts(db, window)).rejects.toThrow(/synthetic rollup abort/);
+          expect<unknown>(await liveBlank(db)).toEqual([{ blank: true }]);
+          expect<unknown>(await cursors(db)).toEqual(untouched);
+          await db`DROP TRIGGER synthetic_rollup_abort ON gateway_usage_tools_state`;
+          expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1, oldest: "2026-10-02T12:00:00.000Z" });
+          expect<unknown>(await liveBlank(db)).toEqual([{ blank: false }]);
+          expect<unknown>(await cursors(db)).toEqual(rewound("2026-10-01"));
+        });
+      });
+
+      test("a later window that fails keeps the cursor rewound by the live window that already committed", async () => {
+        await withIngestTables(async (db) => {
+          await seedCursors(db);
+          await live(db, "2026-10-02T12:00:00Z");
+          await transcript(db);
+          // The first window leaves the cursor complete = true, so it passes. The second window then meets an incomplete cursor and aborts.
+          await abortCursorUpdates(db, "gateway_usage_projects_state", "WHEN (OLD.complete = false)");
+          await expect(backfillNullCosts(db, window)).rejects.toThrow(/synthetic rollup abort/);
+          // The live prices committed, and their cursor rewind committed with them. The retry sees priced rows and could never rewind them again.
+          expect<unknown>(await liveBlank(db)).toEqual([{ blank: false }]);
+          expect<unknown>(await cursors(db)).toEqual(rewound("2026-10-01"));
+          // The historical window rolled back whole: no price, no revision, no audit entry.
+          expect<unknown>(await transcriptBlank(db)).toEqual([{ blank: true }]);
+          expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          await db`DROP TRIGGER synthetic_rollup_abort ON gateway_usage_projects_state`;
+          // The retry of the deferred-style range prices the row and rewinds the cursors in its own transaction.
+          await db`UPDATE gateway_usage_projects_state SET rolled_through = '2026-10-15', complete = true`;
+          await db`UPDATE gateway_usage_tools_state SET rolled_through = '2026-10-15', complete = true`;
+          const retry = await backfillNullCosts(db, { from: new Date("2026-10-08T00:00:00Z"), to: new Date("2026-10-15T00:00:00Z"), only: "historical" });
+          expect(retry).toMatchObject({ updated: 1, deferred: [], oldest: "2026-10-09T12:00:00.000Z" });
+          expect<unknown>(await cursors(db)).toEqual(rewound("2026-10-08"));
+          expect<unknown>(await repairCount(db)).toEqual([{ n: 1 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+        });
+      });
+
+      test("a failed rewind rolls the historical revision and its prices back, and the retry prices the row once", async () => {
+        await withIngestTables(async (db) => {
+          await seedCursors(db);
+          await transcript(db);
+          const initial = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY historical_key`;
+          await abortCursorUpdates(db, "gateway_usage_projects_state");
+          await expect(backfillNullCosts(db, window)).rejects.toThrow(/synthetic rollup abort/);
+          expect(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY historical_key`).toEqual(initial);
+          expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          expect<unknown>(await cursors(db)).toEqual(untouched);
+          await db`DROP TRIGGER synthetic_rollup_abort ON gateway_usage_projects_state`;
+          expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1, deferred: [] });
+          expect<unknown>(await transcriptBlank(db)).toEqual([{ blank: false }]);
+          expect<unknown>(await repairCount(db)).toEqual([{ n: 1 }]);
+          expect<unknown>(await cursors(db)).toEqual(rewound("2026-10-08"));
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+        });
+      });
+
+      test("the exported rewind still rewinds both cursors on its own", async () => {
+        await withIngestTables(async (db) => {
+          await seedCursors(db);
+          await rewindRollups(db, new Date("2026-10-05T03:00:00Z"));
+          expect<unknown>(await cursors(db)).toEqual(rewound("2026-10-04"));
+        });
+      });
+    });
+
+    test("a publisher that holds its lock and a transcript row cannot deadlock a backfill", async () => {
+      await withIngestTables(async (db, other) => {
+        await insertRow(db, { key: "tr:claude:acct-a:sess-1:0", provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+        await insertRow(db, { app: "synthetic-app", key: null, provider: "claude", identity: "acct-live", model: "claude-sonnet-4-5", input: 1000, cost: null });
+        let range: { from: Date; to: Date } | undefined;
+        // The publisher order: the lock first, then the rows it republishes. The backfill holds no row lock while it waits, so none can cross.
+        await whileHeld(other, async (tx) => {
+          await publicationLock(tx);
+          await tx`SELECT 1 FROM gateway_usage WHERE historical_key = 'tr:claude:acct-a:sess-1:0' FOR UPDATE`;
+        }, async () => {
+          const result = await backfillNullCosts(db, window);
+          expect(result).toMatchObject({ updated: 1, deferred: [{ reason: "busy", rows: 1 }] });
+          range = result.deferred[0];
+        });
+        expect<unknown>(await db`SELECT identity, est_cost_usd IS NULL AS blank FROM gateway_usage ORDER BY identity`).toEqual([
+          { identity: "acct-a", blank: true }, { identity: "acct-live", blank: false },
+        ]);
+        expect(await backfillNullCosts(db, { from: range!.from, to: range!.to, only: "historical" })).toMatchObject({ updated: 1, deferred: [] });
+        expect<unknown>(await db`SELECT est_cost_usd IS NULL AS blank FROM gateway_usage WHERE identity = 'acct-a'`).toEqual([{ blank: false }]);
+      });
+    });
+
+    test("a row lock held on the repair control also defers the window", async () => {
+      await withIngestTables(async (db, other) => {
+        await insertRow(db, { key: "tr:claude:acct-a:sess-1:0", provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+        await whileHeld(other, async (tx) => { await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`; }, async () => {
+          const result = await backfillNullCosts(db, { ...window, lockTimeoutMs: 200 });
+          expect(result).toMatchObject({ updated: 0, deferred: [{ reason: "busy", rows: 1 }] });
+        });
+        expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+        expect(await backfillNullCosts(db, window)).toMatchObject({ updated: 1, deferred: [] });
+      });
+    });
+
+    test("a paused publication defers the window once, keeps it queued, and the store prices it after the pause", async () => {
+      await withIngestTables(async (db) => {
+        const store = new PgGatewayStore(url!, { sql: db });
+        await publishMixedDay(db, store);
+        const now = new Date("2026-10-12T00:00:00Z");
+        const key = `${SHARE_KEY}:unpriced`;
+        await db`UPDATE gateway_usage_history_repair_control SET paused = true WHERE id = 1`;
+        try {
+          setFetchedChatPriceLookup(lateLookup);
+          // The first call reports the deferral. A later call retries the queued range and does not repeat the report.
+          expect(await store.backfillCosts({ now, ready: () => true })).toMatchObject({ updated: 0, deferred: 1, pending: 1, failed: false });
+          expect(await store.backfillCosts({ now, ready: () => true })).toMatchObject({ updated: 0, deferred: 0, pending: 1, failed: false });
+          // A deferred history window must not consume the periodic live scan.
+          await insertRow(db, { app: "synthetic-app", key: null, provider: "claude", identity: "acct-live", model: "claude-sonnet-4-5", input: 1000, cost: null });
+          expect(await store.backfillCosts({ now, wide: true, ready: () => true })).toMatchObject({ updated: 1, deferred: 0, pending: 1 });
+          expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_key = ${key}`).toEqual([{ est_cost_usd: null }]);
+          await db`UPDATE gateway_usage_history_repair_control SET paused = false WHERE id = 1`;
+          expect(await store.backfillCosts({ now, ready: () => true })).toMatchObject({ updated: 1, deferred: 0, pending: 0, failed: false });
+          expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_key = ${key}`).toEqual([{ est_cost_usd: 6 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          expect(await store.backfillCosts({ now, ready: () => true })).toMatchObject({ updated: 0, pending: 0 });
+        } finally {
+          setFetchedChatPriceLookup(undefined);
+        }
+      });
+    });
+
+    describe("transcript rows", () => {
+      const trKey = (n: number, provider = "claude", identity = "acct-a") => `tr:${provider}:${identity}:sess-1:${n}`;
+      const trRows = (db: SQL) => db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g WHERE historical_key LIKE 'tr:%' ORDER BY historical_key`;
+
+      test("an uncovered row is priced in a recorded revision that a rollback reverses", async () => {
+        await withIngestTables(async (db) => {
+          await insertRow(db, { key: trKey(0), provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+          await insertRow(db, { key: trKey(1, "kimi"), provider: "kimi", identity: "acct-a", model: "claude-sonnet-4-5", cost: 3, ts: "2026-10-12T12:00:00Z" });
+          const initial = await trRows(db);
+          expect(await backfillNullCosts(db, { ...window, reprice: true })).toMatchObject({ updated: 1, repriced: 1, held: 0, deferred: [] });
+          expect<unknown>(await db`SELECT est_cost_usd IS NULL AS blank FROM gateway_usage WHERE historical_key = ${trKey(0)}`).toEqual([{ blank: false }]);
+          // A transcript cost change is a repair, never an operator edit that blocks a publication or poisons a rollback.
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          expect<unknown>(await db`SELECT count(*)::int AS n FROM gateway_usage_historical_audit a JOIN gateway_usage_history_repairs r ON r.id = a.repair_id
+            WHERE a.table_name = 'gateway_usage' AND a.operation = 'UPDATE' AND a.historical_key LIKE 'tr:%'`).toEqual([{ n: 2 }]);
+          expect(await trRows(db)).not.toEqual(initial);
+          expect(await rollbackHistoricalRepair(db)).not.toBeNull();
+          expect(await trRows(db)).toEqual(initial);
+        });
+      });
+
+      test("a row that an active projection of its provider covers keeps its cost, so the host cost is not counted twice", async () => {
+        await withIngestTables(async (db) => {
+          await insertRow(db, { key: "hh:models:kimi:acct-a:2026-10-09:kimi-for-coding", provider: "kimi", identity: "acct-a", model: "kimi-for-coding", cost: 7 });
+          await insertRow(db, { key: trKey(0, "kimi"), provider: "kimi", identity: "acct-a", model: "kimi-for-coding", input: 1000, cost: null });
+          // The pool identity of a provider is deducted from any projection of that provider.
+          await insertRow(db, { key: trKey(1, "kimi", "swap"), provider: "kimi", identity: "swap", model: "claude-sonnet-4-5", cost: 3, ts: "2026-10-10T08:00:00Z" });
+          const initial = await costs(db);
+          const total = async () => (await db`SELECT sum(coalesce(est_cost_usd, 0))::float8 AS total FROM gateway_usage WHERE historical_active`)[0].total;
+          const before = await total();
+          const result = await backfillNullCosts(db, { ...window, reprice: true });
+          expect(result).toMatchObject({ updated: 0, repriced: 0, held: 2, deferred: [] });
+          expect<unknown>(await costs(db)).toEqual(initial);
+          expect(await total()).toBe(before);
+          expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          // Another provider's projection does not hold a row. A model projection of the same account holds it whatever the date
+          // (its span can reach weeks from the stored day), so the row nine days later stays held too.
+          await insertRow(db, { key: trKey(2), provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+          await insertRow(db, { key: trKey(3, "kimi"), provider: "kimi", identity: "acct-a", model: "kimi-for-coding", input: 1000, cost: null, ts: "2026-10-18T12:00:00Z" });
+          expect(await backfillNullCosts(db, { from: window.from, to: window.to, chunkDays: 30, reprice: true }))
+            .toMatchObject({ updated: 1, held: 3 });
+        });
+      });
+
+      describe("what an active projection covers", () => {
+        const wide = { from: window.from, to: window.to, chunkDays: 30, reprice: true };
+        const hh = (kind: "daily" | "models", provider: GatewayProvider, identity: string, day: string, model: string) => ({
+          key: `hh:${kind}:${provider}:${identity}:${day}:${model}`, provider, identity, model, cost: 7, ts: `${day}T12:00:00Z`,
+        });
+        const nullTr = (n: number, provider: GatewayProvider, identity: string, ts: string, model = "claude-sonnet-4-5") =>
+          ({ key: trKey(n, provider, identity), provider, identity, model, input: 1000, cost: null as number | null, ts });
+        const blank = async (db: SQL) =>
+          (await db`SELECT historical_key FROM gateway_usage WHERE historical_key LIKE 'tr:%' AND est_cost_usd IS NULL ORDER BY historical_key`).map((r: { historical_key: string }) => r.historical_key);
+
+        test("a model projection of the same account holds a row weeks away from its stored day, and the ledger stays unchanged", async () => {
+          await withIngestTables(async (db) => {
+            // The projection sits in August, outside the window. Its span, spread by the publisher, can still reach October.
+            await insertRow(db, hh("models", "claude", "acct-a", "2026-08-01", "claude-sonnet-4-5"));
+            await insertRow(db, nullTr(0, "claude", "acct-a", "2026-10-02T00:00:00Z"));
+            await insertRow(db, nullTr(1, "claude", "acct-a", "2026-10-19T23:59:59Z"));
+            const initial = await costs(db);
+            expect(await backfillNullCosts(db, wide)).toMatchObject({ updated: 0, repriced: 0, held: 2, deferred: [] });
+            expect<unknown>(await costs(db)).toEqual(initial);
+            expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+            expect<unknown>(await manualEdits(db)).toEqual([{ n: 0 }]);
+          });
+        });
+
+        test("another account of the same provider never holds a named account, and another provider never holds a row", async () => {
+          await withIngestTables(async (db) => {
+            await insertRow(db, hh("models", "claude", "acct-a", "2026-10-09", "claude-sonnet-4-5"));
+            await insertRow(db, hh("daily", "claude", "acct-a", "2026-10-09", "claude-sonnet-4-5"));
+            await insertRow(db, nullTr(0, "claude", "acct-b", "2026-10-09T12:00:00Z"));
+            await insertRow(db, nullTr(1, "claude", "acct-b", "2026-10-09T12:30:00Z"));
+            await insertRow(db, nullTr(2, "kimi", "acct-a", "2026-10-09T12:00:00Z", "kimi-for-coding"));
+            // A name that merely contains a pool word is a named account, not a shared identity.
+            await insertRow(db, nullTr(3, "claude", "pool-party", "2026-10-09T12:00:00Z"));
+            expect(await backfillNullCosts(db, wide)).toMatchObject({ updated: 4, held: 0, deferred: [] });
+            expect(await blank(db)).toEqual([]);
+          });
+        });
+
+        test("a daily projection holds a row of its account within 26 hours, whatever the zone, and no row beyond that", async () => {
+          await withIngestTables(async (db) => {
+            // The projection of local day 10-10 is stamped 10-10 12:00 UTC. UTC+14 starts that day at 10-09 10:00 UTC, UTC-12 ends it at 10-11 12:00 UTC.
+            await insertRow(db, hh("daily", "claude", "acct-a", "2026-10-10", "claude-sonnet-4-5"));
+            await insertRow(db, nullTr(0, "claude", "acct-a", "2026-10-09T10:00:00Z"));
+            await insertRow(db, nullTr(1, "claude", "acct-a", "2026-10-11T14:00:00Z"));
+            await insertRow(db, nullTr(2, "claude", "acct-a", "2026-10-10T12:00:00Z"));
+            await insertRow(db, nullTr(3, "claude", "acct-a", "2026-10-09T09:59:59Z"));
+            await insertRow(db, nullTr(4, "claude", "acct-a", "2026-10-11T14:00:01Z"));
+            await insertRow(db, nullTr(5, "claude", "acct-a", "2026-10-15T12:00:00Z"));
+            const result = await backfillNullCosts(db, wide);
+            expect(result).toMatchObject({ updated: 3, held: 3, deferred: [] });
+            expect(await blank(db)).toEqual([trKey(0), trKey(1), trKey(2)]);
+          });
+        });
+
+        test("a shared or pool identity is held by a projection of ANY account of its provider, in any spelling", async () => {
+          await withIngestTables(async (db) => {
+            await insertRow(db, hh("daily", "claude", "acct-b", "2026-10-10", "claude-sonnet-4-5"));
+            await insertRow(db, hh("models", "kimi", "acct-b", "2026-08-01", "kimi-for-coding"));
+            await insertRow(db, nullTr(0, "claude", "swap", "2026-10-10T20:00:00Z"));
+            await insertRow(db, nullTr(1, "claude", "team-pool", "2026-10-09T10:00:00Z"));
+            await insertRow(db, nullTr(2, "claude", " Default ", "2026-10-11T14:00:00Z"));
+            await insertRow(db, nullTr(3, "claude", "SHARED", "2026-10-10T12:00:00Z"));
+            // The model projection reaches any date of its provider, so a pool row of kimi is held weeks later.
+            await insertRow(db, nullTr(4, "kimi", "pool", "2026-10-18T12:00:00Z", "kimi-for-coding"));
+            // A pool row of claude outside every daily window, and a pool row of a provider with no projection, are free.
+            await insertRow(db, nullTr(5, "claude", "swap", "2026-10-15T12:00:00Z"));
+            await insertRow(db, nullTr(6, "codex", "swap", "2026-10-10T12:00:00Z", "gpt-5"));
+            const result = await backfillNullCosts(db, wide);
+            expect(result).toMatchObject({ updated: 2, held: 5, deferred: [] });
+            expect(await blank(db)).toEqual([trKey(0, "claude", "swap"), trKey(1, "claude", "team-pool"), trKey(2, "claude", " Default "), trKey(3, "claude", "SHARED"), trKey(4, "kimi", "pool")].sort());
+          });
+        });
+
+        test("a shared identity that has its own projection is held by it, and its rows never reprice another account", async () => {
+          await withIngestTables(async (db) => {
+            await insertRow(db, hh("models", "claude", "swap", "2026-08-01", "claude-sonnet-4-5"));
+            await insertRow(db, nullTr(0, "claude", "swap", "2026-10-09T12:00:00Z"));
+            await insertRow(db, nullTr(1, "claude", "acct-a", "2026-10-09T12:00:00Z"));
+            expect(await backfillNullCosts(db, wide)).toMatchObject({ updated: 1, held: 1 });
+            expect(await blank(db)).toEqual([trKey(0, "claude", "swap")]);
+          });
+        });
+      });
+
+      test("an operator-edited transcript row stays as it is", async () => {
+        await withIngestTables(async (db) => {
+          await insertRow(db, { key: trKey(0), provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+          await db`UPDATE gateway_usage SET est_cost_usd = 4 WHERE historical_key = ${trKey(0)}`;
+          await db`UPDATE gateway_usage SET est_cost_usd = NULL WHERE historical_key = ${trKey(0)}`;
+          expect(await backfillNullCosts(db, { ...window, reprice: true })).toMatchObject({ updated: 0, held: 1, deferred: [] });
+          expect<unknown>(await db`SELECT est_cost_usd FROM gateway_usage WHERE historical_key = ${trKey(0)}`).toEqual([{ est_cost_usd: null }]);
+          expect<unknown>(await repairCount(db)).toEqual([{ n: 0 }]);
+          expect<unknown>(await manualEdits(db)).toEqual([{ n: 2 }]);
+        });
+      });
+
+      test("a later operator edit makes the rollback refuse and leaves the ledger as edited", async () => {
+        await withIngestTables(async (db) => {
+          await insertRow(db, { key: trKey(0), provider: "claude", identity: "acct-a", model: "claude-sonnet-4-5", input: 1000, cost: null });
+          await backfillNullCosts(db, window);
+          await db`UPDATE gateway_usage SET est_cost_usd = 77 WHERE historical_key = ${trKey(0)}`;
+          const edited = await trRows(db);
+          await expect(rollbackHistoricalRepair(db)).rejects.toThrow("conflicts with a later ledger edit");
+          expect(await trRows(db)).toEqual(edited);
+        });
       });
     });
   });

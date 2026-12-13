@@ -6,7 +6,7 @@ import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
-import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
+import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary, type CostDeferral } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
 import { readProjectsDiagnostics, readRetainedSessionPreview } from "./projects-diagnostics-pg.ts";
 import { readProjectSessions, readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
@@ -372,6 +372,7 @@ export interface PgGatewayStoreOptions {
   listener?: PgListener;
 }
 
+const MAX_COST_RETRIES = 256;
 /** How long a missing or failing rollup is left alone before the next check. */
 const ROLLUP_RECHECK_MS = 60_000;
 
@@ -1126,23 +1127,50 @@ export class PgGatewayStore implements GatewayStore {
   /** Where the full cost pass stands: undefined until it starts, then the next window start. Null once the full pass is done. */
   private costCursor: Date | null | undefined;
   private costSkips = 0;
+  /** Ranges whose historical rows waited for a free or unpaused publication. Retried one per call, oldest first (cost-backfill-pg.ts). */
+  private costRetries: Array<{ from: Date; to: Date }> = [];
+
+  private deferCosts(deferred: CostDeferral[]): number {
+    let rows = 0;
+    for (const d of deferred) {
+      const overlap = this.costRetries.find(r => r.from < d.to && d.from < r.to);
+      if (overlap) {
+        if (d.from < overlap.from) overlap.from = d.from;
+        if (d.to > overlap.to) overlap.to = d.to;
+      } else {
+        this.costRetries.push({ from: d.from, to: d.to });
+        rows += d.rows;
+      }
+    }
+    // A long outage must not grow the list for ever: one range that spans all of them covers the same rows.
+    if (this.costRetries.length > MAX_COST_RETRIES) {
+      const from = new Date(Math.min(...this.costRetries.map((r) => r.from.getTime())));
+      const to = new Date(Math.max(...this.costRetries.map((r) => r.to.getTime())));
+      this.costRetries = [{ from, to }];
+    }
+    return rows;
+  }
 
   /**
    * Prices stored rows that have tokens and no cost (cost-backfill-pg.ts). One full pass walks the whole ledger from its oldest row, a few
    * windows per call, and also reprices the two wrongly stored groups. When it is done, a `wide` call (the hourly tick) looks back a few days
    * for rows that old pods wrote during a rolling update. It waits for the LiteLLM price table (`ready`) and goes ahead without it after
    * three skipped calls, so the hand tables and the vendor rows still price. Never throws: a failure returns `failed` and the next tick retries.
+   * A window whose historical rows met a busy or paused publication is queued here and retried on the calls after the pass (one range per
+   * call, with the repricing step), so those rows are priced as soon as the publication is free. A restart restarts the full pass.
    */
   async backfillCosts(opts: { wide?: boolean; now?: Date; ready?: () => boolean } = {}): Promise<CostBackfillSummary> {
-    const none = { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
+    const none = { updated: 0, repriced: 0, stillUnpriced: [], deferred: 0, pending: this.costRetries.length, held: 0, behind: false, skipped: false, failed: false };
     const ready = opts.ready ?? (() => !modelPriceSource || modelPriceSource.snapshot().fetchedAt > 0);
     if (!ready() && this.costSkips < 3) {
       this.costSkips += 1;
       return { ...none, skipped: true, behind: true };
     }
     const now = opts.now ?? new Date();
+    let retry: { from: Date; to: Date } | undefined;
     try {
       let from: Date;
+      let to = now;
       let reprice = false;
       if (this.costCursor === undefined || this.costCursor !== null) {
         let start = this.costCursor;
@@ -1155,16 +1183,34 @@ export class PgGatewayStore implements GatewayStore {
         from = start;
         reprice = true;
       } else if (opts.wide === true) {
+        // Keep the hourly live scan running even if historical publication stays paused.
         from = new Date(now.getTime() - BACKFILL_WIDE_DAYS * 86_400_000);
+      } else if (this.costRetries.length > 0) {
+        retry = this.costRetries.shift()!;
+        ({ from, to } = retry);
+        reprice = true;
       } else {
         return { ...none };
       }
-      const r = await backfillNullCosts(this.sql, { from, to: now, reprice });
-      if (reprice) this.costCursor = r.behind ? r.cursor : null;
-      return { updated: r.updated, repriced: r.repriced, stillUnpriced: r.stillUnpriced, behind: r.behind, skipped: false, failed: false };
+      const r = await backfillNullCosts(this.sql, { from, to, reprice, ...(retry ? { only: "historical" as const } : {}) });
+      if (retry) {
+        // The part a call cap left over stays queued first. Windows that were deferred again go to the back.
+        if (r.behind) this.costRetries.unshift({ from: r.cursor, to });
+      } else if (reprice) {
+        this.costCursor = r.behind ? r.cursor : null;
+      }
+      const rows = this.deferCosts(r.deferred);
+      return {
+        updated: r.updated, repriced: r.repriced, stillUnpriced: r.stillUnpriced, held: r.held,
+        // A retry that is deferred again repeats a report that was made already: it is counted in `pending` only.
+        deferred: retry ? 0 : rows, pending: this.costRetries.length,
+        behind: r.behind, skipped: false, failed: false,
+      };
     } catch (err) {
+      // The range of a failed retry stays queued.
+      if (retry) this.costRetries.unshift(retry);
       console.warn(`gateway: cost backfill failed, the next tick retries (${err instanceof Error ? err.message : String(err)})`);
-      return { ...none, failed: true };
+      return { ...none, pending: this.costRetries.length, failed: true };
     }
   }
 

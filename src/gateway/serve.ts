@@ -2633,7 +2633,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
 export interface ToolsRollupPassDeps {
   runHistorical?: () => Promise<HistoricalIngestResult>;
-  backfillCosts: () => Promise<{ behind: boolean; updated: number; repriced: number; stillUnpriced: readonly unknown[] }>;
+  backfillCosts: () => Promise<{ behind: boolean; updated: number; repriced: number; stillUnpriced: readonly unknown[]; deferred?: number; pending?: number; held?: number }>;
   rollupToolsDaily: () => Promise<{ behind: boolean }>;
   rollupProjectsDaily: () => Promise<{ behind: boolean; skipped: boolean }>;
   info?: (msg: string) => void;
@@ -2673,8 +2673,12 @@ export async function runToolsRollupPasses(deps: ToolsRollupPassDeps): Promise<b
   try {
     const costs = await deps.backfillCosts();
     behind = behind || costs.behind;
-    if (costs.updated > 0 || costs.repriced > 0 || costs.stillUnpriced.length > 0) {
-      warn(JSON.stringify({ event: "cost_backfill", updated: costs.updated, repriced: costs.repriced, stillUnpriced: costs.stillUnpriced }));
+    if (costs.updated > 0 || costs.repriced > 0 || costs.stillUnpriced.length > 0 || (costs.deferred ?? 0) > 0 || (costs.held ?? 0) > 0) {
+      // `deferred` rows wait for a free or unpaused historical publication. The store retries them and reports them once. `held` rows stay as they are on purpose.
+      warn(JSON.stringify({
+        event: "cost_backfill", updated: costs.updated, repriced: costs.repriced, stillUnpriced: costs.stillUnpriced,
+        deferred: costs.deferred ?? 0, pending: costs.pending ?? 0, held: costs.held ?? 0,
+      }));
     }
   } catch (err) {
     warn(`gateway: cost backfill failed, the next tick retries (${describe(err)})`);

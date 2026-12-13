@@ -12,17 +12,31 @@ import { estimateCost } from "./usage.ts";
  *  2. A one-off repricing (only rows whose stored cost is above zero: a zero cost stays) of two groups that were stored at a wrong price: Kimi rows with a Claude name (stored at Anthropic prices) and
  *     Z.ai `glm-5.3-flash` rows (stored at the old Z.ai rate). It runs in the full pass only. Anthropic and Bedrock rows are never touched.
  *
- * The work is cut into windows of days. Each window is ONE transaction with `SET LOCAL statement_timeout` and `lock_timeout` (the database
+ * The work is cut into windows of days. Each window is two short transactions with `SET LOCAL statement_timeout` and `lock_timeout` (the database
  * pooler refuses startup parameters), and every statement carries the window bounds, so TimescaleDB excludes the other chunks. The caller
- * caps the windows per call and continues on the next tick. After a call changed rows, the tool and project rollups are rewound to the day
- * before the oldest changed row, so the Tools and Projects tabs agree.
+ * caps the windows per call and continues on the next tick. Every transaction that changed rows rewinds the tool and project rollups to the day
+ * before its oldest changed row as its last statement, so the prices and the rewind commit together or not at all. A later failure (the next
+ * window, a lock timeout) can never leave priced rows behind a stale cursor, and the Tools and Projects tabs agree.
  *
- * Host-history projections (`app = 'historical-ingest'`, key `hh:%`) are guarded ledger rows. An UPDATE with no revision is journalled
- * with `repair_id` NULL, and the publisher reads that as an operator edit and blocks the account for good. So a window prices them inside
- * ONE recorded revision (`gateway_usage_history_repairs`), under the publication lock. The cost is then journalled as a repair, stays
- * reversible with `rollbackHistoricalRepair` (which refuses once an operator edited the row since) and never blocks a publication.
- * A window that changes no projection starts no revision (an empty one would make the next rollback refuse). The repricing step never
- * overwrites a projection that an operator edited. Every other ledger row is priced exactly as before.
+ * Live rows (any app but `historical-ingest`) are priced first, with no revision and no publication lock. The publisher never writes them.
+ *
+ * Historical rows (`app = 'historical-ingest'`) are guarded ledger rows. An UPDATE with no revision is journalled with `repair_id` NULL, and
+ * the publisher reads that as an operator edit and blocks the account for good. So a window prices them inside ONE recorded revision
+ * (`gateway_usage_history_repairs`) in its own transaction. That transaction TRIES the publication lock as its first statement, before it
+ * touches any row, and never updates a live row (the publisher's lock order, so the two cannot deadlock). The cost is journalled as a
+ * repair, stays reversible with `rollbackHistoricalRepair` (which refuses once an operator edited the row since) and never blocks a
+ * publication. A window that changes nothing starts no revision (an empty one would make the next rollback refuse).
+ *  - Host projections (`hh:`) get a cost only when they have none. A positive projection cost is the snapshot's own (`itemCost` in
+ *    historical-ingest.ts) and the next publication writes it back, so the repricing step never touches a projection.
+ *  - Transcript rows (`tr:`) change only when no active projection can have them deducted (`HOST_COVERED`: same account for any model
+ *    projection, same account within 26 hours for a daily projection, any account of the provider for a shared or pool identity). The
+ *    publisher deducts the priced tokens and cost of transcript rows from such a projection, and nothing republishes after a cost
+ *    change, so a covered row would count twice. Those rows stay as they are and the call counts them as `held`. Another account of
+ *    the same provider never holds a named account's row.
+ *  - An operator edit (a journalled change with no revision, a cleared price included) is never overwritten. Old audit entries are not
+ *    interpreted: any entry with no revision counts as an edit.
+ *  - A busy or paused publication DEFERS the window. The result lists it, the live rows are never held up, and the store retries it on
+ *    its next calls until it is priced, so no history is skipped for good.
  */
 export const BACKFILL_CHUNK_DAYS = 7;
 export const BACKFILL_MAX_CHUNKS = 2;
@@ -43,6 +57,20 @@ export interface CostBackfillOptions {
   lockTimeoutMs?: number;
   /** Run the one-off repricing of the two wrongly stored groups (full pass only). */
   reprice?: boolean;
+  /** Retry of deferred windows: the live rows of these windows are done already. */
+  only?: "historical";
+}
+
+/** Why the publication lock or the revision was not available. */
+export type CostDeferralReason = "busy" | "paused";
+
+/** A window whose historical rows are still unpriced. It is safe to call `backfillNullCosts` again on exactly this range. */
+export interface CostDeferral {
+  from: Date;
+  to: Date;
+  reason: CostDeferralReason;
+  /** Rows the window could price once the publication is free. */
+  rows: number;
 }
 
 export interface CostBackfillResult {
@@ -52,6 +80,10 @@ export interface CostBackfillResult {
   repriced: number;
   /** Models that still have no price (provider, model, rows). */
   stillUnpriced: Array<{ provider: string; model: string; requests: number }>;
+  /** Historical rows left as they are on purpose (operator edits, transcript rows an active projection covers). */
+  held: number;
+  /** Windows whose historical rows wait for a free publication, oldest first. */
+  deferred: CostDeferral[];
   /** Oldest changed row, or null when nothing changed. */
   oldest: string | null;
   /** Where the next call must start; equals `to` when the pass is finished. */
@@ -65,6 +97,12 @@ export interface CostBackfillSummary {
   updated: number;
   repriced: number;
   stillUnpriced: Array<{ provider: string; model: string; requests: number }>;
+  /** Historical rows this call could not price because the publication was busy or paused. The store retries them. */
+  deferred: number;
+  /** Deferred ranges still waiting for a retry. */
+  pending: number;
+  /** Historical rows left as they are on purpose. */
+  held: number;
   /** True when the tick must call again soon (the cap stopped the pass, or the price table was not ready). */
   behind: boolean;
   skipped: boolean;
@@ -89,118 +127,324 @@ const TOKENS = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESC
 const costOf = (r: Rates) =>
   `(COALESCE(input_tokens, 0) * ${r[0]}::float8 + COALESCE(output_tokens, 0) * ${r[1]}::float8 + COALESCE(cache_read_tokens, 0) * ${r[2]}::float8 + COALESCE(cache_write_tokens, 0) * ${r[3]}::float8)`;
 
+interface Deferral {
+  from: Date;
+  to: Date;
+  reason: CostDeferralReason;
+  /** Projections and transcript rows the window could not price. */
+  rows: number;
+}
+
 interface ChunkOutcome {
   updated: number;
   repriced: number;
+  /** Historical rows the window left unpriced on purpose (no safe automatic change). */
+  held: number;
   oldest: Date | undefined;
   stillUnpriced: Array<{ provider: string; model: string; requests: number }>;
+  deferred: Deferral[];
 }
 
-const HOST_ROW = "app = 'historical-ingest' AND COALESCE(historical_key LIKE 'hh:%', false)";
+type Limits = Required<Pick<CostBackfillOptions, "statementTimeoutMs" | "lockTimeoutMs">> & { reprice: boolean; only?: "historical" };
+
+const HIST = "app = 'historical-ingest'";
+const NOT_HIST = "app IS DISTINCT FROM 'historical-ingest'";
+const HOST_ROW = `${HIST} AND COALESCE(historical_key LIKE 'hh:%', false)`;
+const TRANSCRIPT_ROW = `${HIST} AND COALESCE(historical_key LIKE 'tr:%', false)`;
 /** The publisher's own definition of an operator edit: a journalled change that belongs to no revision. */
 const OPERATOR_EDIT = `EXISTS (SELECT 1 FROM gateway_usage_historical_audit a WHERE a.table_name = 'gateway_usage' AND a.repair_id IS NULL
   AND a.ts = gateway_usage.ts AND a.historical_key = gateway_usage.historical_key)`;
-
-/** The revision of one window transaction, started on the first projection that needs a cost. */
-interface HostRevision {
-  id?: string;
-  changed: number;
-}
+/**
+ * The publisher's `isSharedTranscriptIdentity`: a pool or shared identity (`swap`, `pool`, `*-pool`, `shared`, `default`), compared
+ * after a trim and a lower-case, as the publisher does. A shared identity has no account of its own: its transcript totals come off
+ * the projections of EVERY identity of its provider.
+ */
+const sharedIdentity = (col: string) => {
+  const name = `lower(regexp_replace(${col}, '^[\\s\\u00a0\\ufeff]+|[\\s\\u00a0\\ufeff]+$', '', 'g'))`;
+  return `(${name} IN ('swap', 'pool', 'shared', 'default') OR ${name} LIKE '%-pool')`;
+};
+/**
+ * A `hh:daily:` projection carries a local day (`hh:daily:<provider>:<identity>:<day>:<model>`, stamped at 12:00 UTC of that day). The
+ * publisher deducts the transcript totals of the SAME local day. The zone is not on the ledger row, so the match fails closed for
+ * every zone: a local day D spans UTC D-1 10:00 (UTC+14) to D+1 12:00 (UTC-12), so a projection within 26 hours of a transcript row may
+ * be the one that row comes off. Nothing outside that distance can match, whatever the zone is.
+ */
+export const DAILY_COVER_HOURS = 26;
+/**
+ * A transcript row is covered by the host history when the publisher can deduct it from an active projection (`hh:`). The publisher
+ * deducts the priced tokens and cost of transcript rows, and nothing republishes after a cost change, so a covered row would count
+ * twice. The three deduction paths of `extractHistoricalHistoryEvents` decide the rule:
+ *  - Daily projections (`hh:daily:`) lose the transcript totals of the same account and the same local day, and the pool or shared
+ *    totals of the same provider and day (any identity): a projection within `DAILY_COVER_HOURS` of the row, same account (or any
+ *    account for a shared identity).
+ *  - Model projections (`hh:models:`, and any other `hh:` key, fail closed) spread a span of days that can reach weeks from the stored
+ *    date. They lose ALL pre-cutoff transcript totals of the same account, and the pool or shared leftover of any day their span
+ *    covers. The ledger row does not keep the span, so the match has NO time bound: any such projection of the same account (or of the
+ *    provider, for a shared identity) holds the row. The publisher skips a transcript row after the live cutoff of its account, but the
+ *    cutoff is not read here, so those rows stay held too (the conservative side).
+ * Another account of the same provider never covers a named account. Identities match the way the publisher keys them: exact.
+ * The probe uses `gateway_usage_host_projection_idx` (provider, identity, ts).
+ */
+const HOST_COVERED = `EXISTS (SELECT 1 FROM gateway_usage h WHERE h.app = 'historical-ingest' AND h.historical_key LIKE 'hh:%' AND h.historical_active
+  AND h.provider = gateway_usage.provider
+  AND (h.identity = gateway_usage.identity OR ${sharedIdentity("gateway_usage.identity")})
+  AND (h.historical_key NOT LIKE 'hh:daily:%'
+    OR (h.ts >= gateway_usage.ts - interval '${DAILY_COVER_HOURS} hours' AND h.ts <= gateway_usage.ts + interval '${DAILY_COVER_HOURS} hours')))`;
+const WINDOW = "historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz";
 
 /**
- * Sets the cost of the rows `where` selects (it names `gateway_usage` columns, `$1..` are `params`) and returns their `ts`. Projections
- * are updated apart, inside the window's revision. Operator edits include a deliberately cleared price.
+ * Which historical rows a step may change. Both kinds skip an operator edit (a deliberately cleared price included).
+ *  - `fill` (no cost yet): host projections and transcript rows that no projection covers.
+ *  - `reprice` (cost above zero): transcript rows that no projection covers only. A projection keeps the cost its snapshot published
+ *    (`itemCost` in historical-ingest.ts), so the next publication would write it back and the two would flip for ever.
  */
-async function updateCosts(tx: SQL, revision: HostRevision, cost: string, where: string, params: unknown[]): Promise<Array<{ ts: unknown }>> {
-  const live = (await tx.unsafe(`UPDATE gateway_usage SET est_cost_usd = ${cost} WHERE ${where} AND NOT (${HOST_ROW}) RETURNING ts`, params)) as Array<{ ts: unknown }>;
-  const hostWhere = `${where} AND ${HOST_ROW} AND NOT ${OPERATOR_EDIT}`;
-  if ((await tx.unsafe(`SELECT 1 FROM gateway_usage WHERE ${hostWhere} LIMIT 1`, params)).length === 0) return live;
-  if (revision.id === undefined) {
-    // Same order as a publisher: the lock first, then the fence for a repeatable-read snapshot that began before our commit.
-    await tx`SELECT pg_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY})`;
-    const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
-    if (control?.paused !== false) return live;
-    await fenceHistoricalPublication(tx);
-    revision.id = await startHistoricalRepair(tx, [], HISTORICAL_HISTORY_RECONCILE_VERSION);
-  } else {
-    await tx`SELECT set_config('ais.history_repair_id', ${revision.id}, true)`;
-  }
-  const host = (await tx.unsafe(`UPDATE gateway_usage SET est_cost_usd = ${cost} WHERE ${hostWhere} RETURNING ts`, params)) as Array<{ ts: unknown }>;
-  // The revision covers the projections only: a later statement of this transaction is journalled as before.
-  await tx`SELECT set_config('ais.history_repair_id', '', true), set_config('ais.history_writer', '', true)`;
-  revision.changed += host.length;
-  return [...live, ...host];
+const eligibleRow = (kind: "fill" | "reprice") =>
+  `NOT ${OPERATOR_EDIT} AND ((${TRANSCRIPT_ROW} AND NOT ${HOST_COVERED})${kind === "fill" ? ` OR (${HOST_ROW})` : ""})`;
+const knownRow = (kind: "fill" | "reprice") => (kind === "fill" ? HIST : `${HIST} AND NOT (${HOST_ROW})`);
+
+const REPRICE_STEPS: Array<{ provider: GatewayProvider; where: string; price: string }> = [
+  { provider: "kimi", where: "(lower(model) LIKE 'claude-%' OR lower(model) LIKE '%/claude-%')", price: "kimi-for-coding" },
+  { provider: "zai", where: "lower(model) = 'glm-5.3-flash'", price: "glm-5.3-flash" },
+];
+const REPRICE_WHERE = (provider: string, extra: string, cost: string) =>
+  `${WINDOW} AND provider = ${provider} AND status = 'ok' AND ${extra} AND est_cost_usd > 0 AND ${TOKENS} > 0 AND abs(est_cost_usd - ${cost}) > 1e-9`;
+
+interface Plan {
+  kind: "fill" | "reprice";
+  where: string;
+  params: unknown[];
+  cost: string;
 }
 
-async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<CostBackfillOptions, "statementTimeoutMs" | "lockTimeoutMs">> & { reprice: boolean }): Promise<ChunkOutcome> {
-  const out: ChunkOutcome = { updated: 0, repriced: 0, oldest: undefined, stillUnpriced: [] };
+const begin = async <T>(sql: SQL, limits: Limits, work: (tx: SQL) => Promise<T>): Promise<T> =>
+  sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(limits.statementTimeoutMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(limits.lockTimeoutMs)}`);
+    return work(tx);
+  }) as Promise<T>;
+
+type Group = { provider: string; model: string; requests: unknown };
+
+const toDate = (ts: unknown): Date | undefined => {
+  const d = ts instanceof Date ? ts : new Date(String(ts));
+  return Number.isNaN(d.getTime()) ? undefined : d;
+};
+/** The oldest valid `ts` of the changed rows, or undefined when there is none. */
+const oldestOf = (rows: Array<{ ts: unknown }>): Date | undefined => {
+  let oldest: Date | undefined;
+  for (const r of rows) {
+    const d = toDate(r.ts);
+    if (d && (!oldest || d < oldest)) oldest = d;
+  }
+  return oldest;
+};
+
+/**
+ * Live rows: no revision and no publication lock. The publisher never writes them, so these statements cannot wait on it.
+ * The rollup rewind runs as the LAST statement of this same transaction, so the price change and the rewind commit together or not
+ * at all. A failed rewind rolls the prices back, and the retry still sees the unpriced rows and rewinds again.
+ * The outcome counters change only after the commit, so a rolled-back window never reports rows.
+ */
+async function liveWindow(sql: SQL, lo: string, hi: string, limits: Limits, out: ChunkOutcome, touch: (ts: unknown) => void): Promise<void> {
+  const unpriced: ChunkOutcome["stillUnpriced"] = [];
+  const changed: Array<{ ts: unknown }> = [];
+  let updated = 0;
+  let repriced = 0;
+  await begin(sql, limits, async (tx) => {
+    unpriced.length = 0;
+    changed.length = 0;
+    updated = 0;
+    repriced = 0;
+    const groups = (await tx.unsafe(
+      `SELECT provider, model, COUNT(*) AS requests FROM gateway_usage
+       WHERE ${WINDOW} AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0
+       GROUP BY provider, model`,
+      [lo, hi],
+    )) as Group[];
+    for (const g of groups) {
+      const provider = String(g.provider) as GatewayProvider;
+      const model = String(g.model);
+      const rates = ratesFor(provider, model);
+      if (!rates) {
+        unpriced.push({ provider, model, requests: Number(g.requests) });
+        continue;
+      }
+      // RETURNING gives the changed rows themselves, so the count never depends on a driver field.
+      const done = (await tx.unsafe(
+        `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)}
+         WHERE ${WINDOW} AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0 AND ${NOT_HIST} RETURNING ts`,
+        [lo, hi, provider, model],
+      )) as Array<{ ts: unknown }>;
+      updated += done.length;
+      changed.push(...done);
+    }
+    if (limits.reprice) {
+      for (const step of REPRICE_STEPS) {
+        const rates = ratesFor(step.provider, step.price);
+        if (!rates) continue;
+        const done = (await tx.unsafe(
+          `UPDATE gateway_usage SET est_cost_usd = ${costOf(rates)} WHERE ${REPRICE_WHERE("$3", step.where, costOf(rates))} AND ${NOT_HIST} RETURNING ts`,
+          [lo, hi, step.provider],
+        )) as Array<{ ts: unknown }>;
+        repriced += done.length;
+        changed.push(...done);
+      }
+    }
+    const oldest = oldestOf(changed);
+    if (oldest) await rewindRollupsIn(tx, oldest);
+  });
+  out.stillUnpriced.push(...unpriced);
+  out.updated += updated;
+  out.repriced += repriced;
+  for (const r of changed) touch(r.ts);
+}
+
+/** Reads the historical rows a window could change, without any lock. Rows no step may change are counted as held. */
+async function planHistorical(sql: SQL, lo: string, hi: string, limits: Limits): Promise<{ plans: Plan[]; held: number; eligible: number }> {
+  return begin(sql, limits, async (tx) => {
+    const candidates: Plan[] = [];
+    const groups = (await tx.unsafe(
+      `SELECT provider, model FROM gateway_usage
+       WHERE ${WINDOW} AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0 AND ${HIST}
+       GROUP BY provider, model`,
+      [lo, hi],
+    )) as Group[];
+    for (const g of groups) {
+      const provider = String(g.provider) as GatewayProvider;
+      const model = String(g.model);
+      const rates = ratesFor(provider, model);
+      if (!rates) continue; // The live pass reports it as still unpriced.
+      candidates.push({
+        kind: "fill", cost: costOf(rates), params: [lo, hi, provider, model],
+        where: `${WINDOW} AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0`,
+      });
+    }
+    if (limits.reprice) {
+      for (const step of REPRICE_STEPS) {
+        const rates = ratesFor(step.provider, step.price);
+        if (!rates) continue;
+        const cost = costOf(rates);
+        candidates.push({ kind: "reprice", cost, params: [lo, hi, step.provider], where: REPRICE_WHERE("$3", step.where, cost) });
+      }
+    }
+    const plans: Plan[] = [];
+    let held = 0;
+    let eligible = 0;
+    for (const plan of candidates) {
+      const [n] = (await tx.unsafe(
+        `SELECT count(*)::int AS total, (count(*) FILTER (WHERE ${eligibleRow(plan.kind)}))::int AS eligible
+         FROM gateway_usage WHERE ${plan.where} AND ${knownRow(plan.kind)}`,
+        plan.params,
+      )) as Array<{ total: number; eligible: number }>;
+      const total = Number(n?.total ?? 0);
+      const ok = Number(n?.eligible ?? 0);
+      held += total - ok;
+      if (ok > 0) {
+        plans.push(plan);
+        eligible += ok;
+      }
+    }
+    return { plans, held, eligible };
+  });
+}
+
+/** Rolls a window back without an error: every candidate vanished, so an empty revision must not stay. */
+class NothingToPrice extends Error {}
+
+/** The database refused a row or lock inside `lock_timeout` (SQLSTATE 55P03). */
+const lockNotAvailable = (err: unknown) => {
+  const e = err as { code?: unknown; errno?: unknown } | null;
+  return e?.code === "55P03" || e?.errno === "55P03";
+};
+
+/**
+ * Historical rows. A projection or transcript row is guarded ledger data: an UPDATE with no revision is journalled with `repair_id` NULL, and
+ * the publisher reads that as an operator edit and blocks the account for good. So the window prices them inside ONE recorded revision
+ * (`gateway_usage_history_repairs`), reversible with `rollbackHistoricalRepair`.
+ *
+ * Lock order is the publisher's: the publication lock is the FIRST statement of the transaction, before any row is touched, and no
+ * live row is ever updated in it (a live update followed by this lock would invert the order and could deadlock a publication). The
+ * lock is only tried: a busy publisher defers the window and the live rows are never held up. A paused publication defers it too.
+ * The caller keeps every deferred window and retries it, so nothing is skipped for good.
+ */
+async function historicalWindow(sql: SQL, from: Date, to: Date, lo: string, hi: string, limits: Limits, out: ChunkOutcome, touch: (ts: unknown) => void): Promise<void> {
+  const { plans, held, eligible } = await planHistorical(sql, lo, hi, limits);
+  out.held += held;
+  if (eligible === 0) return;
+  let deferred: CostDeferralReason | undefined;
+  const done = { updated: 0, repriced: 0, touched: [] as unknown[] };
+  try {
+    await begin(sql, limits, async (tx) => {
+      const [lock] = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS acquired`;
+      if (lock?.acquired !== true) {
+        deferred = "busy";
+        return;
+      }
+      const [control] = await tx`SELECT paused FROM gateway_usage_history_repair_control WHERE id = 1 FOR UPDATE`;
+      if (control?.paused !== false) {
+        deferred = "paused";
+        return;
+      }
+      // A repeatable-read snapshot that began before our commit must see this revision.
+      await fenceHistoricalPublication(tx);
+      await startHistoricalRepair(tx, [], HISTORICAL_HISTORY_RECONCILE_VERSION);
+      for (const plan of plans) {
+        const rows = (await tx.unsafe(
+          `UPDATE gateway_usage SET est_cost_usd = ${plan.cost} WHERE ${plan.where} AND ${eligibleRow(plan.kind)} RETURNING ts`,
+          plan.params,
+        )) as Array<{ ts: unknown }>;
+        if (plan.kind === "fill") done.updated += rows.length;
+        else done.repriced += rows.length;
+        for (const r of rows) done.touched.push(r.ts);
+      }
+      if (done.touched.length === 0) throw new NothingToPrice();
+      // Same transaction as the prices and the revision: a failed rewind rolls all three back and the window is retried whole.
+      await rewindRollupsIn(tx, oldestOf(done.touched.map((ts) => ({ ts })))!);
+    });
+  } catch (err) {
+    if (err instanceof NothingToPrice) return;
+    if (!lockNotAvailable(err)) throw err;
+    deferred = "busy";
+  }
+  if (deferred) {
+    out.deferred.push({ from, to, reason: deferred, rows: eligible });
+    return;
+  }
+  out.updated += done.updated;
+  out.repriced += done.repriced;
+  for (const ts of done.touched) touch(ts);
+}
+
+async function runChunk(sql: SQL, from: Date, to: Date, limits: Limits): Promise<ChunkOutcome> {
+  const out: ChunkOutcome = { updated: 0, repriced: 0, held: 0, oldest: undefined, stillUnpriced: [], deferred: [] };
   const lo = from.toISOString();
   const hi = to.toISOString();
   const touch = (ts: unknown) => {
     const d = ts instanceof Date ? ts : new Date(String(ts));
     if (!Number.isNaN(d.getTime()) && (!out.oldest || d < out.oldest)) out.oldest = d;
   };
-  await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs)}`);
-    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(opts.lockTimeoutMs)}`);
-    const revision: HostRevision = { changed: 0 };
-    const groups = (await tx.unsafe(
-      `SELECT provider, model, COUNT(*) AS requests FROM gateway_usage
-       WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0
-       GROUP BY provider, model`,
-      [lo, hi],
-    )) as Array<{ provider: string; model: string; requests: unknown }>;
-    for (const g of groups) {
-      const provider = String(g.provider) as GatewayProvider;
-      const model = String(g.model);
-      const rates = ratesFor(provider, model);
-      if (!rates) {
-        out.stillUnpriced.push({ provider, model, requests: Number(g.requests) });
-        continue;
-      }
-      // RETURNING gives the changed rows themselves, so the count never depends on a driver field.
-      const done = await updateCosts(
-        tx, revision, costOf(rates),
-        `historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND provider = $3 AND model = $4 AND ${TOKENS} > 0`,
-        [lo, hi, provider, model],
-      );
-      out.updated += done.length;
-      for (const r of done) touch(r.ts);
-    }
-    if (opts.reprice) {
-      const steps: Array<{ provider: GatewayProvider; where: string; price: string }> = [
-        { provider: "kimi", where: "(lower(model) LIKE 'claude-%' OR lower(model) LIKE '%/claude-%')", price: "kimi-for-coding" },
-        { provider: "zai", where: "lower(model) = 'glm-5.3-flash'", price: "glm-5.3-flash" },
-      ];
-      for (const step of steps) {
-        const rates = ratesFor(step.provider, step.price);
-        if (!rates) continue;
-        const done = await updateCosts(
-          tx, revision, costOf(rates),
-          `historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND provider = $3 AND status = 'ok' AND ${step.where}
-             AND est_cost_usd > 0 AND ${TOKENS} > 0 AND abs(est_cost_usd - ${costOf(rates)}) > 1e-9`,
-          [lo, hi, step.provider],
-        );
-        out.repriced += done.length;
-        for (const r of done) touch(r.ts);
-      }
-    }
-    // A concurrent change removed every candidate. Abort the window rather than commit an empty revision.
-    if (revision.id !== undefined && revision.changed === 0) {
-      throw new Error("host cost candidates changed during backfill, retry the window");
-    }
-  });
+  if (limits.only !== "historical") await liveWindow(sql, lo, hi, limits, out, touch);
+  await historicalWindow(sql, from, to, lo, hi, limits, out, touch);
   return out;
 }
 
-/** Rewinds both daily rollups to the day before `oldest`, so the next rollup passes replace the days whose cost changed. */
-export async function rewindRollups(sql: SQL, oldest: Date, statementMs = BACKFILL_STATEMENT_TIMEOUT_MS, lockMs = BACKFILL_LOCK_TIMEOUT_MS): Promise<void> {
+/** The rewind statements. Run them inside the transaction that changed the prices (or alone, via `rewindRollups`). */
+async function rewindRollupsIn(tx: SQL, oldest: Date): Promise<void> {
   const at = oldest.toISOString();
+  await tx`UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, ((${at}::timestamptz AT TIME ZONE zone)::date - 1)), complete = false`;
+  await tx`UPDATE gateway_usage_tools_state SET rolled_through = LEAST(rolled_through, ((${at}::timestamptz AT TIME ZONE zone)::date - 1)), complete = false`;
+}
+
+/**
+ * Rewinds both daily rollups to the day before `oldest`, so the next rollup passes replace the days whose cost changed.
+ * `backfillNullCosts` no longer calls this after its windows: each pricing transaction rewinds atomically (`rewindRollupsIn`). It stays
+ * exported for an operator or a test that must rewind on its own.
+ */
+export async function rewindRollups(sql: SQL, oldest: Date, statementMs = BACKFILL_STATEMENT_TIMEOUT_MS, lockMs = BACKFILL_LOCK_TIMEOUT_MS): Promise<void> {
   await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    await tx`UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, ((${at}::timestamptz AT TIME ZONE zone)::date - 1)), complete = false`;
-    await tx`UPDATE gateway_usage_tools_state SET rolled_through = LEAST(rolled_through, ((${at}::timestamptz AT TIME ZONE zone)::date - 1)), complete = false`;
+    await rewindRollupsIn(tx, oldest);
   });
 }
 
@@ -208,8 +452,8 @@ export async function rewindRollups(sql: SQL, oldest: Date, statementMs = BACKFI
 export async function backfillNullCosts(sql: SQL, opts: CostBackfillOptions): Promise<CostBackfillResult> {
   const chunkMs = Math.max(1, opts.chunkDays ?? BACKFILL_CHUNK_DAYS) * DAY_MS;
   const maxChunks = Math.max(1, opts.maxChunks ?? BACKFILL_MAX_CHUNKS);
-  const limits = { statementTimeoutMs: opts.statementTimeoutMs ?? BACKFILL_STATEMENT_TIMEOUT_MS, lockTimeoutMs: opts.lockTimeoutMs ?? BACKFILL_LOCK_TIMEOUT_MS, reprice: opts.reprice === true };
-  const result: CostBackfillResult = { updated: 0, repriced: 0, stillUnpriced: [], oldest: null, cursor: opts.from, behind: false };
+  const limits = { statementTimeoutMs: opts.statementTimeoutMs ?? BACKFILL_STATEMENT_TIMEOUT_MS, lockTimeoutMs: opts.lockTimeoutMs ?? BACKFILL_LOCK_TIMEOUT_MS, reprice: opts.reprice === true, ...(opts.only ? { only: opts.only } : {}) };
+  const result: CostBackfillResult = { updated: 0, repriced: 0, stillUnpriced: [], held: 0, deferred: [], oldest: null, cursor: opts.from, behind: false };
   let oldest: Date | undefined;
   let chunks = 0;
   const unpriced = new Map<string, { provider: string; model: string; requests: number }>();
@@ -222,6 +466,8 @@ export async function backfillNullCosts(sql: SQL, opts: CostBackfillOptions): Pr
     const c = await runChunk(sql, result.cursor, next, limits);
     result.updated += c.updated;
     result.repriced += c.repriced;
+    result.held += c.held;
+    result.deferred.push(...c.deferred);
     if (c.oldest && (!oldest || c.oldest < oldest)) oldest = c.oldest;
     for (const u of c.stillUnpriced) {
       const k = `${u.provider}\0${u.model}`;
@@ -232,10 +478,8 @@ export async function backfillNullCosts(sql: SQL, opts: CostBackfillOptions): Pr
     chunks += 1;
   }
   result.stillUnpriced = [...unpriced.values()];
-  if (oldest) {
-    result.oldest = oldest.toISOString();
-    await rewindRollups(sql, oldest, limits.statementTimeoutMs, limits.lockTimeoutMs);
-  }
+  // Each window already rewound the rollups in its own transaction, so a retry after a failure never meets priced rows with a stale cursor.
+  if (oldest) result.oldest = oldest.toISOString();
   return result;
 }
 

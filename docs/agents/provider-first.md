@@ -301,12 +301,17 @@ column and never mixes with them. The rules:
   (60) and `gpt-image-2` uses the image input rate (8), cached image input 2 and image output 30 (litellm keys, read 5 Dec 2026).
 - `estimateCost` (`src/gateway/usage.ts`) is the one cost function. A stored row with tokens and no cost is priced from tokens at read time
   (`priceNullCostGroup`) and, for the project rollup, by `backfillNullCosts` (`src/gateway/cost-backfill-pg.ts`, called by `store.backfillCosts` in the rollup tick of `serve.ts`).
-  It writes `est_cost_usd` for NULL rows only (a zero cost is a cost and stays). Work is cut into 7-day windows, 2 windows per tick, each one
-  transaction with `SET LOCAL statement_timeout` and `lock_timeout`, every statement bounded by `ts`. One full pass runs from the oldest
-  ledger row and also runs a one-off repricing (only rows whose stored cost is above zero, so a zero cost stays; Kimi rows with a Claude name, a `vendor/claude-` prefix included, to the `kimi-for-coding` price, Z.ai `glm-5.3-flash` rows from the
-  old rate to the new one; never Anthropic or Bedrock rows). The hourly wide tick then re-runs the last 3 days, for rows that old pods write
-  during a rolling update. It waits for the LiteLLM table and goes ahead after 3 skipped ticks. After a change it rewinds BOTH the project and
-  the tool rollup to the day before the oldest changed row. Count what the repricing touches with:
+  Backfill prices missing costs and preserves zero costs. Each tick processes up to two seven-day windows.
+  Live and historical writes use separate transactions with local statement and lock timeouts.
+  Each transaction rewinds both daily rollups to the day before its oldest change.
+  The full pass starts at the oldest ledger row. It also corrects positive costs for two groups.
+  Kimi rows with Claude names, including the `vendor/claude-` prefix, use the `kimi-for-coding` price.
+  Z.ai `glm-5.3-flash` rows use the updated vendor rate.
+  These corrections exclude positive snapshot costs and transcripts that a host projection could cover.
+  See the historical ledger revision rules in `gateway.md` for account matching and deferrals.
+  The hourly pass checks the last three days for rows that older pods wrote during a rolling update.
+  The store waits up to three ticks for the LiteLLM table.
+  This query counts potential candidates before the historical safeguards apply.
   `SELECT provider, count(*) FROM gateway_usage WHERE status='ok' AND est_cost_usd > 0 AND ((provider='kimi' AND (lower(model) LIKE 'claude-%' OR lower(model) LIKE '%/claude-%')) OR (provider='zai' AND lower(model)='glm-5.3-flash')) GROUP BY 1`.
 - The Pricing page and `GET /api/pricing` give every row a `vendor` and a `note`. The "have no price" note of the Usage ledger names the
   models. It shows only when a request has no price.
