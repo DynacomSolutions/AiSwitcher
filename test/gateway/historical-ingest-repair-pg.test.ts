@@ -855,6 +855,57 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  // A pair that is dropped and added again is a new pair. A refresh that read the old one must not store or drop anything for it.
+  const replacePair = async (db: SQL, other: SQL, between?: () => Promise<unknown>) => {
+    await other`UPDATE gateway_usage SET session_key = ${proofSession} WHERE historical_key LIKE 'tr:codex:%'`;
+    expect(await refreshArchiveProof(other)).toMatchObject({ dropped: 1 });
+    expect(await proofRows(db)).toEqual([]);
+    await between?.();
+    await other`UPDATE gateway_usage SET session_key = NULL WHERE historical_key LIKE 'tr:codex:%'`;
+  };
+
+  test("a delayed refresh does not overwrite the proof of a pair that was dropped and added again", async () => {
+    await withIngestTables(async (db, other) => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      await db`UPDATE gateway_usage_archive_proof SET dirty = true`;
+      // The refresh reads the pair, then the pair is dropped, the archive proves the session while it is absent, and the pair returns.
+      const result = await refreshArchiveProof(recorded(db, [], {
+        text: "FROM ais_session_file f WHERE f.kind",
+        run: () => replacePair(db, other, () => archiveFile(other, "codex", archiveAlias, proofSession)),
+      }));
+      expect(result.rechecked).toBe(0);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: null, dirty: true, ledger_dirty: false }]);
+      expect(await staleSources(db)).toBe(1);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: true, dirty: false, ledger_dirty: false }]);
+    });
+  });
+
+  test("a delayed refresh does not drop a pair that was added again and marked", async () => {
+    await withIngestTables(async (db, other) => {
+      await addBedrockHistory(db);
+      await addPendingSession(db);
+      await ingestHistoricalUsageBatch(db);
+      // The ledger row leaves the pending state, and the refresh reads its pair as no longer pending.
+      await db`UPDATE gateway_usage SET session_key = ${proofSession} WHERE historical_key LIKE 'tr:codex:%'`;
+      const result = await refreshArchiveProof(recorded(db, [], {
+        text: "SELECT DISTINCT identity, ",
+        run: async () => {
+          expect(await refreshArchiveProof(other)).toMatchObject({ dropped: 1 });
+          await other`UPDATE gateway_usage SET session_key = NULL WHERE historical_key LIKE 'tr:codex:%'`;
+          await archiveFile(other, "codex", archiveAlias, proofSession);
+        },
+      }));
+      expect(result.dropped).toBe(0);
+      expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, archived: null, dirty: true, ledger_dirty: false }]);
+      await ingestHistoricalUsageBatch(db);
+      expect(await bedrockRows(db)).toEqual([namedShare]);
+    });
+  });
+
   test("a paused publication changes no state and a blocked one keeps the last complete proof", async () => {
     await withIngestTables(async db => {
       await addBedrockHistory(db);

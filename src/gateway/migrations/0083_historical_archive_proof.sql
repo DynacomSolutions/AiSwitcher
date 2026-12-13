@@ -4,6 +4,9 @@
 -- Additive only: no existing row, column or trigger changes, and nothing is backfilled here.
 -- Older readers ignore all three tables.
 
+-- One sequence gives every new pair and every marker its own version, so no two pairs (even a dropped pair and its replacement) ever share one.
+CREATE SEQUENCE IF NOT EXISTS gateway_usage_archive_proof_version_seq;
+
 CREATE TABLE IF NOT EXISTS gateway_usage_archive_proof (
   identity     text NOT NULL,
   session      text NOT NULL,
@@ -13,8 +16,9 @@ CREATE TABLE IF NOT EXISTS gateway_usage_archive_proof (
   dirty        boolean NOT NULL DEFAULT true,
   -- A ledger row of the pair stopped being pending or was deleted. The pair may no longer be a dependency.
   ledger_dirty boolean NOT NULL DEFAULT false,
-  -- Every marker adds one. A reader stores a result only if the version is still the one it saw before it read.
-  version      bigint NOT NULL DEFAULT 0,
+  -- A new pair and every marker take the next value of the sequence (never reused, never repeated across pairs). A reader stores a result,
+  -- or drops the pair, only if the version is still the one it saw before it read: a replacement pair can never match an old read.
+  version      bigint NOT NULL DEFAULT nextval('gateway_usage_archive_proof_version_seq'),
   checked_at   timestamptz,
   PRIMARY KEY (identity, session)
 );
@@ -65,11 +69,11 @@ BEGIN
     IF new_session IS NOT NULL THEN
       -- A pair in doubt that a ledger row confirms again must not be dropped by a refresh that already read it: bump its version.
       INSERT INTO gateway_usage_archive_proof (identity, session) VALUES (NEW.identity, new_session)
-      ON CONFLICT (identity, session) DO UPDATE SET version = gateway_usage_archive_proof.version + 1 WHERE gateway_usage_archive_proof.ledger_dirty;
+      ON CONFLICT (identity, session) DO UPDATE SET version = nextval('gateway_usage_archive_proof_version_seq') WHERE gateway_usage_archive_proof.ledger_dirty;
     END IF;
   END IF;
   IF old_session IS NOT NULL AND (new_session IS NULL OR NEW.identity IS DISTINCT FROM OLD.identity OR new_session <> old_session) THEN
-    UPDATE gateway_usage_archive_proof SET ledger_dirty = true, version = version + 1
+    UPDATE gateway_usage_archive_proof SET ledger_dirty = true, version = nextval('gateway_usage_archive_proof_version_seq')
     WHERE identity = OLD.identity AND session = old_session;
   END IF;
   RETURN NULL;
@@ -92,7 +96,7 @@ CREATE OR REPLACE TRIGGER gateway_usage_archive_proof_delete AFTER DELETE ON gat
 -- The archive proof of a Codex session is: a session file of the account (named by its identity column or derived from its place)
 -- or a transcript file of the account. A path row alone never changes the proof.
 CREATE OR REPLACE FUNCTION gateway_usage_mark_archive_proof(ref text, who text) RETURNS void LANGUAGE sql AS $$
-  UPDATE gateway_usage_archive_proof SET dirty = true, version = version + 1
+  UPDATE gateway_usage_archive_proof SET dirty = true, version = nextval('gateway_usage_archive_proof_version_seq')
   WHERE session = ref AND (NULLIF(btrim(who), '') IS NULL OR identity IN (who, btrim(who)))
 $$;
 
