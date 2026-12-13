@@ -1585,7 +1585,9 @@ A blank ledger row can already have a project in the daily report. Do not subtra
   This independent read has a separate timeout. A failed scan returns an error. It cannot delay the diagnostics request.
   The preview checks single-project losses against active live requests. It excludes groups with an earlier blank row from session matching.
   Each group must match requests, unpriced counts, four token counters and cost exactly. Unmatched amounts remain visible as `unmatched_balance`.
-  Each unmatched row gives the first failed check in `mismatch`: `prior_blank`, `no_live_candidates`, `request_counts`, `token_counts` or `cost`.
+  Each unmatched row gives the first failed check in `mismatch`. The preview excludes `prior_blank`, `historical_import` and `mixed_sources` groups.
+  Each blank app and model combination must balance separately. One failed check rejects the whole group.
+  Failures include `no_live_candidates`, `request_counts`, `token_counts` and `cost`. Unrelated apps and models cannot offset a difference.
   Sum all rows for each provider and reason. Counts and costs describe the retained movement, including when live counters differ.
   For `same_session`, a successful labelled model request must agree with the prior project, provider, account, app, client and session.
   The check considers all active live dates. It separates `conflict`, `no_session` and `unconfirmed`. It never assigns projects.
