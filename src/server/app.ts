@@ -1048,7 +1048,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     return await loadGatewayProjectSessions(params, portable ? { admin: await portable.adminConfig(), fetch: portable.adminDeps.fetch } : {});
   });
   app.get("/api/usage/projects/retained-sessions", async (c) => {
-    const got = await adminGet("/usage/projects/retained-sessions", { timeoutMs: 30_000 });
+    // Three sequential 15-second statements share one snapshot. Allow five seconds for transport.
+    const got = await adminGet("/usage/projects/retained-sessions", { timeoutMs: 50_000 });
     if (!got.configured || !got.res) throw new HttpError(503, "retained session preview unavailable");
     const view = await got.res.json().catch(() => undefined) as { zone?: string; rows?: unknown[] } | undefined;
     if (!view?.zone || !Array.isArray(view.rows)) throw new HttpError(502, "invalid retained session preview");
