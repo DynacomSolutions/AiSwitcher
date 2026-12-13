@@ -215,6 +215,8 @@ if (!url && process.env.CI && !optOut) {
       expect(rows).toHaveLength(1);
       expect(rows[0]?.groups).toBe(3);
       expect(rows[0]?.singleProjectLoss).toEqual({ groups: 0, requests: 0, tokens: 0, estCostUsd: 0 });
+      await db`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC','2026-09-11',true)`;
+      expect(await readRetainedSessionPreview(db)).toEqual({ zone: "UTC", rows: [] });
     });
   });
 
@@ -229,6 +231,8 @@ if (!url && process.env.CI && !optOut) {
                ('Asia/Bangkok','2026-09-10','claude','e','cli','fixture/one',2,10,8),
                ('Asia/Bangkok','2026-09-10','claude','f','cli','fixture/one',1,10,9),
                ('Asia/Bangkok','2026-09-10','claude','f','cli','',1,10,2),
+               ('Asia/Bangkok','2026-09-10','claude','j','cli','fixture/one',1,10,0.000001),
+               ('Asia/Bangkok','2026-09-10','claude','j','cli','',1,10,0),
                ('Asia/Bangkok','2026-09-10','claude','g','cli','fixture/one',1,10,11),
                ('Asia/Bangkok','2026-09-10','claude','h','cli','fixture/one',1,10,12),
                ('Asia/Bangkok','2026-09-10','claude','i','cli','fixture/one',1,10,14)`);
@@ -277,7 +281,8 @@ if (!url && process.env.CI && !optOut) {
           { provider: "claude", reason: "unmatched_balance", mismatch: "historical_import", requests: 1, tokens: 10, estCostUsd: 12 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "mixed_sources", requests: 2, tokens: 30, estCostUsd: 29 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "no_live_candidates", requests: 1, tokens: 10, estCostUsd: 7 },
-          { provider: "claude", reason: "unmatched_balance", mismatch: "prior_blank", requests: 1, tokens: 10, estCostUsd: 9 },
+          // A zero-cost previous blank is still a prior row. Keep the fractional movement.
+          { provider: "claude", reason: "unmatched_balance", mismatch: "prior_blank", requests: 2, tokens: 20, estCostUsd: 9.000001 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "request_counts", requests: 2, tokens: 10, estCostUsd: 8 },
           { provider: "claude", reason: "unmatched_balance", mismatch: "token_counts", requests: 3, tokens: 40, estCostUsd: 29 },
         ]);
