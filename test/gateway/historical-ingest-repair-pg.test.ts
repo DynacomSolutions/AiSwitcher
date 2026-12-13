@@ -530,6 +530,25 @@ if (!url && process.env.CI && !optOut) {
     await authoriseHistoricalWriter(tx);
     return insertEventsInTx(tx, [{ ...codexAliasEvidence(), identity, historicalKey: `tr:codex:${identity}:${ref}:0`, sessionKey: null }]);
   });
+  test("archive dependencies follow provider and app changes even when the key stays fixed", async () => {
+    await withIngestTables(async db => {
+      await addPendingSession(db);
+      await db`INSERT INTO gateway_usage_archive_proof_publication (id, names) VALUES (1, ARRAY[${archiveAlias}]::text[])`;
+      await refreshArchiveProof(db);
+      const before = await db`SELECT historical_key, input_tokens, est_cost_usd FROM gateway_usage`;
+      for (const column of ["provider", "app"]) {
+        const original = column === "provider" ? "codex" : "historical-ingest";
+        await db`UPDATE gateway_usage SET ${db(column)} = 'claude'`;
+        expect((await proofRows(db))[0]?.ledger_dirty).toBe(true);
+        expect((await refreshArchiveProof(db)).dropped).toBe(1);
+        await db`UPDATE gateway_usage SET ${db(column)} = ${original}`;
+        expect(await proofRows(db)).toEqual([{ identity: archiveAlias, session: proofSession, dirty: true, ledger_dirty: false, archived: null }]);
+        expect((await refreshArchiveProof(db)).rechecked).toBe(1);
+      }
+      expect(await db`SELECT historical_key, input_tokens, est_cost_usd FROM gateway_usage`).toEqual(before);
+    });
+  });
+
   const addBedrockHistory = (db: SQL, identity = archiveAlias) => db`
     INSERT INTO gateway_usage_history (source, generation, provider, identity, day, input_tokens, est_cost_usd, zone)
     VALUES ('host-snapshot-daily', '2026-10-12', 'bedrock', ${identity}, ${bedrockDay}, 100, 5, 'UTC')`;
