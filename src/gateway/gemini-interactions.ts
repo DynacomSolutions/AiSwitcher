@@ -75,6 +75,31 @@ export function ultraModelListEntries(): { models: Json[] } {
   };
 }
 
+/** Schema keys that Code Assist encodes as proto int64 strings ("5"); the Interactions API rejects them unless they are numbers. */
+const INT_SCHEMA_KEYS = new Set(["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"]);
+/** Proto `Type` enum names (`OBJECT`, `STRING`) that JSON Schema writes in lower case. */
+const PROTO_TYPES = new Set(["STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"]);
+/** Keys whose values are data, not sub-schemas. */
+const SCHEMA_DATA_KEYS = new Set(["enum", "default", "example", "examples", "const"]);
+
+/**
+ * Converts a Code Assist (`Schema` proto JSON) tool schema to the JSON Schema that the Interactions API accepts:
+ * int64 strings become numbers and upper-case proto type names become lower case. Other values pass unchanged.
+ */
+export function toJsonSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(toJsonSchema);
+  if (!isObj(schema)) return schema;
+  const out: Json = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (INT_SCHEMA_KEYS.has(key) && typeof value === "string" && /^\d+$/.test(value.trim())) out[key] = Number(value.trim());
+    else if (key === "type" && typeof value === "string" && PROTO_TYPES.has(value)) out[key] = value.toLowerCase();
+    else if (key === "type" && Array.isArray(value)) out[key] = value.map((t) => (typeof t === "string" && PROTO_TYPES.has(t) ? t.toLowerCase() : t));
+    else if (SCHEMA_DATA_KEYS.has(key)) out[key] = value;
+    else out[key] = toJsonSchema(value);
+  }
+  return out;
+}
+
 const HOSTED_TOOL_KEYS = new Set([
   "googlesearch",
   "googlesearchretrieval",
@@ -222,7 +247,7 @@ export function translateToInteractionsRequest(
             type: "function",
             name: decl.name,
             ...(typeof decl.description === "string" ? { description: decl.description } : {}),
-            ...(isObj(parameters) ? { parameters } : {}),
+            ...(isObj(parameters) ? { parameters: toJsonSchema(parameters) } : {}),
           });
         }
       }
