@@ -92,7 +92,7 @@ export class PeerManager {
     void this.syncContextMenus();
   }
 
-  /** Target side: validates http/https and opens the URL in a new active tab. */
+  /** Target side: validates http/https and opens the URL in a new background tab. An open_url command can come from an agent (the open shim), and agents never move the owner's foreground. */
   async handleIncomingOpenUrl(id: string, rawUrl: string): Promise<OpenUrlResult> {
     const checked = validateOpenUrl(rawUrl);
     if (!checked.ok) return { id, ok: false, error: checked.error };

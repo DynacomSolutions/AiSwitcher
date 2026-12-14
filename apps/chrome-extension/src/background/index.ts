@@ -47,7 +47,7 @@ executor.requests.onChange(() => { void chrome.runtime.sendMessage({ type: REQUE
 let disconnected = false;
 
 const peers = new PeerManager({
-  createTab: url => api.tabs.openActive(url),
+  createTab: url => api.tabs.create(url),
   sendOpenUrl: (id, targetBrowserId, url) => connection.sendOpenUrl(id, targetBrowserId, url),
   menus: realContextMenusApi(),
 });

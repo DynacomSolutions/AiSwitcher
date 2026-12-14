@@ -29,7 +29,7 @@ class FakeSocket implements SocketLike {
 const flush = () => new Promise(r => setTimeout(r, 0));
 
 describe("PeerManager", () => {
-  test("handleIncomingOpenUrl validates scheme and creates active tab", async () => {
+  test("handleIncomingOpenUrl validates scheme and creates a tab", async () => {
     const created: string[] = [];
     const pm = new PeerManager({
       createTab: async url => { created.push(url); return { id: 101 }; },
