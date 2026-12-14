@@ -268,6 +268,13 @@ export const HELP: Record<string, HelpNode> = {
     },
   },
   statusline: { usage: "ais statusline [--wrap <command>]", desc: "Claude Code statusLine: run <command>, then print cached usage bars" },
+  mcp: {
+    usage: "ais mcp gateway [--config=<path>]",
+    desc: "AIS MCP gateway: one stdio MCP server with tool_search, tool_call and tool_servers over every AIS MCP server",
+    subs: {
+      gateway: sub("ais mcp gateway [--config=<path>]", "Serve the gateway on stdio. The config (default ~/.ais/config/mcp-gateway.json, env AIS_MCP_GATEWAY_CONFIG) names the upstream stdio and http servers"),
+    },
+  },
   memory: {
     usage: "ais memory [show|path|init|edit|add] [--stdin]",
     desc: "Machine-local memory shared by every agent",

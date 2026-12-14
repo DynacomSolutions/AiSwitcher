@@ -242,6 +242,7 @@ then run the real command once. Full recipe: `docs/agents/adding-a-tool.md`.
 - `src/identities/**` (rest): identities.md, module-map.md
 - `src/pair/**`, `src/gateway/device/**`, `src/cli/gateway/pair.ts`: gateway.md ("Device pairing")
 - `src/pi-extension/**`: pi.md
+- `src/mcp-gateway/**`, `src/cli/mcp.ts`: mcp-gateway.md
 - `src/shared/**`: wrappers-and-shims.md, module-map.md
 - `src/cli/auth/**`: provider-first.md, pi.md
 - `src/cli/doctor/**`, `src/cli/identities/**`, other `src/cli/*`: module-map.md
@@ -253,6 +254,7 @@ then run the real command once. Full recipe: `docs/agents/adding-a-tool.md`.
 - Per-file module map, any unfamiliar code: `docs/agents/module-map.md`
 - Identity registry, retirement, dir-pattern matching: `docs/agents/identities.md`
 - Global memory projection and git-base landing: `docs/agents/global-memory.md`
+- AIS MCP gateway (`ais mcp gateway`, tool search and call): `docs/agents/mcp-gateway.md`
 - Wrappers, exec, shims, PATH, nested-launch policy: `docs/agents/wrappers-and-shims.md`
 - Codex defaults, backfill lease: `docs/agents/codex.md`
 - AI Gateway apps, tokens, `ais gateway app|usage`: `docs/agents/gateway.md`
