@@ -737,15 +737,23 @@ describe("visuals and abort hygiene", () => {
     const { readdirSync, readFileSync } = await import("node:fs");
     const dir = new URL("../src/background/", import.meta.url).pathname;
     for (const f of readdirSync(dir)) {
-      // Allowed activations: chrome-api.ts implements tabs.activate (only popups.ts calls it, to restore the owner's tab)
-      // and tabs.openActive (only index.ts wires it to PeerManager for explicit user-triggered open_url commands).
+      // The one allowed activation: chrome-api.ts implements tabs.activate and only popups.ts calls it, to give the owner back their tab.
+      // There is no openActive: open_url from a peer (an agent can send it) opens an inactive tab.
       const src = readFileSync(dir + f, "utf8")
-        .replace("activate: async tabId => { await chrome.tabs.update(tabId, { active: true }); },", "")
-        .replace("openActive: async url => toTab(await chrome.tabs.create({ url, active: true })),", "");
-      expect(src).not.toMatch(/active:\s*true|chrome\.tabs\.highlight|focused:\s*true|captureVisibleTab|bringToFront/);
+        .replace("activate: async tabId => { await chrome.tabs.update(tabId, { active: true }); },", "");
+      expect(src).not.toMatch(/active:\s*true|chrome\.tabs\.highlight|focused:\s*true|captureVisibleTab|bringToFront|openActive|windows\.update/);
       if (f !== "popups.ts") expect(src).not.toMatch(/tabs\.activate\(/);
-      if (f !== "index.ts") expect(src).not.toMatch(/tabs\.openActive\(/);
     }
+  });
+
+  test("every tabs.create in the real Chrome API is inactive, and open_url from a peer uses it", async () => {
+    const { readFileSync } = await import("node:fs");
+    const dir = new URL("../src/background/", import.meta.url).pathname;
+    const api = readFileSync(dir + "chrome-api.ts", "utf8");
+    const creates = api.match(/chrome\.tabs\.create\(/g) ?? [];
+    expect(creates).toHaveLength(1);
+    expect(api).toMatch(/const props: Record<string, unknown> = \{ active: false \};/);
+    expect(readFileSync(dir + "index.ts", "utf8")).toMatch(/createTab: url => api\.tabs\.create\(url\)/);
   });
 
   test("tabs_create opens the tab inactive, in its group", async () => {
