@@ -43,6 +43,8 @@ export interface BrowserEntryDeps {
 
 /** The `browserEntry` option for an agent, or undefined when the agent is not one of the three or no gateway URL is known. */
 export async function browserEntryFor(agentId: string, env: NodeJS.ProcessEnv, deps: BrowserEntryDeps = {}): Promise<RelayOptions["browserEntry"] | undefined> {
+  // When the MCP gateway is active, `ais mcp gateway` serves `ais-browser` instead.
+  if (env.AIS_MCP_GATEWAY_ENABLED === "1") return undefined;
   if (!(RELAY_BROWSER_AGENTS as readonly string[]).includes(agentId)) return undefined;
   const files = relayTokenFiles(agentId, env);
   if (files.length === 0) return undefined;
