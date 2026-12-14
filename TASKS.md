@@ -553,7 +553,7 @@ ETA: 2026-12-12 18:00 ICT
 | 391 | Choose backup scope for mixed OpenCode and Cursor stores | done | | | | | Decision confirmed: use session-only SQLite copies.<br>Verify restored session rows and exclude login data. |
 
 ## 21. Gateway identities and agent pools
-ETA: 2026-12-09 18:00 ICT
+ETA: 2026-12-14 18:00 ICT
 - Clean up gateway identities, give each provider an agent pool and make T3 read pools live from the gateway.
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
@@ -574,6 +574,7 @@ ETA: 2026-12-09 18:00 ICT
 | 441 | Ensurer kube hardening | done | claude | ensure-kube-hardening | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/978 (`cb98619`), ships in v0.5.139.<br>https://github.com/DynacomSolutions/AiSwitcher/pull/978<br>Fixes from the Opus review of #974.<br>A Forbidden apply on a host is a real failure; only a pod skips the Secret.<br>`--request-timeout=10s` on every ensurer kubectl call, 20 s process limit in `runKubectl`.<br>A non-finite reset time gives no label instead of a RangeError (Codex limits). |
 | 485 | Track OpenCode pool capacity for gateway/beam-free | blocked | AiSwitcher coordinator | | | | The gateway returned HTTP 429 twice on 30 Nov. No pool member had headroom below reserve.<br>The session reached the gateway. The turn failed.<br>Reported reset 18 Dec 2026 at 12:22:26 ICT (05:22:26 GMT). Verify headroom and a successful turn when capacity returns. |
 | 544 | Identity data off node disk: logins, transcripts, hooks in the gateway database | in_progress | claude | thomas/feat/identity-root-move | | 2026-12-06 01:30 ICT | 5 Dec owner order. Move identity data outside the shared tree. Object store allowed for now.<br>Audit both HQ nodes. Stop and check login mirrors. Verify all transcripts (23.451). Move the spool. Render hooks and settings at pod start.<br>Remove hide mounts after the audit and spool move. Keep restic. Get owner approval before deletion.<br>Cluster orchestrator and AIS coordinator. |
+| 557 | Refresh a login when its usage read gets HTTP 401 | in_review | claude | thomas/fix/usage-401-refresh | | 2026-12-14 18:00 ICT | Keep-alive renews by time only, so a refused token stayed until traffic.<br>PR https://github.com/DynacomSolutions/AiSwitcher/pull/1537 |
 
 ## 22. T3 question cards for ZCode threads
 - ZCode questions must show their options as buttons in T3, and every answer must reach the agent.
@@ -650,7 +651,7 @@ ETA: 2026-12-13 20:00 ICT
 | 507 | Gemini (antigravity) threads snooze at a pool limit and wake at the reset | done | AIS coordinator thread mcp:launch:0042121b | | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1144, https://github.com/DynacomSolutions/AiSwitcher/pull/1146 and https://github.com/DynacomSolutions/AiSwitcher/pull/1246. |
 | 549 | Show verified usage details for signed-in Gemini Ultra accounts | done | ais-coordinator | | | | [PR 1507](https://github.com/DynacomSolutions/AiSwitcher/pull/1507) [deployed](https://github.com/DynacomSolutions/AiSwitcher/actions/runs/49025021642) on 13 replicas. Nine normal reads showed all three Ultra allowances every time. Five distinct timestamps per account. Each showed 100% remaining. Both Chromium layouts passed. No manual refresh needed. |
 | 554 | Send Code Assist schema integers as numbers on the Ultra route | done | claude t3-2c364c0c4cb3 | | | | Owner fault 13 Dec: `maxItems must be a number` on gemini-4-neon.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1526 (c7027ac9). Live proof follows the release. |
-| 555 | Run each Gemini login on its route client: two pools and per-identity drivers | done | claude t3-2c364c0c4cb3 | thomas/feat/gemini-route-pools |  | | Owner decision 13 Dec: two pools (Antigravity, OpenCode).<br>PR: https://github.com/DynacomSolutions/AiSwitcher/pull/1527<br>Opus review running.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1527 (6231465c). Live after release and T3 instance sync. |
+| 555 | Run each Gemini login on its route client: two pools and per-identity drivers | done | claude t3-2c364c0c4cb3 | thomas/feat/gemini-route-pools | | | Owner decision 13 Dec: two pools (Antigravity, OpenCode).<br>PR: https://github.com/DynacomSolutions/AiSwitcher/pull/1527<br>Opus review running.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1527 (6231465c). Live after release and T3 instance sync. |
 
 ## 25. Provider completeness: CLI, gateway apps and T3 entries
 ETA: 2026-12-02 18:00 ICT
@@ -733,6 +734,14 @@ Ten owner requirements of 2 Dec 2026: stable layout, one Identities page, no Her
 | 535 | Restore legacy host usage to all-time Console totals | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1215 |
 | 537 | Limit Google One sign-in actions to Gemini identities | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1219 |
 | 540 | Keep older usage responses from overwriting newer Console data | done | | | | | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1242 |
+
+## 28. One MCP tool catalogue for every gateway provider
+ETA: 2026-12-17 18:00 ICT
+- AIS MCP gateway with dynamic tool_search and tool_call, so client tool caps never drop servers (Antigravity 64-tool cap). Model: ergon docs/design/mcp.md. Local Higgsfield-only models stay out of scope.
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 556 | Build the AIS MCP gateway with dynamic tool search for all gateway providers | in_progress | claude | | | 2026-12-17 18:00 ICT | Owner approved 14 Dec 2026 (Momento Orchestrator thread).<br>Design doc first, then implementation and T3 wiring for every provider. |
 
 ## Historical task details
 
