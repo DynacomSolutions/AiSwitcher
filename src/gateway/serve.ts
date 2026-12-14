@@ -95,7 +95,7 @@ import { S3ObjectStore } from "./transcripts/object-store.ts";
 import type { GatewayStore } from "./store.ts";
 import { MemoryUsageReadings, PgUsageReadings, type UsageReadings } from "./usage-readings.ts";
 import { createResetLogger, MemoryResetLog, PgResetLog, type ResetLogStore } from "./reset-log.ts";
-import { createCodexResetSource, createUsageSource, fetchCodexResetCredits, fetchGatewayCodexUsage, fetchPoolUsage, withOpencodeUsage, USAGE_READER_PROVIDERS, type FetchUsage } from "./usage-source.ts";
+import { createCodexResetSource, createUsageSource, fetchCodexResetCredits, fetchGatewayCodexUsage, fetchPoolUsage, withOpencodeUsage, withUsageAuthRefresh, USAGE_READER_PROVIDERS, type FetchUsage } from "./usage-source.ts";
 import { appConsumer, type ApiStyle, type GatewayProvider } from "./types.ts";
 import type { IdentitiesFile, Identity } from "../identities/types.ts";
 import { readHeartbeat, writeHeartbeat, type GatewayHeartbeat } from "../identities/gateway-heartbeat.ts";
@@ -1159,7 +1159,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const ultraUsage = readUltraGrant ? createOpenCodeUltraReader(readUltraGrant, () => now().getTime(), hooks.ultraUsage) : undefined;
   const usage = createUsageSource({
     now: () => now().getTime(),
-    fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, fetchPoolUsage), hooks.fetch ?? fetch, () => now().getTime(), undefined, ultraUsage?.read),
+    fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, withUsageAuthRefresh(creds, fetchPoolUsage)), hooks.fetch ?? fetch, () => now().getTime(), undefined, ultraUsage?.read),
     ultraBinding: readUltraGrant && (async (identity) => (await readUltraGrant(identity))?.binding),
     shared: sharedReadings,
     onReading: (provider, identity, reading) => resetLogger.onReading(provider, identity, reading),

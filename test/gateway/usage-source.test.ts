@@ -2,7 +2,7 @@ import { codexResetRelieved, poolResetReview, poolUtilisation } from "../../src/
 import { afterEach, describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
-import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, withOpencodeUsage, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
+import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, withOpencodeUsage, withUsageAuthRefresh, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
 import { MemoryUsageReadings, type UsageReadings } from "../../src/gateway/usage-readings.ts";
 import { fetchGeminiUsage } from "../../src/gateway/gemini-quota.ts";
 import { MemoryResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
@@ -507,6 +507,50 @@ describe("opencode Go usage reading", () => {
     const src = createUsageSource({ fetchUsage: withOpencodeUsage({ get: async () => ({ accessToken: "K" }) }, async () => undefined) });
     await src.prefill("opencode", "m2");
     expect((await src.get("opencode", "m2"))?.noPlan).toBe(true);
+  });
+});
+
+describe("withUsageAuthRefresh", () => {
+  const rejected: PoolUsage = { status: "unavailable", error: "usage endpoint answered HTTP 401 for the gateway member store login", capturedAt: "2026-12-14T00:00:00.000Z" };
+  const creds = (calls: string[], fail?: Error) => ({
+    get: async () => ({ accessToken: "OLD_SYNTHETIC_FIXTURE" }),
+    refreshAfter401: async (provider: string, identity: string, stale: string) => {
+      calls.push(`${provider}/${identity}/${stale}`);
+      if (fail) throw fail;
+      return {};
+    },
+  });
+
+  test("a 401 usage read runs the guarded refresh with the refused token, then reads fresh once", async () => {
+    const calls: string[] = [];
+    const reads: Array<boolean | undefined> = [];
+    const f = withUsageAuthRefresh(creds(calls), async (_p, _i, opts) => {
+      reads.push(opts?.fresh);
+      return reads.length === 1 ? rejected : live(40);
+    }, () => {});
+    expect(await f("codex", "personal")).toEqual(live(40));
+    expect(calls).toEqual(["codex/personal/OLD_SYNTHETIC_FIXTURE"]);
+    expect(reads).toEqual([undefined, true]);
+  });
+
+  test("a failed refresh keeps the first answer and reads only once", async () => {
+    const calls: string[] = [];
+    let reads = 0;
+    const lines: string[] = [];
+    const err = Object.assign(new Error("dead"), { code: "login-dead" });
+    const f = withUsageAuthRefresh(creds(calls, err), async () => { reads++; return rejected; }, (l) => lines.push(l));
+    expect(await f("claude", "a")).toEqual(rejected);
+    expect(reads).toBe(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ event: "usage-auth-refresh", outcome: "failed", code: "login-dead" });
+  });
+
+  test("other failures, other providers and good reads never refresh", async () => {
+    const calls: string[] = [];
+    const other: PoolUsage = { ...rejected, error: "usage endpoint answered HTTP 500" };
+    expect(await withUsageAuthRefresh(creds(calls), async () => other, () => {})("codex", "a")).toEqual(other);
+    expect(await withUsageAuthRefresh(creds(calls), async () => rejected, () => {})("zai", "a")).toEqual(rejected);
+    expect(await withUsageAuthRefresh(creds(calls), async () => live(5), () => {})("codex", "a")).toEqual(live(5));
+    expect(calls).toEqual([]);
   });
 });
 
