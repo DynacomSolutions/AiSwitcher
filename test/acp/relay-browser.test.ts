@@ -66,6 +66,13 @@ describe("relay injection for the three ACP browser agents", () => {
     expect(r.fromClient(setup("session/new", []))).toBeUndefined();
   });
 
+  test("skips direct ais-browser injection when AIS_MCP_GATEWAY_ENABLED=1", async () => {
+    expect(await browserEntryFor("kimi-code", { ...env("kimi-code"), AIS_MCP_GATEWAY_ENABLED: "1" }, deps)).toBeUndefined();
+    expect(await browserEntryFor("zcode", { ...env("zcode"), AIS_MCP_GATEWAY_ENABLED: "1" }, deps)).toBeUndefined();
+    expect(await browserEntryFor("kimi-code", env("kimi-code"), deps)).toBeDefined();
+    expect(await browserEntryFor("zcode", env("zcode"), deps)).toBeDefined();
+  });
+
   test("no token file, no gateway URL or an agent outside the list: no entry", async () => {
     expect(await browserEntryFor("grok-build", env("grok-build"), deps)).toBeUndefined();
     expect(await browserEntryFor("gemini", env("gemini"), deps)).toBeUndefined();
