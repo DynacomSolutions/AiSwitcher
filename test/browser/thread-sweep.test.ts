@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { CallRequest, CallResult } from "../../src/browser/protocol.ts";
 import type { BrowserBinding } from "../../src/browser/types.ts";
-import { decide, runThreadSweep, sweepConfigFromEnv, type SweepConfig, type T3View } from "../../src/gateway/browser/thread-sweep.ts";
+import { stableChatId } from "../../src/browser/chat-id.ts";
+import { decide, fetchT3, runThreadSweep, sweepConfigFromEnv, type SweepConfig, type T3View } from "../../src/gateway/browser/thread-sweep.ts";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 const cfg: SweepConfig = { t3Urls: ["http://t3-a/threads", "http://t3-b/threads"], idleMs: 7_200_000, intervalMs: 3_600_000, dryRun: false };
@@ -64,5 +65,18 @@ describe("sweepConfigFromEnv", () => {
     const c = sweepConfigFromEnv({ BROWSER_SWEEP_T3_URLS: "http://a, http://b", BROWSER_SWEEP_IDLE_SECONDS: "60" })!;
     expect(c.t3Urls).toEqual(["http://a", "http://b"]);
     expect(c.idleMs).toBe(60_000);
+  });
+});
+
+describe("fetchT3 keys", () => {
+  test("a long thread id with % is keyed by the digest the tab group holds", async () => {
+    const long = "thread:delegated-task:command%3Amcp%3A1297b160-1012-4b41-a5e6-554bbe1be9c0%3Adelegate-task%3A6830f3ac-406f-4a9e-aa6a-6a4a1c4e89a4";
+    const fetchFn = (async () => new Response(JSON.stringify({ threads: [{ id: long, state: "running" }, { id: "plain-id-1", state: "idle" }] }))) as unknown as typeof fetch;
+    const view = await fetchT3(["http://t3"], fetchFn);
+    const key = stableChatId({ T3CODE_THREAD_ID: long }) as string;
+    expect(key.startsWith("t3h:")).toBe(true);
+    expect(view.open.has(key)).toBe(true);
+    expect(view.open.has("plain-id-1")).toBe(true);
+    expect(decide(key, view, Date.now(), 7_200_000).keep).toBe(true);
   });
 });

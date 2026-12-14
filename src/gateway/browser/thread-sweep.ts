@@ -1,6 +1,7 @@
 import { SWEEP_END_TOOL, SWEEP_LIST_TOOL, type CallRequest, type CallResult } from "../../browser/protocol.ts";
 import type { BrowserBinding } from "../../browser/types.ts";
 import type { GatewayMetrics } from "../metrics.ts";
+import { stableChatId } from "../../browser/chat-id.ts";
 
 /**
  * Closes the Chrome tab groups of finished T3 threads. The agent closes its own group when its session ends. This sweep is
@@ -48,7 +49,8 @@ export async function fetchT3(urls: string[], fetchFn: typeof fetch = fetch): Pr
     const body = (await res.json()) as { threads?: T3Thread[] };
     const list = Array.isArray(body.threads) ? body.threads : [];
     if (list.length >= T3_LIST_CAP) view.capped = true;
-    for (const t of list) if (typeof t.id === "string") view.open.set(t.id, t);
+    // A tab group holds the chat id the shim sent: the thread id itself, or a `t3h:` digest for a long id that holds `%`. Key the list the same way.
+    for (const t of list) if (typeof t.id === "string") view.open.set(stableChatId({ T3CODE_THREAD_ID: t.id }) ?? t.id, t);
   }
   return view;
 }
