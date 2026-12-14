@@ -321,7 +321,7 @@ describe("codex usage of a routed member", () => {
     const fetchImpl = (async () => new Response("{}", { status: 401 })) as unknown as typeof fetch;
     const r = await fetchCodexLimitsViaStore({ name: "a", label: "a", configDir: dirOf("a") }, { fetchImpl });
     expect(r.status).toBe("unavailable");
-    expect(r.error).toContain("the AIS gateway renews it");
+    expect(r.error).toContain("HTTP 401 for the gateway member store login");
   });
 });
 

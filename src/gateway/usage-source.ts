@@ -319,7 +319,7 @@ export function zaiTokenUsage(result: Parameters<typeof usageFromLimits>[0][numb
   return usageFromLimits([{ ...result, windows: result.windows.filter((w) => w.category !== "other") }]);
 }
 
-/** The agent reserve's utilisation figure, from the same adapters `ais swap` uses (claude, codex, kimi) and, for zai, the same Z.ai quota read `ais limits` uses (zai has no swap pool adapter). Others have none. The poll never refreshes a token (`noRefresh`): rotating a grant is the proxy's job, where it is counted and alerted. */
+/** The agent reserve's utilisation figure, from the same adapters `ais swap` uses (claude, codex, kimi) and, for zai, the same Z.ai quota read `ais limits` uses (zai has no swap pool adapter). Others have none. The read itself never refreshes a token (`noRefresh`). A 401 answer goes to the gateway guarded refresh through `withUsageAuthRefresh`. */
 export const fetchPoolUsage: FetchUsage = async (provider, identity, opts) => {
   if (provider !== "claude" && provider !== "codex" && provider !== "kimi" && provider !== "zai") return undefined;
   const adapter = provider === "zai" ? undefined : poolAdapterFor(provider);
@@ -344,6 +344,36 @@ export async function fetchOpencodeUsage(apiKey: string): Promise<PoolUsage | un
 /** The usage fetcher with the OpenCode Go branch: the opencode provider reads its Go plan with the member's own gateway credential, every other provider uses `base`. */
 export function withOpencodeUsage(creds: { get(provider: GatewayProvider, identity: string): Promise<{ accessToken: string }> }, base: FetchUsage): FetchUsage {
   return (provider, identity, opts) => (provider === "opencode" ? creds.get(provider, identity).then((c) => fetchOpencodeUsage(c.accessToken)) : base(provider, identity, opts));
+}
+
+/** The providers whose usage read is retried after a gateway refresh when the provider refuses the stored access token. */
+const USAGE_AUTH_REFRESH_PROVIDERS: ReadonlySet<GatewayProvider> = new Set(["claude", "codex", "kimi"]);
+const USAGE_AUTH_REJECTED = /\bHTTP 401\b/;
+
+/**
+ * A usage read that the provider refused with HTTP 401 means the stored access token is dead, even when its timestamps say it
+ * is fresh (the keep-alive renews by time only). Without traffic, no proxy 401 ever replaces it. So the gateway runs the same
+ * guarded refresh as a 401 on traffic (`refreshAfter401`: compare-and-swap on the refused token, one refresh per login, its
+ * cooldown, a dead grant marked revoked) and reads once more. A refresh that fails keeps the first answer.
+ */
+export function withUsageAuthRefresh(
+  creds: { get(provider: GatewayProvider, identity: string): Promise<{ accessToken: string }>; refreshAfter401(provider: GatewayProvider, identity: string, staleToken: string): Promise<unknown> },
+  base: FetchUsage,
+  log: (line: string) => void = (line) => console.warn(line),
+): FetchUsage {
+  return async (provider, identity, opts) => {
+    const first = await base(provider, identity, opts);
+    if (!USAGE_AUTH_REFRESH_PROVIDERS.has(provider) || first?.status !== "unavailable" || !USAGE_AUTH_REJECTED.test(first.error ?? "")) return first;
+    try {
+      const stale = (await creds.get(provider, identity)).accessToken;
+      await creds.refreshAfter401(provider, identity, stale);
+    } catch (err) {
+      log(JSON.stringify({ event: "usage-auth-refresh", provider, identity, outcome: "failed", code: (err as { code?: unknown }).code ?? (err as Error).name ?? "error" }));
+      return first;
+    }
+    log(JSON.stringify({ event: "usage-auth-refresh", provider, identity, outcome: "refreshed" }));
+    return base(provider, identity, { ...opts, fresh: true });
+  };
 }
 
 interface Entry {

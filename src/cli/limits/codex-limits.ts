@@ -622,7 +622,7 @@ export async function fetchCodexLimitsViaStore(identity: Identity, deps: CodexSt
       if (view.rows.some((row) => row.toolName === "codex" && row.identity.name === identity.name && row.loginRevoked === true)) {
         return { ...base, windows: [], status: "unavailable", error: "OpenAI rejected this Codex login. Sign in again in the AIS portal, Identities tab." };
       }
-      return { ...base, windows: [], status: "unavailable", error: `usage endpoint answered HTTP ${res.status} for the gateway member store login; the AIS gateway renews it (is the gateway running?)` };
+      return { ...base, windows: [], status: "unavailable", error: `usage endpoint answered HTTP ${res.status} for the gateway member store login; the gateway refreshes this login and reads again` };
     }
     if (!res.ok) return { ...base, windows: [], status: "unavailable", error: `usage endpoint answered HTTP ${res.status}` };
     const nowMs = deps.now?.() ?? Date.now();
