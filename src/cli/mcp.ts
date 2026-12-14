@@ -1,0 +1,26 @@
+import pkg from "../../package.json" with { type: "json" };
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { DEFAULT_CONFIG_PATH, loadGatewayConfig } from "../mcp-gateway/config.ts";
+import { createGatewayServer } from "../mcp-gateway/server.ts";
+import { UpstreamPool } from "../mcp-gateway/upstreams.ts";
+import { CliUsageError } from "./errors.ts";
+
+/**
+ * `ais mcp gateway [--config=<path>]`: the AIS MCP gateway on stdio (docs/agents/mcp-gateway.md). Stdout carries JSON-RPC
+ * only. Config problems go to stderr and to `tool_servers`, and never stop the server, so the client always starts.
+ */
+export async function runMcpCommand(rest: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const [sub] = rest;
+  if (sub !== "gateway") throw new CliUsageError("Usage: ais mcp gateway [--config=<path>]");
+  const path = typeof flags.config === "string" && flags.config !== "" ? flags.config : DEFAULT_CONFIG_PATH();
+  const config = await loadGatewayConfig(path);
+  for (const error of config.errors) process.stderr.write(`ais mcp gateway: ${error}\n`);
+  const pool = new UpstreamPool(config.upstreams);
+  const server = createGatewayServer(pool, pkg.version, config.errors);
+  const closed = new Promise<void>((resolve) => {
+    server.onclose = () => resolve();
+  });
+  await server.connect(new StdioServerTransport());
+  await closed;
+  await pool.close();
+}

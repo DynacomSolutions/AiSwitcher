@@ -184,6 +184,12 @@ src/
                           (the T3 `http` usage limit source for the Gemini Limits tab; the route it
                           reads is src/gateway/admin-t3-quota.ts).
                           See gateway.md, "Gemini", "Gemini on T3's `antigravity` driver" and "T3 Limits tab for Gemini"
+  mcp-gateway/         `ais mcp gateway` (src/cli/mcp.ts): one stdio MCP server with tool_search, tool_call
+                          and tool_servers over every configured upstream MCP server. config.ts (the
+                          `mcp-gateway.json` upstream list, no secret values), search.ts (local ranking,
+                          `<server>__<tool>` names), upstreams.ts (lazy SDK clients, stdio and Streamable
+                          HTTP, failure isolation), server.ts (the three tools, the 256 KiB result bound).
+                          See mcp-gateway.md
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;

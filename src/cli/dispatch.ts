@@ -205,6 +205,11 @@ export async function runCli(argv: string[]): Promise<void> {
       case "memory":
         await runMemoryCommand(rest, flags);
         break;
+      case "mcp": {
+        const { runMcpCommand } = await import("./mcp.ts");
+        await runMcpCommand(rest, flags);
+        break;
+      }
       case "launch":
         await runLaunchCommand(rest, flags);
         break;
