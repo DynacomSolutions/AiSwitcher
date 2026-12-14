@@ -57,6 +57,7 @@ export async function fetchT3(urls: string[], fetchFn: typeof fetch = fetch): Pr
 
 export interface SweepHub {
   connected(): BrowserBinding[];
+  extensionVersion?(binding: string): string | undefined;
   call(browser: string, req: CallRequest, timeoutMs: number): Promise<CallResult>;
 }
 
@@ -72,12 +73,13 @@ export async function runThreadSweep(hub: SweepHub, cfg: SweepConfig, opts: { no
   const now = opts.now ?? Date.now;
   const out: SweepOutcome = { result: "ok", roots: 0, ended: 0 };
   const lists: Array<{ browser: string; roots: string[] }> = [];
+  log(`thread-sweep: connected browsers: ${hub.connected().map((b) => `${b.name}@${hub.extensionVersion?.(b.name) ?? "unknown"}`).join(", ") || "none"}`);
   for (const b of hub.connected()) {
     let why = "no answer";
     const r = await hub.call(b.name, { id: crypto.randomUUID(), session: SWEEP_SESSION, tool: SWEEP_LIST_TOOL, args: {} }, 10_000).catch((e: unknown) => { why = e instanceof Error ? e.message : String(e); return undefined; });
     if (r && !r.ok) why = `${r.error}: ${r.message}`;
     const text = r ? textOf(r) : undefined;
-    if (!text) { log(`thread-sweep: browser=${b.name} gave no list (${why.slice(0, 200)})`); continue; }
+    if (!text) { log(`thread-sweep: browser=${b.name} gave no list version=${hub.extensionVersion?.(b.name) ?? "unknown"} (${why.slice(0, 200)})`); continue; }
     try {
       const parsed = JSON.parse(text) as { roots?: Array<{ root?: unknown }> };
       lists.push({ browser: b.name, roots: (parsed.roots ?? []).map((x) => x.root).filter((x): x is string => typeof x === "string") });
