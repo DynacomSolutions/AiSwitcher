@@ -4,7 +4,7 @@ import type { ModelDailyUsageRow, ModelUsageRow, UsageHistoryRow } from "../../s
 import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../../src/gateway/usage-view.ts";
 import { createApp } from "../../src/server/app.ts";
 import { mergeGatewayUsageWithHistory, usageBucketZone } from "../../src/server/gateway-usage.ts";
-import { buildUsageSeries, encodeUsageSeries, etagMatches, sliceUsageSeries, weekStart } from "../../src/server/usage-series.ts";
+import { buildUsageSeries, encodeUsageSeries, etagMatches, selectUncoveredHostDays, sliceUsageSeries, weekStart } from "../../src/server/usage-series.ts";
 import { NO_MODEL_LABEL } from "../../src/shared/model-id.ts";
 import { bucketCube, decodeUsageSeries, filterCube, identityKey, modelOptions, totalsOf } from "../../apps/web/src/lib/usage-cube.ts";
 import { filterCounterEvidence, USAGE_SCHEMA, type UsageState } from "../../apps/web/src/lib/usage-view.ts";
@@ -718,4 +718,73 @@ test("distributes dailyUsage with reasoning > 0 without double-counting reasonin
   expect(totalsOf(rows).input).toBe(7_000);
   expect(totalsOf(rows).output).toBe(1_400);
   expect(totalsOf(rows).costEstimate).toBeCloseTo(100.1234567, 5);
+});
+
+test("selectUncoveredHostDays preserves post-cutoff outage/gap days without double counting gateway days (H5)", () => {
+  const gwDays = new Set(["2026-11-18", "2026-11-20"]);
+  const hostDays = ["2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "not-a-day"];
+  expect(selectUncoveredHostDays(hostDays, gwDays)).toEqual(["2026-11-17", "2026-11-19", "2026-11-21"]);
+});
+
+test("buildUsageSeries recovers valid post-cutoff host usage on outage/gap days from hostHistory (H5)", async () => {
+  const gwDaily: ModelDailyUsageRow[] = [
+    day("2026-11-18", "claude", "m1", "sonnet-x", 40, 20, { app: "agents-claude", consumer: "agents" }),
+    // 2026-11-19 is a gateway outage/gap day (no gateway rows).
+    day("2026-11-20", "claude", "m1", "sonnet-x", 30, 10, { app: "agents-claude", consumer: "agents" }),
+  ];
+  const gwView: GatewayModelUsageView = { configured: true, rows: total(gwDaily), daily: gwDaily, dailyZone: "UTC" };
+  const gapHistory: GatewayUsageHistoryView = {
+    configured: true,
+    rows: [
+      hist("host-snapshot-models", null, "old-model", 1000, 500),
+      hist("host-snapshot-daily", "2026-11-17", null, 100, 50),
+      hist("host-snapshot-daily", "2026-11-18", null, 999, 999), // overlap: gateway wins
+      hist("host-snapshot-daily", "2026-11-19", null, 200, 100), // post-cutoff gap day: must stay
+      hist("host-snapshot-daily", "2026-11-20", null, 888, 888), // overlap: gateway wins
+    ],
+  };
+  const merged = await mergeGatewayUsageWithHistory(gwView, gapHistory);
+  const cube = buildUsageSeries({ payload: merged, gateway: gwView, hostHistory: gapHistory, pools, zone: "UTC", now: NOW });
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.provider === "anthropic" && r.identity === "m1");
+  expect(rows.filter((r) => r.source === "host").map((r) => r.day).sort()).toEqual(["2026-11-17", "2026-11-19"]);
+  expect(totalsOf(rows.filter((r) => r.day === "2026-11-19")).input).toBe(200);
+  expect(totalsOf(rows.filter((r) => r.day === "2026-11-18")).input).toBe(40);
+  expect(totalsOf(rows.filter((r) => r.day === "2026-11-20")).input).toBe(30);
+});
+
+test("buildUsageSeries distributes remaining host residual onto post-cutoff dailyUsage gap days even when pre-cutoff host days exist (H5)", () => {
+  const gwDaily: ModelDailyUsageRow[] = [
+    day("2026-11-18", "claude", "gap-id", "sonnet-x", 40, 20, { app: "agents-claude", consumer: "agents" }),
+    day("2026-11-20", "claude", "gap-id", "sonnet-x", 30, 10, { app: "agents-claude", consumer: "agents" }),
+  ];
+  const gwView: GatewayModelUsageView = { configured: true, rows: total(gwDaily), daily: gwDaily, dailyZone: "UTC" };
+  const payload = {
+    results: [
+      {
+        provider: "anthropic",
+        identity: { name: "gap-id" },
+        dailyTotals: {
+          "2026-11-17": [100, 50, 0, 0, 2, 0.15],
+          "2026-11-18": [40, 20, 0, 0, 1, 0.06],
+          "2026-11-20": [30, 10, 0, 0, 1, 0.04],
+        },
+        // 2026-11-19 is a post-cutoff gap day present in dailyUsage (not covered by gateway or dailyTotals).
+        dailyUsage: { "2026-11-17": 150, "2026-11-19": 300 },
+        report: {
+          entries: [
+            { model: "sonnet-x", input: 370, output: 180, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 6, cost: 0.55 },
+          ],
+          totalInput: 370, totalOutput: 180, totalCacheRead: 0, totalCacheWrite: 0, totalReasoning: 0, totalMessages: 6, totalCost: 0.55,
+        },
+      },
+    ],
+  };
+  const cube = buildUsageSeries({ payload, gateway: gwView, zone: "UTC", now: NOW });
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows;
+  expect(rows.filter((r) => r.day === null)).toEqual([]);
+  const gapRow = rows.find((r) => r.day === "2026-11-19");
+  expect(gapRow).toBeDefined();
+  expect(gapRow!.source).toBe("host");
+  expect(gapRow!.input).toBe(200);
+  expect(gapRow!.output).toBe(100);
 });
