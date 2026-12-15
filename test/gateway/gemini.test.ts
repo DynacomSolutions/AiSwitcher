@@ -854,7 +854,14 @@ describe("gateway: Gemini pass-through", () => {
     expect(r.refreshed).toEqual(["a"]);
     expect(r.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE"]);
     expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
-    expect((await r.rows())[0]).toMatchObject({ identity: "a", status: "ok", httpStatus: 200 });
+    const rows = await r.rows();
+    expect(rows.map((x) => [x.identity, x.status, x.httpStatus, x.attempt])).toEqual([
+      ["a", "upstream_error", 401, 1],
+      ["a", "ok", 200, 2],
+    ]);
+    expect(rows[0]!.attemptKey).toBeTruthy();
+    expect(rows[1]!.attemptKey).toBeTruthy();
+    expect(rows[0]!.attemptKey).not.toBe(rows[1]!.attemptKey);
   });
 
   test("a 401 never reaches a Code Assist client: a pool member that answers 401 twice is held back and the next member serves", async () => {
@@ -911,7 +918,14 @@ describe("gateway: Gemini pass-through", () => {
     expect(body.error.message).toContain("AIS gateway");
     expect(r.calls).toHaveLength(2);
     expect(r.refreshed).toEqual(["a"]);
-    expect((await r.rows())[0]).toMatchObject({ status: "credential_error", httpStatus: 401 });
+    const rows = await r.rows();
+    expect(rows.map((x) => [x.identity, x.status, x.httpStatus, x.attempt])).toEqual([
+      ["a", "upstream_error", 401, 1],
+      ["a", "credential_error", 401, 2],
+    ]);
+    expect(rows[0]!.attemptKey).toBeTruthy();
+    expect(rows[1]!.attemptKey).toBeTruthy();
+    expect(rows[0]!.attemptKey).not.toBe(rows[1]!.attemptKey);
     expect(requestLog(r).at(-1)).toMatchObject({ status: "credential_error", http: 401, reason: "credential:refresh-failed" });
     // Nothing is held: the next call asks Google again.
     const again = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });

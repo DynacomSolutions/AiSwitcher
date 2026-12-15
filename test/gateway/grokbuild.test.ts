@@ -618,13 +618,27 @@ describe("grokbuild gateway provider", () => {
     expect(res1.status).toBe(200);
     expect(new Uint8Array(await res1.arrayBuffer())).toEqual(expectedBinaryResponse);
     await ctx1.ledger.flush();
-    expect(ctx1.store.rows.find((r) => r.sessionKey === "req-failover-429")).toMatchObject({
+    const rows429 = ctx1.store.rows.filter((r) => r.sessionKey === "req-failover-429");
+    expect(rows429).toHaveLength(2);
+    expect(rows429[0]).toMatchObject({
+      app: "agents-grokbuild",
+      provider: "grokbuild",
+      identity: "pool-a",
+      status: "upstream_error",
+      httpStatus: 429,
+      attempt: 1,
+    });
+    expect(rows429[1]).toMatchObject({
       app: "agents-grokbuild",
       provider: "grokbuild",
       identity: "pool-b",
       status: "ok",
       httpStatus: 200,
+      attempt: 2,
     });
+    expect(rows429[0]!.attemptKey).toBeTruthy();
+    expect(rows429[1]!.attemptKey).toBeTruthy();
+    expect(rows429[0]!.attemptKey).not.toBe(rows429[1]!.attemptKey);
 
     // 2. Member A fails credential exchange (401 -> login-dead) on BidiAppend -> fails over to member B and succeeds.
     const ctx2 = await setupGateway(undefined, ["pool-a", "pool-b"]);

@@ -109,8 +109,9 @@ const PROVIDER_PRICES = {
 const GATEWAY_GO_VARIANT_TARGETS = new Set(["glm-5.2", "glm-5.3", "glm-5.3-flash"]);
 
 function normaliseModelId(model: string): string {
-  const slash = model.indexOf("/");
-  return (slash === -1 ? model : model.slice(slash + 1)).toLowerCase();
+  const trimmed = model.trim();
+  const slash = trimmed.indexOf("/");
+  return (slash === -1 ? trimmed : trimmed.slice(slash + 1)).toLowerCase();
 }
 
 /** Returns an estimate for full, uncached input plus output tokens. Crush
@@ -312,19 +313,17 @@ export const ROUTE_MODEL_ALIASES: Record<string, { claude: string }> = {
   kimi: { claude: "kimi-for-coding" },
 };
 
-/** Z.ai documents Opus, Sonnet and Haiku aliases. A suffix can carry a numeric version or snapshot date. */
-export function isUnknownZaiClaudeModel(model: string): boolean {
-  const id = normaliseModelId(model).trim();
-  return id.startsWith("claude-") && !/^claude-(?:opus|sonnet|haiku)(?:-\d+)*$/.test(id);
+/** True when a model id is a Claude label (`claude-*` or a bare `opus`/`sonnet`/`haiku` alias). */
+export function isClaudeModelLabel(model: string): boolean {
+  const id = normaliseModelId(model);
+  return /^(?:claude-|(?:opus|sonnet|haiku)(?:-|$))/.test(id);
 }
 
 /** The upstream model of a Claude-named request on a route that remaps it; every other model returns unchanged. */
 export function routeUpstreamModel(provider: string, model: string): string {
   const target = ROUTE_MODEL_ALIASES[provider]?.claude;
   if (!target) return model;
-  if (provider === "zai" && isUnknownZaiClaudeModel(model)) return model;
-  const id = normaliseModelId(model);
-  return (provider === "zai" ? id.trim() : id).startsWith("claude-") ? target : model;
+  return isClaudeModelLabel(model) ? target : model;
 }
 
 export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
@@ -389,12 +388,19 @@ function hasChatModelPrice(id: string): boolean {
  * priced model, and Gemini effort suffixes (`-low`, `-medium`, `-high`) are
  * stripped when the unsuffixed model exists. */
 export function normaliseChatModelId(model: string): string {
-  const base = normaliseModelId(model).replace(/-\d{8}$/, "");
+  const base = normaliseModelId(model).replace(/(?:-\d{8}|@\d{8})$/, "");
   const aliased = CHAT_MODEL_ALIASES[base] ?? base;
   if (aliased.startsWith("gemini-")) {
     const unsuffixed = aliased.replace(/-(low|medium|high)$/, "");
     if (unsuffixed !== aliased) {
       const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
+      if (hasChatModelPrice(target)) return target;
+    }
+  }
+  if (!hasChatModelPrice(aliased)) {
+    const stripped = aliased.replace(/(?:\[1m\]|-latest)$/, "");
+    if (stripped !== aliased) {
+      const target = CHAT_MODEL_ALIASES[stripped] ?? stripped;
       if (hasChatModelPrice(target)) return target;
     }
   }
@@ -445,6 +451,10 @@ export function estimateDetailedModelTokenCost(
   const modelId = provider === "opencode-go" ? normaliseOpencodeGoModelId(model) : normaliseModelId(model);
   const useTable = provider !== "opencode" || modelId.startsWith("glm-");
   let price = useTable && Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
+  if (!price && provider === "zai") {
+    const stripped = modelId.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
+    if (Object.hasOwn(prices, stripped)) price = prices[stripped];
+  }
   if (!price && provider === "opencode") {
     const target = normaliseOpencodeGoModelId(model);
     if (GATEWAY_GO_VARIANT_TARGETS.has(target)) price = prices[target];

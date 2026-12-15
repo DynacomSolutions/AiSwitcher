@@ -105,12 +105,47 @@ describe("the vendor price rules", () => {
     "claude-opus-4-6-thinking",
     "claude-sonnet-4-5[1m]",
     "claude-fable-5",
-    "claude-sonnet-unknown",
-  ])("Z.ai alias %s has no inferred price", (model) => {
-    expect(per("zai", model, "inputTokens")).toBeUndefined();
+    "sonnet",
+    "opus",
+    "haiku",
+  ])("Z.ai Claude alias %s prices as the served GLM model, never unpriced or Anthropic", (model) => {
+    expect(per("zai", model, "inputTokens")).toBeCloseTo(0.15, 6);
+    expect(per("zai", model, "outputTokens")).toBeCloseTo(0.5, 6);
     const observed = [{ provider: "zai", model }];
     const view = buildPricingResponse({ fetchedAt: 0, prices: {} }, observed, observed);
-    expect(view.models).toContainEqual(expect.objectContaining({ provider: "zai", model, source: "unpriced", used: true }));
+    expect(view.models).toContainEqual(expect.objectContaining({ provider: "zai", model, source: "alias", resolvedTo: "glm-5.3-flash", used: true }));
+    expect(view.unpricedCount).toBe(0);
+  });
+
+  test.each(["sonnet", "opus", "haiku", "claude-3-7-sonnet-20250219"])("Kimi Claude alias %s prices as kimi-for-coding (kimi-k3.1-pro)", (model) => {
+    expect(per("kimi", model, "inputTokens")).toBeCloseTo(2, 6);
+    expect(per("kimi", model, "outputTokens")).toBeCloseTo(10, 6);
+  });
+
+  test("genuinely unknown model stays unpriced and surfaces zero-token diagnostic counter and warning", async () => {
+    const { mapGatewayIdentityUsage, mapGatewayModelUsage, mapGatewayModelDaily, mapGatewaySessions } = await import("../../src/gateway/usage-view.ts");
+    const unknown = "zai-synthetic-unknown-99";
+    expect(per("zai", unknown, "inputTokens")).toBeUndefined();
+    const warnings: string[] = [];
+    expect(estimateCostWarn("zai", { model: unknown, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, (l) => warnings.push(l))).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(JSON.parse(warnings[0]!)).toEqual({ event: "unpriced_model", provider: "zai", model: unknown, zeroTokens: true });
+    expect(priceNullCostGroup({ provider: "zai", identity: "test", app: "test", model: unknown, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, requests: 2 }))
+      .toEqual({ cost: 0, unpriced: 0, unpricedZeroToken: 2 });
+
+    expect(mapGatewayIdentityUsage({ identities: [{ provider: "zai", identity: "m1", app: "a", unpricedZeroTokenRequests: 2, requests: 2 }] })[0]?.unpricedZeroTokenRequests).toBe(2);
+    expect(mapGatewayModelUsage({ models: [{ provider: "zai", identity: "m1", app: "a", model: unknown, unpricedZeroTokenRequests: 2, requests: 2 }] })[0]?.unpricedZeroTokenRequests).toBe(2);
+    expect(mapGatewayModelDaily({ days: [{ day: "2026-12-15", provider: "zai", identity: "m1", model: unknown, unpricedZeroTokenRequests: 2, requests: 2 }] })[0]?.unpricedZeroTokenRequests).toBe(2);
+    const sessions = mapGatewaySessions({
+      sessions: [{
+        sessionKey: "s1",
+        provider: "zai",
+        app: "a",
+        identities: [{ identity: "m1", turns: 1, unpricedZeroTokenRequests: 2, firstTs: "2026-12-15T00:00:00.000Z", lastTs: "2026-12-15T00:00:00.000Z" }],
+      }],
+    });
+    expect(sessions[0]?.unpricedZeroTokenRequests).toBe(2);
+    expect(sessions[0]?.identities[0]?.unpricedZeroTokenRequests).toBe(2);
   });
 
   test("a Kimi model served by OpenCode Go uses the Moonshot price", () => {

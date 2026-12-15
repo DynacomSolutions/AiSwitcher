@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Hono } from "hono";
-import { ROUTE_MODEL_ALIASES } from "../identities/model-pricing.ts";
+import { isClaudeModelLabel, ROUTE_MODEL_ALIASES } from "../identities/model-pricing.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
 import { isAutoResetProvider, type AutoResetProvider } from "./auto-reset-view.ts";
@@ -349,13 +349,14 @@ async function untilStopped<T>(signal: AbortSignal, work: () => Promise<T>): Pro
  * decided on its first `event:` line, so it flows on without delay. The response is re-created with every byte read
  * put back in front of the rest of the body.
  */
-export async function peekFirstEvent(res: Response, cap: number, signal?: AbortSignal, codexRenewal = false): Promise<{ first: FirstEvent; res: Response }> {
+export async function peekFirstEvent(res: Response, cap: number, signal?: AbortSignal, codexRenewal = false): Promise<{ first: FirstEvent; res: Response; bytes?: Uint8Array }> {
   if (!res.body) return { first: { state: codexRenewal ? "pending" : "pass" }, res };
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   const readRenewal = codexRenewal ? codexRenewalEvents() : undefined;
   let size = 0;
   let first: FirstEvent = { state: "pending" };
+  let peekedBytes: Uint8Array | undefined;
   try {
     while (first.state === "pending" && (readRenewal ? size < cap : size <= cap)) {
       const r = signal ? await untilStopped(signal, () => reader.read()) : await reader.read();
@@ -373,6 +374,7 @@ export async function peekFirstEvent(res: Response, cap: number, signal?: AbortS
         all.set(chunk, at);
         at += chunk.length;
       }
+      peekedBytes = all;
       first = firstEventOf(all);
     }
   } catch (err) {
@@ -380,7 +382,11 @@ export async function peekFirstEvent(res: Response, cap: number, signal?: AbortS
     throw err;
   }
   if (!readRenewal && first.state === "pending") first = { state: "pass" };
-  return { first, res: new Response(chainStream(chunks, reader), { status: res.status, statusText: res.statusText, headers: res.headers }) };
+  return {
+    first,
+    res: new Response(chainStream(chunks, reader), { status: res.status, statusText: res.statusText, headers: res.headers }),
+    ...(first.state === "error" && peekedBytes ? { bytes: peekedBytes } : {}),
+  };
 }
 
 export function isQuotaBody(bytes: Uint8Array): boolean {
@@ -771,6 +777,30 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
   let project = validProjectLabel(req.headers.get(PROJECT_HEADER));
   let recorded = false;
+  interface UpstreamAttemptMeta {
+    attempt: number;
+    attemptKey: string;
+    identity: string;
+    startedAt: number;
+  }
+  const requestAttemptId = trace?.traceId ?? randomUUID();
+  let attemptSeq = 0;
+  const recordedAttemptKeys = new Set<string>();
+  const attemptUsageByRes = new WeakMap<Response, { counts: UsageCounts; streamed: boolean }>();
+  let activeAttempt: UpstreamAttemptMeta | undefined;
+  let lastAttemptMeta: UpstreamAttemptMeta | undefined;
+  const startAttemptMeta = (ident: string): UpstreamAttemptMeta => {
+    const attempt = ++attemptSeq;
+    const meta: UpstreamAttemptMeta = {
+      attempt,
+      attemptKey: `${requestAttemptId}:${attempt}`,
+      identity: ident,
+      startedAt: performance.now(),
+    };
+    lastAttemptMeta = meta;
+    activeAttempt = meta;
+    return meta;
+  };
   /** Gemini only: the Code Assist method and what the last upstream call used (the User-Agent kind and the host), the login's project (never logged) and what Google said. */
   const geminiCall: {
     method?: string;
@@ -802,13 +832,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const name = answered ?? requested;
     const target = app.provider === "zai" || app.provider === "kimi" ? ROUTE_MODEL_ALIASES[app.provider]?.claude : undefined;
     if (name === undefined || target === undefined) return name;
-    const claudeLabel = (m: string): boolean => /^(?:claude-|(?:opus|sonnet|haiku)(?:-|$))/.test(m.trim().toLowerCase());
-    if (answered !== undefined && !claudeLabel(answered)) return answered;
-    return claudeLabel(name) ? target : name;
+    if (answered !== undefined && !isClaudeModelLabel(answered)) return answered;
+    return isClaudeModelLabel(name) ? target : name;
   };
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     recorded = true;
+    const finalAttempt = activeAttempt;
+    if (finalAttempt) recordedAttemptKeys.add(finalAttempt.attemptKey);
     const latencyMs = Math.round(performance.now() - started);
     // Owner rule (5 Dec 2026): only a model call that serves an agent turn is `inference`. A model list, a usage or limit read, a token or
     // profile read, a catalogue read and a refused path are `meta`: no session key, no ledger row, no session or Console session count. A meta call that the
@@ -843,6 +874,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       routeKind,
       // `model` above is the served model (the upstream's own word); the name the client asked for stays apart.
       ...(model ? { requestedModel: model } : {}),
+      ...(finalAttempt ? { attempt: finalAttempt.attempt, attemptKey: finalAttempt.attemptKey } : {}),
     };
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
@@ -1967,6 +1999,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     };
     try {
       let cred = await deps.creds.get(app.provider, ident);
+      let currentAttemptMeta = startAttemptMeta(ident);
       const checkedSend = async (): Promise<Response> => {
         const res = await send(cred, signal, attemptSpanId);
         if (signal.aborted) {
@@ -2006,7 +2039,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           recordAttempt(res.status, res.status >= 400);
           return res;
         }
+        recordRetryAttempt(currentAttemptMeta, 401, await canon(ident));
         await discard(res);
+        currentAttemptMeta = startAttemptMeta(ident);
         res = await checkedSend();
         // A second 401 on a Code Assist call never reaches the client (agy does not retry a 401: it ends the turn with an error, R9c).
         // The member counts as a credential failure: a pool holds it back and gives the request to the next member, and the client gets
@@ -2078,29 +2113,46 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** Members this request blocked (a suspension): the marker is written once for each. */
   const blockedHere = new Set<string>();
   /**
-   * A ledger row with the status only, for the Gemini call a member refused for a limit or a suspension when the pool hands the
-   * request to the next member. No tokens and no metric: the request itself keeps its one row and its one request count.
+   * Records a failed or retried upstream attempt in the ledger with its own attempt metadata and idempotency key.
+   * No metric bump: the request itself keeps its one final row (`record`) and its one request metric count.
    */
-  const noteRefusedAttempt = (member: string, httpStatus: number): void => {
-    if (metaCall) return; // a refused list or probe is meta: no ledger row
+  const recordRetryAttempt = (
+    meta: UpstreamAttemptMeta | undefined,
+    httpStatus: number,
+    member: string,
+    observed?: { counts: UsageCounts; streamed: boolean },
+  ): void => {
+    if (recorded || !meta || recordedAttemptKeys.has(meta.attemptKey)) return;
+    const c = observed?.counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const hasTokens = hasUsageTokens(c);
+    if (metaCall && !hasTokens) return;
+    recordedAttemptKeys.add(meta.attemptKey);
+    const inference = !metaCall;
+    const cost = observed && hasTokens ? estimateCostWarn(app.provider, { ...observed.counts, model: observed.counts.model ?? model }, log) : undefined;
     try {
       deps.ledger.push({
         ts: deps.now().toISOString(),
         app: app.name,
         provider: app.provider,
         identity: member,
+        ...(servedModel(c.model, model) ? { model: servedModel(c.model, model) } : {}),
+        inputTokens: c.inputTokens,
+        outputTokens: c.outputTokens,
+        ...(observed?.counts.reasoningTokens !== undefined ? { reasoningTokens: observed.counts.reasoningTokens } : {}),
+        cacheReadTokens: c.cacheReadTokens,
+        cacheWriteTokens: c.cacheWriteTokens,
+        ...(cost !== undefined ? { estCostUsd: cost } : {}),
         status: "upstream_error",
         httpStatus,
-        latencyMs: Math.round(performance.now() - started),
-        streamed: false,
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        ...(model !== undefined ? { model } : {}),
-        ...(sessionKey ? { sessionKey } : {}),
+        latencyMs: Math.max(0, Math.round(performance.now() - meta.startedAt)),
+        streamed: observed?.streamed ?? false,
+        ...(inference && sessionKey ? { sessionKey } : {}),
         ...(client ? { client } : {}),
         ...(project ?? validProjectLabel(app.defaultProject) ? { project: project ?? validProjectLabel(app.defaultProject) } : {}),
+        routeKind,
+        ...(model ? { requestedModel: model } : {}),
+        attempt: meta.attempt,
+        attemptKey: meta.attemptKey,
       });
     } catch {
       // Observation must never affect the response.
@@ -2292,12 +2344,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Observation must never affect the response.
     }
     const prevProject = geminiCall.project;
+    const prevAttempt = lastAttemptMeta;
     try {
       if (delayMs > 0) {
         await waitForModelCapacity(delayMs);
       }
       const retryRes = await attempt(targetIdentity, signal ?? ctrl.signal, targetName);
-      noteRefusedAttempt(memberIdentity, 404);
+      recordRetryAttempt(prevAttempt, 404, memberIdentity);
       await discard(p.res);
       return { res: retryRes, memberName: targetName, memberIdentity: targetIdentity, retried: true };
     } catch (err) {
@@ -2308,6 +2361,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (isCredentialFailure(err)) {
         await holdCredentialFailure(targetName, err);
+        activeAttempt = prevAttempt;
+        lastAttemptMeta = prevAttempt;
         return { res: p.res, memberName, memberIdentity, retried: true };
       }
       void discard(p.res);
@@ -2349,7 +2404,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         const headers = new Headers(p.res.headers);
         headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
         const id = requestId ?? p.first.requestId;
-        return { retry: { reason: "server_error", quota: true, http: 200, errorType: p.first.errorType, ...(id ? { requestId: id } : {}) }, res: new Response(p.res.body, { status: 200, headers }) };
+        const wrapped = new Response(p.res.body, { status: 200, headers });
+        if (p.bytes && p.bytes.length > 0) {
+          const tap = new UsageTap(adapter.usageStyle(style, rest), res.headers.get("content-type") ?? "text/event-stream");
+          tap.write(p.bytes);
+          const counts = tap.result();
+          if (counts && hasUsageTokens(counts)) {
+            attemptUsageByRes.set(wrapped, { counts, streamed: true });
+          }
+        }
+        return { retry: { reason: "server_error", quota: true, http: 200, errorType: p.first.errorType, ...(id ? { requestId: id } : {}) }, res: wrapped };
       }
       return { res: p.res };
     }
@@ -2381,9 +2445,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * providers: a usage-limit body), or a usage-limit event. The member is held again and `recover` returns nothing, so the wait
    * starts as after a failed renewal. A short rate-limit 429 proves nothing: the member is kept and no wait starts.
    */
-  const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string } | undefined> => {
+  const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string; attempt?: UpstreamAttemptMeta } | undefined> => {
     if (!autoReset) return undefined;
     let unused: Response | undefined;
+    let unusedAttempt: UpstreamAttemptMeta | undefined;
+    let unusedIdentity: string | undefined;
     let spendSent = false;
     const early = new AbortController();
     const leave = () => { if (!spendSent) early.abort(ctrl.signal.reason); };
@@ -2422,12 +2488,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         try {
           const credential = await deps.creds.get(app.provider, restored);
           replay.throwIfAborted();
+          const replayAttempt = startAttemptMeta(restored);
           const res = await send(credential, replay);
           if (replay.aborted) {
+            recordRetryAttempt(replayAttempt, res.status, restored);
             void discard(res);
             return kept;
           }
           unused = res;
+          unusedAttempt = replayAttempt;
+          unusedIdentity = restored;
           if (!res.ok) {
             // A 402 or a proven quota 429 means the member has no room after all: hold it and keep the wait (no `kept`).
             // A short rate-limit 429 proves nothing about the quota: the pool stays restored and starts no wait.
@@ -2493,8 +2563,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           }
           if (performance.now() >= deadlineAt) return kept;
           const accepted = unused;
+          const acceptedAttempt = unusedAttempt;
           unused = undefined;
-          return { res: accepted, identity: restored, name };
+          unusedAttempt = undefined;
+          unusedIdentity = undefined;
+          return { res: accepted, identity: restored, name, attempt: acceptedAttempt };
         } catch {
           // A replay that broke (the client left, the deadline, a send error) is no failed renewal. The `finally` below discards `unused`.
           return kept;
@@ -2506,14 +2579,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return kept;
     } finally {
       ctrl.signal.removeEventListener("abort", leave);
-      if (unused) void discard(unused);
+      if (unused) {
+        if (unusedAttempt && unusedIdentity) recordRetryAttempt(unusedAttempt, unused.status, unusedIdentity);
+        void discard(unused);
+      }
     }
   };
 
   identity = await canon(pick.identity);
   /** The pool member (as named in the pool) whose answer the client gets. */
   let servedBy = pick.identity;
-  const handleLocalGpuPreempted = async (provider: LocalGpuProvider): Promise<Response> => {
+  const handleLocalGpuPreempted = async (provider: LocalGpuProvider, preemptedAttempt?: UpstreamAttemptMeta): Promise<Response> => {
     const statusMessage = await localGpuWait.getStatus(provider, ctrl.signal).catch(() =>
       provider === "basalt"
         ? "Waiting for Basalt on hq RTX 5080: reloading model weights; resumes automatically in ~20s."
@@ -2527,6 +2603,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       !deps.drainSignal?.aborted &&
       localGpuWait.gate.tryEnter(body.bytes.length)
     ) {
+      recordRetryAttempt(preemptedAttempt, 503, identity);
       const bytesLen = body.bytes.length;
       const ownedReleaseBody = releaseBody;
       releaseBody = undefined;
@@ -2600,6 +2677,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       await holdCredentialFailure(pick.identity, err);
     }
     let cur: Response | undefined = first;
+    let curAttempt: UpstreamAttemptMeta | undefined = first ? lastAttemptMeta : undefined;
     if (!poolReplay && cur) {
       if (app.target.kind === "pool") {
         // A body that cannot be replayed (streamed, over the replay cap) gets no failover, but its quota answer still holds
@@ -2613,6 +2691,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (cur.status === 404) {
         const r404 = await retryGeminiTransient404(cur, servedBy, identity);
         cur = r404.res;
+        curAttempt = lastAttemptMeta;
         servedBy = r404.memberName;
         identity = r404.memberIdentity;
       }
@@ -2623,9 +2702,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
             if (!capacityWaited && replayable) {
               capacityWaited = true;
+              recordRetryAttempt(curAttempt, cur.status, identity);
               await discard(cur);
               await waitForModelCapacity(cap.delayMs);
               cur = await attempt(servedBy, ctrl.signal, servedBy);
+              curAttempt = lastAttemptMeta;
               const cap2 = await checkGeminiCapacity(cur, servedBy);
               cur = cap2.res;
               if (cap2.capacity && cap2.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
@@ -2656,6 +2737,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const r404 = await retryGeminiTransient404(cur, servedBy, identity);
           if (r404.memberName !== prevServedBy) tried.add(prevServedBy);
           cur = r404.res;
+          curAttempt = lastAttemptMeta;
           servedBy = r404.memberName;
           identity = r404.memberIdentity;
         }
@@ -2665,13 +2747,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
             if (!capacityWaited && replayable) {
               capacityWaited = true;
+              recordRetryAttempt(curAttempt, cur.status, identity);
               await discard(cur);
               cur = undefined;
+              curAttempt = undefined;
               await waitForModelCapacity(cap.delayMs);
               const excluded = new Set([...(await exhaustedNames()), ...tried, servedBy]);
               const alt = await pickIdentity(app, deps, excluded, model);
               const retryName = "identity" in alt ? alt.identity : servedBy;
               cur = await attempt(retryName, ctrl.signal, retryName);
+              curAttempt = lastAttemptMeta;
               servedBy = retryName;
               identity = await canon(retryName);
               const cap2 = await checkGeminiCapacity(cur, retryName);
@@ -2693,6 +2778,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           suspended = q.suspended === true;
           if (quota && !suspended) holdQuota(servedBy, cur);
           else if (!q.relay) {
+            const curStatus = cur.status;
             const o = await classify(cur);
             cur = o.res;
             retry = o.retry;
@@ -2701,7 +2787,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               holdQuota(servedBy, cur!);
               retry = undefined;
             } else if (retry) overloaded.add(servedBy);
-            if (!cur) credErr = credErr ?? new Error("upstream answer unreadable");
+            if (!cur) {
+              recordRetryAttempt(curAttempt, curStatus, identity);
+              curAttempt = undefined;
+              credErr = credErr ?? new Error("upstream answer unreadable");
+            }
           }
         }
       }
@@ -2727,13 +2817,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             }
             break;
           }
-          // A Gemini call that another member now takes: the refused call keeps a row of its own, with the status only.
-          if (app.provider === "gemini" && cur && (quota || suspended)) noteRefusedAttempt(identity, cur.status);
           name = next.identity;
           // If the next identity cannot even be tried, it is skipped; the client keeps the last upstream answer.
           let second: Response;
+          let secondAttempt: UpstreamAttemptMeta | undefined;
           try {
             second = await whileRecovering(() => attempt(next.identity, recoverySignal));
+            secondAttempt = lastAttemptMeta;
           } catch (err) {
             if (err === shortWaitDrained) {
               throw err;
@@ -2749,6 +2839,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               credErr = err;
               await whileRecovering(() => holdCredentialFailure(name, err));
             }
+            activeAttempt = curAttempt;
             tried.add(name);
             continue;
           }
@@ -2767,6 +2858,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               ));
               if (r404.memberName !== prevName) tried.add(prevName);
               second = r404.res;
+              secondAttempt = lastAttemptMeta;
               name = r404.memberName;
               next.identity = r404.memberName;
             } catch (err) {
@@ -2784,6 +2876,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 credErr = err;
                 await whileRecovering(() => holdCredentialFailure(attemptedTarget, err));
               }
+              activeAttempt = curAttempt;
               tried.add(prevName);
               tried.add(attemptedTarget);
               continue;
@@ -2796,16 +2889,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             if (cap.capacity) {
               if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS && !capacityWaited && replayable) {
                 capacityWaited = true;
+                const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+                recordRetryAttempt(secondAttempt, second.status, secondIdentity);
                 await discard(second);
                 await waitForModelCapacity(cap.delayMs);
                 second = await whileRecovering(() => attempt(name, recoverySignal));
+                secondAttempt = lastAttemptMeta;
                 cap = await checkGeminiCapacity(second, name, recoverySignal);
                 second = cap.res;
               }
               if (cap.capacity) {
                 const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
-                if (cur) void discard(cur);
+                if (cur) {
+                  recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
+                  void discard(cur);
+                }
                 cur = second;
+                curAttempt = secondAttempt;
+                activeAttempt = curAttempt;
                 identity = to;
                 servedBy = next.identity;
                 quota = false;
@@ -2824,6 +2925,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           // The new answer is read before the old one goes: a body that breaks (in `isQuota` or `classify`) leaves the old answer standing.
           let sq: Awaited<ReturnType<typeof isQuota>>;
           let o: { retry?: RetryInfo; res?: Response };
+          const secondStatus = second.status;
           try {
             sq = await isQuota(second, name, recoverySignal);
             o = sq.quota || sq.relay ? { res: sq.res, retry: undefined } : await classify(sq.res, recoverySignal);
@@ -2842,6 +2944,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             o = { retry: { reason: "server_error", http: second.status, errorType: "read_failed" } };
           }
           if (!o.res) {
+            const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+            recordRetryAttempt(secondAttempt, secondStatus, secondIdentity);
+            activeAttempt = curAttempt;
             overloaded.add(name);
             credErr = credErr ?? new Error("upstream answer unreadable");
             if (!cur) retry = o.retry;
@@ -2854,8 +2959,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if ((quota || suspended || capacityFailover) && !sq.quota && o.res.status >= 400) {
             // Once one member is exhausted or suspended, a real error from the next member is the useful answer.
             // Do not hide it by trying another login or by synthesising a whole-pool limit.
-            if (cur) void discard(cur);
+            if (cur) {
+              recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
+              void discard(cur);
+            }
             cur = o.res;
+            curAttempt = secondAttempt;
+            activeAttempt = curAttempt;
             quota = false;
             suspended = false;
             retry = undefined;
@@ -2867,7 +2977,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const left = quota || suspended ? "quota" : capacityFailover ? "model_capacity" : retry ? retry.reason : "credential";
           const from = identity;
           const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
-          if (cur) void discard(cur);
+          if (cur) {
+            recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
+            void discard(cur);
+          }
           deps.metrics.failover(app.name, left);
           try {
             log(JSON.stringify({ event: "failover", app: app.name, reason: left, from, to, ...(retry ? { http: retry.http, ...(retry.errorType ? { errorType: retry.errorType } : {}), ...(retry.requestId ? { requestId: retry.requestId } : {}) } : {}) }));
@@ -2875,6 +2988,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             // Observation must never affect the response.
           }
           cur = o.res;
+          curAttempt = secondAttempt;
+          activeAttempt = curAttempt;
           identity = to;
           servedBy = next.identity;
           quota = sq.quota;
@@ -2901,6 +3016,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (quota && firstQuota && recoverySignal) {
         const original = firstQuota;
+        const curStatusBeforeRecover = cur.status;
+        const curUsageBeforeRecover = attemptUsageByRes.get(cur);
         void discard(cur);
         const restored = await recover(recoveryOwnSignal ?? recoverySignal, original);
         releaseAutoReset?.();
@@ -2909,6 +3026,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         else holdFullPoolProbe();
         if (ctrl.signal.aborted && restored?.res) void discard(restored.res);
         ctrl.signal.throwIfAborted();
+        if (restored?.res) {
+          recordRetryAttempt(curAttempt, curStatusBeforeRecover, identity, curUsageBeforeRecover);
+          curAttempt = restored.attempt;
+          activeAttempt = curAttempt;
+        } else {
+          activeAttempt = curAttempt;
+        }
         // A restored pool without a replay answer (the deadline, a failed replay) gives the client the same error as a failed renewal.
         cur = restored?.res ?? new Response(original.bytes, { status: 429, statusText: original.statusText, headers: original.headers });
         servedBy = restored?.res ? restored.name : original.name;
@@ -2971,8 +3095,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (!cur) throw credErr;
     up = cur;
     if (isLocalGpuProvider(app.provider) && !side && route === undefined && up.status === 503 && !refusals.has(up) && !up.headers.has(GATEWAY_ERROR_HEADER)) {
+      const preemptedAttempt = curAttempt;
       await discard(up);
-      return await handleLocalGpuPreempted(app.provider);
+      return await handleLocalGpuPreempted(app.provider, preemptedAttempt);
     }
     if (app.target.kind === "pool" && !side && up.status < 400) {
       releaseHolds(servedBy);

@@ -27,7 +27,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
   let seen: string[];
   let sleeps: number[];
   let memberStatus: Record<string, number>;
-  let rows: Array<{ status: string; httpStatus: number }> = [];
+  let rows: Array<{ identity?: string; status: string; httpStatus: number; attempt?: number; attemptKey?: string }> = [];
   let rejections = 0;
 
   beforeEach(() => {
@@ -62,7 +62,10 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     store = new MemoryGatewayStore();
     ledger = new LedgerBuffer(store, { max: 100000, flushMs: 3_600_000 });
     const push = ledger.push.bind(ledger);
-    ledger.push = ((r: { status: string; httpStatus: number }) => { rows.push({ status: r.status, httpStatus: r.httpStatus }); return push(r as never); }) as typeof ledger.push;
+    ledger.push = ((r: { identity?: string; status: string; httpStatus: number; attempt?: number; attemptKey?: string }) => {
+      rows.push({ identity: r.identity, status: r.status, httpStatus: r.httpStatus, attempt: r.attempt, attemptKey: r.attemptKey });
+      return push(r as never);
+    }) as typeof ledger.push;
     readings = { a: weekly(100, T0.getTime() + 3 * HOURS), b: weekly(100, T0.getTime() + 5 * HOURS) };
     deps = {
       sleep: async (ms) => { sleeps.push(ms); clock += ms; },
@@ -112,7 +115,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     expect(sleeps).toEqual([]);
     expect(seen).toEqual([]);
     expect(rejections).toBe(1);
-    expect(rows).toEqual([{ status: "rejected", httpStatus: 429 }]);
+    expect(rows.map((r) => ({ status: r.status, httpStatus: r.httpStatus }))).toEqual([{ status: "rejected", httpStatus: 429 }]);
   });
 
   test("streamed request against members over reserve returns native 429 without holding", async () => {
@@ -157,7 +160,13 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     expect(await res.text()).toMatch(/Resets at 2026-11-25T03:01:00\.000Z\./);
     expect(seen).toEqual(["a", "b"]);
     expect(sleeps).toEqual([]);
-    expect(rows).toEqual([{ status: "rejected", httpStatus: 429 }]);
+    expect(rows.map((r) => [r.identity, r.status, r.httpStatus, r.attempt])).toEqual([
+      ["a", "upstream_error", 429, 1],
+      ["b", "rejected", 429, 2],
+    ]);
+    expect(rows[0]!.attemptKey).toBeTruthy();
+    expect(rows[1]!.attemptKey).toBeTruthy();
+    expect(rows[0]!.attemptKey).not.toBe(rows[1]!.attemptKey);
   });
 
   test("fresh full usage readings without a reset report the bounded fallback promptly", async () => {

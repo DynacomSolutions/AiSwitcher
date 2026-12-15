@@ -145,19 +145,27 @@ const CLAUDE_QUOTA = (): Response => new Response('{"type":"error","error":{"typ
 describe("ledger: the account of a retried or failed-over request", () => {
   const claude: Case = { provider: "claude", style: "anthropic", path: "/v1/messages", headers: { "x-claude-code-session-id": SID }, body: { model: "m-synthetic", max_tokens: 1 }, answer: ANTHROPIC_ANSWER };
 
-  test("the first member is out of quota: the member that gave the final answer is recorded, once", async () => {
+  test("the first member is out of quota: the failed attempt and the final answer are both recorded with distinct attempt keys", async () => {
     const { rows } = await rowFor({ ...claude, by: (m) => (m === "bob" ? CLAUDE_QUOTA() : new Response(ANTHROPIC_ANSWER, { headers: { "content-type": "application/json" } })) });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ identity: "alice", sessionKey: SID, status: "ok" });
+    expect(rows.map((r) => [r.identity, r.sessionKey, r.status, r.httpStatus, r.attempt])).toEqual([
+      ["bob", SID, "upstream_error", 429, 1],
+      ["alice", SID, "ok", 200, 2],
+    ]);
+    expect(rows[0]!.attemptKey).toBeTruthy();
+    expect(rows[1]!.attemptKey).toBeTruthy();
+    expect(rows[0]!.attemptKey).not.toBe(rows[1]!.attemptKey);
   });
 
-  test("every member answers with a quota refusal: the row keeps the session and names the last member that was tried, never the pool", async () => {
+  test("every member answers with a quota refusal: each attempt is recorded and the final row keeps the session and names the last member, never the pool", async () => {
     const { rows } = await rowFor({ ...claude, by: () => CLAUDE_QUOTA() });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.sessionKey).toBe(SID);
-    expect(rows[0]!.identity).not.toBe("-");
-    expect(rows[0]!.identity).not.toBe("pool-app");
-    expect(["alice", "bob"]).toContain(rows[0]!.identity);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ sessionKey: SID, status: "upstream_error", httpStatus: 429, attempt: 1 });
+    expect(rows[1]!.sessionKey).toBe(SID);
+    expect(rows[1]!.attempt).toBe(2);
+    expect(rows[0]!.attemptKey).not.toBe(rows[1]!.attemptKey);
+    expect(rows[1]!.identity).not.toBe("-");
+    expect(rows[1]!.identity).not.toBe("pool-app");
+    expect(["alice", "bob"]).toContain(rows[1]!.identity);
   });
 
   test("no member could be tried (no headroom for any): the row keeps the session and has no account", async () => {

@@ -1,5 +1,5 @@
 import "../identities/model-price-source.ts";
-import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, isUnknownZaiClaudeModel, routeUpstreamModel } from "../identities/model-pricing.ts";
+import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, routeUpstreamModel } from "../identities/model-pricing.ts";
 import {
   CONNECT_FLAG_COMPRESSED,
   CONNECT_FLAG_END_STREAM,
@@ -1222,7 +1222,6 @@ export class UsageTap {
 export function estimateCost(provider: GatewayProvider, c: UsageCounts): number | undefined {
   if (provider === "localllm" || provider === "basalt") return 0;
   if (!c.model) return undefined;
-  if (provider === "zai" && isUnknownZaiClaudeModel(c.model)) return undefined;
   // A Claude name sent to Z.ai or Kimi is what the client sent, not what ran: price the model the route serves (routeUpstreamModel).
   const model = routeUpstreamModel(provider, c.model);
   if (provider === "zai") {
@@ -1247,17 +1246,26 @@ export function estimateCost(provider: GatewayProvider, c: UsageCounts): number 
 const warnedModels = new Set<string>();
 
 /** Logs one JSON warning per model per process when a model has no price anywhere. */
-export function warnUnpricedModelOnce(provider: string, model: string, sink: (line: string) => void = (l) => console.warn(l)): void {
-  const key = `${provider}\u0000${model}`;
+export function warnUnpricedModelOnce(
+  provider: string,
+  model: string,
+  sink: (line: string) => void = (l) => console.warn(l),
+  opts?: { zeroTokens?: boolean },
+): void {
+  const zero = opts?.zeroTokens === true;
+  const key = `${provider}\u0000${model}${zero ? "\u0000zero" : ""}`;
   if (warnedModels.has(key)) return;
   warnedModels.add(key);
-  sink(JSON.stringify({ event: "unpriced_model", provider, model }));
+  sink(JSON.stringify({ event: "unpriced_model", provider, model, ...(zero ? { zeroTokens: true } : {}) }));
 }
 
-/** estimateCost plus a once-per-model warning when the model is unknown but carried tokens. */
+/** estimateCost plus a once-per-model warning when the model is genuinely unknown (including zero-token rows). */
 export function estimateCostWarn(provider: GatewayProvider, c: UsageCounts, sink?: (line: string) => void): number | undefined {
   const cost = estimateCost(provider, c);
-  if (cost === undefined && c.model && c.inputTokens + c.outputTokens + c.cacheReadTokens + c.cacheWriteTokens > 0) warnUnpricedModelOnce(provider, c.model, sink);
+  if (cost === undefined && c.model) {
+    const tokens = c.inputTokens + c.outputTokens + c.cacheReadTokens + c.cacheWriteTokens;
+    warnUnpricedModelOnce(provider, c.model, sink, tokens <= 0 ? { zeroTokens: true } : undefined);
+  }
   return cost;
 }
 
@@ -1273,10 +1281,23 @@ export interface NullCostGroup {
   requests: number;
 }
 
+export interface PriceNullCostResult {
+  cost: number;
+  unpriced: number;
+  /** Present when zero-token rows carry a genuinely unknown model name. */
+  unpricedZeroToken?: number;
+}
+
 /** Prices stored NULL-cost rows from their tokens and model at read time. Returns the cost to add and the rows that stay unpriced. */
-export function priceNullCostGroup(g: NullCostGroup): { cost: number; unpriced: number } {
+export function priceNullCostGroup(g: NullCostGroup): PriceNullCostResult {
   const tokens = g.inputTokens + g.outputTokens + g.cacheReadTokens + g.cacheWriteTokens;
-  if (tokens <= 0) return { cost: 0, unpriced: 0 };
+  if (tokens <= 0) {
+    if (g.model) {
+      const cost = estimateCostWarn(g.provider, { ...g, model: g.model });
+      if (cost === undefined) return { cost: 0, unpriced: 0, unpricedZeroToken: g.requests };
+    }
+    return { cost: 0, unpriced: 0 };
+  }
   const cost = g.model ? estimateCostWarn(g.provider, { ...g, model: g.model }) : undefined;
   return cost === undefined ? { cost: 0, unpriced: g.requests } : { cost, unpriced: 0 };
 }

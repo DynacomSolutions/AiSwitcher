@@ -468,8 +468,13 @@ describe("failover and refresh", () => {
     expect(seen.length).toBe(2);
     expect(Buffer.from(seen[1]!.body).toString()).toBe(body);
     const r = await rows();
-    expect(r.length).toBe(1);
-    expect(r[0]).toMatchObject({ identity: "b", httpStatus: 200 });
+    expect(r.map((x) => [x.identity, x.status, x.httpStatus, x.attempt])).toEqual([
+      ["a", "upstream_error", 429, 1],
+      ["b", "ok", 200, 2],
+    ]);
+    expect(r[0]!.attemptKey).toBeTruthy();
+    expect(r[1]!.attemptKey).toBeTruthy();
+    expect(r[0]!.attemptKey).not.toBe(r[1]!.attemptKey);
   });
 
   test("fails over through every member until one succeeds", async () => {
@@ -488,7 +493,14 @@ describe("failover and refresh", () => {
     expect(res.status).toBe(200);
     expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-a", "Bearer tok-b", "Bearer tok-c", "Bearer tok-d"]);
     for (const x of seen) expect(Buffer.from(x.body).toString()).toBe(body);
-    expect((await rows())[0]).toMatchObject({ identity: "d", httpStatus: 200 });
+    const r = await rows();
+    expect(r.map((x) => [x.identity, x.status, x.httpStatus, x.attempt])).toEqual([
+      ["a", "upstream_error", 429, 1],
+      ["b", "upstream_error", 429, 2],
+      ["c", "upstream_error", 429, 3],
+      ["d", "ok", 200, 4],
+    ]);
+    expect(new Set(r.map((x) => x.attemptKey)).size).toBe(4);
   });
 
   test("first 429 then second serves: the client sees 200", async () => {
@@ -502,7 +514,33 @@ describe("failover and refresh", () => {
         : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
     const res = await call("/pool/v1/messages", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(200);
-    expect((await rows())[0]).toMatchObject({ identity: "second", httpStatus: 200 });
+    expect((await rows()).map((x) => [x.identity, x.status, x.httpStatus, x.attempt])).toEqual([
+      ["first", "upstream_error", 429, 1],
+      ["second", "ok", 200, 2],
+    ]);
+  });
+
+  test("200 SSE usage-limit failover records consumed tokens from the failed attempt without double-counting as ok", async () => {
+    const t = await addApp(baseApp({ name: "pool-cx", provider: "codex", style: "openai", target: { kind: "pool" } }));
+    usage.a = live(10);
+    usage.b = live(20);
+    const failedSse = [
+      'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","model":"gpt-5.4"}}\n\n',
+      'event: response.failed\ndata: {"type":"response.failed","response":{"model":"gpt-5.4","status":"failed","error":{"code":"usage_limit_reached","message":"usage limit reached"},"usage":{"input_tokens":120,"output_tokens":10}}}\n\n',
+    ].join("");
+    const okSse = 'event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-5.4","status":"completed","usage":{"input_tokens":120,"output_tokens":50}}}\n\n';
+    handler = (_req, s) =>
+      s.headers.get("authorization") === "Bearer tok-a"
+        ? new Response(failedSse, { status: 200, headers: { "content-type": "text/event-stream" } })
+        : new Response(okSse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    const res = await call("/pool-cx/responses", t, { method: "POST", body: JSON.stringify({ model: "gpt-5.4", stream: true }) });
+    expect(res.status).toBe(200);
+    const r = await rows();
+    expect(r).toHaveLength(2);
+    expect(r[0]).toMatchObject({ identity: "a", status: "upstream_error", httpStatus: 200, streamed: true, inputTokens: 120, outputTokens: 10, attempt: 1 });
+    expect(r[0]!.estCostUsd).toBeGreaterThan(0);
+    expect(r[1]).toMatchObject({ identity: "b", status: "ok", httpStatus: 200, streamed: true, inputTokens: 120, outputTokens: 50, attempt: 2 });
+    expect(r[0]!.attemptKey).not.toBe(r[1]!.attemptKey);
   });
 
   test("an exhausted member is skipped until its reset, then tried again", async () => {
@@ -1246,7 +1284,12 @@ describe("failover and refresh", () => {
     expect(refreshCalls).toBe(1);
     expect(seen.length).toBe(2);
     expect(Buffer.from(seen[1]!.body).toString()).toBe(body);
-    expect((await rows()).length).toBe(1);
+    const r = await rows();
+    expect(r.map((x) => [x.identity, x.status, x.httpStatus, x.attempt])).toEqual([
+      ["id1", "upstream_error", 401, 1],
+      ["id1", "ok", 200, 2],
+    ]);
+    expect(r[0]!.attemptKey).not.toBe(r[1]!.attemptKey);
   });
 
   test("a second 401 is passed through without another refresh", async () => {
