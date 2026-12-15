@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import type { GatewayMetrics } from "./metrics.ts";
 import { decodePartBytes, PartReadError, type PartSource } from "./sessions/part-reader.ts";
 import { hasBadText, INT4_MAX, type SessionsRestoreStore } from "./sessions/session-store.ts";
+import { openPart, SealError } from "./transcripts/seal.ts";
 
 /**
  * Admin routes that read a stored session back, so a pod can fetch a session file before a provider resumes it. They sit under
@@ -18,14 +19,32 @@ import { hasBadText, INT4_MAX, type SessionsRestoreStore } from "./sessions/sess
  *                                                     BEFORE it sends any byte. A mismatch or a missing object is a 502 and nothing is sent.
  */
 
-export const RESTORE_KINDS = ["claude", "codex"] as const;
+export const RESTORE_KINDS = [
+  "claude",
+  "codex",
+  "gemini",
+  "pi",
+  "kimi",
+  "zai",
+  "crush",
+  "zcode",
+  "grok",
+  "opencode",
+  "subq",
+  "cursor",
+  "grokbuild",
+] as const;
 
 export interface SessionsRestoreDeps {
   store: SessionsRestoreStore;
-  /** Where the encrypted part objects come from. */
-  source: PartSource;
-  /** The age identity that decrypts them. Never logged. */
-  identity: string;
+  /** Where `ais_session_*` encrypted part objects come from. Optional when only transcript restore is configured. */
+  source?: PartSource;
+  /** The age identity that decrypts `ais_session_*` parts. Never logged. */
+  identity?: string;
+  /** Where `ais_transcript_*` part objects come from when falling back to the unified transcript archive. */
+  transcriptSource?: PartSource;
+  /** The age identity that decrypts `ais_transcript_*` parts. Falls back to `identity`. Never logged. */
+  transcriptIdentity?: string;
   now?(): Date;
   metrics?: Pick<GatewayMetrics, "sessionsRestoreRequest" | "sessionsRestoreBytes" | "sessionsRestoreError">;
 }
@@ -54,7 +73,7 @@ export function registerSessionsRestore(hono: Hono, deps: SessionsRestoreDeps | 
     hono.all("/sessions/v1/restore/*", () => Response.json({ error: "session restore is not enabled" }, { status: 404 }));
     return;
   }
-  const { store, source, identity, metrics } = deps;
+  const { store, source, identity, transcriptSource, transcriptIdentity, metrics } = deps;
   const fail = (status: 400 | 404 | 502 | 503, error: string, extra?: object): Response =>
     Response.json({ error, ...extra }, { status, ...(status === 503 ? { headers: { "retry-after": "5" } } : {}) });
 
@@ -121,11 +140,35 @@ export function registerSessionsRestore(hono: Hono, deps: SessionsRestoreDeps | 
       if (!part) return { outcome: "unknown", res: fail(404, "unknown_part") };
       let plain: Uint8Array;
       try {
-        const stored = await source.read(part.objectKey);
-        plain = await decodePartBytes(stored, part, identity);
+        if (part.storage === "transcript") {
+          const partSource = transcriptSource ?? source;
+          if (!partSource) throw new PartReadError("fetch", "transcript object store is not configured");
+          const stored = await partSource.read(part.objectKey);
+          plain = await openPart(
+            stored,
+            {
+              plainBytes: part.plainBytes,
+              sha256: part.plainSha256,
+              objectBytes: part.objectBytes,
+              storedSha256: part.storedSha256,
+              encrypted: part.encrypted ?? true,
+            },
+            transcriptIdentity ?? identity,
+          );
+        } else {
+          if (!source) throw new PartReadError("fetch", "session object store is not configured");
+          if (!identity) throw new PartReadError("decrypt", "no age identity is set");
+          const stored = await source.read(part.objectKey);
+          plain = await decodePartBytes(stored, part, identity);
+        }
       } catch (e) {
+        if (e instanceof SealError) {
+          const kind = e.kind === "decrypt" ? "decrypt" : "checksum";
+          metrics?.sessionsRestoreError?.(kind);
+          return { outcome: "error", res: fail(502, "part_unavailable", { reason: kind }) };
+        }
         if (!(e instanceof PartReadError)) throw e;
-        // The length and the SHA-256 are checked inside decodePartBytes: a part that fails any check never reaches the client.
+        // The length and the SHA-256 are checked inside decodePartBytes / openPart: a part that fails any check never reaches the client.
         const kind = e.kind === "decrypt" ? "decrypt" : e.kind === "integrity" ? "checksum" : "store";
         metrics?.sessionsRestoreError?.(kind);
         return { outcome: "error", res: fail(502, "part_unavailable", { reason: kind }) };
