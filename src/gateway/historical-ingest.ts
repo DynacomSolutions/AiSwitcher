@@ -1,8 +1,10 @@
 import { claudeRefsFromPath } from "../cli/sessions/claude-indexer.ts";
 import { parseMetaLine } from "../cli/sessions/codex.ts";
+import { estimateChatModelTokenCost } from "../identities/model-pricing.ts";
 import type { Identity } from "../identities/types.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
+import { isRemovedProvider } from "../shared/removed-providers.ts";
 import { absolutePathFromProjectKey, buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "./transcript-project.ts";
 import { claudeProjectFolder, classifyTranscript } from "./transcripts/classify.ts";
 import { createKimiStepTracker } from "./transcripts/kimi-usage.ts";
@@ -23,16 +25,16 @@ import { codexSessionMetaId, codexSessionMetaProject } from "../cli/sessions/cod
 export const HISTORICAL_INGEST_APP = "historical-ingest";
 
 /** Tools whose JSONL transcripts in `ais_transcript_file` carry per-turn token usage. */
-export const HISTORICAL_TRANSCRIPT_TOOLS = ["claude", "codex", "kimi", "pi", "gemini", "subq"] as const;
+export const HISTORICAL_TRANSCRIPT_TOOLS = ["claude", "codex", "kimi", "pi", "gemini", "subq", "grok"] as const;
 
 /**
  * Providers whose pre-gateway history has no per-turn JSONL token transcripts in `ais_transcript_file`
- * (AWS Cost Explorer, SQLite-backed tools, or Grok chat_history without usage counters).
- * Note: `extractHistoricalHistoryEvents` reconciles ALL canonical gateway providers in
+ * (AWS Cost Explorer or SQLite-backed tools).
+ * Note: `extractHistoricalHistoryEvents` reconciles ALL historical providers in
  * `gateway_usage_history` (subtracting already-ingested transcript totals so transcript-backed
  * providers keep their project attribution while filling every pre-gateway gap without double-counting).
  */
-export const HISTORY_ONLY_PROVIDERS = new Set<GatewayProvider>(["bedrock", "grok", "opencode", "zai"]);
+export const HISTORY_ONLY_PROVIDERS = new Set<GatewayProvider>(["bedrock", "opencode", "zai"]);
 
 /**
  * True when an archived transcript identity names a shared pool/swap directory (`swap`, `pool`,
@@ -58,14 +60,18 @@ const PROVIDER_MAP: Record<string, GatewayProvider> = {
   grok: "grok",
   xai: "grok",
   kimi: "kimi",
+  "kimi-code": "kimi",
   moonshot: "kimi",
   zai: "zai",
   "z-ai": "zai",
   "z.ai": "zai",
+  zhipu: "zai",
+  zcode: "zai",
   opencode: "opencode",
   "opencode-go": "opencode",
   gemini: "gemini",
   google: "gemini",
+  antigravity: "gemini",
   subq: "subq",
   bedrock: "bedrock",
   "aws-bedrock": "bedrock",
@@ -74,14 +80,44 @@ const PROVIDER_MAP: Record<string, GatewayProvider> = {
   basalt: "basalt",
 };
 
-/** Maps a tool or canonical usage provider name to its gateway provider, or undefined. */
+/** Active gateway provider, retired historical provider (such as `ali`), or preserved unknown provider string. */
+export type HistoricalProvider = GatewayProvider | (string & {});
+
+export interface HistoricalProviderResolution {
+  provider: HistoricalProvider;
+  /** True when the input matched a canonical gateway provider or a known retired provider (`ali`). */
+  known: boolean;
+  /** Original raw provider string before normalisation. */
+  raw: string;
+}
+
+/** Maps a tool or canonical usage provider name to its active gateway provider, or undefined. */
 export function canonicalGatewayProvider(raw: string): GatewayProvider | undefined {
   return PROVIDER_MAP[raw.trim().toLowerCase()];
 }
 
+/**
+ * Resolves a historical provider name without dropping unrecognised strings.
+ * Active aliases map to their canonical gateway provider, retired providers (such as `ali`) keep their
+ * retired name as known, and any other string is preserved normalised with `known: false`.
+ */
+export function resolveHistoricalProvider(raw: string): HistoricalProviderResolution {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "") return { provider: "unknown", known: false, raw };
+  const active = PROVIDER_MAP[normalized];
+  if (active) return { provider: active, known: true, raw };
+  if (isRemovedProvider(normalized)) return { provider: normalized, known: true, raw };
+  return { provider: normalized, known: false, raw };
+}
+
+/** Maps a historical provider name to its canonical provider, preserving retired and unknown names honestly. */
+export function canonicalHistoricalProvider(raw: string): HistoricalProvider {
+  return resolveHistoricalProvider(raw).provider;
+}
+
 export interface HistoricalUsageEvent {
   ts: string;
-  provider: GatewayProvider;
+  provider: HistoricalProvider;
   identity: string;
   model: string | null;
   inputTokens: number;
@@ -114,6 +150,8 @@ export interface TranscriptStreamExtractInput {
    * the earlier bound applies.
    */
   cutoffForProvider?: (provider: GatewayProvider) => number | undefined;
+  /** Optional diagnostic callback invoked when an unrecognised provider name is preserved. */
+  onUnknownProvider?: (info: HistoricalProviderResolution) => void;
 }
 
 export interface TranscriptExtractInput extends TranscriptStreamExtractInput {
@@ -126,8 +164,9 @@ export interface HistoricalTranscriptExtractor {
   finish(): HistoricalUsageEvent[];
 }
 
-function effectiveCutoffMs(input: TranscriptStreamExtractInput, provider: GatewayProvider): number | undefined {
-  const perProvider = input.cutoffForProvider?.(provider);
+function effectiveCutoffMs(input: TranscriptStreamExtractInput, provider: HistoricalProvider): number | undefined {
+  const gw = canonicalGatewayProvider(provider);
+  const perProvider = gw ? input.cutoffForProvider?.(gw) : undefined;
   if (input.cutoffMs !== undefined && perProvider !== undefined) {
     return Math.min(input.cutoffMs, perProvider);
   }
@@ -215,7 +254,7 @@ function pickLineProject(hit: TranscriptLineProjects): string | undefined {
 
 function makeEvent(params: {
   tsMs: number;
-  provider: GatewayProvider;
+  provider: HistoricalProvider;
   identity: string;
   model: string | null;
   inputTokens: number;
@@ -239,9 +278,20 @@ function makeEvent(params: {
     cacheReadTokens: params.cacheReadTokens,
     cacheWriteTokens: params.cacheWriteTokens,
   };
+  const gwProvider = canonicalGatewayProvider(params.provider);
   const priced = params.explicitCost !== undefined && params.explicitCost !== null && params.explicitCost >= 0
     ? params.explicitCost
-    : estimateCost(params.provider, counts) ?? null;
+    : gwProvider
+      ? estimateCost(gwProvider, counts) ?? null
+      : params.model
+        ? estimateChatModelTokenCost(
+            params.model,
+            params.inputTokens,
+            params.outputTokens,
+            params.cacheReadTokens,
+            params.cacheWriteTokens,
+          ) ?? null
+        : null;
   return {
     ts: new Date(params.tsMs).toISOString(),
     provider: params.provider,
@@ -611,8 +661,9 @@ function createPiExtractor(
       const rawProvider = typeof msg.provider === "string" ? msg.provider.trim().toLowerCase() : "";
       // Skip native CLI adapters whose turns are already recorded in claude/codex transcripts.
       if (rawProvider === "claude-cli" || rawProvider === "codex-cli" || rawProvider === "party-cli") return;
-      const provider = canonicalGatewayProvider(rawProvider);
-      if (!provider) return;
+      const resolvedProvider = resolveHistoricalProvider(rawProvider);
+      if (!resolvedProvider.known) input.onUnknownProvider?.(resolvedProvider);
+      const provider = resolvedProvider.provider;
 
       const tsMs = parseTimestampMs(entry.timestamp);
       if (tsMs === undefined) return;
@@ -695,11 +746,22 @@ function createGenericJsonlExtractor(
           lineProj = picked;
         }
       }
-      const tsMs = parseTimestampMs(entry.timestamp ?? entry.ts ?? entry.time);
-      if (tsMs === undefined) return;
       const msg = entry.message && typeof entry.message === "object" ? (entry.message as Record<string, unknown>) : undefined;
+      const tsMs = parseTimestampMs(
+        entry.timestamp ??
+          entry.ts ??
+          entry.time ??
+          entry.created_at ??
+          entry.createdAt ??
+          msg?.timestamp ??
+          msg?.ts ??
+          msg?.time ??
+          msg?.created_at ??
+          msg?.createdAt,
+      );
+      if (tsMs === undefined) return;
       const usageMeta = (entry.usageMetadata ?? msg?.usageMetadata) as Record<string, unknown> | undefined;
-      const usage = (entry.usage ?? msg?.usage) as Record<string, unknown> | undefined;
+      const usage = (entry.usage ?? msg?.usage ?? entry.token_usage ?? msg?.token_usage) as Record<string, unknown> | undefined;
       if (!usageMeta && !usage) return;
 
       const eventIdx = idx++;
@@ -715,10 +777,30 @@ function createGenericJsonlExtractor(
         inputTokens = Math.max(0, prompt - cacheReadTokens);
         outputTokens = nonNegInt(usageMeta.candidatesTokenCount) + nonNegInt(usageMeta.thoughtsTokenCount);
       } else if (usage && typeof usage === "object") {
-        inputTokens = nonNegInt(usage.input_tokens ?? usage.prompt_tokens);
+        const promptDetails =
+          usage.prompt_tokens_details && typeof usage.prompt_tokens_details === "object"
+            ? (usage.prompt_tokens_details as Record<string, unknown>)
+            : undefined;
+        const inputDetails =
+          usage.input_tokens_details && typeof usage.input_tokens_details === "object"
+            ? (usage.input_tokens_details as Record<string, unknown>)
+            : undefined;
+        const rawInput = nonNegInt(usage.input_tokens ?? usage.prompt_tokens);
         outputTokens = nonNegInt(usage.output_tokens ?? usage.completion_tokens);
-        cacheReadTokens = nonNegInt(usage.cache_read_input_tokens ?? usage.cached_tokens);
-        cacheWriteTokens = nonNegInt(usage.cache_creation_input_tokens);
+        const openAiCachedRaw =
+          promptDetails?.cached_tokens ??
+          inputDetails?.cached_tokens ??
+          usage.cached_tokens ??
+          usage.cached_input_tokens;
+        if (openAiCachedRaw !== undefined) {
+          cacheReadTokens = Math.min(nonNegInt(openAiCachedRaw), rawInput);
+          cacheWriteTokens = nonNegInt(usage.cache_creation_input_tokens);
+          inputTokens = Math.max(0, rawInput - cacheReadTokens);
+        } else {
+          inputTokens = rawInput;
+          cacheReadTokens = nonNegInt(usage.cache_read_input_tokens);
+          cacheWriteTokens = nonNegInt(usage.cache_creation_input_tokens);
+        }
       }
 
       const model =
@@ -776,6 +858,8 @@ export function createHistoricalTranscriptExtractor(
       return createGenericJsonlExtractor("gemini", input, explicitProject);
     case "subq":
       return createGenericJsonlExtractor("subq", input, explicitProject);
+    case "grok":
+      return createGenericJsonlExtractor("grok", input, explicitProject);
     default:
       return { pushLine: () => {}, finish: () => [] };
   }
@@ -794,7 +878,7 @@ export function extractHistoricalTranscriptEvents(input: TranscriptExtractInput)
 }
 
 export interface HistoricalTranscriptTotal {
-  provider: GatewayProvider;
+  provider: HistoricalProvider;
   identity: string;
   day: string;
   inputTokens: number;
@@ -835,6 +919,8 @@ export interface ExtractHistoricalHistoryOptions {
   liveFirstMsByKey?: ReadonlyMap<string, number>;
   /** Optional per-provider pool-member live gateway first instant (ms since epoch) for pool transcript cutoffs. */
   poolLiveFirstMsByProvider?: ReadonlyMap<GatewayProvider, number>;
+  /** Optional diagnostic callback invoked when an unrecognised provider name is preserved. */
+  onUnknownProvider?: (info: HistoricalProviderResolution) => void;
 }
 
 interface UsageTotals {
@@ -1030,7 +1116,7 @@ export function distributeByWeights(total: number, weights: readonly number[], u
  * Drops duplicate alias rows when two raw provider spellings (for example `zai` and `z-ai`) map to
  * the same canonical provider and carry identical totals for the same `(day, model)`.
  */
-function dedupeAliasRows(rows: readonly UsageHistoryStored[], canonicalProvider: GatewayProvider): UsageHistoryStored[] {
+function dedupeAliasRows(rows: readonly UsageHistoryStored[], canonicalProvider: HistoricalProvider): UsageHistoryStored[] {
   if (rows.length <= 1) return [...rows];
   const ordered = [...rows].sort((a, b) => {
     const aCanon = a.provider.trim().toLowerCase() === canonicalProvider ? 0 : 1;
@@ -1087,10 +1173,11 @@ export function extractHistoricalHistoryEvents(
     string,
     { zone: string; daily: UsageHistoryStored[]; dailyTokens: UsageHistoryStored[]; models: UsageHistoryStored[] }
   >();
-  const provZone = new Map<GatewayProvider, string>();
+  const provZone = new Map<HistoricalProvider, string>();
   for (const r of rows) {
-    const provider = canonicalGatewayProvider(r.provider);
-    if (!provider) continue;
+    const resolved = resolveHistoricalProvider(r.provider);
+    if (!resolved.known) opts.onUnknownProvider?.(resolved);
+    const provider = resolved.provider;
     if (!provZone.has(provider)) provZone.set(provider, r.zone || "UTC");
     const key = `${provider}\u0000${r.identity}`;
     let bucket = byKey.get(key);
@@ -1109,8 +1196,9 @@ export function extractHistoricalHistoryEvents(
     return liveFirstDayByKey.get(key);
   };
 
-  const providerCutoffDay = (provider: GatewayProvider): string | undefined => {
-    const poolMs = opts.poolLiveFirstMsByProvider?.get(provider);
+  const providerCutoffDay = (provider: HistoricalProvider): string | undefined => {
+    const gw = canonicalGatewayProvider(provider);
+    const poolMs = gw ? opts.poolLiveFirstMsByProvider?.get(gw) : undefined;
     if (poolMs !== undefined && Number.isFinite(poolMs)) {
       return dayInZoneSafe(poolMs, provZone.get(provider) ?? "UTC");
     }
@@ -1173,14 +1261,14 @@ export function extractHistoricalHistoryEvents(
   }
 
   interface PendingDaily extends UsageTotals {
-    provider: GatewayProvider;
+    provider: HistoricalProvider;
     identity: string;
     day: string;
     model: string | null;
   }
 
   interface PendingModelEvent extends UsageTotals {
-    provider: GatewayProvider;
+    provider: HistoricalProvider;
     identity: string;
     model: string | null;
     effectiveDay: string;
@@ -1190,11 +1278,11 @@ export function extractHistoricalHistoryEvents(
   }
 
   const dailyByProvDay = new Map<string, PendingDaily[]>();
-  const modelsByProv = new Map<GatewayProvider, PendingModelEvent[]>();
+  const modelsByProv = new Map<HistoricalProvider, PendingModelEvent[]>();
   const out: HistoricalUsageEvent[] = [];
 
   for (const [key, bucket] of byKey) {
-    const [provider, identity] = key.split("\u0000") as [GatewayProvider, string];
+    const [provider, identity] = key.split("\u0000") as [HistoricalProvider, string];
     const cutoffDay = cutoffFor(key, bucket.zone);
 
     const dailyRows = dedupeAliasRows(bucket.daily, provider);
@@ -1380,7 +1468,7 @@ export function extractHistoricalHistoryEvents(
     const leftSum =
       leftover.inputTokens + leftover.outputTokens + leftover.cacheReadTokens + leftover.cacheWriteTokens + leftover.estCostUsd;
     if (leftSum > 0) {
-      const provider = provDayKey.slice(0, provDayKey.indexOf("\u0000")) as GatewayProvider;
+      const provider = provDayKey.slice(0, provDayKey.indexOf("\u0000")) as HistoricalProvider;
       const day = provDayKey.slice(provDayKey.indexOf("\u0000") + 1);
       const provCutoff = providerCutoffDay(provider);
       if (provCutoff === undefined || day < provCutoff) {
@@ -1426,7 +1514,7 @@ export function extractHistoricalHistoryEvents(
   for (const [provDayKey, totals] of poolTrByProvDay) {
     if (dailyByProvDay.has(provDayKey)) continue;
     const sep = provDayKey.indexOf("\u0000");
-    const provider = provDayKey.slice(0, sep) as GatewayProvider;
+    const provider = provDayKey.slice(0, sep) as HistoricalProvider;
     const day = provDayKey.slice(sep + 1);
     const provCutoff = providerCutoffDay(provider);
     if (provCutoff !== undefined && day >= provCutoff) continue;
@@ -1437,7 +1525,7 @@ export function extractHistoricalHistoryEvents(
 
   for (const [provDayKey, deduct] of poolForModelsByProvDay) {
     const sep = provDayKey.indexOf("\u0000");
-    const provider = provDayKey.slice(0, sep) as GatewayProvider;
+    const provider = provDayKey.slice(0, sep) as HistoricalProvider;
     const day = provDayKey.slice(sep + 1);
     const covering = (modelsByProv.get(provider) ?? []).filter(
       (item) =>

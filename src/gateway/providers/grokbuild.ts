@@ -1,3 +1,4 @@
+import { extractGrokbuildRequestModel } from "../connect-rpc.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter, type ProviderCredential } from "./shared.ts";
 
 /**
@@ -45,4 +46,5 @@ export const grokbuildAdapter: ProviderAdapter = {
   stripRequestHeaders: BASE_STRIP_HEADERS,
   refreshable: true,
   usageStyle: () => GROKBUILD_USAGE_STYLE,
+  modelFromBody: extractGrokbuildRequestModel,
 };

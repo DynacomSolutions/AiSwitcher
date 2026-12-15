@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGatewayApp, styleForPath, type GatewayDeps } from "../../src/gateway/app.ts";
+import { encodeConnectFrame } from "../../src/gateway/connect-rpc.ts";
 import { CredentialCache, GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER } from "../../src/gateway/errors.ts";
+import { ProtoWriter } from "../../src/gateway/gemini-live-proto.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { CODEX_MODELS_FRESH_MS } from "../../src/gateway/models-cache.ts";
@@ -696,6 +698,66 @@ describe("grokbuild gateway provider", () => {
     const { store } = await setupGateway();
     expect(await styleForPath({ store }, `/${GROKBUILD_SHARED_PREFIX}`)).toBe("cursor");
     expect(await styleForPath({ store }, `/${GROKBUILD_SHARED_PREFIX}/v1/models`)).toBe("cursor");
+  });
+
+  test("RunSSE extracts token usage and vendor cost from binary ConnectRPC protobuf frames while relaying byte-identically", async () => {
+    const usageWriter = new ProtoWriter();
+    usageWriter.writeVarint(1, 1_000);
+    usageWriter.writeVarint(2, 300);
+    usageWriter.writeVarint(3, 200);
+    usageWriter.writeVarint(4, 50);
+
+    const modelDetails = new ProtoWriter();
+    modelDetails.writeString(1, "grok-build-latest");
+
+    const serverMsg = new ProtoWriter();
+    serverMsg.writeMessage(4, modelDetails.finish());
+    serverMsg.writeMessage(12, usageWriter.finish());
+
+    const prevBinary = expectedBinaryResponse;
+    expectedBinaryResponse = new Uint8Array(encodeConnectFrame(serverMsg.finish()));
+
+    try {
+      const { gw, poolTok, ledger, store } = await setupGateway();
+      const runReq = new ProtoWriter();
+      runReq.writeMessage(4, modelDetails.finish());
+      const clientMsg = new ProtoWriter();
+      clientMsg.writeMessage(1, runReq.finish());
+      const reqBytes = encodeConnectFrame(clientMsg.finish());
+
+      const res = await gw.request("http://gw.test/agents-grokbuild/agent.v1.AgentService/RunSSE", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${poolTok}`,
+          "content-type": "application/connect+proto",
+          "connect-protocol-version": "1",
+          "x-request-id": "req-meter-0001",
+        },
+        body: reqBytes,
+      });
+      expect(res.status).toBe(200);
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(expectedBinaryResponse);
+
+      await ledger.flush();
+      const row = store.rows.find((r) => r.provider === "grokbuild" && r.sessionKey === "req-meter-0001");
+      expect(row).toBeDefined();
+      expect(row).toMatchObject({
+        app: "agents-grokbuild",
+        provider: "grokbuild",
+        identity: "pool-a",
+        model: "grok-build-latest",
+        inputTokens: 1000,
+        outputTokens: 300,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 50,
+        status: "ok",
+        routeKind: "model",
+      });
+      const expectedCost = (1000 * 2 + 300 * 6 + 200 * 0.3 + 50 * 2) / 1_000_000;
+      expect(row!.estCostUsd).toBeCloseTo(expectedCost, 10);
+    } finally {
+      expectedBinaryResponse = prevBinary;
+    }
   });
 
   test("regression: existing providers routes are unchanged", () => {

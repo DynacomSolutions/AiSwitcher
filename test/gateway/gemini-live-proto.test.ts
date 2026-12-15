@@ -609,4 +609,57 @@ describe("gemini-live-proto: BidiGenerateContentServerMessage round-trip", () =>
     expect(decodeGrpcStatusDetails("")).toEqual({ errorReasons: [] });
     expect(decodeGrpcStatusDetails("%%%not-valid-proto%%%")).toEqual({ errorReasons: [] });
   });
+
+  test("usageMetadata round-trips on field 7 and also decodes from field 10 with modality details", () => {
+    const encoded = encodeServerMessage({
+      serverContent: { turnComplete: true },
+      usageMetadata: {
+        promptTokenCount: 400,
+        responseTokenCount: 120,
+        totalTokenCount: 550,
+        cachedContentTokenCount: 100,
+        toolUsePromptTokenCount: 20,
+        thoughtsTokenCount: 30,
+        promptTokensDetails: [
+          { modality: "AUDIO", tokenCount: 320 },
+          { modality: "TEXT", tokenCount: 80 },
+        ],
+        responseTokensDetails: [{ modality: "AUDIO", tokenCount: 120 }],
+        cacheTokensDetails: [{ modality: "TEXT", tokenCount: 100 }],
+      },
+    });
+    const decoded = decodeServerMessage(encoded);
+    expect(decoded.isTurnComplete).toBe(true);
+    expect(decoded.usageMetadata).toEqual({
+      promptTokenCount: 400,
+      responseTokenCount: 120,
+      totalTokenCount: 550,
+      cachedContentTokenCount: 100,
+      toolUsePromptTokenCount: 20,
+      thoughtsTokenCount: 30,
+      promptTokensDetails: [
+        { modality: "AUDIO", tokenCount: 320 },
+        { modality: "TEXT", tokenCount: 80 },
+      ],
+      responseTokensDetails: [{ modality: "AUDIO", tokenCount: 120 }],
+      cacheTokensDetails: [{ modality: "TEXT", tokenCount: 100 }],
+    });
+    expect(decoded.json.usageMetadata).toEqual(decoded.usageMetadata);
+
+    // Also verify generativelanguage field 10 wire placement with field 5 cachedContentTokenCount.
+    const metaWriter = new ProtoWriter();
+    metaWriter.writeVarint(1, 250);
+    metaWriter.writeVarint(2, 60);
+    metaWriter.writeVarint(5, 50);
+    metaWriter.writeVarint(10, 15);
+    const outer = new ProtoWriter();
+    outer.writeMessage(10, metaWriter.finish());
+    const fromField10 = decodeServerMessage(outer.finish());
+    expect(fromField10.usageMetadata).toEqual({
+      promptTokenCount: 250,
+      responseTokenCount: 60,
+      cachedContentTokenCount: 50,
+      thoughtsTokenCount: 15,
+    });
+  });
 });

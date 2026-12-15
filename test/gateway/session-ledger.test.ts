@@ -4,7 +4,7 @@ import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { BODY_TAIL_BYTES, clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "../../src/gateway/session-key.ts";
-import { foldSessionUsage } from "../../src/gateway/session-usage.ts";
+import { aggregateSessionProviders, foldSessionUsage, sessionUsageTotals } from "../../src/gateway/session-usage.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import { mapGatewaySessions } from "../../src/gateway/usage-view.ts";
@@ -338,5 +338,42 @@ describe("the proxy writes the session key to the ledger", () => {
 
   test("a request with no session id leaves the row out of the session view", async () => {
     expect(await run({})).toEqual([]);
+  });
+});
+
+describe("multi-provider session aggregation (H7)", () => {
+  test("counts distinct sessions across providers while preserving all per-provider spend", () => {
+    const folded = foldSessionUsage([
+      { sessionKey: SID, provider: "claude", app: "pool-a", client: "claude-cli", identity: "alice", turns: 8, inputTokens: 800, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 1.5, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: ["sonnet-x"], firstTs: at(1), lastTs: at(5) },
+      { sessionKey: SID, provider: "bedrock", app: "pool-b", client: "claude-cli", identity: "aws-main", turns: 3, inputTokens: 400, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.75, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: ["sonnet-x"], firstTs: at(6), lastTs: at(9) },
+    ]);
+    expect(folded).toHaveLength(2);
+    const totals = sessionUsageTotals(folded);
+    expect(totals.all.sessions).toBe(1);
+    expect(totals.all.requests).toBe(11);
+    expect(totals.all.tokens).toBe(1500);
+    expect(totals.all.estCostUsd).toBeCloseTo(2.25, 9);
+    expect(totals.byProvider.map((p) => [p.provider, p.sessions, p.estCostUsd])).toEqual([
+      ["bedrock", 1, 0.75],
+      ["claude", 1, 1.5],
+    ]);
+
+    const agg = aggregateSessionProviders(
+      folded.map((s) => ({
+        provider: s.provider,
+        app: s.app,
+        activeIdentity: s.activeIdentity,
+        turns: s.turns,
+        tokens: s.inputTokens + s.outputTokens + s.cacheReadTokens + s.cacheWriteTokens,
+        estCostUsd: s.estCostUsd,
+        firstTs: s.firstTs,
+        lastTs: s.lastTs,
+      })),
+    )!;
+    expect(agg.provider).toBe("claude");
+    expect(agg.turns).toBe(11);
+    expect(agg.tokens).toBe(1500);
+    expect(agg.estCostUsd).toBeCloseTo(2.25, 9);
+    expect(agg.providers.map((p) => p.provider)).toEqual(["claude", "bedrock"]);
   });
 });

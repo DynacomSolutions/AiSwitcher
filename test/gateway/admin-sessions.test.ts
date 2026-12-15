@@ -13,7 +13,8 @@ import {
 import { favouritesToken } from "../../src/gateway/favourites-token.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { migrate } from "../../src/gateway/pg-store.ts";
-import { startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
+import { createSessionObjectExists, startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
+import { S3PartSource } from "../../src/gateway/sessions/part-reader.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { partObjectPrefix, SessionStore, type IngestResult, type SessionFileKey } from "../../src/gateway/sessions/session-store.ts";
@@ -636,3 +637,59 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 }
+
+describe("sessionObjectExists S3 wiring (L1)", () => {
+  test("createSessionObjectExists returns undefined and warns when S3 env vars are missing", () => {
+    const warnings: string[] = [];
+    const fn = createSessionObjectExists({}, (m) => warnings.push(m));
+    expect(fn).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("AIS_SESSIONS_S3_ENDPOINT");
+  });
+
+  test("S3PartSource.exists verifies object readability via HEAD and rejects missing or bad keys", async () => {
+    const presentKey = "objects/v1/claude/abcdef0123456789/g0/part-0.age";
+    const missingKey = "objects/v1/claude/abcdef0123456789/g0/part-1.age";
+    const errorKey = "objects/v1/claude/abcdef0123456789/g0/part-err.age";
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.endsWith(presentKey)) return new Response(null, { status: 200, headers: { "content-length": "42" } });
+        if (path.endsWith(missingKey)) return new Response(null, { status: 404 });
+        if (path.endsWith(errorKey)) return new Response("boom", { status: 500 });
+        return new Response(null, { status: 404 });
+      },
+    });
+    try {
+      const env = {
+        AIS_SESSIONS_S3_ENDPOINT: `http://127.0.0.1:${server.port}`,
+        AIS_SESSIONS_S3_BUCKET: "test-bucket",
+        AIS_SESSIONS_S3_PREFIX: "objects/v1/",
+        AIS_SESSIONS_S3_REGION: "auto",
+        AIS_SESSIONS_S3_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ACCESS_KEY",
+        AIS_SESSIONS_S3_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_SECRET_KEY",
+      };
+      const check = createSessionObjectExists(env);
+      expect(check).toBeDefined();
+      expect(await check!(presentKey)).toBe(true);
+      expect(await check!(missingKey)).toBe(false);
+      // Out-of-prefix or traversal keys return false without hitting S3.
+      expect(await check!("../escape")).toBe(false);
+      expect(await check!("other/prefix/part.age")).toBe(false);
+      // Upstream S3 error propagates as PartReadError so ingest answers 503 rather than object_missing.
+      const source = new S3PartSource({
+        endpoint: env.AIS_SESSIONS_S3_ENDPOINT,
+        bucket: env.AIS_SESSIONS_S3_BUCKET,
+        prefix: env.AIS_SESSIONS_S3_PREFIX,
+        region: env.AIS_SESSIONS_S3_REGION,
+        accessKeyId: env.AIS_SESSIONS_S3_ACCESS_KEY_ID,
+        secretAccessKey: env.AIS_SESSIONS_S3_SECRET_ACCESS_KEY,
+      });
+      await expect(source.exists(errorKey)).rejects.toMatchObject({ kind: "fetch" });
+    } finally {
+      server.stop(true);
+    }
+  });
+});

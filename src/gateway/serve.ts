@@ -43,7 +43,7 @@ import { PgAutoResetStore, type AutoResetStore } from "./auto-reset-store.ts";
 import { withStoreWaitTimeout } from "./admin-store.ts";
 import { SessionStore, type SessionsRestoreStore } from "./sessions/session-store.ts";
 import type { SessionsIngestStore } from "./admin-sessions.ts";
-import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv } from "./sessions/enrich-config.ts";
+import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv, sessionsS3ConfigFromEnv } from "./sessions/enrich-config.ts";
 import { S3PartSource, type PartSource } from "./sessions/part-reader.ts";
 import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState } from "./admin.ts";
 import { GeminiState } from "./gemini-state.ts";
@@ -82,7 +82,7 @@ import { listAppModels } from "./models-union.ts";
 import { CachedGatewayStore } from "./cache-store.ts";
 import { CredentialCache, GatewayCredentialError, geminiPoolMemberNames, loadRegistryFor, loginCommand, type RefreshFn } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, providerError } from "./errors.ts";
-import { errorTag, LedgerBuffer } from "./ledger-buffer.ts";
+import { defaultLedgerSpoolDir, errorTag, LedgerBuffer, type LedgerBufferOptions } from "./ledger-buffer.ts";
 import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
@@ -201,7 +201,7 @@ export interface GatewayHooks {
    * so the kubelet restarts the container (default 5 minutes). The clock is `now`.
    */
   connectRetry?: { initialMs?: number; maxMs?: number; healthzLimitMs?: number; attemptTimeoutMs?: number };
-  ledger?: { max: number; flushMs: number };
+  ledger?: LedgerBufferOptions;
   /** Tests: replaces or disables (null) the OTLP/HTTP span exporter. Default: enabled only when OTEL_EXPORTER_OTLP_* is set. */
   otel?: OtelExporter | null;
   /** How often the app and token cache is re-read for changes made by other instances. */
@@ -302,6 +302,24 @@ const posInt = (v: string | undefined, fallback: number): number => {
   const n = v === undefined || v.trim() === "" ? Number.NaN : Number(v);
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 };
+
+/**
+ * Builds the production session object existence check backed by HoardDB / S3 (`AIS_SESSIONS_S3_*`).
+ * Returns undefined (and logs a warning) when the S3 read settings are absent.
+ */
+export function createSessionObjectExists(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = (m) => console.warn(m),
+): ((key: string) => Promise<boolean>) | undefined {
+  try {
+    const cfg = sessionsS3ConfigFromEnv(env);
+    const source = new S3PartSource(cfg);
+    return (key: string) => source.exists(key);
+  } catch (err) {
+    warn(`gateway: session object existence check stays off: ${(err as Error).message}`);
+    return undefined;
+  }
+}
 
 /**
  * The chat settings from the environment. Chat is off (undefined) unless `AIS_GATEWAY_CHAT_GROUP` and `AIS_GATEWAY_CHAT_MCP_URL` are set.
@@ -864,11 +882,15 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const inner = (hooks.openStore ?? ((url: string) => new PgGatewayStore(url, { sql: sharedSql, listener: sharedListener })))(opts.databaseUrl);
   const store = new CachedGatewayStore(inner);
   const publicHosts = hooks.publicHosts ?? publicHostsFromEnv();
-  const ledger = new LedgerBuffer(store, hooks.ledger ?? { max: 50_000, flushMs: 2_000 });
+  const ledger = new LedgerBuffer(store, hooks.ledger ?? { max: 50_000, flushMs: 2_000, spoolDir: defaultLedgerSpoolDir() });
   const otel = hooks.otel === undefined ? createOtelExporterFromEnv(process.env) : (hooks.otel ?? undefined);
   const metrics = new PrometheusMetrics({
     ledgerDepth: () => ledger.depth,
     ledgerDropped: () => ledger.dropped,
+    ledgerSpooled: () => ledger.spooled,
+    ledgerReplayed: () => ledger.replayed,
+    ledgerSpooledDepth: () => ledger.spooledDepth,
+    ledgerQuarantined: () => ledger.quarantined,
     ...(otel ? { otelDropped: () => otel.dropped, otelQueueDepth: () => otel.depth } : {}),
   });
   const runaway = new RunawayTracker(runawayFromEnv(process.env));
@@ -921,6 +943,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // The modules load only when the flag is on: every `ais` process reads its imports at start.
   const sessionsEnrich = hooks.openStore || !sessionsEnrichEnabled(process.env) ? undefined : (await import("./sessions/enrich-setup.ts")).createSessionsEnrichment({ env: process.env, sql: sharedSql, isLeader: () => !leader || leader.isLeader() });
   if (sessionsEnrich) metrics.sections.push(sessionsEnrich.render);
+  // Session object existence check for ingest: uses the test hook when supplied, else wires the HoardDB / S3 read key.
+  const sessionObjectExists = hooks.sessionObjectExists ?? (opts.sessions ? createSessionObjectExists(process.env) : undefined);
   // Session restore (off unless AIS_GATEWAY_SESSIONS_RESTORE_TOKEN is set): the same read-only object key and age identity as the enrichment.
   let restoreDeps: { store: SessionsRestoreStore; source: PartSource; identity: string } | undefined;
   if (opts.sessionsRestore) {
@@ -1680,7 +1704,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
             ...(opts.sessions.flushGapSeconds !== undefined ? { flushGapSeconds: opts.sessions.flushGapSeconds } : {}),
             now,
             metrics,
-            ...(hooks.sessionObjectExists ? { objectExists: hooks.sessionObjectExists } : {}),
+            ...(sessionObjectExists ? { objectExists: sessionObjectExists } : {}),
           },
         }
       : {}),

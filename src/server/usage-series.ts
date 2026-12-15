@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { consumerOf } from "../gateway/types.ts";
 import { distributeByWeights } from "../gateway/historical-ingest.ts";
-import type { GatewayModelUsageView, PoolMembership } from "../gateway/usage-view.ts";
+import type { GatewayModelUsageView, GatewayUsageHistoryView, PoolMembership } from "../gateway/usage-view.ts";
 import { isRemovedUsageProvider } from "../cli/usage/providers.ts";
 import { estimateChatModelTokenCost } from "../identities/model-pricing.ts";
 import { NO_MODEL_LABEL, reportableModelOrLabel } from "../shared/model-id.ts";
@@ -24,10 +24,9 @@ import { GATEWAY_NO_ACCOUNT_NAME, NO_ACCOUNT_LEDGER_IDENTITY, PROVIDER_BY_TOOL, 
  *    their host totals and span (an estimate; only the total of an identity stays exact). Model null stays only where
  *    the report names no model.
  *
- * No usage counts twice. The payload of `/api/usage` is already spliced by `spliceHostRowsWithGateway`: for one
- * provider and identity, days before the first gateway day come from the host, and days from the first gateway day on
- * come from the gateway only. The cube follows the same cut: a day that has gateway rows takes its rows from the
- * gateway, and every other day of the payload is a host row.
+ * No usage counts twice. A day that has gateway rows takes its rows from the gateway. Any day where gateway rows are
+ * absent (whether before the first gateway day or on a post-cutoff outage/gap day) retains valid host usage from the
+ * payload or optional `hostHistory`, rather than suppressing post-cutoff gap days behind a one-way first-day cutoff.
  */
 
 /** The row count for all time above which days older than {@link WEEK_AFTER_DAYS} days go out at week grain. */
@@ -182,12 +181,31 @@ export interface BuildUsageSeriesInput {
   payload: unknown;
   /** The gateway view that the payload was merged with. Absent or unconfigured: host rows only. */
   gateway?: GatewayModelUsageView;
+  /** Optional host history snapshot view used to recover valid host daily usage on post-cutoff outage/gap days where gateway rows are absent. */
+  hostHistory?: GatewayUsageHistoryView;
   /** Live pools by tool, to name the pool of an identity. */
   pools?: ReadonlyMap<string, readonly PoolMembership[]>;
   zone: string;
   now?: Date;
   maxRows?: number;
   weekAfterDays?: number;
+}
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Selects valid host days that have no live gateway rows for the same day.
+ * Unlike a one-way `day < firstGatewayDay` cutoff, this preserves host usage on outage/gap days
+ * after the first live gateway observation while still preventing double counting on days the gateway covers.
+ */
+export function selectUncoveredHostDays(hostDays: Iterable<string>, gatewayDays?: ReadonlySet<string>): string[] {
+  const out = new Set<string>();
+  for (const day of hostDays) {
+    if (!ISO_DAY.test(day)) continue;
+    if (gatewayDays?.has(day)) continue;
+    out.add(day);
+  }
+  return [...out].sort();
 }
 
 class Dict<T extends string> {
@@ -551,6 +569,26 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     }
   }
 
+  // Optional host history daily rows (host-snapshot-daily) for non-destructive gap recovery on days where gateway rows are absent.
+  const hostHistoryDaily = new Map<string, Map<string, [number, number, number, number, number, number]>>();
+  if (input.hostHistory?.configured && !input.hostHistory.error) {
+    for (const row of input.hostHistory.rows) {
+      if (row.source !== "host-snapshot-daily" || !row.day || !ISO_DAY.test(row.day)) continue;
+      if (isRemovedUsageProvider(row.provider)) continue;
+      const key = keyOf(PROVIDER_BY_TOOL[row.provider] ?? row.provider, row.identity);
+      const byDay = hostHistoryDaily.get(key) ?? new Map<string, [number, number, number, number, number, number]>();
+      const cur = byDay.get(row.day) ?? [0, 0, 0, 0, 0, 0];
+      cur[0] += num(row.inputTokens);
+      cur[1] += num(row.outputTokens);
+      cur[2] += num(row.cacheReadTokens);
+      cur[3] += num(row.cacheWriteTokens);
+      cur[4] += num(row.messages);
+      cur[5] += num(row.estCostUsd);
+      byDay.set(row.day, cur);
+      hostHistoryDaily.set(key, byDay);
+    }
+  }
+
   const results = (input.payload as { results?: unknown } | null | undefined)?.results;
   for (const raw of Array.isArray(results) ? (results as ResultLike[]) : []) {
     const rawProvider = typeof raw.provider === "string" ? raw.provider : "";
@@ -637,9 +675,32 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
       }
     }
 
-    // Host daily token weights (`host-snapshot-daily-tokens` -> `dailyUsage`) when `dailyTotals` has no host days:
-    // distribute the pre-gateway host residual across those real daily dates instead of emitting `day: null`.
-    if (report && hostDayCount === 0 && raw.dailyUsage) {
+    const coveredDays = new Set<string>(dailyEntries.map(([d]) => d));
+    const gatewayDaySet = gatewayDays ? new Set<string>(gatewayDays.keys()) : undefined;
+
+    // Non-destructive post-cutoff gap recovery from hostHistory: any day absent from both dailyEntries and live gateway rows stays.
+    const historyDays = hostHistoryDaily.get(keyOf(provider, name));
+    if (historyDays) {
+      for (const day of selectUncoveredHostDays(historyDays.keys(), gatewayDaySet)) {
+        if (coveredDays.has(day)) continue;
+        const v = historyDays.get(day)!;
+        const [input, output, cacheRead, cacheWrite, messages, cost] = v;
+        if (input + output + cacheRead + cacheWrite + messages + cost <= 0) continue;
+        coveredDays.add(day);
+        hostDayCount += 1;
+        datedInput += input; datedOutput += output; datedCacheRead += cacheRead; datedCacheWrite += cacheWrite;
+        datedMessages += messages; datedCost += cost;
+        out.push({
+          day, provider: providerId, identity: identityId, pool, app: -1, consumer: -1, model: -1, source: hostId, costKind: estimate,
+          input, output, cacheRead, cacheWrite, reasoning: 0, messages, cost,
+        });
+      }
+    }
+
+    // Host daily token weights (`host-snapshot-daily-tokens` -> `dailyUsage`):
+    // distribute any remaining host residual across uncovered daily dates (including post-cutoff outage/gap days)
+    // instead of emitting `day: null`.
+    if (report && raw.dailyUsage) {
       const remIn = Math.max(0, (reportTotals?.input ?? 0) - datedInput);
       const remOut = Math.max(0, (reportTotals?.output ?? 0) - datedOutput);
       const remCr = Math.max(0, (reportTotals?.cacheRead ?? 0) - datedCacheRead);
@@ -656,10 +717,12 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
         remMsg > RESIDUAL_EPS ||
         remCost > RESIDUAL_EPS;
       if (hasResidual) {
-        const coveredDays = new Set<string>(dailyEntries.map(([d]) => d));
-        const hostTokenDays = Object.entries(raw.dailyUsage)
-          .filter(([d, tokens]) => /^\d{4}-\d{2}-\d{2}$/.test(d) && num(tokens) > 0 && !coveredDays.has(d) && !gatewayDays?.has(d))
-          .sort((a, b) => a[0].localeCompare(b[0]));
+        const hostTokenDays = selectUncoveredHostDays(
+          Object.entries(raw.dailyUsage)
+            .filter(([d, tokens]) => !coveredDays.has(d) && num(tokens) > 0)
+            .map(([d]) => d),
+          gatewayDaySet,
+        ).map((d) => [d, raw.dailyUsage![d]!] as const);
         if (hostTokenDays.length > 0) {
           const weights = hostTokenDays.map(([, tokens]) => num(tokens));
           const inParts = distributeByWeights(remIn, weights, 1);

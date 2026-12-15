@@ -55,6 +55,28 @@ export class S3PartSource implements PartSource {
       throw new PartReadError("fetch", `the part object could not be read${code ? ` (${code})` : ""}`);
     }
   }
+  async exists(objectKey: string, timeoutMs = 10_000): Promise<boolean> {
+    if (!objectKey || objectKey.includes("..") || objectKey.startsWith("/") || !objectKey.startsWith(this.cfg.prefix)) {
+      return false;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.client.file(objectKey).exists(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })), timeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      const code = String((err as { code?: unknown })?.code ?? "");
+      if (code === "NoSuchKey" || code === "ERR_S3_NO_SUCH_KEY" || /no such key|not found/i.test(String((err as Error)?.message ?? ""))) {
+        return false;
+      }
+      throw new PartReadError("fetch", `the part object could not be checked${code ? ` (${code})` : ""}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 }
 
 /** Decrypts one part: age, then gunzip, then the checks against the part row. Returns the plain bytes of the byte range. */

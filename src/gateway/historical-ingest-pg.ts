@@ -9,6 +9,7 @@ import { validProjectLabel } from "../shared/project-label.ts";
 import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
   canonicalGatewayProvider,
+  canonicalHistoricalProvider,
   createHistoricalTranscriptExtractor,
   extractHistoricalHistoryEvents,
   HISTORICAL_INGEST_APP,
@@ -16,6 +17,7 @@ import {
   isPoolIdentity,
   isSharedTranscriptIdentity,
   type BedrockIdentityNames,
+  type HistoricalProviderResolution,
   type HistoricalTranscriptExtractor,
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
@@ -355,21 +357,148 @@ export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsage
 
 type LineReadResult = { skippedRecords: number } | { miss: string };
 
-/** Frame on raw LF bytes so a split UTF-8 character counts once and decodes with the rest of its record. */
-function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolean | void) {
+/** Maximum string literal length kept when streaming-compacting a JSONL record that exceeds `maxLineBytes`. */
+const MAX_COMPACT_STRING_CHARS = 4096;
+
+/**
+ * Streams an oversized JSONL line and truncates only oversized JSON string literal
+ * values (> MAX_COMPACT_STRING_CHARS) while preserving all JSON structure, keys,
+ * numbers, timestamps, usage counters, model names, and project paths. Returns
+ * undefined if the compacted line still exceeds `maxLineBytes` or is not a JSON object.
+ */
+function createOversizedJsonLineCompactor(maxLineBytes: number) {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const parts: string[] = [];
+  let buf = "";
+  let outBytes = 0;
+  let overflow = false;
+  let inString = false;
+  let escaped = false;
+  let unicodeLeft = 0;
+  let strChars = 0;
+  let truncatingStr = false;
+  let firstChunk = true;
+
+  const flushBuf = (): void => {
+    if (buf.length === 0) return;
+    outBytes += Buffer.byteLength(buf, "utf8");
+    if (outBytes > maxLineBytes) {
+      overflow = true;
+      parts.length = 0;
+      buf = "";
+      return;
+    }
+    parts.push(buf);
+    buf = "";
+  };
+
+  const emitChar = (ch: string): void => {
+    if (overflow) return;
+    buf += ch;
+    if (buf.length >= 4096) flushBuf();
+  };
+
+  const feedText = (text: string): void => {
+    if (overflow || text.length === 0) return;
+    const s = firstChunk ? text.replace(/^\uFEFF/u, "") : text;
+    firstChunk = false;
+    for (let i = 0; i < s.length && !overflow; i++) {
+      const ch = s[i]!;
+      if (!inString) {
+        emitChar(ch);
+        if (ch === '"') {
+          inString = true;
+          escaped = false;
+          unicodeLeft = 0;
+          strChars = 0;
+          truncatingStr = false;
+        }
+        continue;
+      }
+      if (unicodeLeft > 0) {
+        unicodeLeft -= 1;
+        if (!truncatingStr) emitChar(ch);
+      } else if (escaped) {
+        escaped = false;
+        if (ch === "u") unicodeLeft = 4;
+        if (!truncatingStr) emitChar(ch);
+      } else if (ch === "\\") {
+        if (!truncatingStr && strChars >= MAX_COMPACT_STRING_CHARS) {
+          truncatingStr = true;
+        } else if (!truncatingStr) {
+          strChars += 1;
+          emitChar(ch);
+        }
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        truncatingStr = false;
+        emitChar(ch);
+      } else if (!truncatingStr) {
+        const code = ch.charCodeAt(0);
+        if (code >= 0xd800 && code <= 0xdbff && strChars + 1 >= MAX_COMPACT_STRING_CHARS) {
+          truncatingStr = true;
+        } else if (strChars >= MAX_COMPACT_STRING_CHARS) {
+          truncatingStr = true;
+        } else {
+          strChars += 1;
+          emitChar(ch);
+        }
+      }
+    }
+  };
+
+  return {
+    feed(bytes: Uint8Array): void {
+      if (overflow || bytes.length === 0) return;
+      feedText(decoder.decode(bytes, { stream: true }));
+    },
+    finish(): string | undefined {
+      if (overflow) return undefined;
+      feedText(decoder.decode());
+      flushBuf();
+      if (overflow || inString) return undefined;
+      const joined = parts.join("");
+      const trimmed = joined.trimStart();
+      if (!trimmed.startsWith("{")) return undefined;
+      return joined;
+    },
+  };
+}
+
+/** Frame on raw LF bytes so a split UTF-8 character counts once and decodes with the rest of its record.
+ *  Lines exceeding `maxLineBytes` are streamed through JSON string compaction so oversized records
+ *  (e.g. >16 MiB tool outputs or embedded images) still yield their usage and metadata instead of being dropped. */
+export function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolean | void) {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   let carry = new Uint8Array(0);
   let length = 0;
-  let discarding = false;
+  let compactor: ReturnType<typeof createOversizedJsonLineCompactor> | undefined;
   let stopped = false;
   let firstLine = true;
   let skippedRecords = 0;
 
-  const emit = (bytes: Uint8Array): void => {
+  const emitString = (decoded: string): void => {
     if (skippedRecords > 0) return;
-    const decoded = decoder.decode(bytes);
     stopped = onLine(firstLine ? decoded.replace(/^\uFEFF/u, "") : decoded) === true;
     firstLine = false;
+  };
+
+  const emit = (bytes: Uint8Array): void => {
+    if (skippedRecords > 0) return;
+    emitString(decoder.decode(bytes));
+  };
+
+  const finishCompactor = (): void => {
+    const c = compactor;
+    compactor = undefined;
+    if (!c) return;
+    const compacted = c.finish();
+    if (compacted !== undefined) {
+      emitString(compacted);
+    } else {
+      skippedRecords += 1;
+    }
   };
 
   return {
@@ -378,13 +507,19 @@ function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolea
         const newline = chunk.indexOf(10, start);
         const end = newline < 0 ? chunk.length : newline;
         const size = end - start;
-        if (!discarding && length + size > maxLineBytes) {
-          skippedRecords += 1;
-          discarding = true;
-          length = 0;
+        const piece = chunk.subarray(start, end);
+        if (!compactor && length + size > maxLineBytes) {
+          compactor = createOversizedJsonLineCompactor(maxLineBytes);
+          if (length > 0) {
+            compactor.feed(carry.subarray(0, length));
+            length = 0;
+            carry = new Uint8Array(0);
+          }
         }
-        if (!discarding) {
-          const piece = chunk.subarray(start, end);
+        if (compactor) {
+          compactor.feed(piece);
+          if (newline >= 0) finishCompactor();
+        } else {
           if (length === 0 && newline >= 0) {
             emit(piece);
           } else {
@@ -400,7 +535,6 @@ function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolea
         }
         if (newline < 0) break;
         length = 0;
-        discarding = false;
         start = newline + 1;
       }
     },
@@ -411,7 +545,9 @@ function createLineFeeder(maxLineBytes: number, onLine: (line: string) => boolea
       return skippedRecords;
     },
     end(): void {
-      if (!stopped && !discarding && length > 0) emit(carry.subarray(0, length));
+      if (stopped) return;
+      if (compactor) finishCompactor();
+      else if (length > 0) emit(carry.subarray(0, length));
     },
   };
 }
@@ -492,6 +628,13 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
  * Per-day transcript (`tr:`) totals. The `priced_*` sums count tokens of rows with a positive cost only: a row with no price
  * (`est_cost_usd IS NULL`) or a zero price holds spend that only the host history reports, so it never covers a host cost.
  */
+const warnedUnknownHistoricalProviders = new Set<string>();
+function warnUnknownHistoricalProvider(info: HistoricalProviderResolution): void {
+  if (warnedUnknownHistoricalProviders.has(info.provider)) return;
+  warnedUnknownHistoricalProviders.add(info.provider);
+  console.warn(JSON.stringify({ event: "historical_unknown_provider_preserved", provider: info.provider, raw: info.raw }));
+}
+
 async function loadTranscriptCoverage(
   tx: SQL,
   zone: string,
@@ -521,8 +664,8 @@ async function loadTranscriptCoverage(
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
-    const provider = canonicalGatewayProvider(String(r.provider ?? ""));
-    if (!provider || !r.day) continue;
+    if (!r.day) continue;
+    const provider = canonicalHistoricalProvider(String(r.provider ?? ""));
     out.push({
       provider,
       identity: String(r.identity ?? ""),
@@ -772,6 +915,7 @@ async function reconcileHistoryInTx(
     bedrockIdentities,
     liveFirstMsByKey: liveCutoffs,
     poolLiveFirstMsByProvider: poolLiveCutoffs,
+    onUnknownProvider: warnUnknownHistoricalProvider,
   });
 
   const evidence = inputs.map((input) => ({ ...input, bedrockRegistryFingerprint: fingerprintFor(input.source), zone: historyZone }));
@@ -1699,6 +1843,7 @@ export async function ingestSessionArchiveBatch(
           knownProjects,
           requireMatchingSessionMeta: true,
           cutoffForProvider,
+          onUnknownProvider: warnUnknownHistoricalProvider,
         });
         const parts = partsByFile.get(file.id) ?? [];
         let read: LineReadResult;
@@ -2043,6 +2188,7 @@ async function ingestHistoricalUsageBatchInner(
           detectedProject: file.detected_project,
           knownProjects,
           cutoffForProvider,
+          onUnknownProvider: warnUnknownHistoricalProvider,
         });
 
         const parts = partsByFile.get(file.id) ?? [];

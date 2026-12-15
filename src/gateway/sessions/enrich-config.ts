@@ -2,7 +2,7 @@
  * Settings of the enrichment loop, from the environment. The loop is off unless `AIS_SESSIONS_ENRICH` is `1` or `true`.
  * With the flag on, every other setting must be present: a missing one throws, and the caller leaves the loop off.
  */
-export interface SessionsObjectConfig {
+export interface SessionsS3Config {
   endpoint: string;
   bucket: string;
   /** Every part key must start with it (default none). A key outside it is refused, never fetched. */
@@ -10,6 +10,9 @@ export interface SessionsObjectConfig {
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
+}
+
+export interface SessionsObjectConfig extends SessionsS3Config {
   /** The private age identity (`AGE-SECRET-KEY-1...`). Never logged. */
   ageIdentity: string;
 }
@@ -35,10 +38,10 @@ export function sessionsEnrichEnabled(env: Record<string, string | undefined>): 
 }
 
 /**
- * The object store and age settings, shared by the enrichment loop and the restore routes. Throws (naming the variable,
- * never a value) when one is missing. The key only needs read rights.
+ * S3 read settings for the session object store (no age key required for HEAD / existence checks).
+ * Throws (naming the variable, never a value) when one is missing.
  */
-export function sessionsObjectConfigFromEnv(env: Record<string, string | undefined>): SessionsObjectConfig {
+export function sessionsS3ConfigFromEnv(env: Record<string, string | undefined>): SessionsS3Config {
   const need = (name: string): string => {
     const v = env[name]?.trim();
     if (!v) throw new Error(`${name} is not set`);
@@ -51,8 +54,18 @@ export function sessionsObjectConfigFromEnv(env: Record<string, string | undefin
     region: env.AIS_SESSIONS_S3_REGION?.trim() || "auto",
     accessKeyId: need("AIS_SESSIONS_S3_ACCESS_KEY_ID"),
     secretAccessKey: need("AIS_SESSIONS_S3_SECRET_ACCESS_KEY"),
-    ageIdentity: need("AIS_SESSIONS_AGE_IDENTITY"),
   };
+}
+
+/**
+ * The object store and age settings, shared by the enrichment loop and the restore routes. Throws (naming the variable,
+ * never a value) when one is missing. The key only needs read rights.
+ */
+export function sessionsObjectConfigFromEnv(env: Record<string, string | undefined>): SessionsObjectConfig {
+  const s3 = sessionsS3ConfigFromEnv(env);
+  const ageIdentity = env.AIS_SESSIONS_AGE_IDENTITY?.trim();
+  if (!ageIdentity) throw new Error("AIS_SESSIONS_AGE_IDENTITY is not set");
+  return { ...s3, ageIdentity };
 }
 
 /** The settings, or undefined while the flag is off. Throws (naming the variable, never a value) when the flag is on and a setting is missing. */

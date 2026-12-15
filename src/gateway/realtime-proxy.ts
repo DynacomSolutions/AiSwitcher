@@ -344,9 +344,19 @@ export async function prepareRealtime(
       return { kind: "refused", res: capped };
     }
     const protocols = offeredProtocols(req);
+    const sessionKey = sessionKeyFromHeaders(req.headers);
+    const client = clientFamily(req.headers.get("user-agent"));
+    const project = validProjectLabel(req.headers.get(PROJECT_HEADER));
     return {
       kind: "upgrade",
-      session: createGeminiLiveSession(app, deps, log, opts.geminiLive),
+      session: createGeminiLiveSession(app, deps, log, {
+        ...opts.geminiLive,
+        ledger: opts.geminiLive?.ledger ?? deps.ledger,
+        now: opts.geminiLive?.now ?? deps.now,
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(client ? { clientFamily: client } : {}),
+        ...(project ? { project } : {}),
+      }),
       protocol: protocols[0],
     };
   }
