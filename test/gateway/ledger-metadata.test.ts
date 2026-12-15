@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { countToolErrors } from "../../src/gateway/request-meta.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
-import { MAX_STOP_REASON_CHARS, MAX_TOOL_NAME_CHARS, MAX_TOOL_NAMES, UsageTap } from "../../src/gateway/usage.ts";
+import { MAX_STOP_REASON_CHARS, UsageTap } from "../../src/gateway/usage.ts";
 import type { UsageStyle } from "../../src/gateway/providers/index.ts";
 
 const enc = new TextEncoder();
@@ -132,14 +132,26 @@ describe("repeated blocks", () => {
 });
 
 describe("bounds", () => {
-  test("names are distinct, at most 32, each at most 64 characters; the count stays exact", () => {
+  test("all distinct tool names, full lengths, and >4096 dedupe keys are preserved without arbitrary caps", () => {
     const content = Array.from({ length: 50 }, (_, i) => ({ type: "tool_use", id: `t${i}`, name: `tool_${i}_${"x".repeat(100)}` }));
     content.push({ type: "tool_use", id: "dup", name: `tool_0_${"x".repeat(100)}` });
     const m = meta("anthropic", "application/json", JSON.stringify({ stop_reason: "tool_use", content }));
     expect(m.toolCalls).toBe(51);
-    expect(m.toolNames).toHaveLength(MAX_TOOL_NAMES);
-    expect(new Set(m.toolNames).size).toBe(MAX_TOOL_NAMES);
-    expect(m.toolNames.every((n) => n.length <= MAX_TOOL_NAME_CHARS)).toBe(true);
+    expect(m.toolNames).toHaveLength(50);
+    expect(new Set(m.toolNames).size).toBe(50);
+    expect(m.toolNames[0]).toBe(`tool_0_${"x".repeat(100)}`);
+    expect(m.toolNames[49]).toBe(`tool_49_${"x".repeat(100)}`);
+
+    // Verify >4096 distinct tool call IDs are all deduplicated when repeated in a final message.
+    const t = new UsageTap("anthropic", "text/event-stream");
+    const blocks = Array.from({ length: 4200 }, (_, i) => ({ type: "tool_use", id: `call_${i}`, name: `fn_${i % 60}` }));
+    for (let i = 0; i < blocks.length; i++) {
+      t.write(enc.encode(`data: ${JSON.stringify({ type: "content_block_start", index: i, content_block: blocks[i] })}\n\n`));
+    }
+    t.write(enc.encode(`data: ${JSON.stringify({ type: "message", content: blocks, stop_reason: "tool_use" })}\n\n`));
+    const high = t.meta();
+    expect(high.toolCalls).toBe(4200);
+    expect(high.toolNames).toHaveLength(60);
   });
 
   test("a stop reason is cut and control characters are removed", () => {

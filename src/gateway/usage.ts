@@ -29,17 +29,12 @@ export function hasUsageTokens(counts: UsageCounts): boolean {
   return counts.inputTokens + counts.outputTokens + counts.cacheReadTokens + counts.cacheWriteTokens > 0;
 }
 
-/** Most distinct tool names kept for one response, and the longest kept name. Names are labels only: no tool input or result is read. */
-export const MAX_TOOL_NAMES = 32;
-export const MAX_TOOL_NAME_CHARS = 64;
 /** Longest kept stop reason. It is a provider enum (`end_turn`, `tool_use`, `stop`, `completed`), never model text. */
 export const MAX_STOP_REASON_CHARS = 64;
-/** Most distinct tool calls remembered for de-duplication. Past it the count still grows but repeats may be counted twice. */
-const MAX_TOOL_KEYS = 4096;
 
 /**
  * Metadata of one upstream response, without any content: why the model stopped and which tools it called.
- * `toolCalls` counts every call; `toolNames` holds the distinct names, at most MAX_TOOL_NAMES of MAX_TOOL_NAME_CHARS each.
+ * `toolCalls` counts every call; `toolNames` holds every distinct tool name without arbitrary truncation.
  */
 export interface ResponseMeta {
   stopReason?: string;
@@ -47,11 +42,11 @@ export interface ResponseMeta {
   toolNames: string[];
 }
 
-/** A short label from provider data: control characters removed, cut to `max` characters. Undefined when nothing is left. */
-export function cleanLabel(v: unknown, max: number): string | undefined {
+/** A short label from provider data: control characters removed, optionally cut to `max` characters. Undefined when nothing is left. */
+export function cleanLabel(v: unknown, max?: number): string | undefined {
   if (typeof v !== "string") return undefined;
   let s = v.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
-  if (s.length > max) {
+  if (max !== undefined && s.length > max) {
     s = s.slice(0, max);
     // Do not end on half of a surrogate pair.
     const last = s.charCodeAt(s.length - 1);
@@ -60,10 +55,245 @@ export function cleanLabel(v: unknown, max: number): string | undefined {
   return s === "" ? undefined : s;
 }
 
-/** Largest JSON body held for parsing; beyond it the result is zero counts. */
+/** Largest JSON body buffered whole before switching to the streaming usage scanner. */
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
-/** Largest single SSE event held; a bigger event is skipped. */
+/** Largest single SSE event buffered whole before switching to the streaming usage scanner. */
 const MAX_EVENT_BYTES = 1024 * 1024;
+/** Largest single usage object captured by the streaming JSON scanner. */
+const MAX_CAPTURED_USAGE_OBJ_CHARS = 64 * 1024;
+/** Largest scalar string captured by the streaming JSON scanner (model / stop reason). */
+const MAX_CAPTURED_SCALAR_CHARS = 512;
+
+const WATCHED_OBJECT_KEYS = new Set(["usage", "usageMetadata", "tokenUsage"]);
+const WATCHED_STRING_KEYS = new Set(["model", "modelVersion", "stop_reason", "finish_reason", "stopReason", "finishReason"]);
+
+/**
+ * Streaming JSON lexer that extracts usage objects (`usage`, `usageMetadata`,
+ * `tokenUsage`), model names, stop reasons, and (for Bedrock) base64 `bytes`
+ * payloads from arbitrarily large JSON streams in O(1) memory.
+ */
+class JsonUsageScanner {
+  private state: "scan" | "keyOrStr" | "afterKey" | "expectVal" | "captureObj" | "captureStr" | "streamBase64" = "scan";
+  private strBuf = "";
+  private strOverflow = false;
+  private escaped = false;
+  private pendingKey = "";
+  private objBuf = "";
+  private objOverflow = false;
+  private objDepth = 0;
+  private objInStr = false;
+  private objEsc = false;
+  private valBuf = "";
+  private valOverflow = false;
+  private valEsc = false;
+  private b64Carry = "";
+  private b64Esc = false;
+
+  constructor(
+    private readonly onObject: (key: string, value: Obj) => void,
+    private readonly onString: (key: string, value: string) => void,
+    private readonly onBase64Bytes?: (bytes: Uint8Array) => void,
+  ) {}
+
+  feed(chunk: string): void {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i]!;
+      switch (this.state) {
+        case "scan": {
+          if (ch === '"') {
+            this.state = "keyOrStr";
+            this.strBuf = "";
+            this.strOverflow = false;
+            this.escaped = false;
+          }
+          break;
+        }
+        case "keyOrStr": {
+          if (this.escaped) {
+            this.escaped = false;
+            if (!this.strOverflow) {
+              if (this.strBuf.length < 32) this.strBuf += ch;
+              else this.strOverflow = true;
+            }
+          } else if (ch === "\\") {
+            this.escaped = true;
+            if (!this.strOverflow) {
+              if (this.strBuf.length < 32) this.strBuf += ch;
+              else this.strOverflow = true;
+            }
+          } else if (ch === '"') {
+            const watched =
+              !this.strOverflow &&
+              (WATCHED_OBJECT_KEYS.has(this.strBuf) ||
+                WATCHED_STRING_KEYS.has(this.strBuf) ||
+                (this.onBase64Bytes !== undefined && this.strBuf === "bytes"));
+            if (watched) {
+              this.pendingKey = this.strBuf;
+              this.state = "afterKey";
+            } else {
+              this.state = "scan";
+            }
+          } else if (!this.strOverflow) {
+            if (this.strBuf.length < 32) this.strBuf += ch;
+            else this.strOverflow = true;
+          }
+          break;
+        }
+        case "afterKey": {
+          if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") break;
+          if (ch === ":") {
+            this.state = "expectVal";
+          } else {
+            this.state = "scan";
+            i -= 1;
+          }
+          break;
+        }
+        case "expectVal": {
+          if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") break;
+          if (WATCHED_OBJECT_KEYS.has(this.pendingKey)) {
+            if (ch === "{") {
+              this.state = "captureObj";
+              this.objBuf = "{";
+              this.objOverflow = false;
+              this.objDepth = 1;
+              this.objInStr = false;
+              this.objEsc = false;
+            } else {
+              this.state = "scan";
+              i -= 1;
+            }
+          } else if (WATCHED_STRING_KEYS.has(this.pendingKey)) {
+            if (ch === '"') {
+              this.state = "captureStr";
+              this.valBuf = '"';
+              this.valOverflow = false;
+              this.valEsc = false;
+            } else {
+              this.state = "scan";
+              i -= 1;
+            }
+          } else if (this.pendingKey === "bytes" && this.onBase64Bytes) {
+            if (ch === '"') {
+              this.state = "streamBase64";
+              this.b64Carry = "";
+              this.b64Esc = false;
+            } else {
+              this.state = "scan";
+              i -= 1;
+            }
+          } else {
+            this.state = "scan";
+            i -= 1;
+          }
+          break;
+        }
+        case "captureObj": {
+          if (!this.objOverflow) {
+            if (this.objBuf.length < MAX_CAPTURED_USAGE_OBJ_CHARS) this.objBuf += ch;
+            else {
+              this.objOverflow = true;
+              this.objBuf = "";
+            }
+          }
+          if (this.objInStr) {
+            if (this.objEsc) this.objEsc = false;
+            else if (ch === "\\") this.objEsc = true;
+            else if (ch === '"') this.objInStr = false;
+          } else {
+            if (ch === '"') this.objInStr = true;
+            else if (ch === "{") this.objDepth += 1;
+            else if (ch === "}") {
+              this.objDepth -= 1;
+              if (this.objDepth === 0) {
+                if (!this.objOverflow) {
+                  try {
+                    const parsed: unknown = JSON.parse(this.objBuf);
+                    if (isObj(parsed)) this.onObject(this.pendingKey, parsed);
+                  } catch {
+                    // Ignore malformed usage fragment.
+                  }
+                }
+                this.objBuf = "";
+                this.state = "scan";
+              }
+            }
+          }
+          break;
+        }
+        case "captureStr": {
+          if (this.valEsc) {
+            this.valEsc = false;
+            if (!this.valOverflow) {
+              if (this.valBuf.length < MAX_CAPTURED_SCALAR_CHARS) this.valBuf += ch;
+              else {
+                this.valOverflow = true;
+                this.valBuf = "";
+              }
+            }
+          } else if (ch === "\\") {
+            this.valEsc = true;
+            if (!this.valOverflow) {
+              if (this.valBuf.length < MAX_CAPTURED_SCALAR_CHARS) this.valBuf += ch;
+              else {
+                this.valOverflow = true;
+                this.valBuf = "";
+              }
+            }
+          } else if (ch === '"') {
+            if (!this.valOverflow) {
+              try {
+                const parsed: unknown = JSON.parse(this.valBuf + '"');
+                if (typeof parsed === "string") this.onString(this.pendingKey, parsed);
+              } catch {
+                // Ignore malformed scalar string.
+              }
+            }
+            this.valBuf = "";
+            this.state = "scan";
+          } else if (!this.valOverflow) {
+            if (this.valBuf.length < MAX_CAPTURED_SCALAR_CHARS) this.valBuf += ch;
+            else {
+              this.valOverflow = true;
+              this.valBuf = "";
+            }
+          }
+          break;
+        }
+        case "streamBase64": {
+          if (this.b64Esc) {
+            this.b64Esc = false;
+            if (ch === "/") this.b64Carry += "/";
+          } else if (ch === "\\") {
+            this.b64Esc = true;
+          } else if (ch === '"') {
+            if (this.b64Carry.length > 0 && this.onBase64Bytes) {
+              this.onBase64Bytes(Buffer.from(this.b64Carry, "base64"));
+            }
+            this.b64Carry = "";
+            this.state = "scan";
+          } else if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+            this.b64Carry += ch;
+            if (this.b64Carry.length >= 4096) {
+              const take = this.b64Carry.length - (this.b64Carry.length % 4);
+              const slice = this.b64Carry.slice(0, take);
+              this.b64Carry = this.b64Carry.slice(take);
+              this.onBase64Bytes?.(Buffer.from(slice, "base64"));
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  finish(): void {
+    if (this.state === "streamBase64" && this.b64Carry.length > 0 && this.onBase64Bytes) {
+      this.onBase64Bytes(Buffer.from(this.b64Carry, "base64"));
+      this.b64Carry = "";
+    }
+  }
+}
 
 /**
  * Outcome of the tap: "ok" usage found, "none" a well-formed body without usage,
@@ -120,8 +350,10 @@ function num(v: unknown): number | undefined {
  * the bytes (callers pass the same chunk on), never throws, and holds at most
  * one partial SSE event or a capped JSON body. When it observes the shape, it also holds the last SSE data frame.
  */
-/** Largest AWS event-stream frame the tap buffers (real frames are a few KiB). A larger length prefix ends the observation. */
+/** Largest AWS event-stream frame buffered whole before switching to the streaming frame scanner. */
 const MAX_FRAME_BYTES = 1024 * 1024;
+/** Upper bound for a plausible AWS event-stream frame (AWS spec max is 24 MiB); larger prefixes indicate a corrupt stream. */
+const MAX_EVENTSTREAM_FRAME_BYTES = 64 * 1024 * 1024;
 const SSE_FIELDS = ["event:", "data:", "id:", "retry:"];
 
 export class UsageTap {
@@ -135,16 +367,20 @@ export class UsageTap {
   // JSON mode
   private readonly parts: Uint8Array[] = [];
   private held = 0;
+  private jsonScanner: JsonUsageScanner | undefined;
+  private jsonDecoder: TextDecoder | undefined;
   private overflow = false;
   private found = false;
   private bad = false;
   // SSE mode
   private line = "";
   private lineTooLong = false;
+  private lineIsData = false;
   private skipLf = false;
   private data: string[] = [];
   private dataBytes = 0;
   private eventTooBig = false;
+  private eventScanner: JsonUsageScanner | undefined;
   private eventName = "";
   private streamErr: StreamErrorEvent | undefined;
   private readonly eventNames: string[] = [];
@@ -157,6 +393,7 @@ export class UsageTap {
   private stopReason: string | undefined;
   private toolCalls = 0;
   private readonly toolNames: string[] = [];
+  private readonly toolNameSet = new Set<string>();
   private readonly toolKeys = new Set<string>();
 
   // Bedrock native streams are AWS binary event frames, not SSE: ConverseStream frames carry plain JSON, and InvokeModelWithResponseStream
@@ -166,6 +403,11 @@ export class UsageTap {
   private readonly opaque: boolean;
   private frameBuf: Buffer = Buffer.alloc(0);
   private frameDead = false;
+  private frameSkipHeaders = 0;
+  private frameScanPayload = 0;
+  private frameSkipTrailer = 0;
+  private frameScanner: JsonUsageScanner | undefined;
+  private frameDecoder: TextDecoder | undefined;
 
   constructor(private readonly style: UsageStyle, contentType: string, private readonly observeShape?: "miss" | "shape") {
     const ct = contentType.toLowerCase();
@@ -269,6 +511,11 @@ export class UsageTap {
         this.feedText(this.decoder.decode());
         this.endLine();
         this.dispatch();
+      } else if (this.jsonScanner) {
+        if (this.jsonDecoder) this.jsonScanner.feed(this.jsonDecoder.decode());
+        this.jsonScanner.finish();
+        this.jsonScanner = undefined;
+        this.jsonDecoder = undefined;
       } else if (!this.overflow && this.held > 0 && this.parts.length > 0) {
         const buf = new Uint8Array(this.held);
         let at = 0;
@@ -292,27 +539,114 @@ export class UsageTap {
 
   /**
    * Reads the complete AWS event-stream frames of a chunk (prelude: total length, headers length, prelude CRC; then headers, payload,
-   * message CRC). Memory is bounded by one frame. A length prefix that cannot be a frame ends the observation: the usage then stays
-   * what was read so far (status `unparseable` when nothing was).
+   * message CRC). Memory is bounded by one frame; frames larger than MAX_FRAME_BYTES (up to MAX_EVENTSTREAM_FRAME_BYTES) are streamed
+   * through the JSON usage scanner so subsequent frames and embedded usage are preserved. A corrupt length prefix ends the observation.
    */
   private writeFrames(chunk: Uint8Array): void {
     if (this.frameDead) return;
     this.frameBuf = this.frameBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.frameBuf, chunk]);
     for (;;) {
+      if (this.frameSkipHeaders > 0 || this.frameScanPayload > 0 || this.frameSkipTrailer > 0) {
+        if (this.frameBuf.length === 0) return;
+        if (this.frameSkipHeaders > 0) {
+          const take = Math.min(this.frameSkipHeaders, this.frameBuf.length);
+          this.frameSkipHeaders -= take;
+          this.frameBuf = this.frameBuf.subarray(take);
+        }
+        if (this.frameSkipHeaders === 0 && this.frameScanPayload > 0 && this.frameBuf.length > 0) {
+          const take = Math.min(this.frameScanPayload, this.frameBuf.length);
+          const slice = this.frameBuf.subarray(0, take);
+          this.frameScanPayload -= take;
+          this.frameBuf = this.frameBuf.subarray(take);
+          if (this.frameScanner && this.frameDecoder) {
+            this.frameScanner.feed(this.frameDecoder.decode(slice, { stream: true }));
+          }
+        }
+        if (this.frameSkipHeaders === 0 && this.frameScanPayload === 0 && this.frameSkipTrailer > 0 && this.frameBuf.length > 0) {
+          const take = Math.min(this.frameSkipTrailer, this.frameBuf.length);
+          this.frameSkipTrailer -= take;
+          this.frameBuf = this.frameBuf.subarray(take);
+        }
+        if (this.frameSkipHeaders === 0 && this.frameScanPayload === 0 && this.frameSkipTrailer === 0) {
+          if (this.frameScanner && this.frameDecoder) {
+            this.frameScanner.feed(this.frameDecoder.decode());
+            this.frameScanner.finish();
+          }
+          this.frameScanner = undefined;
+          this.frameDecoder = undefined;
+        } else {
+          return;
+        }
+      }
       const buf = this.frameBuf;
       if (buf.length < 12) return;
       const total = buf.readUInt32BE(0);
       const headers = buf.readUInt32BE(4);
-      if (total < 16 || total > MAX_FRAME_BYTES || headers > total - 16) {
+      if (total < 16 || total > MAX_EVENTSTREAM_FRAME_BYTES || headers > total - 16) {
         this.frameDead = true;
         this.bad = true;
         this.frameBuf = Buffer.alloc(0);
         return;
       }
+      if (total > MAX_FRAME_BYTES) {
+        this.overflow = true;
+        this.frameBuf = buf.subarray(12);
+        this.frameSkipHeaders = headers;
+        this.frameScanPayload = total - 16 - headers;
+        this.frameSkipTrailer = 4;
+        this.frameDecoder = new TextDecoder("utf-8");
+        this.frameScanner = this.createBedrockFrameScanner();
+        continue;
+      }
       if (buf.length < total) return;
       this.framePayload(buf.subarray(12 + headers, total - 4).toString("utf8"));
       this.frameBuf = buf.subarray(total);
     }
+  }
+
+  private createUsageScanner(opts?: { ignoreModel?: boolean; onBase64Bytes?: (bytes: Uint8Array) => void }): JsonUsageScanner {
+    return new JsonUsageScanner(
+      (key, value) => {
+        const prevModel = this.counts.model;
+        this.apply({ [key]: value });
+        if (opts?.ignoreModel) {
+          if (prevModel === undefined) delete this.counts.model;
+          else this.counts.model = prevModel;
+        }
+      },
+      (key, value) => {
+        if (key === "model" || key === "modelVersion") {
+          if (!opts?.ignoreModel) this.setModel(value);
+        } else {
+          this.noteStop(value);
+        }
+      },
+      opts?.onBase64Bytes,
+    );
+  }
+
+  private createBedrockFrameScanner(): JsonUsageScanner {
+    let innerDecoder: TextDecoder | undefined;
+    let innerScanner: JsonUsageScanner | undefined;
+    const outer = this.createUsageScanner({
+      ignoreModel: true,
+      onBase64Bytes: (bytes) => {
+        if (!innerScanner) {
+          innerDecoder = new TextDecoder("utf-8");
+          innerScanner = this.createUsageScanner({ ignoreModel: true });
+        }
+        innerScanner.feed(innerDecoder!.decode(bytes, { stream: true }));
+      },
+    });
+    const origFinish = outer.finish.bind(outer);
+    outer.finish = () => {
+      origFinish();
+      if (innerScanner && innerDecoder) {
+        innerScanner.feed(innerDecoder.decode());
+        innerScanner.finish();
+      }
+    };
+    return outer;
   }
 
   /** One frame payload: a Converse event (plain JSON) or an `InvokeModelWithResponseStream` chunk whose base64 `bytes` hold an Anthropic stream event. */
@@ -348,11 +682,20 @@ export class UsageTap {
   }
 
   private writeJson(chunk: Uint8Array): void {
-    if (this.overflow) return;
+    if (this.jsonScanner && this.jsonDecoder) {
+      this.jsonScanner.feed(this.jsonDecoder.decode(chunk, { stream: true }));
+      return;
+    }
     if (this.held + chunk.length > MAX_JSON_BYTES) {
       this.overflow = true;
+      this.jsonDecoder = new TextDecoder("utf-8");
+      this.jsonScanner = this.createUsageScanner();
+      for (const p of this.parts) {
+        this.jsonScanner.feed(this.jsonDecoder.decode(p, { stream: true }));
+      }
       this.parts.length = 0;
       this.held = 0;
+      this.jsonScanner.feed(this.jsonDecoder.decode(chunk, { stream: true }));
       return;
     }
     this.parts.push(chunk.slice());
@@ -361,6 +704,20 @@ export class UsageTap {
 
   private writeSse(chunk: Uint8Array): void {
     this.feedText(this.decoder.decode(chunk, { stream: true }));
+  }
+
+  private startEventScanner(initialLine?: string): void {
+    if (!this.eventScanner) {
+      this.eventScanner = this.createUsageScanner();
+      if (this.data.length > 0) {
+        this.eventScanner.feed(this.data.join("\n"));
+        this.data = [];
+      }
+    }
+    if (initialLine !== undefined && initialLine.length > 0) {
+      this.eventScanner.feed("\n");
+      this.eventScanner.feed(initialLine);
+    }
   }
 
   private feedText(text: string): void {
@@ -384,10 +741,32 @@ export class UsageTap {
   }
 
   private appendLine(s: string): void {
-    if (!s || this.lineTooLong) return;
+    if (!s) return;
+    if (this.lineTooLong) {
+      if (this.lineIsData && this.eventScanner) this.eventScanner.feed(s);
+      return;
+    }
     if (this.line.length + s.length > MAX_EVENT_BYTES) {
       this.lineTooLong = true;
+      this.eventTooBig = true;
+      this.overflow = true;
+      const prefix = this.line;
       this.line = "";
+      const head = prefix.length >= 6 ? prefix.slice(0, 6) : prefix + s.slice(0, 6 - prefix.length);
+      if (head.startsWith("data:")) {
+        this.lineIsData = true;
+        const strip = head.startsWith("data: ") ? 6 : 5;
+        this.startEventScanner();
+        this.eventScanner!.feed("\n");
+        if (prefix.length >= strip) {
+          if (prefix.length > strip) this.eventScanner!.feed(prefix.slice(strip));
+          this.eventScanner!.feed(s);
+        } else {
+          this.eventScanner!.feed(s.slice(strip - prefix.length));
+        }
+      } else {
+        this.lineIsData = false;
+      }
       return;
     }
     this.line += s;
@@ -398,6 +777,7 @@ export class UsageTap {
     const tooLong = this.lineTooLong;
     this.line = "";
     this.lineTooLong = false;
+    this.lineIsData = false;
     if (tooLong) {
       this.eventTooBig = true;
       this.overflow = true;
@@ -414,24 +794,34 @@ export class UsageTap {
     if (!line.startsWith("data:")) return; // comments, id:, retry:
     let v = line.slice(5);
     if (v.startsWith(" ")) v = v.slice(1);
+    if (this.eventTooBig) {
+      this.startEventScanner(v);
+      return;
+    }
     this.dataBytes += v.length + 1; // count the newline so empty lines are bounded too
     if (this.dataBytes > MAX_EVENT_BYTES) {
       this.eventTooBig = true;
       this.overflow = true;
-      this.data = [];
+      this.startEventScanner(v);
       return;
     }
-    if (!this.eventTooBig) this.data.push(v);
+    this.data.push(v);
   }
 
   private dispatch(): void {
     const data = this.data;
     const skip = this.eventTooBig;
+    const scanner = this.eventScanner;
     const eventName = this.eventName;
     this.eventName = "";
     this.data = [];
     this.dataBytes = 0;
     this.eventTooBig = false;
+    this.eventScanner = undefined;
+    if (scanner) {
+      scanner.finish();
+      return;
+    }
     if (skip || data.length === 0) return;
     const joined = data.join("\n");
     if (joined === "[DONE]") return;
@@ -647,15 +1037,18 @@ export class UsageTap {
     if (s) this.stopReason = s;
   }
 
-  /** Counts a tool call once per `key` (when given) and keeps its name, distinct and bounded. */
+  /** Counts a tool call once per `key` (when given) and keeps every distinct tool name without arbitrary truncation. */
   private noteTool(name: unknown, key?: string): void {
     if (key !== undefined) {
       if (this.toolKeys.has(key)) return;
-      if (this.toolKeys.size < MAX_TOOL_KEYS) this.toolKeys.add(key);
+      this.toolKeys.add(key);
     }
     this.toolCalls += 1;
-    const n = cleanLabel(name, MAX_TOOL_NAME_CHARS);
-    if (n && this.toolNames.length < MAX_TOOL_NAMES && !this.toolNames.includes(n)) this.toolNames.push(n);
+    const n = cleanLabel(name);
+    if (n && !this.toolNameSet.has(n)) {
+      this.toolNameSet.add(n);
+      this.toolNames.push(n);
+    }
   }
 
   /** Anthropic Messages: `stop_reason` (body, or `message_delta.delta` in a stream) and `tool_use` blocks (body, or `content_block_start`). Only the block type and name are read. */

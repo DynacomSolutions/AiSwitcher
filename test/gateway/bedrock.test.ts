@@ -330,6 +330,30 @@ describe("bedrock usage extraction", () => {
     expect(t.result()).toMatchObject({ inputTokens: 5, outputTokens: 1 });
   });
 
+  test("oversized Bedrock frames (>1 MiB) preserve both embedded usage and subsequent metadata frames", () => {
+    const bigText = "z".repeat(1500 * 1024);
+    // ConverseStream: >1 MiB contentBlockDelta followed by metadata frame with final usage.
+    const converseAll = Buffer.concat([
+      eventFrame(JSON.stringify({ contentBlockIndex: 0, delta: { text: bigText } }), "contentBlockDelta"),
+      eventFrame(JSON.stringify({ stopReason: "end_turn" }), "messageStop"),
+      eventFrame(JSON.stringify({ metrics: { latencyMs: 12 }, usage: { inputTokens: 450, outputTokens: 88, cacheReadInputTokens: 30, cacheWriteInputTokens: 15 } }), "metadata"),
+    ]);
+    const t1 = new UsageTap("bedrock", EVENTSTREAM);
+    for (let i = 0; i < converseAll.length; i += 128 * 1024) t1.write(converseAll.subarray(i, i + 128 * 1024));
+    expect(t1.result()).toEqual({ inputTokens: 450, outputTokens: 88, cacheReadTokens: 30, cacheWriteTokens: 15 });
+    expect(t1.meta().stopReason).toBe("end_turn");
+
+    // InvokeModelWithResponseStream: >1 MiB base64-wrapped Anthropic frame with embedded usage + subsequent message_delta frame.
+    const invokeAll = Buffer.concat([
+      chunk({ type: "message_start", message: { model: "claude-synthetic", content: [{ type: "text", text: bigText }], usage: { input_tokens: 900, cache_read_input_tokens: 200, output_tokens: 1 } } }),
+      chunk({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 77 } }),
+    ]);
+    const t2 = new UsageTap("bedrock", EVENTSTREAM);
+    for (let i = 0; i < invokeAll.length; i += 128 * 1024) t2.write(invokeAll.subarray(i, i + 128 * 1024));
+    expect(t2.result()).toEqual({ inputTokens: 900, outputTokens: 77, cacheReadTokens: 200, cacheWriteTokens: 0 });
+    expect(t2.meta().stopReason).toBe("end_turn");
+  });
+
   test("Mantle (openai style) reads as Chat Completions", () => {
     const t = tap("openai-chat", "application/json", [JSON.stringify({ model: "openai.gpt-oss-120b", usage: { prompt_tokens: 20, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 8 } } })]);
     expect(t.result()).toMatchObject({ inputTokens: 12, outputTokens: 5, cacheReadTokens: 8, model: "openai.gpt-oss-120b" });
