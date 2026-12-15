@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { generateIdentity, identityToRecipient } from "age-encryption";
 import {
+  canonicalGatewayProvider,
   createHistoricalTranscriptExtractor,
   extractHistoricalHistoryEvents,
   extractHistoricalTranscriptEvents,
   HISTORICAL_INGEST_APP,
+  HISTORICAL_TRANSCRIPT_TOOLS,
   isPoolIdentity,
+  resolveHistoricalProvider,
+  type HistoricalProviderResolution,
 } from "../../src/gateway/historical-ingest.ts";
 import {
   ARCHIVED_PROJECT_METADATA_VERSION,
@@ -3337,5 +3341,180 @@ test("createLineFeeder streams oversized (>16 MiB) JSONL records without droppin
     outputTokens: 567,
     cacheReadTokens: 89,
     cacheWriteTokens: 12,
+  });
+});
+
+describe("audit H2/H8/M3 historical capture fixes", () => {
+  test("H2: includes grok in HISTORICAL_TRANSCRIPT_TOOLS and extracts grok chat_history.jsonl usage with project attribution", () => {
+    expect(HISTORICAL_TRANSCRIPT_TOOLS).toContain("grok");
+
+    const lines = [
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-09-10T10:00:00.000Z",
+        model: "grok-4.6",
+        usage: { prompt_tokens: 2000, completion_tokens: 400, prompt_tokens_details: { cached_tokens: 500 } },
+      }),
+      // Post-cutoff turn must be skipped.
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-11-10T10:00:00.000Z",
+        model: "grok-4.6",
+        usage: { prompt_tokens: 900, completion_tokens: 100 },
+      }),
+    ].join("\n") + "\n";
+
+    const events = extractHistoricalTranscriptEvents({
+      tool: "grok",
+      identity: "acct-grok",
+      sessionId: "grok-sess-1",
+      projectKey: "%2Fsrv%2Frepositories%2Facme%2Fgrok-app",
+      text: lines,
+      cutoffMs: Date.parse("2026-11-01T00:00:00.000Z"),
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      provider: "grok",
+      identity: "acct-grok",
+      client: "grok",
+      model: "grok-4.6",
+      inputTokens: 1500,
+      outputTokens: 400,
+      cacheReadTokens: 500,
+      cacheWriteTokens: 0,
+      project: "acme/grok-app",
+      historicalKey: "tr:grok:acct-grok:grok-sess-1:0",
+    });
+    expect(events[0]!.estCostUsd).toBeGreaterThan(0);
+  });
+
+  test("H8: resolves missing literal provider aliases and preserves unknown providers without silently dropping events", () => {
+    expect(canonicalGatewayProvider("kimi-code")).toBe("kimi");
+    expect(canonicalGatewayProvider("zhipu")).toBe("zai");
+    expect(canonicalGatewayProvider("zcode")).toBe("zai");
+    expect(canonicalGatewayProvider("antigravity")).toBe("gemini");
+
+    expect(resolveHistoricalProvider("ali")).toEqual({ provider: "ali", known: true, raw: "ali" });
+    expect(resolveHistoricalProvider("OpenRouter")).toEqual({ provider: "openrouter", known: false, raw: "OpenRouter" });
+    expect(resolveHistoricalProvider("  ")).toEqual({ provider: "unknown", known: false, raw: "  " });
+
+    // Pi transcript with new aliases, retired `ali`, and an unrecognised provider string.
+    const piLines = [
+      JSON.stringify({
+        type: "message",
+        id: "m-kimi",
+        timestamp: "2026-09-01T10:00:00.000Z",
+        message: { role: "assistant", provider: "kimi-code", model: "kimi-for-coding", usage: { input: 100, output: 50 } },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "m-zhipu",
+        timestamp: "2026-09-01T10:01:00.000Z",
+        message: { role: "assistant", provider: "zhipu", model: "glm-4.7", usage: { input: 120, output: 40 } },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "m-zcode",
+        timestamp: "2026-09-01T10:02:00.000Z",
+        message: { role: "assistant", provider: "zcode", model: "glm-4.7", usage: { input: 130, output: 30 } },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "m-agy",
+        timestamp: "2026-09-01T10:03:00.000Z",
+        message: { role: "assistant", provider: "antigravity", model: "gemini-2.5-pro", usage: { input: 140, output: 60 } },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "m-ali",
+        timestamp: "2026-09-01T10:04:00.000Z",
+        message: { role: "assistant", provider: "ali", model: "qwen3-coder-plus", usage: { input: 150, output: 70, cost: { total: 0.02 } } },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "m-custom",
+        timestamp: "2026-09-01T10:05:00.000Z",
+        message: { role: "assistant", provider: "custom-vendor", model: "vendor-x", usage: { input: 200, output: 80, cost: { total: 0.03 } } },
+      }),
+    ].join("\n") + "\n";
+
+    const piUnknowns: HistoricalProviderResolution[] = [];
+    const piEvents = extractHistoricalTranscriptEvents({
+      tool: "pi",
+      identity: "acct-pi",
+      sessionId: "sess-aliases",
+      projectKey: "_",
+      text: piLines,
+      onUnknownProvider: (info) => piUnknowns.push(info),
+    });
+
+    expect(piEvents.map((e) => e.provider)).toEqual(["kimi", "zai", "zai", "gemini", "ali", "custom-vendor"]);
+    expect(piUnknowns).toEqual([{ provider: "custom-vendor", known: false, raw: "custom-vendor" }]);
+
+    // Host history rows with retired `ali`, new aliases, and an unknown provider string.
+    const gen = "2026-10-01T00:00:00.000Z";
+    const historyRows: UsageHistoryStored[] = [
+      { source: "host-snapshot-daily", generation: gen, provider: "ali", identity: "a1", day: "2026-08-10", model: "qwen3-coder", inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 5, estCostUsd: 1.5, firstDay: "2026-08-10", lastDay: "2026-08-10", zone: "UTC", importedAt: gen },
+      { source: "host-snapshot-daily", generation: gen, provider: "antigravity", identity: "g1", day: "2026-08-10", model: "gemini-2.5-pro", inputTokens: 800, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 3, estCostUsd: 0.8, firstDay: "2026-08-10", lastDay: "2026-08-10", zone: "UTC", importedAt: gen },
+      { source: "host-snapshot-daily", generation: gen, provider: "unlisted-provider", identity: "u1", day: "2026-08-10", model: "mystery-1", inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 2, estCostUsd: 0.4, firstDay: "2026-08-10", lastDay: "2026-08-10", zone: "UTC", importedAt: gen },
+    ];
+    const histUnknowns: HistoricalProviderResolution[] = [];
+    const histEvents = extractHistoricalHistoryEvents(historyRows, new Map(), {
+      onUnknownProvider: (info) => histUnknowns.push(info),
+    });
+
+    expect(histEvents.map((e) => e.provider)).toEqual(["ali", "gemini", "unlisted-provider"]);
+    expect(histUnknowns).toEqual([{ provider: "unlisted-provider", known: false, raw: "unlisted-provider" }]);
+  });
+
+  test("M3: generic OpenAI-style historical parser reads nested cached_tokens and subtracts cached input without double-counting", () => {
+    const lines = [
+      // Chat Completions shape: prompt_tokens_details.cached_tokens
+      JSON.stringify({
+        timestamp: "2026-09-05T10:00:00.000Z",
+        model: "gpt-4o",
+        usage: { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 400 } },
+      }),
+      // Responses API shape: input_tokens_details.cached_tokens
+      JSON.stringify({
+        timestamp: "2026-09-05T10:01:00.000Z",
+        model: "gpt-4o",
+        usage: { input_tokens: 1000, output_tokens: 150, input_tokens_details: { cached_tokens: 300 } },
+      }),
+      // Top-level cached_tokens shape
+      JSON.stringify({
+        timestamp: "2026-09-05T10:02:00.000Z",
+        model: "gpt-4o",
+        usage: { prompt_tokens: 1000, completion_tokens: 100, cached_tokens: 250 },
+      }),
+      // Defensive clamp when cached_tokens exceeds prompt_tokens
+      JSON.stringify({
+        timestamp: "2026-09-05T10:03:00.000Z",
+        model: "gpt-4o",
+        usage: { prompt_tokens: 100, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 250 } },
+      }),
+      // Anthropic-style additive cache_read_input_tokens stays unsubtracted
+      JSON.stringify({
+        timestamp: "2026-09-05T10:04:00.000Z",
+        model: "claude-sonnet-4-5-20250929",
+        usage: { input_tokens: 600, output_tokens: 200, cache_read_input_tokens: 400, cache_creation_input_tokens: 100 },
+      }),
+    ].join("\n") + "\n";
+
+    const events = extractHistoricalTranscriptEvents({
+      tool: "subq",
+      identity: "acct-subq",
+      sessionId: "sess-m3",
+      projectKey: "_",
+      text: lines,
+    });
+
+    expect(events).toHaveLength(5);
+    expect(events[0]).toMatchObject({ inputTokens: 600, outputTokens: 200, cacheReadTokens: 400, cacheWriteTokens: 0 });
+    expect(events[1]).toMatchObject({ inputTokens: 700, outputTokens: 150, cacheReadTokens: 300, cacheWriteTokens: 0 });
+    expect(events[2]).toMatchObject({ inputTokens: 750, outputTokens: 100, cacheReadTokens: 250, cacheWriteTokens: 0 });
+    expect(events[3]).toMatchObject({ inputTokens: 0, outputTokens: 50, cacheReadTokens: 100, cacheWriteTokens: 0 });
+    expect(events[4]).toMatchObject({ inputTokens: 600, outputTokens: 200, cacheReadTokens: 400, cacheWriteTokens: 100 });
   });
 });

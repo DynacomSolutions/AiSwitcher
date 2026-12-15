@@ -55,10 +55,15 @@ export function isInProgress(mtimeMs: number, opts: WindowOpts = {}): boolean {
 export const TURN_TEXT_MAX_CHARS = 2_000;
 export const TURN_ARGS_MAX_CHARS = 400;
 
+/** Clamps text to `max` characters and reports whether clipping occurred. Never throws on weird input. */
+export function clampTextWithFlag(text: string, max = TURN_TEXT_MAX_CHARS): { text: string; clipped: boolean } {
+  if (text.length <= max) return { text, clipped: false };
+  return { text: max <= 1 ? "…" : `${text.slice(0, max - 1)}…`, clipped: true };
+}
+
 /** Collapses a turn's text to the wire cap. Never throws on weird input. */
 export function clampText(text: string, max = TURN_TEXT_MAX_CHARS): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, max - 1)}…`;
+  return clampTextWithFlag(text, max).text;
 }
 
 /** One line of `text` per array element, JSON-serialised and clamped: the

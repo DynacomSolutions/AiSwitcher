@@ -1,5 +1,14 @@
 import "../identities/model-price-source.ts";
 import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, isUnknownZaiClaudeModel, routeUpstreamModel } from "../identities/model-pricing.ts";
+import {
+  CONNECT_FLAG_COMPRESSED,
+  CONNECT_FLAG_END_STREAM,
+  decompressConnectPayload,
+  extractCursorJsonUsage,
+  extractCursorProtoUsage,
+  isConnectEnvelopedContentType,
+  type CursorExtractedUsage,
+} from "./connect-rpc.ts";
 import type { UsageStyle } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 import { redactText, summariseErrorJson, type UpstreamErrorSummary } from "./upstream-error.ts";
@@ -399,8 +408,12 @@ export class UsageTap {
   // Bedrock native streams are AWS binary event frames, not SSE: ConverseStream frames carry plain JSON, and InvokeModelWithResponseStream
   // frames carry `{"bytes":"<base64>"}` that wraps one Anthropic Messages stream event. Frames are read one by one as they complete.
   private readonly framed: boolean;
-  /** Binary protobuf ConnectRPC streams (Grok Build): bytes pass through untouched without JSON/SSE parsing. */
-  private readonly opaque: boolean;
+  /** ConnectRPC 5-byte enveloped streams (Grok Build: `application/connect+proto`, `application/connect+json`, `application/grpc*`). */
+  private readonly connectEnveloped: boolean;
+  private readonly connectJson: boolean;
+  /** Unary protobuf ConnectRPC responses (Grok Build: `application/proto`, `application/x-protobuf`). */
+  private readonly connectProtoUnary: boolean;
+  private cursorDeltaOutputTokens = 0;
   private frameBuf: Buffer = Buffer.alloc(0);
   private frameDead = false;
   private frameSkipHeaders = 0;
@@ -412,14 +425,23 @@ export class UsageTap {
   constructor(private readonly style: UsageStyle, contentType: string, private readonly observeShape?: "miss" | "shape") {
     const ct = contentType.toLowerCase();
     this.framed = style === "bedrock" && ct.includes("eventstream");
-    this.opaque = style === "cursor" && !ct.includes("json") && !ct.includes("text/event-stream");
-    this.sse = !this.opaque && ct.includes("text/event-stream");
-    this.sniffing = !this.framed && !this.opaque && !this.sse && !ct.includes("json");
+    this.connectEnveloped = style === "cursor" && isConnectEnvelopedContentType(ct);
+    this.connectJson = this.connectEnveloped && ct.includes("+json");
+    this.connectProtoUnary = style === "cursor" && !this.connectEnveloped && !ct.includes("json") && !ct.includes("text/event-stream");
+    this.sse = !this.connectEnveloped && !this.connectProtoUnary && ct.includes("text/event-stream");
+    this.sniffing = !this.framed && !this.connectEnveloped && !this.connectProtoUnary && !this.sse && !ct.includes("json");
   }
 
   write(chunk: Uint8Array): void {
     try {
-      if (this.opaque) return;
+      if (this.connectEnveloped) {
+        this.writeConnectFrames(chunk);
+        return;
+      }
+      if (this.connectProtoUnary) {
+        this.writeJson(chunk);
+        return;
+      }
       if (this.framed) {
         this.writeFrames(chunk);
         return;
@@ -455,7 +477,7 @@ export class UsageTap {
 
   /** Call after status(). For Anthropic streams, prefer a frame with usage to the final stop frame. */
   shape(): UsageShape {
-    if (this.framed) return { format: "other" };
+    if (this.framed || this.connectEnveloped || this.connectProtoUnary) return { format: "other" };
     if (!this.sse) return this.jsonShape ?? { format: "json", data: this.overflow ? "overflow" : this.bad ? "unparseable" : "empty" };
     const events = this.eventNames;
     const lastData = this.lastData;
@@ -524,17 +546,68 @@ export class UsageTap {
           at += p.length;
         }
         this.parts.length = 0;
-        const parsed: unknown = JSON.parse(new TextDecoder().decode(buf));
-        // A Gemini stream without `alt=sse` is a JSON array of chunks; usage is cumulative, so the last one wins.
-        if (this.observeShape === "shape") this.jsonShape = usageShape(parsed, "json");
-        else if (this.style === "gemini" && Array.isArray(parsed)) for (const chunk of parsed) this.apply(chunk);
-        else this.apply(parsed);
-        if (this.observeShape === "miss" && !hasUsageTokens(this.counts)) this.jsonShape = usageShape(parsed, "json");
+        if (this.connectProtoUnary) {
+          const payload = decompressConnectPayload(buf, false);
+          if (payload) this.applyCursorExtracted(extractCursorProtoUsage(payload));
+          else this.bad = true;
+        } else {
+          const parsed: unknown = JSON.parse(new TextDecoder().decode(buf));
+          // A Gemini stream without `alt=sse` is a JSON array of chunks; usage is cumulative, so the last one wins.
+          if (this.observeShape === "shape") this.jsonShape = usageShape(parsed, "json");
+          else if (this.style === "gemini" && Array.isArray(parsed)) for (const chunk of parsed) this.apply(chunk);
+          else this.apply(parsed);
+          if (this.observeShape === "miss" && !hasUsageTokens(this.counts)) this.jsonShape = usageShape(parsed, "json");
+        }
       }
     } catch {
       this.bad = true; // Malformed body: keep whatever was parsed so far.
     }
     return { ...this.counts };
+  }
+
+  /**
+   * Reads ConnectRPC 5-byte enveloped frames (byte 0: flags bitmask, bytes 1..4: big-endian payload length).
+   * Supports optional gzip decompression (`flags & 0x01`), Connect end-of-stream JSON frames (`flags & 0x02`),
+   * enveloped JSON (`application/connect+json`), and protobuf wire-format payloads (`application/connect+proto`).
+   */
+  private writeConnectFrames(chunk: Uint8Array): void {
+    if (this.frameDead) return;
+    this.frameBuf = this.frameBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.frameBuf, chunk]);
+    for (;;) {
+      const buf = this.frameBuf;
+      if (buf.length < 5) return;
+      const flags = buf[0]!;
+      const length = buf.readUInt32BE(1);
+      if ((flags & ~0x03) !== 0 || length > MAX_FRAME_BYTES) {
+        this.frameDead = true;
+        if (length > MAX_FRAME_BYTES) this.overflow = true;
+        else this.bad = true;
+        this.frameBuf = Buffer.alloc(0);
+        return;
+      }
+      if (buf.length < 5 + length) return;
+      const rawPayload = buf.subarray(5, 5 + length);
+      this.frameBuf = buf.subarray(5 + length);
+      const payload = decompressConnectPayload(rawPayload, (flags & CONNECT_FLAG_COMPRESSED) !== 0);
+      if (!payload) {
+        this.bad = true;
+        continue;
+      }
+      const isEndStream = (flags & CONNECT_FLAG_END_STREAM) !== 0;
+      if (isEndStream || this.connectJson) {
+        try {
+          const parsed: unknown = JSON.parse(new TextDecoder().decode(payload));
+          if (isObj(parsed)) {
+            this.noteError(parsed, "");
+            this.applyCursor(parsed);
+          }
+        } catch {
+          this.bad = true;
+        }
+      } else {
+        this.applyCursorExtracted(extractCursorProtoUsage(payload));
+      }
+    }
   }
 
   /**
@@ -682,12 +755,18 @@ export class UsageTap {
   }
 
   private writeJson(chunk: Uint8Array): void {
+    if (this.overflow && this.connectProtoUnary) return;
     if (this.jsonScanner && this.jsonDecoder) {
       this.jsonScanner.feed(this.jsonDecoder.decode(chunk, { stream: true }));
       return;
     }
     if (this.held + chunk.length > MAX_JSON_BYTES) {
       this.overflow = true;
+      if (this.connectProtoUnary) {
+        this.parts.length = 0;
+        this.held = 0;
+        return;
+      }
       this.jsonDecoder = new TextDecoder("utf-8");
       this.jsonScanner = this.createUsageScanner();
       for (const p of this.parts) {
@@ -867,22 +946,38 @@ export class UsageTap {
     else this.applyChat(root);
   }
 
-  /** Cursor Connect JSON responses may carry a `tokenUsage` object (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`). */
+  /** Cursor / Grok Build ConnectRPC JSON responses may carry `tokenUsage`, `usage`, or `tokenDelta` (top-level or nested). */
   private applyCursor(root: Obj): void {
-    const u = isObj(root.tokenUsage) ? root.tokenUsage : isObj(root.usage) ? root.usage : undefined;
+    this.applyCursorExtracted(extractCursorJsonUsage(root));
+  }
+
+  private applyCursorExtracted(u: CursorExtractedUsage | undefined): void {
     if (!u) return;
     const c = this.counts;
-    const inp = num(u.inputTokens);
-    const out = num(u.outputTokens);
-    const cr = num(u.cacheReadTokens);
-    const cw = num(u.cacheWriteTokens);
-    if (inp === undefined && out === undefined && cr === undefined && cw === undefined) return;
-    if (inp !== undefined) c.inputTokens = Math.max(c.inputTokens, inp);
-    if (out !== undefined) c.outputTokens = Math.max(c.outputTokens, out);
-    if (cr !== undefined) c.cacheReadTokens = Math.max(c.cacheReadTokens, cr);
-    if (cw !== undefined) c.cacheWriteTokens = Math.max(c.cacheWriteTokens, cw);
-    if (typeof root.model === "string" && root.model) c.model = root.model;
-    this.found = true;
+    if (u.model) this.setModel(u.model);
+    let sawToken = false;
+    if (u.inputTokens !== undefined) {
+      c.inputTokens = Math.max(c.inputTokens, u.inputTokens);
+      sawToken = true;
+    }
+    if (u.outputTokens !== undefined) {
+      c.outputTokens = Math.max(c.outputTokens, u.outputTokens);
+      sawToken = true;
+    }
+    if (u.outputTokensDelta !== undefined && u.outputTokensDelta > 0) {
+      this.cursorDeltaOutputTokens += u.outputTokensDelta;
+      c.outputTokens = Math.max(c.outputTokens, this.cursorDeltaOutputTokens);
+      sawToken = true;
+    }
+    if (u.cacheReadTokens !== undefined) {
+      c.cacheReadTokens = Math.max(c.cacheReadTokens, u.cacheReadTokens);
+      sawToken = true;
+    }
+    if (u.cacheWriteTokens !== undefined) {
+      c.cacheWriteTokens = Math.max(c.cacheWriteTokens, u.cacheWriteTokens);
+      sawToken = true;
+    }
+    if (sawToken) this.found = true;
   }
 
   /**

@@ -2,7 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFile, chmod, mkdir, readdir, readFile, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { classifyTranscript, keySegment, partObjectKey, walkTranscripts, type TranscriptFile } from "../../src/gateway/transcripts/classify.ts";
+import {
+  classifyTranscript,
+  keySegment,
+  partObjectKey,
+  walkTranscripts,
+  type TranscriptFile,
+  type WalkTranscriptsError,
+  type WalkTranscriptsStats,
+} from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
 import { detectProjectFromTranscriptBytes, eventTimes, TRANSCRIPT_METADATA_VERSION, TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
@@ -99,6 +107,8 @@ describe("classifyTranscript", () => {
     expect(classifyTranscript(`claude/alpha/projects/-srv-p/${UUID_A}/subagents/deep/agent-a1.jsonl`)).toEqual({ tool: "claude", identity: "alpha", projectKey: "-srv-p", sessionId: `${UUID_A}/a1` });
     expect(classifyTranscript(CODEX_C)?.sessionId).toBe("33333333-3333-4333-8333-333333333333");
     expect(classifyTranscript("pi/p1/sessions/bucket/2026-03-01_abc.jsonl")).toEqual({ tool: "pi", identity: "p1", projectKey: "bucket", sessionId: "abc" });
+    expect(classifyTranscript("pi/p1/sessions/2026-03-01_flat.jsonl")).toEqual({ tool: "pi", identity: "p1", projectKey: "_", sessionId: "flat" });
+    expect(classifyTranscript("pi/p1/sessions/plain-flat.jsonl")).toEqual({ tool: "pi", identity: "p1", projectKey: "_", sessionId: "plain-flat" });
     expect(classifyTranscript("grok/g1/sessions/b/sess-1/chat_history.jsonl")).toEqual({ tool: "grok", identity: "g1", projectKey: "b", sessionId: "sess-1" });
     expect(classifyTranscript("kimi/k1/sessions/s1/agents/agent-2/wire.jsonl")?.sessionId).toBe("s1/agent-2");
     expect(classifyTranscript("gemini/g1/sessions/b/sess-1.jsonl")).toEqual({ tool: "gemini", identity: "g1", projectKey: "b", sessionId: "sess-1" });
@@ -106,6 +116,69 @@ describe("classifyTranscript", () => {
     expect(classifyTranscript(`gemini/g1/agy-state/antigravity-cli/brain/${UUID_A}/.system_generated/logs/transcript.jsonl`)).toEqual({ tool: "gemini", identity: "g1", projectKey: "_", sessionId: UUID_A });
     expect(classifyTranscript(`gemini/g1/agy-state/brain/${UUID_A}/.system_generated/logs/transcript_full.jsonl`)).toBeUndefined();
     expect(classifyTranscript("subq/s1/sessions/b/sess-2.jsonl")).toEqual({ tool: "subq", identity: "s1", projectKey: "b", sessionId: "sess-2" });
+  });
+
+  test("M2: walks both flat and bucketed Pi session layouts", async () => {
+    const r = await root();
+    const bucketed = "pi/p1/sessions/bucket-a/2026-04-01_sess-bucketed.jsonl";
+    const flat = "pi/p1/sessions/2026-04-01_sess-flat.jsonl";
+    await writeRel(r, bucketed, "{}\n");
+    await writeRel(r, flat, "{}\n");
+
+    const found = new Map<string, TranscriptFile>();
+    for await (const file of walkTranscripts(r)) found.set(file.relPath, file);
+
+    expect([...found.keys()].sort()).toEqual([flat, bucketed].sort());
+    expect(found.get(bucketed)).toMatchObject({ tool: "pi", identity: "p1", projectKey: "bucket-a", sessionId: "sess-bucketed" });
+    expect(found.get(flat)).toMatchObject({ tool: "pi", identity: "p1", projectKey: "_", sessionId: "sess-flat" });
+  });
+
+  test("M1: surfaces inaccessible transcript directories and unclassified files via callbacks and stats", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, "{}\n");
+    // Unrecognised nested file under a walked tool directory.
+    const strayRel = "pi/p1/sessions/a/b/c/stray.jsonl";
+    await writeRel(r, strayRel, "{}\n");
+
+    // Inaccessible directory (non-root uid only; missing root still exercises error surfacing under root).
+    const lockedDir = join(r, "codex/beta/sessions/locked");
+    await mkdir(lockedDir, { recursive: true });
+    await writeRel(r, "codex/beta/sessions/locked/rollout-2026-04-01-44444444-4444-4444-8444-444444444444.jsonl", "{}\n");
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    if (!isRoot) await chmod(lockedDir, 0o000);
+
+    const errors: WalkTranscriptsError[] = [];
+    const unclassified: Array<{ path: string; relPath: string }> = [];
+    const stats: WalkTranscriptsStats = { dirErrors: 0, statErrors: 0, unclassifiedFiles: 0 };
+    const found: TranscriptFile[] = [];
+    for await (const file of walkTranscripts(r, {
+      stats,
+      onError: (err) => errors.push(err),
+      onUnclassified: (f) => unclassified.push(f),
+    })) {
+      found.push(file);
+    }
+
+    expect(found.some((f) => f.relPath === CLAUDE_A)).toBe(true);
+    expect(unclassified.map((u) => u.relPath)).toEqual([strayRel]);
+    expect(stats.unclassifiedFiles).toBe(1);
+    if (!isRoot) {
+      expect(stats.dirErrors).toBe(1);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ op: "readdir", relPath: "codex/beta/sessions/locked", code: "EACCES" });
+    }
+
+    // Missing root itself must also surface a readdir error instead of silently returning empty.
+    const missingErrors: WalkTranscriptsError[] = [];
+    const missingStats: WalkTranscriptsStats = { dirErrors: 0, statErrors: 0, unclassifiedFiles: 0 };
+    for await (const _ of walkTranscripts(join(r, "does-not-exist"), {
+      stats: missingStats,
+      onError: (err) => missingErrors.push(err),
+    })) {
+      // no files expected
+    }
+    expect(missingStats.dirErrors).toBe(1);
+    expect(missingErrors[0]).toMatchObject({ op: "readdir", relPath: "", code: "ENOENT" });
   });
 
   test("walks Antigravity Gemini brain transcripts through an in-root symlink once and skips escaping symlinks", async () => {

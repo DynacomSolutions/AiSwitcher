@@ -1,5 +1,11 @@
 import type { SQL } from "bun";
-import { HISTORICAL_INGEST_APP, canonicalGatewayProvider, isSharedTranscriptIdentity, type HistoricalUsageEvent } from "./historical-ingest.ts";
+import {
+  HISTORICAL_INGEST_APP,
+  canonicalHistoricalProvider,
+  isSharedTranscriptIdentity,
+  type HistoricalProvider,
+  type HistoricalUsageEvent,
+} from "./historical-ingest.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
@@ -188,8 +194,7 @@ export class ArchiveRepairDeferred extends Error {
 function snapshotCoverage(source: readonly UsageHistoryStored[]): Map<string, Coverage> {
   const accounts = new Map<string, Coverage>();
   for (const row of source) {
-    const provider = canonicalGatewayProvider(row.provider);
-    if (!provider) continue;
+    const provider = canonicalHistoricalProvider(row.provider);
     const key = accountKey(provider, row.identity);
     const group = accounts.get(key) ?? { daily: new Map(), modelSpans: new Map() };
     accounts.set(key, group);
@@ -210,7 +215,7 @@ function snapshotCoverage(source: readonly UsageHistoryStored[]): Map<string, Co
 /** Use the same model intervals as the publication guard. Never bridge gaps between stored spans. */
 export function snapshotModelDayCheck(source: readonly UsageHistoryStored[]) {
   const accounts = snapshotCoverage(source);
-  return (provider: GatewayProvider, identity: string, model: string | null, day: string) =>
+  return (provider: HistoricalProvider, identity: string, model: string | null, day: string) =>
     accounts.get(accountKey(provider, identity))?.modelSpans.get(model)?.some(span => day >= span.first && day <= span.last) ?? false;
 }
 

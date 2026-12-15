@@ -6,7 +6,7 @@ import { applicationName, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, sessionUrl
 import { missingReaderSettings, readerConfigFromEnv } from "../../gateway/transcripts/config.ts";
 import { S3ObjectStore } from "../../gateway/transcripts/object-store.ts";
 import { HttpError } from "../types.ts";
-import { ArchiveReadError, PgArchiveReadStore, TranscriptArchive } from "./archive.ts";
+import { ArchiveReadError, decodeArchiveCursor, PgArchiveReadStore, TranscriptArchive } from "./archive.ts";
 
 /**
  * Routes of the transcript archive (docs/API.md, "Transcript archive"). They read the Postgres index and the object store,
@@ -134,14 +134,29 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
 
   app.get("/api/transcripts/sessions", async (c) => {
     const a = need();
+    const allFlag = c.req.query("all") === "1" || c.req.query("all") === "true";
     const days = intParam(c, "days", 30, 1, 3650);
     const tool = textParam(c, "tool");
     const identity = textParam(c, "identity");
     const node = textParam(c, "node");
+    const cursorRaw = textParam(c, "cursor");
+    const cursor = cursorRaw ? decodeArchiveCursor(cursorRaw) : undefined;
+    if (cursorRaw && !cursor) throw new HttpError(400, "cursor is not valid");
+    const offsetRaw = c.req.query("offset");
+    const offset = offsetRaw === undefined ? undefined : Number(offsetRaw);
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) throw new HttpError(400, "offset is not valid");
     const out = await wrap(() =>
-      a.sessions({ ...(tool ? { tool } : {}), ...(identity ? { identity } : {}), ...(node ? { node } : {}), sinceMs: Date.now() - days * 86_400_000, limit: intParam(c, "limit", 200, 1, 1000) }),
+      a.sessions({
+        ...(tool ? { tool } : {}),
+        ...(identity ? { identity } : {}),
+        ...(node ? { node } : {}),
+        ...(!allFlag ? { sinceMs: Date.now() - days * 86_400_000 } : {}),
+        limit: intParam(c, "limit", 200, 1, 1000),
+        ...(offset !== undefined ? { offset } : {}),
+        ...(cursor ? { cursor } : {}),
+      }),
     );
-    return c.json({ enabled: true, days, ...out, generatedAt: new Date().toISOString() }, 200, noStore);
+    return c.json({ enabled: true, days: allFlag ? null : days, ...out, generatedAt: new Date().toISOString() }, 200, noStore);
   });
 
   app.get("/api/transcripts/transcript", async (c) => {
@@ -149,6 +164,9 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
     const generationRaw = c.req.query("generation");
     const generation = generationRaw === undefined ? undefined : Number.parseInt(generationRaw, 10);
     if (generation !== undefined && (!Number.isInteger(generation) || generation < 0)) throw new HttpError(400, "generation is not valid");
+    const maxLineCharsRaw = c.req.query("maxLineChars");
+    const maxLineChars = maxLineCharsRaw === undefined ? undefined : Number(maxLineCharsRaw);
+    if (maxLineChars !== undefined && (!Number.isSafeInteger(maxLineChars) || maxLineChars < 1)) throw new HttpError(400, "maxLineChars is not valid");
     const key = {
       node: textParam(c, "node", true)!,
       tool: textParam(c, "tool", true)!,
@@ -157,6 +175,7 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
       sessionId: textParam(c, "id", true)!,
       ...(generation !== undefined ? { generation } : {}),
       tail: intParam(c, "tail", 500, 1, 2000),
+      ...(maxLineChars !== undefined ? { maxLineChars } : {}),
     };
     const out = await wrap((signal) => a.transcript(key, { signal }), ARCHIVE_TRANSCRIPT_DEADLINE_MS);
     if (!out) throw new HttpError(404, "session not found in the archive");
