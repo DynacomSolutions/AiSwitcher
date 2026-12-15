@@ -85,6 +85,7 @@ import projectRecoverySpendRewind0079 from "./migrations/0079_project_recovery_s
 import codexIndexConflict0080 from "./migrations/0080_codex_index_conflict.sql" with { type: "text" };
 import projectSessionEvidence0080 from "./migrations/0080_project_session_evidence.sql" with { type: "text" };
 import usageReportDetail0082 from "./migrations/0082_usage_report_detail.sql" with { type: "text" };
+import usageAttemptMetadata0083 from "./migrations/0083_usage_attempt_metadata.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -187,6 +188,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0080_project_session_evidence", sql: projectSessionEvidence0080 },
   { version: "0081_archived_project_retries", sql: archivedProjectRetries0081 },
   { version: "0082_usage_report_detail", sql: usageReportDetail0082 },
+  { version: "0083_usage_attempt_metadata", sql: usageAttemptMetadata0083 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -633,6 +635,8 @@ export class PgGatewayStore implements GatewayStore {
       tool_errors: r.toolErrors ?? null,
       route_kind: r.routeKind ?? null,
       requested_model: r.requestedModel ?? null,
+      attempt_number: r.attempt ?? null,
+      attempt_key: r.attemptKey ?? null,
     }));
     // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
     for (let i = 0; i < values.length; i += 2000) {
