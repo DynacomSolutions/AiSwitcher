@@ -194,6 +194,8 @@ interface ProtocolDriverHandler {
   readonly geminiLifecycle?: boolean;
   /** Legacy entry detector: when true, `onlyMissing` still migrates the entry. */
   readonly isLegacyEntry?: (entry: unknown) => boolean;
+  /** When true, skipping a legacy entry for a fixed reason becomes a `failed` item. */
+  readonly failOnLegacySkip?: boolean;
   /** Required gateway API style (e.g. ZCode requires `anthropic`). */
   readonly requiredStyle?: string;
   readonly wrongStyleDetail?: (p: PlannedInstance) => string;
@@ -258,6 +260,7 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
   },
   "acp-zai": {
     isLegacyEntry: (entry) => isGlmEntry(entry),
+    failOnLegacySkip: true,
     requiredStyle: "anthropic",
     wrongStyleDetail: (p) => `app ${p.app} is ${p.style} style; the Z.AI ACP instance needs an anthropic-style app, so the instance is unchanged`,
     apply: applyZcode,
@@ -293,7 +296,20 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
 };
 
 async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  return putAccent(c, p, await applyInstance(c, p));
+  return putAccent(c, p, legacyNotMigrated(c, p, await applyInstance(c, p)));
+}
+
+/**
+ * An entry of the earlier form that a skip leaves unchanged is a broken entry (the `glm-acp-agent` form posts Chat Completions to the app).
+ * A skip for a fixed reason (no token, wrong app style) is a failure then, so the run is loud. A skip that ends by itself stays a skip:
+ * no model list (the gateway is down) and no `zcode-acp` (`ais upgrade` installs it), so a run in those states must not fail.
+ */
+function legacyNotMigrated(c: Ctx, p: PlannedInstance, item: SyncItem): SyncItem {
+  if (item.status !== "skipped" || !(item.detail?.startsWith("no gateway token") === true || item.detail?.includes(" style; ") === true)) return item;
+  if (!PROTOCOL_DRIVERS[p.kind].failOnLegacySkip) return item;
+  const existing = instancesOf(c)[p.id];
+  if (existing === undefined || !PROTOCOL_DRIVERS[p.kind].isLegacyEntry?.(existing)) return item;
+  return { ...item, status: "failed", detail: `the entry of the earlier form is not migrated: ${item.detail ?? "skipped"}` };
 }
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {

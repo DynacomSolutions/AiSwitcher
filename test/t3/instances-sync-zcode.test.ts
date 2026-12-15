@@ -314,6 +314,69 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
     expect((await settings()).providerInstances[ID].config.agentId).toBeUndefined();
   });
 
+  describe("the pool entry of the earlier glm-acp-agent form (live finding, 6 Dec 2026)", () => {
+    const POOL_APP: GatewayApp = { name: "agents-zai", provider: "zai", style: "anthropic", target: { kind: "pool" }, state: "active" };
+    const POOL_URL = `${ROOT}/agents-zai`;
+    const legacy = () => ({
+      driver: "acpRegistry",
+      enabled: true,
+      config: { source: "registry", agentId: "glm-acp-agent", commandPath: "/x/zai" },
+      environment: [
+        { name: "ACP_GLM_BASE_URL", value: POOL_URL, sensitive: false },
+        { name: "ACP_GLM_MODEL", value: "model-a", sensitive: false },
+      ],
+    });
+    const seed = async (entry: unknown) => {
+      const s = await settings();
+      s.providerInstances[ID] = entry;
+      await writeFile(settingsPath, JSON.stringify(s));
+    };
+    const podRun = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => run({ apps: [POOL_APP], flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => TOKEN, ...extra });
+    const envOf = async () => Object.fromEntries(((await settings()).providerInstances[ID].environment as { name: string; value: string }[]).map((e) => [e.name, e.value]));
+
+    test("is migrated: ACP_GLM_* and agentId go, the ZCode keys come, the URL keeps the app name as its last segment", async () => {
+      await seed(legacy());
+      expect((await podRun()).map((i) => i.status)).toEqual(["updated"]);
+      const entry = (await settings()).providerInstances[ID];
+      expect(entry.config.agentId).toBeUndefined();
+      expect(entry.config.source).toBe("local");
+      const env = await envOf();
+      expect(Object.keys(env).sort()).toEqual(["ZCODE_ENDPOINT_ORIGIN", "ZCODE_GATEWAY_URL", "ZCODE_HOME", "ZCODE_PROVIDER"]);
+      expect(env.ZCODE_GATEWAY_URL).toBe(POOL_URL);
+      expect(rule(await readProvider()).config.api).toMatchObject({ type: ZCODE_API_TYPE, baseUrl: POOL_URL });
+    });
+
+    test("a modern entry is unchanged by a second run; a pinned entry of another account is not touched", async () => {
+      const dyn: GatewayApp = { name: "t3-zai-dynacom-openai", provider: "zai", style: "openai", target: { kind: "pin", identity: "dynacom" }, state: "active" };
+      const own = { driver: "acpRegistry", enabled: true, config: { source: "local", commandPath: "/x/own" }, environment: [{ name: "ACP_GLM_BASE_URL", value: `${ROOT}/t3-zai-dynacom-openai`, sensitive: false }] };
+      const s = await settings();
+      s.providerInstances["t3-zai-dynacom-acp"] = own;
+      await writeFile(settingsPath, JSON.stringify(s));
+      await podRun({ apps: [POOL_APP, dyn] });
+      const first = JSON.stringify((await settings()).providerInstances[ID]);
+      const items = await podRun({ apps: [POOL_APP, dyn] });
+      expect(items.map((i) => i.status)).toEqual(["current"]);
+      expect(JSON.stringify((await settings()).providerInstances[ID])).toBe(first);
+      expect((await settings()).providerInstances["t3-zai-dynacom-acp"]).toEqual(own);
+    });
+
+    test("the pool never gets ZCODE_GATEWAY_URL of an OpenAI-style app: the entry stays and the run fails loudly", async () => {
+      await seed(legacy());
+      const items = await podRun({ apps: [{ ...POOL_APP, style: "openai" }] });
+      expect(items[0]!.status).toBe("failed");
+      expect(items[0]!.detail).toContain("not migrated");
+      expect((await settings()).providerInstances[ID]).toEqual(legacy());
+    });
+
+    test("no token: the legacy entry is a failure, not a silent skip", async () => {
+      await seed(legacy());
+      const items = await podRun({ tokenFor: async () => undefined });
+      expect(items[0]!.status).toBe("failed");
+      expect(items[0]!.detail).toContain("no gateway token");
+      expect((await settings()).providerInstances[ID]).toEqual(legacy());
+    });
+  });
+
   test("a second run changes nothing; a rotated token changes the provider file only", async () => {
     const gw = gateway(MODELS);
     await run({ fetch: gw.fetchImpl });
