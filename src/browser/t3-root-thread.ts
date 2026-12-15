@@ -40,7 +40,9 @@ export function rootFromDb(own: string, dbPath: string): { id: string; title?: s
   try {
     db = new Database(dbPath, { readonly: true });
     db.exec("PRAGMA busy_timeout = 150");
-    const q = db.query("SELECT title, json_extract(payload_json, '$.delegatedFrom.threadId') AS dfThread, json_extract(payload_json, '$.delegatedFrom.title') AS dfTitle, json_extract(payload_json, '$.lineage.rootThreadId') AS root, json_extract(payload_json, '$.lineage.parentThreadId') AS parent FROM orchestration_v2_projection_threads WHERE thread_id = ?");
+    // json_extract returns JSON text for an object or array: only a real JSON string (json_type 'text') counts as an id or title.
+    const txt = (path: string): string => `CASE WHEN json_type(payload_json, '${path}') = 'text' THEN json_extract(payload_json, '${path}') END`;
+    const q = db.query(`SELECT title, ${txt("$.delegatedFrom.threadId")} AS dfThread, ${txt("$.delegatedFrom.title")} AS dfTitle, ${txt("$.lineage.rootThreadId")} AS root, ${txt("$.lineage.parentThreadId")} AS parent FROM orchestration_v2_projection_threads WHERE thread_id = ?`);
     const seen = new Set<string>();
     let snapshot: string | undefined;
     for (let i = 0; i < MAX_HOPS && !seen.has(rootId); i++) {
@@ -81,43 +83,82 @@ export function t3RootThread(env: NodeJS.ProcessEnv = process.env, dbPath: strin
 
 export interface PodRouteDeps {
   fetch?: typeof fetch;
-  /** Reads the token file named by `AGENT_RESOURCE_TOKEN_FILE`. Default: the file, trimmed. */
+  /** Reads the token file. Called on every uncached request, never cached: the broker rotates the token. Default: the file, trimmed. */
   readToken?: (path: string) => string | undefined;
   timeoutMs?: number;
+  /** Clock for the 30 s caches. Tests only. */
+  now?: () => number;
+}
+
+/** Largest route answer that is read. The real answer is a few hundred bytes. */
+export const POD_ROUTE_MAX_BYTES = 16 * 1024;
+const MAX_TITLE_INPUT = 400;
+
+/** The broker address and token file: `AGENT_RESOURCE_*`, else the older `AGENT_MEM_*` names of old pods. */
+function routeEnv(env: NodeJS.ProcessEnv): { base: string; tokenFile: string } | undefined {
+  const pick = (a: string, b: string): string | undefined => env[a]?.trim() || env[b]?.trim() || undefined;
+  const base = pick("AGENT_RESOURCE_URL", "AGENT_MEM_URL");
+  const tokenFile = pick("AGENT_RESOURCE_TOKEN_FILE", "AGENT_MEM_TOKEN_FILE");
+  return base && tokenFile && /^https?:\/\//i.test(base) ? { base, tokenFile } : undefined;
+}
+
+/** Reads at most `max` bytes of the body. Undefined when the body is larger. */
+async function readCapped(res: Response, max: number): Promise<string | undefined> {
+  const len = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(len) && len > max) return undefined;
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) { void reader.cancel().catch(() => {}); return undefined; }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /**
- * Asks the pod's resource broker (`GET $AGENT_RESOURCE_URL/thread`, bearer from `AGENT_RESOURCE_TOKEN_FILE`) for the root of the
- * caller's own thread: `{thread, root, rootTitle}`. The route may not exist: a 404, any other status, a timeout, a network error
- * or a wrong shape all give undefined. The token is never logged or returned.
+ * Asks the pod's resource broker (`GET <broker>/thread`, bearer from the token file) for the root of the caller's own thread:
+ * `{thread, root, rootTitle}`. The route may not exist: a 404, any other status, a redirect, a timeout, a network error, a body over
+ * 16 KiB, a wrong shape or an answer for another thread (`thread` must equal `T3CODE_THREAD_ID`) all give undefined.
+ * The token is never logged or returned.
  */
 export async function rootFromPodRoute(env: NodeJS.ProcessEnv, deps: PodRouteDeps = {}): Promise<T3Root | undefined> {
-  const base = env.AGENT_RESOURCE_URL?.trim();
-  const tokenFile = env.AGENT_RESOURCE_TOKEN_FILE?.trim();
-  if (!base || !tokenFile || !/^https?:\/\//i.test(base)) return undefined;
+  const target = routeEnv(env);
+  if (!target) return undefined;
   try {
-    const token = (deps.readToken ?? ((p: string) => readFileSync(p, "utf8").trim()))(tokenFile);
+    const token = (deps.readToken ?? ((p: string) => readFileSync(p, "utf8").trim()))(target.tokenFile);
     if (!token) return undefined;
-    const res = await (deps.fetch ?? fetch)(`${base.replace(/\/+$/, "")}/thread`, {
+    const res = await (deps.fetch ?? fetch)(`${target.base.replace(/\/+$/, "")}/thread`, {
       headers: { Authorization: `Bearer ${token}` },
+      redirect: "error",
       signal: AbortSignal.timeout(deps.timeoutMs ?? POD_ROUTE_TIMEOUT_MS),
     });
     if (res.status !== 200) return undefined;
-    const body = (await res.json()) as { thread?: unknown; root?: unknown; rootTitle?: unknown };
+    const text = await readCapped(res, POD_ROUTE_MAX_BYTES);
+    if (text === undefined) return undefined;
+    const body = JSON.parse(text) as { thread?: unknown; root?: unknown; rootTitle?: unknown } | null;
+    if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+    const own = env.T3CODE_THREAD_ID?.trim();
+    if (own && body.thread !== own) return undefined;
     if (typeof body.root !== "string" || body.root.trim() === "") return undefined;
     const chatId = stableChatId({ T3CODE_THREAD_ID: body.root.trim() });
     if (!chatId) return undefined;
-    const title = typeof body.rootTitle === "string" ? cleanLabel(body.rootTitle) : "";
+    const title = typeof body.rootTitle === "string" ? cleanLabel(body.rootTitle.slice(0, MAX_TITLE_INPUT)) : "";
     return { chatId, ...(title ? { title } : {}) };
   } catch {
     return undefined;
   }
 }
 
-const ROUTE_CACHE_MS = 30_000;
+const CACHE_MS = 30_000;
 const routeCache = new Map<string, { at: number; root: T3Root | undefined }>();
-/** Forgets the cached pod answers (a miss is cached too, so an absent route costs one request per 30 s). Tests only. */
-export function clearRootCache(): void { routeCache.clear(); }
+const dbCache = new Map<string, { at: number; root: T3Root | undefined }>();
+/** Forgets the cached answers (a miss is cached too, so an absent route costs one request per 30 s). Tests only. */
+export function clearRootCache(): void { routeCache.clear(); dbCache.clear(); }
 
 /**
  * Resolver order: env override, the pod route (a pod has no T3 database), the host database walk, then the thread itself.
@@ -128,14 +169,18 @@ export async function resolveRootThread(env: NodeJS.ProcessEnv = process.env, de
   if (!own) return undefined;
   const e = fromEnv(env);
   if (e !== null) return e;
-  const key = `${own}|${env.AGENT_RESOURCE_URL ?? ""}`;
-  const hit = routeCache.get(key);
-  let pod: T3Root | undefined;
-  if (hit && Date.now() - hit.at < ROUTE_CACHE_MS) pod = hit.root;
-  else {
-    pod = await rootFromPodRoute(env, deps);
-    routeCache.set(key, { at: Date.now(), root: pod });
-  }
+  const now = (deps.now ?? Date.now)();
+  const dbPath = deps.dbPath ?? t3DbPath(env);
+  const cached = async (cache: typeof routeCache, key: string, load: () => Promise<T3Root | undefined> | T3Root | undefined): Promise<T3Root | undefined> => {
+    const hit = cache.get(key);
+    if (hit && now - hit.at < CACHE_MS) return hit.root;
+    const root = await load();
+    cache.set(key, { at: now, root });
+    return root;
+  };
+  const route = routeEnv(env);
+  const pod = route ? await cached(routeCache, `${own}|${route.base}`, () => rootFromPodRoute(env, deps)) : undefined;
   if (pod) return pod;
-  return t3RootThread(env, deps.dbPath ?? t3DbPath(env));
+  // The host database walk costs up to 16 synchronous queries: it is cached for 30 s like the route answer.
+  return cached(dbCache, `${own}|${dbPath}`, () => t3RootThread(env, dbPath));
 }
