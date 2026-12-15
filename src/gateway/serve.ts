@@ -82,7 +82,7 @@ import { listAppModels } from "./models-union.ts";
 import { CachedGatewayStore } from "./cache-store.ts";
 import { CredentialCache, GatewayCredentialError, geminiPoolMemberNames, loadRegistryFor, loginCommand, type RefreshFn } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, providerError } from "./errors.ts";
-import { errorTag, LedgerBuffer } from "./ledger-buffer.ts";
+import { defaultLedgerSpoolDir, errorTag, LedgerBuffer, type LedgerBufferOptions } from "./ledger-buffer.ts";
 import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
@@ -201,7 +201,7 @@ export interface GatewayHooks {
    * so the kubelet restarts the container (default 5 minutes). The clock is `now`.
    */
   connectRetry?: { initialMs?: number; maxMs?: number; healthzLimitMs?: number; attemptTimeoutMs?: number };
-  ledger?: { max: number; flushMs: number };
+  ledger?: LedgerBufferOptions;
   /** Tests: replaces or disables (null) the OTLP/HTTP span exporter. Default: enabled only when OTEL_EXPORTER_OTLP_* is set. */
   otel?: OtelExporter | null;
   /** How often the app and token cache is re-read for changes made by other instances. */
@@ -882,11 +882,15 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const inner = (hooks.openStore ?? ((url: string) => new PgGatewayStore(url, { sql: sharedSql, listener: sharedListener })))(opts.databaseUrl);
   const store = new CachedGatewayStore(inner);
   const publicHosts = hooks.publicHosts ?? publicHostsFromEnv();
-  const ledger = new LedgerBuffer(store, hooks.ledger ?? { max: 50_000, flushMs: 2_000 });
+  const ledger = new LedgerBuffer(store, hooks.ledger ?? { max: 50_000, flushMs: 2_000, spoolDir: defaultLedgerSpoolDir() });
   const otel = hooks.otel === undefined ? createOtelExporterFromEnv(process.env) : (hooks.otel ?? undefined);
   const metrics = new PrometheusMetrics({
     ledgerDepth: () => ledger.depth,
     ledgerDropped: () => ledger.dropped,
+    ledgerSpooled: () => ledger.spooled,
+    ledgerReplayed: () => ledger.replayed,
+    ledgerSpooledDepth: () => ledger.spooledDepth,
+    ledgerQuarantined: () => ledger.quarantined,
     ...(otel ? { otelDropped: () => otel.dropped, otelQueueDepth: () => otel.depth } : {}),
   });
   const runaway = new RunawayTracker(runawayFromEnv(process.env));

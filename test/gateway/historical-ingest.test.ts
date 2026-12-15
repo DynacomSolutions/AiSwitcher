@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { generateIdentity, identityToRecipient } from "age-encryption";
 import {
   canonicalGatewayProvider,
+  createHistoricalTranscriptExtractor,
   extractHistoricalHistoryEvents,
   extractHistoricalTranscriptEvents,
   HISTORICAL_INGEST_APP,
@@ -13,7 +14,9 @@ import {
 import {
   ARCHIVED_PROJECT_METADATA_VERSION,
   codexCopyProof,
+  createLineFeeder,
   HISTORICAL_HISTORY_RECONCILE_VERSION,
+  HISTORICAL_INGEST_MAX_LINE_BYTES,
   ingestHistoricalUsageBatch,
 } from "../../src/gateway/historical-ingest-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
@@ -3306,6 +3309,39 @@ test("Codex archive proof compares exact plaintext across part boundaries", () =
   expect(changed.matches(split)).toBe(false);
   proof.feed(Buffer.from("extra"));
   expect(proof.matches(whole)).toBe(false);
+});
+
+test("createLineFeeder streams oversized (>16 MiB) JSONL records without dropping usage", () => {
+  const enc = new TextEncoder();
+  const extractor = createHistoricalTranscriptExtractor({
+    tool: "claude",
+    identity: "acct-big",
+    sessionId: "sess-big",
+    projectKey: "_",
+  });
+  const feeder = createLineFeeder(HISTORICAL_INGEST_MAX_LINE_BYTES, (line) => {
+    extractor.pushLine(line);
+  });
+  const head = '{"type":"assistant","timestamp":"2026-10-12T09:00:00.000Z","requestId":"req-big-1","message":{"id":"msg-big-1","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"';
+  const tail = '"}],"usage":{"input_tokens":1234,"output_tokens":567,"cache_read_input_tokens":89,"cache_creation_input_tokens":12}}}\n';
+  const padChunk = enc.encode("A".repeat(1024 * 1024));
+  feeder.feed(enc.encode(head));
+  // Feed 17 MiB inside a single JSON string value (> HISTORICAL_INGEST_MAX_LINE_BYTES = 16 MiB).
+  for (let i = 0; i < 17; i++) feeder.feed(padChunk);
+  feeder.feed(enc.encode(tail));
+  feeder.end();
+
+  expect(feeder.skippedRecords).toBe(0);
+  const events = extractor.finish();
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({
+    historicalKey: "tr:claude:acct-big:sess-big:msg-big-1:req-big-1",
+    model: "claude-sonnet-4-5-20250929",
+    inputTokens: 1234,
+    outputTokens: 567,
+    cacheReadTokens: 89,
+    cacheWriteTokens: 12,
+  });
 });
 
 describe("audit H2/H8/M3 historical capture fixes", () => {

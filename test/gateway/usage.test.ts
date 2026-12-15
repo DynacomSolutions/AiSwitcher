@@ -55,20 +55,54 @@ describe("usage tap", () => {
     expect(new UsageTap("anthropic", "").result()).toEqual(zero);
   });
 
-  test("json body beyond the cap gives zero counts", () => {
+  test("oversized json body (>4 MiB) preserves final usage via streaming scanner", () => {
+    const enc = new TextEncoder();
+    const bigText = "a".repeat(5 * 1024 * 1024);
+    const body = enc.encode(
+      `{"id":"msg_big","type":"message","model":"claude-sonnet-4-5","content":[{"type":"text","text":"${bigText}"}],"stop_reason":"end_turn","usage":{"input_tokens":123,"output_tokens":45,"cache_read_input_tokens":67,"cache_creation_input_tokens":89}}`,
+    );
     const t = new UsageTap("anthropic", "application/json");
-    const chunk = new Uint8Array(1024 * 1024).fill(32);
-    for (let i = 0; i < 5; i++) t.write(chunk);
-    t.write(new TextEncoder().encode('{"usage":{"input_tokens":1,"output_tokens":1}}'));
-    expect(t.result().inputTokens).toBe(0);
+    for (let i = 0; i < body.length; i += 256 * 1024) t.write(body.subarray(i, i + 256 * 1024));
+    expect(t.result()).toEqual({
+      model: "claude-sonnet-4-5",
+      inputTokens: 123,
+      outputTokens: 45,
+      cacheReadTokens: 67,
+      cacheWriteTokens: 89,
+    });
+    expect(t.meta().stopReason).toBe("end_turn");
   });
 
-  test("oversized sse event is dropped, later events still parse", () => {
-    const t = new UsageTap("anthropic", "text/event-stream");
+  test("oversized openai-chat and gemini json bodies (>4 MiB) preserve final usage", () => {
     const enc = new TextEncoder();
-    t.write(enc.encode("data: " + "x".repeat(3 * 1024 * 1024)));
-    t.write(enc.encode("\n\ndata: " + '{"type":"message_delta","usage":{"output_tokens":3}}' + "\n\n"));
-    expect(t.result().outputTokens).toBe(3);
+    const bigText = "b".repeat(5 * 1024 * 1024);
+    const chat = new UsageTap("openai-chat", "application/json");
+    chat.write(enc.encode(`{"model":"gpt-5","choices":[{"message":{"content":"${bigText}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":40}}}`));
+    expect(chat.result()).toEqual({ model: "gpt-5", inputTokens: 160, outputTokens: 50, cacheReadTokens: 40, cacheWriteTokens: 0 });
+    expect(chat.meta().stopReason).toBe("stop");
+
+    const gem = new UsageTap("gemini", "application/json");
+    gem.write(enc.encode(`{"response":{"modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"text":"${bigText}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":300,"candidatesTokenCount":75,"thoughtsTokenCount":25,"cachedContentTokenCount":100}}}`));
+    expect(gem.result()).toEqual({ model: "gemini-2.5-pro", inputTokens: 200, outputTokens: 100, cacheReadTokens: 100, cacheWriteTokens: 0 });
+    expect(gem.meta().stopReason).toBe("STOP");
+  });
+
+  test("oversized sse event (>1 MiB) preserves embedded usage and later events still parse", () => {
+    const enc = new TextEncoder();
+    const bigText = "x".repeat(2 * 1024 * 1024);
+    // Single-line oversized OpenAI Responses completed event carrying final usage at the end.
+    const responses = new UsageTap("openai-responses", "text/event-stream");
+    const ev = enc.encode(
+      `event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-5","status":"completed","output":[{"type":"message","text":"${bigText}"}],"usage":{"input_tokens":500,"output_tokens":120,"input_tokens_details":{"cached_tokens":100}}}}\n\n`,
+    );
+    for (let i = 0; i < ev.length; i += 128 * 1024) responses.write(ev.subarray(i, i + 128 * 1024));
+    expect(responses.result()).toEqual({ model: "gpt-5", inputTokens: 400, outputTokens: 120, cacheReadTokens: 100, cacheWriteTokens: 0 });
+
+    // Oversized non-JSON event followed by a later valid event still parses the later event.
+    const later = new UsageTap("anthropic", "text/event-stream");
+    later.write(enc.encode("data: " + "x".repeat(3 * 1024 * 1024)));
+    later.write(enc.encode("\n\ndata: " + '{"type":"message_delta","usage":{"output_tokens":3}}' + "\n\n"));
+    expect(later.result().outputTokens).toBe(3);
   });
 });
 

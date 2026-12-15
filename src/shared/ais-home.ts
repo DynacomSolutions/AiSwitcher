@@ -141,9 +141,14 @@ export function aisVoiceRoomsPath(home: string = homedir()): string {
 
 /** Machine-local operational state that is neither a cache (safe to delete)
  * nor config: append-only ledgers and similar history. Currently the
- * claude-swap event ledger. */
+ * claude-swap event ledger and the gateway ledger spill spool. */
 export function aisStateDir(home: string = homedir()): string {
   return join(aisHome(home), "state");
+}
+
+/** Durable JSONL spill and quarantine directory for the gateway usage ledger buffer. */
+export function aisLedgerSpoolDir(home: string = homedir()): string {
+  return join(aisStateDir(home), "gateway-ledger-spool");
 }
 
 /**

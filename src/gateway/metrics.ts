@@ -319,7 +319,16 @@ export class PrometheusMetrics implements GatewayMetrics {
   private durationCount = 0;
   private durationSum = 0;
 
-  constructor(private readonly gauges: { ledgerDepth(): number; ledgerDropped(): number; otelDropped?(): number; otelQueueDepth?(): number }) {
+  constructor(private readonly gauges: {
+    ledgerDepth(): number;
+    ledgerDropped(): number;
+    ledgerSpooled?(): number;
+    ledgerReplayed?(): number;
+    ledgerSpooledDepth?(): number;
+    ledgerQuarantined?(): number;
+    otelDropped?(): number;
+    otelQueueDepth?(): number;
+  }) {
     // A zero sample, so the series exists (and its first real increase is visible to rate()) before any stream fails.
     this.streamErrors.inc({ app: "-", provider: "-", event: "none", error_type: "none" }, 0);
     this.usageTaps.inc({ app: "-", provider: "-", result: "ok", format: "-" }, 0);
@@ -702,6 +711,18 @@ export class PrometheusMetrics implements GatewayMetrics {
     out.push("# HELP ais_gateway_usage_warmup_cold_identities Identities still cold when the warm-up timeout fired (0 otherwise).", "# TYPE ais_gateway_usage_warmup_cold_identities gauge", `ais_gateway_usage_warmup_cold_identities ${uw.cold}`);
     out.push("# HELP ais_gateway_ledger_buffer_depth Usage rows waiting to be written.", "# TYPE ais_gateway_ledger_buffer_depth gauge", `ais_gateway_ledger_buffer_depth ${this.gauges.ledgerDepth()}`);
     out.push("# HELP ais_gateway_ledger_dropped_total Usage rows lost.", "# TYPE ais_gateway_ledger_dropped_total counter", `ais_gateway_ledger_dropped_total ${this.gauges.ledgerDropped()}`);
+    if (this.gauges.ledgerSpooled) {
+      out.push("# HELP ais_gateway_ledger_spooled_total Usage rows spilled to the durable ledger journal.", "# TYPE ais_gateway_ledger_spooled_total counter", `ais_gateway_ledger_spooled_total ${this.gauges.ledgerSpooled()}`);
+    }
+    if (this.gauges.ledgerReplayed) {
+      out.push("# HELP ais_gateway_ledger_replayed_total Usage rows replayed from the durable ledger journal.", "# TYPE ais_gateway_ledger_replayed_total counter", `ais_gateway_ledger_replayed_total ${this.gauges.ledgerReplayed()}`);
+    }
+    if (this.gauges.ledgerSpooledDepth) {
+      out.push("# HELP ais_gateway_ledger_spooled_depth Usage rows currently waiting in the durable ledger journal.", "# TYPE ais_gateway_ledger_spooled_depth gauge", `ais_gateway_ledger_spooled_depth ${this.gauges.ledgerSpooledDepth()}`);
+    }
+    if (this.gauges.ledgerQuarantined) {
+      out.push("# HELP ais_gateway_ledger_quarantined_total Usage rows quarantined to the rejected ledger journal after DB data errors.", "# TYPE ais_gateway_ledger_quarantined_total counter", `ais_gateway_ledger_quarantined_total ${this.gauges.ledgerQuarantined()}`);
+    }
     if (this.gauges.otelDropped) {
       out.push("# HELP ais_gateway_otel_spans_dropped_total OpenTelemetry spans dropped before export.", "# TYPE ais_gateway_otel_spans_dropped_total counter", `ais_gateway_otel_spans_dropped_total ${this.gauges.otelDropped()}`);
     }
