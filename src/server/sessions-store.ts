@@ -112,7 +112,7 @@ export async function storeTree(deps: TranscriptRoutesDeps, q: StoreTreeQuery): 
     source: "store",
     available: reason === null,
     ...(reason ? { reason } : {}),
-    ...(read.sessions.length >= STORE_TREE_LIMIT ? { truncated: true } : {}),
+    ...(read.hasMore ? { truncated: true } : {}),
   };
 }
 

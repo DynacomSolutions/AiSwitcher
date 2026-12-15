@@ -2,8 +2,9 @@ import type { SQL } from "bun";
 import { claudeTranscriptFromLines } from "../../cli/sessions/claude.ts";
 import { codexTranscriptFromLines } from "../../cli/sessions/codex.ts";
 import { linesOfText } from "../../cli/sessions/lines.ts";
-import { DEFAULT_TAIL_TURNS, MAX_TAIL_TURNS } from "../../cli/sessions/shared.ts";
+import { clampTextWithFlag, DEFAULT_TAIL_TURNS, MAX_TAIL_TURNS } from "../../cli/sessions/shared.ts";
 import type { SessionTool, TranscriptDto } from "../../cli/sessions/types.ts";
+import { aggregateSessionProviders, type AggregatedSessionProviders, type ProviderSessionSummary } from "../../gateway/session-usage.ts";
 import type { Identity } from "../../identities/types.ts";
 import { readNodeStates, type NodeStateRow } from "../../gateway/transcripts/index-store.ts";
 import type { ObjectStore } from "../../gateway/transcripts/object-store.ts";
@@ -58,12 +59,37 @@ export interface LedgerSession {
   lastTs: string;
 }
 
+export interface ArchiveCursor {
+  /** Sort timestamp in ms (`COALESCE(last_event_at, last_shipped_at)`), or null when both are null. */
+  tsMs: number | null;
+  /** Tie-breaker file id (`ais_transcript_file.id`). */
+  fileId: number;
+}
+
+export function encodeArchiveCursor(cursor: ArchiveCursor): string {
+  return Buffer.from(JSON.stringify({ tsMs: cursor.tsMs, fileId: cursor.fileId }), "utf8").toString("base64url");
+}
+
+export function decodeArchiveCursor(raw: string): ArchiveCursor | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { tsMs?: unknown; fileId?: unknown };
+    const tsMs = parsed.tsMs === null ? null : typeof parsed.tsMs === "number" && Number.isFinite(parsed.tsMs) ? parsed.tsMs : undefined;
+    const fileId = typeof parsed.fileId === "number" && Number.isSafeInteger(parsed.fileId) && parsed.fileId >= 0 ? parsed.fileId : undefined;
+    if (tsMs === undefined || fileId === undefined) return null;
+    return { tsMs, fileId };
+  } catch {
+    return null;
+  }
+}
+
 export interface ArchiveQuery {
   tool?: string;
   identity?: string;
   node?: string;
   sinceMs?: number;
   limit: number;
+  offset?: number;
+  cursor?: ArchiveCursor;
 }
 
 /** What the reader needs from Postgres. A test gives a fake. */
@@ -126,6 +152,9 @@ export class PgArchiveReadStore implements ArchiveReadStore {
   }
 
   async sessions(q: ArchiveQuery): Promise<ArchiveSessionRow[]> {
+    const offset = Math.max(0, Math.floor(q.offset ?? 0));
+    const cursorTsMs = q.cursor ? q.cursor.tsMs : null;
+    const cursorFileId = q.cursor ? q.cursor.fileId : null;
     const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT ${SESSION_SELECT}
          FROM (SELECT DISTINCT ON (node, tool, identity, project_key, session_id) *
@@ -133,10 +162,17 @@ export class PgArchiveReadStore implements ArchiveReadStore {
                 WHERE shipped_bytes > 0
                   AND ($1::text IS NULL OR tool = $1) AND ($2::text IS NULL OR identity = $2) AND ($3::text IS NULL OR node = $3)
                 ORDER BY node, tool, identity, project_key, session_id, generation DESC) f
-        WHERE $4::double precision IS NULL OR COALESCE(f.last_event_at, f.last_shipped_at) >= to_timestamp($4::double precision / 1000)
+        WHERE ($4::double precision IS NULL OR COALESCE(f.last_event_at, f.last_shipped_at) >= to_timestamp($4::double precision / 1000))
+          AND ($6::integer IS NULL
+               OR ($5::double precision IS NULL AND COALESCE(f.last_event_at, f.last_shipped_at) IS NULL AND f.id < $6)
+               OR ($5::double precision IS NOT NULL AND (
+                     COALESCE(f.last_event_at, f.last_shipped_at) IS NULL
+                     OR COALESCE(f.last_event_at, f.last_shipped_at) < to_timestamp($5::double precision / 1000)
+                     OR (COALESCE(f.last_event_at, f.last_shipped_at) = to_timestamp($5::double precision / 1000) AND f.id < $6)
+                  )))
         ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.id DESC
-        LIMIT $5`,
-      [q.tool ?? null, q.identity ?? null, q.node ?? null, q.sinceMs ?? null, q.limit],
+        LIMIT $7 OFFSET $8`,
+      [q.tool ?? null, q.identity ?? null, q.node ?? null, q.sinceMs ?? null, cursorTsMs, cursorFileId, q.limit, offset],
     ))) as Row[];
     return rows.map(sessionRow);
   }
@@ -197,8 +233,8 @@ export class PgArchiveReadStore implements ArchiveReadStore {
   }
 }
 
-/** The ledger names a session by the client session id, which is the parent id for a Claude subagent. */
-export const ledgerKeyOf = (sessionId: string): string => sessionId.split("/")[0]!;
+/** Exact session id for ledger joins: subagent/child suffixes are preserved so child and parent spend stay distinct. */
+export const ledgerKeyOf = (sessionId: string): string => sessionId;
 
 export class ArchiveReadError extends Error {
   constructor(
@@ -226,6 +262,10 @@ export interface NodeProgressDto {
   importLabel: string | null;
 }
 
+export type ArchiveLedgerProviderDto = ProviderSessionSummary;
+
+export type ArchiveLedgerDto = AggregatedSessionProviders & { estimate: true };
+
 export interface ArchiveSessionDto {
   node: string;
   tool: string;
@@ -240,11 +280,11 @@ export interface ArchiveSessionDto {
   lastShippedAt: string | null;
   /** Older generations that a rewrite replaced (the file shrank or changed before the shipped offset). */
   divergedGenerations: number;
-  ledger: (Omit<LedgerSession, "sessionKey"> & { estimate: true }) | null;
+  ledger: ArchiveLedgerDto | null;
 }
 
 export interface ArchiveTranscriptDto {
-  transcript: TranscriptDto | { raw: string[]; session: { id: string; tool: string; identity: string }; truncated: boolean };
+  transcript: TranscriptDto | { raw: string[]; session: { id: string; tool: string; identity: string }; truncated: boolean; clipped: boolean };
   archive: { node: string; generation: number; bytes: number; parts: number; windowStart: number; windowed: boolean; lastShippedAt: string | null; ledger: ArchiveSessionDto["ledger"] };
 }
 
@@ -278,30 +318,52 @@ export class TranscriptArchive {
     return (await this.store.nodes()).map(nodeProgressDto);
   }
 
-  /** Sessions of every node, newest first, with the ledger joined. */
-  async sessions(q: ArchiveQuery): Promise<{ sessions: ArchiveSessionDto[]; nodes: NodeProgressDto[] }> {
-    const [rows, nodes] = await Promise.all([this.store.sessions(q), this.status()]);
+  /** Sessions of every node, newest first, with the ledger joined and full pagination metadata. */
+  async sessions(q: ArchiveQuery): Promise<{
+    sessions: ArchiveSessionDto[];
+    nodes: NodeProgressDto[];
+    hasMore: boolean;
+    nextCursor: string | null;
+    nextOffset: number | null;
+  }> {
+    const [rawRows, nodes] = await Promise.all([this.store.sessions({ ...q, limit: q.limit + 1 }), this.status()]);
+    const hasMore = rawRows.length > q.limit;
+    const rows = hasMore ? rawRows.slice(0, q.limit) : rawRows;
     const ledger = await this.ledgerFor(rows);
-    return { sessions: rows.map((r) => this.dto(r, ledger.get(ledgerKeyOf(r.sessionId)) ?? null)), nodes };
+    const last = rows.at(-1);
+    const nextCursor = hasMore && last ? encodeArchiveCursor({ tsMs: last.lastEventAtMs ?? last.lastShippedAtMs, fileId: last.fileId }) : null;
+    const nextOffset = hasMore ? (q.offset ?? 0) + rows.length : null;
+    return {
+      sessions: rows.map((r) => this.dto(r, ledger.get(ledgerKeyOf(r.sessionId)) ?? null)),
+      nodes,
+      hasMore,
+      nextCursor,
+      nextOffset,
+    };
   }
 
-  private async ledgerFor(rows: ArchiveSessionRow[]): Promise<Map<string, LedgerSession>> {
-    const out = new Map<string, LedgerSession>();
+  private async ledgerFor(rows: ArchiveSessionRow[]): Promise<Map<string, ArchiveLedgerDto>> {
+    const out = new Map<string, ArchiveLedgerDto>();
     if (rows.length === 0) return out;
     const oldest = Math.min(...rows.map((r) => r.firstEventAtMs ?? r.lastEventAtMs ?? r.lastShippedAtMs ?? Date.now()));
+    const bySession = new Map<string, LedgerSession[]>();
     try {
       for (const l of await this.store.ledger([...new Set(rows.map((r) => ledgerKeyOf(r.sessionId)))], oldest - 86_400_000)) {
-        const have = out.get(l.sessionKey);
-        // A session that swapped provider shows the provider with the most turns.
-        if (!have || l.turns > have.turns) out.set(l.sessionKey, l);
+        const list = bySession.get(l.sessionKey);
+        if (list) list.push(l);
+        else bySession.set(l.sessionKey, [l]);
       }
     } catch {
       // The ledger is a join, not the source: the archive still answers without it.
     }
+    for (const [sessionKey, entries] of bySession) {
+      const aggregated = aggregateSessionProviders(entries);
+      if (aggregated) out.set(sessionKey, { ...aggregated, estimate: true });
+    }
     return out;
   }
 
-  private dto(r: ArchiveSessionRow, l: LedgerSession | null): ArchiveSessionDto {
+  private dto(r: ArchiveSessionRow, l: ArchiveLedgerDto | null): ArchiveSessionDto {
     return {
       node: r.node,
       tool: r.tool,
@@ -315,15 +377,27 @@ export class TranscriptArchive {
       lastEventAt: iso(r.lastEventAtMs),
       lastShippedAt: iso(r.lastShippedAtMs),
       divergedGenerations: r.divergedGenerations,
-      ledger: l ? { provider: l.provider, app: l.app, activeIdentity: l.activeIdentity, turns: l.turns, tokens: l.tokens, estCostUsd: l.estCostUsd, firstTs: l.firstTs, lastTs: l.lastTs, estimate: true } : null,
+      ledger: l,
     };
   }
 
   /** One session found by tool, identity and session id (the Sessions deep link names no node). */
-  async transcriptByRef(ref: { tool: string; identity: string; sessionId: string; tail?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
+  async transcriptByRef(ref: { tool: string; identity: string; sessionId: string; tail?: number; maxLineChars?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
     const row = await this.store.find(ref);
     if (!row) return undefined;
-    return this.transcript({ node: row.node, tool: row.tool, identity: row.identity, projectKey: row.projectKey, sessionId: row.sessionId, generation: row.generation, ...(ref.tail !== undefined ? { tail: ref.tail } : {}) }, opts);
+    return this.transcript(
+      {
+        node: row.node,
+        tool: row.tool,
+        identity: row.identity,
+        projectKey: row.projectKey,
+        sessionId: row.sessionId,
+        generation: row.generation,
+        ...(ref.tail !== undefined ? { tail: ref.tail } : {}),
+        ...(ref.maxLineChars !== undefined ? { maxLineChars: ref.maxLineChars } : {}),
+      },
+      opts,
+    );
   }
 
   /**
@@ -331,7 +405,7 @@ export class TranscriptArchive {
    * row), joins them and gives the lines to the same normalisers as the file reader (Claude and Codex). Other tools return
    * raw lines. A part that fails a check throws: the page shows an error and never wrong text.
    */
-  async transcript(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; tail?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
+  async transcript(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; tail?: number; maxLineChars?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
     const row = await this.store.session(key);
     if (!row) return undefined;
     const all = await this.store.parts(row.fileId);
@@ -391,7 +465,24 @@ export class TranscriptArchive {
       if (windowed) dto.truncated = true;
       return { transcript: dto, archive };
     }
-    const raw = lines.slice(-tail).map((l) => (l.length > 4000 ? `${l.slice(0, 3999)}…` : l));
-    return { transcript: { raw, session: { id: row.sessionId, tool: row.tool as SessionTool, identity: row.identity }, truncated: windowed || lines.length > raw.length }, archive };
+    const tailLines = lines.slice(-tail);
+    let clipped = false;
+    const raw =
+      key.maxLineChars !== undefined
+        ? tailLines.map((l) => {
+            const clamped = clampTextWithFlag(l, key.maxLineChars);
+            if (clamped.clipped) clipped = true;
+            return clamped.text;
+          })
+        : tailLines;
+    return {
+      transcript: {
+        raw,
+        session: { id: row.sessionId, tool: row.tool as SessionTool, identity: row.identity },
+        truncated: windowed || lines.length > raw.length || clipped,
+        clipped,
+      },
+      archive,
+    };
   }
 }
