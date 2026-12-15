@@ -87,6 +87,8 @@ export interface IdentityUsageRow {
   estCostUsd: number;
   /** Rows with tokens but no estimate (unpriced model); the cost figure is a floor when above zero. */
   unpricedRequests: number;
+  /** Zero-token rows whose named model has no price in the catalogue. Present only when above zero. */
+  unpricedZeroTokenRequests?: number;
   requests: number;
 }
 
@@ -121,6 +123,8 @@ export interface SessionIdentityUsageRow {
   estCostUsd: number;
   /** Served requests with tokens but no price (unknown model): `estCostUsd` is a floor when above zero. */
   unpricedRequests: number;
+  /** Served zero-token requests whose named model has no price in the catalogue. Present only when above zero. */
+  unpricedZeroTokenRequests?: number;
   /** Requests of the group that did not end `ok` (rejected, upstream error, client abort). Their tokens and cost are not counted. */
   failedRequests: number;
   /** Tool calls the answers held, and `tool_result` error blocks the requests carried. Counts only: no tool name, input or output. */
@@ -142,6 +146,7 @@ export interface SessionIdentityUse {
   cacheWriteTokens: number;
   estCostUsd: number;
   unpricedRequests: number;
+  unpricedZeroTokenRequests?: number;
   failedRequests: number;
   toolCalls: number;
   toolErrors: number;
@@ -170,6 +175,7 @@ export interface SessionUsage {
   cacheWriteTokens: number;
   estCostUsd: number;
   unpricedRequests: number;
+  unpricedZeroTokenRequests?: number;
   failedRequests: number;
   toolCalls: number;
   toolErrors: number;
@@ -212,6 +218,7 @@ export interface ModelDailyUsageRow {
   cacheWriteTokens: number;
   estCostUsd: number;
   unpricedRequests: number;
+  unpricedZeroTokenRequests?: number;
   requests: number;
 }
 
@@ -252,6 +259,10 @@ export interface UsageRow {
   routeKind?: RouteKind;
   /** The model name the gateway read from the request. For a Gemini public call it is the levelled id (the client name with the thinking level applied), not the original client name. `model` is the one the upstream reported in its answer (the requested name only when the answer names none). Absent when the request named no model. */
   requestedModel?: string;
+  /** 1-based upstream attempt number within a single incoming request (1 for the first upstream call, 2 for the first retry/failover, etc.). Absent when no upstream attempt ran. */
+  attempt?: number;
+  /** Per-attempt idempotency key (`<requestId>:<attempt>`) distinguishing retries from each other and from the final response. Absent when no upstream attempt ran. */
+  attemptKey?: string;
 }
 
 /** One imported history figure. A null `day` is an all-time figure; a null `model` covers every model of the day. */

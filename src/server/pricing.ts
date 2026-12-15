@@ -7,7 +7,7 @@ import {
   OPENCODE_GO_MODEL_ALIASES,
   OPENCODE_GO_MODEL_PRICES,
   ZAI_MODEL_PRICES,
-  isUnknownZaiClaudeModel,
+  isClaudeModelLabel,
   normaliseChatModelId,
   normaliseOpencodeGoModelId,
   routeUpstreamModel,
@@ -461,7 +461,7 @@ export function buildPricingResponse(
     }
 
     const target = resolveChatModelTarget(model, snapshot.prices);
-    const resolved = provider === "zai" && isUnknownZaiClaudeModel(model) ? undefined : lookupChatPrice(target, snapshot.prices);
+    const resolved = lookupChatPrice(target, snapshot.prices);
     if (resolved) {
       const isAliased = target !== model.toLowerCase();
       setRow({
@@ -500,7 +500,7 @@ export function buildPricingResponse(
     } else if (src && row.source === "fallback") {
       row.vendor = src.vendor;
       row.note = `${src.source}, read ${src.checked}.`;
-    } else if (row.resolvedTo && ROUTE_MODEL_ALIASES[row.provider] && id.startsWith("claude-")) {
+    } else if (row.resolvedTo && ROUTE_MODEL_ALIASES[row.provider] && isClaudeModelLabel(id)) {
       row.note = `Name sent by the client. The ${row.provider} route serves ${row.resolvedTo}, so it prices as that model.`;
     }
   }

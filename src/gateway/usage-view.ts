@@ -124,6 +124,7 @@ export function mapGatewayIdentityUsage(json: unknown): IdentityUsageRow[] {
       cacheWriteTokens: n(r.cacheWriteTokens),
       estCostUsd: n(r.estCostUsd),
       unpricedRequests: n(r.unpricedRequests),
+      ...(n(r.unpricedZeroTokenRequests) > 0 ? { unpricedZeroTokenRequests: n(r.unpricedZeroTokenRequests) } : {}),
       requests: n(r.requests),
     });
   }
@@ -182,6 +183,7 @@ export function mapGatewayModelDaily(json: unknown): ModelDailyUsageRow[] {
       cacheWriteTokens: n(r.cacheWriteTokens),
       estCostUsd: n(r.estCostUsd),
       unpricedRequests: n(r.unpricedRequests),
+      ...(n(r.unpricedZeroTokenRequests) > 0 ? { unpricedZeroTokenRequests: n(r.unpricedZeroTokenRequests) } : {}),
       requests: n(r.requests),
     });
   }
@@ -347,6 +349,7 @@ export function mapGatewaySessions(json: unknown): SessionUsage[] {
         cacheWriteTokens: n(i.cacheWriteTokens),
         estCostUsd: n(i.estCostUsd),
         unpricedRequests: n(i.unpricedRequests),
+        ...(n(i.unpricedZeroTokenRequests) > 0 ? { unpricedZeroTokenRequests: n(i.unpricedZeroTokenRequests) } : {}),
         failedRequests: n(i.failedRequests),
         toolCalls: n(i.toolCalls),
         toolErrors: n(i.toolErrors),
@@ -374,6 +377,7 @@ export function mapGatewaySessions(json: unknown): SessionUsage[] {
       cacheWriteTokens: sum((i) => i.cacheWriteTokens),
       estCostUsd: sum((i) => i.estCostUsd),
       unpricedRequests: sum((i) => i.unpricedRequests),
+      ...(sum((i) => i.unpricedZeroTokenRequests ?? 0) > 0 ? { unpricedZeroTokenRequests: sum((i) => i.unpricedZeroTokenRequests ?? 0) } : {}),
       failedRequests: sum((i) => i.failedRequests),
       toolCalls: sum((i) => i.toolCalls),
       toolErrors: sum((i) => i.toolErrors),
@@ -449,6 +453,7 @@ export function mapGatewayModelUsage(json: unknown): ModelUsageRow[] {
       cacheWriteTokens: n(r.cacheWriteTokens),
       estCostUsd: n(r.estCostUsd),
       unpricedRequests: n(r.unpricedRequests),
+      ...(n(r.unpricedZeroTokenRequests) > 0 ? { unpricedZeroTokenRequests: n(r.unpricedZeroTokenRequests) } : {}),
       requests: n(r.requests),
       ...(typeof r.firstTs === "string" ? { firstTs: r.firstTs } : {}),
       ...(typeof r.lastTs === "string" ? { lastTs: r.lastTs } : {}),
