@@ -121,4 +121,13 @@ describe("one tab group per root T3 thread", () => {
     expect(t.tabs.sessions.get(rootS.id)!.rootChatId).toBe(ROOT);
     expect(t.tabs.owns(rootS.id, a, "alice")).toBe(true);
   });
+
+  test("N1b: tabs_create by a caller of another identity with a known session id opens no tab", async () => {
+    const t = setup();
+    await t.create(rootS);
+    const before = t.api.tabList.size;
+    const evil = { id: rootS.id, identity: "bob", label: "x", chatId: "t3h:evil", rootChatId: ROOT };
+    expect(await t.call("tabs_create", { url: "https://jobs.example.com/evil" }, evil)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(t.api.tabList.size).toBe(before);
+  });
 });
