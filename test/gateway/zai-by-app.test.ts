@@ -7,6 +7,7 @@ import { routeFor } from "../../src/gateway/routes.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { GatewayApp, UsageRow } from "../../src/gateway/types.ts";
+import { estimateCost } from "../../src/gateway/usage.ts";
 
 // Z.ai serves OpenAI and Anthropic with one key. The gateway forwards by app: the app's style picks the upstream base, the
 // usage tap and the error shape. The request path never picks them. glm-acp-agent 1.18.0 sends `POST <base>/chat/completions`
@@ -210,7 +211,7 @@ describe("an Anthropic-style zai app", () => {
     "claude-sonnet-4-5[1m]",
     "claude-fable-5",
     "claude-sonnet-unknown",
-  ])("forwards %s unchanged, records the session without a guessed price and labels the row with the served model", async (model) => {
+  ])("forwards %s unchanged, records the session at the served model price and labels the row with the served model", async (model) => {
     await addApp(app("agents-zai", "anthropic"));
     const sessionKey = "SYNTHETIC_FIXTURE-zai-session";
     const body = { model, messages: [], metadata: { user_id: JSON.stringify({ session_id: sessionKey }) } };
@@ -224,7 +225,9 @@ describe("an Anthropic-style zai app", () => {
     const recorded = await rows();
     expect(recorded).toHaveLength(1);
     expect(recorded[0]).toMatchObject({ identity: "a", sessionKey, model: "glm-5.3-flash", requestedModel: model, status: "ok", inputTokens: 12, outputTokens: 34 });
-    expect(recorded[0]?.estCostUsd).toBeUndefined();
+    const expectedCost = estimateCost("zai", { model: "glm-5.3-flash", inputTokens: 12, outputTokens: 34, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(expectedCost).toBeGreaterThan(0);
+    expect(recorded[0]?.estCostUsd).toBeCloseTo(expectedCost!, 12);
   });
 
   test("a bare alias and an error row also carry the served model", async () => {

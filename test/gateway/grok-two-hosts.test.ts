@@ -289,8 +289,12 @@ describe("grok through the gateway", () => {
     expect(calls.map((c) => [memberOf(c), c.url, c.body])).toEqual([["a", `${XAI}/chat/completions`, chatBody()], ["b", `${XAI}/chat/completions`, chatBody()]]);
     expect(logs.filter((l) => l.includes('"event":"failover"'))).toEqual([expect.stringContaining('"reason":"quota"')]);
     const r = await rows();
-    expect(r).toHaveLength(1);
-    expect(r[0]).toMatchObject({ identity: "b", status: "ok", httpStatus: 200, inputTokens: 21, outputTokens: 8 });
+    expect(r).toHaveLength(2);
+    expect(r[0]).toMatchObject({ identity: "a", status: "upstream_error", httpStatus: 429, attempt: 1 });
+    expect(r[1]).toMatchObject({ identity: "b", status: "ok", httpStatus: 200, inputTokens: 21, outputTokens: 8, attempt: 2 });
+    expect(r[0]!.attemptKey).toBeTruthy();
+    expect(r[1]!.attemptKey).toBeTruthy();
+    expect(r[0]!.attemptKey).not.toBe(r[1]!.attemptKey);
     // The held member is left out of the next request.
     calls.length = 0;
     reply = chatSse;
