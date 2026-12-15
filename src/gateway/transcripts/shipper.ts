@@ -1,5 +1,8 @@
+import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { stat, type FileHandle } from "node:fs/promises";
+import { copyFile, lstat, mkdtemp, readFile, rm, type FileHandle } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { codexSessionMetaId, codexSessionMetaProject } from "../../cli/sessions/codex.ts";
 import { absoluteProjectPath, projectFromCwd } from "../../cli/sessions/indexer-shared.ts";
 import { contextOfKnown } from "../../shared/project-context.ts";
@@ -7,6 +10,7 @@ import { validProjectLabel } from "../../shared/project-label.ts";
 import { metadataFromSystemText } from "../session-key.ts";
 import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "../transcript-project.ts";
 import {
+  isSqliteTranscript,
   partObjectKey,
   walkTranscripts,
   type TranscriptFile,
@@ -44,6 +48,8 @@ export interface ShipperOptions {
   retryMs: number;
   /** Public age recipient (`age1...`). The shipper never holds the private key. */
   recipient: string;
+  /** Optional temp directory for SQLite online `VACUUM INTO` snapshots (defaults to `os.tmpdir()`). */
+  snapshotTempDir?: string;
   walk?: typeof walkTranscripts;
   now?: () => number;
   log?: (message: string) => void;
@@ -568,6 +574,46 @@ export function eventTimesOfBytes(plain: Uint8Array): { first: number | null; la
   };
 }
 
+/**
+ * Captures a clean, self-contained SQLite snapshot using `VACUUM INTO` on a read-only connection so live WAL databases
+ * are read safely without locking out writers or writing to the source directory. When the source directory is mounted
+ * read-only (preventing SQLite from creating `-shm`), stages the database and any regular `-wal`/`-shm` sidecars into a
+ * private temporary directory before running `VACUUM INTO`.
+ */
+export async function snapshotSqliteDatabase(dbPath: string, tempRoot?: string): Promise<Uint8Array> {
+  const dir = await mkdtemp(join(tempRoot ?? tmpdir(), "ais-sqlite-snap-"));
+  const snapPath = join(dir, "snapshot.sqlite");
+  let db: Database | undefined;
+  try {
+    try {
+      db = new Database(dbPath, { readonly: true });
+      db.run("PRAGMA busy_timeout = 5000");
+      db.run("VACUUM INTO ?", [snapPath]);
+    } catch {
+      db?.close();
+      db = undefined;
+      const stagedPath = join(dir, "staged.sqlite");
+      await copyFile(dbPath, stagedPath);
+      for (const suffix of ["-wal", "-shm"]) {
+        try {
+          const st = await lstat(dbPath + suffix);
+          if (st.isFile()) await copyFile(dbPath + suffix, stagedPath + suffix);
+        } catch {
+          // Sidecar absent.
+        }
+      }
+      db = new Database(stagedPath, { readonly: true });
+      db.run("PRAGMA busy_timeout = 5000");
+      db.run("VACUUM INTO ?", [snapPath]);
+    } finally {
+      db?.close();
+    }
+    return new Uint8Array(await readFile(snapPath));
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 export class TranscriptShipper {
   private readonly tracked = new Map<string, Tracked>();
   private loaded = false;
@@ -698,7 +744,10 @@ export class TranscriptShipper {
     this.rootEmpty = files.length === 0;
     this.beat();
     files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const shippedOf = (f: TranscriptFile): number => Math.min(this.tracked.get(trackKey(f))?.row.shippedBytes ?? 0, f.size);
+    const shippedOf = (f: TranscriptFile): number =>
+      isSqliteTranscript(f)
+        ? this.isSqliteUpToDate(f) ? f.size : 0
+        : Math.min(this.tracked.get(trackKey(f))?.row.shippedBytes ?? 0, f.size);
     const divergedOf = (f: TranscriptFile): boolean => (this.tracked.get(trackKey(f))?.row.generation ?? 0) > 0;
     const counts = { filesTotal: files.length, filesShipped: 0, bytesTotal: 0, bytesShipped: 0, filesDiverged: 0 };
     for (const f of files) {
@@ -766,6 +815,16 @@ export class TranscriptShipper {
     };
   }
 
+  private isSqliteUpToDate(f: TranscriptFile): boolean {
+    const key = trackKey(f);
+    const row = this.tracked.get(key)?.row;
+    if (!row || row.shippedBytes <= 0) return false;
+    const seen = this.lastCheck.get(key);
+    if (seen && seen.size === f.size && seen.mtimeMs === f.mtimeMs) return true;
+    if (!seen && row.lastShippedAtMs !== null && f.mtimeMs <= row.lastShippedAtMs + 1000) return true;
+    return false;
+  }
+
   private pendingOf(f: TranscriptFile): number {
     const row = this.tracked.get(trackKey(f))?.row;
     const shipped = row?.shippedBytes ?? 0;
@@ -784,6 +843,12 @@ export class TranscriptShipper {
     const b = this.backoff.get(key);
     if (b && b.until > t) return false;
     const row = this.tracked.get(key)?.row;
+    if (isSqliteTranscript(f)) {
+      if (this.isSqliteUpToDate(f)) return false;
+      if (!row || row.shippedBytes === 0) return f.size > 0;
+      const sinceShip = row.lastShippedAtMs === null ? Infinity : t - row.lastShippedAtMs;
+      return sinceShip >= this.o.flushGapMs;
+    }
     if (row && f.size < row.shippedBytes) return true; // shrank: a new generation ships
     if (this.needsMetadataBackfill(row)) return true;
     const pending = this.pendingOf(f);
@@ -821,6 +886,7 @@ export class TranscriptShipper {
   /** Ships the pending bytes of one file. Returns the parts and bytes sent. Throws on a failure that the caller counts. */
   private async shipFile(f: TranscriptFile): Promise<{ parts: number; bytes: number }> {
     const key = trackKey(f);
+    if (isSqliteTranscript(f)) return this.shipSqliteFile(f, key);
     let attempts = 0;
     for (;;) {
       attempts += 1;
@@ -844,6 +910,110 @@ export class TranscriptShipper {
         }
       }
     }
+  }
+
+  /**
+   * Ships a SQLite session database using a clean online `VACUUM INTO` snapshot. If the snapshot matches the last
+   * shipped generation (same byte length, head hash, and tail hash), nothing is uploaded. Otherwise a new generation is
+   * opened so prior snapshots stay immutable in object storage.
+   */
+  private async shipSqliteFile(f: TranscriptFile, key: string): Promise<{ parts: number; bytes: number }> {
+    let mtimeMs = f.mtimeMs;
+    try {
+      const opened = await openTranscript(this.o.root, f.path, f);
+      mtimeMs = Math.max(f.mtimeMs, opened.mtimeMs);
+      await opened.fh.close();
+    } catch (err) {
+      if (err instanceof UnsafeFile) {
+        if (err.reason === "missing") this.goneSkips += 1;
+        else this.unsafeSkips += 1;
+        this.log(`${f.tool}/${f.identity} ${f.sessionId}: skipped (${err.reason})`);
+        return { parts: 0, bytes: 0 };
+      }
+      throw err;
+    }
+    const snapshot = await snapshotSqliteDatabase(f.path, this.o.snapshotTempDir);
+    if (snapshot.byteLength === 0) {
+      this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
+      return { parts: 0, bytes: 0 };
+    }
+    const headLen = Math.min(HEAD_BYTES, snapshot.byteLength);
+    const headSha = sha256(snapshot.subarray(0, headLen));
+    const tailLen = Math.min(HEAD_BYTES, snapshot.byteLength);
+    const tailSha = sha256(snapshot.subarray(snapshot.byteLength - tailLen));
+
+    let row = this.tracked.get(key)?.row;
+    if (row && row.shippedBytes === snapshot.byteLength && row.headSha256 === headSha && row.tailSha256 === tailSha) {
+      this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
+      return { parts: 0, bytes: 0 };
+    }
+    if (row && row.shippedBytes > 0) {
+      await this.pg(() => this.o.index.markDiverged(row!.id, "sqlite snapshot updated"));
+      row = await this.pg(() => this.o.index.openFile(this.o.node, f, row!.generation + 1, f.relPath));
+      this.tracked.set(key, { row });
+    } else if (!row) {
+      row = await this.pg(() => this.o.index.openFile(this.o.node, f, 0, f.relPath));
+      this.tracked.set(key, { row });
+    }
+
+    const eventMs = validEventMs(mtimeMs);
+    let offset = row.shippedBytes;
+    let parts = 0;
+    let bytes = 0;
+    while (offset < snapshot.byteLength && !this.stopping) {
+      const end = Math.min(offset + this.o.partBytes, snapshot.byteLength);
+      const plain = snapshot.subarray(offset, end);
+      const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"));
+      const plainHash = sha256(plain);
+      const sealed = await sealPart(plain, this.o.recipient);
+      await this.st(() => this.o.store.put(objectKey, sealed.stored));
+      const partTailLen = Math.min(HEAD_BYTES, plain.byteLength);
+      const part: PartRecord = {
+        startOffset: offset,
+        endOffset: end,
+        plainBytes: plain.byteLength,
+        objectBytes: sealed.stored.byteLength,
+        lines: 0,
+        sha256: plainHash,
+        storedSha256: sealed.storedSha256,
+        encrypted: true,
+        tailSha256: sha256(plain.subarray(plain.byteLength - partTailLen)),
+        tailLen: partTailLen,
+        objectKey,
+        firstEventAtMs: eventMs,
+        lastEventAtMs: eventMs,
+        metadataVersion: TRANSCRIPT_METADATA_VERSION,
+      };
+      const head: { sha256: string; len: number } | null = row.headSha256 === null ? { sha256: headSha, len: headLen } : null;
+      const ok = await this.pg(() => this.o.index.commitPart(row!.id, part, head));
+      if (!ok) {
+        const fresh = await this.pg(() => this.o.index.openFile(this.o.node, f, row!.generation, f.relPath));
+        this.tracked.set(key, { row: fresh });
+        row = fresh;
+        offset = fresh.shippedBytes;
+        continue;
+      }
+      row = {
+        ...row,
+        shippedBytes: end,
+        headSha256: row.headSha256 ?? headSha,
+        headLen: row.headLen || headLen,
+        tailSha256: part.tailSha256,
+        tailLen: partTailLen,
+        firstEventAtMs: minNull(row.firstEventAtMs, part.firstEventAtMs),
+        lastEventAtMs: maxNull(row.lastEventAtMs, part.lastEventAtMs),
+        metadataVersion: Math.max(row.metadataVersion ?? 0, TRANSCRIPT_METADATA_VERSION),
+        lastShippedAtMs: this.now(),
+      };
+      this.tracked.set(key, { row });
+      this.lastShipSeconds = Math.floor(this.now() / 1000);
+      this.beat();
+      parts += 1;
+      bytes += plain.byteLength;
+      offset = end;
+    }
+    this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
+    return { parts, bytes };
   }
 
   private async shipFileOnce(f: TranscriptFile, key: string): Promise<{ parts: number; bytes: number }> {

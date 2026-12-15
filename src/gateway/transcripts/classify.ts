@@ -15,9 +15,16 @@ import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
  *   gemini/<identity>/sessions/<bucket>/<session>.jsonl
  *   gemini/<identity>/agy-state/brain/<conversationId>/.system_generated/logs/transcript.jsonl
  *   gemini/<identity>/agy-state/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl
- *
- * Tools that keep sessions in a database (zai, ali, opencode) have no transcript file and ship nothing.
+ *   opencode/<identity>/[data/opencode/]opencode.db                     (SQLite online snapshot)
+ *   zai/<identity>/[.../]crush.db                                       (SQLite online snapshot)
+ *   crush/<identity>/[.../]crush.db                                     (SQLite online snapshot)
+ *   zcode/<identity>/[cli/db/]db.sqlite                                 (SQLite online snapshot)
+ *   grok/<identity>/[sessions/]session_search.sqlite                    (SQLite online snapshot)
+ *   cursor/<identity>/[.../]state.vscdb                                 (SQLite online snapshot)
+ *   grokbuild/<identity>/[.../]state.vscdb                              (SQLite online snapshot)
  */
+
+export type TranscriptFormat = "jsonl" | "sqlite";
 
 export interface TranscriptRef {
   tool: string;
@@ -26,7 +33,12 @@ export interface TranscriptRef {
   projectKey: string;
   /** The session id. A Claude subagent is `<session>/<agentId>`, a Kimi subagent `<session>/<agentDir>`. */
   sessionId: string;
+  /** File format. Omitted (defaults to `"jsonl"`) for JSONL transcripts; `"sqlite"` for SQLite session databases. */
+  format?: TranscriptFormat;
 }
+
+/** True when a transcript reference represents a SQLite database requiring online snapshot shipping. */
+export const isSqliteTranscript = (ref: Pick<TranscriptRef, "format">): boolean => ref.format === "sqlite";
 
 export interface TranscriptFile extends TranscriptRef {
   /** Absolute path. */
@@ -73,8 +85,41 @@ export interface WalkTranscriptsOptions {
 
 const NO_PROJECT = "_";
 const UUID_TAIL = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+const SQLITE_FILENAMES = new Set(["opencode.db", "crush.db", "db.sqlite", "session_search.sqlite", "state.vscdb"]);
 
 const stem = (name: string): string => (name.endsWith(".jsonl") ? name.slice(0, -".jsonl".length) : name);
+
+function classifySqliteTranscript(tool: string, identity: string, rest: readonly string[], file: string): TranscriptRef | undefined {
+  if (tool === "opencode" && file === "opencode.db") {
+    if (rest.length === 1 || (rest.length === 3 && rest[0] === "data" && rest[1] === "opencode") || (rest.length === 2 && rest[0] === "data")) {
+      return { tool, identity, projectKey: NO_PROJECT, sessionId: file, format: "sqlite" };
+    }
+    return undefined;
+  }
+  if ((tool === "zai" || tool === "crush") && file === "crush.db") {
+    const dirParts = rest.slice(0, -1);
+    const projectKey = dirParts.length === 0 || (dirParts.length === 1 && dirParts[0] === "data") ? NO_PROJECT : dirParts.join("/");
+    return { tool, identity, projectKey, sessionId: file, format: "sqlite" };
+  }
+  if ((tool === "zcode" || tool === "zai") && file === "db.sqlite") {
+    if (rest.length === 1 || (rest.length === 3 && rest[0] === "cli" && rest[1] === "db")) {
+      return { tool, identity, projectKey: NO_PROJECT, sessionId: file, format: "sqlite" };
+    }
+    return undefined;
+  }
+  if (tool === "grok" && file === "session_search.sqlite") {
+    if (rest.length === 1 || (rest.length === 2 && rest[0] === "sessions")) {
+      return { tool, identity, projectKey: NO_PROJECT, sessionId: file, format: "sqlite" };
+    }
+    return undefined;
+  }
+  if ((tool === "cursor" || tool === "grokbuild") && file === "state.vscdb") {
+    const dirParts = rest.slice(0, -1);
+    const projectKey = dirParts.length === 0 ? NO_PROJECT : dirParts.join("/");
+    return { tool, identity, projectKey, sessionId: file, format: "sqlite" };
+  }
+  return undefined;
+}
 
 /** A Claude project folder followed by a session or subagent file. Return the original folder key. */
 export function claudeProjectFolder(parts: readonly string[]): string | undefined {
@@ -90,10 +135,14 @@ export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   const seg = relPath.split("/");
   if (seg.length < 3 || seg.some((s) => s === "") || /[\x00-\x1f\x7f]/.test(relPath)) return undefined;
   const file = seg[seg.length - 1]!;
-  if (!file.endsWith(".jsonl")) return undefined;
   const tool = seg[0]!;
   let identity = seg[1]!;
   const rest = seg.slice(2);
+  if (SQLITE_FILENAMES.has(file)) {
+    if (seg.some((s) => s.startsWith("."))) return undefined;
+    return classifySqliteTranscript(tool, identity, rest, file);
+  }
+  if (!file.endsWith(".jsonl")) return undefined;
   // Antigravity/Gemini stores transcripts under `.system_generated/logs/transcript.jsonl`.
   if (tool === "gemini" && rest[0] === "agy-state" && file === "transcript.jsonl") {
     if (identity.startsWith(".")) return undefined;
@@ -179,7 +228,8 @@ export function keySegment(value: string): string {
  */
 export function partObjectKey(ref: TranscriptRef, generation: number, start: number, end: number, nonce: string): string {
   const base = [ref.tool, ref.identity, ref.projectKey, ref.sessionId].map(keySegment).join("/");
-  return `${base}/${generation > 0 ? `g${generation}/` : ""}${start}-${end}.${keySegment(nonce)}.jsonl.gz.age`;
+  const ext = isSqliteTranscript(ref) ? "sqlite.gz.age" : "jsonl.gz.age";
+  return `${base}/${generation > 0 ? `g${generation}/` : ""}${start}-${end}.${keySegment(nonce)}.${ext}`;
 }
 
 /** Folders of an identity worth walking, by tool. Everything else (auth, caches, plugins) is skipped before any stat. */
@@ -191,6 +241,23 @@ const WALK_DIRS: Record<string, readonly string[]> = {
   kimi: ["sessions"],
   gemini: ["sessions"],
   subq: ["sessions"],
+  opencode: ["data"],
+  zai: ["data", "cli"],
+  crush: ["data"],
+  zcode: ["cli"],
+  cursor: ["User"],
+  grokbuild: ["User"],
+};
+
+/** SQLite database files that may sit directly inside `<tool>/<identity>/`. */
+const ROOT_SQLITE_FILES: Record<string, readonly string[]> = {
+  opencode: ["opencode.db"],
+  zai: ["crush.db"],
+  crush: ["crush.db"],
+  zcode: ["db.sqlite"],
+  grok: ["session_search.sqlite"],
+  cursor: ["state.vscdb"],
+  grokbuild: ["state.vscdb"],
 };
 
 function errorCode(err: unknown): string | undefined {
@@ -259,7 +326,7 @@ async function* walkFiles(
     if (e.name.startsWith(".")) continue;
     // Symlinks are never followed: a loop or a link out of the root would ship foreign files.
     if (e.isDirectory()) yield* walkFiles(join(dir, e.name), `${rel}/${e.name}`, opts);
-    else if (e.isFile() && e.name.endsWith(".jsonl")) yield { path: join(dir, e.name), rel: `${rel}/${e.name}` };
+    else if (e.isFile() && (e.name.endsWith(".jsonl") || SQLITE_FILENAMES.has(e.name))) yield { path: join(dir, e.name), rel: `${rel}/${e.name}` };
   }
 }
 
@@ -323,6 +390,40 @@ async function* walkGeminiAgyBrain(
   }
 }
 
+async function statTranscriptFile(
+  ref: TranscriptRef,
+  path: string,
+  relPath: string,
+  opts: WalkTranscriptsOptions | undefined,
+): Promise<TranscriptFile | undefined> {
+  let st;
+  try {
+    // lstat: a symlink is never a transcript, whatever it points at.
+    st = await lstat(path, { bigint: true });
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, path, relPath, "lstat", err);
+    }
+    return undefined;
+  }
+  if (!st.isFile()) return undefined;
+  let size = Number(st.size);
+  let mtimeMs = Number(st.mtimeMs);
+  if (isSqliteTranscript(ref)) {
+    // Include WAL file size/mtime in change detection so uncommitted WAL writes trigger a fresh snapshot.
+    try {
+      const walSt = await lstat(`${path}-wal`, { bigint: true });
+      if (walSt.isFile()) {
+        size += Number(walSt.size);
+        mtimeMs = Math.max(mtimeMs, Number(walSt.mtimeMs));
+      }
+    } catch {
+      // No WAL file present.
+    }
+  }
+  return { ...ref, path, relPath, size, mtimeMs, dev: st.dev, ino: st.ino };
+}
+
 /**
  * Every transcript file under the root, with its size and modification time. Opens nothing for writing. A file that
  * vanishes between the listing and the stat is skipped; permission and I/O errors are reported via `opts`.
@@ -338,10 +439,21 @@ export async function* walkTranscripts(root: string, opts?: WalkTranscriptsOptio
   }
   for (const tool of await subdirs(root, "", opts, true)) {
     const want = WALK_DIRS[tool];
-    if (!want) continue;
+    const rootSqlite = ROOT_SQLITE_FILES[tool];
+    if (!want && !rootSqlite) continue;
     for (const entry of await subdirs(join(root, tool), tool, opts)) {
-      const starts: string[] =
-        tool === "claude" && entry.endsWith(".projects")
+      if (rootSqlite) {
+        for (const dbName of rootSqlite) {
+          const rel = `${tool}/${entry}/${dbName}`;
+          const ref = classifyTranscript(rel);
+          if (!ref) continue;
+          const file = await statTranscriptFile(ref, join(root, rel), rel, opts);
+          if (file) yield file;
+        }
+      }
+      const starts: string[] = !want
+        ? []
+        : tool === "claude" && entry.endsWith(".projects")
           ? [`${tool}/${entry}`]
           : (await subdirs(join(root, tool, entry), `${tool}/${entry}`, opts))
               .filter((d) => want.includes(d))
@@ -354,18 +466,8 @@ export async function* walkTranscripts(root: string, opts?: WalkTranscriptsOptio
             opts?.onUnclassified?.({ path: f.path, relPath: f.rel });
             continue;
           }
-          let st;
-          try {
-            // lstat: a symlink is never a transcript, whatever it points at.
-            st = await lstat(f.path, { bigint: true });
-          } catch (err) {
-            if (!isMissingPathCode(errorCode(err))) {
-              reportWalkError(opts, f.path, f.rel, "lstat", err);
-            }
-            continue;
-          }
-          if (!st.isFile()) continue;
-          yield { ...ref, path: f.path, relPath: f.rel, size: Number(st.size), mtimeMs: Number(st.mtimeMs), dev: st.dev, ino: st.ino };
+          const file = await statTranscriptFile(ref, f.path, f.rel, opts);
+          if (file) yield file;
         }
       }
       if (tool === "gemini") {
@@ -376,17 +478,8 @@ export async function* walkTranscripts(root: string, opts?: WalkTranscriptsOptio
             opts?.onUnclassified?.({ path: f.path, relPath: f.rel });
             continue;
           }
-          let st;
-          try {
-            st = await lstat(f.path, { bigint: true });
-          } catch (err) {
-            if (!isMissingPathCode(errorCode(err))) {
-              reportWalkError(opts, f.path, f.rel, "lstat", err);
-            }
-            continue;
-          }
-          if (!st.isFile()) continue;
-          yield { ...ref, path: f.path, relPath: f.rel, size: Number(st.size), mtimeMs: Number(st.mtimeMs), dev: st.dev, ino: st.ino };
+          const file = await statTranscriptFile(ref, f.path, f.rel, opts);
+          if (file) yield file;
         }
       }
     }
