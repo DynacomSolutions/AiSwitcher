@@ -11,6 +11,8 @@ import http2, { type ClientHttp2Session, type ClientHttp2Stream, type IncomingHt
 import type { GatewayDeps } from "./app.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
 import { scrubGoogleText } from "./gemini-wire.ts";
+import type { LedgerBuffer } from "./ledger-buffer.ts";
+import { estimateCostWarn } from "./usage.ts";
 import {
   decodeGrpcStatusDetails,
   decodeServerMessage,
@@ -28,6 +30,8 @@ import {
   STREAM_VOICE_LS_METHOD,
   STREAM_VOICE_LS_METHOD_NAME,
   STREAM_VOICE_STATE,
+  type GeminiLiveModalityTokenCount,
+  type GeminiLiveUsageMetadata,
 } from "./gemini-live-proto.ts";
 import { pickIdentity } from "./select.ts";
 import type { GatewayApp } from "./types.ts";
@@ -101,6 +105,16 @@ export interface GeminiLiveOptions {
   streamVoiceTurnIdleMs?: number;
   /** Override the empty-turn settle window after `LISTENING` in milliseconds (default 1200 ms). */
   streamVoiceEmptyTurnMs?: number;
+  /** Optional ledger buffer override for usage metering (defaults to `deps.ledger`). */
+  ledger?: LedgerBuffer;
+  /** Optional clock override for ledger timestamps (defaults to `deps.now`). */
+  now?: () => Date;
+  /** Client session key from request headers, when present. */
+  sessionKey?: string;
+  /** Client family derived from User-Agent, when present. */
+  clientFamily?: string;
+  /** Validated `org/repo` project label from `x-ais-project`, when present. */
+  project?: string;
 }
 
 export interface GeminiLiveSocket {
@@ -168,6 +182,18 @@ export interface GeminiLiveSession {
   lastStreamVoiceUserSpeech?: { seq?: number; text: string };
   /** Buffered `clientContent` (`turnComplete: false`) context lines awaiting a final `StreamVoice` turn. */
   pendingStreamVoiceContext: string[];
+  /** Ledger buffer for passive Gemini Live `usageMetadata` metering. */
+  ledger?: LedgerBuffer;
+  /** Clock for ledger timestamps (defaults to `deps.now`). */
+  now?: () => Date;
+  /** Client session key from request headers, when present. */
+  sessionKey?: string;
+  /** Client family derived from User-Agent, when present. */
+  clientFamily?: string;
+  /** Validated `org/repo` project label from `x-ais-project`, when present. */
+  project?: string;
+  /** Latest un-flushed `usageMetadata` received during an in-flight turn. */
+  pendingUsage?: GeminiLiveUsageMetadata;
 }
 
 const liveSessions = new Set<GeminiLiveSession>();
@@ -645,6 +671,75 @@ function rewriteSetupMessage(
   return { ...setupMessage, setup: setupObj };
 }
 
+function sumModalityTokens(details: readonly GeminiLiveModalityTokenCount[] | undefined): number | undefined {
+  if (!details || details.length === 0) return undefined;
+  let total = 0;
+  for (const item of details) total += item.tokenCount;
+  return total;
+}
+
+/**
+ * Records one Gemini Live turn's token usage to `gateway_usage` using vendor pricing from `model-pricing.ts`.
+ * Never logs or stores any audio or transcript content.
+ */
+function recordGeminiLiveUsage(s: GeminiLiveSession, usage: GeminiLiveUsageMetadata, stopReason?: string): void {
+  const ledger = s.ledger ?? s.deps.ledger;
+  if (!ledger) return;
+  try {
+    const promptRaw = usage.promptTokenCount ?? sumModalityTokens(usage.promptTokensDetails);
+    const toolPrompt = usage.toolUsePromptTokenCount ?? 0;
+    const responseRaw = usage.responseTokenCount ?? usage.candidatesTokenCount ?? sumModalityTokens(usage.responseTokensDetails);
+    const thoughts = usage.thoughtsTokenCount ?? 0;
+    const cachedRaw = usage.cachedContentTokenCount ?? sumModalityTokens(usage.cacheTokensDetails) ?? 0;
+    if (promptRaw === undefined && responseRaw === undefined && toolPrompt === 0 && thoughts === 0 && cachedRaw === 0) {
+      return;
+    }
+    const totalIn = (promptRaw ?? 0) + toolPrompt;
+    const cacheReadTokens = Math.min(cachedRaw, totalIn);
+    const inputTokens = totalIn - cacheReadTokens;
+    const outputTokens = (responseRaw ?? 0) + thoughts;
+    if (inputTokens + outputTokens + cacheReadTokens <= 0) return;
+
+    const model = s.model && s.model !== "-" ? s.model.replace(/^models\//, "") : undefined;
+    const cost = estimateCostWarn(
+      "gemini",
+      { ...(model ? { model } : {}), inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 },
+      s.log,
+    );
+    const clock = s.now ?? s.deps.now;
+    ledger.push({
+      ts: clock().toISOString(),
+      app: s.app.name,
+      provider: "gemini",
+      identity: s.identity,
+      ...(model ? { model } : {}),
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens: 0,
+      ...(cost !== undefined ? { estCostUsd: cost } : {}),
+      status: "ok",
+      httpStatus: 200,
+      latencyMs: 0,
+      streamed: true,
+      ...(s.sessionKey ? { sessionKey: s.sessionKey } : {}),
+      ...(s.clientFamily ? { client: s.clientFamily } : {}),
+      ...(s.project ? { project: s.project } : {}),
+      ...(stopReason ? { stopReason } : {}),
+      routeKind: "model",
+    });
+  } catch {
+    // Passive metering must never disrupt frame relay.
+  }
+}
+
+function flushPendingGeminiLiveUsage(s: GeminiLiveSession, stopReason?: string): void {
+  if (!s.pendingUsage) return;
+  const usage = s.pendingUsage;
+  s.pendingUsage = undefined;
+  recordGeminiLiveUsage(s, usage, stopReason);
+}
+
 function closeSession(
   s: GeminiLiveSession,
   wsCode: number,
@@ -657,6 +752,7 @@ function closeSession(
 ): void {
   if (s.phase === "closed") return;
   s.phase = "closed";
+  flushPendingGeminiLiveUsage(s, "session_close");
   s.pendingClientFrames.length = 0;
   s.pendingClientBytes = 0;
   clearSetupTimer(s);
@@ -712,6 +808,7 @@ export function createGeminiLiveSession(
   log: (line: string) => void,
   options: GeminiLiveOptions = {},
 ): GeminiLiveSession {
+  const clock = options.now ?? deps.now;
   return {
     kind: "gemini-live",
     app,
@@ -720,7 +817,7 @@ export function createGeminiLiveSession(
     options,
     identity: "-",
     model: "-",
-    startedAtMs: deps.now().getTime(),
+    startedAtMs: clock().getTime(),
     turns: 0,
     audioBytesIn: 0,
     audioBytesOut: 0,
@@ -735,6 +832,11 @@ export function createGeminiLiveSession(
     streamVoiceTurnActive: false,
     streamVoiceUserTurnPending: false,
     pendingStreamVoiceContext: [],
+    ledger: options.ledger ?? deps.ledger,
+    now: clock,
+    ...(options.sessionKey ? { sessionKey: options.sessionKey } : {}),
+    ...(options.clientFamily ? { clientFamily: options.clientFamily } : {}),
+    ...(options.project ? { project: options.project } : {}),
   };
 }
 
@@ -863,6 +965,7 @@ export function geminiLiveClose(ws: GeminiLiveSocket, _code?: number): void {
   const s = ws.data;
   if (s.phase === "closed") return;
   s.phase = "closed";
+  flushPendingGeminiLiveUsage(s, "session_close");
   s.pendingClientFrames.length = 0;
   s.pendingClientBytes = 0;
   clearSetupTimer(s);
@@ -1354,6 +1457,20 @@ function attemptUpstreamStream(
         }
         s.audioBytesOut += decoded.audioBytesOut;
         if (decoded.isTurnComplete) s.turns += 1;
+        if (decoded.usageMetadata) {
+          if (decoded.isTurnComplete) {
+            s.pendingUsage = undefined;
+            recordGeminiLiveUsage(s, decoded.usageMetadata, "turn_complete");
+          } else if (decoded.json.serverContent === undefined) {
+            // Standalone usageMetadata frame (commonly emitted immediately after turnComplete).
+            s.pendingUsage = undefined;
+            recordGeminiLiveUsage(s, decoded.usageMetadata, "usage_metadata");
+          } else {
+            s.pendingUsage = decoded.usageMetadata;
+          }
+        } else if (decoded.isTurnComplete) {
+          flushPendingGeminiLiveUsage(s, "turn_complete");
+        }
         const jsonText = JSON.stringify(decoded.json);
 
         if (!established) {

@@ -38,7 +38,7 @@ import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 import { startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
-import type { GatewayApp } from "../../src/gateway/types.ts";
+import type { GatewayApp, UsageRow } from "../../src/gateway/types.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 
 const ADMIN = "adm-test-value-0001-0123456789abcdef";
@@ -2061,6 +2061,182 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
           },
         }),
       ).toBe(protoKey);
+    }
+  });
+
+  test("records gateway_usage ledger rows with vendor pricing from Gemini Live usageMetadata without logging audio or transcript content", async () => {
+    const loggedLines: string[] = [];
+    const logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      loggedLines.push(args.map((a) => String(a)).join(" "));
+    });
+    const recordedRows: UsageRow[] = [];
+    const origAppend = store.appendUsage.bind(store);
+    const appendSpy = spyOn(store, "appendUsage").mockImplementation(async (rows: UsageRow[]) => {
+      recordedRows.push(...rows);
+      await origAppend(rows);
+    });
+    const secretTranscript = "SYNTHETIC_FIXTURE_PRIVATE_TRANSCRIPT_SHOULD_NOT_BE_LOGGED";
+
+    const waitUntil = async (cond: () => boolean, label: string, timeoutMs = 3_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!cond()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await Bun.sleep(10);
+      }
+    };
+
+    try {
+      streamHandler = (stream, _headers, call) => {
+        const splitter = new GrpcFrameSplitter();
+        let responded = false;
+        let turnNum = 0;
+
+        stream.on("data", (chunk: Buffer) => {
+          for (const frame of splitter.push(new Uint8Array(chunk))) {
+            const msg = decodeClientMessage(frame.payload);
+            call.messages.push(msg);
+            if (msg.setup && !responded) {
+              responded = true;
+              stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+              stream.write(encodeGrpcFrame(encodeServerMessage({ setupComplete: {} })));
+            } else if (msg.realtimeInput) {
+              turnNum += 1;
+              if (turnNum === 1) {
+                // Turn 1: usageMetadata combined on the turnComplete frame (with cached + thoughts tokens).
+                stream.write(
+                  encodeGrpcFrame(
+                    encodeServerMessage({
+                      serverContent: {
+                        outputTranscription: { text: secretTranscript, finished: true },
+                        turnComplete: true,
+                      },
+                      usageMetadata: {
+                        promptTokenCount: 1_000,
+                        cachedContentTokenCount: 200,
+                        responseTokenCount: 300,
+                        thoughtsTokenCount: 50,
+                        totalTokenCount: 1_350,
+                      },
+                    }),
+                  ),
+                );
+              } else {
+                // Turn 2: turnComplete followed by a standalone usageMetadata frame carrying audio modality breakdown.
+                stream.write(
+                  encodeGrpcFrame(
+                    encodeServerMessage({
+                      serverContent: { turnComplete: true },
+                    }),
+                  ),
+                );
+                stream.write(
+                  encodeGrpcFrame(
+                    encodeServerMessage({
+                      usageMetadata: {
+                        promptTokensDetails: [
+                          { modality: "AUDIO", tokenCount: 500 },
+                          { modality: "TEXT", tokenCount: 100 },
+                        ],
+                        responseTokensDetails: [{ modality: "AUDIO", tokenCount: 200 }],
+                        cachedContentTokenCount: 100,
+                      },
+                    }),
+                  ),
+                );
+              }
+            }
+          }
+        });
+        stream.on("end", () => {
+          call.endedByClient = true;
+          if (!stream.closed && !stream.destroyed) stream.end();
+        });
+        stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      };
+
+      const tok = { value: "" };
+      const gw = await boot(tok);
+      const ws = new WebSocket(`ws://127.0.0.1:${gw.port}/${geminiApp.name}/v1beta/live`, {
+        headers: {
+          authorization: `Bearer ${tok.value}`,
+          "x-session-id": "sess-gemini-live-1",
+          "x-ais-project": "DynacomSolutions/AiSwitcher",
+          "user-agent": "t3-code/1.0",
+        },
+      } as never);
+
+      const received: Array<Record<string, unknown>> = [];
+      ws.addEventListener("message", (ev) => {
+        received.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+        ws.addEventListener("error", () => reject(new Error("ws open failed")), { once: true });
+      });
+
+      ws.send(JSON.stringify({ setup: { model: "models/gemini-3.8-flash" } }));
+      await waitUntil(() => received.some((m) => "setupComplete" in m), "setupComplete");
+
+      const pcm = Buffer.from([1, 2, 3, 4]).toString("base64");
+      ws.send(JSON.stringify({ realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: pcm } } }));
+      await waitUntil(() => received.filter((m) => "usageMetadata" in m).length >= 1, "turn 1 usageMetadata");
+
+      ws.send(JSON.stringify({ realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: pcm } } }));
+      await waitUntil(() => received.filter((m) => "usageMetadata" in m).length >= 2, "turn 2 usageMetadata");
+
+      ws.close();
+      await gw.stop();
+      gateways = gateways.filter((g) => g !== gw);
+
+      const liveRows = recordedRows.filter((r) => r.provider === "gemini" && r.routeKind === "model");
+      expect(liveRows).toHaveLength(2);
+
+      // gemini-3.8-flash rates: input 0.75/1M, output 3.75/1M, cacheRead 0.075/1M.
+      // Turn 1: input=800 (1000-200), cacheRead=200, output=350 (300+50).
+      expect(liveRows[0]).toMatchObject({
+        app: geminiApp.name,
+        provider: "gemini",
+        identity: "m1",
+        model: "gemini-3.8-flash",
+        inputTokens: 800,
+        outputTokens: 350,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 0,
+        status: "ok",
+        httpStatus: 200,
+        streamed: true,
+        sessionKey: "sess-gemini-live-1",
+        client: "t3-code",
+        project: "dynacomsolutions/aiswitcher",
+        stopReason: "turn_complete",
+        routeKind: "model",
+      });
+      const expectedCost1 = (800 * 0.75 + 350 * 3.75 + 200 * 0.075) / 1_000_000;
+      expect(liveRows[0]!.estCostUsd).toBeCloseTo(expectedCost1, 10);
+
+      // Turn 2: prompt from modality details = 600, cached = 100 -> input=500, cacheRead=100, output=200.
+      expect(liveRows[1]).toMatchObject({
+        app: geminiApp.name,
+        provider: "gemini",
+        identity: "m1",
+        model: "gemini-3.8-flash",
+        inputTokens: 500,
+        outputTokens: 200,
+        cacheReadTokens: 100,
+        cacheWriteTokens: 0,
+        stopReason: "usage_metadata",
+        routeKind: "model",
+      });
+      const expectedCost2 = (500 * 0.75 + 200 * 3.75 + 100 * 0.075) / 1_000_000;
+      expect(liveRows[1]!.estCostUsd).toBeCloseTo(expectedCost2, 10);
+
+      // Audio and transcript content must never appear in ledger rows or logs.
+      expect(JSON.stringify(liveRows)).not.toContain(secretTranscript);
+      expect(loggedLines.join("\n")).not.toContain(secretTranscript);
+    } finally {
+      appendSpy.mockRestore();
+      logSpy.mockRestore();
     }
   });
 });

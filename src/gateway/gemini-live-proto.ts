@@ -1373,11 +1373,177 @@ export function decodeClientMessage(buf: Uint8Array): JsonObj {
 
 // --- ServerMessage encode / decode -------------------------------------------
 
+export interface GeminiLiveModalityTokenCount {
+  modality: string;
+  tokenCount: number;
+}
+
+export interface GeminiLiveUsageMetadata {
+  promptTokenCount?: number;
+  responseTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+  cachedContentTokenCount?: number;
+  toolUsePromptTokenCount?: number;
+  thoughtsTokenCount?: number;
+  promptTokensDetails?: GeminiLiveModalityTokenCount[];
+  responseTokensDetails?: GeminiLiveModalityTokenCount[];
+  cacheTokensDetails?: GeminiLiveModalityTokenCount[];
+}
+
 export interface DecodedServerMessage {
   json: JsonObj;
   isSetupComplete: boolean;
   isTurnComplete: boolean;
   audioBytesOut: number;
+  usageMetadata?: GeminiLiveUsageMetadata;
+}
+
+const MEDIA_MODALITY_TO_NUM: Record<string, number> = {
+  MODALITY_UNSPECIFIED: 0,
+  TEXT: 1,
+  IMAGE: 2,
+  VIDEO: 3,
+  AUDIO: 4,
+  DOCUMENT: 5,
+};
+
+const MEDIA_MODALITY_FROM_NUM: Record<number, string> = {
+  0: "MODALITY_UNSPECIFIED",
+  1: "TEXT",
+  2: "IMAGE",
+  3: "VIDEO",
+  4: "AUDIO",
+  5: "DOCUMENT",
+};
+
+function nonNegIntFromBigInt(v: bigint): number | undefined {
+  const n = toSignedInt32(v);
+  return n >= 0 ? n : undefined;
+}
+
+function decodeModalityTokenCount(buf: Uint8Array): GeminiLiveModalityTokenCount | undefined {
+  let modality = "MODALITY_UNSPECIFIED";
+  let tokenCount: number | undefined;
+  for (const f of decodeFields(buf)) {
+    if (f.field === 1 && f.varint !== undefined) {
+      const code = Number(f.varint);
+      modality = MEDIA_MODALITY_FROM_NUM[code] ?? String(code);
+    } else if (f.field === 2 && f.varint !== undefined) {
+      tokenCount = nonNegIntFromBigInt(f.varint);
+    }
+  }
+  if (tokenCount === undefined) return undefined;
+  return { modality, tokenCount };
+}
+
+function encodeModalityTokenCount(item: JsonObj): Uint8Array {
+  const w = new ProtoWriter();
+  const mod = enumNumber(item.modality, MEDIA_MODALITY_TO_NUM);
+  if (mod !== undefined && mod !== 0) w.writeVarint(1, mod);
+  const count = prop(item, "tokenCount", "token_count");
+  if (typeof count === "number" && Number.isFinite(count) && count >= 0) w.writeVarint(2, Math.floor(count));
+  return w.finish();
+}
+
+function decodeUsageMetadata(buf: Uint8Array): GeminiLiveUsageMetadata {
+  const out: GeminiLiveUsageMetadata = {};
+  const promptDetails: GeminiLiveModalityTokenCount[] = [];
+  const responseDetails: GeminiLiveModalityTokenCount[] = [];
+  const cacheDetails: GeminiLiveModalityTokenCount[] = [];
+  for (const f of decodeFields(buf)) {
+    switch (f.field) {
+      case 1:
+        if (f.varint !== undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.promptTokenCount = n;
+        }
+        break;
+      case 2:
+        if (f.varint !== undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.responseTokenCount = n;
+        }
+        break;
+      case 3:
+        if (f.varint !== undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.totalTokenCount = n;
+        }
+        break;
+      case 4:
+        if (f.varint !== undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.cachedContentTokenCount = n;
+        }
+        break;
+      case 5:
+        if (f.varint !== undefined && out.cachedContentTokenCount === undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.cachedContentTokenCount = n;
+        }
+        break;
+      case 8:
+        if (f.varint !== undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.toolUsePromptTokenCount = n;
+        }
+        break;
+      case 9:
+        if (f.bytes) {
+          const item = decodeModalityTokenCount(f.bytes);
+          if (item) promptDetails.push(item);
+        }
+        break;
+      case 10:
+        if (f.varint !== undefined) {
+          const n = nonNegIntFromBigInt(f.varint);
+          if (n !== undefined) out.thoughtsTokenCount = n;
+        } else if (f.bytes) {
+          const item = decodeModalityTokenCount(f.bytes);
+          if (item) cacheDetails.push(item);
+        }
+        break;
+      case 11:
+        if (f.bytes) {
+          const item = decodeModalityTokenCount(f.bytes);
+          if (item) responseDetails.push(item);
+        }
+        break;
+    }
+  }
+  if (promptDetails.length > 0) out.promptTokensDetails = promptDetails;
+  if (responseDetails.length > 0) out.responseTokensDetails = responseDetails;
+  if (cacheDetails.length > 0) out.cacheTokensDetails = cacheDetails;
+  return out;
+}
+
+function encodeUsageMetadata(obj: JsonObj): Uint8Array {
+  const w = new ProtoWriter();
+  const writeInt = (field: number, camel: string, snake: string): void => {
+    const v = prop(obj, camel, snake);
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) w.writeVarint(field, Math.floor(v));
+  };
+  writeInt(1, "promptTokenCount", "prompt_token_count");
+  const respCount = prop(obj, "responseTokenCount", "response_token_count") ?? prop(obj, "candidatesTokenCount", "candidates_token_count");
+  if (typeof respCount === "number" && Number.isFinite(respCount) && respCount >= 0) w.writeVarint(2, Math.floor(respCount));
+  writeInt(3, "totalTokenCount", "total_token_count");
+  writeInt(4, "cachedContentTokenCount", "cached_content_token_count");
+  writeInt(8, "toolUsePromptTokenCount", "tool_use_prompt_token_count");
+  const promptDetails = prop(obj, "promptTokensDetails", "prompt_tokens_details");
+  if (Array.isArray(promptDetails)) {
+    for (const item of promptDetails) if (isObj(item)) w.writeMessage(9, encodeModalityTokenCount(item));
+  }
+  writeInt(10, "thoughtsTokenCount", "thoughts_token_count");
+  const cacheDetails = prop(obj, "cacheTokensDetails", "cache_tokens_details");
+  if (Array.isArray(cacheDetails)) {
+    for (const item of cacheDetails) if (isObj(item)) w.writeMessage(10, encodeModalityTokenCount(item));
+  }
+  const responseDetails = prop(obj, "responseTokensDetails", "response_tokens_details") ?? prop(obj, "candidatesTokensDetails", "candidates_tokens_details");
+  if (Array.isArray(responseDetails)) {
+    for (const item of responseDetails) if (isObj(item)) w.writeMessage(11, encodeModalityTokenCount(item));
+  }
+  return w.finish();
 }
 
 function decodeTranscription(buf: Uint8Array): JsonObj {
@@ -1402,6 +1568,7 @@ export function decodeServerMessage(buf: Uint8Array): DecodedServerMessage {
   let isSetupComplete = false;
   let isTurnComplete = false;
   let audioBytesOut = 0;
+  let usageMetadata: GeminiLiveUsageMetadata | undefined;
 
   for (const f of decodeFields(buf)) {
     switch (f.field) {
@@ -1484,10 +1651,21 @@ export function decodeServerMessage(buf: Uint8Array): DecodedServerMessage {
           json.sessionResumptionUpdate = sru;
         }
         break;
+      case 7:
+      case 9:
+      case 10:
+        if (f.bytes && usageMetadata === undefined) {
+          const meta = decodeUsageMetadata(f.bytes);
+          if (Object.keys(meta).length > 0) {
+            usageMetadata = meta;
+            json.usageMetadata = { ...meta };
+          }
+        }
+        break;
     }
   }
 
-  return { json, isSetupComplete, isTurnComplete, audioBytesOut };
+  return { json, isSetupComplete, isTurnComplete, audioBytesOut, ...(usageMetadata ? { usageMetadata } : {}) };
 }
 
 /** Encodes a `BidiGenerateContentServerMessage` JSON object into protobuf bytes (used for round-trip tests and mock gRPC servers). */
@@ -1549,6 +1727,11 @@ export function encodeServerMessage(msg: JsonObj): Uint8Array {
     if (typeof newHandle === "string") sw.writeString(1, newHandle);
     if (typeof sru.resumable === "boolean") sw.writeBool(2, sru.resumable);
     w.writeMessage(6, sw.finish());
+  }
+
+  const usageMetadata = prop(msg, "usageMetadata", "usage_metadata");
+  if (isObj(usageMetadata)) {
+    w.writeMessage(7, encodeUsageMetadata(usageMetadata));
   }
 
   return w.finish();
