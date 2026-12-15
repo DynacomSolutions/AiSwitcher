@@ -43,7 +43,7 @@ import { PgAutoResetStore, type AutoResetStore } from "./auto-reset-store.ts";
 import { withStoreWaitTimeout } from "./admin-store.ts";
 import { SessionStore, type SessionsRestoreStore } from "./sessions/session-store.ts";
 import type { SessionsIngestStore } from "./admin-sessions.ts";
-import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv } from "./sessions/enrich-config.ts";
+import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv, sessionsS3ConfigFromEnv } from "./sessions/enrich-config.ts";
 import { S3PartSource, type PartSource } from "./sessions/part-reader.ts";
 import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState } from "./admin.ts";
 import { GeminiState } from "./gemini-state.ts";
@@ -302,6 +302,24 @@ const posInt = (v: string | undefined, fallback: number): number => {
   const n = v === undefined || v.trim() === "" ? Number.NaN : Number(v);
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 };
+
+/**
+ * Builds the production session object existence check backed by HoardDB / S3 (`AIS_SESSIONS_S3_*`).
+ * Returns undefined (and logs a warning) when the S3 read settings are absent.
+ */
+export function createSessionObjectExists(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = (m) => console.warn(m),
+): ((key: string) => Promise<boolean>) | undefined {
+  try {
+    const cfg = sessionsS3ConfigFromEnv(env);
+    const source = new S3PartSource(cfg);
+    return (key: string) => source.exists(key);
+  } catch (err) {
+    warn(`gateway: session object existence check stays off: ${(err as Error).message}`);
+    return undefined;
+  }
+}
 
 /**
  * The chat settings from the environment. Chat is off (undefined) unless `AIS_GATEWAY_CHAT_GROUP` and `AIS_GATEWAY_CHAT_MCP_URL` are set.
@@ -921,6 +939,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // The modules load only when the flag is on: every `ais` process reads its imports at start.
   const sessionsEnrich = hooks.openStore || !sessionsEnrichEnabled(process.env) ? undefined : (await import("./sessions/enrich-setup.ts")).createSessionsEnrichment({ env: process.env, sql: sharedSql, isLeader: () => !leader || leader.isLeader() });
   if (sessionsEnrich) metrics.sections.push(sessionsEnrich.render);
+  // Session object existence check for ingest: uses the test hook when supplied, else wires the HoardDB / S3 read key.
+  const sessionObjectExists = hooks.sessionObjectExists ?? (opts.sessions ? createSessionObjectExists(process.env) : undefined);
   // Session restore (off unless AIS_GATEWAY_SESSIONS_RESTORE_TOKEN is set): the same read-only object key and age identity as the enrichment.
   let restoreDeps: { store: SessionsRestoreStore; source: PartSource; identity: string } | undefined;
   if (opts.sessionsRestore) {
@@ -1680,7 +1700,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
             ...(opts.sessions.flushGapSeconds !== undefined ? { flushGapSeconds: opts.sessions.flushGapSeconds } : {}),
             now,
             metrics,
-            ...(hooks.sessionObjectExists ? { objectExists: hooks.sessionObjectExists } : {}),
+            ...(sessionObjectExists ? { objectExists: sessionObjectExists } : {}),
           },
         }
       : {}),

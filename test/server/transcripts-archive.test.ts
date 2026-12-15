@@ -44,11 +44,28 @@ class FakeReadStore implements ArchiveReadStore {
       const k = `${r.node}|${r.tool}|${r.identity}|${r.projectKey}|${r.sessionId}`;
       if (r.shippedBytes > 0 && (!newest.get(k) || r.generation > newest.get(k)!.generation)) newest.set(k, r);
     }
-    return [...newest.values()]
+    const sortTs = (r: ArchiveSessionRow): number | null => r.lastEventAtMs ?? r.lastShippedAtMs;
+    const sorted = [...newest.values()]
       .filter((r) => (!q.tool || r.tool === q.tool) && (!q.identity || r.identity === q.identity) && (!q.node || r.node === q.node))
-      .filter((r) => q.sinceMs === undefined || (r.lastEventAtMs ?? r.lastShippedAtMs ?? 0) >= q.sinceMs)
-      .sort((a, b) => (b.lastEventAtMs ?? 0) - (a.lastEventAtMs ?? 0))
-      .slice(0, q.limit);
+      .filter((r) => q.sinceMs === undefined || (sortTs(r) ?? 0) >= q.sinceMs)
+      .sort((a, b) => {
+        const ta = sortTs(a);
+        const tb = sortTs(b);
+        if (ta === null && tb !== null) return 1;
+        if (ta !== null && tb === null) return -1;
+        if (ta !== null && tb !== null && tb !== ta) return tb - ta;
+        return b.fileId - a.fileId;
+      });
+    const afterCursor = q.cursor
+      ? sorted.filter((r) => {
+          const ts = sortTs(r);
+          if (q.cursor!.tsMs === null) return ts === null && r.fileId < q.cursor!.fileId;
+          if (ts === null) return true;
+          return ts < q.cursor!.tsMs || (ts === q.cursor!.tsMs && r.fileId < q.cursor!.fileId);
+        })
+      : sorted;
+    const offset = Math.max(0, Math.floor(q.offset ?? 0));
+    return afterCursor.slice(offset, offset + q.limit);
   }
 
   async parts(fileId: number) {
@@ -141,10 +158,103 @@ describe("TranscriptArchive", () => {
     expect(t.turns.at(-1)!.text).toBe("Answer 59 a");
   });
 
-  test("tools without a normaliser return raw lines", async () => {
-    const a = await shipped({ "pi/p1/sessions/b/2026-03-01_abc.jsonl": '{"a":1}\n{"a":2}\n' });
-    const out = (await new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS).transcript({ node: "node-a", tool: "pi", identity: "p1", projectKey: "b", sessionId: "abc" }))!;
-    expect((out.transcript as { raw: string[] }).raw).toEqual(['{"a":1}', '{"a":2}']);
+  test("tools without a normaliser return full raw lines by default and set clipped only when maxLineChars is requested", async () => {
+    const longLine = `{"a":"${"x".repeat(6000)}"}`;
+    const a = await shipped({ "pi/p1/sessions/b/2026-03-01_abc.jsonl": `{"a":1}\n${longLine}\n` });
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
+    const full = (await archive.transcript({ node: "node-a", tool: "pi", identity: "p1", projectKey: "b", sessionId: "abc" }))!;
+    const fullT = full.transcript as { raw: string[]; truncated: boolean; clipped: boolean };
+    expect(fullT.raw).toEqual(['{"a":1}', longLine]);
+    expect(fullT.clipped).toBe(false);
+    expect(fullT.truncated).toBe(false);
+
+    const preview = (await archive.transcript({ node: "node-a", tool: "pi", identity: "p1", projectKey: "b", sessionId: "abc", maxLineChars: 80 }))!;
+    const previewT = preview.transcript as { raw: string[]; truncated: boolean; clipped: boolean };
+    expect(previewT.raw[0]).toBe('{"a":1}');
+    expect(previewT.raw[1]!.length).toBe(80);
+    expect(previewT.raw[1]!.endsWith("…")).toBe(true);
+    expect(previewT.clipped).toBe(true);
+    expect(previewT.truncated).toBe(true);
+  });
+
+  test("retains per-provider spend breakdown and full aggregate totals for multi-provider sessions (H7)", async () => {
+    const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 6).join("\n") + "\n" });
+    const read = new FakeReadStore(a.index);
+    read.ledgerRows = [
+      { sessionKey: UUID_A, provider: "claude", app: "pool-a", activeIdentity: "alpha", turns: 10, tokens: 2000, estCostUsd: 1.2, firstTs: "2026-03-01T09:00:00.000Z", lastTs: "2026-03-01T09:20:00.000Z" },
+      { sessionKey: UUID_A, provider: "bedrock", app: "pool-b", activeIdentity: "aws-main", turns: 4, tokens: 1500, estCostUsd: 0.8, firstTs: "2026-03-01T09:21:00.000Z", lastTs: "2026-03-01T09:35:00.000Z" },
+    ];
+    const archive = new TranscriptArchive(read, a.store, ARCHIVE_OPTS);
+    const listed = (await archive.sessions({ limit: 50 })).sessions[0]!;
+    expect(listed.ledger).not.toBeNull();
+    expect(listed.ledger!.provider).toBe("claude");
+    expect(listed.ledger!.turns).toBe(14);
+    expect(listed.ledger!.tokens).toBe(3500);
+    expect(listed.ledger!.estCostUsd).toBeCloseTo(2.0, 9);
+    expect(listed.ledger!.firstTs).toBe("2026-03-01T09:00:00.000Z");
+    expect(listed.ledger!.lastTs).toBe("2026-03-01T09:35:00.000Z");
+    expect(listed.ledger!.providers).toHaveLength(2);
+    expect(listed.ledger!.providers.map((p) => [p.provider, p.turns, p.estCostUsd])).toEqual([
+      ["claude", 10, 1.2],
+      ["bedrock", 4, 0.8],
+    ]);
+    const tx = (await archive.transcript({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A }))!;
+    expect(tx.archive.ledger!.turns).toBe(14);
+    expect(tx.archive.ledger!.providers).toHaveLength(2);
+  });
+
+  test("preserves distinct child vs parent ledger spend without stripping subagent suffixes (H7)", async () => {
+    const subA = `claude/alpha.projects/-srv-example-repo/${UUID_A}/subagents/agent-ab12.jsonl`;
+    const subB = `claude/alpha.projects/-srv-example-repo/${UUID_A}/subagents/agent-cd34.jsonl`;
+    const a = await shipped({
+      [CLAUDE_A]: claudeLines("p", 0, 4).join("\n") + "\n",
+      [subA]: claudeLines("s1", 0, 2).join("\n") + "\n",
+      [subB]: claudeLines("s2", 0, 2).join("\n") + "\n",
+    });
+    const read = new FakeReadStore(a.index);
+    read.ledgerRows = [
+      { sessionKey: UUID_A, provider: "claude", app: "pool-a", activeIdentity: "alpha", turns: 10, tokens: 5000, estCostUsd: 2.5, firstTs: "2026-03-01T09:00:00.000Z", lastTs: "2026-03-01T09:10:00.000Z" },
+      { sessionKey: `${UUID_A}/ab12`, provider: "claude", app: "pool-a", activeIdentity: "alpha", turns: 3, tokens: 900, estCostUsd: 0.4, firstTs: "2026-03-01T09:02:00.000Z", lastTs: "2026-03-01T09:05:00.000Z" },
+    ];
+    const archive = new TranscriptArchive(read, a.store, ARCHIVE_OPTS);
+    const list = (await archive.sessions({ limit: 50 })).sessions;
+    const parent = list.find((s) => s.sessionId === UUID_A)!;
+    const childWithLedger = list.find((s) => s.sessionId === `${UUID_A}/ab12`)!;
+    const childWithoutLedger = list.find((s) => s.sessionId === `${UUID_A}/cd34`)!;
+    expect(parent.ledger).toMatchObject({ turns: 10, tokens: 5000, estCostUsd: 2.5 });
+    expect(childWithLedger.ledger).toMatchObject({ turns: 3, tokens: 900, estCostUsd: 0.4 });
+    expect(childWithoutLedger.ledger).toBeNull();
+  });
+
+  test("paginates sessions with cursor and offset without dropping or duplicating entries (M4)", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 1; i <= 5; i++) {
+      files[`pi/p1/sessions/b/2026-03-0${i}_sess${i}.jsonl`] = `{"timestamp":"2026-03-0${i}T12:00:00.000Z","i":${i}}\n`;
+    }
+    const a = await shipped(files);
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const page = await archive.sessions({
+        limit: 2,
+        ...(cursor ? { cursor: JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) } : {}),
+      });
+      seen.push(...page.sessions.map((s) => s.sessionId));
+      cursor = page.nextCursor;
+      pages += 1;
+      expect(page.hasMore).toBe(cursor !== null);
+    } while (cursor !== null);
+    expect(pages).toBe(3);
+    expect(seen).toHaveLength(5);
+    expect(new Set(seen).size).toBe(5);
+
+    const byOffset = await archive.sessions({ limit: 2, offset: 2 });
+    expect(byOffset.sessions.map((s) => s.sessionId)).toEqual(seen.slice(2, 4));
+    expect(byOffset.hasMore).toBe(true);
+    expect(byOffset.nextOffset).toBe(4);
   });
 
   test("a previous generation stays readable and the newest one is the default", async () => {
@@ -229,6 +339,50 @@ describe("GET /api/transcripts/*", () => {
     expect((await app.request(`/api/transcripts/transcript?${q.replace(UUID_A, "nope")}`, { headers })).status).toBe(404);
     expect((await app.request(`/api/transcripts/transcript?${q}&generation=-1`, { headers })).status).toBe(400);
     expect((await appWith({ peerAddress: "203.0.113.9", transcripts: { archive: new TranscriptArchive(read, a.store, ARCHIVE_OPTS) } }).request("/api/transcripts/status", { headers })).status).toBe(401);
+  });
+
+  test("supports cursor/offset pagination, all=1, and maxLineChars validation on HTTP routes (M4)", async () => {
+    const longLine = `{"payload":"${"z".repeat(5000)}"}`;
+    const files: Record<string, string> = {};
+    for (let i = 1; i <= 4; i++) {
+      files[`pi/p1/sessions/b/2026-03-0${i}_s${i}.jsonl`] = `${longLine}\n`;
+    }
+    const a = await shipped(files);
+    const app = appWith({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS) } });
+
+    const p1 = (await (await app.request("/api/transcripts/sessions?all=1&limit=2", { headers })).json()) as {
+      days: number | null;
+      sessions: { sessionId: string }[];
+      hasMore: boolean;
+      nextCursor: string | null;
+      nextOffset: number | null;
+    };
+    expect(p1.days).toBeNull();
+    expect(p1.sessions).toHaveLength(2);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextCursor).toBeTruthy();
+    expect(p1.nextOffset).toBe(2);
+
+    const p2 = (await (await app.request(`/api/transcripts/sessions?all=1&limit=2&cursor=${encodeURIComponent(p1.nextCursor!)}`, { headers })).json()) as typeof p1;
+    expect(p2.sessions).toHaveLength(2);
+    expect(p2.hasMore).toBe(false);
+    expect(p2.nextCursor).toBeNull();
+    expect(new Set([...p1.sessions, ...p2.sessions].map((s) => s.sessionId)).size).toBe(4);
+
+    expect((await app.request("/api/transcripts/sessions?cursor=not-valid-base64-json", { headers })).status).toBe(400);
+    expect((await app.request("/api/transcripts/sessions?offset=-1", { headers })).status).toBe(400);
+
+    const q = "node=node-a&tool=pi&identity=p1&project=b&id=s1";
+    const full = (await (await app.request(`/api/transcripts/transcript?${q}`, { headers })).json()) as { transcript: { raw: string[]; clipped: boolean; truncated: boolean } };
+    expect(full.transcript.raw[0]).toBe(longLine);
+    expect(full.transcript.clipped).toBe(false);
+    expect(full.transcript.truncated).toBe(false);
+
+    const clipped = (await (await app.request(`/api/transcripts/transcript?${q}&maxLineChars=120`, { headers })).json()) as { transcript: { raw: string[]; clipped: boolean; truncated: boolean } };
+    expect(clipped.transcript.raw[0]!.length).toBe(120);
+    expect(clipped.transcript.clipped).toBe(true);
+    expect(clipped.transcript.truncated).toBe(true);
+    expect((await app.request(`/api/transcripts/transcript?${q}&maxLineChars=0`, { headers })).status).toBe(400);
   });
 
   test("an integrity failure answers 502 and never sends text", async () => {

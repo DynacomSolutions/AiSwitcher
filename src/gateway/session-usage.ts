@@ -4,10 +4,10 @@ import type { SessionIdentityUsageRow, SessionUsage, SessionUsageTotal, SessionU
 export const validSessionText = (v: string): boolean => v.length <= 128 && !/[\u0000-\u001f\u007f]/.test(v);
 
 /**
- * Folds the per-account rows of the store into one record per session: the account that served the latest request is the
- * active identity, and every account keeps its own turns and tokens, so the split of a session over accounts is exact.
- * A session is keyed by the client session id and the provider (two tools never share an id in practice, but the key
- * must not merge them if they did). Sessions come out newest first.
+ * Folds the per-account rows of the store into one record per (provider, sessionKey): the account that served the latest
+ * request is the active identity, and every account keeps its own turns and tokens, so the split of a session over
+ * accounts is exact. Multi-provider clients can share a session id across providers, so keying by provider and session id
+ * keeps each provider's spend distinct. Sessions come out newest first.
  */
 export function foldSessionUsage(rows: SessionIdentityUsageRow[]): SessionUsage[] {
   const by = new Map<string, SessionUsage>();
@@ -48,7 +48,8 @@ export function foldSessionUsage(rows: SessionIdentityUsageRow[]): SessionUsage[
 
 /** Totals over a set of sessions. `estCostUsd` is an ESTIMATE; `unpricedRequests` above zero makes it a floor. */
 export function sessionUsageTotal(sessions: SessionUsage[]): SessionUsageTotal {
-  const t: SessionUsageTotal = { sessions: sessions.length, requests: 0, failedRequests: 0, tokens: 0, estCostUsd: 0, unpricedRequests: 0, toolCalls: 0, toolErrors: 0 };
+  const distinctSessions = new Set(sessions.map((s) => s.sessionKey)).size;
+  const t: SessionUsageTotal = { sessions: distinctSessions, requests: 0, failedRequests: 0, tokens: 0, estCostUsd: 0, unpricedRequests: 0, toolCalls: 0, toolErrors: 0 };
   for (const s of sessions) {
     t.requests += s.turns;
     t.failedRequests += s.failedRequests;
@@ -59,6 +60,69 @@ export function sessionUsageTotal(sessions: SessionUsage[]): SessionUsageTotal {
     t.toolErrors += s.toolErrors;
   }
   return t;
+}
+
+export interface ProviderSessionSummary {
+  provider: string;
+  app: string;
+  activeIdentity: string;
+  turns: number;
+  tokens: number;
+  /** ESTIMATE from the ledger, never a provider bill. */
+  estCostUsd: number;
+  firstTs: string;
+  lastTs: string;
+}
+
+export interface AggregatedSessionProviders extends ProviderSessionSummary {
+  /** Per-provider spend breakdown for sessions that spanned multiple providers, primary first. */
+  providers: ProviderSessionSummary[];
+}
+
+/**
+ * Aggregates per-provider ledger summaries for one session id without discarding secondary providers.
+ * Top-level turns, tokens and estCostUsd are the full sum across all providers; `providers` preserves each
+ * provider's own breakdown. Primary provider metadata (provider, app, activeIdentity) comes from the provider
+ * with the most turns (tie-broken by latest timestamp, then provider name).
+ */
+export function aggregateSessionProviders(entries: readonly ProviderSessionSummary[]): AggregatedSessionProviders | null {
+  if (entries.length === 0) return null;
+  const sorted = [...entries].sort(
+    (a, b) => b.turns - a.turns || Date.parse(b.lastTs) - Date.parse(a.lastTs) || a.provider.localeCompare(b.provider),
+  );
+  const primary = sorted[0]!;
+  let turns = 0;
+  let tokens = 0;
+  let estCostUsd = 0;
+  let firstTs = primary.firstTs;
+  let lastTs = primary.lastTs;
+  for (const e of sorted) {
+    turns += e.turns;
+    tokens += e.tokens;
+    estCostUsd += e.estCostUsd;
+    if (Date.parse(e.firstTs) < Date.parse(firstTs)) firstTs = e.firstTs;
+    if (Date.parse(e.lastTs) > Date.parse(lastTs)) lastTs = e.lastTs;
+  }
+  return {
+    provider: primary.provider,
+    app: primary.app,
+    activeIdentity: primary.activeIdentity,
+    turns,
+    tokens,
+    estCostUsd,
+    firstTs,
+    lastTs,
+    providers: sorted.map((e) => ({
+      provider: e.provider,
+      app: e.app,
+      activeIdentity: e.activeIdentity,
+      turns: e.turns,
+      tokens: e.tokens,
+      estCostUsd: e.estCostUsd,
+      firstTs: e.firstTs,
+      lastTs: e.lastTs,
+    })),
+  };
 }
 
 /** One total for each provider (in provider order) and one over all sessions, for the whole window, whatever the row cap hides. */
