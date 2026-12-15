@@ -6,7 +6,12 @@ import { contextOfKnown } from "../../shared/project-context.ts";
 import { validProjectLabel } from "../../shared/project-label.ts";
 import { metadataFromSystemText } from "../session-key.ts";
 import { buildKnownProjectIndex, decodeProjectKey, labelFromCwd, type KnownProjectIndex } from "../transcript-project.ts";
-import { partObjectKey, walkTranscripts, type TranscriptFile } from "./classify.ts";
+import {
+  partObjectKey,
+  walkTranscripts,
+  type TranscriptFile,
+  type WalkTranscriptsStats,
+} from "./classify.ts";
 import type { NodeProgress, PartRecord, TranscriptFileRow, TranscriptIndex } from "./index-store.ts";
 import { ObjectStoreError, type ObjectStore } from "./object-store.ts";
 import { openTranscript, UnsafeFile } from "./safe-open.ts";
@@ -95,6 +100,7 @@ export interface ScanResult extends NodeProgress {
   shippedParts: number;
   shippedBytes: number;
   failures: number;
+  walkStats?: WalkTranscriptsStats;
 }
 
 export interface ShipperHealth {
@@ -670,7 +676,13 @@ export class TranscriptShipper {
     // Metadata prepass: one walk (lstat only, no file reads) lists every file. The pass then ships newest-first across the
     // whole list, so a live file never waits behind an older backlog, and the totals cover every file from the start.
     const files: TranscriptFile[] = [];
-    for await (const f of (this.o.walk ?? walkTranscripts)(this.o.root)) {
+    const walkStats: WalkTranscriptsStats = { dirErrors: 0, statErrors: 0, unclassifiedFiles: 0 };
+    for await (const f of (this.o.walk ?? walkTranscripts)(this.o.root, {
+      stats: walkStats,
+      onError: (err) => {
+        this.log(`walk ${err.op} error (${err.code ?? "ERR"}) ${err.relPath || err.path}: ${err.message}`);
+      },
+    })) {
       if (this.stopping) break;
       files.push(f);
       this.beat();
@@ -745,7 +757,13 @@ export class TranscriptShipper {
     const out = await this.saveProgress(counts, result, { walkComplete: !this.stopping });
     this.ticks += 1;
     this.beat();
-    return { ...out, shippedParts: result.shippedParts, shippedBytes: result.shippedBytes, failures: result.failures };
+    return {
+      ...out,
+      shippedParts: result.shippedParts,
+      shippedBytes: result.shippedBytes,
+      failures: result.failures,
+      ...(walkStats.dirErrors > 0 || walkStats.statErrors > 0 || walkStats.unclassifiedFiles > 0 ? { walkStats } : {}),
+    };
   }
 
   private pendingOf(f: TranscriptFile): number {
