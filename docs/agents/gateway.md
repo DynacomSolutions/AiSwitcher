@@ -3314,6 +3314,16 @@ Both views use `security_barrier = true`. The migration grants no privileges and
   A missing route kind stays NULL. A missing cost contributes zero.
   The view excludes request IDs, session keys, identities, apps, projects, models, tool names, and request content.
 
+## Universal gateway compaction (`src/gateway/compaction.ts`)
+
+`GatewayCompactor` intercepts buffered model inference POST requests in `src/gateway/app.ts` after member selection and before `adapter.prepare`. It is off by default (`AIS_GATEWAY_COMPACTION_ENABLED=false`) and can be enabled globally or per app (`AIS_GATEWAY_COMPACTION_APPS`, `AIS_GATEWAY_COMPACTION_EXCLUDE_APPS`, `AIS_GATEWAY_COMPACTION_PROVIDERS`, `AIS_GATEWAY_COMPACTION_APP_OVERRIDES`).
+
+- Formats: Anthropic Messages (`messages`), OpenAI Chat Completions (`messages`), OpenAI/Codex Responses (`input`), and Gemini public (`contents`) and Code Assist (`request.contents`).
+- Defaults: `AIS_GATEWAY_COMPACTION_TRIGGER_TOKENS=200000`, `AIS_GATEWAY_COMPACTION_TARGET_TOKENS=120000`, `AIS_GATEWAY_COMPACTION_PRESERVE_RECENT=6`.
+- Engine order: prefers the native `/usr/local/bin/choice-hook compact` binary when executable (`AIS_GATEWAY_COMPACTION_CHOICE_HOOK_BIN`), then falls back to in-process `/v1/systemone` summarisation (SubQ Snap 384k via `AIS_GATEWAY_COMPACTION_SYSTEMONE_URL` / stored SubQ credential, then optional Jev 32k via `AIS_GATEWAY_COMPACTION_JEV_URL`).
+- Safety: preserves system instructions, tool definitions, recent turns, and atomic tool-call/tool-result pairs (`validateCompactedPayload`). Strictly fails open on any error, timeout, validation failure, or missing backend so live requests are never blocked.
+- Metrics: `compaction_events_total{trigger,provider,outcome,role,model_family}` and `compaction_tokens_freed_total{trigger,provider,role,model_family}`. Tests: `test/gateway/compaction.test.ts`.
+
 ## Runaway session alert (`src/gateway/runaway.ts`)
 
 Board row 23.408. The gateway flags one agent session that burns requests or tokens far above normal, or whose tool

@@ -49,6 +49,7 @@ import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState 
 import { GeminiState } from "./gemini-state.ts";
 import { hoardKvFromEnv, type HoardKvClient } from "./kv-cache.ts";
 import { affinityConfigFromEnv, PoolAffinity } from "./affinity.ts";
+import { compactionConfigFromEnv, GatewayCompactor } from "./compaction.ts";
 import { readGeminiRevoked } from "../identities/gemini-grant.ts";
 import { withGeminiUsage } from "./gemini-quota.ts";
 import { createOpenCodeUltraReader, storedUltraGrantReader } from "./opencode-ultra-usage.ts";
@@ -1594,6 +1595,28 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     ...(kvCache ? { kvCache } : {}),
     // Pool session affinity: every provider flag is off unless AIS_GATEWAY_AFFINITY_<PROVIDER> is set (affinity.ts).
     affinity: new PoolAffinity(affinityConfigFromEnv(process.env), kvCache, () => now().getTime()),
+    // Universal gateway compaction: off by default unless AIS_GATEWAY_COMPACTION_ENABLED or AIS_GATEWAY_COMPACTION_APPS is set (compaction.ts).
+    compaction: new GatewayCompactor(compactionConfigFromEnv(process.env), {
+      fetch: hooks.fetch ?? fetch,
+      metrics,
+      log: (line) => console.info(line),
+      resolveSubqApiKey: async () => {
+        try {
+          const members = await poolMembers("subq");
+          for (const id of members) {
+            try {
+              const cred = await creds.get("subq", id);
+              if (cred.accessToken) return cred.accessToken;
+            } catch {
+              // Try next SubQ pool member.
+            }
+          }
+        } catch {
+          // No SubQ credential available; compaction fails open cleanly.
+        }
+        return undefined;
+      },
+    }),
   };
   const proxy = createGatewayApp(appDeps);
   /** The active app of one of the given providers that a gateway token belongs to, for the CONNECT proxy. */
