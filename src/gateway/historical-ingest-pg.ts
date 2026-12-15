@@ -9,6 +9,7 @@ import { validProjectLabel } from "../shared/project-label.ts";
 import type { HistoricalBedrockRegistrySnapshot } from "./historical-bedrock-identities.ts";
 import {
   canonicalGatewayProvider,
+  canonicalHistoricalProvider,
   createHistoricalTranscriptExtractor,
   extractHistoricalHistoryEvents,
   HISTORICAL_INGEST_APP,
@@ -16,6 +17,7 @@ import {
   isPoolIdentity,
   isSharedTranscriptIdentity,
   type BedrockIdentityNames,
+  type HistoricalProviderResolution,
   type HistoricalTranscriptExtractor,
   type HistoricalTranscriptTotal,
   type HistoricalUsageEvent,
@@ -492,6 +494,13 @@ function providerLiveCutoffsFrom(liveCutoffs: ReadonlyMap<string, number>): Map<
  * Per-day transcript (`tr:`) totals. The `priced_*` sums count tokens of rows with a positive cost only: a row with no price
  * (`est_cost_usd IS NULL`) or a zero price holds spend that only the host history reports, so it never covers a host cost.
  */
+const warnedUnknownHistoricalProviders = new Set<string>();
+function warnUnknownHistoricalProvider(info: HistoricalProviderResolution): void {
+  if (warnedUnknownHistoricalProviders.has(info.provider)) return;
+  warnedUnknownHistoricalProviders.add(info.provider);
+  console.warn(JSON.stringify({ event: "historical_unknown_provider_preserved", provider: info.provider, raw: info.raw }));
+}
+
 async function loadTranscriptCoverage(
   tx: SQL,
   zone: string,
@@ -521,8 +530,8 @@ async function loadTranscriptCoverage(
       GROUP BY 1, 2, 3`) as Record<string, unknown>[];
   const out: HistoricalTranscriptTotal[] = [];
   for (const r of rows) {
-    const provider = canonicalGatewayProvider(String(r.provider ?? ""));
-    if (!provider || !r.day) continue;
+    if (!r.day) continue;
+    const provider = canonicalHistoricalProvider(String(r.provider ?? ""));
     out.push({
       provider,
       identity: String(r.identity ?? ""),
@@ -772,6 +781,7 @@ async function reconcileHistoryInTx(
     bedrockIdentities,
     liveFirstMsByKey: liveCutoffs,
     poolLiveFirstMsByProvider: poolLiveCutoffs,
+    onUnknownProvider: warnUnknownHistoricalProvider,
   });
 
   const evidence = inputs.map((input) => ({ ...input, bedrockRegistryFingerprint: fingerprintFor(input.source), zone: historyZone }));
@@ -1699,6 +1709,7 @@ export async function ingestSessionArchiveBatch(
           knownProjects,
           requireMatchingSessionMeta: true,
           cutoffForProvider,
+          onUnknownProvider: warnUnknownHistoricalProvider,
         });
         const parts = partsByFile.get(file.id) ?? [];
         let read: LineReadResult;
@@ -2043,6 +2054,7 @@ async function ingestHistoricalUsageBatchInner(
           detectedProject: file.detected_project,
           knownProjects,
           cutoffForProvider,
+          onUnknownProvider: warnUnknownHistoricalProvider,
         });
 
         const parts = partsByFile.get(file.id) ?? [];

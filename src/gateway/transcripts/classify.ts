@@ -9,7 +9,7 @@ import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
  *   claude/<identity>/projects/<project-key>/<session>.jsonl            (and subagents/<any depth>/agent-<id>.jsonl)
  *   claude/<identity>.projects/<project-key>/<session>.jsonl            (projects kept beside the identity folder)
  *   codex/<identity>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl      (and archived_sessions/)
- *   pi/<identity>/sessions/<bucket>/<time>_<id>.jsonl
+ *   pi/<identity>/sessions/<bucket>/<time>_<id>.jsonl                   (and flat sessions/<time>_<id>.jsonl)
  *   grok/<identity>/sessions/<bucket>/<id>/chat_history.jsonl
  *   kimi/<identity>/sessions/<session path>/agents/<agent>/wire.jsonl
  *   gemini/<identity>/sessions/<bucket>/<session>.jsonl
@@ -38,6 +38,37 @@ export interface TranscriptFile extends TranscriptRef {
   /** Device and inode at listing time. The shipper opens the file again and requires the same pair (no swap). */
   dev: bigint;
   ino: bigint;
+}
+
+export interface WalkTranscriptsError {
+  /** Absolute directory or file path that failed to read or stat. */
+  path: string;
+  /** Path relative to the walked root, when known. */
+  relPath?: string;
+  /** Filesystem operation that failed. */
+  op: "readdir" | "lstat" | "realpath";
+  /** POSIX error code (for example `EACCES`, `EPERM`, `EIO`), when available. */
+  code?: string;
+  /** Human-readable error message. */
+  message: string;
+}
+
+export interface WalkTranscriptsStats {
+  /** Inaccessible directories or unexpected read errors encountered during the walk. */
+  dirErrors: number;
+  /** Non-ENOENT file stat errors encountered during the walk. */
+  statErrors: number;
+  /** `.jsonl` files under walked tool directories whose layout did not match any classifier rule. */
+  unclassifiedFiles: number;
+}
+
+export interface WalkTranscriptsOptions {
+  /** Called for each directory read, permission, or unexpected stat error encountered during the walk. */
+  onError?: (err: WalkTranscriptsError) => void;
+  /** Called when a `.jsonl` file under a walked directory does not match any known transcript layout. */
+  onUnclassified?: (file: { path: string; relPath: string }) => void;
+  /** Optional mutable counter object incremented as the walk runs. */
+  stats?: WalkTranscriptsStats;
 }
 
 const NO_PROJECT = "_";
@@ -99,10 +130,15 @@ export function classifyTranscript(relPath: string): TranscriptRef | undefined {
     return { tool, identity, projectKey: NO_PROJECT, sessionId: UUID_TAIL.exec(file)?.[1] ?? stem(file) };
   }
   if (tool === "pi") {
-    if (rest[0] !== "sessions" || rest.length !== 3) return undefined;
+    if (rest[0] !== "sessions" || (rest.length !== 2 && rest.length !== 3)) return undefined;
     const s = stem(file);
     const at = s.indexOf("_");
-    return { tool, identity, projectKey: rest[1]!, sessionId: at >= 0 ? s.slice(at + 1) : s };
+    return {
+      tool,
+      identity,
+      projectKey: rest.length === 3 ? rest[1]! : NO_PROJECT,
+      sessionId: at >= 0 ? s.slice(at + 1) : s,
+    };
   }
   if (tool === "grok") {
     if (rest[0] !== "sessions" || rest.length !== 4 || file !== "chat_history.jsonl") return undefined;
@@ -157,25 +193,72 @@ const WALK_DIRS: Record<string, readonly string[]> = {
   subq: ["sessions"],
 };
 
-async function subdirs(path: string): Promise<string[]> {
+function errorCode(err: unknown): string | undefined {
+  if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
+    return (err as { code: string }).code;
+  }
+  return undefined;
+}
+
+function reportWalkError(
+  opts: WalkTranscriptsOptions | undefined,
+  path: string,
+  relPath: string | undefined,
+  op: WalkTranscriptsError["op"],
+  err: unknown,
+): void {
+  if (!opts) return;
+  if (opts.stats) {
+    if (op === "lstat") opts.stats.statErrors += 1;
+    else opts.stats.dirErrors += 1;
+  }
+  const code = errorCode(err);
+  const message = err instanceof Error ? err.message : String(err);
+  opts.onError?.({
+    path,
+    ...(relPath !== undefined ? { relPath } : {}),
+    op,
+    ...(code !== undefined ? { code } : {}),
+    message,
+  });
+}
+
+const isMissingPathCode = (code: string | undefined): boolean => code === "ENOENT" || code === "ENOTDIR";
+
+async function subdirs(
+  path: string,
+  relPath: string | undefined,
+  opts: WalkTranscriptsOptions | undefined,
+  reportMissing = false,
+): Promise<string[]> {
   try {
     return (await readdir(path, { withFileTypes: true })).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name);
-  } catch {
+  } catch (err) {
+    if (reportMissing || !isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, path, relPath, "readdir", err);
+    }
     return [];
   }
 }
 
-async function* walkFiles(dir: string, rel: string): AsyncGenerator<{ path: string; rel: string }> {
+async function* walkFiles(
+  dir: string,
+  rel: string,
+  opts: WalkTranscriptsOptions | undefined,
+): AsyncGenerator<{ path: string; rel: string }> {
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, dir, rel, "readdir", err);
+    }
     return;
   }
   for (const e of entries) {
     if (e.name.startsWith(".")) continue;
     // Symlinks are never followed: a loop or a link out of the root would ship foreign files.
-    if (e.isDirectory()) yield* walkFiles(join(dir, e.name), `${rel}/${e.name}`);
+    if (e.isDirectory()) yield* walkFiles(join(dir, e.name), `${rel}/${e.name}`, opts);
     else if (e.isFile() && e.name.endsWith(".jsonl")) yield { path: join(dir, e.name), rel: `${rel}/${e.name}` };
   }
 }
@@ -188,7 +271,12 @@ const underRoot = (real: string, realRoot: string): boolean =>
  * `agy-state/brain` may be a symlink to `agy-state/antigravity-cli/brain` inside the root; we resolve via `realpath`,
  * enforce containment within `realRoot`, and deduplicate by resolved brain directory so each file is yielded once.
  */
-async function* walkGeminiAgyBrain(root: string, realRoot: string, identity: string): AsyncGenerator<{ path: string; rel: string }> {
+async function* walkGeminiAgyBrain(
+  root: string,
+  realRoot: string,
+  identity: string,
+  opts: WalkTranscriptsOptions | undefined,
+): AsyncGenerator<{ path: string; rel: string }> {
   const seenBrains = new Set<string>();
   const candidates = [
     `gemini/${identity}/agy-state/brain`,
@@ -196,13 +284,24 @@ async function* walkGeminiAgyBrain(root: string, realRoot: string, identity: str
   ];
   for (const brainRel of candidates) {
     const brainPath = join(root, brainRel);
-    const realBrain = await realpath(brainPath).catch(() => undefined);
+    let realBrain: string | undefined;
+    try {
+      realBrain = await realpath(brainPath);
+    } catch (err) {
+      if (!isMissingPathCode(errorCode(err))) {
+        reportWalkError(opts, brainPath, brainRel, "realpath", err);
+      }
+      continue;
+    }
     if (!realBrain || !underRoot(realBrain, realRoot) || seenBrains.has(realBrain)) continue;
     seenBrains.add(realBrain);
     let convs;
     try {
       convs = await readdir(brainPath, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      if (!isMissingPathCode(errorCode(err))) {
+        reportWalkError(opts, brainPath, brainRel, "readdir", err);
+      }
       continue;
     }
     for (const c of convs) {
@@ -213,7 +312,10 @@ async function* walkGeminiAgyBrain(root: string, realRoot: string, identity: str
       try {
         const [sysSt, logsSt] = await Promise.all([lstat(sysDir), lstat(logsDir)]);
         if (!sysSt.isDirectory() || !logsSt.isDirectory()) continue;
-      } catch {
+      } catch (err) {
+        if (!isMissingPathCode(errorCode(err))) {
+          reportWalkError(opts, logsDir, `${brainRel}/${c.name}/.system_generated/logs`, "lstat", err);
+        }
         continue;
       }
       yield { path: filePath, rel: `${brainRel}/${c.name}/.system_generated/logs/transcript.jsonl` };
@@ -223,27 +325,43 @@ async function* walkGeminiAgyBrain(root: string, realRoot: string, identity: str
 
 /**
  * Every transcript file under the root, with its size and modification time. Opens nothing for writing. A file that
- * vanishes between the listing and the stat is skipped.
+ * vanishes between the listing and the stat is skipped; permission and I/O errors are reported via `opts`.
  */
-export async function* walkTranscripts(root: string): AsyncGenerator<TranscriptFile> {
-  const realRoot = await realpath(root).catch(() => root);
-  for (const tool of await subdirs(root)) {
+export async function* walkTranscripts(root: string, opts?: WalkTranscriptsOptions): AsyncGenerator<TranscriptFile> {
+  let realRoot = root;
+  try {
+    realRoot = await realpath(root);
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, root, "", "realpath", err);
+    }
+  }
+  for (const tool of await subdirs(root, "", opts, true)) {
     const want = WALK_DIRS[tool];
     if (!want) continue;
-    for (const entry of await subdirs(join(root, tool))) {
+    for (const entry of await subdirs(join(root, tool), tool, opts)) {
       const starts: string[] =
         tool === "claude" && entry.endsWith(".projects")
           ? [`${tool}/${entry}`]
-          : (await subdirs(join(root, tool, entry))).filter((d) => want.includes(d)).map((d) => `${tool}/${entry}/${d}`);
+          : (await subdirs(join(root, tool, entry), `${tool}/${entry}`, opts))
+              .filter((d) => want.includes(d))
+              .map((d) => `${tool}/${entry}/${d}`);
       for (const rel of starts) {
-        for await (const f of walkFiles(join(root, rel), rel)) {
+        for await (const f of walkFiles(join(root, rel), rel, opts)) {
           const ref = classifyTranscript(f.rel);
-          if (!ref) continue;
+          if (!ref) {
+            if (opts?.stats) opts.stats.unclassifiedFiles += 1;
+            opts?.onUnclassified?.({ path: f.path, relPath: f.rel });
+            continue;
+          }
           let st;
           try {
             // lstat: a symlink is never a transcript, whatever it points at.
             st = await lstat(f.path, { bigint: true });
-          } catch {
+          } catch (err) {
+            if (!isMissingPathCode(errorCode(err))) {
+              reportWalkError(opts, f.path, f.rel, "lstat", err);
+            }
             continue;
           }
           if (!st.isFile()) continue;
@@ -251,13 +369,20 @@ export async function* walkTranscripts(root: string): AsyncGenerator<TranscriptF
         }
       }
       if (tool === "gemini") {
-        for await (const f of walkGeminiAgyBrain(root, realRoot, entry)) {
+        for await (const f of walkGeminiAgyBrain(root, realRoot, entry, opts)) {
           const ref = classifyTranscript(f.rel);
-          if (!ref) continue;
+          if (!ref) {
+            if (opts?.stats) opts.stats.unclassifiedFiles += 1;
+            opts?.onUnclassified?.({ path: f.path, relPath: f.rel });
+            continue;
+          }
           let st;
           try {
             st = await lstat(f.path, { bigint: true });
-          } catch {
+          } catch (err) {
+            if (!isMissingPathCode(errorCode(err))) {
+              reportWalkError(opts, f.path, f.rel, "lstat", err);
+            }
             continue;
           }
           if (!st.isFile()) continue;
