@@ -216,7 +216,7 @@ describe("session restore: manifest", () => {
 
   test("bad parameters are 400", async () => {
     const h = build();
-    for (const path of ["/sessions/v1/restore", "/sessions/v1/restore?kind=claude", "/sessions/v1/restore?kind=grok&ref=x", "/sessions/v1/restore?kind=claude&ref=a%00b", `/sessions/v1/restore?kind=claude&ref=${"x".repeat(513)}`]) {
+    for (const path of ["/sessions/v1/restore", "/sessions/v1/restore?kind=claude", "/sessions/v1/restore?kind=unknown-tool&ref=x", "/sessions/v1/restore?kind=claude&ref=a%00b", `/sessions/v1/restore?kind=claude&ref=${"x".repeat(513)}`]) {
       expect({ path: path.slice(0, 60), status: (await h.get(path)).status }).toEqual({ path: path.slice(0, 60), status: 400 });
     }
   });
@@ -326,7 +326,7 @@ describe("session restore: part", () => {
     for (const tail of ["", "&generation=0", "&start=0", "&generation=-1&start=0", "&generation=x&start=0", "&generation=0&start=1.5", "&generation=2147483648&start=0"]) {
       expect({ tail, status: (await h.get(`/sessions/v1/restore/part?${h.q("claude", "sess-1")}${tail}`)).status }).toEqual({ tail, status: 400 });
     }
-    expect((await h.get("/sessions/v1/restore/part?kind=grok&ref=x&generation=0&start=0")).status).toBe(400);
+    expect((await h.get("/sessions/v1/restore/part?kind=unknown-tool&ref=x&generation=0&start=0")).status).toBe(400);
   });
 
   test("metrics hold no path, session id or token", async () => {

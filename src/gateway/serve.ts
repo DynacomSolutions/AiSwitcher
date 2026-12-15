@@ -282,7 +282,7 @@ export interface GatewayHooks {
   /** Tests and the object store check: whether a part object exists. Absent: the gateway does not check. */
   sessionObjectExists?(key: string): Promise<boolean>;
   /** Tests: the index, the object source and the age identity behind the restore routes (default: the gateway database and the `AIS_SESSIONS_*` settings). */
-  sessionRestore?: { store: SessionsRestoreStore; source: PartSource; identity: string };
+  sessionRestore?: { store: SessionsRestoreStore; source?: PartSource; identity?: string; transcriptSource?: PartSource; transcriptIdentity?: string };
 }
 
 /** What `AIS_GATEWAY_CHAT_*` configures. */
@@ -941,16 +941,38 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   if (sessionsEnrich) metrics.sections.push(sessionsEnrich.render);
   // Session object existence check for ingest: uses the test hook when supplied, else wires the HoardDB / S3 read key.
   const sessionObjectExists = hooks.sessionObjectExists ?? (opts.sessions ? createSessionObjectExists(process.env) : undefined);
-  // Session restore (off unless AIS_GATEWAY_SESSIONS_RESTORE_TOKEN is set): the same read-only object key and age identity as the enrichment.
-  let restoreDeps: { store: SessionsRestoreStore; source: PartSource; identity: string } | undefined;
+  // Session restore (off unless AIS_GATEWAY_SESSIONS_RESTORE_TOKEN is set): uses the session object store and/or the
+  // unified transcript archive object store so cross-node restore works off the unified AIS store for every provider.
+  let restoreDeps: { store: SessionsRestoreStore; source?: PartSource; identity?: string; transcriptSource?: PartSource; transcriptIdentity?: string } | undefined;
   if (opts.sessionsRestore) {
     if (hooks.sessionRestore) restoreDeps = hooks.sessionRestore;
     else {
+      let sessionSource: PartSource | undefined;
+      let sessionIdentity: string | undefined;
       try {
         const cfg = sessionsObjectConfigFromEnv(process.env);
-        restoreDeps = { store: new SessionStore(opts.databaseUrl, { sql: sharedSql }), source: new S3PartSource(cfg), identity: cfg.ageIdentity };
+        sessionSource = new S3PartSource(cfg);
+        sessionIdentity = cfg.ageIdentity;
       } catch (err) {
-        console.warn(`gateway: session restore stays off: ${(err as Error).message}`);
+        console.warn(`gateway: session restore sessions bucket unavailable: ${(err as Error).message}`);
+      }
+      let transcriptSource: PartSource | undefined;
+      let transcriptIdentity: string | undefined;
+      const trCfg = readerConfigFromEnv(process.env);
+      if (trCfg) {
+        transcriptSource = new S3PartSource({ ...trCfg.store, prefix: "" });
+        transcriptIdentity = trCfg.ageIdentity;
+      }
+      if (sessionSource || transcriptSource) {
+        restoreDeps = {
+          store: new SessionStore(opts.databaseUrl, { sql: sharedSql }),
+          ...(sessionSource ? { source: sessionSource } : {}),
+          ...(sessionIdentity ? { identity: sessionIdentity } : {}),
+          ...(transcriptSource ? { transcriptSource } : {}),
+          ...(transcriptIdentity ? { transcriptIdentity } : {}),
+        };
+      } else {
+        console.warn("gateway: session restore stays off: neither session nor transcript object store settings are configured");
       }
     }
   }

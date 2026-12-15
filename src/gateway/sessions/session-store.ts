@@ -232,6 +232,12 @@ export interface SessionPartRow {
   objectBytes: number;
   plainSha256: string;
   objectKey: string;
+  /** Backing store for this part. Omitted (defaults to `"session"`) for `ais_session_part`; `"transcript"` for `ais_transcript_part`. */
+  storage?: "session" | "transcript";
+  /** For `"transcript"` parts: true when age encrypted (false for legacy pre-0026 gzip-only parts). */
+  encrypted?: boolean;
+  /** For `"transcript"` parts: SHA-256 of the stored (encrypted) object bytes. */
+  storedSha256?: string | null;
 }
 
 /** A file whose parts are newer than its index state. */
@@ -341,6 +347,29 @@ function partRowOf(r: Row): SessionPartRow {
     plainSha256: String(r.plain_sha256),
     objectKey: String(r.object_key),
   };
+}
+
+function transcriptPartRowOf(r: Row): SessionPartRow {
+  return {
+    startOffset: num(r.start_offset),
+    endOffset: num(r.end_offset),
+    lines: num(r.lines),
+    plainBytes: num(r.plain_bytes),
+    objectBytes: num(r.object_bytes),
+    plainSha256: String(r.sha256),
+    objectKey: String(r.object_key),
+    storage: "transcript",
+    encrypted: r.encrypted === true || r.encrypted === "t" || r.encrypted === 1,
+    storedSha256: strOrNull(r.stored_sha256),
+  };
+}
+
+function pgCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const e = err as { code?: unknown; errno?: unknown };
+  if (typeof e.code === "string") return e.code;
+  if (typeof e.errno === "string") return e.errno;
+  return undefined;
 }
 
 const bad = (m: string): never => {
@@ -642,7 +671,11 @@ export class SessionStore {
     }));
   }
 
-  /** The newest generation of a session with its parts and paths, for the restore route. null: the session is unknown. */
+  /**
+   * The newest generation of a session with its parts and paths, for the restore route. Reads `ais_session_*` first
+   * and falls back seamlessly to `ais_transcript_*` so cross-node restore works off the unified AIS archive for every
+   * provider. null: the session is unknown.
+   */
   async restoreFile(kind: string, sessionRef: string): Promise<SessionRestoreFile | null> {
     const f = (
       await this.sql.unsafe(
@@ -651,28 +684,79 @@ export class SessionStore {
         [kind, sessionRef],
       )
     )[0] as Row | undefined;
-    if (!f) return null;
-    const parts = await this.sql.unsafe(`SELECT * FROM ais_session_part WHERE file_id = $1 ORDER BY start_offset`, [num(f.id)]);
-    const seen = new Set<string>();
-    const paths: SessionPath[] = [];
-    for (const p of await this.paths(kind, sessionRef)) {
-      const key = JSON.stringify([p.node, p.root, p.relPath]);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      paths.push({ node: p.node, root: p.root, relPath: p.relPath });
+    if (f) {
+      const parts = await this.sql.unsafe(`SELECT * FROM ais_session_part WHERE file_id = $1 ORDER BY start_offset`, [num(f.id)]);
+      const seen = new Set<string>();
+      const paths: SessionPath[] = [];
+      for (const p of await this.paths(kind, sessionRef)) {
+        const key = JSON.stringify([p.node, p.root, p.relPath]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        paths.push({ node: p.node, root: p.root, relPath: p.relPath });
+      }
+      return {
+        generation: num(f.generation),
+        committedBytes: num(f.committed_bytes),
+        committedLines: num(f.committed_lines),
+        headSha256: String(f.head_sha256),
+        updatedAt: msOrNull(f.updated_at),
+        parts: parts.map(partRowOf),
+        paths,
+      };
     }
+    return this.restoreFileFromTranscripts(kind, sessionRef);
+  }
+
+  private async restoreFileFromTranscripts(kind: string, sessionRef: string): Promise<SessionRestoreFile | null> {
+    let tf: Row | undefined;
+    try {
+      tf = (
+        await this.sql.unsafe(
+          `SELECT id, node, rel_path, generation, shipped_bytes, head_sha256, last_event_at, last_shipped_at
+             FROM ais_transcript_file
+            WHERE tool = $1 AND session_id = $2
+            ORDER BY generation DESC, shipped_bytes DESC, last_shipped_at DESC NULLS LAST, id DESC
+            LIMIT 1`,
+          [kind, sessionRef],
+        )
+      )[0] as Row | undefined;
+    } catch (err) {
+      if (pgCode(err) === "42P01") return null;
+      throw err;
+    }
+    if (!tf) return null;
+    const rawParts = (await this.sql.unsafe(
+      `SELECT start_offset, end_offset, lines, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key
+         FROM ais_transcript_part
+        WHERE file_id = $1
+        ORDER BY start_offset`,
+      [num(tf.id)],
+    )) as Row[];
+    const parts = rawParts.map(transcriptPartRowOf);
+    const pathRows = (await this.sql.unsafe(
+      `SELECT DISTINCT node, rel_path
+         FROM ais_transcript_file
+        WHERE tool = $1 AND session_id = $2
+        ORDER BY node, rel_path`,
+      [kind, sessionRef],
+    )) as Row[];
+    const paths: SessionPath[] = pathRows.map((p) => ({ node: String(p.node), root: "", relPath: String(p.rel_path) }));
+    const committedLines = parts.reduce((sum, p) => sum + p.lines, 0);
     return {
-      generation: num(f.generation),
-      committedBytes: num(f.committed_bytes),
-      committedLines: num(f.committed_lines),
-      headSha256: String(f.head_sha256),
-      updatedAt: msOrNull(f.updated_at),
-      parts: parts.map(partRowOf),
+      generation: num(tf.generation),
+      committedBytes: num(tf.shipped_bytes),
+      committedLines,
+      headSha256: strOrNull(tf.head_sha256) ?? "",
+      updatedAt: msOrNull(tf.last_shipped_at) ?? msOrNull(tf.last_event_at),
+      parts,
       paths,
     };
   }
 
-  /** The part of one generation of a session that starts at `startOffset`. null: there is none. */
+  /**
+   * The part of one generation of a session that starts at `startOffset`. Reads `ais_session_*` first and falls back
+   * to `ais_transcript_*`. null: there is none.
+   */
   async restorePart(kind: string, sessionRef: string, generation: number, startOffset: number): Promise<SessionPartRow | null> {
     const r = (
       await this.sql.unsafe(
@@ -681,7 +765,24 @@ export class SessionStore {
         [kind, sessionRef, generation, startOffset],
       )
     )[0] as Row | undefined;
-    return r ? partRowOf(r) : null;
+    if (r) return partRowOf(r);
+    try {
+      const tr = (
+        await this.sql.unsafe(
+          `SELECT p.start_offset, p.end_offset, p.lines, p.plain_bytes, p.object_bytes, p.sha256, p.stored_sha256, p.encrypted, p.object_key
+             FROM ais_transcript_part p
+             JOIN ais_transcript_file f ON f.id = p.file_id
+            WHERE f.tool = $1 AND f.session_id = $2 AND f.generation = $3 AND p.start_offset = $4
+            ORDER BY f.shipped_bytes DESC, f.last_shipped_at DESC NULLS LAST, f.id DESC
+            LIMIT 1`,
+          [kind, sessionRef, generation, startOffset],
+        )
+      )[0] as Row | undefined;
+      return tr ? transcriptPartRowOf(tr) : null;
+    } catch (err) {
+      if (pgCode(err) === "42P01") return null;
+      throw err;
+    }
   }
 
   /** The children of a node (subagents), newest first. */
